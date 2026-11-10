@@ -332,6 +332,9 @@ pub struct AgentLoop {
     /// Context windows servers said they have, by chain position: a request that didn't fit
     /// tells us the real size (#962), which may be smaller than the budget we assumed.
     server_windows: BTreeMap<usize, u64>,
+    /// The most tools servers said a request may carry, by chain position (LiteLLM and OpenAI
+    /// refuse more than 128): more are cut to this many by the words of the request.
+    tool_limits: BTreeMap<usize, usize>,
 }
 
 impl AgentLoop {
@@ -340,6 +343,20 @@ impl AgentLoop {
     }
 
     fn tool_defs(&self) -> Vec<ToolDef> {
+        let tools = self.all_tool_defs();
+        match self.tool_limits.get(&self.current) {
+            Some(&limit) => crate::tool_pick::trim_to(tools, &self.request_text(), limit),
+            None => tools,
+        }
+    }
+
+    /// The words the tools are chosen by when a server takes only so many: the latest message the
+    /// person (not a tool result) sent.
+    fn request_text(&self) -> String {
+        self.history.iter().rev().filter(|m| m.role == Speaker::User).map(Msg::text).find(|t| !t.trim().is_empty()).unwrap_or_default()
+    }
+
+    fn all_tool_defs(&self) -> Vec<ToolDef> {
         let picked = self.cfg.picked_tools.as_ref().and_then(|p| p.lock().unwrap_or_else(PoisonError::into_inner).clone());
         if let Some(picked) = picked {
             // The pick names every tool offered: adding toolsets would only go over the limit.
@@ -625,7 +642,7 @@ impl AgentLoop {
     fn one_turn(
         &mut self,
         system: &str,
-        tools: &[ToolDef],
+        offered: &[ToolDef],
         effort: Effort,
         msg_usage: &mut Usage,
         msg_cost: &mut Option<f64>,
@@ -633,6 +650,13 @@ impl AgentLoop {
         // Chain positions already fitted to a window their server reported: each is asked once more.
         let mut refitted = BTreeSet::new();
         loop {
+            // A server that takes only so many tools (this one, or a fallback) gets that many.
+            let limited = self
+                .tool_limits
+                .get(&self.current)
+                .filter(|&&limit| offered.len() > limit)
+                .map(|&limit| crate::tool_pick::trim_to(offered.to_vec(), &self.request_text(), limit));
+            let tools = limited.as_deref().unwrap_or(offered);
             // A fallback can have a smaller window than the backend that just failed.
             if let Some((usage, cost)) = self.fit_context(system, tools) {
                 msg_usage.add(usage);
@@ -668,6 +692,20 @@ impl AgentLoop {
                     // The request didn't fit the server's context window, and it said how large that
                     // is: make room to fit it, measured with the server's own count, and ask once more.
                     let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k)).and_then(Value::as_u64);
+                    // It refused this many tools and said how many it takes: offer the ones the
+                    // request's words call for, up to that many, and ask again.
+                    if !produced
+                        && let Some(limit) = detail("tool_limit").and_then(|n| usize::try_from(n).ok())
+                        && tools.len() > limit
+                        && self.tool_limits.insert(self.current, limit) != Some(limit)
+                    {
+                        self.emit(AgentEvent::Status {
+                            text: format!(
+                                "{name} takes at most {limit} tools; offering the {limit} that best match the request. Turn on pick_tools for {name} to have a second session choose them."
+                            ),
+                        });
+                        continue;
+                    }
                     if !produced
                         && let Some(window) = detail("context_window")
                         && refitted.insert(self.current)
@@ -880,6 +918,7 @@ impl ApiConversation {
             failure: failure.clone(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
+            tool_limits: BTreeMap::new(),
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1079,6 +1118,55 @@ pub(crate) mod tests {
         }
         assert!(!names.contains(&"core_journal_read") && !names.contains(&"core_session_show"), "{names:?}");
         assert!(lean.len() <= 20 && size(&lean) * 2 < size(&all), "{} tools, {} of {} characters", lean.len(), size(&lean), size(&all));
+    }
+
+    /// A server behind LiteLLM that refuses more than `limit` tools, saying so, and records how many
+    /// each request offered.
+    struct TakesAtMost {
+        limit: usize,
+        offered: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ChatModel for TakesAtMost {
+        fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.offered.lock().unwrap().push(req.tools.iter().map(|t| t.name.clone()).collect());
+            if req.tools.len() > self.limit {
+                return Err(ToolError::invalid(format!("GMK answered 400: 'tools' supports at most {} functions", self.limit))
+                    .with_details(json!({"status": 400, "tool_limit": self.limit})));
+            }
+            on_delta(Delta::Text("done".into()));
+            turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)
+        }
+        fn model(&self) -> String {
+            "limited".into()
+        }
+    }
+
+    /// A server that takes at most N tools got the builder's whole list, refused it, and the loop
+    /// switched to writing tool calls as text for the rest of the session. It now offers N, chosen
+    /// by the request's words with the builder's essentials first, asks again, and keeps to N.
+    #[test]
+    fn a_server_that_takes_only_so_many_tools_is_offered_that_many() {
+        let engine = craft_anything_engine::Engine::shared(craft_anything_engine::testing::session(), crate::tools());
+        let host: Arc<dyn ToolHost> = Arc::new(EngineHost(engine));
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let model = TakesAtMost { limit: 12, offered: offered.clone() };
+        let slot = ModelSlot { name: "GMK".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0 };
+        let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig { deep: true, ..Default::default() }).unwrap();
+        conversation.send("capture the web page and write the files");
+        let events = drain_until_done(&mut conversation, |event, _| assert!(!matches!(event, AgentEvent::Error { .. }), "{event:?}"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("takes at most 12 tools"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")), "{events:?}");
+        conversation.send("and again");
+        drain_until_done(&mut conversation, |event, _| assert!(!matches!(event, AgentEvent::Error { .. }), "{event:?}"));
+        let offered = offered.lock().unwrap();
+        assert_eq!(offered.len(), 3, "refused once, then asked with fewer, then the next message asked with fewer at once");
+        assert!(offered[0].len() > 12, "{}", offered[0].len());
+        for tools in &offered[1..] {
+            assert!(tools.len() <= 12, "{tools:?}");
+            assert!(tools.iter().any(|t| t == "core_person_ask"), "the essentials come first: {tools:?}");
+            assert!(tools.iter().all(|t| offered[0].contains(t)), "only tools it was going to be offered: {tools:?}");
+        }
     }
 
     /// A scripted model: returns canned turns and records requests.
@@ -1450,6 +1538,7 @@ pub(crate) mod tests {
             failure: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
+            tool_limits: BTreeMap::new(),
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 

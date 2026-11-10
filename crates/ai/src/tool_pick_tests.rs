@@ -295,3 +295,23 @@ fn a_deep_catalogue_is_over_the_default_limit_and_clean_room_is_smaller() {
         assert!(deep.iter().any(|t| t.id == *id), "{id} is a real tool");
     }
 }
+
+#[test]
+fn trim_to_keeps_the_essentials_then_the_best_matches_in_order() {
+    let def = |name: &str, description: &str| crate::model::ToolDef {
+        name: name.into(),
+        description: description.into(),
+        schema: serde_json::json!({"type": "object"}),
+    };
+    let tools = vec![
+        def("web_page_capture", "Capture a web page"),
+        def("game_pak_extract", "Extract a game archive"),
+        def("build_file_write", "Write a file"),
+        def("core_person_ask", "Ask the person"),
+        def("apple_calls_observe", "Observe calls"),
+    ];
+    let names = |v: Vec<crate::model::ToolDef>| v.into_iter().map(|t| t.name).collect::<Vec<_>>();
+    assert_eq!(names(trim_to(tools.clone(), "capture the web page", 3)), ["web_page_capture", "build_file_write", "core_person_ask"]);
+    assert_eq!(names(trim_to(tools.clone(), "anything", 9)).len(), 5, "under the limit, nothing goes");
+    assert_eq!(names(trim_to(tools, "extract the game", 1)), ["core_person_ask"], "the essentials come before matches");
+}

@@ -279,6 +279,32 @@ fn affordable(e: &ToolError) -> Option<u64> {
     e.details.as_ref().and_then(|d| d.get("affordable_tokens")).and_then(Value::as_u64)
 }
 
+/// The most tools a server says a request may carry, from its refusal: LiteLLM's "'tools' supports
+/// at most 128 functions", or OpenAI's "Invalid 'tools': array too long. Expected an array with
+/// maximum length 128". Such a server does call tools; it only refuses this many.
+fn tool_count_limit(e: &ToolError) -> Option<u64> {
+    let status = e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64).unwrap_or(0);
+    if !(status == 400 || status == 422) {
+        return None;
+    }
+    let m = e.message.to_ascii_lowercase();
+    if !m.contains("tools") {
+        return None;
+    }
+    let number_after = |marker: &str| -> Option<(u64, &str)> {
+        let at = m.find(marker)?;
+        let rest = m.get(at.checked_add(marker.len())?..)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let tail = rest.get(digits.len()..)?;
+        Some((digits.parse().ok()?, tail))
+    };
+    let limit = match number_after("at most ") {
+        Some((n, tail)) if tail.starts_with(" function") || tail.starts_with(" tool") => Some(n),
+        _ => number_after("maximum length ").map(|(n, _)| n),
+    }?;
+    (limit > 0).then_some(limit)
+}
+
 fn rejects_tools(e: &ToolError) -> bool {
     let m = e.message.to_ascii_lowercase();
     let status = e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64).unwrap_or(0);
@@ -288,8 +314,25 @@ fn rejects_tools(e: &ToolError) -> bool {
 impl ChatModel for OpenAi {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         match self.stream_once(req, on_delta, stop) {
+            // Too many tools isn't "no tools": say how many it takes, for the loop to offer that many.
+            Err(mut e) if !self.react && tool_count_limit(&e).is_some() => {
+                let limit = tool_count_limit(&e).unwrap_or_default();
+                log::info!("{} takes at most {limit} tools a request ({} offered)", self.label, req.tools.len());
+                match e.details.as_mut() {
+                    Some(Value::Object(map)) => {
+                        map.insert("tool_limit".into(), json!(limit));
+                    }
+                    _ => e.details = Some(json!({"tool_limit": limit})),
+                }
+                Err(e)
+            }
             Err(e) if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(&e) || self.no_provider_for_tools(&e)) => {
-                log::info!("{} rejected tool calling; switching to the text protocol", self.label);
+                let status = e.details.as_ref().and_then(|d| d.get("status")).and_then(Value::as_u64).unwrap_or(0);
+                log::info!(
+                    "{} rejected tool calling ({status}: {}); switching to the text protocol",
+                    self.label,
+                    e.message.chars().take(500).collect::<String>()
+                );
                 self.react = true;
                 self.stream_once(req, on_delta, stop)
             }
@@ -910,6 +953,22 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
 mod tests {
     use super::*;
     use crate::model::Effort;
+
+    /// A LiteLLM proxy answered a builder's 300 tools with "'tools' supports at most 128 functions",
+    /// and it was read as "this server can't call tools" for the rest of the session.
+    #[test]
+    fn a_tool_count_limit_is_read_from_the_refusal() {
+        let refusal = |status: u64, message: &str| ToolError::invalid(message.to_string()).with_details(json!({"status": status}));
+        let litellm = "GMK answered 400: litellm.BadRequestError: OpenAIException - 'tools' supports at most 128 functions";
+        assert_eq!(tool_count_limit(&refusal(400, litellm)), Some(128));
+        let openai = "Invalid 'tools': array too long. Expected an array with maximum length 128, but got an array with length 300 instead.";
+        assert_eq!(tool_count_limit(&refusal(400, openai)), Some(128));
+        assert_eq!(tool_count_limit(&refusal(500, litellm)), None, "a server fault isn't a limit");
+        assert_eq!(tool_count_limit(&refusal(400, "tools param requires --jinja flag")), None, "can't call tools at all");
+        assert_eq!(tool_count_limit(&refusal(400, "'tools' supports at most 0 functions")), None);
+        assert_eq!(tool_count_limit(&refusal(400, "messages: at most 3 images")), None);
+        assert!(rejects_tools(&refusal(400, "tools param requires --jinja flag")));
+    }
 
     #[test]
     fn qwen_markup_calls_are_read_and_examples_are_not() {

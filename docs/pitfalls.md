@@ -354,6 +354,14 @@ error came from Ollama's source (`server/prompt.go`, `model/renderers/qwen35.go`
 words: when a local server's error makes no sense for the request sent, read what the server does
 to it first, and mark a refusal that can't change on retry with a typed field (`context_overflow`).
 
+**Too many tools, read as no tools.** A LiteLLM proxy refuses a request with more than 128 tools
+(400 "'tools' supports at most 128 functions"); a Deep build offers over 300. Any 400 that
+mentioned "tools" was taken to mean the server can't call tools at all, so the loop switched to
+tool calls written as text for the rest of the session, and the feed filled with `<tool_call>`
+markup. The log said only "rejected tool calling", without the server's words. Log a refusal's
+own message when acting on it, and read what it asks for before choosing a fallback: a limit
+the server names is a typed field (`tool_limit`) that the loop keeps to.
+
 **A limit left unset is the largest one.** We sent OpenRouter no `max_tokens`, so it held the
 model's whole output limit (131,072 tokens for Kimi K3.1 Pro) against the key's credit, and a key
 with $35 left of its daily limit was refused with 402 before the model ran (#1213). When a service

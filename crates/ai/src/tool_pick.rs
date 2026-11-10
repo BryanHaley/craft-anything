@@ -326,6 +326,18 @@ pub fn finish(picked: &[String], catalog: &[ToolBrief], limit: usize) -> Vec<Str
     out
 }
 
+/// At most `limit` of `tools`, the always-offered ones first and then those sharing the most words
+/// with `text`, in their original order. For a server that refused a request with more (it said
+/// how many it takes) when no second session picks them.
+pub fn trim_to(tools: Vec<crate::model::ToolDef>, text: &str, limit: usize) -> Vec<crate::model::ToolDef> {
+    if tools.len() <= limit {
+        return tools;
+    }
+    let catalog: Vec<ToolBrief> = tools.iter().map(|t| ToolBrief { id: t.name.clone(), summary: t.description.clone() }).collect();
+    let keep: HashSet<String> = finish(&rank_by_words(text, &catalog), &catalog, limit).into_iter().collect();
+    tools.into_iter().filter(|t| keep.contains(&t.name)).collect()
+}
+
 /// How a pick was made, for the feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickedBy {
