@@ -765,6 +765,10 @@ Owner: open · Status: in progress
       of two updates based on the same revision
 - [ ] Refresh externally changed investigation/evidence records incrementally, avoiding repeated
       full reloads under the session lock while retaining mid-turn findings visibility
+- [ ] An agent whose model takes at most N tools (128 for GitHub Copilot) gets only the ones this
+      prompt needs: a backend option `tool_limit` has a second session read the conversation and
+      the latest prompt and pick up to N tools, which our MCP server and the API loop then list
+      — claimed: Claude, branch feature/r2.2-tool-picker
 - [x] Offer OpenCode locally and over SSH with its own visible chat models and supported thinking
       depths (Low, Medium, High, Xhigh, Max) in settings and headless clients. Choices are validated
       before saving; explicit choices are refused at execution until native MCP support is available.
