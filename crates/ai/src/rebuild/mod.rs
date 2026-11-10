@@ -504,6 +504,10 @@ fn needs_decompile_reminder(deep: bool, manifest: &craft_anything_engine::worksp
     deep && matches!(manifest.target, TargetRef::Local { .. }) && !manifest.decompiled
 }
 
+/// The tools picked for the builder's current message, which its tool server lists
+/// (`crate::tool_pick`; format in `engine::tool_selection`). Written only by the run.
+pub(crate) const TOOL_SELECTION_FILE: &str = "tool-selection.json";
+
 struct Worker {
     /// Told after each event.
     wake: Wake,
@@ -764,6 +768,62 @@ impl Worker {
         })
     }
 
+    /// The builder's conversation: the API loop, or the coding agent `spec` describes. With
+    /// `pick_tools` on, each message first picks the tools it's offered (`tool_pick`): the API
+    /// loop offers the pick itself, and a coding agent's tool server lists it from the project's
+    /// [`TOOL_SELECTION_FILE`]. A tool server on another computer can't read that file, so a
+    /// remote coding agent is offered its tools as usual, and the feed says so.
+    fn builder_agent(
+        &self,
+        ws: &Workspace,
+        entry: &crate::BackendEntry,
+        api: Option<crate::agent::ApiConversation>,
+        mut spec: CliSpec,
+        remote: bool,
+    ) -> Box<dyn Conversation> {
+        use crate::tool_pick::{self, Picker, ToolPicking};
+        let limit = tool_pick::limit_for(&entry.options);
+        let catalog = tool_pick::catalog(self.engine.registry(), !spec.deep, None);
+        let picks = limit.filter(|l| Picker::needed(catalog.len(), *l));
+        let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| Picker {
+            backend: entry.config.name.clone(),
+            catalog: catalog.clone(),
+            limit,
+            sink,
+            session_b,
+            wait: tool_pick::PICK_WAIT,
+        };
+        match api {
+            Some(mut a) => {
+                let picking = a.take_tool_picking();
+                match (picks, picking) {
+                    (Some(limit), Some((picked, session_b))) => {
+                        Box::new(ToolPicking::new(Box::new(a), picker(limit, Box::new(tool_pick::SharedSink(picked)), session_b)))
+                    }
+                    _ => Box::new(a),
+                }
+            }
+            None => match picks {
+                Some(_) if remote => {
+                    self.emit(RunEvent::Agent(AgentEvent::Status {
+                        text: format!("{} runs on another computer, so its tools can't be picked for each step: it's offered them all.", entry.config.name),
+                    }));
+                    crate::cli_agents::builder_conversation(spec, self.approver(ws))
+                }
+                Some(limit) => {
+                    let path = ws.root.join(TOOL_SELECTION_FILE);
+                    // A pick left by an earlier run is replaced before the first message.
+                    let _ = std::fs::remove_file(&path);
+                    spec.tool_selection = Some(path.clone());
+                    let session_b = tool_pick::cli_session_b(spec.clone());
+                    let conv = crate::cli_agents::builder_conversation(spec, self.approver(ws));
+                    Box::new(ToolPicking::new(conv, picker(limit, Box::new(tool_pick::FileSink(path)), session_b)))
+                }
+                None => crate::cli_agents::builder_conversation(spec, self.approver(ws)),
+            },
+        }
+    }
+
     /// The whole run: checks the builder can start, studies a new project, then builds and checks
     /// in rounds until it's good enough or the rounds run out. A coding agent's saved session is
     /// put back from the project first when this computer doesn't have it, and the project keeps
@@ -869,10 +929,7 @@ impl Worker {
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);
-        let mut agent: Box<dyn Conversation> = match api {
-            Some(a) => Box::new(a),
-            None => crate::cli_agents::builder_conversation(spec, self.approver(ws)),
-        };
+        let mut agent = self.builder_agent(ws, &entry, api, spec, remote);
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
         let ghidra = s.settings.ghidra_launcher().is_some();

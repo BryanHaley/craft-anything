@@ -613,6 +613,9 @@ pub struct CliSpec {
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
+    /// The file of tools picked for each message ([`crate::tool_pick`]): our MCP server lists only
+    /// those. Here only; a tool server on another computer lists as usual.
+    pub tool_selection: Option<PathBuf>,
 }
 
 /// What a building run needs besides the working folder.
@@ -636,6 +639,9 @@ fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
         mcp.args.push("--all-tools".into());
     }
     if !remote {
+        if let Some(path) = &spec.tool_selection {
+            mcp.args.extend(["--tool-selection".into(), path.display().to_string()]);
+        }
         for target in spec.targets.iter().skip(spec.targets.len().saturating_sub(128)) {
             if let Ok(target) = serde_json::to_string(target) {
                 mcp.args.extend(["--target".into(), target]);
@@ -662,6 +668,7 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            tool_selection: None,
         }
     }
 }

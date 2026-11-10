@@ -469,3 +469,110 @@ fn restricted_mode_server_options_from_env() {
     assert!(opts.allow_web);
     assert!(opts.allow_capture);
 }
+
+/// A selection lists exactly the picked tools that this connection may show: no meta-tools (they'd
+/// count against the agent's limit), nothing unknown, and Clean room still applies.
+#[test]
+fn a_tool_selection_lists_only_the_picked_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    craft_anything_engine::tool_selection::ToolSelection::new(vec!["core_session_show".into(), "build_file_write".into(), "no_such_tool".into()])
+        .save(&path)
+        .unwrap();
+    for all_tools in [false, true] {
+        let opts = ServerOptions { all_tools, tool_selection: Some(path.clone()), ..Default::default() };
+        let names = tool_names(&response(&run_with(opts, &[req(1, "tools/list", json!({}))]), 1));
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["build_file_write", "core_session_show"], "all_tools={all_tools}");
+    }
+
+    // Clean room: a picked tool it doesn't run stays off the list.
+    let deep_only = craft_anything_engine::Registry::with_all_tools()
+        .all()
+        .iter()
+        .find(|s| !craft_anything_engine::clean_room::allows(s.id))
+        .map(|s| s.id.to_string())
+        .unwrap();
+    craft_anything_engine::tool_selection::ToolSelection::new(vec!["core_session_show".into(), deep_only.clone()]).save(&path).unwrap();
+    let mut session = craft_anything_engine::testing::session();
+    session.settings.deep_mode = false;
+    let engine = Arc::new(Engine::new(session));
+    let buf = Buf::default();
+    let input = format!("{}\n", req(1, "tools/list", json!({})));
+    let opts = ServerOptions { tool_selection: Some(path.clone()), ..Default::default() };
+    serve(engine, opts, std::io::Cursor::new(input.into_bytes()), Box::new(buf.clone())).unwrap();
+    let out: Vec<Value> = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(tool_names(&response(&out, 1)), ["core_session_show"], "{deep_only} is refused in Clean room");
+}
+
+/// No file yet, or one that can't be read: the usual list, never an empty one.
+#[test]
+fn a_missing_or_broken_selection_lists_as_usual() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let usual = tool_names(&response(&run(&[req(1, "tools/list", json!({}))]), 1));
+    let opts = ServerOptions { tool_selection: Some(path.clone()), ..Default::default() };
+    assert_eq!(tool_names(&response(&run_with(opts.clone(), &[req(1, "tools/list", json!({}))]), 1)), usual);
+    std::fs::write(&path, b"{not json").unwrap();
+    assert_eq!(tool_names(&response(&run_with(opts, &[req(1, "tools/list", json!({}))]), 1)), usual);
+}
+
+/// A reader that hands over lines as a test sends them and ends when the sender is dropped, so the
+/// server stays connected between requests.
+struct LineFeed {
+    rx: std::sync::mpsc::Receiver<String>,
+    pending: Vec<u8>,
+}
+
+impl std::io::Read for LineFeed {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.rx.recv() {
+                Ok(line) => self.pending = format!("{line}\n").into_bytes(),
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.pending.len());
+        out[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+/// An agent that keeps one connection across prompts (ACP) is told when the next prompt's tools
+/// are picked, and the next listing has them.
+#[test]
+fn a_changed_selection_is_announced_and_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let save = |ids: &[&str]| craft_anything_engine::tool_selection::ToolSelection::new(ids.iter().map(|s| s.to_string()).collect()).save(&path).unwrap();
+    save(&["core_session_show"]);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let buf = Buf::default();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let opts = ServerOptions { tool_selection: Some(path.clone()), ..Default::default() };
+    let out = buf.clone();
+    let server = std::thread::spawn(move || serve(engine, opts, std::io::BufReader::new(LineFeed { rx, pending: Vec::new() }), Box::new(out)));
+    let lines =
+        |buf: &Buf| -> Vec<Value> { String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+    let wait_for = |what: &dyn Fn(&[Value]) -> bool| {
+        let start = std::time::Instant::now();
+        while !what(&lines(&buf)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "timed out: {:?}", lines(&buf));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    tx.send(req(1, "tools/list", json!({})).to_string()).unwrap();
+    wait_for(&|o| o.iter().any(|m| m["id"] == json!(1)));
+    assert_eq!(tool_names(&response(&lines(&buf), 1)), ["core_session_show"]);
+    assert!(!lines(&buf).iter().any(|m| m["method"] == "notifications/tools/list_changed"), "nothing changed yet");
+
+    save(&["build_file_write"]);
+    wait_for(&|o| o.iter().any(|m| m["method"] == "notifications/tools/list_changed"));
+    tx.send(req(2, "tools/list", json!({})).to_string()).unwrap();
+    wait_for(&|o| o.iter().any(|m| m["id"] == json!(2)));
+    assert_eq!(tool_names(&response(&lines(&buf), 2)), ["build_file_write"]);
+    drop(tx);
+    server.join().unwrap().unwrap();
+}

@@ -74,6 +74,10 @@ pub enum Command {
         /// Target metadata from the desktop (JSON); repeat for each target, active target last.
         #[arg(long = "target")]
         targets: Vec<String>,
+        /// List only the tools named in this file (`{"version": 1, "tools": [ids]}`), re-read on
+        /// every listing, for an agent whose model takes at most so many tools.
+        #[arg(long)]
+        tool_selection: Option<PathBuf>,
     },
     /// Connect Craft Anything to your coding-agent apps.
     Setup(setup_cmd::SetupArgs),
@@ -262,7 +266,7 @@ fn run(cli: Cli) -> u8 {
             }
             0
         }
-        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
+        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets, tool_selection } => {
             let engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
                 Ok(e) => e,
                 Err(e) => {
@@ -290,6 +294,9 @@ fn run(cli: Cli) -> u8 {
                 return 1;
             }
             opts.all_tools |= *all_tools;
+            if tool_selection.is_some() {
+                opts.tool_selection = tool_selection.clone();
+            }
             opts.restricted |= *restricted;
             opts.allow_web |= *allow_web;
             opts.allow_capture |= *allow_capture;

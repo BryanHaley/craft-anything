@@ -13,6 +13,10 @@
 //! context_tokens = 120000
 //! # For a service that limits requests: wait so that no more than this many are sent a minute.
 //! requests_per_minute = 60
+//! # For an agent whose model takes only so many tools (GitHub Copilot: 128): before each
+//! # message a second session picks the tools it needs, up to tool_limit (default 128).
+//! pick_tools = true
+//! tool_limit = 128
 //!
 //! [ai.roles]
 //! lead = "Claude"
@@ -92,6 +96,15 @@ pub struct BackendOptions {
     /// for two a second). Requests wait their turn. Omitted or zero sends them as they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests_per_minute: Option<u32>,
+    /// Before each message to a builder, a second session reads the conversation and the message
+    /// and picks the tools it needs, up to [`tool_limit`](BackendOptions::tool_limit), and only
+    /// those are offered (for models that refuse more tools than a fixed number). Off unless set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick_tools: Option<bool>,
+    /// The most Craft Anything tools offered when `pick_tools` is on; 128 unless set (GitHub
+    /// Copilot's models take 128). Zero counts as unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_limit: Option<u32>,
     /// Agent CLIs: the program to run instead of the default for `model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -420,6 +433,8 @@ mod tests {
         a.options.fallbacks_enabled = Some(false);
         a.options.context_tokens = Some(120_000);
         a.options.requests_per_minute = Some(60);
+        a.options.pick_tools = Some(true);
+        a.options.tool_limit = Some(100);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
         c.roles.insert("reviewer".into(), "Local".into());
@@ -434,6 +449,7 @@ mod tests {
         assert!(text.contains("effort = \"high\""), "{text}");
         assert!(text.contains("context_tokens = 120000"), "{text}");
         assert!(text.contains("requests_per_minute = 60"), "{text}");
+        assert!(text.contains("pick_tools = true") && text.contains("tool_limit = 100"), "{text}");
     }
 
     #[test]

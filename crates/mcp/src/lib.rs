@@ -17,6 +17,7 @@
 
 pub mod prompts;
 
+use craft_anything_engine::tool_selection::ToolSelection;
 use craft_anything_engine::tools::investigation_tools;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Progress, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError, is_evidence_id};
@@ -56,6 +57,11 @@ In Clean room (Deep mode off) only the tools that work from outside are listed: 
 pub struct ServerOptions {
     /// List every tool instead of Core + enabled toolsets.
     pub all_tools: bool,
+    /// List only the tools named in this file ([`ToolSelection`]), re-read on every `tools/list`;
+    /// a change to it is announced with `notifications/tools/list_changed`. For agents whose model
+    /// takes at most so many tools: a second session picks them for each prompt. A file that is
+    /// missing or can't be read lists as if none were given.
+    pub tool_selection: Option<std::path::PathBuf>,
     /// Treat every call as consented (the user started the server with `--allow-run`).
     pub allow_run: bool,
     /// Restricted mode for shared hosts (#855, #856): hide tools that act on the host machine,
@@ -78,6 +84,7 @@ impl Default for ServerOptions {
     fn default() -> Self {
         ServerOptions {
             all_tools: false,
+            tool_selection: None,
             allow_run: false,
             restricted: false,
             allow_web: false,
@@ -146,6 +153,8 @@ pub fn serve_stdio(engine: Arc<Engine>, opts: ServerOptions) -> std::io::Result<
 /// before this returns.
 pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, reader: R, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
     let server = Arc::new(Server::new(engine, opts, writer));
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = server.opts.tool_selection.clone().and_then(|path| watch_selection(Arc::downgrade(&server), path, watching.clone()));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut reader = reader;
     let mut buf = Vec::new();
@@ -170,6 +179,10 @@ pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, reader: R, wr
         workers.retain(|h| !h.is_finished());
     }
     for h in workers {
+        let _ = h.join();
+    }
+    watching.store(false, Ordering::SeqCst);
+    if let Some(h) = watcher {
         let _ = h.join();
     }
     Ok(())
@@ -201,6 +214,31 @@ fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result
             return Ok(total);
         }
     }
+}
+
+/// How often the selection file is looked at for a change.
+const SELECTION_POLL: Duration = Duration::from_millis(500);
+
+/// Watch the selection file and announce `notifications/tools/list_changed` when its contents
+/// change, so an agent that keeps one connection across prompts (ACP) gets each prompt's tools.
+/// Ends when `running` is cleared or the server is gone.
+fn watch_selection(server: std::sync::Weak<Server>, path: std::path::PathBuf, running: Arc<std::sync::atomic::AtomicBool>) -> Option<JoinHandle<()>> {
+    let read = |p: &std::path::Path| ToolSelection::load(p).ok().flatten();
+    let mut last = read(&path);
+    std::thread::Builder::new()
+        .name("mcp-tool-selection".into())
+        .spawn(move || {
+            while running.load(Ordering::SeqCst) {
+                std::thread::sleep(SELECTION_POLL);
+                let now = read(&path);
+                if now.is_some() && now != last {
+                    let Some(server) = server.upgrade() else { return };
+                    server.notify("notifications/tools/list_changed", json!({}));
+                    last = now;
+                }
+            }
+        })
+        .ok()
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
@@ -390,10 +428,34 @@ impl Server {
         self.visible(s.toolset) && (!clean || craft_anything_engine::clean_room::allows(s.id))
     }
 
+    /// The picked tools, when a selection file is given and can be read (see
+    /// [`ServerOptions::tool_selection`]).
+    fn selection(&self) -> Option<BTreeSet<String>> {
+        let path = self.opts.tool_selection.as_deref()?;
+        match ToolSelection::load(path) {
+            Ok(sel) => sel.map(|s| s.tools.into_iter().collect()),
+            Err(e) => {
+                log::warn!("tool selection ignored: {}", e.message);
+                None
+            }
+        }
+    }
+
     fn tools_list(&self) -> Value {
         let registry = self.engine.registry();
         let clean = self.engine.session().clean_room();
         let mut tools: Vec<Value> = Vec::new();
+        // A selection replaces the toolsets: it names every tool the agent gets, so the meta-tools
+        // that add toolsets aren't listed either (they'd count against the agent's limit).
+        if let Some(picked) = self.selection() {
+            let allowed = |s: &&craft_anything_engine::ToolSpec| {
+                picked.contains(s.id) && self.restricted_refusal(s.id).is_none() && (!clean || craft_anything_engine::clean_room::allows(s.id))
+            };
+            for s in registry.all().iter().filter(allowed) {
+                tools.push(registry.mcp_descriptor(s));
+            }
+            return json!({ "tools": tools });
+        }
         for s in registry.all().iter().filter(|s| self.listed(s, clean)) {
             tools.push(registry.mcp_descriptor(s));
         }

@@ -27,6 +27,7 @@ pub mod prompt;
 pub mod providers;
 pub mod rebuild;
 pub mod ssh;
+pub mod tool_pick;
 
 pub use cli_agents::models::{AgentModel, ModelContext};
 pub use config::{AiConfig, BackendEntry, BackendOptions, Price};
@@ -435,6 +436,11 @@ impl AiHub {
 
     fn settings_path(&self) -> PathBuf {
         self.settings_path.clone().unwrap_or_else(Settings::path)
+    }
+
+    /// Another handle on the same engine, settings file and keys (for work that outlives a call).
+    pub(crate) fn share(&self) -> AiHub {
+        AiHub { engine: self.engine.clone(), settings_path: self.settings_path.clone(), keys: self.keys.clone() }
     }
 
     /// The current AI configuration. Never blocks on a running tool: if the session is busy the
@@ -995,34 +1001,30 @@ impl AiHub {
     pub fn start_builder(&self, entry: &BackendEntry, beginner: bool, transcript: Option<PathBuf>, deep: bool) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, beginner, transcript, deep, &toolsets, true)
+        // With `pick_tools` on, the run picks the tools for each message (`tool_pick`).
+        let picked = tool_pick::limit_for(&entry.options).map(|_| tool_pick::SharedSelection::default());
+        let cfg = LoopConfig { beginner, transcript, deep, lean_for_local: true, picked_tools: picked.clone(), ..LoopConfig::default() };
+        let mut conv = self.start_loop(entry, &toolsets, cfg)?;
+        if let Some(picked) = picked {
+            conv.set_tool_picking(picked, tool_pick::api_session_b(self.share(), entry.clone()));
+        }
+        Ok(conv)
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools.
     pub fn start_extractor(&self, entry: &BackendEntry, beginner: bool, transcript: Option<PathBuf>) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        self.start_loop(entry, beginner, transcript, true, &[Toolset::Core, Toolset::Build, Toolset::Formats], false)
+        let cfg = LoopConfig { beginner, transcript, deep: true, ..LoopConfig::default() };
+        self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
     }
 
-    /// Start one loop with these toolsets, keeping its transcript and resuming it only in `deep`.
-    fn start_loop(
-        &self,
-        entry: &BackendEntry,
-        beginner: bool,
-        transcript: Option<PathBuf>,
-        deep: bool,
-        toolsets: &[craft_anything_engine::Toolset],
-        lean_for_local: bool,
-    ) -> Result<ApiConversation, ToolError> {
+    /// Start one loop with these toolsets and `cfg` (its prices are the settings'), keeping its
+    /// transcript and resuming it only in `cfg.deep`.
+    fn start_loop(&self, entry: &BackendEntry, toolsets: &[craft_anything_engine::Toolset], cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
         let mut slot = self.build_model(entry)?;
         slot.max_turns = slot.max_turns.max(agent::BUILDER_MAX_TURNS);
         let host = Arc::new(EngineHost(self.engine.clone()));
-        ApiConversation::start_with(
-            host,
-            vec![slot],
-            LoopConfig { beginner, prices: self.config().prices.clone(), transcript, deep, lean_for_local, ..LoopConfig::default() },
-            toolsets.iter().copied().collect(),
-        )
+        ApiConversation::start_with(host, vec![slot], LoopConfig { prices: self.config().prices.clone(), ..cfg }, toolsets.iter().copied().collect())
     }
 
     /// Start a conversation with whichever backend fills `role` in the crew.

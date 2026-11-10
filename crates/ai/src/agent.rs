@@ -271,12 +271,16 @@ pub struct LoopConfig {
     /// A builder on a local model is offered the tools for building, not the whole Core set (see
     /// [`lean_for_local`]).
     pub lean_for_local: bool,
+    /// The tools picked for this message, for a model that takes only so many
+    /// ([`crate::tool_pick`]). Once set, the model is offered exactly these, from every toolset,
+    /// and no meta-tools; `None` inside offers the enabled toolsets as usual.
+    pub picked_tools: Option<crate::tool_pick::SharedSelection>,
 }
 
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false }
+        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, picked_tools: None }
     }
 }
 
@@ -336,6 +340,13 @@ impl AgentLoop {
     }
 
     fn tool_defs(&self) -> Vec<ToolDef> {
+        let picked = self.cfg.picked_tools.as_ref().and_then(|p| p.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        if let Some(picked) = picked {
+            // The pick names every tool offered: adding toolsets would only go over the limit.
+            let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+            let tools: Vec<ToolDef> = self.host.tools(&every).into_iter().filter(|t| picked.contains(&t.name)).collect();
+            return crate::anthropic::sorted(tools);
+        }
         let mut tools = self.host.tools(&self.enabled);
         if self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| s.local) {
             tools = lean_for_local(tools, self.host.as_ref());
@@ -826,6 +837,9 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    /// The set this loop offers from and the session that picks it, for a backend with
+    /// `pick_tools` on ([`crate::tool_pick`]); taken by whoever runs the build.
+    picking: Option<(crate::tool_pick::SharedSelection, crate::tool_pick::SessionB)>,
 }
 
 impl ApiConversation {
@@ -884,12 +898,24 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, picking: None })
     }
 
     /// It continues a conversation kept in its transcript file.
     pub fn resumed(&self) -> bool {
         self.resumed
+    }
+
+    /// Offer the tools in `picked` once a pick is made, picked by `session_b` (the set must be the
+    /// one this loop's [`LoopConfig::picked_tools`] holds).
+    pub fn set_tool_picking(&mut self, picked: crate::tool_pick::SharedSelection, session_b: crate::tool_pick::SessionB) {
+        self.picking = Some((picked, session_b));
+    }
+
+    /// The set and the picking session, when this backend picks its tools (see
+    /// [`ApiConversation::set_tool_picking`]).
+    pub fn take_tool_picking(&mut self) -> Option<(crate::tool_pick::SharedSelection, crate::tool_pick::SessionB)> {
+        self.picking.take()
     }
 
     fn submit(&mut self, text: Option<String>) {

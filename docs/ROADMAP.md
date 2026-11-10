@@ -765,10 +765,16 @@ Owner: open · Status: in progress
       of two updates based on the same revision
 - [ ] Refresh externally changed investigation/evidence records incrementally, avoiding repeated
       full reloads under the session lock while retaining mid-turn findings visibility
-- [ ] An agent whose model takes at most N tools (128 for GitHub Copilot) gets only the ones this
-      prompt needs: a backend option `tool_limit` has a second session read the conversation and
-      the latest prompt and pick up to N tools, which our MCP server and the API loop then list
-      — claimed: Claude, branch feature/r2.2-tool-picker
+- [x] An agent whose model takes at most N tools (128 for GitHub Copilot) gets only the ones this
+      prompt needs: `pick_tools` with `tool_limit` (default 128) has a second session read the
+      conversation and the latest prompt and pick up to N tools, which our MCP server
+      (`--tool-selection`) and the API loop then list; words of the message rank them when it
+      can't. Unit tests only — claimed: Claude, branch feature/r2.2-tool-picker
+- [ ] Run a Deep build live with `pick_tools` on Copilot (ACP keeps one MCP connection: does it
+      refresh its tools on `notifications/tools/list_changed`?) and with an API backend
+- [ ] Offer `pick_tools` and `tool_limit` in Settings → AI (today `config.toml` only)
+- [ ] Pick tools for chats too (`AiHub::start`, `SharedConversation`; Codex always lists every
+      tool), and for a coding agent over SSH (its tool server can't read the local selection file)
 - [x] Offer OpenCode locally and over SSH with its own visible chat models and supported thinking
       depths (Low, Medium, High, Xhigh, Max) in settings and headless clients. Choices are validated
       before saving; explicit choices are refused at execution until native MCP support is available.
