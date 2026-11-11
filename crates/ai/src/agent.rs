@@ -602,9 +602,9 @@ impl AgentLoop {
     fn plan_reminder(&mut self, uses: &[(String, String, Value)], now: Instant) -> Option<String> {
         let after = self.cfg.plan_nudge?;
         let checklist = |name: &str| crate::compact::CHECKLIST_TOOLS.contains(&name);
-        let updated = uses.iter().any(|(_, name, input)| {
-            checklist(name) || (name == tool_selection::CALL_TOOL && input.get("tool").and_then(Value::as_str).is_some_and(checklist))
-        });
+        let updated = uses
+            .iter()
+            .any(|(_, name, input)| checklist(name) || (name == tool_selection::CALL_TOOL && input.get("tool").and_then(Value::as_str).is_some_and(checklist)));
         let since = *self.plan_touched.get_or_insert(now);
         if updated {
             self.plan_touched = Some(now);
