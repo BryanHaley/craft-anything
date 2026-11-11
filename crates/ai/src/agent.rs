@@ -288,12 +288,25 @@ pub struct LoopConfig {
     /// ([`crate::tool_pick`]). Once set, the model is offered exactly these, from every toolset,
     /// and no meta-tools; `None` inside offers the enabled toolsets as usual.
     pub picked_tools: Option<crate::tool_pick::SharedSelection>,
+    /// Where the person's notes wait for a builder ([`crate::rebuild::notes`]): after each step's
+    /// tools ran, the loop claims what's there and gives it to the model with their results, so
+    /// a note reaches a long turn at its next step rather than after the whole turn.
+    pub notes: Option<std::path::PathBuf>,
 }
 
 impl Default for LoopConfig {
     /// Deep, so a conversation started without an explicit mode keeps the old, safe behavior.
     fn default() -> Self {
-        Self { beginner: false, prices: BTreeMap::new(), transcript: None, deep: true, context_tokens: 0, lean_for_local: false, picked_tools: None }
+        Self {
+            beginner: false,
+            prices: BTreeMap::new(),
+            transcript: None,
+            deep: true,
+            context_tokens: 0,
+            lean_for_local: false,
+            picked_tools: None,
+            notes: None,
+        }
     }
 }
 
@@ -502,7 +515,16 @@ impl AgentLoop {
                 }
                 StopReason::ToolUse if !uses.is_empty() => {
                     self.history.push(result.message);
-                    let results = self.run_tools(&uses);
+                    let mut results = self.run_tools(&uses);
+                    // Notes the person added meanwhile go in after the results: their next step
+                    // reads them (the run sees the claim and shows each note as read).
+                    if let Some(dir) = self.cfg.notes.as_deref() {
+                        let texts = crate::rebuild::notes::claim(dir);
+                        if let Some(text) = crate::rebuild::notes::told(&texts) {
+                            self.host.journal("notes_read", json!({"count": texts.len()}));
+                            results.push(Block::Text { text });
+                        }
+                    }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     self.save_transcript();
                     if self.failed_builds >= MAX_FAILED_BUILDS {
@@ -1527,6 +1549,42 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 50, .. })));
         // cost known for the priced model id
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
+    }
+
+    /// A note added during a long turn sat at "the builder reads it at its next step" for the whole
+    /// turn: only Claude Code's hook claimed notes, and our loop never looked. It now claims them
+    /// after a step's tools ran and sends them with the results; a note taken back isn't sent.
+    #[test]
+    fn a_note_added_during_a_turn_reaches_the_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = crate::rebuild::notes::notes_dir(dir.path());
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let look = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let script = Scripted {
+            turns: VecDeque::from([look("a"), look("b"), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
+            seen: seen.clone(),
+        };
+        let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        crate::rebuild::notes::hand_over(&notes, 1, "make the header blue").unwrap();
+        crate::rebuild::notes::hand_over(&notes, 2, "never mind").unwrap();
+        assert!(crate::rebuild::notes::take_back(&notes, 2));
+        let cfg = LoopConfig { notes: Some(notes.clone()), ..LoopConfig::default() };
+        let mut c = ApiConversation::start(host.clone(), vec![slot], cfg).unwrap();
+        c.send("Build it.");
+        drain_until_done(&mut c, |e, _| assert!(!matches!(e, AgentEvent::Error { .. }), "{e:?}"));
+        let seen = seen.lock().unwrap();
+        let after_first = seen[1].last().unwrap();
+        assert!(matches!(&after_first.blocks[0], Block::ToolResult { tool_use_id, .. } if tool_use_id == "a"), "the result comes first");
+        let told = after_first.text();
+        assert!(told.contains("- make the header blue") && !told.contains("never mind"), "{told}");
+        assert!(crate::rebuild::notes::was_read(&notes, 1), "the run sees it was read and shows it in the feed");
+        assert!(!seen[2].last().unwrap().text().contains("header"), "told once");
+        assert!(host.journal.lock().unwrap().iter().any(|(k, v)| k == "notes_read" && v["count"] == 1));
+        // The OpenAI-compatible wire: the tool's result, then the note as the person's message.
+        let wire = crate::openai::messages_json(after_first, false);
+        assert_eq!(wire.len(), 2, "{wire:?}");
+        assert!(wire[0]["role"] == "tool" && wire[1]["role"] == "user", "{wire:?}");
     }
 
     /// A [`Scripted`] model that also records the tools each request offers.

@@ -780,6 +780,11 @@ builder loop saved the reset only after a successful turn. A failed or cancelled
 removed the note, so reopening kept the old unchanged-turn count. Persist deferred request state
 on terminal errors too, outside provider retries; keep the original outcome if that save also fails.
 
+**A promise made for one agent, shown for all.** The prompt box said every note is read "at its
+next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
+runs for hours, left the note waiting while it took step after step. When the UI promises timing,
+check every agent kind that can be behind it, and either deliver it there or say what happens.
+
 **Context added to the message but not the note.** "Just ask" answers were prepended to the
 builder's next message, but a note can reach a builder through its tool hook before any message,
 so the note carried the request without what it referred to. Put shared context where every path

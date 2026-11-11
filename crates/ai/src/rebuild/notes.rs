@@ -65,16 +65,22 @@ pub fn claim(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// What the hook prints for the agent: the notes as context for its next step, or nothing.
-pub fn hook_output(texts: &[String]) -> Option<String> {
+/// The notes as the model reads them at its next step, or nothing when none waited. Our own loop
+/// adds this after a step's tool results; Claude Code gets it through the hook.
+pub fn told(texts: &[String]) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
     let list = texts.iter().map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n");
     // Stated as facts: the agent reads it as context, not as an order from the tool.
-    let context = format!(
+    Some(format!(
         "The person added this while you were working:\n{list}\nIt applies to the work from here on, and your reply can say how you took it into account."
-    );
+    ))
+}
+
+/// What the hook prints for the agent: the notes as context for its next step, or nothing.
+pub fn hook_output(texts: &[String]) -> Option<String> {
+    let context = told(texts)?;
     Some(serde_json::json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}).to_string())
 }
 

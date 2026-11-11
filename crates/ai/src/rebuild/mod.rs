@@ -283,7 +283,8 @@ impl RebuildRun {
                 if !continuing && !ws.capture_dir().exists() {
                     crate::context::forget(&ws.transcript_path());
                 }
-                Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep)?)
+                let notes = notes::notes_dir(&ws.inbox_dir());
+                Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes))?)
             }
         };
         // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh

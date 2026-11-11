@@ -999,13 +999,21 @@ impl AiHub {
     /// every toolset is enabled, so it can look inside the original with all of them.
     /// `transcript`: where the conversation is kept, and resumed from when it's there in this
     /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102).
-    pub fn start_builder(&self, entry: &BackendEntry, beginner: bool, transcript: Option<PathBuf>, deep: bool) -> Result<ApiConversation, ToolError> {
+    /// session (#1102). `notes`: where the person's notes wait (`rebuild::notes::notes_dir`),
+    /// read at each next step.
+    pub fn start_builder(
+        &self,
+        entry: &BackendEntry,
+        beginner: bool,
+        transcript: Option<PathBuf>,
+        deep: bool,
+        notes: Option<PathBuf>,
+    ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
         // With `pick_tools` on, the run picks the tools for each message (`tool_pick`).
         let picked = tool_pick::limit_for(&entry.options).map(|_| tool_pick::SharedSelection::default());
-        let cfg = LoopConfig { beginner, transcript, deep, lean_for_local: true, picked_tools: picked.clone(), ..LoopConfig::default() };
+        let cfg = LoopConfig { beginner, transcript, deep, lean_for_local: true, picked_tools: picked.clone(), notes, ..LoopConfig::default() };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;
         if let Some(picked) = picked {
             conv.set_tool_picking(picked, tool_pick::api_session_b(self.share(), entry.clone()));
