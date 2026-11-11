@@ -252,6 +252,8 @@ pub struct ModelSlot {
     pub max_turns: u32,
     /// The backend's conversation budget; zero uses the local/cloud default.
     pub context_tokens: u64,
+    /// Compact the conversation in chunks when it outgrows the budget (`auto_compact`).
+    pub compact: Option<crate::compact::Compaction>,
 }
 
 /// Settings for one conversation.
@@ -565,8 +567,10 @@ impl AgentLoop {
 
     /// Make room when the conversation has outgrown its budget: trim old tool results first; when
     /// that isn't enough, replace the oldest part with a summary the model writes. Return the
-    /// successful summary call's usage so the message and build account for it too.
-    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Option<(Usage, Option<f64>)> {
+    /// successful summary call's usage so the message and build account for it too. With
+    /// `auto_compact`, the oldest part is compacted instead ([`crate::compact`]); when that can't
+    /// reach its target, the error ends the turn rather than a request the server would refuse.
+    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
         let budget = self.context_budget();
         let estimate = context::estimate_tokens(&self.history).max(1);
         // Without a reported count (a local server often sends none), the system prompt and tool
@@ -579,7 +583,16 @@ impl AgentLoop {
             Some(overhead) => estimate.saturating_add(overhead),
         };
         if size <= budget {
-            return None;
+            return Ok(None);
+        }
+        if let Some(cfg) = self.chain.get(self.current).and_then(|slot| slot.compact) {
+            // The system prompt and the tools can't be compacted: when they are what's over, a
+            // conversation already within a quarter has nothing to give, and compacting it on
+            // every step would only lose it.
+            if estimate <= budget / crate::compact::TARGET_DIVISOR {
+                return Ok(None);
+            }
+            return self.compact(cfg, budget, size);
         }
         // Use the same approximate scale to judge the trimmed history before the next turn.
         let scale = size as f64 / estimate as f64;
@@ -593,9 +606,9 @@ impl AgentLoop {
         self.host.journal("context", json!({"action": "trim", "blocks": trimmed, "tokens_before": size, "tokens_after": after, "budget": budget}));
         // floor(3 * budget / 4), without overflowing for a large configured budget.
         if trimmed > 0 && after <= budget - budget.div_ceil(4) {
-            return None;
+            return Ok(None);
         }
-        let cut = context::cut_point(&self.history)?;
+        let Some(cut) = context::cut_point(&self.history) else { return Ok(None) };
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
         let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS };
@@ -635,7 +648,93 @@ impl AgentLoop {
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
         self.save_transcript();
-        accounted
+        Ok(accounted)
+    }
+
+    /// Compact the conversation to a quarter of `budget` with requests to this backend, none of
+    /// which carry tools or the conversation besides the part being read. Returns their usage.
+    fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
+        let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
+        let local = self.chain.get(self.current).is_some_and(|s| s.local);
+        self.emit(AgentEvent::Status { text: format!("The conversation is about {size} tokens, over its {budget}-token limit; compacting it…") });
+        let mut total = Usage::default();
+        let mut total_cost = Some(0.0);
+        let history = self.history.clone();
+        let events = self.events.clone();
+        let stop = self.stop.clone();
+        let result = {
+            let current = self.current;
+            let chain = &mut self.chain;
+            let meter = &mut self.meter;
+            let host = &self.host;
+            let prices = &self.cfg.prices;
+            let mut ask = |a: crate::compact::Ask<'_>| -> Result<String, ToolError> {
+                let messages = [Msg::user_text(a.prompt)];
+                let req = TurnRequest { system: a.system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: a.max_tokens };
+                let slot = chain.get_mut(current).ok_or_else(|| ToolError::internal("No backend is left to compact with."))?;
+                let r = slot.model.turn(&req, &mut |_| {}, &stop)?;
+                let cost = price::cost(&r.model, &r.usage, prices, local);
+                meter.add(r.usage, cost);
+                total.add(r.usage);
+                total_cost = match (total_cost, cost) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+                host.journal(
+                    "model_turn",
+                    json!({
+                        "backend": slot.name, "model": r.model, "input_tokens": r.usage.input_tokens,
+                        "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
+                        "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
+                        "effort": Effort::Low.as_str(), "purpose": "compaction",
+                    }),
+                );
+                Ok(r.message.text())
+            };
+            let mut progress = |p: crate::compact::Progress| {
+                let text = if p.pass == 1 {
+                    format!("Compacting the conversation: part {} of {}…", p.index, p.count)
+                } else {
+                    "The notes are still over a quarter of the limit; shortening them…".to_string()
+                };
+                let _ = events.send(AgentEvent::Status { text });
+            };
+            crate::compact::compact(&history, cfg, budget, &mut ask, &mut progress)
+        };
+        match result {
+            Ok(done) => {
+                self.host.journal(
+                    "context",
+                    json!({"action": "compaction", "tokens_before": done.before, "tokens_after": done.after, "budget": budget,
+                           "chunks": done.chunks, "passes": done.passes, "messages_before": history.len(), "messages_after": done.history.len()}),
+                );
+                self.emit(AgentEvent::Status {
+                    text: format!("Compacted the conversation from about {} to {} tokens ({} parts read).", done.before, done.after, done.chunks),
+                });
+                self.history = done.history;
+                self.last_input = 0;
+                self.last_history_estimate = 0;
+                self.save_transcript();
+                Ok(Some((total, total_cost)))
+            }
+            Err(crate::compact::CompactError::Model(e)) if e.code == ErrorCode::Cancelled => Err(e),
+            Err(e) => {
+                let e = e.to_tool_error(&name, budget);
+                self.host.journal("error", json!({"kind": "compaction", "message": e.message}));
+                Err(e)
+            }
+        }
+    }
+
+    /// Making room failed (or was stopped): end the turn, saying why.
+    fn room_failed(&mut self, e: ToolError) -> Option<crate::model::TurnResult> {
+        if e.code == ErrorCode::Cancelled {
+            self.emit(AgentEvent::Status { text: "Stopped.".into() });
+            return None;
+        }
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(TurnFailure::from_api(&e));
+        self.emit(AgentEvent::Error { message: e.message, remediation: e.remediation, log: None });
+        None
     }
 
     /// One model call, falling back along the chain when a backend fails before producing output.
@@ -658,12 +757,16 @@ impl AgentLoop {
                 .map(|&limit| crate::tool_pick::trim_to(offered.to_vec(), &self.request_text(), limit));
             let tools = limited.as_deref().unwrap_or(offered);
             // A fallback can have a smaller window than the backend that just failed.
-            if let Some((usage, cost)) = self.fit_context(system, tools) {
-                msg_usage.add(usage);
-                *msg_cost = match (*msg_cost, cost) {
-                    (Some(a), Some(b)) => Some(a + b),
-                    _ => None,
-                };
+            match self.fit_context(system, tools) {
+                Ok(Some((usage, cost))) => {
+                    msg_usage.add(usage);
+                    *msg_cost = match (*msg_cost, cost) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        _ => None,
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => return self.room_failed(e),
             }
             let events = self.events.clone();
             let mut produced = false;
@@ -716,12 +819,16 @@ impl AgentLoop {
                         let before = context::estimate_tokens(&self.history);
                         self.last_history_estimate = before;
                         self.emit(AgentEvent::Status { text: format!("{name} has room for {window} tokens; making room…") });
-                        if let Some((usage, cost)) = self.fit_context(system, tools) {
-                            msg_usage.add(usage);
-                            *msg_cost = match (*msg_cost, cost) {
-                                (Some(a), Some(b)) => Some(a + b),
-                                _ => None,
-                            };
+                        match self.fit_context(system, tools) {
+                            Ok(Some((usage, cost))) => {
+                                msg_usage.add(usage);
+                                *msg_cost = match (*msg_cost, cost) {
+                                    (Some(a), Some(b)) => Some(a + b),
+                                    _ => None,
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(e) => return self.room_failed(e),
                         }
                         // The same request would be refused the same way: ask again only when room was made.
                         if context::estimate_tokens(&self.history) < before {
@@ -1151,7 +1258,7 @@ pub(crate) mod tests {
         let host: Arc<dyn ToolHost> = Arc::new(EngineHost(engine));
         let offered = Arc::new(Mutex::new(Vec::new()));
         let model = TakesAtMost { limit: 12, offered: offered.clone() };
-        let slot = ModelSlot { name: "GMK".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0 };
+        let slot = ModelSlot { name: "GMK".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None };
         let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig { deep: true, ..Default::default() }).unwrap();
         conversation.send("capture the web page and write the files");
         let events = drain_until_done(&mut conversation, |event, _| assert!(!matches!(event, AgentEvent::Error { .. }), "{event:?}"));
@@ -1294,7 +1401,7 @@ pub(crate) mod tests {
             ]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0 };
+        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
         let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
         c.send("How does it work?");
         assert!(c.is_busy());
@@ -1341,7 +1448,7 @@ pub(crate) mod tests {
         let run = |turns: Vec<Result<TurnResult, ToolError>>| {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
-            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 400, context_tokens: 0 };
+            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 400, context_tokens: 0, compact: None };
             let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
             c.send("build it");
             drain_until_done(&mut c, |_, _| {})
@@ -1385,7 +1492,7 @@ pub(crate) mod tests {
             turns: VecDeque::from([look("a"), look("b"), Ok(summary), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0 };
+        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
         // Ordinary turns report 10 input tokens, over this budget, so room is made before the third.
         let cfg = || LoopConfig {
             transcript: Some(path.clone()),
@@ -1429,7 +1536,7 @@ pub(crate) mod tests {
         // A new conversation with the same file continues it.
         let seen2 = Arc::new(Mutex::new(Vec::new()));
         let script = Scripted { turns: VecDeque::from([turn(vec![Block::Text { text: "blue now".into() }], StopReason::EndTurn)]), seen: seen2.clone() };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0 };
+        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig { transcript: Some(path.clone()), deep: true, ..LoopConfig::default() }).unwrap();
         assert!(c.resumed());
         c.send("Make it blue");
@@ -1456,7 +1563,7 @@ pub(crate) mod tests {
                 turns: VecDeque::from([look("a"), look("b"), summary, turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
                 seen: seen.clone(),
             };
-            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local, effort: None, max_turns: 10, context_tokens: 0 };
+            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local, effort: None, max_turns: 10, context_tokens: 0, compact: None };
             let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { context_tokens: 5, ..LoopConfig::default() }).unwrap();
             c.send("Build it");
             let events = drain_until_done(&mut c, |_, _| {});
@@ -1496,7 +1603,7 @@ pub(crate) mod tests {
         let mut first = turn(vec![Block::ToolUse { id: "new".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse).unwrap();
         first.usage.input_tokens = budget + 1;
         let script = Scripted { turns: VecDeque::from([Ok(first), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]), seen: seen.clone() };
-        let slot = ModelSlot { name: "Large".into(), model: Box::new(script), local: false, effort: None, max_turns: 5, context_tokens: budget };
+        let slot = ModelSlot { name: "Large".into(), model: Box::new(script), local: false, effort: None, max_turns: 5, context_tokens: budget, compact: None };
         let mut conversation =
             ApiConversation::start(host.clone(), vec![slot], LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
         assert!(conversation.resumed());
@@ -1512,6 +1619,94 @@ pub(crate) mod tests {
         assert!(journal.iter().any(|(kind, entry)| kind == "context" && entry["budget"] == budget && entry["blocks"] == 1));
     }
 
+    /// A loop over these messages with `compact` on its one backend, which answers with `answers`.
+    fn compacting_loop(history: Vec<Msg>, budget: u64, keep: usize, answers: Vec<&str>) -> (AgentLoop, std::sync::mpsc::Receiver<AgentEvent>, Arc<FakeHost>) {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let turns = answers.into_iter().map(|a| turn(vec![Block::Text { text: a.into() }], StopReason::EndTurn)).collect();
+        let script = Scripted { turns, seen: Arc::new(Mutex::new(Vec::new())) };
+        let compact = Some(crate::compact::Compaction { chunk_tokens: 100_000, keep });
+        let (events, received) = std::sync::mpsc::channel();
+        let agent = AgentLoop {
+            host: host.clone(),
+            chain: vec![ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 5, context_tokens: budget, compact }],
+            current: 0,
+            history,
+            system: None,
+            enabled: BTreeSet::from([Toolset::Core]),
+            cfg: LoopConfig::default(),
+            events,
+            waiters: Arc::default(),
+            stop: Stop::default(),
+            cancel: Arc::new(Mutex::new(CancelToken::default())),
+            meter: Meter::default(),
+            last_input: 0,
+            last_history_estimate: 0,
+            failure: Arc::default(),
+            failed_builds: 0,
+            server_windows: BTreeMap::new(),
+            tool_limits: BTreeMap::new(),
+        };
+        (agent, received, host)
+    }
+
+    /// A build's conversation: a request, then `steps` file reads with long results.
+    fn long_build(steps: usize) -> Vec<Msg> {
+        let mut history = vec![Msg::user_text("Build a notes app")];
+        for i in 0..steps {
+            let id = format!("r{i}");
+            let path = format!("app/src/part{i}.rs");
+            history.push(Msg {
+                role: Speaker::Assistant,
+                blocks: vec![Block::ToolUse { id: id.clone(), name: "build_file_read".into(), input: json!({"path": path}) }],
+            });
+            history.push(Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id, content: "x".repeat(4000), is_error: false }] });
+        }
+        history
+    }
+
+    /// `auto_compact` on a backend: past its limit, the oldest part becomes notes, and the
+    /// conversation ends at a quarter of the limit, its usage counted for the message.
+    #[test]
+    fn auto_compaction_replaces_the_middle_with_notes_under_a_quarter_of_the_limit() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, events, host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app. Read app/src/part0.rs to app/src/part28.rs."]);
+        let used = agent.fit_context("A system prompt.", &[]).unwrap();
+        assert!(used.is_some(), "the compaction request's usage is counted");
+        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        assert_eq!(agent.history[0].text(), "Build a notes app", "the request stays word for word");
+        assert!(agent.history.iter().any(|m| m.text().contains("app/src/part28.rs")), "the notes replace the middle");
+        let statuses: Vec<String> = events.try_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
+        assert!(statuses.iter().any(|s| s.starts_with("Compacting the conversation: part 1 of 1")), "{statuses:?}");
+        assert!(statuses.iter().any(|s| s.starts_with("Compacted the conversation")), "{statuses:?}");
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
+    }
+
+    /// Keeping too much word for word can't reach a quarter: the turn ends with what to change,
+    /// and no request is sent.
+    #[test]
+    fn auto_compaction_that_cannot_reach_a_quarter_says_to_lower_compact_keep() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 20, vec![]);
+        let err = agent.fit_context("A system prompt.", &[]).unwrap_err();
+        assert!(err.message.contains("compact_keep = 20"), "{}", err.message);
+        assert!(err.remediation.unwrap_or_default().contains("Lower compact_keep for GMK"));
+    }
+
+    /// Over the limit because of the system prompt and the tools, not the conversation: there's
+    /// nothing to compact, so nothing is asked and the conversation stays.
+    #[test]
+    fn auto_compaction_leaves_a_short_conversation_alone_when_the_tools_are_what_is_large() {
+        let history = long_build(2);
+        let budget = context::estimate_tokens(&history) * 4 + 10;
+        let (mut agent, _events, _host) = compacting_loop(history.clone(), budget, 1, vec![]);
+        let tools = [ToolDef { name: "big".into(), description: "x".repeat(usize::try_from(budget).unwrap() * 8), schema: json!({"type": "object"}) }];
+        assert!(agent.fit_context("A system prompt.", &tools).unwrap().is_none());
+        assert_eq!(agent.history, history);
+    }
+
     /// #731: a local server that reports no usage left the system prompt and tool schemas out of the
     /// count, so a conversation past its budget was never trimmed. They are counted from their text
     /// now; with nothing large in them, nothing is trimmed.
@@ -1522,7 +1717,15 @@ pub(crate) mod tests {
         let (events, _) = std::sync::mpsc::channel();
         let mut agent = AgentLoop {
             host: host.clone(),
-            chain: vec![ModelSlot { name: "Local".into(), model: Box::new(script), local: true, effort: None, max_turns: 5, context_tokens: 1000 }],
+            chain: vec![ModelSlot {
+                name: "Local".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 1000,
+                compact: None,
+            }],
             current: 0,
             history: vec![Msg::user_text("Build it")],
             system: None,
@@ -1551,10 +1754,10 @@ pub(crate) mod tests {
         assert_eq!(agent.context_budget(), context::LOCAL_CONTEXT_TOKENS);
         agent.chain[0].context_tokens = 1000;
 
-        assert!(agent.fit_context("A short system prompt.", &[]).is_none());
+        assert!(agent.fit_context("A short system prompt.", &[]).unwrap().is_none());
         assert!(host.journal.lock().unwrap().is_empty(), "a small prompt is not judged");
 
-        agent.fit_context(&"s".repeat(4000), &tools);
+        agent.fit_context(&"s".repeat(4000), &tools).unwrap();
         let journal = host.journal.lock().unwrap();
         let (kind, entry) = journal.first().expect("the oversized prompt is judged");
         assert_eq!(kind, "context");
@@ -1588,6 +1791,7 @@ pub(crate) mod tests {
                 effort: None,
                 max_turns: 5,
                 context_tokens: backend_budget,
+                compact: None,
             };
             let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig { context_tokens: override_budget, ..Default::default() }).unwrap();
             conversation.send("Build it");
@@ -1620,8 +1824,8 @@ pub(crate) mod tests {
             seen: seen.clone(),
         };
         let chain = vec![
-            ModelSlot { name: "Large".into(), model: Box::new(first), local: false, effort: None, max_turns: 5, context_tokens: 100 },
-            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: 5 },
+            ModelSlot { name: "Large".into(), model: Box::new(first), local: false, effort: None, max_turns: 5, context_tokens: 100, compact: None },
+            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: 5, compact: None },
         ];
         let mut conversation = ApiConversation::start(host.clone(), chain, LoopConfig::default()).unwrap();
         conversation.send("Build it");
@@ -1670,8 +1874,8 @@ pub(crate) mod tests {
         let fallback_seen = Arc::new(Mutex::new(Vec::new()));
         let fallback = Scripted { turns: VecDeque::from([answer("done"), answer("next done")]), seen: fallback_seen.clone() };
         let chain = vec![
-            ModelSlot { name: "Large".into(), model: Box::new(primary), local: false, effort: None, max_turns: 5, context_tokens: 30_000 },
-            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: budget },
+            ModelSlot { name: "Large".into(), model: Box::new(primary), local: false, effort: None, max_turns: 5, context_tokens: 30_000, compact: None },
+            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: budget, compact: None },
         ];
         let mut conversation =
             ApiConversation::start(host.clone(), chain, LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
@@ -1742,7 +1946,15 @@ pub(crate) mod tests {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let seen = Arc::new(Mutex::new(Vec::new()));
             let model = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
-            let chain = vec![ModelSlot { name: "Ollama (local)".into(), model: Box::new(model), local: true, effort: None, max_turns: 5, context_tokens: 0 }];
+            let chain = vec![ModelSlot {
+                name: "Ollama (local)".into(),
+                model: Box::new(model),
+                local: true,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 0,
+                compact: None,
+            }];
             let mut conversation =
                 ApiConversation::start(host.clone(), chain, LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
             conversation.send("continue");
@@ -1808,8 +2020,15 @@ pub(crate) mod tests {
         let refused = |message: &str| Err(crate::http::status_error("Server", 400, &json!({"error": {"message": message}}).to_string()));
         let window_only = "This model's maximum context length is 2048 tokens.";
         let answer = || turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
-        let slot =
-            |name: &str, model: Scripted| ModelSlot { name: name.into(), model: Box::new(model), local: true, effort: None, max_turns: 5, context_tokens: 0 };
+        let slot = |name: &str, model: Scripted| ModelSlot {
+            name: name.into(),
+            model: Box::new(model),
+            local: true,
+            effort: None,
+            max_turns: 5,
+            context_tokens: 0,
+            compact: None,
+        };
 
         // No count of the refused request: it was larger than the window, so room is made all the same.
         let dir = tempfile::tempdir().unwrap();
@@ -1857,8 +2076,8 @@ pub(crate) mod tests {
             seen: Arc::default(),
         };
         let chain = vec![
-            ModelSlot { name: "A".into(), model: Box::new(failing), local: false, effort: None, max_turns: 5, context_tokens: 0 },
-            ModelSlot { name: "B".into(), model: Box::new(refusing), local: true, effort: None, max_turns: 5, context_tokens: 0 },
+            ModelSlot { name: "A".into(), model: Box::new(failing), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None },
+            ModelSlot { name: "B".into(), model: Box::new(refusing), local: true, effort: None, max_turns: 5, context_tokens: 0, compact: None },
         ];
         let mut c = ApiConversation::start(host, chain, LoopConfig::default()).unwrap();
         c.send("q");

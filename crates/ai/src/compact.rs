@@ -1,0 +1,461 @@
+//! Auto-compaction (`auto_compact` on a backend): when a conversation grows past its limit
+//! (`context_tokens`, or the window its server reported), separate requests to the same backend,
+//! with no tools and none of the conversation besides the part they're given, read the oldest part
+//! in chunks of `compact_chunk_tokens`, each overlapping the one before, and keep running notes of
+//! what the work needs: the goal, the person's requests, decisions, what's done and left, and the
+//! exact path, URL or id of everything, so the agent can look it up again. The notes replace that
+//! part.
+//!
+//! The first `compact_keep` messages from the person and from the agent, and the last as many of
+//! each, stay word for word. The result must fit in a quarter of the limit; when one pass leaves
+//! it larger, a second pass shortens the notes, and when the messages kept word for word are
+//! already a quarter or more, compaction refuses and says to lower `compact_keep`.
+//!
+//! Every result keeps the shape providers require: the first message is the person's, each tool
+//! call keeps its result, and two messages from the same side are joined.
+
+use crate::config::BackendOptions;
+use crate::context::estimate_tokens;
+use crate::model::{Block, Msg, Speaker};
+use craft_anything_evidence::ToolError;
+
+/// Tokens of conversation each compaction request reads, unless set.
+pub const DEFAULT_CHUNK_TOKENS: u64 = 16_000;
+/// Messages from each side kept word for word at each end, unless set.
+pub const DEFAULT_KEEP: usize = 2;
+/// The smallest chunk: smaller ones would spend most of each request on the notes.
+const MIN_CHUNK_TOKENS: u64 = 1_000;
+/// A compacted conversation must fit in this fraction of the limit (one quarter).
+pub const TARGET_DIVISOR: u64 = 4;
+/// Each chunk starts with this fraction of the one before (a tenth), so nothing at a boundary is
+/// read without what led up to it.
+const OVERLAP_DIVISOR: usize = 10;
+/// Characters of a tool call's input shown to the summariser: enough for its paths and options;
+/// a file's whole new content is on disk, under the path that's kept.
+const MAX_INPUT_CHARS: usize = 2_000;
+/// Characters of one text inside a tool call's input (a file's new content, say).
+const MAX_INPUT_TEXT: usize = 300;
+/// How deep a tool call's input is shortened; deeper values are shown as they are, then cut.
+const MAX_INPUT_DEPTH: usize = 8;
+/// Characters of the person's kept requests shown with each compaction request.
+const MAX_ASKED_CHARS: usize = 8_000;
+/// Characters of one tool result shown to the summariser.
+const MAX_RESULT_CHARS: usize = 8_000;
+/// The fewest tokens the notes may take; below this they can't hold the work.
+const MIN_NOTES_TOKENS: u64 = 200;
+/// Every message that replaced earlier ones starts with this (and older summaries did too).
+const NOTES_PREFIX: &str = "(Earlier messages were ";
+const NOTES_OPEN: &str = "<<<notes>>>";
+const NOTES_CLOSE: &str = "<<<end of notes>>>";
+const PROMPT_OPEN: &str = "<<<request>>>";
+const PROMPT_CLOSE: &str = "<<<end of request>>>";
+
+/// A backend's compaction settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compaction {
+    pub chunk_tokens: u64,
+    pub keep: usize,
+}
+
+impl Compaction {
+    /// The settings when `auto_compact` is on.
+    pub fn from_options(o: &BackendOptions) -> Option<Compaction> {
+        (o.auto_compact == Some(true)).then(|| Compaction {
+            chunk_tokens: o.compact_chunk_tokens.filter(|n| *n > 0).map_or(DEFAULT_CHUNK_TOKENS, u64::from).max(MIN_CHUNK_TOKENS),
+            keep: o.compact_keep.map_or(DEFAULT_KEEP, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        })
+    }
+}
+
+/// Why a conversation couldn't be compacted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompactError {
+    /// The messages kept word for word take `kept` tokens, at least the `target`.
+    Preserved { kept: u64, target: u64, keep: usize },
+    /// Two passes left `size` tokens, more than the `target`.
+    StillTooLarge { size: u64, target: u64 },
+    /// A request failed or answered nothing.
+    Model(ToolError),
+}
+
+impl CompactError {
+    /// The error the person sees, naming `backend`'s settings.
+    pub fn to_tool_error(&self, backend: &str, limit: u64) -> ToolError {
+        match self {
+            CompactError::Preserved { kept, target, keep } => ToolError::invalid(format!(
+                "The conversation can't be compacted to a quarter of its {limit}-token limit ({target} tokens): the messages kept word for word (compact_keep = {keep}) already take about {kept}."
+            ))
+            .with_remediation(format!("Lower compact_keep for {backend} in config.toml, or set it to 0, then try again.")),
+            CompactError::StillTooLarge { size, target } => ToolError::invalid(format!(
+                "Compacting twice left the conversation at about {size} tokens, more than a quarter of its {limit}-token limit ({target})."
+            ))
+            .with_remediation(format!("Raise context_tokens for {backend} in config.toml if its server has room, or lower compact_keep.")),
+            CompactError::Model(e) => ToolError::internal(format!("Couldn't compact the conversation: {}", e.message))
+                .with_remediation(e.remediation.clone().unwrap_or_else(|| "Try again; if it keeps failing, turn auto_compact off for this backend.".into())),
+        }
+    }
+}
+
+/// A compacted conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compacted {
+    pub history: Vec<Msg>,
+    /// Estimated tokens before and after.
+    pub before: u64,
+    pub after: u64,
+    pub passes: usize,
+    pub chunks: usize,
+}
+
+/// What a compaction request asks: the instructions, the text, and the most it may answer.
+pub struct Ask<'a> {
+    pub system: &'a str,
+    pub prompt: &'a str,
+    pub max_tokens: u32,
+}
+
+/// Where compaction is: pass 1 or 2, chunk `index` (from 1) of `count`.
+pub struct Progress {
+    pub pass: usize,
+    pub index: usize,
+    pub count: usize,
+}
+
+/// Compact `history` to a quarter of `limit` tokens, asking a model through `ask`.
+pub fn compact(
+    history: &[Msg],
+    cfg: Compaction,
+    limit: u64,
+    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Compacted, CompactError> {
+    let before = estimate_tokens(history);
+    let target = limit / TARGET_DIVISOR;
+    let (clean, earlier) = take_notes(history);
+    let plan = plan(&clean, cfg.keep).ok_or(CompactError::Preserved { kept: estimate_tokens(&clean), target, keep: cfg.keep })?;
+    let (head, rest) = clean.split_at(plan.head);
+    let (middle, tail) = rest.split_at(plan.tail - plan.head);
+    // The person's first and last requests stay word for word: those in the head and the tail
+    // already do; the rest come from the part being replaced (and from the notes that replaced
+    // earlier parts), in order.
+    let in_head = head.iter().filter(|m| is_prompt(m)).count();
+    let in_tail = tail.iter().filter(|m| is_prompt(m)).count();
+    let mut requests = earlier.requests.clone();
+    requests.extend(middle.iter().filter(|m| is_prompt(m)).map(Msg::text));
+    let first = cfg.keep.saturating_sub(in_head).min(requests.len());
+    let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
+    let kept_requests: Vec<String> = requests.iter().take(first).chain(requests.iter().skip(last_from)).cloned().collect();
+    let kept = estimate_tokens(head)
+        .saturating_add(estimate_tokens(tail))
+        .saturating_add(text_tokens(&notes_text("", &kept_requests)))
+        .saturating_add(MIN_NOTES_TOKENS);
+    if kept >= target {
+        return Err(CompactError::Preserved { kept, target, keep: cfg.keep });
+    }
+    let notes_tokens = (target - kept).saturating_add(MIN_NOTES_TOKENS).min(cfg.chunk_tokens / 4).max(MIN_NOTES_TOKENS);
+    let text: String = middle.iter().map(render).collect();
+    let chunk_chars = usize::try_from(cfg.chunk_tokens.saturating_mul(4)).unwrap_or(usize::MAX);
+    let parts = chunks(&text, chunk_chars);
+    // What the person asked stays in the conversation, so the notes needn't repeat it, but each
+    // request sees it: without it a live run's notes said the requirements were unknown.
+    let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(kept_requests.iter().cloned()).collect();
+    let asked = cut(&asked.join("\n\n"), MAX_ASKED_CHARS);
+    let mut notes = earlier.notes;
+    for (i, part) in parts.iter().enumerate() {
+        progress(Progress { pass: 1, index: i + 1, count: parts.len() });
+        let prompt = chunk_prompt(&asked, &notes, i + 1, parts.len(), part);
+        notes = answer(ask, &system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
+    }
+    let mut out = rebuilt(head, &notes, &kept_requests, tail);
+    let mut passes = 1;
+    if estimate_tokens(&out) > target {
+        // A second pass: the notes alone, shortened to what's left after the kept messages.
+        let room = (target - kept).saturating_add(MIN_NOTES_TOKENS);
+        progress(Progress { pass: 2, index: 1, count: 1 });
+        let prompt = format!(
+            "These are the working notes of a long conversation, and they're too long. Rewrite them in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
+            words(room),
+            notes.trim()
+        );
+        notes = answer(ask, &system_prompt(words(room)), &prompt, room)?;
+        out = rebuilt(head, &notes, &kept_requests, tail);
+        passes = 2;
+    }
+    let after = estimate_tokens(&out);
+    if after > target {
+        return Err(CompactError::StillTooLarge { size: after, target });
+    }
+    Ok(Compacted { history: out, before, after, passes, chunks: parts.len() })
+}
+
+/// One request's answer, refused when empty.
+fn answer(ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>, system: &str, prompt: &str, notes_tokens: u64) -> Result<String, CompactError> {
+    // Room for the notes, and for a model that thinks before it writes.
+    let max_tokens = u32::try_from(notes_tokens.saturating_mul(2).max(4_096)).unwrap_or(u32::MAX);
+    let notes = ask(Ask { system, prompt, max_tokens }).map_err(CompactError::Model)?;
+    let notes = strip_markers(&notes);
+    if notes.trim().is_empty() {
+        return Err(CompactError::Model(ToolError::internal("The model answered a compaction request with no notes.")));
+    }
+    Ok(notes)
+}
+
+/// About `tokens` tokens in words (three words to four tokens).
+fn words(tokens: u64) -> u64 {
+    tokens.saturating_mul(3) / 4
+}
+
+fn text_tokens(text: &str) -> u64 {
+    u64::try_from(text.len()).unwrap_or(u64::MAX) / 4
+}
+
+/// What the summariser is told.
+fn system_prompt(words: u64) -> String {
+    format!(
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools."
+    )
+}
+
+fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str) -> String {
+    let notes = if notes.trim().is_empty() { "(none yet)" } else { notes.trim() };
+    let asked = if asked.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "What the person asked, which stays in the conversation word for word (for context; the notes needn't repeat it):\n<<<asked>>>\n{}\n<<<end of asked>>>\n\n",
+            asked.trim()
+        )
+    };
+    format!(
+        "{asked}Notes so far:\n{NOTES_OPEN}\n{notes}\n{NOTES_CLOSE}\n\nPart {index} of {count} of the conversation (its first lines may repeat the end of the part before):\n<<<part>>>\n{part}\n<<<end of part>>>\n\nAnswer with the complete updated notes."
+    )
+}
+
+/// The model's notes without the markers it may have copied.
+fn strip_markers(notes: &str) -> String {
+    notes.replace(NOTES_OPEN, "").replace(NOTES_CLOSE, "").trim().to_string()
+}
+
+/// Which messages stay as they are: `..head` and `tail..`; those between are replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub head: usize,
+    pub tail: usize,
+}
+
+/// A message with the person's words. Their words after tool results join that message (two
+/// messages from one side aren't allowed), so results may come with them; its words are
+/// [`Msg::text`]. Notes are taken out before this is asked.
+fn is_prompt(m: &Msg) -> bool {
+    m.role == Speaker::User && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()))
+}
+
+fn has_calls(m: &Msg) -> bool {
+    m.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+}
+
+fn has_results(m: &Msg) -> bool {
+    m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }))
+}
+
+/// Keep the person's first message, the agent's first `keep` messages, everything from the
+/// agent's `keep`-th last message on, and each tool call with its results. `None` when nothing is
+/// left between them. (The person's other first and last requests are kept word for word in the
+/// notes, wherever they are: in a build the second can come half-way through.)
+pub fn plan(history: &[Msg], keep: usize) -> Option<Plan> {
+    let len = history.len();
+    let prompts: Vec<usize> = (0..len).filter(|&i| history.get(i).is_some_and(is_prompt)).collect();
+    let replies: Vec<usize> = (0..len).filter(|&i| history.get(i).is_some_and(|m| m.role == Speaker::Assistant)).collect();
+    let mut head = 0;
+    let mut tail = len;
+    if keep > 0 {
+        if let Some(&i) = prompts.first() {
+            head = i.saturating_add(1);
+        }
+        if let Some(&i) = replies.get(keep - 1).or(replies.last()) {
+            head = head.max(i.saturating_add(1));
+        }
+        if let Some(&i) = replies.iter().rev().nth(keep - 1).or(replies.first()) {
+            tail = i;
+        }
+    }
+    if head > 0 && head < len && history.get(head - 1).is_some_and(has_calls) {
+        head += 1;
+    }
+    while tail > head && tail < len && history.get(tail).is_some_and(has_results) {
+        tail -= 1;
+    }
+    (tail > head).then_some(Plan { head, tail })
+}
+
+/// Notes and requests carried by messages that replaced earlier ones.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Earlier {
+    notes: String,
+    requests: Vec<String>,
+}
+
+/// The conversation without earlier notes, and what they held: their text blocks are taken out
+/// (a message left empty goes), so they're read again rather than kept twice.
+fn take_notes(history: &[Msg]) -> (Vec<Msg>, Earlier) {
+    let mut earlier = Earlier::default();
+    let mut out = Vec::with_capacity(history.len());
+    for m in history {
+        let mut m = m.clone();
+        if m.role == Speaker::User {
+            m.blocks.retain(|b| match b {
+                Block::Text { text } if text.starts_with(NOTES_PREFIX) => {
+                    let (notes, requests) = read_notes(text);
+                    if !earlier.notes.is_empty() {
+                        earlier.notes.push_str("\n\n");
+                    }
+                    earlier.notes.push_str(&notes);
+                    earlier.requests.extend(requests);
+                    false
+                }
+                _ => true,
+            });
+        }
+        if !m.blocks.is_empty() {
+            out.push(m);
+        }
+    }
+    (joined(out), earlier)
+}
+
+/// A notes message's notes and kept requests; an older summary is all notes.
+fn read_notes(text: &str) -> (String, Vec<String>) {
+    let between = |s: &str, open: &str, close: &str| -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = s;
+        while let Some((_, after)) = rest.split_once(open) {
+            let Some((inside, next)) = after.split_once(close) else { break };
+            found.push(inside.trim().to_string());
+            rest = next;
+        }
+        found
+    };
+    let notes = between(text, NOTES_OPEN, NOTES_CLOSE);
+    let requests = between(text, PROMPT_OPEN, PROMPT_CLOSE);
+    match notes.into_iter().next() {
+        Some(notes) => (notes, requests),
+        None => (text.trim().to_string(), requests),
+    }
+}
+
+/// The message that replaces the middle.
+fn notes_text(notes: &str, requests: &[String]) -> String {
+    let mut text = format!(
+        "{NOTES_PREFIX}compacted into these notes to save room. Every path, URL and id in them can be looked up again with your tools.)\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
+        notes.trim()
+    );
+    if !requests.is_empty() {
+        text.push_str("\n\nThe person's first and latest requests, word for word:");
+        for r in requests {
+            text.push_str(&format!("\n{PROMPT_OPEN}\n{}\n{PROMPT_CLOSE}", r.trim()));
+        }
+    }
+    text.push_str("\n\nContinue the task from here.");
+    text
+}
+
+fn rebuilt(head: &[Msg], notes: &str, requests: &[String], tail: &[Msg]) -> Vec<Msg> {
+    let mut out = head.to_vec();
+    out.push(Msg::user_text(notes_text(notes, requests)));
+    out.extend(tail.iter().cloned());
+    joined(out)
+}
+
+/// Join neighbouring messages from the same side, as providers require.
+fn joined(history: Vec<Msg>) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::with_capacity(history.len());
+    for m in history {
+        match out.last_mut() {
+            Some(last) if last.role == m.role => last.blocks.extend(m.blocks),
+            _ => out.push(m),
+        }
+    }
+    out
+}
+
+/// One message as the summariser reads it.
+fn render(m: &Msg) -> String {
+    let who = if m.role == Speaker::User { "USER" } else { "AGENT" };
+    let mut out = String::new();
+    for b in &m.blocks {
+        match b {
+            Block::Text { text } if !text.trim().is_empty() => out.push_str(&format!("{who}: {}\n", text.trim())),
+            Block::ToolUse { name, input, .. } => out.push_str(&format!("AGENT CALLED {name} {}\n", cut(&shortened(input, 0).to_string(), MAX_INPUT_CHARS))),
+            Block::ToolResult { content, is_error, .. } => {
+                let label = if *is_error { "TOOL FAILED" } else { "TOOL RESULT" };
+                out.push_str(&format!("{label}: {}\n", cut(content, MAX_RESULT_CHARS)));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `value` with every text longer than [`MAX_INPUT_TEXT`] cut short: a file's content goes, its
+/// path stays, whatever order the keys come in.
+fn shortened(value: &serde_json::Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) if s.len() > MAX_INPUT_TEXT => Value::String(format!("{} ({} characters)", cut(s, MAX_INPUT_TEXT), s.len())),
+        Value::Array(items) if depth < MAX_INPUT_DEPTH => Value::Array(items.iter().map(|v| shortened(v, depth + 1)).collect()),
+        Value::Object(map) if depth < MAX_INPUT_DEPTH => Value::Object(map.iter().map(|(k, v)| (k.clone(), shortened(v, depth + 1))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… (cut)", text.get(..end).unwrap_or_default())
+}
+
+/// `text` in pieces of about `size` bytes, each starting with the last tenth of the one before,
+/// and ending at a line break when one is near.
+pub fn chunks(text: &str, size: usize) -> Vec<&str> {
+    let size = size.max(1);
+    let overlap = size / OVERLAP_DIVISOR;
+    let floor = |mut i: usize| {
+        while i > 0 && !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = floor(start.saturating_add(size).min(text.len()));
+        if end < text.len()
+            && let Some(nl) = text.get(start..end).and_then(|s| s.rfind('\n'))
+            && nl >= size.saturating_mul(4) / 5
+        {
+            end = start + nl + 1;
+        }
+        if end <= start {
+            // A single character wider than the piece.
+            end = (start + 1..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+        }
+        if let Some(piece) = text.get(start..end) {
+            out.push(piece);
+        }
+        if end >= text.len() {
+            break;
+        }
+        let next = floor(end.saturating_sub(overlap));
+        start = if next > start { next } else { end };
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "compact_tests.rs"]
+mod tests;

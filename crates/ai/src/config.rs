@@ -17,6 +17,11 @@
 //! # message a second session picks the tools it needs, up to tool_limit (default 128).
 //! pick_tools = true
 //! tool_limit = 128
+//! # Past context_tokens, read the oldest part in chunks and replace it with notes, keeping the
+//! # first and last two messages from each side word for word, until a quarter of it is used.
+//! auto_compact = true
+//! compact_chunk_tokens = 16000
+//! compact_keep = 2
 //!
 //! [ai.roles]
 //! lead = "Claude"
@@ -105,6 +110,20 @@ pub struct BackendOptions {
     /// Copilot's models take 128). Zero counts as unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_limit: Option<u32>,
+    /// API backends: when the conversation outgrows `context_tokens` (or the window its server
+    /// reported), separate requests read its oldest part in chunks and replace it with notes that
+    /// keep every path and id, until it fits in a quarter of that limit (see [`crate::compact`]).
+    /// Off unless set: the oldest tool results are shortened and one summary is asked for instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
+    /// Tokens of conversation each compaction request reads (16,000 unless set; 1,000 at least).
+    /// Each chunk starts with the last tenth of the one before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_chunk_tokens: Option<u32>,
+    /// Head-tail preservation: the first this many messages from the person and from the agent,
+    /// and the last as many of each, are kept word for word (2 unless set; 0 keeps none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_keep: Option<u32>,
     /// Agent CLIs: the program to run instead of the default for `model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -435,6 +454,9 @@ mod tests {
         a.options.requests_per_minute = Some(60);
         a.options.pick_tools = Some(true);
         a.options.tool_limit = Some(100);
+        a.options.auto_compact = Some(true);
+        a.options.compact_chunk_tokens = Some(8_000);
+        a.options.compact_keep = Some(0);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
         c.roles.insert("reviewer".into(), "Local".into());
@@ -450,6 +472,7 @@ mod tests {
         assert!(text.contains("context_tokens = 120000"), "{text}");
         assert!(text.contains("requests_per_minute = 60"), "{text}");
         assert!(text.contains("pick_tools = true") && text.contains("tool_limit = 100"), "{text}");
+        assert!(text.contains("auto_compact = true") && text.contains("compact_chunk_tokens = 8000") && text.contains("compact_keep = 0"), "{text}");
     }
 
     #[test]

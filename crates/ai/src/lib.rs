@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod anthropic;
 pub mod cli_agents;
+pub mod compact;
 pub mod config;
 pub mod context;
 pub mod detect;
@@ -958,6 +959,7 @@ impl AiHub {
             effort: e.options.effort,
             max_turns: e.options.max_turns.unwrap_or(agent::DEFAULT_MAX_TURNS),
             context_tokens: e.options.context_tokens.unwrap_or(0),
+            compact: compact::Compaction::from_options(&e.options),
         })
     }
 

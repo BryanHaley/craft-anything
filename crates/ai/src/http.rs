@@ -148,7 +148,13 @@ pub fn context_overflow(message: &str) -> Option<(u64, Option<u64>)> {
         digits.parse().ok().filter(|n| *n > 0)
     };
     let after = |marker: &str| m.split_once(marker).and_then(|(_, rest)| number(rest));
-    let window = after("available context size (").or_else(|| after("maximum context length is"))?;
+    // llama.cpp behind LiteLLM: "prompt exceeds the 131072-token context".
+    let before_token_context = || -> Option<u64> {
+        let (before, _) = m.split_once("-token context")?;
+        let digits: String = before.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+        digits.parse().ok().filter(|n| *n > 0)
+    };
+    let window = after("available context size (").or_else(|| after("maximum context length is")).or_else(before_token_context)?;
     let in_messages = || {
         let (_, requested) = m.split_once("requested")?;
         let (_, inner) = requested.split_once('(')?;
@@ -420,6 +426,9 @@ mod tests {
         assert_eq!(context_overflow(openai), Some((8192, Some(8000))));
         assert_eq!(context_overflow("maximum context length is 8192 tokens. However, you requested 9000 tokens."), Some((8192, None)));
         assert_eq!(context_overflow("maximum context length is 4096 tokens"), Some((4096, None)));
+        let litellm = "litellm.BadRequestError: OpenAIException - prompt exceeds the 131072-token context; increase --context or shorten the conversation";
+        assert_eq!(context_overflow(litellm), Some((131072, None)));
+        assert_eq!(context_overflow("a -token context"), None);
         for other in ["Invalid request: the message at position 64 must not be empty", "context size (abc tokens)", "", "available context size ("] {
             assert_eq!(context_overflow(other), None, "{other:?}");
         }

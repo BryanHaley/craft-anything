@@ -486,6 +486,16 @@ been run live.
       Not run against a live provider — claimed: justinjohn0306, branch `feature/r5.4-requests-per-minute`
 - [ ] Offer `requests_per_minute` in Settings → AI, and say in the feed when a build is waiting
       for its turn (#668); a tokens-per-minute limit isn't covered either
+- [x] Auto-compaction for API backends: `auto_compact` with `compact_chunk_tokens` and
+      `compact_keep` (head-tail preservation) in `[[ai.backends]]`. Past `context_tokens` (or the
+      window the server reported), separate requests read the oldest part in overlapping chunks
+      into notes that keep paths and ids, down to a quarter of the limit, with a second pass when
+      one isn't enough; when the kept messages alone are a quarter or more, the turn ends saying
+      to lower `compact_keep`. llama.cpp's "exceeds the N-token context" is read as a window too
+- [ ] Offer `auto_compact`, `compact_chunk_tokens` and `compact_keep` in Settings → AI (today
+      `config.toml` only); a build with its real limit (131,072 here) hasn't been run to compaction yet
+- [ ] Compaction requests' usage is counted for the message but the feed shows only statuses: show
+      what a compaction cost, and let a compaction use a cheaper backend than the builder's
 - [x] Find LM Studio on another port (#73): the port in its settings file (when it is there) and
       the ports 1235-1239 are probed like the usual servers; OpenCode's own `baseURL`s were already
       read (#83)

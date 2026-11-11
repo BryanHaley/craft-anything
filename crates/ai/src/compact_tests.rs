@@ -1,0 +1,265 @@
+use super::*;
+use serde_json::json;
+
+fn prompt(text: &str) -> Msg {
+    Msg::user_text(text)
+}
+
+fn reply(text: &str) -> Msg {
+    Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.into() }] }
+}
+
+fn call(id: &str, path: &str) -> Msg {
+    Msg {
+        role: Speaker::Assistant,
+        blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_write".into(), input: json!({"path": path, "content": "x".repeat(3000)}) }],
+    }
+}
+
+fn result(id: &str, size: usize) -> Msg {
+    Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: "r".repeat(size), is_error: false }] }
+}
+
+/// A build: a request, a first answer, many file writes, a second request half-way, more writes,
+/// and a last answer.
+fn build(steps: usize) -> Vec<Msg> {
+    let mut h = vec![prompt("Build a notes app in Rust"), reply("I'll start with the project layout.")];
+    for i in 0..steps {
+        if i == steps / 2 {
+            h.push(prompt("Also add a dark theme"));
+            h.push(reply("Adding the dark theme."));
+        }
+        h.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
+        h.push(result(&format!("c{i}"), 2000));
+    }
+    h.push(reply("The app builds."));
+    h.push(prompt("Now make the window resizable"));
+    h
+}
+
+/// Every message is someone's turn in order, starts with the person, and each call has its result
+/// in the next message.
+fn assert_shape(h: &[Msg]) {
+    assert_eq!(h.first().map(|m| m.role), Some(Speaker::User));
+    for pair in h.windows(2) {
+        assert_ne!(pair[0].role, pair[1].role, "two messages from one side: {pair:?}");
+    }
+    for (i, m) in h.iter().enumerate() {
+        for b in &m.blocks {
+            if let Block::ToolUse { id, .. } = b {
+                let next = h.get(i + 1).expect("a call's results follow it");
+                assert!(next.blocks.iter().any(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == id)), "{id}");
+            }
+            if let Block::ToolResult { tool_use_id, .. } = b {
+                let before = &h[i - 1];
+                assert!(before.blocks.iter().any(|b| matches!(b, Block::ToolUse { id, .. } if id == tool_use_id)), "{tool_use_id}");
+            }
+        }
+    }
+}
+
+/// A model that answers each request with short notes naming every path it was shown, and
+/// records the requests.
+struct Notes {
+    seen: Vec<String>,
+    words: usize,
+}
+
+impl Notes {
+    fn ask(&mut self, a: Ask<'_>) -> Result<String, ToolError> {
+        self.seen.push(format!("{}\n---\n{}", a.system, a.prompt));
+        let is_path = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_');
+        let mut paths: Vec<&str> = a
+            .prompt
+            .match_indices("app/src/part")
+            .map(|(i, _)| {
+                let rest = &a.prompt[i..];
+                &rest[..rest.find(|c: char| !is_path(c)).unwrap_or(rest.len())]
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(format!("Goal: a notes app.{} Files: {}", " word".repeat(self.words), paths.join(", ")))
+    }
+}
+
+#[test]
+fn the_ends_stay_word_for_word_and_the_middle_becomes_notes_with_its_paths() {
+    let history = build(40);
+    let mut model = Notes { seen: Vec::new(), words: 10 };
+    let mut progress = Vec::new();
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let out = compact(&history, cfg, limit, &mut |a| model.ask(a), &mut |p| progress.push((p.pass, p.index, p.count))).unwrap();
+    assert_shape(&out.history);
+    assert!(out.after <= limit / 4, "{} of {limit}", out.after);
+    assert_eq!(out.passes, 1);
+    // The first request and answer, and the last answer and request, word for word.
+    assert_eq!(out.history[0].text(), "Build a notes app in Rust");
+    assert_eq!(out.history[1].text(), "I'll start with the project layout.");
+    let last = out.history.last().unwrap().text();
+    assert!(last.contains("Now make the window resizable"), "{last}");
+    assert!(out.history.iter().any(|m| m.text() == "The app builds."));
+    // The notes: every chunk was read, paths from all of them kept.
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    assert!(notes.contains("app/src/part0.rs") || out.chunks > 1, "{notes}");
+    assert!(out.chunks > 1 && progress.len() == out.chunks, "{progress:?}");
+    assert!(model.seen.iter().all(|r| r.contains("exact path")), "every request asks for paths");
+    assert!(model.seen.iter().all(|r| r.contains("<<<asked>>>\nBuild a notes app in Rust")), "every request sees what the person asked, kept in the head");
+    assert!(model.seen.iter().any(|r| r.contains("app/src/part39.rs")), "the last chunk was read");
+    // Each chunk after the first starts with the end of the one before.
+    let parts: Vec<&str> = model.seen.iter().map(|r| r.split("<<<part>>>\n").nth(1).unwrap()).collect();
+    for pair in parts.windows(2) {
+        let end_of_first = pair[0].split("\n<<<end of part>>>").next().unwrap();
+        let tail: String = end_of_first.chars().rev().take(50).collect::<Vec<_>>().into_iter().rev().collect();
+        assert!(pair[1].contains(&tail), "chunks overlap");
+    }
+}
+
+#[test]
+fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
+    let history = build(40);
+    let mut model = Notes { seen: Vec::new(), words: 5 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 2 };
+    let out = compact(&history, cfg, estimate_tokens(&history), &mut |a| model.ask(a), &mut |_| {}).unwrap();
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    assert!(notes.contains(&format!("{PROMPT_OPEN}\nAlso add a dark theme\n{PROMPT_CLOSE}")), "{notes}");
+    assert_shape(&out.history);
+}
+
+#[test]
+fn notes_too_long_for_a_quarter_get_a_second_pass() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let mut calls = 0;
+    let mut ask = |a: Ask<'_>| -> Result<String, ToolError> {
+        calls += 1;
+        // Long notes until asked to shorten them.
+        Ok(if a.prompt.contains("too long") { "Goal: a notes app. Files: app/src/part0.rs".into() } else { "word ".repeat(20_000) })
+    };
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut ask, &mut |_| {}).unwrap();
+    assert_eq!(out.passes, 2);
+    assert!(out.after <= limit / 4);
+    assert_shape(&out.history);
+}
+
+#[test]
+fn notes_still_too_long_after_two_passes_are_refused() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let err = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut |_| Ok("word ".repeat(20_000)), &mut |_| {}).unwrap_err();
+    assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
+}
+
+#[test]
+fn keeping_too_much_word_for_word_is_refused_with_what_to_change() {
+    let history = build(40);
+    // The last ten answers and their results are more than a quarter of a limit this small.
+    let limit = estimate_tokens(&history) / 2;
+    let mut asked = false;
+    let err = compact(
+        &history,
+        Compaction { chunk_tokens: 4_000, keep: 10 },
+        limit,
+        &mut |_| {
+            asked = true;
+            Ok(String::new())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, CompactError::Preserved { keep: 10, .. }), "{err:?}");
+    assert!(!asked, "refused before any request");
+    let shown = err.to_tool_error("GMK", limit);
+    assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
+    assert!(shown.remediation.unwrap().contains("set it to 0"));
+    // With nothing kept, the same conversation compacts.
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 0 }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    assert_shape(&out.history);
+    assert_eq!(out.history.len(), 1, "everything became notes");
+}
+
+#[test]
+fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
+    let mut longer = first.history.clone();
+    for i in 100..140 {
+        longer.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
+        longer.push(result(&format!("c{i}"), 2000));
+    }
+    longer.push(reply("Done again."));
+    longer.push(prompt("Next step"));
+    let mut seen = Vec::new();
+    let second = compact(
+        &longer,
+        cfg,
+        estimate_tokens(&longer),
+        &mut |a| {
+            seen.push(a.prompt.to_string());
+            Ok("SECOND NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(seen[0].contains("FIRST NOTES app/src/part3.rs"), "the earlier notes are the starting notes");
+    let all: String = second.history.iter().map(Msg::text).collect();
+    assert!(!all.contains("FIRST NOTES") && all.contains("SECOND NOTES"), "{all}");
+    assert_eq!(all.matches(NOTES_OPEN).count(), 1);
+    assert_shape(&second.history);
+}
+
+#[test]
+fn a_failed_or_empty_answer_is_an_error() {
+    let history = build(20);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let err = compact(&history, cfg, limit, &mut |_| Err(ToolError::internal("server down")), &mut |_| {}).unwrap_err();
+    assert!(matches!(&err, CompactError::Model(e) if e.message == "server down"));
+    assert!(err.to_tool_error("GMK", limit).message.contains("server down"));
+    let err = compact(&history, cfg, limit, &mut |_| Ok("  ".into()), &mut |_| {}).unwrap_err();
+    assert!(matches!(err, CompactError::Model(_)));
+}
+
+#[test]
+fn a_plan_keeps_each_call_with_its_results() {
+    // prompt, call, result, call, result, reply, prompt
+    let h = vec![prompt("go"), call("a", "x"), result("a", 10), call("b", "y"), result("b", 10), reply("done"), prompt("more")];
+    let p = plan(&h, 1).unwrap();
+    assert_eq!(p.head, 3, "the first answer is a call: its results stay with it");
+    assert_eq!(p.tail, 5, "from the last answer on");
+    let h = vec![prompt("go"), call("a", "x"), result("a", 10), call("b", "y"), result("b", 10)];
+    assert_eq!(plan(&h, 1), None, "the first and the last answers leave nothing between");
+    assert_eq!(plan(&h, 0), Some(Plan { head: 0, tail: 5 }));
+}
+
+#[test]
+fn chunks_cover_the_text_overlap_and_never_split_a_character() {
+    let text = "é".repeat(500) + &"line\n".repeat(200);
+    let parts = chunks(&text, 101);
+    assert!(parts.len() > 10);
+    assert!(parts.first().unwrap().starts_with('é') && text.ends_with(parts.last().unwrap()));
+    // Each piece is a slice of the text: where it starts is where its bytes are.
+    let mut covered = 0usize;
+    for (i, p) in parts.iter().enumerate() {
+        let at = p.as_ptr() as usize - text.as_ptr() as usize;
+        assert!(at <= covered, "no gap before piece {i}");
+        if i > 0 {
+            assert!(at < covered, "piece {i} starts inside the one before");
+        }
+        covered = at + p.len();
+    }
+    assert_eq!(covered, text.len());
+    assert_eq!(chunks("", 10), Vec::<&str>::new());
+}
+
+#[test]
+fn the_options_turn_it_on_with_defaults() {
+    assert_eq!(Compaction::from_options(&BackendOptions::default()), None);
+    let on = BackendOptions { auto_compact: Some(true), ..Default::default() };
+    assert_eq!(Compaction::from_options(&on), Some(Compaction { chunk_tokens: DEFAULT_CHUNK_TOKENS, keep: DEFAULT_KEEP }));
+    let set = BackendOptions { auto_compact: Some(true), compact_chunk_tokens: Some(10), compact_keep: Some(0), ..Default::default() };
+    assert_eq!(Compaction::from_options(&set), Some(Compaction { chunk_tokens: MIN_CHUNK_TOKENS, keep: 0 }));
+}
