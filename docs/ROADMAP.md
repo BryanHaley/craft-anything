@@ -924,6 +924,9 @@ Owner: open · Status: in progress
       stdin or in a file where its CLI reads one
 - [x] A note sent during a build reaches an API-backend builder at its next step: the loop claims
       waiting notes after each step's tools and sends them with the results
+- [x] An API-backend builder that hasn't updated its checklist for an hour is reminded with a
+      step's results to update it or say where it is on it, then resume (`PLAN_NUDGE_AFTER`)
+- [ ] The same checklist reminder for Claude Code builders (through its tool hook)
 - [ ] A note sent during a build reaches the builder at its next step on other coding agents with
       tool hooks (Claude Code and the API-backend loop only today)
 - [ ] Session copies for other agents that keep sessions (ACP agents' `session/load`) (#451)

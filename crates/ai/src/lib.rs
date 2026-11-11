@@ -1013,7 +1013,16 @@ impl AiHub {
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
         // With `pick_tools` on, the run picks the tools for each message (`tool_pick`).
         let picked = tool_pick::limit_for(&entry.options).map(|_| tool_pick::SharedSelection::default());
-        let cfg = LoopConfig { beginner, transcript, deep, lean_for_local: true, picked_tools: picked.clone(), notes, ..LoopConfig::default() };
+        let cfg = LoopConfig {
+            beginner,
+            transcript,
+            deep,
+            lean_for_local: true,
+            picked_tools: picked.clone(),
+            notes,
+            plan_nudge: Some(agent::PLAN_NUDGE_AFTER),
+            ..LoopConfig::default()
+        };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;
         if let Some(picked) = picked {
             conv.set_tool_picking(picked, tool_pick::api_session_b(self.share(), entry.clone()));

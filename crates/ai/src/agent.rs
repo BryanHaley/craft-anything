@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Byte budget for one tool result sent to the model.
 pub const RESULT_BUDGET: usize = 16 * 1024;
@@ -292,6 +292,20 @@ pub struct LoopConfig {
     /// tools ran, the loop claims what's there and gives it to the model with their results, so
     /// a note reaches a long turn at its next step rather than after the whole turn.
     pub notes: Option<std::path::PathBuf>,
+    /// A builder that keeps a checklist is reminded, with a step's tool results, to update it (or
+    /// say where it is on it) after this long without touching it ([`PLAN_NUDGE_AFTER`]).
+    pub plan_nudge: Option<Duration>,
+}
+
+/// How long a builder may go without updating its checklist before the next step reminds it: the
+/// person watches the checklist, and a local model kept working for hours without touching it.
+pub const PLAN_NUDGE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// The reminder, added after a step's tool results so the model reads it with them and carries on.
+fn plan_nudge_text(minutes: u64) -> String {
+    format!(
+        "It's been {minutes} minutes since you last updated your checklist. Update it with build_checklist (what's done, what's next), or, if it's still right, say in one line where you are on it. Then resume where you left off."
+    )
 }
 
 impl Default for LoopConfig {
@@ -306,6 +320,7 @@ impl Default for LoopConfig {
             lean_for_local: false,
             picked_tools: None,
             notes: None,
+            plan_nudge: None,
         }
     }
 }
@@ -362,6 +377,9 @@ pub struct AgentLoop {
     /// The most tools servers said a request may carry, by chain position (LiteLLM and OpenAI
     /// refuse more than 128): more are cut to this many by the words of the request.
     tool_limits: BTreeMap<usize, usize>,
+    /// When the checklist was last updated, or the reminder last given (see
+    /// [`LoopConfig::plan_nudge`]); set at the first step that could need one.
+    plan_touched: Option<Instant>,
 }
 
 impl AgentLoop {
@@ -525,6 +543,10 @@ impl AgentLoop {
                             results.push(Block::Text { text });
                         }
                     }
+                    if let Some(text) = self.plan_reminder(&uses, Instant::now()) {
+                        self.host.journal("plan_nudge", json!({}));
+                        results.push(Block::Text { text });
+                    }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     self.save_transcript();
                     if self.failed_builds >= MAX_FAILED_BUILDS {
@@ -572,6 +594,28 @@ impl AgentLoop {
             cost_usd: msg_cost,
             cost_is_estimate: false,
         });
+    }
+
+    /// The checklist reminder for this step, if one is due: this step's calls didn't update the
+    /// checklist (directly or through `call_tool`), and it's been [`LoopConfig::plan_nudge`] since
+    /// it was last updated or reminded about. Starts counting at the first step it sees.
+    fn plan_reminder(&mut self, uses: &[(String, String, Value)], now: Instant) -> Option<String> {
+        let after = self.cfg.plan_nudge?;
+        let checklist = |name: &str| crate::compact::CHECKLIST_TOOLS.contains(&name);
+        let updated = uses.iter().any(|(_, name, input)| {
+            checklist(name) || (name == tool_selection::CALL_TOOL && input.get("tool").and_then(Value::as_str).is_some_and(checklist))
+        });
+        let since = *self.plan_touched.get_or_insert(now);
+        if updated {
+            self.plan_touched = Some(now);
+            return None;
+        }
+        let waited = now.checked_duration_since(since)?;
+        if waited < after {
+            return None;
+        }
+        self.plan_touched = Some(now);
+        Some(plan_nudge_text(waited.as_secs() / 60))
     }
 
     /// Pair retained calls left unexecuted by a stop reason before reusing the history.
@@ -1140,6 +1184,7 @@ impl ApiConversation {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
+            plan_touched: None,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1836,6 +1881,33 @@ pub(crate) mod tests {
         assert!(journal.iter().any(|(kind, entry)| kind == "context" && entry["budget"] == budget && entry["blocks"] == 1));
     }
 
+    /// A local builder worked for hours without touching its checklist unless asked. After an hour
+    /// without an update, a step's results end with a reminder to update it or say where it is on
+    /// it, then carry on; an update (directly or through call_tool) restarts the hour.
+    #[test]
+    fn a_builder_is_reminded_of_its_checklist_after_an_hour_without_it() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
+        let look = call("look", json!({}));
+        let start = Instant::now();
+        let at = |mins: u64| start + Duration::from_secs(mins * 60);
+        assert_eq!(agent.plan_reminder(&look, at(0)), None, "off unless the builder asks for it");
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        assert_eq!(agent.plan_reminder(&look, at(0)), None, "the hour starts at the first step");
+        assert_eq!(agent.plan_reminder(&look, at(59)), None);
+        let text = agent.plan_reminder(&look, at(61)).unwrap();
+        assert!(text.contains("61 minutes since you last updated your checklist") && text.contains("build_checklist"), "{text}");
+        assert!(text.contains("say in one line where you are on it") && text.ends_with("Then resume where you left off."), "{text}");
+        assert_eq!(agent.plan_reminder(&look, at(62)), None, "once an hour, not every step after");
+        assert!(agent.plan_reminder(&look, at(122)).is_some());
+        // An update restarts the hour, whichever way it's called.
+        assert_eq!(agent.plan_reminder(&call("build_checklist", json!({})), at(200)), None);
+        assert_eq!(agent.plan_reminder(&look, at(259)), None);
+        assert_eq!(agent.plan_reminder(&call(tool_selection::CALL_TOOL, json!({"tool": "build_checklist"})), at(259)), None);
+        assert_eq!(agent.plan_reminder(&look, at(318)), None);
+        assert!(agent.plan_reminder(&look, at(320)).is_some());
+    }
+
     /// A loop over these messages with `compact` on its one backend, which answers with `answers`.
     fn compacting_loop(history: Vec<Msg>, budget: u64, keep: usize, answers: Vec<&str>) -> (AgentLoop, std::sync::mpsc::Receiver<AgentEvent>, Arc<FakeHost>) {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
@@ -1862,6 +1934,7 @@ pub(crate) mod tests {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
+            plan_touched: None,
         };
         (agent, received, host)
     }
@@ -2009,6 +2082,7 @@ pub(crate) mod tests {
             failed_builds: 0,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
+            plan_touched: None,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
