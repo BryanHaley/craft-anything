@@ -141,6 +141,73 @@ pub fn save(path: &Path, history: &[Msg], deep: bool) -> Result<(), ToolError> {
     craft_anything_engine::project::write_atomic(path, &text)
 }
 
+/// The version of a line in a conversation's archive.
+pub const ARCHIVE_VERSION: u32 = 1;
+/// An archive stops growing at this size (a long build archives tens of megabytes at most).
+const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
+/// What a builder is told when the earlier messages are kept in the archive.
+pub const RECALL_HINT: &str = "The earlier messages are kept word for word: to find an exact detail the notes left out (an address, a command's output, a file's layout, what the person said), search them with rebuild_conversation_search (reach it with call_tool if it isn't in your list).";
+
+/// Where the messages that compaction or a summary replaced are kept, next to `transcript`
+/// (`transcript.json` → `transcript-archive.jsonl`).
+pub fn archive_path(transcript: &Path) -> std::path::PathBuf {
+    let stem = transcript.file_stem().and_then(|s| s.to_str()).unwrap_or("transcript");
+    transcript.with_file_name(format!("{stem}-archive.jsonl"))
+}
+
+/// One archived message: a line of the archive.
+#[derive(Serialize, Deserialize)]
+pub struct ArchivedMsg {
+    pub version: u32,
+    /// The mode the conversation ran in (`true`: Deep).
+    pub deep: bool,
+    pub msg: Msg,
+}
+
+/// Append `messages` to the archive of `transcript`, word for word, so a builder can look up what
+/// compaction replaced. Reasoning isn't kept (it isn't sent again either).
+pub fn archive(transcript: &Path, messages: &[Msg], deep: bool) -> Result<(), ToolError> {
+    use std::io::Write;
+    let path = archive_path(transcript);
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size >= MAX_ARCHIVE_BYTES {
+        return Err(ToolError::invalid(format!("{} is full ({size} bytes); the replaced messages weren't kept.", path.display())));
+    }
+    let mut text = Vec::new();
+    for m in messages {
+        let mut msg = m.clone();
+        msg.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. }));
+        if msg.blocks.is_empty() {
+            continue;
+        }
+        let line = serde_json::to_vec(&ArchivedMsg { version: ARCHIVE_VERSION, deep, msg })
+            .map_err(|e| ToolError::internal(format!("couldn't write the archive: {e}")))?;
+        text.extend(line);
+        text.push(b'\n');
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    file.write_all(&text).map_err(|e| ToolError::io(path.display(), e))
+}
+
+/// Remove a kept conversation and its archive (a fresh build starts a new one).
+pub fn forget(transcript: &Path) {
+    let _ = std::fs::remove_file(transcript);
+    let _ = std::fs::remove_file(archive_path(transcript));
+}
+
+/// A kept conversation as it is on disk, whichever mode it ran in: `(deep, history)`.
+pub fn read_kept(path: &Path) -> Option<(bool, Vec<Msg>)> {
+    let t: Transcript = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (t.version <= TRANSCRIPT_VERSION).then_some((t.deep, t.history))
+}
+
 /// A saved conversation, ready to continue in `deep` mode: `None` when there is none, it's
 /// unreadable, from a newer version, or from the other mode. An unfinished step at the end (tool
 /// calls without results) is dropped.

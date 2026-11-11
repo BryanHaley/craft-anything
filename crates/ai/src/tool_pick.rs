@@ -79,6 +79,13 @@ pub fn limit_for(options: &crate::config::BackendOptions) -> Option<usize> {
     Some(options.tool_limit.filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok()).unwrap_or(DEFAULT_TOOL_LIMIT))
 }
 
+/// How many tools a pick names under `limit`: the rest of the limit holds search_tools and
+/// call_tool, offered beside every pick so the agent can reach the tools it left out
+/// ([`craft_anything_engine::tool_selection`]).
+pub fn pick_size(limit: usize) -> usize {
+    limit.saturating_sub(craft_anything_engine::tool_selection::RESERVED_SLOTS).max(1)
+}
+
 /// Where a pick goes: what the agent reads its tools from.
 pub trait SelectionSink: Send + Sync {
     fn apply(&self, tools: &[String]) -> Result<(), ToolError>;

@@ -48,6 +48,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: rebuild_activity_show,
         },
         ToolSpec {
+            id: CONVERSATION_TOOL,
+            title: "Search a build's conversation",
+            summary: "For the builder: search or read its whole conversation, including the messages compaction replaced with notes (kept word for word), to find an exact detail the notes left out: an address, offset or layout found earlier, a command's output, a file it read, what the person said. `query` words must all appear (any case); leave it out to page through. Newest first unless `oldest_first`. Each result has an `n`: read that entry whole with `entry`. `source: activity` searches the build's activity log instead. project defaults to the project this tool server works for.",
+            beginner: "Lets the builder look back through everything it did and was told.",
+            toolset: Toolset::Core,
+            effects: Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ConversationParams>,
+            run: rebuild_conversation_search,
+        },
+        ToolSpec {
             id: "rebuild_note",
             title: "Add to a running build",
             summary: "Tell a running build something more; the agent reads it at its next step. With no build running, start a follow-up with rebuild_start instead.",
@@ -165,6 +176,34 @@ pub struct StartParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ConversationParams {
+    /// The project's folder; default: the project this tool server was started for.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+    /// Words that must all appear in an entry (any case), such as an address, a file name or a
+    /// tool's id. Leave out to page through everything.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// `conversation` (default): the builder's messages, those compaction replaced included;
+    /// `activity`: the build's activity log.
+    #[serde(default)]
+    pub source: Option<super::recall::Source>,
+    /// Read one conversation entry whole, by the `n` a search gave.
+    #[serde(default)]
+    pub entry: Option<usize>,
+    /// Results to skip (0 by default): the `next_offset` of the page before.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Results on a page (20 by default, at most 100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Oldest first (default: newest first).
+    #[serde(default)]
+    pub oldest_first: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheckParams {
     /// The project's folder; default: the project this tool server was started for.
     #[serde(default)]
@@ -260,6 +299,8 @@ fn open(project: &Path) -> Result<Workspace, ToolError> {
 
 /// The question tool's id.
 pub const QUESTION_TOOL: &str = "rebuild_question_ask";
+/// The conversation search's id (named in the notes that replace a builder's earlier messages).
+pub const CONVERSATION_TOOL: &str = "rebuild_conversation_search";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -424,6 +465,28 @@ fn rebuild_activity_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     })))
 }
 
+fn rebuild_conversation_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ConversationParams = parse_params(params)?;
+    // The tool server is started with the project's inbox (<project>/inbox).
+    let project = p
+        .project
+        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
+        .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
+    let ws = open(&project)?;
+    let search = super::recall::Search {
+        query: p.query,
+        source: p.source.unwrap_or_default(),
+        entry: p.entry,
+        offset: p.offset.unwrap_or(0),
+        limit: p.limit.unwrap_or(0),
+        oldest_first: p.oldest_first,
+        clean_room: ctx.session.clean_room(),
+    };
+    let mut out = super::recall::search(&ws.root, &search)?;
+    out["project"] = json!(ws.root.display().to_string());
+    Ok(ToolOutput::Value(out))
+}
+
 fn rebuild_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NoteParams = parse_params(params)?;
     let ws = open(&p.project)?;
@@ -566,7 +629,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = Engine::shared(craft_anything_engine::testing::session(), specs());
         let ok = || CallOptions::new(Caller::Cli).with_consent(Consent::Granted);
-        for id in ["rebuild_start", "rebuild_status", "rebuild_note", "rebuild_note_withdraw", "rebuild_stop", "rebuild_check"] {
+        for id in ["rebuild_start", "rebuild_status", "rebuild_note", "rebuild_note_withdraw", "rebuild_stop", "rebuild_check", CONVERSATION_TOOL] {
             assert!(e.registry().get(id).is_some(), "{id}");
         }
         // Starting runs a coding agent: refused without consent, before anything is created.
@@ -584,6 +647,13 @@ mod tests {
         std::fs::write(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG), "one\ntwo\nthree\n").unwrap();
         let shown = e.call("rebuild_activity_show", json!({"project": ws.root, "limit": 1, "offset": 1}), ok()).unwrap().to_json();
         assert_eq!(shown["result"]["lines"], json!(["two"]), "{shown}");
+        // A project's conversation reads through the tool: none kept is said, not an error.
+        let none = e.call(CONVERSATION_TOOL, json!({"project": ws.root, "query": "0x1c"}), ok()).unwrap().to_json();
+        assert!(none["result"]["note"].is_string(), "{none}");
+        crate::context::archive(&ws.transcript_path(), &[crate::model::Msg::user_text("header at 0x1C")], false).unwrap();
+        let found = e.call(CONVERSATION_TOOL, json!({"project": ws.root, "query": "0x1c"}), ok()).unwrap().to_json();
+        assert_eq!(found["result"]["total"], 1, "{found}");
+        assert!(e.call(CONVERSATION_TOOL, json!({"project": ws.root, "source": "elsewhere"}), ok()).is_err());
         let st = e.call("rebuild_status", json!({"project": ws.root}), ok()).unwrap().to_json();
         assert_eq!(st["result"]["running"], false);
         assert_eq!(st["result"]["queued"], Value::Null);

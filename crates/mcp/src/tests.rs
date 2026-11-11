@@ -470,8 +470,9 @@ fn restricted_mode_server_options_from_env() {
     assert!(opts.allow_capture);
 }
 
-/// A selection lists exactly the picked tools that this connection may show: no meta-tools (they'd
-/// count against the agent's limit), nothing unknown, and Clean room still applies.
+/// A selection lists exactly the picked tools that this connection may show, and the two that
+/// reach the rest (search_tools, call_tool): not the toolset meta-tools (they'd only count against
+/// the agent's limit), nothing unknown, and Clean room still applies.
 #[test]
 fn a_tool_selection_lists_only_the_picked_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,7 +485,7 @@ fn a_tool_selection_lists_only_the_picked_tools() {
         let names = tool_names(&response(&run_with(opts, &[req(1, "tools/list", json!({}))]), 1));
         let mut sorted = names.clone();
         sorted.sort();
-        assert_eq!(sorted, ["build_file_write", "core_session_show"], "all_tools={all_tools}");
+        assert_eq!(sorted, ["build_file_write", "call_tool", "core_session_show", "search_tools"], "all_tools={all_tools}");
     }
 
     // Clean room: a picked tool it doesn't run stays off the list.
@@ -503,7 +504,45 @@ fn a_tool_selection_lists_only_the_picked_tools() {
     let opts = ServerOptions { tool_selection: Some(path.clone()), ..Default::default() };
     serve(engine, opts, std::io::Cursor::new(input.into_bytes()), Box::new(buf.clone())).unwrap();
     let out: Vec<Value> = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(tool_names(&response(&out, 1)), ["core_session_show"], "{deep_only} is refused in Clean room");
+    assert_eq!(tool_names(&response(&out, 1)), ["core_session_show", "search_tools", "call_tool"], "{deep_only} is refused in Clean room");
+}
+
+fn call_text(out: &[Value], id: u64) -> Value {
+    let r = response(out, id);
+    serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// A tool the pick left out can still be found and run: search_tools finds it (saying it isn't
+/// offered, with its input), and call_tool runs it as if it had been called by name.
+#[test]
+fn a_picked_list_reaches_the_tools_it_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    craft_anything_engine::tool_selection::ToolSelection::new(vec!["build_file_write".into()]).save(&path).unwrap();
+    let opts = ServerOptions { tool_selection: Some(path), ..Default::default() };
+    let out = run_with(
+        opts,
+        &[
+            req(1, "tools/call", json!({"name": "search_tools", "arguments": {"query": "core_session_show"}})),
+            req(2, "tools/call", json!({"name": "call_tool", "arguments": {"tool": "core_session_show", "arguments": {}}})),
+            req(3, "tools/call", json!({"name": "core_session_show", "arguments": {}})),
+            req(4, "tools/call", json!({"name": "call_tool", "arguments": {}})),
+        ],
+    );
+    let found = call_text(&out, 1)["result"].clone();
+    assert_eq!(found["tools"][0]["id"], "core_session_show", "{found}");
+    assert_eq!(found["tools"][0]["offered"], false);
+    assert!(found["tools"][0]["input_schema"].is_object());
+    // Through call_tool, the same answer as calling it by name.
+    assert_eq!(response(&out, 2)["result"]["isError"], response(&out, 3)["result"]["isError"]);
+    assert_eq!(
+        call_text(&out, 2).as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        call_text(&out, 3).as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())
+    );
+    assert_ne!(response(&out, 2)["result"]["isError"], json!(true), "{}", response(&out, 2));
+    // A call that names no tool says how to find one.
+    assert_eq!(response(&out, 4)["result"]["isError"], json!(true));
+    assert!(response(&out, 4)["result"]["content"][0]["text"].as_str().unwrap().contains("search_tools"));
 }
 
 /// No file yet, or one that can't be read: the usual list, never an empty one.
@@ -565,14 +604,14 @@ fn a_changed_selection_is_announced_and_listed() {
     };
     tx.send(req(1, "tools/list", json!({})).to_string()).unwrap();
     wait_for(&|o| o.iter().any(|m| m["id"] == json!(1)));
-    assert_eq!(tool_names(&response(&lines(&buf), 1)), ["core_session_show"]);
+    assert_eq!(tool_names(&response(&lines(&buf), 1)), ["core_session_show", "search_tools", "call_tool"]);
     assert!(!lines(&buf).iter().any(|m| m["method"] == "notifications/tools/list_changed"), "nothing changed yet");
 
     save(&["build_file_write"]);
     wait_for(&|o| o.iter().any(|m| m["method"] == "notifications/tools/list_changed"));
     tx.send(req(2, "tools/list", json!({})).to_string()).unwrap();
     wait_for(&|o| o.iter().any(|m| m["id"] == json!(2)));
-    assert_eq!(tool_names(&response(&lines(&buf), 2)), ["build_file_write"]);
+    assert_eq!(tool_names(&response(&lines(&buf), 2)), ["build_file_write", "search_tools", "call_tool"]);
     drop(tx);
     server.join().unwrap().unwrap();
 }

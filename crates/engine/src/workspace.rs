@@ -1002,6 +1002,8 @@ pub const OWN_NAMES: &[&str] = &[
     ASSETS,
     "transcript.json",
     "extract-transcript.json",
+    "transcript-archive.jsonl",
+    "extract-transcript-archive.jsonl",
     AGENT_SESSION_FILE,
     "inbox",
     "checks",

@@ -17,7 +17,7 @@
 
 pub mod prompts;
 
-use craft_anything_engine::tool_selection::ToolSelection;
+use craft_anything_engine::tool_selection::{self, ToolSelection};
 use craft_anything_engine::tools::investigation_tools;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Progress, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError, is_evidence_id};
@@ -454,6 +454,9 @@ impl Server {
             for s in registry.all().iter().filter(allowed) {
                 tools.push(registry.mcp_descriptor(s));
             }
+            // The way to the tools the pick left out (they're counted in the agent's limit).
+            tools.push(meta_search_tools());
+            tools.push(meta_call_tool());
             return json!({ "tools": tools });
         }
         for s in registry.all().iter().filter(|s| self.listed(s, clean)) {
@@ -495,14 +498,44 @@ impl Server {
         added
     }
 
+    /// Every tool this connection may run, for [`tool_selection::SEARCH_TOOL`]: whatever its
+    /// toolset, but not those Clean room or restricted mode refuse.
+    fn search_json(&self, args: &Value) -> Value {
+        let registry = self.engine.registry();
+        let clean = self.engine.session().clean_room();
+        let entries: Vec<tool_selection::ToolEntry> = registry
+            .all()
+            .iter()
+            .filter(|s| self.restricted_refusal(s.id).is_none() && (!clean || craft_anything_engine::clean_room::allows(s.id)))
+            .map(|s| tool_selection::ToolEntry {
+                id: s.id.to_string(),
+                summary: s.summary.to_string(),
+                toolset: s.toolset.id().to_string(),
+                schema: registry.input_schema(s),
+            })
+            .collect();
+        tool_selection::search(&entries, &self.selection().unwrap_or_default(), args)
+    }
+
     fn tools_call(&self, id: &Value, params: &Value, token: &CancelToken) -> Value {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let asked = params.get("name").and_then(Value::as_str).unwrap_or_default();
+        let given = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        // `call_tool` runs the tool it names, answered as that tool (provenance, size, approvals).
+        let (name, args) = if asked == tool_selection::CALL_TOOL {
+            match tool_selection::unwrap_call(&given) {
+                Ok(call) => call,
+                Err(e) => return ok_response(id.clone(), tool_error_body(&e)),
+            }
+        } else {
+            (asked.to_string(), given)
+        };
+        let name = name.as_str();
         let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).cloned();
         let seq = Arc::new(AtomicU64::new(0));
         let result = match name {
             "list_toolsets" => Ok(ToolOutput::Value(self.toolsets_json())),
             "enable_toolset" => self.call_enable(&args),
+            tool_selection::SEARCH_TOOL => Ok(ToolOutput::Value(self.search_json(&args))),
             "" => Err(ToolError::invalid("tools/call needs a tool name")),
             _ => self.call_engine(name, args, token, progress_token.as_ref(), seq.clone()),
         };
@@ -879,6 +912,26 @@ fn meta_list_toolsets() -> Value {
         "description": "List the groups of tools (native code, Android, web, Electron, runtime…) with how many tools each has and whether it is enabled in this connection.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         "annotations": {"title": "List toolsets", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    })
+}
+
+fn meta_search_tools() -> Value {
+    json!({
+        "name": tool_selection::SEARCH_TOOL,
+        "title": "Search all tools",
+        "description": tool_selection::search_description(),
+        "inputSchema": tool_selection::search_schema(),
+        "annotations": {"title": "Search all tools", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+    })
+}
+
+fn meta_call_tool() -> Value {
+    json!({
+        "name": tool_selection::CALL_TOOL,
+        "title": "Run any tool",
+        "description": tool_selection::call_description(),
+        "inputSchema": tool_selection::call_schema(),
+        "annotations": {"title": "Run any tool", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
     })
 }
 

@@ -49,6 +49,7 @@ pub mod notes;
 mod output;
 pub mod project;
 pub mod question;
+pub mod recall;
 pub mod runs;
 pub mod self_check;
 pub mod stacks;
@@ -280,7 +281,7 @@ impl RebuildRun {
                 // continuation and no study kept in this mode) starts a new one.
                 let continuing = opts.continuing || (opts.message.is_none() && kept_without_api.in_mode);
                 if !continuing && !ws.capture_dir().exists() {
-                    let _ = std::fs::remove_file(ws.transcript_path());
+                    crate::context::forget(&ws.transcript_path());
                 }
                 Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep)?)
             }
@@ -290,7 +291,7 @@ impl RebuildRun {
         let fresh = opts.message.is_none() || !ws.capture_dir().exists();
         let extractor = match hub.chosen(Role::Extractor).and_then(|n| hub.config().get(&n).cloned()) {
             Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
-                let _ = std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT));
+                crate::context::forget(&ws.root.join(EXTRACT_TRANSCRIPT));
                 Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)))?))
             }
             _ => None,
@@ -784,7 +785,8 @@ impl Worker {
         use crate::tool_pick::{self, Picker, ToolPicking};
         let limit = tool_pick::limit_for(&entry.options);
         let catalog = tool_pick::catalog(self.engine.registry(), !spec.deep, None);
-        let picks = limit.filter(|l| Picker::needed(catalog.len(), *l));
+        // The pick leaves room for search_tools and call_tool, which reach the tools it leaves out.
+        let picks = limit.filter(|l| Picker::needed(catalog.len(), *l)).map(tool_pick::pick_size);
         let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| Picker {
             backend: entry.config.name.clone(),
             catalog: catalog.clone(),

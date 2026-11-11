@@ -49,6 +49,13 @@ const NOTES_OPEN: &str = "<<<notes>>>";
 const NOTES_CLOSE: &str = "<<<end of notes>>>";
 const PROMPT_OPEN: &str = "<<<request>>>";
 const PROMPT_CLOSE: &str = "<<<end of request>>>";
+const CHECKLIST_OPEN: &str = "<<<checklist>>>";
+const CHECKLIST_CLOSE: &str = "<<<end of checklist>>>";
+/// The tools a builder sets its checklist with (the plan the person watches): ours for API
+/// builders, and Claude Code's, which has the same shape (`{todos: [{content, activeForm, status}]}`).
+pub const CHECKLIST_TOOLS: &[&str] = &["build_checklist", "TodoWrite"];
+/// Characters of a kept checklist (a plan of a few dozen steps fits easily).
+const MAX_CHECKLIST_CHARS: usize = 8_000;
 
 /// A backend's compaction settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +112,8 @@ pub struct Compacted {
     pub after: u64,
     pub passes: usize,
     pub chunks: usize,
+    /// The messages the notes replaced, word for word, for the conversation's archive.
+    pub replaced: Vec<Msg>,
 }
 
 /// What a compaction request asks: the instructions, the text, and the most it may answer.
@@ -129,6 +138,19 @@ pub fn compact(
     ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Compacted, CompactError> {
+    compact_with(history, cfg, limit, None, ask, progress)
+}
+
+/// [`compact`], with `recall` (how to look up the replaced messages, when they are kept) told to
+/// the agent in the notes message.
+pub fn compact_with(
+    history: &[Msg],
+    cfg: Compaction,
+    limit: u64,
+    recall: Option<&str>,
+    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Compacted, CompactError> {
     let before = estimate_tokens(history);
     let target = limit / TARGET_DIVISOR;
     let (clean, earlier) = take_notes(history);
@@ -145,10 +167,13 @@ pub fn compact(
     let first = cfg.keep.saturating_sub(in_head).min(requests.len());
     let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
     let kept_requests: Vec<String> = requests.iter().take(first).chain(requests.iter().skip(last_from)).cloned().collect();
-    let kept = estimate_tokens(head)
-        .saturating_add(estimate_tokens(tail))
-        .saturating_add(text_tokens(&notes_text("", &kept_requests)))
-        .saturating_add(MIN_NOTES_TOKENS);
+    // The builder's checklist (the plan the person watches) stays word for word too: notes would
+    // lose its steps and their status, and the builder would carry on without its plan. When the
+    // tail has a newer one, that one is still in the conversation.
+    let checklist = if latest_checklist(tail).is_some() { None } else { latest_checklist(middle).or(earlier.checklist) };
+    let verbatim = Verbatim { requests: kept_requests, checklist, recall: recall.map(str::to_string) };
+    let kept =
+        estimate_tokens(head).saturating_add(estimate_tokens(tail)).saturating_add(text_tokens(&notes_text("", &verbatim))).saturating_add(MIN_NOTES_TOKENS);
     if kept >= target {
         return Err(CompactError::Preserved { kept, target, keep: cfg.keep });
     }
@@ -158,7 +183,7 @@ pub fn compact(
     let parts = chunks(&text, chunk_chars);
     // What the person asked stays in the conversation, so the notes needn't repeat it, but each
     // request sees it: without it a live run's notes said the requirements were unknown.
-    let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(kept_requests.iter().cloned()).collect();
+    let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(verbatim.requests.iter().cloned()).collect();
     let asked = cut(&asked.join("\n\n"), MAX_ASKED_CHARS);
     let mut notes = earlier.notes;
     for (i, part) in parts.iter().enumerate() {
@@ -166,26 +191,26 @@ pub fn compact(
         let prompt = chunk_prompt(&asked, &notes, i + 1, parts.len(), part);
         notes = answer(ask, &system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
     }
-    let mut out = rebuilt(head, &notes, &kept_requests, tail);
+    let mut out = rebuilt(head, &notes, &verbatim, tail);
     let mut passes = 1;
     if estimate_tokens(&out) > target {
         // A second pass: the notes alone, shortened to what's left after the kept messages.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS);
         progress(Progress { pass: 2, index: 1, count: 1 });
         let prompt = format!(
-            "These are the working notes of a long conversation, and they're too long. Rewrite them in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
+            "These are the working notes of a long conversation, and they're too long. Rewrite them in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left. Shorten everything else before the findings about the original, and keep each finding's values exactly.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
             words(room),
             notes.trim()
         );
         notes = answer(ask, &system_prompt(words(room)), &prompt, room)?;
-        out = rebuilt(head, &notes, &kept_requests, tail);
+        out = rebuilt(head, &notes, &verbatim, tail);
         passes = 2;
     }
     let after = estimate_tokens(&out);
     if after > target {
         return Err(CompactError::StillTooLarge { size: after, target });
     }
-    Ok(Compacted { history: out, before, after, passes, chunks: parts.len() })
+    Ok(Compacted { history: out, before, after, passes, chunks: parts.len(), replaced: middle.to_vec() })
 }
 
 /// One request's answer, refused when empty.
@@ -212,9 +237,13 @@ fn text_tokens(text: &str) -> u64 {
 /// What the summariser is told.
 fn system_prompt(words: u64) -> String {
     format!(
-        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools."
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}"
     )
 }
+
+/// The part of the summariser's instructions for what was learned about the software studied:
+/// this is reverse-engineering work, and a finding paraphrased is a finding lost.
+const RE_NOTES: &str = "The work studies existing software (reverse engineering) to rebuild it, so what was learned about the original is the most valuable part of the notes: keep a \"Findings about the original\" section and never drop an entry from it unless it was proved wrong (then say so). Copy each detail character for character, never rounded, reworded or converted: addresses, offsets, sizes and constants (hex as written); function, symbol, class, method, export and import names; file formats and their layouts (magic bytes, header and record fields with offsets, types, sizes and byte order); data and save structures; strings and messages the original shows; protocols, endpoints, IPC channels and their messages; keys in config and registry; asset names, archive paths and their formats; engine, framework, compiler and library names with versions; screen sizes, timings, colours, speeds and other values the rebuild must match; evidence ids, finding ids and their confidence; hypotheses and whether each was confirmed; open unknowns. For each, say where it came from (the tool, the file and offset, or the address).";
 
 fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str) -> String {
     let notes = if notes.trim().is_empty() { "(none yet)" } else { notes.trim() };
@@ -288,11 +317,33 @@ pub fn plan(history: &[Msg], keep: usize) -> Option<Plan> {
     (tail > head).then_some(Plan { head, tail })
 }
 
-/// Notes and requests carried by messages that replaced earlier ones.
+/// Notes, requests and the checklist carried by messages that replaced earlier ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Earlier {
     notes: String,
     requests: Vec<String>,
+    checklist: Option<String>,
+}
+
+/// What a notes message keeps word for word.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Verbatim {
+    requests: Vec<String>,
+    /// The latest checklist's input as JSON (`{"todos": [...]}`), ready to send again.
+    checklist: Option<String>,
+    /// How to look up the replaced messages (set again by each compaction, never read back).
+    recall: Option<String>,
+}
+
+/// The input of the newest checklist call in `messages`, as JSON text.
+fn latest_checklist(messages: &[Msg]) -> Option<String> {
+    messages.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|b| match b {
+        Block::ToolUse { name, input, .. } if CHECKLIST_TOOLS.contains(&name.as_str()) => {
+            let todos = input.get("todos").filter(|t| t.is_array())?;
+            Some(cut(&serde_json::json!({ "todos": todos }).to_string(), MAX_CHECKLIST_CHARS))
+        }
+        _ => None,
+    })
 }
 
 /// The conversation without earlier notes, and what they held: their text blocks are taken out
@@ -305,12 +356,13 @@ fn take_notes(history: &[Msg]) -> (Vec<Msg>, Earlier) {
         if m.role == Speaker::User {
             m.blocks.retain(|b| match b {
                 Block::Text { text } if text.starts_with(NOTES_PREFIX) => {
-                    let (notes, requests) = read_notes(text);
+                    let (notes, kept) = read_notes(text);
                     if !earlier.notes.is_empty() {
                         earlier.notes.push_str("\n\n");
                     }
                     earlier.notes.push_str(&notes);
-                    earlier.requests.extend(requests);
+                    earlier.requests.extend(kept.requests);
+                    earlier.checklist = kept.checklist.or(earlier.checklist.take());
                     false
                 }
                 _ => true,
@@ -323,8 +375,8 @@ fn take_notes(history: &[Msg]) -> (Vec<Msg>, Earlier) {
     (joined(out), earlier)
 }
 
-/// A notes message's notes and kept requests; an older summary is all notes.
-fn read_notes(text: &str) -> (String, Vec<String>) {
+/// A notes message's notes and what it kept word for word; an older summary is all notes.
+fn read_notes(text: &str) -> (String, Verbatim) {
     let between = |s: &str, open: &str, close: &str| -> Vec<String> {
         let mut found = Vec::new();
         let mut rest = s;
@@ -336,15 +388,16 @@ fn read_notes(text: &str) -> (String, Vec<String>) {
         found
     };
     let notes = between(text, NOTES_OPEN, NOTES_CLOSE);
-    let requests = between(text, PROMPT_OPEN, PROMPT_CLOSE);
+    let kept = Verbatim { requests: between(text, PROMPT_OPEN, PROMPT_CLOSE), checklist: between(text, CHECKLIST_OPEN, CHECKLIST_CLOSE).pop(), recall: None };
     match notes.into_iter().next() {
-        Some(notes) => (notes, requests),
-        None => (text.trim().to_string(), requests),
+        Some(notes) => (notes, kept),
+        None => (text.trim().to_string(), kept),
     }
 }
 
 /// The message that replaces the middle.
-fn notes_text(notes: &str, requests: &[String]) -> String {
+fn notes_text(notes: &str, kept: &Verbatim) -> String {
+    let requests = &kept.requests;
     let mut text = format!(
         "{NOTES_PREFIX}compacted into these notes to save room. Every path, URL and id in them can be looked up again with your tools.)\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
         notes.trim()
@@ -355,13 +408,23 @@ fn notes_text(notes: &str, requests: &[String]) -> String {
             text.push_str(&format!("\n{PROMPT_OPEN}\n{}\n{PROMPT_CLOSE}", r.trim()));
         }
     }
+    if let Some(checklist) = &kept.checklist {
+        text.push_str(&format!(
+            "\n\nYour checklist as you last set it, word for word (the person watches it; carry on with its open steps, and call build_checklist again with the whole list as their status changes):\n{CHECKLIST_OPEN}\n{}\n{CHECKLIST_CLOSE}",
+            checklist.trim()
+        ));
+    }
+    if let Some(recall) = &kept.recall {
+        text.push_str("\n\n");
+        text.push_str(recall.trim());
+    }
     text.push_str("\n\nContinue the task from here.");
     text
 }
 
-fn rebuilt(head: &[Msg], notes: &str, requests: &[String], tail: &[Msg]) -> Vec<Msg> {
+fn rebuilt(head: &[Msg], notes: &str, kept: &Verbatim, tail: &[Msg]) -> Vec<Msg> {
     let mut out = head.to_vec();
-    out.push(Msg::user_text(notes_text(notes, requests)));
+    out.push(Msg::user_text(notes_text(notes, kept)));
     out.extend(tail.iter().cloned());
     joined(out)
 }

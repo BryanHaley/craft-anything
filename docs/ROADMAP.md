@@ -492,6 +492,13 @@ been run live.
       into notes that keep paths and ids, down to a quarter of the limit, with a second pass when
       one isn't enough; when the kept messages alone are a quarter or more, the turn ends saying
       to lower `compact_keep`. llama.cpp's "exceeds the N-token context" is read as a window too
+- [x] Compaction keeps the builder's latest checklist word for word (a live build's plan sat
+      in the part that was compacted), through any number of compactions
+- [x] Compaction asks for findings about the original (addresses, layouts, names, versions)
+      character for character, and keeps the replaced messages in `transcript-archive.jsonl`,
+      searchable by the builder with `rebuild_conversation_search` (also the activity log)
+- [ ] Trimming (compaction off) still cuts old tool results to 400 characters without archiving
+      them; the builder is told to run the tool again
 - [ ] Offer `auto_compact`, `compact_chunk_tokens` and `compact_keep` in Settings → AI (today
       `config.toml` only); a build with its real limit (131,072 here) hasn't been run to compaction yet
 - [ ] Compaction requests' usage is counted for the message but the feed shows only statuses: show
@@ -782,6 +789,11 @@ Owner: open · Status: in progress
       can't. Unit tests only — claimed: Claude, branch feature/r2.2-tool-picker
 - [ ] Run a Deep build live with `pick_tools` on Copilot (ACP keeps one MCP connection: does it
       refresh its tools on `notifications/tools/list_changed`?) and with an API backend
+- [x] A pick that missed a tool no longer hides it: every picked list also offers
+      `search_tools` (every tool the agent may use, from any toolset, best matches with their
+      input schema; an empty query lists them all a page at a time) and `call_tool` (run any of
+      them by id, answered as that tool), in the MCP server and the API loop; the pick leaves
+      two places of the limit for them
 - [ ] Offer `pick_tools` and `tool_limit` in Settings → AI (today `config.toml` only)
 - [ ] Pick tools for chats too (`AiHub::start`, `SharedConversation`; Codex always lists every
       tool), and for a coding agent over SSH (its tool server can't read the local selection file)

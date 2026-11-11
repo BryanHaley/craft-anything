@@ -4,9 +4,15 @@
 //! build lists every tool. A second session picks the ones the latest prompt needs and writes them
 //! here; our MCP server reads the file each time it lists its tools, and says the list changed when
 //! the file does. One writer (the picker in the AI crate), one reader (the MCP server).
+//!
+//! A pick can miss a tool the agent turns out to need, so every picked list also offers
+//! [`SEARCH_TOOL`] (search all the tools, the left-out ones too) and [`CALL_TOOL`] (run any of them
+//! by id). The MCP server and the API loop both offer them, from the definitions here.
 
 use craft_anything_evidence::ToolError;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The file's current version.
@@ -66,6 +72,181 @@ impl ToolSelection {
     }
 }
 
+/// Searches every tool the agent may use, the ones left out of the pick too. With the next tool,
+/// it is how an agent with a picked list reaches the rest: both are offered beside every pick.
+pub const SEARCH_TOOL: &str = "search_tools";
+/// Runs any tool the agent may use by id, whether or not this step's pick offers it.
+pub const CALL_TOOL: &str = "call_tool";
+/// Places of an agent's tool limit that [`SEARCH_TOOL`] and [`CALL_TOOL`] take, so a pick
+/// leaves room for them.
+pub const RESERVED_SLOTS: usize = 2;
+/// Results on one page unless the agent asks for more, and the most it may ask for.
+const PAGE: usize = 40;
+const MAX_PAGE: usize = 200;
+/// The best matches of a search that come with their input schema, so they can be called.
+const SCHEMA_HITS: usize = 5;
+/// The most of a query read, in characters.
+const MAX_QUERY_CHARS: usize = 500;
+
+/// One tool as [`search`] sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolEntry {
+    pub id: String,
+    pub summary: String,
+    pub toolset: String,
+    pub schema: Value,
+}
+
+pub fn search_description() -> String {
+    format!(
+        "Search every tool you may use, including the many not in your list this step (your list holds only those picked for it). \
+         Give words for what you need (\"extract pak archive\", \"page screenshot\") or a tool id; an empty query lists them all, \
+         a page at a time. The best matches come with their input schema: run one with {CALL_TOOL}."
+    )
+}
+
+pub fn search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Words for what you need, or a tool id. Empty lists every tool."},
+            "offset": {"type": "integer", "minimum": 0, "description": "Skip this many results (for the next page)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE, "description": "Results per page (40 unless set)."}
+        }
+    })
+}
+
+pub fn call_description() -> String {
+    format!(
+        "Run any tool by id, including one not in your list this step: find it and its input with {SEARCH_TOOL}, then pass its \
+         id as `tool` and its input as `arguments`. A tool in your list can be called directly."
+    )
+}
+
+pub fn call_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "tool": {"type": "string", "description": "The tool's id, as search_tools shows it."},
+            "arguments": {"type": "object", "description": "The tool's input, as its input schema describes."}
+        },
+        "required": ["tool"]
+    })
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).map(str::to_lowercase).collect()
+}
+
+/// [`SEARCH_TOOL`]'s answer: the tools matching `input.query` (all of them when it's empty), best
+/// first, a page at a time, each saying whether this step's list offers it (`offered`).
+pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) -> Value {
+    let query: String = input.get("query").and_then(Value::as_str).unwrap_or_default().trim().chars().take(MAX_QUERY_CHARS).collect();
+    let as_count = |key: &str| input.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let offset = as_count("offset").unwrap_or(0);
+    let limit = as_count("limit").unwrap_or(PAGE).clamp(1, MAX_PAGE);
+    let matches: Vec<&ToolEntry> = if query.is_empty() {
+        entries.iter().collect()
+    } else {
+        let id_like = query.to_lowercase().replace([' ', '-'], "_");
+        let wanted = words(&query);
+        let mut scored: Vec<(usize, usize, &ToolEntry)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let id = e.id.to_lowercase();
+                let id_words = words(&id.replace('_', " "));
+                let summary_words = words(&e.summary);
+                let toolset_words = words(&e.toolset);
+                let mut score: usize = 0;
+                if id == id_like {
+                    score = score.saturating_add(1000);
+                } else if id.contains(&id_like) {
+                    score = score.saturating_add(20);
+                }
+                for w in &wanted {
+                    if id_words.contains(w) {
+                        score = score.saturating_add(3);
+                    } else if id.contains(w.as_str()) {
+                        score = score.saturating_add(2);
+                    }
+                    if summary_words.contains(w) {
+                        score = score.saturating_add(1);
+                    }
+                    if toolset_words.contains(w) {
+                        score = score.saturating_add(1);
+                    }
+                }
+                (score, i, e)
+            })
+            .filter(|(score, ..)| *score > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, e)| e).collect()
+    };
+    let total = matches.len();
+    let tools: Vec<Value> = matches
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(limit)
+        .map(|(rank, e)| {
+            let mut v = json!({"id": e.id, "summary": e.summary, "toolset": e.toolset, "offered": offered.contains(&e.id)});
+            if !query.is_empty()
+                && rank < SCHEMA_HITS
+                && let Some(o) = v.as_object_mut()
+            {
+                o.insert("input_schema".into(), e.schema.clone());
+            }
+            v
+        })
+        .collect();
+    let mut out = json!({"query": query, "total": total, "offset": offset, "tools": tools});
+    if let Some(o) = out.as_object_mut() {
+        let next = offset.saturating_add(limit);
+        if next < total {
+            o.insert("next_offset".into(), json!(next));
+        }
+        let note = if total == 0 {
+            format!("No tool matches {query:?}. Try other words, or an empty query to list them all.")
+        } else if query.is_empty() {
+            format!("Search with words to get input schemas; run a tool with {CALL_TOOL}.")
+        } else {
+            format!("Run one with {CALL_TOOL} {{\"tool\": <id>, \"arguments\": {{…}}}}; search for an id to see its input schema.")
+        };
+        o.insert("note".into(), json!(note));
+    }
+    out
+}
+
+/// The tool and input a [`CALL_TOOL`] call names. Its `arguments` may come as an object or as
+/// JSON text (some models send it that way); missing is no input.
+pub fn unwrap_call(input: &Value) -> Result<(String, Value), ToolError> {
+    let tool = input.get("tool").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    if tool.is_empty() {
+        return Err(
+            ToolError::invalid(format!("{CALL_TOOL} needs the id of the tool to run, as `tool`.")).with_remediation(format!("Find the id with {SEARCH_TOOL}."))
+        );
+    }
+    if tool == CALL_TOOL || tool == SEARCH_TOOL {
+        return Err(ToolError::invalid(format!("Call {tool} directly, not through {CALL_TOOL}.")));
+    }
+    let arguments = match input.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(text)) if text.trim().is_empty() => json!({}),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).map_err(|e| {
+            ToolError::invalid(format!("{CALL_TOOL}'s `arguments` for {tool} isn't valid JSON: {e}"))
+                .with_remediation("Pass the tool's input as a JSON object.")
+        })?,
+        Some(v) => v.clone(),
+    };
+    if !arguments.is_object() {
+        return Err(ToolError::invalid(format!("{CALL_TOOL}'s `arguments` for {tool} must be an object."))
+            .with_remediation(format!("Pass the tool's input as a JSON object; {SEARCH_TOOL} shows its input schema.")));
+    }
+    Ok((tool.to_string(), arguments))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +268,64 @@ mod tests {
         assert!(ToolSelection::parse(br#"{"tools": ["a"]}"#).is_err());
         assert!(ToolSelection::parse(b"not json").is_err());
         assert!(ToolSelection::parse(br#"{"version": 1, "tools": "a"}"#).is_err());
+    }
+
+    fn entry(id: &str, summary: &str, toolset: &str) -> ToolEntry {
+        ToolEntry { id: id.into(), summary: summary.into(), toolset: toolset.into(), schema: json!({"type": "object", "properties": {id: {}}}) }
+    }
+
+    fn entries() -> Vec<ToolEntry> {
+        vec![
+            entry("build_file_write", "Write a file in the project", "build"),
+            entry("game_pak_extract", "Extract the files of a game's pak archive", "formats"),
+            entry("web_page_capture", "Take a screenshot of a page", "web"),
+            entry("game_pak_list", "List what a pak archive holds", "formats"),
+        ]
+    }
+
+    fn ids(v: &Value) -> Vec<String> {
+        v["tools"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn a_search_finds_tools_left_out_of_the_pick_best_first_with_their_input() {
+        let offered = BTreeSet::from(["build_file_write".to_string()]);
+        let found = search(&entries(), &offered, &json!({"query": "extract pak archive"}));
+        assert_eq!(ids(&found), ["game_pak_extract", "game_pak_list"]);
+        assert_eq!(found["tools"][0]["offered"], false);
+        assert_eq!(found["tools"][0]["input_schema"], json!({"type": "object", "properties": {"game_pak_extract": {}}}));
+        // An id finds that tool first, and says whether it's already offered.
+        let by_id = search(&entries(), &offered, &json!({"query": "build_file_write"}));
+        assert_eq!(ids(&by_id)[0], "build_file_write");
+        assert_eq!(by_id["tools"][0]["offered"], true);
+        let none = search(&entries(), &offered, &json!({"query": "zzz"}));
+        assert_eq!(none["total"], 0);
+        assert!(none["note"].as_str().unwrap().contains("empty query"));
+    }
+
+    #[test]
+    fn an_empty_search_lists_every_tool_a_page_at_a_time_without_schemas() {
+        let page = search(&entries(), &BTreeSet::new(), &json!({"limit": 3}));
+        assert_eq!(ids(&page), ["build_file_write", "game_pak_extract", "web_page_capture"]);
+        assert_eq!(page["total"], 4);
+        assert_eq!(page["next_offset"], 3);
+        assert!(page["tools"][0].get("input_schema").is_none(), "a full listing stays short");
+        let rest = search(&entries(), &BTreeSet::new(), &json!({"offset": 3, "limit": 3}));
+        assert_eq!(ids(&rest), ["game_pak_list"]);
+        assert!(rest.get("next_offset").is_none());
+        // Nonsense paging is clamped, not refused.
+        assert_eq!(ids(&search(&entries(), &BTreeSet::new(), &json!({"offset": 99, "limit": 0}))).len(), 0);
+    }
+
+    #[test]
+    fn a_call_names_its_tool_and_input_in_any_shape_models_send() {
+        assert_eq!(unwrap_call(&json!({"tool": "web_page_capture", "arguments": {"url": "x"}})).unwrap(), ("web_page_capture".into(), json!({"url": "x"})));
+        assert_eq!(unwrap_call(&json!({"tool": " web_page_capture ", "arguments": "{\"url\": \"x\"}"})).unwrap().1, json!({"url": "x"}));
+        assert_eq!(unwrap_call(&json!({"tool": "core_session_show"})).unwrap().1, json!({}));
+        assert!(unwrap_call(&json!({})).is_err());
+        assert!(unwrap_call(&json!({"tool": CALL_TOOL})).is_err(), "no calls through itself");
+        assert!(unwrap_call(&json!({"tool": "x", "arguments": "{broken"})).is_err());
+        assert!(unwrap_call(&json!({"tool": "x", "arguments": [1]})).is_err());
     }
 
     #[test]

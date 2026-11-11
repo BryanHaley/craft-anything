@@ -70,6 +70,7 @@ pub const TOOLS: &[&str] = &[
     "rebuild_start",
     "rebuild_status",
     "rebuild_activity_show",
+    "rebuild_conversation_search",
     "rebuild_check",
     "rebuild_note",
     "rebuild_note_withdraw",

@@ -9,6 +9,7 @@ use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReas
 use crate::price::{self, Meter};
 use crate::prompt;
 use crate::{AgentEvent, Conversation, TurnFailure};
+use craft_anything_engine::tool_selection;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Registry, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
@@ -239,6 +240,16 @@ fn error_text(e: &ToolError) -> String {
     serde_json::to_string(&json!({"error": e})).unwrap_or_else(|_| e.message.clone())
 }
 
+/// What the feed says after a compaction: the messages' size, and the whole request's against the
+/// limit, so both numbers can be compared with the one that started it.
+fn compacted_status(before: u64, after: u64, request_before: u64, request_after: u64, limit: u64, parts: usize) -> String {
+    let rest = request_before.saturating_sub(before);
+    format!(
+        "Compacted the conversation's messages from about {before} to {after} tokens ({parts} part{} read). With the instructions and tools (about {rest} more), a request is now about {request_after} of its {limit}-token limit, down from {request_before}.",
+        if parts == 1 { "" } else { "s" }
+    )
+}
+
 /// Consent waiters shared between the worker and the UI-facing handle.
 type Waiters = Arc<Mutex<HashMap<String, Sender<bool>>>>;
 
@@ -302,6 +313,7 @@ const LOCAL_BUILDER_CORE: &[&str] = &[
     "core_unknowns_show",
     "core_unknown_add",
     "core_unknown_edit",
+    crate::rebuild::tools::CONVERSATION_TOOL,
 ];
 
 /// Drop the Core tools a local builder doesn't need (the models that can take them all don't pass
@@ -358,12 +370,28 @@ impl AgentLoop {
         self.history.iter().rev().filter(|m| m.role == Speaker::User).map(Msg::text).find(|t| !t.trim().is_empty()).unwrap_or_default()
     }
 
+    /// This step's picked tools, once a pick was made ([`LoopConfig::picked_tools`]).
+    fn picked(&self) -> Option<BTreeSet<String>> {
+        self.cfg.picked_tools.as_ref().and_then(|p| p.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
     fn all_tool_defs(&self) -> Vec<ToolDef> {
-        let picked = self.cfg.picked_tools.as_ref().and_then(|p| p.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let picked = self.picked();
         if let Some(picked) = picked {
-            // The pick names every tool offered: adding toolsets would only go over the limit.
+            // The pick names every tool offered: adding toolsets would only go over the limit. Two
+            // more reach the tools it left out (the pick leaves room for them).
             let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
-            let tools: Vec<ToolDef> = self.host.tools(&every).into_iter().filter(|t| picked.contains(&t.name)).collect();
+            let mut tools: Vec<ToolDef> = self.host.tools(&every).into_iter().filter(|t| picked.contains(&t.name)).collect();
+            tools.push(ToolDef {
+                name: tool_selection::SEARCH_TOOL.into(),
+                description: tool_selection::search_description(),
+                schema: tool_selection::search_schema(),
+            });
+            tools.push(ToolDef {
+                name: tool_selection::CALL_TOOL.into(),
+                description: tool_selection::call_description(),
+                schema: tool_selection::call_schema(),
+            });
             return crate::anthropic::sorted(tools);
         }
         let mut tools = self.host.tools(&self.enabled);
@@ -540,6 +568,20 @@ impl AgentLoop {
         self.history.push(Msg { role: Speaker::User, blocks });
     }
 
+    /// Keep `replaced` (messages about to leave the conversation) in the transcript's archive,
+    /// word for word. Returns whether they're kept, so the builder is told it can look them up.
+    fn archive(&self, replaced: &[Msg]) -> bool {
+        let Some(p) = &self.cfg.transcript else { return false };
+        match context::archive(p, replaced, self.cfg.deep) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("couldn't keep the replaced messages: {}", e.message);
+                self.host.journal("error", json!({"kind": "archive", "message": e.message}));
+                false
+            }
+        }
+    }
+
     /// Keep the conversation in its transcript file, when it has one.
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript
@@ -644,6 +686,7 @@ impl AgentLoop {
         } else {
             text
         };
+        let text = if self.archive(&self.history[..cut]) { format!("{}\n\n{}", text.trim(), context::RECALL_HINT) } else { text };
         let before = self.history.len();
         self.history = context::summarised(&self.history, cut, &text);
         self.host.journal("context", json!({"action": "summary", "messages_before": before, "messages_after": self.history.len()}));
@@ -656,12 +699,17 @@ impl AgentLoop {
     fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
         let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
         let local = self.chain.get(self.current).is_some_and(|s| s.local);
-        self.emit(AgentEvent::Status { text: format!("The conversation is about {size} tokens, over its {budget}-token limit; compacting it…") });
+        self.emit(AgentEvent::Status {
+            text: format!(
+                "A request is about {size} tokens with the instructions and tools, over its {budget}-token limit; compacting the conversation's messages…"
+            ),
+        });
         let mut total = Usage::default();
         let mut total_cost = Some(0.0);
         let history = self.history.clone();
         let events = self.events.clone();
         let stop = self.stop.clone();
+        let recall = self.cfg.transcript.is_some().then_some(context::RECALL_HINT);
         let result = {
             let current = self.current;
             let chain = &mut self.chain;
@@ -699,18 +747,26 @@ impl AgentLoop {
                 };
                 let _ = events.send(AgentEvent::Status { text });
             };
-            crate::compact::compact(&history, cfg, budget, &mut ask, &mut progress)
+            crate::compact::compact_with(&history, cfg, budget, recall, &mut ask, &mut progress)
         };
         match result {
             Ok(done) => {
+                // Kept before they leave the conversation; a failure is logged and the work goes
+                // on (the notes still have what matters).
+                self.archive(&done.replaced);
+                // `size` is the whole request that passed the limit; `done` measures the messages
+                // alone. What isn't messages (the instructions, the tools, and how far the
+                // estimate is from the server's count) goes with every request, so the request
+                // after compaction is about that plus the compacted messages.
+                let rest = size.saturating_sub(done.before);
+                let request_after = done.after.saturating_add(rest);
                 self.host.journal(
                     "context",
                     json!({"action": "compaction", "tokens_before": done.before, "tokens_after": done.after, "budget": budget,
+                           "request_before": size, "request_after": request_after,
                            "chunks": done.chunks, "passes": done.passes, "messages_before": history.len(), "messages_after": done.history.len()}),
                 );
-                self.emit(AgentEvent::Status {
-                    text: format!("Compacted the conversation from about {} to {} tokens ({} parts read).", done.before, done.after, done.chunks),
-                });
+                self.emit(AgentEvent::Status { text: compacted_status(done.before, done.after, size, request_after, budget, done.chunks) });
                 self.history = done.history;
                 self.last_input = 0;
                 self.last_history_estimate = 0;
@@ -857,6 +913,19 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
+            // `call_tool` runs the tool it names: the feed, the checks and the stall count see that tool.
+            let (name, input) = if name == tool_selection::CALL_TOOL {
+                match tool_selection::unwrap_call(input) {
+                    Ok(call) => call,
+                    Err(e) => {
+                        out.push(Block::ToolResult { tool_use_id: id.clone(), content: error_text(&e), is_error: true });
+                        continue;
+                    }
+                }
+            } else {
+                (name.clone(), input.clone())
+            };
+            let (name, input) = (&name, &input);
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
@@ -881,6 +950,23 @@ impl AgentLoop {
                 let text = json!({"toolsets": list}).to_string();
                 return (text, true, "Listed toolsets".into(), None);
             }
+            tool_selection::SEARCH_TOOL => {
+                let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+                let entries: Vec<tool_selection::ToolEntry> = self
+                    .host
+                    .tools(&every)
+                    .into_iter()
+                    .map(|t| tool_selection::ToolEntry {
+                        toolset: self.host.toolset_of(&t.name).map(|s| s.id().to_string()).unwrap_or_default(),
+                        id: t.name,
+                        summary: t.description,
+                        schema: t.schema,
+                    })
+                    .collect();
+                let found = tool_selection::search(&entries, &self.picked().unwrap_or_default(), &input);
+                let n = found.get("total").and_then(Value::as_u64).unwrap_or(0);
+                return (found.to_string(), true, format!("Found {n} tools"), None);
+            }
             "enable_toolset" => {
                 let id = input.get("toolset").and_then(Value::as_str).unwrap_or_default();
                 return match self.host.toolsets().into_iter().find(|t| t.id() == id) {
@@ -902,7 +988,8 @@ impl AgentLoop {
                 let e = ToolError::invalid(format!("No tool named {name}"));
                 return (error_text(&e), false, e.message, None);
             }
-            Some(t) if !self.enabled.contains(&t) => {
+            // A picked list spans every toolset, and call_tool reaches any of them.
+            Some(t) if !self.enabled.contains(&t) && self.picked().is_none() => {
                 let e = ToolError::invalid(format!("{name} is in the {} toolset, which isn't enabled.", t.id()))
                     .with_remediation(format!("Call enable_toolset with toolset={} first.", t.id()));
                 return (error_text(&e), false, e.message, None);
@@ -1007,6 +1094,11 @@ impl ApiConversation {
         // A kept conversation continues where it stopped, in the mode it ran in.
         let history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
         let resumed = !history.is_empty();
+        // A new conversation replaces the kept one at its first save: the old one's archive goes
+        // with it, so the builder never reads another conversation's messages as its own.
+        if let Some(p) = cfg.transcript.as_deref().filter(|_| !resumed) {
+            let _ = std::fs::remove_file(context::archive_path(p));
+        }
         let mut agent = AgentLoop {
             host,
             chain,
@@ -1437,6 +1529,73 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::TurnDone { cost_usd: Some(_), .. })));
     }
 
+    /// A [`Scripted`] model that also records the tools each request offers.
+    struct OfferedTools {
+        script: Scripted,
+        offered: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ChatModel for OfferedTools {
+        fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.offered.lock().unwrap().push(req.tools.iter().map(|t| t.name.clone()).collect());
+            self.script.turn(req, on_delta, stop)
+        }
+        fn model(&self) -> String {
+            "scripted".into()
+        }
+    }
+
+    /// A picked list can miss a tool the model needs. Beside the pick it's offered search_tools,
+    /// which finds the tools left out (from any toolset, with their input), and call_tool, which runs
+    /// one as if it were called by name: consent, the feed and the result are that tool's.
+    #[test]
+    fn a_picked_list_reaches_the_tools_it_left_out() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let use_ = |id: &str, name: &str, input: Value| turn(vec![Block::ToolUse { id: id.into(), name: name.into(), input }], StopReason::ToolUse);
+        let script = Scripted {
+            turns: VecDeque::from([
+                use_("a", tool_selection::SEARCH_TOOL, json!({"query": "danger"})),
+                use_("b", tool_selection::CALL_TOOL, json!({"tool": "danger", "arguments": {}})),
+                use_("c", tool_selection::CALL_TOOL, json!({})),
+                turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+            ]),
+            seen: seen.clone(),
+        };
+        let model = OfferedTools { script, offered: offered.clone() };
+        let slot = ModelSlot { name: "Fake".into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let picked: crate::tool_pick::SharedSelection = Arc::new(Mutex::new(Some(BTreeSet::from(["look".to_string()]))));
+        let cfg = LoopConfig { picked_tools: Some(picked), ..LoopConfig::default() };
+        let mut c = ApiConversation::start(host.clone(), vec![slot], cfg).unwrap();
+        c.send("Go");
+        let events = drain_until_done(&mut c, |e, c| {
+            if let AgentEvent::ConsentNeeded { call_id, .. } = e {
+                c.answer_consent(call_id, true);
+            }
+        });
+        assert_eq!(offered.lock().unwrap()[0], ["call_tool", "look", "search_tools"]);
+        let seen = seen.lock().unwrap();
+        let result = |i: usize| match &seen[i].last().unwrap().blocks[0] {
+            Block::ToolResult { content, is_error, .. } => (content.clone(), *is_error),
+            other => panic!("{other:?}"),
+        };
+        let (found, failed) = result(1);
+        let found: Value = serde_json::from_str(&found).unwrap();
+        assert!(!failed);
+        assert_eq!(found["tools"][0]["id"], "danger", "{found}");
+        assert_eq!(found["tools"][0]["offered"], false);
+        assert_eq!(found["tools"][0]["toolset"], "runtime");
+        assert!(found["tools"][0]["input_schema"].is_object());
+        // The Runtime toolset was never enabled: a picked list doesn't need it to be.
+        let (ran, failed) = result(2);
+        assert!(!failed, "{ran}");
+        assert!(host.calls.lock().unwrap().contains(&("danger".into(), true)), "asked for consent, then ran");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { tool, .. } if tool == "danger")), "{events:?}");
+        let (refused, failed) = result(3);
+        assert!(failed && refused.contains("search_tools"), "{refused}");
+    }
+
     /// #399: a model that never gets its code to compile kept going for 400 steps and 9.4M tokens.
     /// A step stops after [`MAX_FAILED_BUILDS`] failed build commands in a row, says why, and keeps
     /// what was done; a build that succeeds starts the count again.
@@ -1679,8 +1838,58 @@ pub(crate) mod tests {
         let statuses: Vec<String> = events.try_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
         assert!(statuses.iter().any(|s| s.starts_with("Compacting the conversation: part 1 of 1")), "{statuses:?}");
         assert!(statuses.iter().any(|s| s.starts_with("Compacted the conversation")), "{statuses:?}");
+        // Both sizes are said, the whole request's next to the limit that started it.
+        let done = statuses.iter().find(|s| s.starts_with("Compacted")).unwrap();
+        assert!(done.contains(&format!("of its {budget}-token limit")), "{done}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
+    }
+
+    /// A kept conversation's replaced messages go to its archive word for word, the notes say how
+    /// to search them, and the search finds a result the notes never mentioned.
+    #[test]
+    fn compaction_keeps_the_replaced_messages_where_the_builder_can_search_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.json");
+        let mut history = long_build(30);
+        if let Some(Block::ToolResult { content, .. }) = history.get_mut(6).and_then(|m| m.blocks.first_mut()) {
+            *content = format!("save header: magic 0x53415645 at 0x0, slot table at 0x1C{}", "x".repeat(4000));
+        }
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app."]);
+        agent.cfg = LoopConfig { transcript: Some(transcript.clone()), deep: false, ..Default::default() };
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert!(agent.history.iter().any(|m| m.text().contains(crate::rebuild::tools::CONVERSATION_TOOL)), "the notes say how to look back");
+        assert!(!agent.history.iter().any(|m| m.text().contains("0x1C")), "the detail left the conversation");
+        let s = crate::rebuild::recall::Search { query: Some("slot table 0x1c".into()), ..Default::default() };
+        let found = crate::rebuild::recall::search(dir.path(), &s).unwrap();
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(found["entries"][0]["part"], "compacted");
+        // A new conversation in the same place doesn't inherit it.
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let slot = ModelSlot {
+            name: "GMK".into(),
+            model: Box::new(Scripted { turns: VecDeque::new(), seen: Arc::default() }),
+            local: true,
+            effort: None,
+            max_turns: 5,
+            context_tokens: 0,
+            compact: None,
+        };
+        std::fs::remove_file(&transcript).unwrap();
+        let fresh = ApiConversation::start(host, vec![slot], LoopConfig { transcript: Some(transcript.clone()), deep: false, ..Default::default() }).unwrap();
+        assert!(!fresh.resumed());
+        assert!(!context::archive_path(&transcript).exists(), "a new conversation starts without the old one's archive");
+    }
+
+    /// The finish message adds back what isn't messages, so its request size is comparable with
+    /// the one that started compaction (a live run's "73,527" read as far under a 120,000 limit).
+    #[test]
+    fn the_compaction_message_says_the_whole_requests_size_too() {
+        let text = compacted_status(73_527, 18_702, 123_524, 68_699, 120_000, 4);
+        assert!(text.contains("from about 73527 to 18702 tokens (4 parts read)"), "{text}");
+        assert!(text.contains("about 49997 more") && text.contains("about 68699 of its 120000-token limit, down from 123524"), "{text}");
+        assert!(compacted_status(10, 5, 10, 5, 100, 1).contains("(1 part read)"));
     }
 
     /// Keeping too much word for word can't reach a quarter: the turn ends with what to change,

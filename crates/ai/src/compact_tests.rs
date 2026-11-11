@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn prompt(text: &str) -> Msg {
     Msg::user_text(text)
@@ -116,6 +116,60 @@ fn the_ends_stay_word_for_word_and_the_middle_becomes_notes_with_its_paths() {
     }
 }
 
+/// This is a reverse-engineering tool: every request asks for what was learned about the
+/// original, character for character, and a second pass shortens everything else first.
+#[test]
+fn every_request_asks_to_keep_findings_about_the_original_exactly() {
+    let history = build(40);
+    let mut model = Notes { seen: Vec::new(), words: 10 };
+    let limit = estimate_tokens(&history);
+    compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut |a| model.ask(a), &mut |_| {}).unwrap();
+    for r in &model.seen {
+        for words in
+            ["Findings about the original", "character for character", "addresses, offsets", "magic bytes", "byte order", "confidence", "open unknowns"]
+        {
+            assert!(r.contains(words), "{words}: {r}");
+        }
+    }
+    let mut seen = Vec::new();
+    let mut ask = |a: Ask<'_>| -> Result<String, ToolError> {
+        seen.push(a.prompt.to_string());
+        Ok(if a.prompt.contains("too long") { "Goal: a notes app.".into() } else { "word ".repeat(20_000) })
+    };
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut ask, &mut |_| {}).unwrap();
+    assert_eq!(out.passes, 2);
+    assert!(seen.last().is_some_and(|r| r.contains("Shorten everything else before the findings about the original")), "{seen:?}");
+}
+
+/// The messages the notes replaced come back word for word for the archive, and the way to look
+/// them up is told once, however many times the conversation is compacted.
+#[test]
+fn the_replaced_messages_come_back_and_the_way_to_search_them_is_told_once() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let recall = Some("Search them with rebuild_conversation_search.");
+    let out = compact_with(&history, cfg, limit, recall, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    assert!(!out.replaced.is_empty());
+    // Neighbours from one side may be joined into one message; their blocks are as they were.
+    let blocks = |h: &[Msg]| h.iter().flat_map(|m| m.blocks.clone()).collect::<Vec<_>>();
+    let (before, after) = (blocks(&history), blocks(&out.history));
+    for b in blocks(&out.replaced) {
+        assert!(before.contains(&b), "word for word: {b:?}");
+        assert!(!after.contains(&b), "replaced: {b:?}");
+    }
+    let mut again = out.history.clone();
+    again.extend(build(40).into_iter().skip(1));
+    let limit = estimate_tokens(&again);
+    let twice = compact_with(&again, cfg, limit, recall, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let told: usize = twice.history.iter().map(|m| m.text().matches("rebuild_conversation_search").count()).sum();
+    assert_eq!(told, 1);
+    assert!(twice.replaced.iter().all(|m| !m.text().contains(NOTES_PREFIX)), "earlier notes aren't archived as messages");
+    // Without a kept conversation, nothing is said about one.
+    let plain = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    assert!(!plain.history.iter().any(|m| m.text().contains("rebuild_conversation_search")));
+}
+
 #[test]
 fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
     let history = build(40);
@@ -209,6 +263,92 @@ fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
     assert!(!all.contains("FIRST NOTES") && all.contains("SECOND NOTES"), "{all}");
     assert_eq!(all.matches(NOTES_OPEN).count(), 1);
     assert_shape(&second.history);
+}
+
+fn checklist(id: &str, done: usize) -> Vec<Msg> {
+    let steps = ["Read the original's code", "Convert the pictures", "Write the rules sheet", "Build the game"];
+    let todos: Vec<Value> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"content": s, "activeForm": format!("Doing: {s}"), "status": if i < done { "completed" } else if i == done { "in_progress" } else { "pending" }}))
+        .collect();
+    vec![
+        Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: "build_checklist".into(), input: json!({"todos": todos}) }] },
+        result(id, 20),
+    ]
+}
+
+fn kept_checklist(history: &[Msg]) -> Vec<Value> {
+    let all: String = history.iter().map(Msg::text).collect();
+    all.split(CHECKLIST_OPEN).skip(1).map(|s| serde_json::from_str(s.split(CHECKLIST_CLOSE).next().unwrap().trim()).unwrap()).collect()
+}
+
+/// A live build's plan sat in the part that was compacted: notes lose a checklist's steps and
+/// their status, and the builder carried on without its plan. The latest checklist is kept word
+/// for word, ready to send again, through any number of compactions, and only the newest.
+#[test]
+fn the_builders_latest_checklist_is_kept_word_for_word_through_compactions() {
+    let mut history = build(40);
+    let early = checklist("plan1", 0);
+    let late = checklist("plan2", 1);
+    history.splice(2..2, early.clone());
+    history.splice(30..30, late.clone());
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let input = |m: &Msg| match &m.blocks[0] {
+        Block::ToolUse { input, .. } => input.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("NOTES".into()), &mut |_| {}).unwrap();
+    assert_shape(&first.history);
+    assert_eq!(kept_checklist(&first.history), [input(&late[0])], "the newest, exactly as sent, once");
+    let notes = first.history.iter().map(Msg::text).find(|t| t.contains(CHECKLIST_OPEN)).unwrap();
+    assert!(notes.contains("call build_checklist again"), "{notes}");
+
+    // Compacting again with no newer checklist keeps the same one, once.
+    let mut longer = first.history.clone();
+    for i in 100..140 {
+        longer.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
+        longer.push(result(&format!("c{i}"), 2000));
+    }
+    longer.push(reply("Done again."));
+    longer.push(prompt("Next step"));
+    let second = compact(&longer, cfg, estimate_tokens(&longer), &mut |_| Ok("NOTES 2".into()), &mut |_| {}).unwrap();
+    assert_eq!(kept_checklist(&second.history), [input(&late[0])]);
+
+    // A newer one in the part replaced takes its place.
+    let newest = checklist("plan3", 3);
+    let mut again = second.history.clone();
+    again.extend(newest.clone());
+    for i in 200..240 {
+        again.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
+        again.push(result(&format!("c{i}"), 2000));
+    }
+    again.push(reply("Nearly there."));
+    again.push(prompt("Keep going"));
+    let third = compact(&again, cfg, estimate_tokens(&again), &mut |_| Ok("NOTES 3".into()), &mut |_| {}).unwrap();
+    assert_eq!(kept_checklist(&third.history), [input(&newest[0])]);
+    assert_shape(&third.history);
+}
+
+/// A checklist still in the kept tail isn't copied into the notes as well.
+#[test]
+fn a_checklist_in_the_kept_tail_is_not_repeated_in_the_notes() {
+    let mut history = build(40);
+    history.splice(2..2, checklist("plan1", 0));
+    let n = history.len();
+    // The last answer (kept with keep = 1) sets the checklist, before the person's last request.
+    history.splice(n - 2..n - 1, checklist("plan2", 2));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("NOTES".into()), &mut |_| {}).unwrap();
+    assert_shape(&out.history);
+    assert!(kept_checklist(&out.history).is_empty());
+    assert!(out.history.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolUse { id, .. } if id == "plan2"))));
+}
+
+#[test]
+fn the_checklist_tools_exist() {
+    let registry = craft_anything_engine::Registry::with_all_tools();
+    assert!(registry.get(CHECKLIST_TOOLS[0]).is_some(), "build_checklist was renamed: update CHECKLIST_TOOLS");
 }
 
 #[test]

@@ -88,6 +88,9 @@ fn the_default_limit_is_128_and_picking_is_off_unless_asked() {
     o.tool_limit = Some(0);
     assert_eq!(limit_for(&o), Some(DEFAULT_TOOL_LIMIT), "zero counts as unset");
     assert!(!Picker::needed(128, 128) && Picker::needed(129, 128));
+    // A pick leaves room for search_tools and call_tool, so the list stays within the limit.
+    assert_eq!(pick_size(32), 30);
+    assert_eq!(pick_size(1), 1);
 }
 
 #[test]

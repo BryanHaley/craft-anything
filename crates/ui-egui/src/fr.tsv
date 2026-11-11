@@ -1309,6 +1309,7 @@ Set an AI's folder	Définir le dossier d'une IA
 Set an AI's program	Définir le programme d'une IA
 Set model options	Définir les options du modèle
 Show a build's activity	Afficher l'activité d'un build
+Search a build's conversation	Chercher dans la conversation d'un build
 Show a project	Afficher un projet
 Show folder	Afficher le dossier
 Show model options	Afficher les options du modèle

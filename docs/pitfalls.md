@@ -362,6 +362,18 @@ markup. The log said only "rejected tool calling", without the server's words. L
 own message when acting on it, and read what it asks for before choosing a fallback: a limit
 the server names is a typed field (`tool_limit`) that the loop keeps to.
 
+**A plan summarised away.** Auto-compaction kept the person's requests word for word but left
+the builder's checklist to the notes; a live build's plan sat in the part that was compacted, and
+notes keep neither its steps nor their status. When the conversation is cut down, anything the
+person watches or the agent works from (its checklist) is kept as it was sent, not described.
+
+**Notes written for a coding task, used for a study.** The compaction prompt asked for paths,
+decisions and what's left, as for any coding conversation; for a reverse-engineering build the
+valuable part is what was learned about the original (an offset, a header's layout, a symbol), and
+a summariser rounds or rewords such values. Say what the domain's facts are and that they're
+copied exactly, and keep the originals somewhere the agent can search, since notes always lose
+something.
+
 **A limit left unset is the largest one.** We sent OpenRouter no `max_tokens`, so it held the
 model's whole output limit (131,072 tokens for Kimi K3.1 Pro) against the key's credit, and a key
 with $35 left of its daily limit was refused with 402 before the model ran (#1213). When a service
