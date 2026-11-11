@@ -1,5 +1,10 @@
 # cs: original Czech UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(přiložen 1 soubor)
+({n} files attached)	(přiloženo souborů: {n})
+Attach files	Přiložit soubory
+Attach files (or drop or paste them here)	Přiložit soubory (nebo je sem přetáhněte či vložte)
+Couldn't attach the files:	Soubory se nepodařilo přiložit:
 OpenCode default	Výchozí v OpenCode
 Model default	Výchozí pro model
 Thinking depth	Hloubka uvažování
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	vaše soubory ve složce jsou apli
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} sestavuje vaše výtvory.
 {name} builds what you make; answers come from {brain}.	{name} sestavuje vaše výtvory; odpovědi poskytuje {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} nelze přiložit: zpráva přijme soubory do 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name} nelze přiložit: zpráva přijímá obrázky do 20 MB.
+{name} can't be attached: it can't be read.	{name} nelze přiložit: nedá se přečíst.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name} nelze přiložit: není to obrázek PNG, JPEG, GIF ani WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} nelze přiložit: je to složka. Přiložte soubory v ní.
 {name} is ready	Připraveno: {name}
 {name} is ready.	Připraveno: {name}.
 {name} isn't available yet in this build.	V tomto sestavení zatím chybí: {name}.

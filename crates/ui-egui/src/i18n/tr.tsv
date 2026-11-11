@@ -1,5 +1,10 @@
 # tr: Turkish UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(1 dosya eklendi)
+({n} files attached)	({n} dosya eklendi)
+Attach files	Dosya ekle
+Attach files (or drop or paste them here)	Dosya ekle (veya buraya sürükleyin ya da yapıştırın)
+Couldn't attach the files:	Dosyalar eklenemedi:
 OpenCode default	OpenCode varsayılanı
 Model default	Model varsayılanı
 Thinking depth	Düşünme derinliği
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	oradaki dosyalarınız uygulamanı
 {mb} MB	{mb} MB
 {name} builds what you make.	Yaptıklarınızı {name} derler.
 {name} builds what you make; answers come from {brain}.	Yaptıklarınızı {name} derler; yanıtlar {brain} kaynağından gelir.
+{name} can't be attached: a message takes files up to 1 GB.	{name} eklenemiyor: bir mesaj en fazla 1 GB dosya alır.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name} eklenemiyor: bir mesaj en fazla 20 MB resim alır.
+{name} can't be attached: it can't be read.	{name} eklenemiyor: okunamıyor.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name} eklenemiyor: PNG, JPEG, GIF veya WebP resmi değil.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} eklenemiyor: bu bir klasör. İçindeki dosyaları ekleyin.
 {name} is ready	{name} hazır
 {name} is ready.	{name} hazır.
 {name} isn't available yet in this build.	{name} bu derlemede henüz kullanılamıyor.

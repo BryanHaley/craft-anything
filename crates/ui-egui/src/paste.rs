@@ -81,15 +81,21 @@ pub fn picture_wanted(ctx: &egui::Context) -> bool {
     now.wanted
 }
 
-/// The pictures on the clipboard, as files: copied picture files as they are, or a copied image
-/// saved as a PNG in `dir` (clearing out old pastes not in `keep`). Empty when it holds neither.
+/// The pictures on the clipboard, as files: copied picture files as they are (any copied files
+/// with `any_file`, for a message), or a copied image saved as a PNG in `dir` (clearing out old
+/// pastes not in `keep`). Empty when it holds neither.
 /// A copied picture a message can't take (over 20 MB, or not a picture inside whatever its name
 /// says) refuses the paste, rather than showing as attached and being left out when the message
 /// goes, or sent as a file the builder can't read. Blocking: run it on a worker.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn read_pictures(dir: &Path, keep: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn read_pictures(dir: &Path, keep: &[PathBuf], any_file: bool) -> Result<Vec<PathBuf>, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("{} {e}", crate::i18n::tr("The clipboard can't be read:")))?;
-    let files: Vec<PathBuf> = clipboard.get().file_list().unwrap_or_default().into_iter().filter(|p| craft_anything_engine::workspace::is_picture(p)).collect();
+    let copied = clipboard.get().file_list().unwrap_or_default();
+    // A message takes any file (the caller's check says why one can't go).
+    if any_file && !copied.is_empty() {
+        return Ok(copied);
+    }
+    let files: Vec<PathBuf> = copied.into_iter().filter(|p| craft_anything_engine::workspace::is_picture(p)).collect();
     if !files.is_empty() {
         return attachable(files);
     }
@@ -236,11 +242,11 @@ mod tests {
         let mut c = arboard::Clipboard::new().unwrap();
         c.set_image(arboard::ImageData { width: 3, height: 2, bytes: vec![200u8; 24].into() }).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let files = read_pictures(dir.path(), &[]).unwrap();
+        let files = read_pictures(dir.path(), &[], false).unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
         let bytes = std::fs::read(&files[0]).unwrap();
         assert_eq!(craft_anything_engine::tools::web_common::png_dimensions(&bytes).unwrap(), (3, 2));
         c.set_text("just text").unwrap();
-        assert!(read_pictures(dir.path(), &[]).unwrap().is_empty(), "text isn't a picture");
+        assert!(read_pictures(dir.path(), &[], true).unwrap().is_empty(), "text isn't a picture");
     }
 }

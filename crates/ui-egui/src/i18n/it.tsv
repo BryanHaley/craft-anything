@@ -1,5 +1,10 @@
 # it: original Italian UI translations (informal "tu"). Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(1 file allegato)
+({n} files attached)	({n} file allegati)
+Attach files	Allega file
+Attach files (or drop or paste them here)	Allega file (o trascinali o incollali qui)
+Couldn't attach the files:	Non ho potuto allegare i file:
 OpenCode default	Predefinito di OpenCode
 Model default	Modello predefinito
 Thinking depth	Profondità di ragionamento
@@ -1366,8 +1371,11 @@ your files there are the app, edited in place	i tuoi file lì sono l'app, modifi
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} costruisce quello che fai.
 {name} builds what you make; answers come from {brain}.	{name} costruisce quello che fai; le risposte arrivano da {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} non si può allegare: un messaggio accetta file fino a 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name} non si può allegare: un messaggio accetta immagini fino a 20 MB.
+{name} can't be attached: it can't be read.	{name} non si può allegare: non si riesce a leggerlo.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name} non si può allegare: non è un'immagine PNG, JPEG, GIF o WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} non si può allegare: è una cartella. Allega i file che contiene.
 {name} is ready	{name} è pronto
 {name} is ready.	{name} è pronto.
 {name} isn't available yet in this build.	{name} non è ancora disponibile in questa build.

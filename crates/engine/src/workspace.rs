@@ -930,9 +930,29 @@ impl Workspace {
         self.root.join("attachments")
     }
 
-    /// Copy a message's pictures into attachments/. Returns where each one went.
+    /// Copy a message's files into attachments/: pictures as picture-N.ext (up to 20 MB), any
+    /// other file under its own name (up to [`MAX_ATTACHMENT_BYTES`]), so the builder can read or
+    /// examine it with its tools. Every file is checked before any is copied; a folder or a file
+    /// that's gone is refused. Returns where each one went, in order.
     pub fn add_attachments(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>, ToolError> {
-        copy_pictures(&self.attachments_dir(), files)
+        if let Some(e) = files.iter().find_map(|f| attachment_refusal(f)) {
+            return Err(e);
+        }
+        let dir = self.attachments_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let mut added = Vec::new();
+        for f in files {
+            let to = if is_picture(f) {
+                let next = pictures_in(&dir).iter().map(|p| picture_number(p)).max().unwrap_or(0) + 1;
+                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+                dir.join(format!("picture-{next}.{ext}"))
+            } else {
+                free_name(&dir, f)
+            };
+            std::fs::copy(f, &to).map_err(|e| ToolError::io(to.display(), e))?;
+            added.push(to);
+        }
+        Ok(added)
     }
     pub fn checks_dir(&self) -> PathBuf {
         self.root.join("checks")
@@ -1316,6 +1336,70 @@ pub fn picture_content(p: &Path) -> bool {
         || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()))
 }
 
+/// The largest file other than a picture a message takes: room for a game's archive or a
+/// program, not for a whole disk image copied into the project by accident.
+pub const MAX_ATTACHMENT_BYTES: u64 = 1 << 30;
+
+/// Why a message can't take `p` (a folder, a file that isn't there, a picture over 20 MB or
+/// another file over 1 GB), or `None` when it can. Reads its metadata, so not while drawing.
+pub fn attachment_refusal(p: &Path) -> Option<ToolError> {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+    Some(match unattachable(p)? {
+        Unattachable::Unreadable => {
+            ToolError::invalid(format!("{name} can't be attached: it can't be read.")).with_remediation("Check the file is still there.")
+        }
+        Unattachable::Folder => ToolError::invalid(format!("{name} can't be attached: it's a folder.")).with_remediation("Attach the files in it."),
+        Unattachable::PictureTooLarge => ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes pictures up to 20 MB."))
+            .with_remediation("Attach a smaller picture, or save it as a JPEG."),
+        Unattachable::TooLarge => ToolError::new(ErrorCode::OverLimit, format!("{name} can't be attached: a message takes files up to 1 GB."))
+            .with_remediation("Tell the builder where the file is instead."),
+    })
+}
+
+/// Why a message can't take a file ([`unattachable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattachable {
+    /// It isn't there, or its details can't be read.
+    Unreadable,
+    Folder,
+    /// A picture over 20 MB.
+    PictureTooLarge,
+    /// Another file over [`MAX_ATTACHMENT_BYTES`].
+    TooLarge,
+}
+
+/// Why a message can't take `p`, or `None` when it can. Reads its metadata, so not while drawing.
+pub fn unattachable(p: &Path) -> Option<Unattachable> {
+    unattachable_within(p, MAX_ATTACHMENT_BYTES)
+}
+
+/// [`unattachable`] with `max` for files other than pictures (tests use a small one).
+fn unattachable_within(p: &Path, max: u64) -> Option<Unattachable> {
+    let Ok(meta) = p.metadata() else { return Some(Unattachable::Unreadable) };
+    if meta.is_dir() {
+        Some(Unattachable::Folder)
+    } else if is_picture(p) && meta.len() > MAX_PICTURE_BYTES {
+        Some(Unattachable::PictureTooLarge)
+    } else if meta.len() > max {
+        Some(Unattachable::TooLarge)
+    } else {
+        None
+    }
+}
+
+/// `dir/<f's name>`, or `<stem>-2.<ext>` and so on when that's taken.
+fn free_name(dir: &Path, f: &Path) -> PathBuf {
+    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "file".into());
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(&name);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2u32..10_000).map(|n| dir.join(format!("{stem}-{n}{ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
 /// Whether `p` is a picture larger than a message can take. Reads its size, so not while drawing.
 pub fn picture_too_large(p: &Path) -> bool {
     is_picture(p) && p.metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_PICTURE_BYTES)
@@ -1589,10 +1673,42 @@ mod tests {
         assert_eq!(ws.add_references(&[src.join("b.PNG")]).unwrap(), 1);
         let names: Vec<_> = ws.references().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["picture-1.webp", "picture-2.png"]);
-        // A message's pictures go to attachments/, numbered on their own.
+        // A message's pictures go to attachments/, numbered on their own; other files keep their name.
         let got = ws.add_attachments(&[src.join("b.PNG"), src.join("notes.txt")]).unwrap();
-        assert_eq!(got, vec![ws.attachments_dir().join("picture-1.png")]);
+        assert_eq!(got, vec![ws.attachments_dir().join("picture-1.png"), ws.attachments_dir().join("notes.txt")]);
         assert_eq!(ws.references().len(), 2, "attachments aren't pictures of the original");
+    }
+
+    /// Only pictures could be attached to a message; the builder can read or examine any file.
+    #[test]
+    fn a_message_takes_any_file_under_its_own_name_and_refuses_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Game", "Copy it", TargetRef::None).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let p = src.path().join(name);
+            std::fs::write(&p, name).unwrap();
+            p
+        };
+        let (save, log, plain) = (file("slot1.sav"), file("crash.log"), file("README"));
+        let got = ws.add_attachments(&[save.clone(), log, plain]).unwrap();
+        let names: Vec<_> = got.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["slot1.sav", "crash.log", "README"]);
+        assert_eq!(std::fs::read(&got[0]).unwrap(), b"slot1.sav");
+        // The same name again doesn't replace the first.
+        assert_eq!(ws.add_attachments(std::slice::from_ref(&save)).unwrap(), vec![ws.attachments_dir().join("slot1-2.sav")]);
+        // A folder, or a file that's gone, refuses the whole message before anything is copied.
+        let folder = src.path().join("Saves");
+        std::fs::create_dir(&folder).unwrap();
+        let err = ws.add_attachments(&[file("one.txt"), folder]).unwrap_err();
+        assert!(err.message.contains("Saves can't be attached: it's a folder"), "{err:?}");
+        assert!(!ws.attachments_dir().join("one.txt").exists());
+        assert!(ws.add_attachments(&[src.path().join("gone.bin")]).is_err());
+        // Over the limit for files (a smaller one here, so the test writes nothing large).
+        let big = file("disk.img");
+        assert_eq!(unattachable_within(&big, 3), Some(Unattachable::TooLarge));
+        assert!(unattachable_within(&big, 1 << 20).is_none() && attachment_refusal(&big).is_none());
+        assert_eq!(unattachable(src.path()), Some(Unattachable::Folder));
     }
 
     #[test]

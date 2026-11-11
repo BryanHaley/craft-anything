@@ -1,5 +1,10 @@
 # es: traducciones al español (México), registro informal "tú". Licencia MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(1 archivo adjunto)
+({n} files attached)	({n} archivos adjuntos)
+Attach files	Adjuntar archivos
+Attach files (or drop or paste them here)	Adjuntar archivos (o arrástralos o pégalos aquí)
+Couldn't attach the files:	No se pudieron adjuntar los archivos:
 OpenCode default	OpenCode predeterminado
 Model default	Modelo predeterminado
 Thinking depth	Profundidad de razonamiento
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	tus archivos de ahí son la app, e
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} construye lo que haces.
 {name} builds what you make; answers come from {brain}.	{name} construye lo que haces; las respuestas vienen de {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} no se puede adjuntar: un mensaje admite archivos de hasta 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	No se puede adjuntar {name}: un mensaje admite imágenes de hasta 20 MB.
+{name} can't be attached: it can't be read.	{name} no se puede adjuntar: no se puede leer.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	No se puede adjuntar {name}: no es una imagen PNG, JPEG, GIF o WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} no se puede adjuntar: es una carpeta. Adjunta los archivos que contiene.
 {name} is ready	{name} está listo
 {name} is ready.	{name} está listo.
 {name} isn't available yet in this build.	{name} aún no está disponible en esta construcción.

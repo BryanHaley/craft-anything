@@ -490,9 +490,13 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
         a
     });
     h.run_steps(3);
-    h.state_mut().attach(vec![pic.clone(), d.path().join("notes.txt"), pic]);
-    assert!(wait(&mut h, |a| a.state.project_attachments.len() == 1), "pictures only, once each: {:?}", h.state().state.project_attachments);
+    // Any file, once each: the builder reads or examines what isn't a picture.
+    let notes = d.path().join("notes.txt");
+    std::fs::write(&notes, "the save format").unwrap();
+    h.state_mut().attach(vec![pic.clone(), notes, pic]);
+    assert!(wait(&mut h, |a| a.state.project_attachments.len() == 2), "once each: {:?}", h.state().state.project_attachments);
     h.get_by_label("shot.png");
+    h.get_by_label("notes.txt");
     h.get_by_label("Ask for a change").focus();
     h.run_steps(2);
     h.get_by_label("Ask for a change").type_text("Make it faster");
@@ -508,13 +512,14 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
     // The pictures are copied on a worker; the message goes once they're in.
     assert!(wait(&mut h, |a| a.state.feed.len() > 1));
     assert!(root.join("attachments/picture-1.png").is_file(), "the picture is copied into the project");
+    assert!(root.join("attachments/notes.txt").is_file(), "and the file, under its own name");
     assert!(h.state().state.project_input.is_empty() && h.state().state.project_attachments.is_empty());
     assert!(
         h.state()
             .state
             .feed
             .iter()
-            .any(|f| matches!(f, FeedItem::User(t) if t.text().starts_with("Make it faster\nand louder") && t.text().contains("1 picture attached"))),
+            .any(|f| matches!(f, FeedItem::User(t) if t.text().starts_with("Make it faster\nand louder") && t.text().contains("2 files attached"))),
         "{:?}",
         h.state().state.feed
     );

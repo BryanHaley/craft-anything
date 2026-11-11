@@ -1,6 +1,11 @@
 # French UI catalog: English key<TAB>French text. See i18n.rs.
+(1 file attached)	(1 fichier joint)
+({n} files attached)	({n} fichiers joints)
+Attach files	Joindre des fichiers
+Attach files (or drop or paste them here)	Joindre des fichiers (ou les déposer ou coller ici)
 Attach pictures (or drop or paste them here)	Joindre des images (ou les déposer ou coller ici)
 Coding agent app	Application d'agent de code
+Couldn't attach the files:	Impossible de joindre les fichiers :
 Load a picture	Charger une image
 Paste pictures	Coller des images
 The clipboard can't be read:	Impossible de lire le presse-papiers :
@@ -100,8 +105,11 @@ Getting Godot	Récupération de Godot
 Getting Unity Hub	Récupération de Unity Hub
 Getting the Epic Games Launcher	Récupération de l'Epic Games Launcher
 The installer is open. Follow its steps, then come back here.	L'installateur est ouvert. Suivez ses étapes, puis revenez ici.
+{name} can't be attached: a message takes files up to 1 GB.	{name} ne peut pas être joint : un message accepte des fichiers jusqu'à 1 Go.
 {name} can't be attached: a message takes pictures up to 20 MB.	Impossible de joindre {name} : un message accepte des images de 20 Mo au plus.
+{name} can't be attached: it can't be read.	{name} ne peut pas être joint : impossible de le lire.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	Impossible de joindre {name} : ce n'est pas une image PNG, JPEG, GIF ou WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} ne peut pas être joint : c'est un dossier. Joignez les fichiers qu'il contient.
 {name} is ready.	{name} est prêt.
 Starting…	Démarrage…
 Getting Ghidra	Récupération de Ghidra

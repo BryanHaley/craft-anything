@@ -1,5 +1,10 @@
 # de: original German UI translations (informal "du"). Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(1 Datei angehängt)
+({n} files attached)	({n} Dateien angehängt)
+Attach files	Dateien anhängen
+Attach files (or drop or paste them here)	Dateien anhängen (oder hierher ziehen oder einfügen)
+Couldn't attach the files:	Die Dateien konnten nicht angehängt werden:
 OpenCode default	OpenCode-Standard
 Model default	Modellstandard
 Thinking depth	Denktiefe
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	deine Dateien dort sind die App, d
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} baut, was du machst.
 {name} builds what you make; answers come from {brain}.	{name} baut, was du machst; Antworten kommen von {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} kann nicht angehängt werden: Eine Nachricht nimmt Dateien bis 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name} kann nicht angehängt werden: Eine Nachricht nimmt Bilder bis 20 MB.
+{name} can't be attached: it can't be read.	{name} kann nicht angehängt werden: Die Datei lässt sich nicht lesen.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name} kann nicht angehängt werden: Es ist kein PNG-, JPEG-, GIF- oder WebP-Bild.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} kann nicht angehängt werden: Es ist ein Ordner. Hängen Sie die Dateien darin an.
 {name} is ready	{name} ist bereit
 {name} is ready.	{name} ist bereit.
 {name} isn't available yet in this build.	{name} ist in diesem Build noch nicht verfügbar.

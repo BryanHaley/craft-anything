@@ -1,5 +1,10 @@
 # th: Thai UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(แนบ 1 ไฟล์)
+({n} files attached)	(แนบ {n} ไฟล์)
+Attach files	แนบไฟล์
+Attach files (or drop or paste them here)	แนบไฟล์ (หรือลากมาวางหรือวางที่นี่)
+Couldn't attach the files:	แนบไฟล์ไม่ได้:
 OpenCode default	ค่าเริ่มต้นของ OpenCode
 Model default	ค่าเริ่มต้นของโมเดล
 Thinking depth	ระดับการคิด
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	ไฟล์ของคุณท�
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} สร้างสิ่งที่คุณทำ
 {name} builds what you make; answers come from {brain}.	{name} สร้างสิ่งที่คุณทำ คำตอบมาจาก {brain}
+{name} can't be attached: a message takes files up to 1 GB.	แนบ {name} ไม่ได้: ข้อความรับไฟล์ได้ไม่เกิน 1 GB
 {name} can't be attached: a message takes pictures up to 20 MB.	แนบ {name} ไม่ได้: ข้อความรับรูปสูงสุด 20 MB
+{name} can't be attached: it can't be read.	แนบ {name} ไม่ได้: อ่านไฟล์ไม่ได้
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	แนบ {name} ไม่ได้: ไม่ใช่รูป PNG, JPEG, GIF หรือ WebP
+{name} can't be attached: it's a folder. Attach the files in it.	แนบ {name} ไม่ได้: เป็นโฟลเดอร์ ให้แนบไฟล์ที่อยู่ข้างใน
 {name} is ready	{name} พร้อมแล้ว
 {name} is ready.	{name} พร้อมแล้ว
 {name} isn't available yet in this build.	{name} ยังใช้ไม่ได้ในบิลด์นี้

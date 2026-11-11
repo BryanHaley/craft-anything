@@ -1,5 +1,10 @@
 # zh-hant: original Chinese UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	（已附加 1 個檔案）
+({n} files attached)	（已附加 {n} 個檔案）
+Attach files	附加檔案
+Attach files (or drop or paste them here)	附加檔案（或拖放、貼上到這裡）
+Couldn't attach the files:	無法附加檔案：
 OpenCode default	OpenCode 預設設定
 Model default	模型預設設定
 Thinking depth	思考深度
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	該位置的檔案就是應用程�
 {mb} MB	{mb} MB
 {name} builds what you make.	由 {name} 建置你的作品。
 {name} builds what you make; answers come from {brain}.	由 {name} 負責建置，{brain} 負責回答。
+{name} can't be attached: a message takes files up to 1 GB.	無法附加 {name}：訊息最多接受 1 GB 的檔案。
 {name} can't be attached: a message takes pictures up to 20 MB.	無法附加 {name}:訊息中的圖片最大為 20 MB。
+{name} can't be attached: it can't be read.	無法附加 {name}：無法讀取。
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	無法附加 {name}:它不是 PNG、JPEG、GIF 或 WebP 圖片。
+{name} can't be attached: it's a folder. Attach the files in it.	無法附加 {name}：這是資料夾。請附加其中的檔案。
 {name} is ready	{name} 已就緒
 {name} is ready.	{name} 已就緒。
 {name} isn't available yet in this build.	此版本尚未提供{name}。

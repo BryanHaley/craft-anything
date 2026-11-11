@@ -1,5 +1,10 @@
 # ko: Korean UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>Korean text. Keep placeholders and escapes intact.
+(1 file attached)	(파일 1개 첨부됨)
+({n} files attached)	(파일 {n}개 첨부됨)
+Attach files	파일 첨부
+Attach files (or drop or paste them here)	파일 첨부 (또는 여기에 끌어다 놓거나 붙여넣기)
+Couldn't attach the files:	파일을 첨부하지 못했습니다:
 OpenCode default	OpenCode 기본값
 Model default	모델 기본값
 Thinking depth	생각 깊이
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	그 파일이 곧 앱이며 그 �
 {mb} MB	{mb} MB
 {name} builds what you make.	만들기는 {name} 담당입니다.
 {name} builds what you make; answers come from {brain}.	만들기는 {name} 담당이고, 답은 {brain}에서 옵니다.
+{name} can't be attached: a message takes files up to 1 GB.	{name}을(를) 첨부할 수 없습니다: 메시지에는 1GB까지의 파일만 첨부할 수 있습니다.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name}을(를) 첨부할 수 없습니다: 메시지에는 20MB까지의 그림만 넣을 수 있습니다.
+{name} can't be attached: it can't be read.	{name}을(를) 첨부할 수 없습니다: 읽을 수 없습니다.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name}을(를) 첨부할 수 없습니다: PNG, JPEG, GIF, WebP 그림이 아닙니다.
+{name} can't be attached: it's a folder. Attach the files in it.	{name}을(를) 첨부할 수 없습니다: 폴더입니다. 안에 있는 파일을 첨부하세요.
 {name} is ready	{name} 준비 완료
 {name} is ready.	{name} 준비를 마쳤습니다.
 {name} isn't available yet in this build.	이 빌드에서는 아직 {name} 기능을 쓸 수 없습니다.

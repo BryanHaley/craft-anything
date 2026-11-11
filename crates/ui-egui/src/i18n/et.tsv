@@ -1,5 +1,10 @@
 # et: original Estonian UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(1 fail manustatud)
+({n} files attached)	({n} faili manustatud)
+Attach files	Manusta faile
+Attach files (or drop or paste them here)	Manusta faile (või lohista või kleebi need siia)
+Couldn't attach the files:	Faile ei õnnestunud manustada:
 OpenCode default	OpenCode'i vaikimisi
 Model default	Mudeli vaikimisi
 Thinking depth	Mõtlemise sügavus
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	sinu failid seal on rakendus, mida
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} ehitab selle, mida lood.
 {name} builds what you make; answers come from {brain}.	{name} ehitab selle, mida lood; vastused tulevad allikast {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} ei saa manustada: sõnum võtab faile kuni 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name} ei saa manustada: sõnum võtab pilte kuni 20 MB.
+{name} can't be attached: it can't be read.	{name} ei saa manustada: seda ei saa lugeda.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name} ei saa manustada: see pole PNG-, JPEG-, GIF- ega WebP-pilt.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} ei saa manustada: see on kaust. Manusta selles olevad failid.
 {name} is ready	{name} on valmis
 {name} is ready.	{name} on valmis.
 {name} isn't available yet in this build.	{name} pole selles ehituses veel saadaval.

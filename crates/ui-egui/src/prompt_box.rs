@@ -366,12 +366,20 @@ fn send_button(ui: &mut Ui, ready: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Send (Enter)"))
 }
 
-/// "2 pictures attached" for the feed, or nothing.
-pub fn attached_line(n: usize) -> String {
-    match n {
-        0 => String::new(),
-        1 => tr("(1 picture attached)"),
-        n => trf("({n} pictures attached)", &[("n", &n.to_string())]),
+/// "2 pictures attached" (or "2 files attached" when they aren't all pictures) for the feed, or
+/// nothing.
+pub fn attached_line(files: &[PathBuf]) -> String {
+    let pictures = files.iter().all(|f| craft_anything_engine::workspace::is_picture(f));
+    count_line(files.len(), pictures)
+}
+
+fn count_line(n: usize, pictures: bool) -> String {
+    match (n, pictures) {
+        (0, _) => String::new(),
+        (1, true) => tr("(1 picture attached)"),
+        (n, true) => trf("({n} pictures attached)", &[("n", &n.to_string())]),
+        (1, false) => tr("(1 file attached)"),
+        (n, false) => trf("({n} files attached)", &[("n", &n.to_string())]),
     }
 }
 
@@ -379,16 +387,27 @@ pub fn attached_line(n: usize) -> String {
 pub fn as_typed(shown: &str) -> &str {
     let Some((text, last)) = shown.rsplit_once('\n') else { return shown };
     let n: Option<usize> = last.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok();
-    if n.is_some_and(|n| attached_line(n) == last) { text } else { shown }
+    if n.is_some_and(|n| count_line(n, true) == last || count_line(n, false) == last) { text } else { shown }
 }
 
-/// The text the agent gets: the message, then where its pictures are so it opens them.
+/// The text the agent gets: the message, then where its files are so it opens them. Pictures are
+/// to look at; any other file is to read or examine with whatever tool suits it.
 pub fn with_attachments(text: &str, files: &[PathBuf], root: &std::path::Path) -> String {
-    if files.is_empty() {
-        return text.to_string();
+    use craft_anything_engine::workspace::is_picture;
+    let rel = |p: &PathBuf| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/");
+    let (pictures, others): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|f| is_picture(f));
+    let mut out = text.to_string();
+    if !pictures.is_empty() {
+        let list = pictures.iter().map(|p| rel(p)).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("\n\nAttached pictures: {list}. Open each one with the Read tool; they show what the person means."));
     }
-    let list = files.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string().replace('\\', "/")).collect::<Vec<_>>().join(", ");
-    format!("{text}\n\nAttached pictures: {list}. Open each one with the Read tool; they show what the person means.")
+    if !others.is_empty() {
+        let list = others.iter().map(|p| rel(p)).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!(
+            "\n\nAttached files: {list}, in the project folder. The person thinks they're relevant: read or examine each one with the tools that suit it (a text file's contents, a binary's format or strings, an archive's listing) before acting on the request."
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -482,8 +501,25 @@ mod tests {
     fn a_prompt_comes_back_without_its_pictures_line() {
         assert_eq!(as_typed("Add tags\n(2 pictures attached)"), "Add tags");
         assert_eq!(as_typed("Add tags\n(1 picture attached)"), "Add tags");
+        assert_eq!(as_typed("Add tags\n(3 files attached)"), "Add tags");
+        assert_eq!(as_typed("Add tags\n(1 file attached)"), "Add tags");
         assert_eq!(as_typed("First\nsecond line"), "First\nsecond line");
         assert_eq!(as_typed("Use 3\ncolours"), "Use 3\ncolours");
+    }
+
+    /// Only pictures could be attached; any file now reaches the builder, told to examine it.
+    #[test]
+    fn attached_files_are_named_for_the_builder_beside_the_pictures() {
+        let root = std::path::Path::new("/p/game");
+        let (pic, save) = (root.join("attachments/picture-1.png"), root.join("attachments/slot1.sav"));
+        assert_eq!(attached_line(std::slice::from_ref(&pic)), "(1 picture attached)");
+        assert_eq!(attached_line(&[pic.clone(), save.clone()]), "(2 files attached)");
+        assert_eq!(attached_line(&[]), "");
+        let text = with_attachments("Load my save", &[pic.clone(), save.clone()], root);
+        assert!(text.starts_with("Load my save\n\nAttached pictures: attachments/picture-1.png. Open each one"), "{text}");
+        assert!(text.contains("Attached files: attachments/slot1.sav, in the project folder.") && text.contains("read or examine each one"), "{text}");
+        assert!(!with_attachments("x", &[save], root).contains("Attached pictures"));
+        assert_eq!(with_attachments("x", &[], root), "x");
     }
 
     /// #551: the hint says "press Pause", so a labelled Pause button is there; after it's pressed

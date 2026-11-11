@@ -1,5 +1,10 @@
 # ka: original Georgian UI translations. Licensed MIT OR Apache-2.0.
 # UTF-8: English source<TAB>translation. Keep placeholders and escapes intact.
+(1 file attached)	(მიმაგრებულია 1 ფაილი)
+({n} files attached)	(მიმაგრებულია {n} ფაილი)
+Attach files	ფაილების მიმაგრება
+Attach files (or drop or paste them here)	ფაილების მიმაგრება (ან აქ ჩააგდეთ ან ჩასვით)
+Couldn't attach the files:	ფაილების მიმაგრება ვერ მოხერხდა:
 OpenCode default	OpenCode-ის ნაგულისხმევი
 Model default	მოდელის ნაგულისხმევი
 About 60 GB, an Epic Games account, and Xcode.	დაახლოებით 60 GB, Epic Games-ის ანგარიში და Xcode.
@@ -1385,8 +1390,11 @@ Zoom	მასშტაბი
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} აწყობს იმას, რასაც ქმნით.
 {name} builds what you make; answers come from {brain}.	{name} აწყობს იმას, რასაც ქმნით; პასუხები მოდის {brain}-ისგან.
+{name} can't be attached: a message takes files up to 1 GB.	{name} ვერ მიმაგრდება: შეტყობინება იღებს ფაილებს 1 GB-მდე.
 {name} can't be attached: a message takes pictures up to 20 MB.	{name}-ის მიმაგრება შეუძლებელია: შეტყობინება იღებს სურათებს 20 MB-მდე.
+{name} can't be attached: it can't be read.	{name} ვერ მიმაგრდება: მისი წაკითხვა შეუძლებელია.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	{name}-ის მიმაგრება შეუძლებელია: ის PNG, JPEG, GIF ან WebP სურათი არ არის.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} ვერ მიმაგრდება: ეს საქაღალდეა. მიამაგრეთ მასში არსებული ფაილები.
 {name} is ready	{name} მზადაა
 {name} is ready.	{name} მზადაა.
 {name} isn't available yet in this build.	{name} ამ აწყობაში ჯერ მიუწვდომელია.

@@ -5,7 +5,9 @@
  {ascii}	 {ascii}
  · ${c:.2}	 · ${c:.2}
  · ssh {h}	 · ssh {h}
+(1 file attached)	(прикреплён 1 файл)
 (1 picture attached)	(прикреплено 1 изображение)
+({n} files attached)	(прикреплено файлов: {n})
 ({n} pictures attached)	(прикреплено изображений: {n})
 , ${c:.4}	, ${c:.4}
 .NET application graph	граф приложения .NET
@@ -163,6 +165,8 @@ Ask: "What does it send over the internet?"	Спросите: «Что она о
 Asking for its models…	Запрашиваем его модели…
 Asset catalog	Каталог ресурсов
 At most this many rounds of fixes after the first build.	Не более такого числа раундов исправлений после первой сборки.
+Attach files	Прикрепить файлы
+Attach files (or drop or paste them here)	Прикрепить файлы (или перетащите или вставьте их сюда)
 Attach pictures	Прикрепить изображения
 Attach pictures (or drop or paste them here)	Прикрепить изображения (или перетащить или вставить их сюда)
 Auto mode	Авторежим
@@ -287,6 +291,7 @@ Copy the command	Скопировать команду
 Copy the evidence id	Скопировать идентификатор доказательства
 Couldn't add the pictures:	Не удалось добавить изображения:
 Couldn't answer:	Не удалось ответить:
+Couldn't attach the files:	Не удалось прикрепить файлы:
 Couldn't attach the pictures:	Не удалось прикрепить изображения:
 Couldn't look through that folder.	Не удалось просмотреть эту папку.
 Couldn't open it.	Не удалось открыть.
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	ваши файлы там — э�
 {mb} MB	{mb} МБ
 {name} builds what you make.	{name} собирает то, что вы создаёте.
 {name} builds what you make; answers come from {brain}.	{name} собирает то, что вы создаёте; ответы поступают от {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} нельзя прикрепить: сообщение принимает файлы до 1 ГБ.
 {name} can't be attached: a message takes pictures up to 20 MB.	Не удалось прикрепить {name}: сообщение принимает изображения не больше 20 МБ.
+{name} can't be attached: it can't be read.	{name} нельзя прикрепить: его не удаётся прочитать.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	Не удалось прикрепить {name}: это не изображение PNG, JPEG, GIF или WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} нельзя прикрепить: это папка. Прикрепите файлы из неё.
 {name} is ready	{name} готов
 {name} is ready.	{name} готов.
 {name} isn't available yet in this build.	{name} пока недоступен в этой сборке.

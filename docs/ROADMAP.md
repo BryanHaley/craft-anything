@@ -1201,6 +1201,11 @@ Gaps found while using the app for real projects.
       picture on hover, decoded on a worker
 - [x] A picture over 20 MB dropped on a prompt box or picked in its dialog is refused when it's
       added, as a paste does (`workspace::attachable_picture`), before anything is copied
+- [x] A project's message (a follow-up or a note while it builds) takes any file, picked, dropped
+      or pasted: pictures as before, other files copied into attachments/ under their own name (up
+      to 1 GB) and named for the builder to read or examine; a folder is refused with why
+      (`workspace::unattachable`). Make's pictures of the original stay pictures
+- [ ] A folder attached to a message (today: refused, "attach the files in it")
 - [ ] When the builder decides a question, show the question and its choice as an answered card
       in the feed (the run sees only the tool call today; the builder's words say what it chose)
 - [x] A question's own cost: a forked Claude Code session reports the whole session's running

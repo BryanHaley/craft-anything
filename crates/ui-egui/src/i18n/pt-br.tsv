@@ -1,5 +1,10 @@
 # Brazilian Portuguese UI catalog: English key<TAB>Portuguese text. See ../i18n.rs.
 # Brazilian Portuguese translation of the English source; wording and terminology reviewed.
+(1 file attached)	(1 arquivo anexado)
+({n} files attached)	({n} arquivos anexados)
+Attach files	Anexar arquivos
+Attach files (or drop or paste them here)	Anexar arquivos (ou arraste ou cole aqui)
+Couldn't attach the files:	Não foi possível anexar os arquivos:
 OpenCode default	Padrão do OpenCode
 Model default	Padrão do modelo
 Thinking depth	Nível de raciocínio
@@ -1364,8 +1369,11 @@ your files there are the app, edited in place	os arquivos dessa pasta são o apl
 {mb} MB	{mb} MB
 {name} builds what you make.	{name} cria seus projetos.
 {name} builds what you make; answers come from {brain}.	{name} cria seus projetos; as respostas vêm de {brain}.
+{name} can't be attached: a message takes files up to 1 GB.	{name} não pode ser anexado: uma mensagem aceita arquivos de até 1 GB.
 {name} can't be attached: a message takes pictures up to 20 MB.	Não é possível anexar {name}: cada imagem deve ter no máximo 20 MB.
+{name} can't be attached: it can't be read.	{name} não pode ser anexado: não dá para lê-lo.
 {name} can't be attached: it isn't a PNG, JPEG, GIF or WebP picture.	Não é possível anexar {name}: o arquivo precisa ser uma imagem PNG, JPEG, GIF ou WebP.
+{name} can't be attached: it's a folder. Attach the files in it.	{name} não pode ser anexado: é uma pasta. Anexe os arquivos dentro dela.
 {name} is ready	Pronto para usar: {name}
 {name} is ready.	Pronto para usar: {name}.
 {name} isn't available yet in this build.	{name} ainda não está disponível nesta versão.

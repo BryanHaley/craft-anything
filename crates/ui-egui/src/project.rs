@@ -395,17 +395,19 @@ impl CraftApp {
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
         }
+        let any_file = matches!(target, PictureTarget::Attach(_));
         self.jobs.spawn(tr("Add pictures"), false, move |_| {
-            let refused = oversized_picture_name(&files);
+            let refused = refusal(&files, any_file);
             Ok(Done::PicturesChecked { files, refused, target })
         });
     }
 
-    /// Add pictures that already passed the worker check to the project prompt box.
+    /// Add files that already passed the worker check to the project prompt box (any file: the
+    /// builder reads or examines it).
     fn attach_checked(&mut self, files: Vec<PathBuf>) {
         let list = &mut self.state.project_attachments;
         for f in files {
-            if craft_anything_engine::workspace::is_picture(&f) && !list.contains(&f) {
+            if !list.contains(&f) {
                 list.push(f);
             }
         }
@@ -432,16 +434,16 @@ impl CraftApp {
         }
     }
 
-    /// Show the same refusal paste uses.
-    fn show_picture_refused(&mut self, name: &str) {
-        self.toast(trf("{name} can't be attached: a message takes pictures up to 20 MB.", &[("name", name)]), true);
+    /// Show why a file wasn't attached ([`refusal`]).
+    fn show_picture_refused(&mut self, why: &str) {
+        self.toast(why.to_string(), true);
     }
 
     /// The worker checked the pictures: refuse them, attach them, keep them for Make, or copy
     /// them into the project that is still open.
     pub(crate) fn pictures_checked(&mut self, files: Vec<PathBuf>, refused: Option<String>, target: PictureTarget) {
-        if let Some(name) = refused {
-            self.show_picture_refused(&name);
+        if let Some(why) = refused {
+            self.show_picture_refused(&why);
             self.picture_check_finished(&target, true);
             return;
         }
@@ -576,6 +578,10 @@ impl CraftApp {
     fn preview(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
         if let Some(t) = self.previews.get(path) {
             return if let Thumb::Ready(t) = t { Some(t.clone()) } else { None };
+        }
+        // Another kind of file shows by its name; it's never read to look for a picture.
+        if !craft_anything_engine::workspace::is_picture(path) {
+            return None;
         }
         self.previews.insert(path.to_path_buf(), Thumb::Loading);
         let (p, ctx) = (path.to_path_buf(), ctx.clone());
@@ -1835,7 +1841,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens) {
                 name: "Ask for a change",
                 hint,
                 rows: (1, 8),
-                attach: Some("Attach pictures (or drop or paste them here)"),
+                attach: Some("Attach files (or drop or paste them here)"),
                 previews: &previews,
                 // The one way to pause (Continue picks up where it stopped).
                 stop_button: running.then_some("Pause"),
@@ -1979,12 +1985,22 @@ pub enum PictureTarget {
     Project(PathBuf),
 }
 
-/// The first picture over 20 MB, by display name. Reads file sizes, so run it on a worker.
-fn oversized_picture_name(files: &[PathBuf]) -> Option<String> {
-    files
-        .iter()
-        .find(|f| craft_anything_engine::workspace::picture_too_large(f))
-        .map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string()))
+/// Why the first file that can't go was refused, ready to show: for a message (`any_file`), a
+/// folder, a file that can't be read, a picture over 20 MB or another file over 1 GB; elsewhere
+/// (pictures of the original), a picture over 20 MB. Reads file details, so run it on a worker.
+pub(crate) fn refusal(files: &[PathBuf], any_file: bool) -> Option<String> {
+    use craft_anything_engine::workspace::{Unattachable, picture_too_large, unattachable};
+    files.iter().find_map(|f| {
+        let why = if any_file { unattachable(f) } else { picture_too_large(f).then_some(Unattachable::PictureTooLarge) }?;
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
+        let args = [("name", name.as_str())];
+        Some(match why {
+            Unattachable::Unreadable => trf("{name} can't be attached: it can't be read.", &args),
+            Unattachable::Folder => trf("{name} can't be attached: it's a folder. Attach the files in it.", &args),
+            Unattachable::PictureTooLarge => trf("{name} can't be attached: a message takes pictures up to 20 MB.", &args),
+            Unattachable::TooLarge => trf("{name} can't be attached: a message takes files up to 1 GB.", &args),
+        })
+    })
 }
 
 /// What was typed for a note while its project's builder worked.
@@ -2042,12 +2058,13 @@ impl CraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let root = project.clone();
+            let any_file = project.is_some();
             let job = self.jobs.spawn(tr("Paste pictures"), false, move |_| {
-                let files = crate::paste::read_pictures(&craft_anything_engine::workspace::pasted_dir(), &keep)?;
+                let files = crate::paste::read_pictures(&craft_anything_engine::workspace::pasted_dir(), &keep, any_file)?;
                 if files.is_empty() {
                     return Err(tr("There's no picture on the clipboard to paste."));
                 }
-                let refused = oversized_picture_name(&files);
+                let refused = refusal(&files, any_file);
                 Ok(Done::Pasted { project, files, refused })
             });
             // A message sent before the picture is in waits for it (`send_message`).
@@ -2079,8 +2096,8 @@ impl CraftApp {
         match project {
             Some(root) if showing(&root) => {
                 let attached = match refused {
-                    Some(name) => {
-                        self.show_picture_refused(&name);
+                    Some(why) => {
+                        self.show_picture_refused(&why);
                         false
                     }
                     None => {
@@ -2093,7 +2110,7 @@ impl CraftApp {
                 }
             }
             None if self.state.screen == Screen::Home => match refused {
-                Some(name) => self.show_picture_refused(&name),
+                Some(why) => self.show_picture_refused(&why),
                 None => self.add_pictures_checked(files),
             },
             _ => self.toast(tr("The pasted picture wasn't attached: another screen was opened meanwhile."), true),
@@ -2128,8 +2145,8 @@ impl CraftApp {
         if attachments.is_empty() {
             return self.deliver(ws.root, text, attachments, Ok(Vec::new()));
         }
-        // Pictures are copied into the project on a worker, then the message goes.
-        self.jobs.spawn(tr("Attach pictures"), false, move |_| {
+        // Files are copied into the project on a worker, then the message goes.
+        self.jobs.spawn(tr("Attach files"), false, move |_| {
             let files = ws.add_attachments(&attachments).map_err(|e| e.message);
             Ok(Done::Attached { root: ws.root, text, attachments, files })
         });
@@ -2146,11 +2163,11 @@ impl CraftApp {
             Err(e) => {
                 self.state.project_input = text;
                 self.state.project_attachments = attachments;
-                return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
+                return self.toast(format!("{} {}", tr("Couldn't attach the files:"), e), true);
             }
         };
         let message = prompt_box::with_attachments(&text, &files, &ws.root);
-        let shown = [text.clone(), prompt_box::attached_line(files.len())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         match self.open_run() {
             Some(run) if run.is_running() => {
                 // It joins the feed when the builder reads it; until then it can be taken back.
@@ -2242,7 +2259,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.state.project_input.is_empty() && app.state.project_attachments.is_empty(), "the message went");
-        assert!(app.jobs.running().any(|j| j.title == "Attach pictures"), "with its picture");
+        assert!(app.jobs.running().any(|j| j.title == "Attach files"), "with its picture");
         assert!(app.pasting().is_none(), "a next paste can start");
     }
 
@@ -2432,6 +2449,23 @@ mod tests {
         assert!(app.creating.is_none(), "the changed draft isn't started");
     }
 
+    /// A message takes any file, and says why one can't go; pictures of the original stay pictures.
+    #[test]
+    fn a_message_refuses_only_what_it_cant_take_and_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let save = d.path().join("slot1.sav");
+        std::fs::write(&save, "x").unwrap();
+        assert_eq!(refusal(std::slice::from_ref(&save), true), None, "any file goes with a message");
+        let folder = d.path().join("Saves");
+        std::fs::create_dir(&folder).unwrap();
+        let why = refusal(&[save.clone(), folder.clone()], true).unwrap();
+        assert!(why.contains("Saves can't be attached: it's a folder"), "{why}");
+        let gone = refusal(&[d.path().join("gone.bin")], true).unwrap();
+        assert!(gone.contains("gone.bin can't be attached: it can't be read"), "{gone}");
+        // Pictures of the original: only a picture's size is checked there (others are left out).
+        assert_eq!(refusal(&[save, folder], false), None);
+    }
+
     /// A refused paste (over 20 MB) must not send the message waiting for it.
     #[test]
     fn a_refused_paste_does_not_send_the_waiting_message() {
@@ -2447,7 +2481,8 @@ mod tests {
         let (project, files) = (Some(root.clone()), vec![big]);
         let job = app.jobs.spawn("Paste pictures", false, move |_| {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
-            Ok(Done::Pasted { project, files, refused: Some("big.png".into()) })
+            let refused = refusal(&files, true);
+            Ok(Done::Pasted { project, files, refused })
         });
         app.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
         app.state.project_input = "Like this".into();
@@ -2463,7 +2498,7 @@ mod tests {
         assert!(app.state.project_attachments.is_empty());
         assert!(app.pasting().is_none(), "a next paste can start");
         assert!(app.state.toasts.iter().any(|(t, error)| *error && t.contains("20 MB")), "{:?}", app.state.toasts);
-        assert!(!app.jobs.running().any(|j| j.title == "Attach pictures"), "nothing was sent");
+        assert!(!app.jobs.running().any(|j| j.title == "Attach files"), "nothing was sent");
     }
 
     /// A paste read while the person went Home goes nowhere, though the project is still the
