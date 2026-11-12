@@ -16,7 +16,7 @@
 
 use crate::config::BackendOptions;
 use crate::context::estimate_tokens;
-use crate::model::{Block, Msg, Speaker};
+use crate::model::{Block, Effort, Msg, Speaker};
 use craft_anything_evidence::ToolError;
 
 /// Tokens of conversation each compaction request reads, unless set.
@@ -62,6 +62,8 @@ const MAX_CHECKLIST_CHARS: usize = 8_000;
 pub struct Compaction {
     pub chunk_tokens: u64,
     pub keep: usize,
+    /// How hard the model thinks while writing the notes (`compact_effort`); low unless set.
+    pub effort: Option<Effort>,
 }
 
 impl Compaction {
@@ -70,6 +72,7 @@ impl Compaction {
         (o.auto_compact == Some(true)).then(|| Compaction {
             chunk_tokens: o.compact_chunk_tokens.filter(|n| *n > 0).map_or(DEFAULT_CHUNK_TOKENS, u64::from).max(MIN_CHUNK_TOKENS),
             keep: o.compact_keep.map_or(DEFAULT_KEEP, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+            effort: o.compact_effort,
         })
     }
 }

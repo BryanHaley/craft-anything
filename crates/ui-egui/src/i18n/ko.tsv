@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	고정한 빌드를 읽지 못했습니다: {
 say how to use the files there	그 파일을 어떻게 쓸지 설명
 scene	장면
 scenes	장면
+server default	서버 기본값
 source map	소스 맵
 start page	시작 페이지
 the app is built beside your files, starting from them	내 파일을 바탕으로 그 옆에 앱을 만듭니다

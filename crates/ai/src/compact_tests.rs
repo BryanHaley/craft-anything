@@ -89,7 +89,7 @@ fn the_ends_stay_word_for_word_and_the_middle_becomes_notes_with_its_paths() {
     let mut model = Notes { seen: Vec::new(), words: 10 };
     let mut progress = Vec::new();
     let limit = estimate_tokens(&history);
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let out = compact(&history, cfg, limit, &mut |a| model.ask(a), &mut |p| progress.push((p.pass, p.index, p.count))).unwrap();
     assert_shape(&out.history);
     assert!(out.after <= limit / 4, "{} of {limit}", out.after);
@@ -123,7 +123,7 @@ fn every_request_asks_to_keep_findings_about_the_original_exactly() {
     let history = build(40);
     let mut model = Notes { seen: Vec::new(), words: 10 };
     let limit = estimate_tokens(&history);
-    compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut |a| model.ask(a), &mut |_| {}).unwrap();
+    compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut |a| model.ask(a), &mut |_| {}).unwrap();
     for r in &model.seen {
         for words in
             ["Findings about the original", "character for character", "addresses, offsets", "magic bytes", "byte order", "confidence", "open unknowns"]
@@ -136,7 +136,7 @@ fn every_request_asks_to_keep_findings_about_the_original_exactly() {
         seen.push(a.prompt.to_string());
         Ok(if a.prompt.contains("too long") { "Goal: a notes app.".into() } else { "word ".repeat(20_000) })
     };
-    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut ask, &mut |_| {}).unwrap();
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut ask, &mut |_| {}).unwrap();
     assert_eq!(out.passes, 2);
     assert!(seen.last().is_some_and(|r| r.contains("Shorten everything else before the findings about the original")), "{seen:?}");
 }
@@ -147,7 +147,7 @@ fn every_request_asks_to_keep_findings_about_the_original_exactly() {
 fn the_replaced_messages_come_back_and_the_way_to_search_them_is_told_once() {
     let history = build(40);
     let limit = estimate_tokens(&history);
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let recall = Some("Search them with rebuild_conversation_search.");
     let out = compact_with(&history, cfg, limit, recall, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
     assert!(!out.replaced.is_empty());
@@ -174,7 +174,7 @@ fn the_replaced_messages_come_back_and_the_way_to_search_them_is_told_once() {
 fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
     let history = build(40);
     let mut model = Notes { seen: Vec::new(), words: 5 };
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 2 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 2, effort: None };
     let out = compact(&history, cfg, estimate_tokens(&history), &mut |a| model.ask(a), &mut |_| {}).unwrap();
     let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
     assert!(notes.contains(&format!("{PROMPT_OPEN}\nAlso add a dark theme\n{PROMPT_CLOSE}")), "{notes}");
@@ -191,7 +191,7 @@ fn notes_too_long_for_a_quarter_get_a_second_pass() {
         // Long notes until asked to shorten them.
         Ok(if a.prompt.contains("too long") { "Goal: a notes app. Files: app/src/part0.rs".into() } else { "word ".repeat(20_000) })
     };
-    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut ask, &mut |_| {}).unwrap();
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut ask, &mut |_| {}).unwrap();
     assert_eq!(out.passes, 2);
     assert!(out.after <= limit / 4);
     assert_shape(&out.history);
@@ -201,7 +201,8 @@ fn notes_too_long_for_a_quarter_get_a_second_pass() {
 fn notes_still_too_long_after_two_passes_are_refused() {
     let history = build(40);
     let limit = estimate_tokens(&history);
-    let err = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1 }, limit, &mut |_| Ok("word ".repeat(20_000)), &mut |_| {}).unwrap_err();
+    let err =
+        compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut |_| Ok("word ".repeat(20_000)), &mut |_| {}).unwrap_err();
     assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
 }
 
@@ -213,7 +214,7 @@ fn keeping_too_much_word_for_word_is_refused_with_what_to_change() {
     let mut asked = false;
     let err = compact(
         &history,
-        Compaction { chunk_tokens: 4_000, keep: 10 },
+        Compaction { chunk_tokens: 4_000, keep: 10, effort: None },
         limit,
         &mut |_| {
             asked = true;
@@ -228,7 +229,7 @@ fn keeping_too_much_word_for_word_is_refused_with_what_to_change() {
     assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
     assert!(shown.remediation.unwrap().contains("set it to 0"));
     // With nothing kept, the same conversation compacts.
-    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 0 }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 0, effort: None }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
     assert_shape(&out.history);
     assert_eq!(out.history.len(), 1, "everything became notes");
 }
@@ -237,7 +238,7 @@ fn keeping_too_much_word_for_word_is_refused_with_what_to_change() {
 fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
     let history = build(40);
     let limit = estimate_tokens(&history);
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
     let mut longer = first.history.clone();
     for i in 100..140 {
@@ -293,7 +294,7 @@ fn the_builders_latest_checklist_is_kept_word_for_word_through_compactions() {
     let late = checklist("plan2", 1);
     history.splice(2..2, early.clone());
     history.splice(30..30, late.clone());
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let input = |m: &Msg| match &m.blocks[0] {
         Block::ToolUse { input, .. } => input.clone(),
         other => panic!("{other:?}"),
@@ -338,7 +339,7 @@ fn a_checklist_in_the_kept_tail_is_not_repeated_in_the_notes() {
     let n = history.len();
     // The last answer (kept with keep = 1) sets the checklist, before the person's last request.
     history.splice(n - 2..n - 1, checklist("plan2", 2));
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("NOTES".into()), &mut |_| {}).unwrap();
     assert_shape(&out.history);
     assert!(kept_checklist(&out.history).is_empty());
@@ -355,7 +356,7 @@ fn the_checklist_tools_exist() {
 fn a_failed_or_empty_answer_is_an_error() {
     let history = build(20);
     let limit = estimate_tokens(&history);
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1 };
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let err = compact(&history, cfg, limit, &mut |_| Err(ToolError::internal("server down")), &mut |_| {}).unwrap_err();
     assert!(matches!(&err, CompactError::Model(e) if e.message == "server down"));
     assert!(err.to_tool_error("GMK", limit).message.contains("server down"));
@@ -399,7 +400,7 @@ fn chunks_cover_the_text_overlap_and_never_split_a_character() {
 fn the_options_turn_it_on_with_defaults() {
     assert_eq!(Compaction::from_options(&BackendOptions::default()), None);
     let on = BackendOptions { auto_compact: Some(true), ..Default::default() };
-    assert_eq!(Compaction::from_options(&on), Some(Compaction { chunk_tokens: DEFAULT_CHUNK_TOKENS, keep: DEFAULT_KEEP }));
+    assert_eq!(Compaction::from_options(&on), Some(Compaction { chunk_tokens: DEFAULT_CHUNK_TOKENS, keep: DEFAULT_KEEP, effort: None }));
     let set = BackendOptions { auto_compact: Some(true), compact_chunk_tokens: Some(10), compact_keep: Some(0), ..Default::default() };
-    assert_eq!(Compaction::from_options(&set), Some(Compaction { chunk_tokens: MIN_CHUNK_TOKENS, keep: 0 }));
+    assert_eq!(Compaction::from_options(&set), Some(Compaction { chunk_tokens: MIN_CHUNK_TOKENS, keep: 0, effort: None }));
 }

@@ -214,6 +214,9 @@ pub struct TurnRequest<'a> {
     pub tools: &'a [ToolDef],
     pub effort: Effort,
     pub max_tokens: u32,
+    /// A thinking level chosen for this one request (a compaction or a tool pick), sent instead of
+    /// the backend's own: an OpenAI-style client's chosen level, or `effort` for Claude.
+    pub reasoning: Option<Effort>,
 }
 
 /// One response.

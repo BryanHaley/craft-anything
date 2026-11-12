@@ -780,6 +780,12 @@ builder loop saved the reset only after a successful turn. A failed or cancelled
 removed the note, so reopening kept the old unchanged-turn count. Persist deferred request state
 on terminal errors too, outside provider retries; keep the original outcome if that save also fails.
 
+**A cap sized for a runaway, met by a productive build.** The builder's 400-step cap was set
+after a model spent 9.4M tokens never compiling (#399); once failed builds in a row stopped that,
+the cap only stopped long builds that were working: a Godot rewrite at 6 of 10 checklist steps
+after 8 hours. When a narrower guard takes over a broad limit's job, revisit the limit, and judge
+a stop by the checklist's progress, not the step count.
+
 **A promise made for one agent, shown for all.** The prompt box said every note is read "at its
 next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
 runs for hours, left the note waiting while it took step after step. When the UI promises timing,

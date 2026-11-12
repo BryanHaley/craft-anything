@@ -105,6 +105,7 @@ Getting Godot	Récupération de Godot
 Getting Unity Hub	Récupération de Unity Hub
 Getting the Epic Games Launcher	Récupération de l'Epic Games Launcher
 The installer is open. Follow its steps, then come back here.	L'installateur est ouvert. Suivez ses étapes, puis revenez ici.
+server default	par défaut du serveur
 {name} can't be attached: a message takes files up to 1 GB.	{name} ne peut pas être joint : un message accepte des fichiers jusqu'à 1 Go.
 {name} can't be attached: a message takes pictures up to 20 MB.	Impossible de joindre {name} : un message accepte des images de 20 Mo au plus.
 {name} can't be attached: it can't be read.	{name} ne peut pas être joint : impossible de le lire.

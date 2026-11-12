@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	無法讀取釘選建置：{}
 say how to use the files there	說明如何使用其中的檔案
 scene	個場景
 scenes	個場景
+server default	伺服器預設
 source map	原始碼對應
 start page	起始頁面
 the app is built beside your files, starting from them	以你的檔案為起點，在旁邊建置應用程式

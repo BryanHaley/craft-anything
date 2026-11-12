@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	sabitlenmiş derlemeler okunamadı: {}
 say how to use the files there	oradaki dosyaların nasıl kullanılacağını söyle
 scene	sahne
 scenes	sahneler
+server default	sunucu varsayılanı
 source map	kaynak haritası
 start page	başlangıç sayfası
 the app is built beside your files, starting from them	uygulama dosyalarınızın yanında, onlardan başlanarak derlenir

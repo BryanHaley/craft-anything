@@ -3,7 +3,7 @@
 //! tool calling.
 
 use crate::http::{self, SseEvent};
-use crate::model::{Block, ChatModel, Delta, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
+use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, TurnResult, Usage};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -77,7 +77,18 @@ pub struct OpenAi {
     pub stream_limit: Option<std::time::Duration>,
     /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213).
     pub answer_cap: Option<u64>,
+    /// How hard the model thinks, when the person chose it (Settings → AI, `effort`): sent as
+    /// `reasoning_effort` (OpenRouter: `reasoning.effort`). Unset sends nothing, so a server that
+    /// doesn't know the field never sees it and each model keeps its own default.
+    pub reasoning: Option<Effort>,
+    /// A self-hosted server (llama.cpp, vLLM…), where `none` also turns a model's thinking off
+    /// through its chat template (`enable_thinking`), as Qwen's is: those servers apply
+    /// `reasoning_effort` only to models whose template reads it.
+    pub thinking_switch: bool,
 }
+
+/// The levels an OpenAI-style API takes as `reasoning_effort`.
+pub const REASONING_EFFORTS: [Effort; 5] = [Effort::None, Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
 const MIN_AFFORDABLE_ANSWER: u64 = 4096;
@@ -111,6 +122,8 @@ impl OpenAi {
             openrouter: false,
             stream_limit: None,
             answer_cap: None,
+            reasoning: None,
+            thinking_switch: false,
         }
     }
 
@@ -166,6 +179,16 @@ impl OpenAi {
         });
         if let (Some(cap), Some(o)) = (self.answer_cap, body.as_object_mut()) {
             o.insert("max_tokens".into(), json!(cap));
+        }
+        if let (Some(level), Some(o)) = (req.reasoning.or(self.reasoning), body.as_object_mut()) {
+            if self.openrouter {
+                o.insert("reasoning".into(), json!({"effort": level.as_str()}));
+            } else {
+                o.insert("reasoning_effort".into(), json!(level.as_str()));
+            }
+            if level == Effort::None && self.thinking_switch {
+                o.insert("chat_template_kwargs".into(), json!({"enable_thinking": false}));
+            }
         }
         if !self.react
             && !req.tools.is_empty()
@@ -952,7 +975,41 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Effort;
+
+    /// Qwen behind LiteLLM couldn't be told how hard to think: the loop's own level (always
+    /// `high`) was never sent. A level the person chose is sent; none chosen sends nothing, so a
+    /// server or model that doesn't know the field never sees it.
+    #[test]
+    fn a_chosen_thinking_level_is_sent_and_none_chosen_sends_nothing() {
+        let msgs = [Msg::user_text("hi")];
+        let req = TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::High, max_tokens: 100, reasoning: None };
+        let mut o = OpenAi::compatible("GMK", "http://127.0.0.1:9/v1", None, "qwen3.8-flash-next");
+        let b = o.body(&req);
+        assert!(b.get("reasoning_effort").is_none() && b.get("chat_template_kwargs").is_none(), "the loop's default isn't sent: {b}");
+        o.reasoning = Some(Effort::Low);
+        o.thinking_switch = true;
+        let b = o.body(&req);
+        assert_eq!(b["reasoning_effort"], "low");
+        assert!(b.get("chat_template_kwargs").is_none(), "only none switches thinking off: {b}");
+        o.reasoning = Some(Effort::None);
+        let b = o.body(&req);
+        assert_eq!(b["reasoning_effort"], "none");
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false, "Qwen's template on llama.cpp and vLLM");
+        // A hosted API gets only the standard field; OpenRouter takes its own.
+        let mut official = OpenAi::official(None, "sk-test".into(), "gpt-5.2");
+        official.reasoning = Some(Effort::None);
+        let b = official.body(&req);
+        assert!(b["reasoning_effort"] == "none" && b.get("chat_template_kwargs").is_none(), "{b}");
+        let mut router = OpenAi::openrouter(None, "sk-test".into(), "qwen/qwen3.8");
+        router.reasoning = Some(Effort::Medium);
+        let b = router.body(&req);
+        assert!(b["reasoning"]["effort"] == "medium" && b.get("reasoning_effort").is_none(), "{b}");
+        // A level chosen for one request (compaction, a tool pick) wins over the backend's.
+        let one = TurnRequest { reasoning: Some(Effort::Low), ..req.clone() };
+        assert_eq!(router.body(&one)["reasoning"]["effort"], "low");
+        o.reasoning = None;
+        assert_eq!(o.body(&one)["reasoning_effort"], "low", "even with no level of its own");
+    }
 
     /// A LiteLLM proxy answered a builder's 300 tools with "'tools' supports at most 128 functions",
     /// and it was read as "this server can't call tools" for the rest of the session.
@@ -1394,8 +1451,8 @@ mod tests {
         use crate::model::{Effort, ToolDef, TurnRequest};
         let tools = [ToolDef { name: "look".into(), description: "d".into(), schema: json!({"type": "object"}) }];
         let messages = [Msg::user_text("hi")];
-        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100 };
-        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100 };
+        let with_tools = TurnRequest { system: "S", messages: &messages, tools: &tools, effort: Effort::Low, max_tokens: 100, reasoning: None };
+        let without = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, reasoning: None };
         let router = OpenAi::openrouter(None, "k".into(), "moonshotai/kimi-k3");
         assert_eq!(router.body(&with_tools)["provider"], json!({"require_parameters": true}));
         assert!(router.body(&without).get("provider").is_none(), "nothing to require without tools");
@@ -1425,7 +1482,7 @@ mod tests {
         };
         let msgs = vec![Msg::user_text("q"), assistant, results];
         let tools = vec![ToolDef { name: "t".into(), description: "d".into(), schema: json!({"type":"object"}) }];
-        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = local.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, reasoning: None });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m[0]["role"], "system");
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
@@ -1435,7 +1492,7 @@ mod tests {
         assert_eq!(b["tool_choice"], "auto");
         let mut react = local.clone();
         react.react = true;
-        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100 });
+        let b = react.body(&TurnRequest { system: "S", messages: &msgs, tools: &tools, effort: Effort::Low, max_tokens: 100, reasoning: None });
         assert!(b.get("tools").is_none());
         assert!(b["messages"][0]["content"].as_str().unwrap().contains("Action Input:"));
         // A call made natively before the switch is sent as the protocol's lines, never as an empty
@@ -1506,7 +1563,7 @@ mod tests {
         let mut o = OpenAi::compatible("Kimi", "http://127.0.0.1:9", Some("sk-test".into()), "kimi");
         o.react = true;
         let msgs = [user("first"), blank, user("second")];
-        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = o.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, reasoning: None });
         assert_eq!(b["messages"].as_array().map(Vec::len), Some(2), "system, then the joined user turn");
         let wire = b["messages"].as_array().unwrap();
         assert!(wire.iter().all(|m| m["role"] != "assistant"), "{wire:?}");
@@ -1543,7 +1600,7 @@ mod tests {
     fn dropped_empty_assistant_merges_adjacent_user_text_messages() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg { role: Speaker::Assistant, blocks: vec![] }, Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, reasoning: None });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 2, "system + 1 merged user message expected, got: {m:?}");
         assert_eq!(m[0]["role"], "system");
@@ -1559,7 +1616,7 @@ mod tests {
             Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Acknowledged".into() }] },
             Msg::user_text("Second instruction"),
         ];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, reasoning: None });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 4, "system + user + assistant + user expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");
@@ -1571,7 +1628,7 @@ mod tests {
     fn adjacent_user_messages_without_dropped_assistant_stay_separate() {
         let client = OpenAi::compatible("test", "http://127.0.0.1", None, "test-model");
         let msgs = vec![Msg::user_text("First instruction"), Msg::user_text("Second instruction")];
-        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100 });
+        let b = client.body(&TurnRequest { system: "S", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 100, reasoning: None });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3, "system + 2 separate user messages expected: {m:?}");
         assert_eq!(m[1]["content"], "First instruction");

@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	připnutá sestavení se nepodařilo načíst
 say how to use the files there	popište, jak použít soubory ve složce
 scene	scéna
 scenes	sc.
+server default	výchozí serveru
 source map	mapa zdrojového kódu
 start page	úvodní stránka
 the app is built beside your files, starting from them	aplikace vznikne vedle vašich souborů a bude z nich vycházet

@@ -22,6 +22,10 @@
 //! auto_compact = true
 //! compact_chunk_tokens = 16000
 //! compact_keep = 2
+//! # How hard the model thinks while compacting (low unless set) and picking tools (its own
+//! # level unless set).
+//! compact_effort = "low"
+//! pick_effort = "low"
 //!
 //! [ai.roles]
 //! lead = "Claude"
@@ -124,6 +128,14 @@ pub struct BackendOptions {
     /// and the last as many of each, are kept word for word (2 unless set; 0 keeps none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_keep: Option<u32>,
+    /// How hard the model thinks while writing compaction notes: `none` to `max` (an OpenAI-style
+    /// API takes `none` to `high`). Unset sends Claude `low` and an OpenAI-style API its own level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_effort: Option<Effort>,
+    /// How hard the second session thinks while picking tools (`pick_tools`). Unset uses the
+    /// backend's own level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick_effort: Option<Effort>,
     /// Agent CLIs: the program to run instead of the default for `model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -457,6 +469,8 @@ mod tests {
         a.options.auto_compact = Some(true);
         a.options.compact_chunk_tokens = Some(8_000);
         a.options.compact_keep = Some(0);
+        a.options.compact_effort = Some(Effort::Low);
+        a.options.pick_effort = Some(Effort::Minimal);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
         c.roles.insert("reviewer".into(), "Local".into());
@@ -473,6 +487,7 @@ mod tests {
         assert!(text.contains("requests_per_minute = 60"), "{text}");
         assert!(text.contains("pick_tools = true") && text.contains("tool_limit = 100"), "{text}");
         assert!(text.contains("auto_compact = true") && text.contains("compact_chunk_tokens = 8000") && text.contains("compact_keep = 0"), "{text}");
+        assert!(text.contains("compact_effort = \"low\"") && text.contains("pick_effort = \"minimal\""), "{text}");
     }
 
     #[test]

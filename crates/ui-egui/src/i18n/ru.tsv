@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	не удалось прочитать зак
 say how to use the files there	скажите, как использовать файлы там
 scene	сцена
 scenes	сцены
+server default	по умолчанию сервера
 source map	карта исходного кода
 start page	стартовая страница
 the app is built beside your files, starting from them	приложение собирается рядом с вашими файлами, начиная с них

@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	无法读取固定构建：{}
 say how to use the files there	说明如何使用其中的文件
 scene	个场景
 scenes	个场景
+server default	服务器默认
 source map	源码映射
 start page	起始页面
 the app is built beside your files, starting from them	以你的文件为起点，在旁边构建应用

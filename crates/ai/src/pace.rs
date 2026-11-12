@@ -67,7 +67,7 @@ mod tests {
     fn ask(backend: &str, gap: Duration, stop: &Stop) {
         let mut paced = Paced { inner: Box::new(Refuses), backend: backend.into(), gap };
         assert_eq!(paced.model(), "m");
-        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1 };
+        let req = TurnRequest { system: "", messages: &[], tools: &[], effort: Effort::Low, max_tokens: 1, reasoning: None };
         assert_eq!(paced.turn(&req, &mut |_| {}, stop).unwrap_err().message, "asked", "the request is still sent");
     }
 

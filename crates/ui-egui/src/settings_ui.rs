@@ -412,6 +412,8 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     }
                     // How hard it thinks: the Claude API and Claude Code take every Claude level.
                     let effort = craft_anything_ai::effort_in_use(b, app.backend_options.get(&b.name));
+                    // An AI behind an OpenAI-style API: its own default unless a level is chosen.
+                    let api_effort = craft_anything_ai::api_effort(b, app.backend_options.get(&b.name));
                     if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
                         let id = egui::Id::new(("remote-agent-program", &b.name));
                         let mut program = ui
@@ -502,7 +504,21 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 egui::ComboBox::from_id_salt(("effort", &b.name)).icon(widgets::combo_icon).selected_text(current.as_str()).show_ui(ui, |ui| {
                                     for e in craft_anything_ai::Effort::ALL {
                                         if ui.selectable_label(e == current, e.as_str()).clicked() && e != current {
-                                            chosen_effort = Some((b.name.clone(), e));
+                                            chosen_effort = Some((b.name.clone(), Some(e)));
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(current) = api_effort {
+                                ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
+                                let shown = current.map_or_else(|| tr("server default"), |e| e.as_str().to_string());
+                                egui::ComboBox::from_id_salt(("effort", &b.name)).icon(widgets::combo_icon).selected_text(shown).show_ui(ui, |ui| {
+                                    if ui.selectable_label(current.is_none(), tr("server default")).clicked() && current.is_some() {
+                                        chosen_effort = Some((b.name.clone(), None));
+                                    }
+                                    for e in craft_anything_ai::openai::REASONING_EFFORTS {
+                                        if ui.selectable_label(Some(e) == current, e.as_str()).clicked() && Some(e) != current {
+                                            chosen_effort = Some((b.name.clone(), Some(e)));
                                         }
                                     }
                                 });

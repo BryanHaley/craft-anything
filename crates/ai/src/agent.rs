@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 pub const RESULT_BUDGET: usize = 16 * 1024;
 /// Default most model turns per user message.
 pub const DEFAULT_MAX_TURNS: u32 = 40;
-/// Steps one builder message may take (writing, building and fixing a project takes many).
-pub const BUILDER_MAX_TURNS: u32 = 400;
+/// Steps one builder message may take. Writing, building and fixing a project takes many: a
+/// Godot rewrite of a game was still finishing its checklist at 400. What stops a builder going in
+/// circles is [`MAX_FAILED_BUILDS`], not this.
+pub const BUILDER_MAX_TURNS: u32 = 10_000;
 
 /// The build tool whose result says whether the command succeeded (`succeeded`, typed).
 const BUILD_COMMAND_TOOL: &str = "build_command_run";
@@ -295,6 +297,9 @@ pub struct LoopConfig {
     /// A builder that keeps a checklist is reminded, with a step's tool results, to update it (or
     /// say where it is on it) after this long without touching it ([`PLAN_NUDGE_AFTER`]).
     pub plan_nudge: Option<Duration>,
+    /// A thinking level for every request, in place of the backend's own (a tool pick's
+    /// `pick_effort`). None keeps the backend's.
+    pub reasoning: Option<Effort>,
 }
 
 /// How long a builder may go without updating its checklist before the next step reminds it: the
@@ -321,6 +326,7 @@ impl Default for LoopConfig {
             picked_tools: None,
             notes: None,
             plan_nudge: None,
+            reasoning: None,
         }
     }
 }
@@ -719,7 +725,7 @@ impl AgentLoop {
         let Some(cut) = context::cut_point(&self.history) else { return Ok(None) };
         self.emit(AgentEvent::Status { text: "Making room: summarising the earlier work…".into() });
         let messages = context::with_summary_request(&self.history[..cut]);
-        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS };
+        let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, reasoning: None };
         let stop = self.stop.clone();
         let summary = self.chain.get_mut(self.current).map(|slot| slot.model.turn(&req, &mut |_| {}, &stop));
         let mut accounted = None;
@@ -784,8 +790,9 @@ impl AgentLoop {
             let prices = &self.cfg.prices;
             let mut ask = |a: crate::compact::Ask<'_>| -> Result<String, ToolError> {
                 let messages = [Msg::user_text(a.prompt)];
-                let req = TurnRequest { system: a.system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: a.max_tokens };
                 let slot = chain.get_mut(current).ok_or_else(|| ToolError::internal("No backend is left to compact with."))?;
+                let chosen = slot.compact.and_then(|c| c.effort);
+                let req = TurnRequest { system: a.system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: a.max_tokens, reasoning: chosen };
                 let r = slot.model.turn(&req, &mut |_| {}, &stop)?;
                 let cost = price::cost(&r.model, &r.usage, prices, local);
                 meter.add(r.usage, cost);
@@ -800,7 +807,7 @@ impl AgentLoop {
                         "backend": slot.name, "model": r.model, "input_tokens": r.usage.input_tokens,
                         "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
                         "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
-                        "effort": Effort::Low.as_str(), "purpose": "compaction",
+                        "effort": chosen.unwrap_or(Effort::Low).as_str(), "purpose": "compaction",
                     }),
                 );
                 Ok(r.message.text())
@@ -893,7 +900,7 @@ impl AgentLoop {
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
-            let req = TurnRequest { system, messages: &self.history, tools, effort, max_tokens: crate::anthropic::MAX_TOKENS };
+            let req = TurnRequest { system, messages: &self.history, tools, effort, max_tokens: crate::anthropic::MAX_TOKENS, reasoning: self.cfg.reasoning };
             let slot = self.chain.get_mut(self.current)?;
             let r = slot.model.turn(
                 &req,
@@ -1913,7 +1920,7 @@ pub(crate) mod tests {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let turns = answers.into_iter().map(|a| turn(vec![Block::Text { text: a.into() }], StopReason::EndTurn)).collect();
         let script = Scripted { turns, seen: Arc::new(Mutex::new(Vec::new())) };
-        let compact = Some(crate::compact::Compaction { chunk_tokens: 100_000, keep });
+        let compact = Some(crate::compact::Compaction { chunk_tokens: 100_000, keep, effort: None });
         let (events, received) = std::sync::mpsc::channel();
         let agent = AgentLoop {
             host: host.clone(),
@@ -1974,6 +1981,50 @@ pub(crate) mod tests {
         assert!(done.contains(&format!("of its {budget}-token limit")), "{done}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
+    }
+
+    /// Records the thinking level each request asked for.
+    type Seen = Arc<Mutex<Vec<(Effort, Option<Effort>)>>>;
+
+    struct Levels {
+        seen: Seen,
+    }
+
+    impl ChatModel for Levels {
+        fn turn(&mut self, req: &TurnRequest<'_>, _on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.seen.lock().unwrap().push((req.effort, req.reasoning));
+            turn(vec![Block::Text { text: "Goal: a notes app.".into() }], StopReason::EndTurn)
+        }
+        fn model(&self) -> String {
+            "levels".into()
+        }
+    }
+
+    /// `compact_effort` reaches every compaction request, and a loop's own level (a tool pick's
+    /// `pick_effort`) reaches its turns; unset, neither request names one, so the backend's applies.
+    #[test]
+    fn compaction_and_a_loops_chosen_level_reach_the_request() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, host) = compacting_loop(history, budget, 1, vec![]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot = &mut agent.chain[0];
+        slot.model = Box::new(Levels { seen: seen.clone() });
+        slot.compact = slot.compact.map(|c| crate::compact::Compaction { effort: Some(Effort::Low), ..c });
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert!(!seen.lock().unwrap().is_empty() && seen.lock().unwrap().iter().all(|(_, r)| *r == Some(Effort::Low)), "{:?}", seen.lock().unwrap());
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["purpose"] == "compaction" && e["effort"] == "low"), "{journal:?}");
+        drop(journal);
+
+        seen.lock().unwrap().clear();
+        agent.history = vec![Msg::user_text("Which tools?")];
+        let (mut usage, mut cost) = (Usage::default(), None);
+        agent.one_turn("S", &[], Effort::High, &mut usage, &mut cost).unwrap();
+        assert_eq!(seen.lock().unwrap().last(), Some(&(Effort::High, None)), "unset: the backend's own level");
+        agent.cfg.reasoning = Some(Effort::Minimal);
+        agent.one_turn("S", &[], Effort::High, &mut usage, &mut cost).unwrap();
+        assert_eq!(seen.lock().unwrap().last(), Some(&(Effort::High, Some(Effort::Minimal))));
     }
 
     /// A kept conversation's replaced messages go to its archive word for word, the notes say how

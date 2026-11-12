@@ -126,7 +126,12 @@ pub fn api_session_b(hub: crate::AiHub, entry: crate::BackendEntry) -> SessionB 
         slot.max_turns = 1;
         let host = Arc::new(crate::agent::ReadOnlyHost(crate::agent::EngineHost(hub.engine.clone())));
         let no_tools: SharedSelection = Arc::new(Mutex::new(Some(BTreeSet::new())));
-        let cfg = crate::agent::LoopConfig { prices: hub.config().prices.clone(), picked_tools: Some(no_tools), ..Default::default() };
+        let cfg = crate::agent::LoopConfig {
+            prices: hub.config().prices.clone(),
+            picked_tools: Some(no_tools),
+            reasoning: entry.options.pick_effort,
+            ..Default::default()
+        };
         let conv = crate::agent::ApiConversation::start_with(host, vec![slot], cfg, BTreeSet::new())?;
         Ok(Box::new(conv) as Box<dyn Conversation>)
     })
@@ -143,6 +148,10 @@ pub fn cli_session_b(builder: crate::cli_agents::CliSpec) -> SessionB {
         spec.tool_selection = None;
         spec.cost_totals = None;
         spec.resume = session_a;
+        if let Some(effort) = spec.options.pick_effort {
+            spec.options.effort = Some(effort);
+            spec.options.cli_reasoning_effort = None;
+        }
         spec.preamble = Some("You help Craft Anything choose which tools another agent is offered. Answer only as asked.\n\n".into());
         Ok(crate::cli_agents::conversation(spec))
     })

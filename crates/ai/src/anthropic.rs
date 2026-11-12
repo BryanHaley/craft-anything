@@ -80,7 +80,7 @@ impl Anthropic {
             "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
             "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "output_config": {"effort": effort_for(&self.model, req.effort).as_str()},
+            "output_config": {"effort": effort_for(&self.model, req.reasoning.unwrap_or(req.effort)).as_str()},
         });
         if !req.tools.is_empty() {
             let n = req.tools.len();
@@ -373,10 +373,12 @@ mod tests {
             ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) },
             ToolDef { name: "b".into(), description: "d".into(), schema: json!({"type": "object"}) },
         ];
-        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS });
+        let b = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &tools, effort: Effort::High, max_tokens: MAX_TOKENS, reasoning: None });
         assert_eq!(b["model"], "claude-opus-5-5");
         assert_eq!(b["thinking"]["type"], "adaptive");
         assert_eq!(b["output_config"]["effort"], "high");
+        let chosen = a.body(&TurnRequest { system: "sys", messages: &msgs, tools: &[], effort: Effort::High, max_tokens: 10, reasoning: Some(Effort::Medium) });
+        assert_eq!(chosen["output_config"]["effort"], "medium", "a level chosen for the request wins");
         assert_eq!(b["tool_choice"]["type"], "auto");
         assert_eq!(b["fallbacks"], "default");
         assert_eq!(b["max_tokens"], 64000);
@@ -386,7 +388,11 @@ mod tests {
         assert!(a.headers().iter().any(|(k, v)| *k == "anthropic-beta" && v == FALLBACK_BETA));
         let mut off = a.clone();
         off.fallbacks = false;
-        assert!(off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10 }).get("fallbacks").is_none());
+        assert!(
+            off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10, reasoning: None })
+                .get("fallbacks")
+                .is_none()
+        );
         assert!(off.headers().iter().all(|(k, _)| *k != "anthropic-beta"));
     }
 
@@ -401,7 +407,7 @@ mod tests {
             let client = Anthropic::new(None, "sk-test".into(), model);
             for effort in [Effort::None, Effort::Minimal] {
                 assert_eq!(effort_for(model, effort), Effort::Low);
-                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10 });
+                let body = client.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort, max_tokens: 10, reasoning: None });
                 assert_eq!(body["output_config"]["effort"], "low");
                 assert_eq!(Effort::parse(effort.as_str()), Some(effort));
             }
@@ -413,7 +419,7 @@ mod tests {
         assert_eq!(Effort::Max.within(&[]), Effort::Max);
         assert_eq!(Effort::parse("extreme"), None);
         let a = Anthropic::new(None, "k".into(), "claude-sonnet-4-6");
-        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10 });
+        let b = a.body(&TurnRequest { system: "s", messages: &[], tools: &[], effort: Effort::Xhigh, max_tokens: 10, reasoning: None });
         assert_eq!(b["output_config"]["effort"], "high");
     }
 

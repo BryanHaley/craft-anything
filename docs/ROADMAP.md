@@ -486,6 +486,26 @@ been run live.
       Not run against a live provider — claimed: justinjohn0306, branch `feature/r5.4-requests-per-minute`
 - [ ] Offer `requests_per_minute` in Settings → AI, and say in the feed when a build is waiting
       for its turn (#668); a tokens-per-minute limit isn't covered either
+- [x] An AI behind an OpenAI-style API takes a thinking level (Settings → AI, `ai effort`): none
+      to high, sent as `reasoning_effort` (OpenRouter `reasoning.effort`) only once chosen; `none`
+      on a self-hosted server also sends `chat_template_kwargs.enable_thinking: false` (Qwen on
+      llama.cpp, vLLM). Not run against a live server
+- [x] Compaction and tool picking take their own thinking level (`compact_effort`, `pick_effort`
+      in config.toml): sent for those requests in place of the backend's (Claude's `effort`, an
+      OpenAI-style API's `reasoning_effort`); compaction stays at Claude's `low` unless set. Not run
+      against a live server
+- [x] A builder on an API backend may take 10,000 steps a message (was 400, which stopped a
+      Godot rewrite 8 hours in with its checklist still advancing); failed builds in a row still
+      stop it at 25
+- [ ] Stop a builder that goes many steps without a checklist step done or a file changed, now
+      that the step cap no longer does
+- [ ] `build_files_list` with no path returned `{"entries": []}` for a Godot project whose `app/`
+      is full (an SCZ rebuild, after compaction; `core_investigation_show` was empty in the same
+      step); explicit paths listed fine. Not reproduced
+- [ ] Offer `compact_effort` and `pick_effort` in Settings → AI (with `auto_compact` and
+      `pick_tools`, which are config-only too), and refuse a level the backend's API doesn't take
+- [ ] When a server refuses `reasoning_effort` for a model (400 naming it), say so and offer
+      "server default", rather than failing every request until the setting is changed
 - [x] Auto-compaction for API backends: `auto_compact` with `compact_chunk_tokens` and
       `compact_keep` (head-tail preservation) in `[[ai.backends]]`. Past `context_tokens` (or the
       window the server reported), separate requests read the oldest part in overlapping chunks

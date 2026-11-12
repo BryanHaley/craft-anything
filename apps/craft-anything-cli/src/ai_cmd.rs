@@ -329,14 +329,22 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 return fail(&ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`."), f);
             };
             let options = hub.options();
-            match craft_anything_ai::effort_in_use(&b, options.get(name)) {
-                Some(effort) => {
+            let api = craft_anything_ai::api_effort(&b, options.get(name));
+            match (craft_anything_ai::effort_in_use(&b, options.get(name)), api) {
+                (Some(effort), _) => {
                     let levels: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
                     emit(&json!({"name": name, "effort": effort.as_str(), "levels": levels}), f);
                     0
                 }
-                None => fail(
-                    &ToolError::invalid(format!("{name} doesn't take an effort level.")).with_remediation("Effort is for the Claude API and Claude Code."),
+                // An API's own default sends nothing: shown as "default".
+                (None, Some(effort)) => {
+                    let levels: Vec<&str> = craft_anything_ai::openai::REASONING_EFFORTS.iter().map(|e| e.as_str()).collect();
+                    emit(&json!({"name": name, "effort": effort.map_or("default", Effort::as_str), "levels": levels}), f);
+                    0
+                }
+                (None, None) => fail(
+                    &ToolError::invalid(format!("{name} doesn't take an effort level."))
+                        .with_remediation("Effort is for the Claude API, Claude Code and AIs behind an OpenAI-style API."),
                     f,
                 ),
             }
@@ -347,7 +355,8 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 l => match Effort::parse(l) {
                     Some(e) => Some(e),
                     None => {
-                        let e = ToolError::invalid(format!("{l:?} isn't an effort level.")).with_remediation("Use low, medium, high, xhigh, max or default.");
+                        let e = ToolError::invalid(format!("{l:?} isn't an effort level."))
+                            .with_remediation("Use none, minimal, low, medium, high, xhigh, max or default.");
                         return fail(&e, f);
                     }
                 },

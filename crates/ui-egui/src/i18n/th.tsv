@@ -1342,6 +1342,7 @@ pinned builds couldn't be read: {}	อ่านบิลด์ที่ปัก
 say how to use the files there	บอกวิธีใช้ไฟล์ที่นั่น
 scene	ฉาก
 scenes	ฉาก
+server default	ค่าเริ่มต้นของเซิร์ฟเวอร์
 source map	ซอร์สแมป
 start page	หน้าเริ่ม
 the app is built beside your files, starting from them	แอปถูกสร้างข้างไฟล์ของคุณ เริ่มจากไฟล์เหล่านั้น

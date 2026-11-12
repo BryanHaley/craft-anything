@@ -213,6 +213,14 @@ pub fn effort_in_use(config: &BackendConfig, options: Option<&BackendOptions>) -
     claude.then(|| prompt::choose_effort(options.and_then(|o| o.effort)))
 }
 
+/// How hard an AI behind an OpenAI-style API thinks, when it can be chosen (Settings → AI, `ai
+/// effort`): `Some(None)` leaves it to the server and model (nothing is sent), `Some(level)` asks
+/// for that level ([`openai::REASONING_EFFORTS`]). `None` for every other kind of AI.
+pub fn api_effort(config: &BackendConfig, options: Option<&BackendOptions>) -> Option<Option<Effort>> {
+    matches!(config.kind, BackendKind::Openai | BackendKind::Openrouter | BackendKind::Gemini | BackendKind::OpenaiCompatible)
+        .then(|| options.and_then(|o| o.effort).filter(|e| openai::REASONING_EFFORTS.contains(e)))
+}
+
 /// The model an AI uses, when it can be chosen (Settings → AI, #123): an API's own, or the one
 /// a coding agent is asked for. `None` for an agent app that picks its own.
 pub fn model_in_use(config: &BackendConfig, options: Option<&BackendOptions>) -> Option<String> {
@@ -733,8 +741,19 @@ impl AiHub {
     pub fn set_effort(&self, name: &str, effort: Option<Effort>) -> Result<bool, ToolError> {
         let mut cfg = self.config_to_change()?;
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
-        if effort.is_some() && effort_in_use(&b.config, Some(&b.options)).is_none() {
-            return Err(ToolError::invalid(format!("{name} doesn't take an effort level.")).with_remediation("Effort is for the Claude API and Claude Code."));
+        if let Some(level) = effort {
+            let claude = effort_in_use(&b.config, Some(&b.options)).is_some();
+            let api = api_effort(&b.config, Some(&b.options)).is_some();
+            if !claude && !api {
+                return Err(ToolError::invalid(format!("{name} doesn't take an effort level."))
+                    .with_remediation("Effort is for the Claude API, Claude Code and AIs behind an OpenAI-style API."));
+            }
+            let levels: &[Effort] = if claude { &Effort::ALL } else { &openai::REASONING_EFFORTS };
+            if !levels.contains(&level) {
+                let names = levels.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(ToolError::invalid(format!("{name} doesn't take the effort level {}.", level.as_str()))
+                    .with_remediation(format!("Use {names}, or default.")));
+            }
         }
         b.options.effort = effort;
         self.save_config(&cfg)?;
@@ -921,8 +940,10 @@ impl AiHub {
         // large context and a bill, as any other cloud API (#374).
         let local = c.kind == BackendKind::OpenaiCompatible && base.is_none_or(detect::on_this_network);
         let limit = stream_limit(&e.options);
+        let reasoning = api_effort(c, Some(&e.options)).flatten();
         let with_limit = |mut o: openai::OpenAi| {
             o.stream_limit = limit;
+            o.reasoning = reasoning;
             Box::new(o) as Box<dyn ChatModel>
         };
         let model: Box<dyn ChatModel> = match c.kind {
@@ -940,6 +961,7 @@ impl AiHub {
                 let key = self.keys.get(&c.name).or_else(|| go_env_key(base).or_else(|| providers::env_key(base)));
                 let mut o = compatible_client(&c.name, base, key, &c.model, &self.session_id());
                 o.react = e.options.react_fallback.unwrap_or(false);
+                o.thinking_switch = true;
                 with_limit(o)
             }
             BackendKind::AgentCli => return Err(ToolError::invalid(format!("{} is an agent app, not an API backend.", c.name))),
@@ -1185,7 +1207,14 @@ fn req_parts() -> Vec<Msg> {
 }
 
 fn req_owned(msgs: &[Msg]) -> TurnRequest<'_> {
-    TurnRequest { system: "You are a connectivity check. Answer in one word.", messages: msgs, tools: &[], effort: Effort::High, max_tokens: 2048 }
+    TurnRequest {
+        system: "You are a connectivity check. Answer in one word.",
+        messages: msgs,
+        tools: &[],
+        effort: Effort::High,
+        max_tokens: 2048,
+        reasoning: None,
+    }
 }
 
 fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
