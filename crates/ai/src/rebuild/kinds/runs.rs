@@ -80,6 +80,13 @@ pub fn ran_like_console(runs: &[Value]) -> bool {
 
 /// The original's runs Study kept, by input name (none when it isn't a console program or
 /// runtime study was off).
+/// Whether the project is a console program: the original's runs were recorded, or its stack is
+/// a console one. lz4 had no recorded runs, so its console rebuild was told to draw a window and
+/// would have been held to a screenshot.
+pub fn console_project(ws: &Workspace) -> bool {
+    !captured(ws).is_empty() || crate::rebuild::stacks::get(&ws.manifest.stack).is_some_and(|s| s.console)
+}
+
 pub fn captured(ws: &Workspace) -> Vec<Value> {
     let dir = ws.capture_dir().join(RUNS_DIR);
     CASES.iter().filter_map(|(name, _)| std::fs::read(dir.join(format!("{}.json", slug(name)))).ok()).filter_map(|b| serde_json::from_slice(&b).ok()).collect()

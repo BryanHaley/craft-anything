@@ -336,6 +336,15 @@ pub enum AgentEvent {
         #[serde(default)]
         cost_is_estimate: bool,
     },
+    /// After each model request in a turn: the turn's tokens so far, and how big the last request
+    /// was (the context). A turn can run for hours, and usage was only known at its end.
+    Progress {
+        /// Every prompt token so far this turn, cached ones included.
+        input_tokens: u64,
+        output_tokens: u64,
+        /// The last request's input: what the conversation, instructions and tools take now.
+        context_tokens: u64,
+    },
     Error {
         message: String,
         remediation: Option<String>,

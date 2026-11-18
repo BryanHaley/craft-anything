@@ -78,12 +78,12 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             PSEUDOCODE_TOOL,
             "Decompile",
-            "Structured pseudo-C from the built-in clean-room lifter: register-level variables, if/else and loops from the control-flow graph, resolved call names, inline string literals. Honest about its limits.",
+            "Structured pseudo-C from the built-in clean-room lifter: register-level variables, if/else and loops from the control-flow graph, resolved call names, inline string literals. Honest about its limits. A long function comes in pages of lines (offset, limit; 250 unless set): `more` and `next_offset` say how to read on.",
             "Read a function as C-like code.",
             Native,
             e | Effects::CARRIES_TARGET_CONTENT,
             t,
-            schema_of::<ProcParams>,
+            schema_of::<PseudoParams>,
             native_function_pseudocode,
         ),
         spec(
@@ -163,6 +163,51 @@ pub struct ProcParams {
     pub document: Option<String>,
     /// Function name or address (0x-hex; any address inside it works).
     pub function: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PseudoParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Function name or address (0x-hex; any address inside it works).
+    pub function: String,
+    /// First line of the page (0-based).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Lines in the page (250 unless set; 5000 at most).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// The lines of pseudo-C a page shows unless asked for more: in the lz4 run a 637-line function
+/// went into a 120k-token context whole, and every call after it slowed from 40 s to minutes.
+pub const PSEUDO_PAGE: usize = 250;
+/// The most lines one page may show.
+pub const PSEUDO_MAX_PAGE: usize = 5000;
+
+/// One page of `text` by lines, with what says where it is: total_lines, offset, lines, more, and
+/// next_offset when there's more.
+pub fn page_lines(text: &str, offset: Option<usize>, limit: Option<usize>) -> (String, serde_json::Map<String, Value>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let offset = offset.unwrap_or(0).min(total);
+    let limit = limit.unwrap_or(PSEUDO_PAGE).clamp(1, PSEUDO_MAX_PAGE);
+    let end = offset.saturating_add(limit).min(total);
+    let mut page = lines.get(offset..end).unwrap_or_default().join("\n");
+    if (end > offset && text.ends_with('\n')) || end < total {
+        page.push('\n');
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert("total_lines".into(), json!(total));
+    meta.insert("offset".into(), json!(offset));
+    meta.insert("lines".into(), json!(end - offset));
+    meta.insert("more".into(), json!(end < total));
+    if end < total {
+        meta.insert("next_offset".into(), json!(end));
+    }
+    (page, meta)
 }
 
 /// The instructions a page of [`native_function_disassemble`] shows unless asked for more.
@@ -425,7 +470,7 @@ fn native_function_references_list(ctx: &mut Ctx<'_>, params: Value) -> Result<T
 }
 
 fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: ProcParams = parse_params(params)?;
+    let p: PseudoParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
     // Resolve the function entry in a scoped borrow so the deep hook can take `&mut ctx`. The
     // built-in analysis stops short on a huge program (a 200 MB game has far more functions than
@@ -475,6 +520,7 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let name = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
     let ps = lift(&st.img, &st.prog, f, &names);
     let (text, guesses) = super::deep::with_names(&ps.text, f.entry, &t.annotations);
+    let (text, page) = page_lines(&text, p.offset, p.limit);
     let e = ev(ctx, "native_function_pseudocode", params_json(&p))?
         .result({
             let mut r = json!({"function": name_of(t, &st.prog, f.entry), "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": text, "guessed_names": guesses, "calls": ps.calls, "strings": ps.strings, "structured": ps.structured, "gotos": ps.gotos, "inline_asm": ps.asm_fallbacks, "engine": "clean-room lifter"});
@@ -483,6 +529,7 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             }
             if let Some(o) = r.as_object_mut() {
                 o.extend(vb6);
+                o.extend(page);
             }
             r
         })
@@ -958,6 +1005,30 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// A long function's pseudo-C comes in pages (the lz4 run put 637 lines into a 120k-token
+    /// context at once); each page says where it is and how to read on.
+    #[test]
+    fn pseudo_c_comes_in_pages() {
+        use super::{PSEUDO_PAGE, page_lines};
+        let text: String = (0..600).map(|i| format!("line {i};\n")).collect();
+        let (page, meta) = page_lines(&text, None, None);
+        assert_eq!(page.lines().count(), PSEUDO_PAGE);
+        assert_eq!((meta["total_lines"].as_u64(), meta["more"].as_bool(), meta["next_offset"].as_u64()), (Some(600), Some(true), Some(250)));
+        let (last, meta) = page_lines(&text, Some(500), Some(400));
+        assert!(last.starts_with("line 500;") && last.ends_with("line 599;\n"));
+        assert_eq!((meta["lines"].as_u64(), meta["more"].as_bool(), meta.get("next_offset")), (Some(100), Some(false), None));
+        assert_eq!(page_lines("a\nb", None, None).0, "a\nb", "a short one is whole");
+        assert_eq!(page_lines(&text, Some(9999), None).1["lines"], 0);
+        // Through the tool.
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let whole = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        let total = whole["result"]["total_lines"].as_u64().unwrap();
+        let first = call(&e, "native_function_pseudocode", json!({"function": "main", "limit": 2}));
+        assert_eq!(first["result"]["pseudo_code"].as_str().unwrap().lines().count(), 2);
+        assert_eq!(first["result"]["more"], total > 2);
+    }
 
     #[test]
     fn every_offset_fits_its_json() {

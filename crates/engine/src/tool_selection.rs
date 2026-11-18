@@ -199,7 +199,21 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
     let as_count = |key: &str| input.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
     let offset = as_count("offset").unwrap_or(0);
     let limit = as_count("limit").unwrap_or(PAGE).clamp(1, MAX_PAGE);
-    let matches: Vec<&ToolEntry> = if query.is_empty() {
+    // A word of the query that is a tool's exact id wins outright: in the lz4 run
+    // "core_evidence_browse page evidence record" answered "Found 152 tools".
+    let named: Vec<&ToolEntry> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`'))
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| entries.iter().find(|e| e.id.eq_ignore_ascii_case(w)))
+        .fold(Vec::new(), |mut v, e| {
+            if !v.iter().any(|x: &&ToolEntry| x.id == e.id) {
+                v.push(e);
+            }
+            v
+        });
+    let matches: Vec<&ToolEntry> = if !named.is_empty() {
+        named.clone()
+    } else if query.is_empty() {
         entries.iter().collect()
     } else {
         let id_like = query.to_lowercase().replace([' ', '-'], "_");
@@ -253,7 +267,7 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
         .take(limit)
         .map(|(rank, e)| {
             let mut v = json!({"id": e.id, "summary": one_line(&e.summary), "toolset": e.toolset, "offered": offered.contains(&e.id)});
-            let wanted = e.id.to_lowercase() == exact || (asked && !query.is_empty() && rank < SCHEMA_HITS);
+            let wanted = e.id.to_lowercase() == exact || named.iter().any(|n| n.id == e.id) || (asked && !query.is_empty() && rank < SCHEMA_HITS);
             if wanted && let Some(o) = v.as_object_mut() {
                 o.insert("input_schema".into(), e.schema.clone());
             }
@@ -342,6 +356,22 @@ mod tests {
 
     fn ids(v: &Value) -> Vec<String> {
         v["tools"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The lz4 run: "core_evidence_browse page evidence record" answered "Found 152 tools". A word
+    /// of the query that is a tool's exact id wins outright, with its schema; two ids, both.
+    #[test]
+    fn an_exact_id_in_a_query_wins_outright() {
+        let all = entries();
+        let offered = BTreeSet::new();
+        let v = search(&all, &offered, &json!({"query": "game_pak_list page archive files"}));
+        assert_eq!(ids(&v), ["game_pak_list"]);
+        assert_eq!(v["total"], 1);
+        assert!(v["tools"][0]["input_schema"].is_object(), "its schema comes with it");
+        let v = search(&all, &offered, &json!({"query": "`GAME_PAK_EXTRACT`, build_file_write"}));
+        assert_eq!(ids(&v), ["game_pak_extract", "build_file_write"]);
+        let v = search(&all, &offered, &json!({"query": "pak archive"}));
+        assert!(ids(&v).len() >= 2, "words alone still rank: {v}");
     }
 
     #[test]

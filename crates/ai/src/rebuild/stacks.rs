@@ -35,6 +35,9 @@ pub struct Stack {
     /// Its build is a website: a project built with it and nothing to recreate is one.
     #[serde(default)]
     pub site: bool,
+    /// Its build is a console program: no window to picture, compared by its runs.
+    #[serde(default)]
+    pub console: bool,
 }
 
 pub use craft_anything_engine::toolchains::{Toolchain, found_in as toolchain_in};

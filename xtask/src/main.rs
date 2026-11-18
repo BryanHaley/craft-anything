@@ -363,6 +363,7 @@ fn schemas(root: &Path, check: bool) -> bool {
         ("accuracy-interfaces.schema.json", craft_anything_engine::accuracy::interfaces_schema()),
         ("accuracy-routines.schema.json", craft_anything_engine::accuracy::routines_schema()),
         ("accuracy-routine-report.schema.json", craft_anything_engine::accuracy::routine_report_schema()),
+        ("accuracy-map.schema.json", craft_anything_engine::accuracy::map_schema()),
     ];
     let mut ok = true;
     for (name, schema) in files {

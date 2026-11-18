@@ -44,7 +44,7 @@ impl Check for ScreenshotCheck {
 
     /// A console program draws no window: its runs are compared instead ([`super::runs`]).
     fn applies(&self, cx: &CheckCx) -> bool {
-        super::runs::captured(cx.ws).is_empty()
+        !super::runs::console_project(cx.ws)
     }
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {

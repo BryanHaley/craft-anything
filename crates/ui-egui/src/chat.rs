@@ -25,7 +25,7 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
             }
         }
         // For logs, not the conversation.
-        AgentEvent::Output { .. } => {}
+        AgentEvent::Output { .. } | AgentEvent::Progress { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
                 *s = text;

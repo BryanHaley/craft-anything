@@ -76,10 +76,35 @@ pub const REPICK_AFTER: u32 = 4;
 /// The most tools a kept pick swaps for ones the new message's words call for.
 pub const MAX_SWAPS: usize = 4;
 
+/// What a High accuracy build of a program adds to its kit: the emulator its routine cases come
+/// from (the lz4 run's Qwen wasn't offered it, so it rewrote XXH32 from memory to check a checksum
+/// the original's own function would have given).
+pub const HIGH_ACCURACY_KIT: &[&str] = &["native_function_emulate"];
+/// What a High accuracy build of a .NET program adds too: its methods called by reflection.
+pub const DOTNET_ACCURACY_KIT: &[&str] = &["managed_method_run"];
+
 /// What a build always keeps when its tools are picked, besides [`ALWAYS_OFFERED`]: the reading
-/// kit for a Deep build of a program (not a website, which has its own tools for that).
-pub fn kit_for(deep: bool, program: bool) -> Vec<String> {
-    if deep && program { DEEP_PROGRAM_KIT.iter().map(|s| s.to_string()).collect() } else { Vec::new() }
+/// kit for a Deep build of a program (not a website, which has its own tools for that), with
+/// High accuracy mode's own tools when it's on (`accurate`), the .NET ones for a .NET program.
+pub fn kit_for(deep: bool, program: bool, accurate: bool, dotnet: bool) -> Vec<String> {
+    if !(deep && program) {
+        return Vec::new();
+    }
+    let mut kit: Vec<String> = DEEP_PROGRAM_KIT.iter().map(|s| s.to_string()).collect();
+    if accurate {
+        kit.extend(HIGH_ACCURACY_KIT.iter().map(|s| s.to_string()));
+        if dotnet {
+            kit.extend(DOTNET_ACCURACY_KIT.iter().map(|s| s.to_string()));
+        }
+    }
+    kit
+}
+
+/// Whether the program at `path` is a .NET assembly (its PE header says so); unreadable or very
+/// large files aren't.
+pub fn is_dotnet(path: &std::path::Path) -> bool {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024 * 1024);
+    small && std::fs::read(path).is_ok_and(|b| craft_anything_formats::dotnet::pe::parse_pe(&b).is_ok())
 }
 
 /// One tool as session B sees it.

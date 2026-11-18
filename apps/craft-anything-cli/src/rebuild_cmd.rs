@@ -20,7 +20,8 @@ pub struct RebuildArgs {
     pub target: String,
     /// What to make, in your words.
     pub request: String,
-    /// Where the new project folder goes (default: the projects folder from settings).
+    /// Where the new project folder goes (default: the projects folder from settings); the
+    /// project is added to the app's list.
     #[arg(long, conflicts_with = "project_folder")]
     pub projects_dir: Option<PathBuf>,
     /// Start the new project in this folder itself (it's added to the project list). If it
@@ -127,7 +128,9 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 (None, None) => Place::Projects,
             };
             let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.generate_assets, a.backend.as_deref())?;
-            if folder.is_some() {
+            // A project made in a folder the app doesn't list (--project-folder, --projects-dir)
+            // is added to its list, so it shows in the app.
+            if folder.is_some() || a.projects_dir.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }
             (ws, None)

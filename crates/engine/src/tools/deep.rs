@@ -458,6 +458,15 @@ fn build_evidence(
         None => (None, Vec::new()),
     };
     let renamed = name != df.name || signature != df.signature || pseudocode != df.pseudocode;
+    // A long function in pages, as the built-in path does.
+    let count = |k: &str| params.get(k).and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let (pseudocode, page) = match pseudocode {
+        Some(p) => {
+            let (text, meta) = super::native_function::page_lines(&p, count("offset"), count("limit"));
+            (Some(text), meta)
+        }
+        None => (None, serde_json::Map::new()),
+    };
     let mut result = serde_json::json!({
         "function": name,
         "entry": format!("{entry:#x}"),
@@ -471,6 +480,7 @@ fn build_evidence(
     }
     if let Some(r) = result.as_object_mut() {
         r.extend(extra);
+        r.extend(page);
     }
     let mut e = EvidenceBuilder::new("native_function_pseudocode", subject, env)
         .params(params)

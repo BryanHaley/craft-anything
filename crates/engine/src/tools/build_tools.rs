@@ -216,6 +216,7 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .join(" ");
     approve(ctx, "Bash", &json!({"command": shown}))?.map_err(refused)?;
     let before = snapshot(&cwd);
+    let before_top = top_files(&ws.app_dir());
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", shown.chars().take(120).collect::<String>()));
     let mut run = Process::new(&program)
@@ -255,6 +256,11 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     });
     if text.is_none() || p.hex {
         v["stdout_hex"] = json!(hex::encode(stdout.get(..4096).unwrap_or(&stdout)));
+    }
+    let new_top: Vec<String> = top_files(&ws.app_dir()).difference(&before_top).cloned().collect();
+    let stray = stray_files(&ws.app_dir(), &new_top);
+    if !stray.is_empty() {
+        v["warnings"] = json!([stray_warning(&stray)]);
     }
     Ok(ToolOutput::Value(v))
 }
@@ -327,13 +333,42 @@ pub struct Todo {
 
 /// The checklist is shown from the call itself (the run folds it into the project's feed); this
 /// only checks it and says how far along it is.
-fn build_checklist(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+/// The steps a High accuracy checklist starts with, in order: a word each step's text must have,
+/// and the step as the builder is told to write it.
+pub const ACCURACY_STEPS: [(&str, &str); 3] = [
+    ("symbol", "Symbol analysis: name what matters, in app/accuracy/symbols.md"),
+    ("interface", "Interface analysis: exact layouts, in app/accuracy/interfaces.json"),
+    ("routine", "Routine analysis: cases from the original, in app/accuracy/routines.json"),
+];
+
+/// Which of the three High accuracy phases a checklist doesn't start with, in order (the lz4 run's
+/// Qwen folded them into one step and wrote only one of the three files).
+pub fn missing_phases(todos: &[Todo]) -> Vec<&'static str> {
+    ACCURACY_STEPS
+        .iter()
+        .enumerate()
+        .filter(|(i, (word, _))| !todos.get(*i).is_some_and(|t| t.content.to_lowercase().contains(word)))
+        .map(|(_, (_, step))| *step)
+        .collect()
+}
+
+fn build_checklist(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ChecklistParams = parse_params(params)?;
     if p.todos.is_empty() || p.todos.len() > 30 {
         return Err(ToolError::invalid("Give 1 to 30 steps."));
     }
     if let Some(bad) = p.todos.iter().find(|t| !["pending", "in_progress", "completed"].contains(&t.status.as_str())) {
         return Err(ToolError::invalid(format!("status {:?} must be pending, in_progress or completed", bad.status)));
+    }
+    // High accuracy mode on a program: the three phases are the first three steps, one each.
+    let program = workspace(ctx).ok().is_some_and(|ws| matches!(&ws.manifest.target, crate::workspace::TargetRef::Local { path } if !path.is_dir()));
+    if ctx.session.accurate() && program {
+        let missing = missing_phases(&p.todos);
+        if !missing.is_empty() {
+            let steps = ACCURACY_STEPS.iter().map(|(_, s)| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
+            return Err(ToolError::invalid(format!("High accuracy mode: the checklist starts with the three analysis phases, one step each and in this order: {steps}. Missing or out of place: {}.", missing.join("; ")))
+                .with_remediation("Call build_checklist again with those three steps first (keep their words short), then your own."));
+        }
     }
     let done = p.todos.iter().filter(|t| t.status == "completed").count();
     Ok(ToolOutput::Value(json!({"steps": p.todos.len(), "done": done})))
@@ -540,15 +575,146 @@ fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), To
     crate::project::write_atomic(path, content.as_bytes())
 }
 
+/// High accuracy mode on a program: the rebuild's files wait for the analysis. A write in app/
+/// (other than app/accuracy/) is refused until app/accuracy/symbols.md names something, and then
+/// until every routine in app/accuracy/routines.json has a case taken from the original (`ran` or
+/// `emulated`): in the lz4 run Qwen wrote 1,300 lines before any symbols or cases, and recalled an
+/// algorithm instead of reading it.
+pub fn accuracy_gate(accurate: bool, ws: &Workspace, path: &Path) -> Result<(), ToolError> {
+    use crate::accuracy;
+    let program = matches!(&ws.manifest.target, crate::workspace::TargetRef::Local { path } if !path.is_dir());
+    let app = ws.app_dir();
+    let dir = app.join(accuracy::DIR);
+    if !accurate || !program || !inside(&app, path) || inside(&dir, path) {
+        return Ok(());
+    }
+    let symbols = std::fs::read_to_string(dir.join(accuracy::SYMBOLS)).unwrap_or_default();
+    // A name and where it is on one line: `FUN_00401000: hash_xxh32`, a table row, `a = b`.
+    let named = symbols.lines().any(|l| {
+        let l = l.trim().trim_start_matches(['-', '*', ' ']);
+        !l.starts_with('#')
+            && l.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+            && [":", "=", "|", "->", "	"].iter().any(|sep| l.trim_matches('|').contains(sep))
+    });
+    let gate = |what: String, how: &str| {
+        Err(ToolError::new(ErrorCode::ConsentRequired, format!("High accuracy mode: {what}, so the rebuild's files can't be written yet."))
+            .with_remediation(how))
+    };
+    if !named {
+        return gate(
+            format!("app/{}/{} doesn't name anything yet (the symbol analysis comes first)", accuracy::DIR, accuracy::SYMBOLS),
+            "Decompile the parts that matter, name what you work out (native_name_set and friends), and list each name with where it is and how sure you are in app/accuracy/symbols.md. Scratch notes go in scratch/.",
+        );
+    }
+    let routines = match accuracy::read::<accuracy::Routines>(&dir.join(accuracy::ROUTINES)) {
+        Ok(r) => r,
+        Err(why) => {
+            return gate(
+                format!("the routine cases aren't ready ({why})"),
+                "Write app/accuracy/routines.json with the important routines and cases taken from the original (native_function_emulate or running it: how emulated or ran) before writing the rebuild.",
+            );
+        }
+    };
+    let missing: Vec<&str> =
+        routines.routines.iter().filter(|r| !r.cases.iter().any(|c| matches!(c.how.as_str(), "ran" | "emulated"))).map(|r| r.name.as_str()).collect();
+    if routines.routines.is_empty() {
+        return gate(
+            "app/accuracy/routines.json lists no routines".into(),
+            "List the important routines and give each a case taken from the original (how emulated or ran).",
+        );
+    }
+    if !missing.is_empty() {
+        return gate(
+            format!("these routines have no case taken from the original yet: {}", missing.join(", ")),
+            "Give each at least one case from native_function_emulate or from running the original (how emulated or ran); a routine you can't run that way stays out of routines.json, with why in scratch/FACTS.md.",
+        );
+    }
+    Ok(())
+}
+
+/// Endings of files that are a probe's input or output, not part of an app.
+const PROBE_ENDINGS: &[&str] = &["txt", "log", "out", "tmp", "bin", "dat", "hex", "lz4", "zst", "gz", "ps1", "bat", "cmd", "diff", "orig"];
+
+/// Files at the top of app/ (of `names`) that look like probes and that nothing in app/ refers to:
+/// app/ is what ships, and the lz4 run left e.txt, o.txt and s.*.lz4 there as it probed.
+pub fn stray_files(app: &Path, names: &[String]) -> Vec<String> {
+    let probe = |n: &str| n.rsplit_once('.').is_some_and(|(_, ext)| PROBE_ENDINGS.contains(&ext.to_lowercase().as_str()));
+    let candidates: Vec<&String> = names.iter().filter(|n| probe(n)).collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // What app/'s own text says (sources, manifests, scripts), outside build output.
+    let mut text = String::new();
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    let mut read = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if depth < 6 && !["target", "node_modules", ".git", "dist", "build"].contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+            } else if !probe(&name)
+                && read < 4 * 1024 * 1024
+                && e.metadata().is_ok_and(|m| m.len() < 512 * 1024)
+                && let Ok(t) = std::fs::read_to_string(&path)
+            {
+                read += t.len();
+                text.push_str(&t);
+            }
+        }
+    }
+    candidates.into_iter().filter(|n| !text.contains(n.as_str())).map(|n| format!("app/{n}")).collect()
+}
+
+/// The top-level files of `dir`, by name.
+fn top_files(dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// The warning for stray files a run or a write left in app/.
+fn stray_warning(stray: &[String]) -> Value {
+    json!({
+        "kind": "stray_files",
+        "text": format!("These look like probe files and nothing in app/ uses them: {}. app/ is what ships: run probes in scratch/ (build_program_run with cwd \"scratch\") and delete these.", stray.join(", ")),
+    })
+}
+
+/// What a write's result adds about where the file went: a facts file other than the one kept
+/// through compaction, or a file outside app/ that isn't a scratch note.
+fn place_note(ws: &Workspace, path: &Path) -> Option<&'static str> {
+    let scratch = ws.scratch_dir();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.starts_with("facts") && name.ends_with(".md") && path != scratch.join("FACTS.md") {
+        return Some(
+            "Only scratch/FACTS.md is kept word for word when the conversation is compacted: add these facts to it rather than keeping a second file.",
+        );
+    }
+    // Scratch is where the brief sends notes and helper scripts.
+    if inside(&scratch, path) {
+        return None;
+    }
+    // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
+    (!inside(&ws.app_dir(), path)).then_some("This file is outside app/: the app's own files go in app/ (paths like app/package.json).")
+}
+
 fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: WriteParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let path = writable(ctx, &ws, &p.path)?;
+    accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
-    // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
-    if !inside(&ws.app_dir(), &path) {
-        out["note"] = json!("This file is outside app/: the app's own files go in app/ (paths like app/package.json).");
+    if let Some(note) = place_note(&ws, &path) {
+        out["note"] = json!(note);
+    }
+    if path.parent() == Some(ws.app_dir().as_path()) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let stray = stray_files(&ws.app_dir(), &[name]);
+        if !stray.is_empty() {
+            out["warnings"] = json!([stray_warning(&stray)]);
+        }
     }
     Ok(ToolOutput::Value(out))
 }
@@ -557,6 +723,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let p: EditParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let path = writable(ctx, &ws, &p.path)?;
+    accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
     let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
     let new = match (count, p.replace_all) {
@@ -663,6 +830,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     std::fs::create_dir_all(&app).map_err(|e| ToolError::io(app.display(), e))?;
     let inner = app.join("app");
     let had_inner = inner.is_dir();
+    let before_top = top_files(&app);
     let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
@@ -683,7 +851,12 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         }
         s.get(start..).unwrap_or_default().to_string()
     };
-    let warnings = command_warnings(&p.command, &out.stdout_text(), &out.stderr_text(), out.success);
+    let mut warnings = command_warnings(&p.command, &out.stdout_text(), &out.stderr_text(), out.success);
+    let new_top: Vec<String> = top_files(&app).difference(&before_top).cloned().collect();
+    let stray = stray_files(&app, &new_top);
+    if !stray.is_empty() {
+        warnings.push(stray_warning(&stray));
+    }
     let mut v = json!({
         "command": p.command,
         "ran_in": ws.app_place(),
@@ -974,6 +1147,92 @@ mod tests {
         assert_eq!(kinds("call mkref2.bat", "Method invocation failed because [System.Object[]]", true), ["failure_text"]);
         assert!(kinds("call x.bat", "error[E0308]: mismatched types", false).is_empty(), "a failed run says so already");
         assert!(kinds("echo ok", "all fine", true).is_empty());
+    }
+
+    /// High accuracy mode on a program: the rebuild's files wait for the symbol analysis, then for
+    /// a case from the original for every routine (the lz4 run wrote 1,300 lines before either).
+    /// scratch/ and app/accuracy/ stay writable throughout; other modes aren't held.
+    #[test]
+    fn high_accuracy_holds_the_rebuild_until_symbols_and_cases_exist() {
+        let (_g, ws, e) = from_program(true);
+        e.session().settings.accurate_mode = true;
+        e.session().settings.auto_mode = true;
+        let write = |path: &str| call(&e, "build_file_write", json!({"path": path, "content": "x"}));
+        let err = write("app/src/main.rs").unwrap_err();
+        assert!(err.message.contains("symbols.md"), "{}", err.message);
+        assert!(write("scratch/notes.md").is_ok() && write("app/accuracy/interfaces.json").is_ok(), "the analysis' own places stay open");
+        write("app/accuracy/symbols.md").unwrap();
+        assert!(write("app/src/main.rs").unwrap_err().message.contains("symbols.md"), "an x isn't a list of names and places");
+        call(&e, "build_file_write", json!({"path": "app/accuracy/symbols.md", "content": "# Symbols\n- FUN_00401000: hash_xxh32 (confirmed)\n"})).unwrap();
+        let err = write("app/src/main.rs").unwrap_err();
+        assert!(err.message.contains("routine"), "{}", err.message);
+        let routines = |cases: &str| {
+            call(&e, "build_file_write", json!({"path": "app/accuracy/routines.json", "content": format!(
+                r#"{{"version": 1, "routines": [{{"name": "xxh32", "address": "0x401000", "cases": [{cases}]}}, {{"name": "level table", "address": "0x402000", "cases": [{{"input": 1, "output": 2, "how": "emulated"}}]}}]}}"#)}))
+            .unwrap();
+        };
+        routines(r#"{"input": "", "output": 46947589, "how": "read"}"#);
+        let err = write("app/src/main.rs").unwrap_err();
+        assert!(err.message.contains("xxh32") && !err.message.contains("level table"), "names only the routines without one: {}", err.message);
+        routines(r#"{"input": "", "output": 46947589, "how": "emulated"}"#);
+        write("app/src/main.rs").unwrap();
+        assert!(ws.app_dir().join("src/main.rs").is_file());
+        // Not in High accuracy mode: nothing waits.
+        let (_g2, _ws2, deep) = from_program(true);
+        deep.session().settings.auto_mode = true;
+        call(&deep, "build_file_write", json!({"path": "app/src/main.rs", "content": "x"})).unwrap();
+    }
+
+    /// The phases are the checklist's first three steps, one each, in High accuracy mode only.
+    #[test]
+    fn a_high_accuracy_checklist_starts_with_the_three_phases() {
+        let (_g, _ws, e) = from_program(true);
+        e.session().settings.accurate_mode = true;
+        let todo = |c: &str| json!({"content": c, "status": "pending"});
+        let folded = json!({"todos": [todo("Study the original"), todo("Write the symbols, interfaces and routines sheets"), todo("Build it")]});
+        let err = call(&e, "build_checklist", folded.clone()).unwrap_err();
+        assert!(err.message.contains("Symbol analysis") && err.message.contains("Routine analysis"), "{}", err.message);
+        let good = json!({"todos": [todo("Symbol analysis of the codec"), todo("Interface analysis: frame header"), todo("Routine analysis: cases"), todo("Build it")]});
+        assert_eq!(call(&e, "build_checklist", good).unwrap()["steps"], 4);
+        let (_g2, _ws2, deep) = from_program(true);
+        assert!(call(&deep, "build_checklist", folded).is_ok(), "Deep without High accuracy keeps its own plan");
+    }
+
+    /// The lz4 run: a second facts file (FACTS2.md) that compaction doesn't keep, and an "outside
+    /// app/" warning on a scratch note the brief asked for.
+    #[test]
+    fn writes_say_when_a_facts_file_wont_be_kept_and_scratch_gets_no_warning() {
+        let (_d, _ws, e) = building();
+        e.session().settings.auto_mode = true;
+        let note = |path: &str| call(&e, "build_file_write", json!({"path": path, "content": "x"})).unwrap()["note"].as_str().unwrap_or("").to_string();
+        assert!(note("scratch/FACTS2.md").contains("Only scratch/FACTS.md"));
+        assert!(note("scratch/facts-codec.md").contains("Only scratch/FACTS.md"));
+        assert_eq!(note("scratch/FACTS.md"), "");
+        assert_eq!(note("scratch/probe.ps1"), "", "scratch is where helper scripts go");
+        assert!(note("notes.txt").contains("outside app/"));
+        assert_eq!(note("app/src/main.rs"), "");
+    }
+
+    /// The lz4 run left its probes' files in app/ (e.txt, o.txt, s.*.lz4), which is what ships. A
+    /// probe-like file at the top of app/ that nothing there refers to is flagged, from a write or a
+    /// command; one the app names (a sample it reads) and ordinary source aren't.
+    #[test]
+    fn probe_files_left_in_app_are_flagged() {
+        let (_d, ws, e) = building();
+        e.session().settings.auto_mode = true;
+        let warned = |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w["kind"] == "stray_files"));
+        let v = call(&e, "build_file_write", json!({"path": "app/o.txt", "content": "probe"})).unwrap();
+        assert!(warned(&v) && v["warnings"][0]["text"].as_str().unwrap().contains("app/o.txt"), "{v}");
+        call(&e, "build_file_write", json!({"path": "app/src/main.rs", "content": "fn main() { let _ = std::fs::read(\"sample.bin\"); }"})).unwrap();
+        let v = call(&e, "build_file_write", json!({"path": "app/sample.bin", "content": "x"})).unwrap();
+        assert!(!warned(&v), "the app reads it: {v}");
+        assert!(!warned(&call(&e, "build_file_write", json!({"path": "app/Cargo.toml", "content": "[package]"})).unwrap()));
+        assert!(!warned(&call(&e, "build_file_write", json!({"path": "scratch/e.txt", "content": "x"})).unwrap()), "scratch is for probes");
+        let v = call(&e, "build_command_run", json!({"command": "echo probe> s.plain.lz4"})).unwrap();
+        assert!(warned(&v) && v["warnings"].to_string().contains("app/s.plain.lz4"), "{v}");
+        assert!(ws.app_dir().join("s.plain.lz4").is_file());
+        let v = call(&e, "build_command_run", json!({"command": "echo built"})).unwrap();
+        assert!(v.get("warnings").is_none(), "only files this run made: {v}");
     }
 
     /// The lz4 run lost about 25 minutes to quoting in probe scripts. A program runs with its

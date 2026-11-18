@@ -446,8 +446,15 @@ fn session_b_is_asked_again_after_a_few_messages_on_one_step() {
 
 #[test]
 fn a_deep_program_build_always_keeps_its_reading_kit() {
-    assert!(kit_for(false, true).is_empty() && kit_for(true, false).is_empty(), "only Deep builds of programs");
-    let kit = kit_for(true, true);
+    assert!(kit_for(false, true, false, false).is_empty() && kit_for(true, false, true, true).is_empty(), "only Deep builds of programs");
+    let kit = kit_for(true, true, false, false);
+    assert!(!kit.contains(&"native_function_emulate".to_string()), "the emulator comes with High accuracy mode");
+    let accurate = kit_for(true, true, true, false);
+    assert!(accurate.contains(&"native_function_emulate".to_string()) && !accurate.contains(&"managed_method_run".to_string()));
+    assert!(kit_for(true, true, true, true).contains(&"managed_method_run".to_string()), ".NET programs get the method runner");
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("native.exe"), b"MZ\0\0 not managed").unwrap();
+    assert!(!is_dotnet(&d.path().join("native.exe")) && !is_dotnet(&d.path().join("missing.exe")));
     assert!(kit.contains(&"native_function_pseudocode".to_string()) && kit.contains(&"core_target_open".to_string()));
     let mut catalog = catalog_of(300);
     catalog.extend(DEEP_PROGRAM_KIT.iter().map(|id| brief(id, "read the program")));

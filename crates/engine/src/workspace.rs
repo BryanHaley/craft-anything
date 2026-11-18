@@ -595,6 +595,20 @@ pub struct ProjectUsage {
     pub api_billed_usd: f64,
     /// Some of it came with a price; agents that report none leave tokens only.
     pub priced: bool,
+    /// The turn under way, so far (not yet in the totals above); none between turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnSoFar>,
+}
+
+/// A build turn's usage while it runs: tokens so far, and the context's size at its last request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnSoFar {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_tokens: u64,
+    /// When it was last updated (ms since the Unix epoch).
+    pub updated_ms: u64,
 }
 
 /// What a project's runs did, line by line; the run is its only writer.

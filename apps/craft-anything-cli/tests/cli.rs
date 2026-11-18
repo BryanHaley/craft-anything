@@ -331,3 +331,31 @@ fn mcp_restricted_mode_cli() {
     let err_obj: Value = serde_json::from_str(call_res["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(err_obj["error"]["message"].as_str().unwrap().contains("turned off in restricted mode"));
 }
+
+/// The lz4 run: a project made with `rebuild --projects-dir` didn't show in the app. It's added to
+/// the app's project list as it's made, whether or not the build that follows gets far (here its
+/// AI refuses every connection, so it stops at once).
+#[test]
+fn a_project_made_in_another_folder_is_listed_in_the_app() {
+    let cfg = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("config.toml"),
+        "[[ai.backends]]\nname = \"API\"\nkind = \"openai_compatible\"\nmodel = \"test-model\"\nbase_url = \"http://127.0.0.1:9/v1\"\nenabled = true\n",
+    )
+    .unwrap();
+    let dir = elsewhere.path().display().to_string();
+    // The listing comes before the build starts; the build then retries the refused AI until it's
+    // stopped here, which is fine.
+    let _ = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(["rebuild", "-", "make a small page", "--projects-dir", &dir, "--backend", "API", "--rounds", "0", "--unattended"])
+        .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+        .timeout(Duration::from_secs(15))
+        .run();
+    let made: Vec<_> = std::fs::read_dir(elsewhere.path()).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(made.len(), 1, "one project folder: {made:?}");
+    let saved = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
+    let project = made[0].file_name().unwrap().to_string_lossy().into_owned();
+    let listed = saved.lines().skip_while(|l| !l.starts_with("project_folders")).take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+    assert!(listed.contains(&project), "{project} in the app's project folders:\n{saved}");
+}

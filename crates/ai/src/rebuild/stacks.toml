@@ -73,6 +73,7 @@ steps = "Use plain HTML, CSS and a little JavaScript only if the page needs it: 
 
 [[stack]]
 name = "Rust (console)"
+console = true
 uses = []
 steps = "Use Rust for a console program: create a cargo project in app/ itself (app/Cargo.toml and app/src/main.rs, not a folder inside app/), read its arguments (std::env::args, or clap if it has many options), print to standard output and standard error the way the original does, exit with the original's exit codes, and draw no window. Run `cargo build` until it succeeds."
 

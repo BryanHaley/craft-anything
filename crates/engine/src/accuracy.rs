@@ -194,7 +194,111 @@ fn opt(n: Option<u64>) -> String {
     n.map_or_else(|| "none".into(), |n| n.to_string())
 }
 
+/// The rebuild's map from its functions to the original's (`app/accuracy/map.json`): every function
+/// it writes says which of the original's routines it translates, or why it's glue.
+pub const MAP: &str = "map.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionMap {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    pub functions: Vec<MappedFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MappedFunction {
+    /// The rebuild's function, as named in its source.
+    pub name: String,
+    /// Its file, relative to app/.
+    #[serde(default)]
+    pub file: String,
+    /// The original's routine it translates: its address or name in symbols.md (`FUN_00401000`,
+    /// `0x401000`, `hash_xxh32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    /// For a function with no counterpart: why it's glue (argument parsing, I/O, the entry point).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glue: Option<String>,
+}
+
+/// The routines symbols.md lists: lines written `fn <address or name>: <name> …` (a bullet before
+/// is fine). Each comes back as its line as written (after `fn `) and the words that could name it.
+pub fn symbol_routines(symbols: &str) -> Vec<(String, Vec<String>)> {
+    symbols
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_start_matches(['-', '*', ' ']);
+            let rest = l.strip_prefix("fn ")?;
+            let words: Vec<String> = rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| w.len() >= 2 && w.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit()))
+                .map(str::to_lowercase)
+                .collect();
+            (!words.is_empty()).then(|| (rest.trim().to_string(), words))
+        })
+        .collect()
+}
+
+/// The functions a source file defines, by the usual keywords (`fn`, `func`, `def`, `function`);
+/// Rust and Go tests (after `#[test]`, or named `test…`) aren't the rebuild's routines.
+pub fn defined_functions(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_test = false;
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t.starts_with("#[test]") || t.starts_with("#[cfg(test)]") {
+            after_test = true;
+            continue;
+        }
+        let words: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
+        let at = words.iter().position(|w| matches!(*w, "fn" | "func" | "def" | "function"));
+        if let Some(name) = at.and_then(|i| words.get(i + 1)) {
+            let name = name.trim_end_matches([':', '{']);
+            if !after_test && !name.starts_with("test") && name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.is_empty() {
+                out.push(name.to_string());
+            }
+            after_test = false;
+        }
+    }
+    out
+}
+
+/// What doesn't hold between the rebuild's functions (`defined`, name and file), its map and the
+/// routines symbols.md lists: functions with no counterpart and no glue reason, mapped functions
+/// that aren't in the source, and routines nothing translates. Each line names one.
+pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, file) in defined {
+        match map.functions.iter().find(|m| &m.name == name) {
+            None => out.push(format!("{name} ({file}) isn't in map.json: say which of the original's routines it translates, or why it's glue")),
+            Some(m) if m.original.as_deref().is_none_or(|o| o.trim().is_empty()) && m.glue.as_deref().is_none_or(|g| g.trim().is_empty()) => {
+                out.push(format!("{name} ({file}) has no counterpart in the original and no glue reason"))
+            }
+            Some(_) => {}
+        }
+    }
+    for m in &map.functions {
+        if !defined.iter().any(|(n, _)| n == &m.name) {
+            out.push(format!("{} is in map.json but not in the source", m.name));
+        }
+    }
+    for (line, words) in routines {
+        let translated = map.functions.iter().filter_map(|m| m.original.as_deref()).any(|o| {
+            let o = o.trim().to_lowercase();
+            let o = o.trim_start_matches("0x").trim_start_matches("fun_");
+            words.iter().any(|w| w == o || w.trim_start_matches("0x").trim_start_matches("fun_") == o)
+        });
+        if !translated {
+            out.push(format!("the original's routine {line} has no translation in map.json"));
+        }
+    }
+    out
+}
+
 /// The JSON schemas, for `cargo xtask schemas`.
+pub fn map_schema() -> String {
+    schema::<FunctionMap>()
+}
 pub fn interfaces_schema() -> String {
     schema::<Interfaces>()
 }
@@ -214,6 +318,40 @@ fn schema<T: JsonSchema>() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Every function the rebuild writes is a translation of one of the original's routines, or
+    /// glue with a reason; every routine symbols.md lists is translated. Each gap is named.
+    #[test]
+    fn the_rebuilds_functions_map_to_the_originals_routines() {
+        let source = "fn main() {}\nfn compress_block(src: &[u8]) -> Vec<u8> {}\npub fn xxh32(d: &[u8]) -> u32 {}\nfn guessed_helper() {}\n#[cfg(test)]\nmod t {\n#[test]\nfn round_trips() {}\n}\n";
+        let defined: Vec<(String, String)> = defined_functions(source).into_iter().map(|n| (n, "src/main.rs".to_string())).collect();
+        assert_eq!(defined.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["main", "compress_block", "xxh32", "guessed_helper"], "tests aren't routines");
+        assert_eq!(defined_functions("def parse(x):\nfunc Hash(b []byte) uint32 {\nasync function load() {"), ["parse", "Hash", "load"]);
+        let routines = symbol_routines(
+            "# Symbols\n- fn FUN_1400295e0: compress_block (confirmed)\n- fn 0x140003d20: xxh32 (likely)\n- fn FUN_140009000: level_table (guess)\n- g_state at 0x14003a000: struct State\n",
+        );
+        assert_eq!(routines.len(), 3, "globals aren't routines: {routines:?}");
+        let map: FunctionMap = serde_json::from_value(json!({"functions": [
+            {"name": "main", "file": "src/main.rs", "glue": "argument parsing and I/O"},
+            {"name": "compress_block", "file": "src/main.rs", "original": "FUN_1400295e0"},
+            {"name": "xxh32", "file": "src/main.rs", "original": "0x140003d20"},
+            {"name": "gone", "original": "FUN_140001000"}
+        ]}))
+        .unwrap();
+        let gaps = compare_map(&defined, &map, &routines);
+        assert_eq!(gaps.len(), 3, "{gaps:#?}");
+        assert!(gaps.iter().any(|g| g.starts_with("guessed_helper") && g.contains("isn't in map.json")));
+        assert!(gaps.iter().any(|g| g.starts_with("gone is in map.json but not in the source")));
+        assert!(gaps.iter().any(|g| g.contains("routine FUN_140009000: level_table (guess) has no translation")), "{gaps:?}");
+        let full: FunctionMap = serde_json::from_value(json!({"functions": [
+            {"name": "main", "glue": "entry point"}, {"name": "compress_block", "original": "fun_1400295e0"},
+            {"name": "xxh32", "original": "xxh32"}, {"name": "guessed_helper", "original": "level_table"}
+        ]}))
+        .unwrap();
+        assert!(compare_map(&defined, &full, &routines).is_empty(), "{:?}", compare_map(&defined, &full, &routines));
+        let bare: FunctionMap = serde_json::from_value(json!({"functions": [{"name": "main"}]})).unwrap();
+        assert!(compare_map(&defined[..1], &bare, &[]).iter().any(|g| g.contains("no glue reason")));
+    }
 
     fn interfaces(v: Value) -> Interfaces {
         serde_json::from_value(v).unwrap()

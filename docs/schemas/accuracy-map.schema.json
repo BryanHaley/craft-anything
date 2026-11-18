@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FunctionMap",
+  "type": "object",
+  "properties": {
+    "functions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MappedFunction"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "functions"
+  ],
+  "$defs": {
+    "MappedFunction": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Its file, relative to app/.",
+          "type": "string",
+          "default": ""
+        },
+        "glue": {
+          "description": "For a function with no counterpart: why it's glue (argument parsing, I/O, the entry point).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The rebuild's function, as named in its source.",
+          "type": "string"
+        },
+        "original": {
+          "description": "The original's routine it translates: its address or name in symbols.md (`FUN_00401000`,\n`0x401000`, `hash_xxh32`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  }
+}

@@ -241,6 +241,8 @@ impl Activity {
                     state.going.clear();
                     new.push((LineKind::Note, format!("The builder's turn ended ({input_tokens} tokens in, {output_tokens} out)")));
                 }
+                // Saved in usage.json as the turn goes; not a line of its own.
+                AgentEvent::Progress { .. } => {}
                 AgentEvent::Error { message, remediation, log } => {
                     new.push((LineKind::Problem, message.clone()));
                     if let Some(r) = remediation {

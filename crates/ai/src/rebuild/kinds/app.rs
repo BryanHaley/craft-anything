@@ -5,6 +5,9 @@ use super::*;
 
 pub struct AppKind;
 
+/// What a console program's brief asks for when no runs were recorded: no window, and no picture.
+pub const CONSOLE_BRIEF: &str = "The original is a console program: make the rebuild a console program too, with no window. It prints what the original prints, to the same stream (standard output or standard error), and exits with the same codes; run the original with the same arguments (build_program_run) to see exactly what it does.";
+
 /// What a console program's brief asks for, instead of a picture.
 pub const RUNS_BRIEF: &str = "The original is a console program, so it's compared by its runs: capture/runs/ holds, for each input it was run with, what it printed and how it exited. Make the rebuild a console program that prints the same text for each input (its own name may differ) and exits the same way. Craft Anything runs yours with the same inputs after each build and checks each one; rebuild_check shows you the result while you work.";
 
@@ -56,10 +59,12 @@ impl TargetKind for AppKind {
             s.push(mechanics::MECHANICS_CONTRACT.to_string());
         }
         // A console program is compared by its runs, not pictured.
-        if runs::captured(cx.ws).is_empty() {
-            s.push(screenshot::contract(cx.sees_pictures));
-        } else {
+        if !runs::captured(cx.ws).is_empty() {
             s.push(RUNS_BRIEF.to_string());
+        } else if runs::console_project(cx.ws) {
+            s.push(CONSOLE_BRIEF.to_string());
+        } else {
+            s.push(screenshot::contract(cx.sees_pictures));
         }
         s
     }

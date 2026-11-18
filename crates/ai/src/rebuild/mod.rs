@@ -696,10 +696,26 @@ impl Worker {
             u.work_ms = u.work_ms.saturating_add(ms);
             if let Some((input, output, cost, estimate)) = turn {
                 u.add_turn(input, output, cost, estimate);
+                // The turn is in the totals now.
+                u.turn = None;
             }
         });
         if let Err(e) = saved {
             log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);
+        }
+    }
+
+    /// The turn so far, saved as it goes ([`AgentEvent::Progress`]): in the lz4 run usage.json
+    /// said 0 tokens through a 6.5-hour turn, so neither the person nor anything else could see the
+    /// context filling.
+    fn record_progress(&mut self, input: u64, output: u64, context: u64) {
+        let Some(clock) = self.usage.as_ref() else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let saved = ProjectUsage::update(&clock.root, |u| {
+            u.turn = Some(craft_anything_engine::workspace::TurnSoFar { input_tokens: input, output_tokens: output, context_tokens: context, updated_ms: now });
+        });
+        if let Err(e) = saved {
+            log::warn!("Couldn't save the turn's usage in {}: {}", clock.root.display(), e.message);
         }
     }
 
@@ -883,9 +899,11 @@ impl Worker {
         let picks = plan.limit.filter(|l| Picker::needed(catalog.len(), *l)).map(tool_pick::pick_size);
         // A Deep build of a program keeps the tools it reads the original with in every pick.
         let program = matches!(ws.manifest.target, TargetRef::Local { .. });
+        let accurate = self.engine.session().accurate();
+        let dotnet = accurate && matches!(&ws.manifest.target, TargetRef::Local { path } if tool_pick::is_dotnet(path));
         // The tools the person chose to always offer in this project come first (`always_tools`).
         let mut kit = ws.manifest.always_tools.clone();
-        kit.extend(tool_pick::kit_for(spec.deep, program));
+        kit.extend(tool_pick::kit_for(spec.deep, program, accurate, dotnet));
         let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| {
             Picker::new(entry.config.name.clone(), catalog.clone(), limit, sink, session_b, tool_pick::PICK_WAIT).with_kit(kit.clone()).with_budget(budget)
         };
@@ -1060,6 +1078,10 @@ impl Worker {
         // High accuracy mode on a program: the three analysis phases come before the build.
         if accurate && first && matches!(ws.manifest.target, TargetRef::Local { .. }) {
             prompt.push_str(kinds::accuracy::ACCURACY_BRIEF);
+        }
+        // Whenever it starts or carries on, it's told which phases' files are still missing.
+        if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {
+            prompt.push_str(&kinds::accuracy::missing_phase_files(&ws.app_dir()));
         }
         // Another model built it until now: its premises are checked before anything is built on them.
         if let Some(before) = &taken_over {
@@ -1489,6 +1511,10 @@ impl Worker {
                         log::warn!("Couldn't refresh the investigation: {}", error.message);
                     }
                 }
+                // A consent request the build answered itself: allowed ones aren't news, refused ones
+                // say who refused (the lz4 run's log said "Asking permission" before every command,
+                // with nobody being asked).
+                let mut answered: Option<String> = None;
                 match &e {
                     AgentEvent::TextDelta { text } => reply.push_str(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
@@ -1502,7 +1528,9 @@ impl Worker {
                             let s = self.engine.session();
                             s.settings.runtime_study || s.settings.build.play_check
                         };
-                        agent.answer_consent(call_id, build_consent(toolset, runtime_allowed));
+                        let allowed = build_consent(toolset, runtime_allowed);
+                        agent.answer_consent(call_id, allowed);
+                        answered = Some(if allowed { String::new() } else { consent_refused_note(tool) });
                     }
                     // Decided on the tool's own id (its CLI and `mcp__…__` names included). A read
                     // through the built-in decompiler while Ghidra is installed but failing doesn't
@@ -1525,11 +1553,17 @@ impl Worker {
                 if let AgentEvent::TurnDone { input_tokens, output_tokens, cost_usd, cost_is_estimate, .. } = &e {
                     self.record_usage(Some((*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate)));
                 }
+                if let AgentEvent::Progress { input_tokens, output_tokens, context_tokens } = &e {
+                    self.record_progress(*input_tokens, *output_tokens, *context_tokens);
+                }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
-                if !(matches!(e, AgentEvent::Error { .. }) && agent.session_lost()) {
-                    self.emit(RunEvent::Agent(e));
+                match answered {
+                    Some(note) if note.is_empty() => {}
+                    Some(note) => self.emit(RunEvent::Agent(AgentEvent::Status { text: note })),
+                    None if !(matches!(e, AgentEvent::Error { .. }) && agent.session_lost()) => self.emit(RunEvent::Agent(e)),
+                    None => {}
                 }
                 if done {
                     self.relay_read_notes(ws);
@@ -1744,6 +1778,14 @@ pub(crate) fn switched_engine(recorded: &str, app: &Path) -> Option<&'static sta
 /// Whether a build lets its API builder run a tool that needs consent: the Build tools always (they
 /// apply the project's approval policy themselves), the Runtime tools (playing and picturing the
 /// original and the build) when the person turned on runtime study or the play check, nothing else.
+/// What the feed says when the build refuses a tool for its builder: who refused, and how the
+/// person can allow it.
+pub(crate) fn consent_refused_note(tool: &str) -> String {
+    format!(
+        "The build didn't let the builder run {tool}: a build allows its Build tools, and the runtime tools when runtime study or the play check is on. To allow it, run {tool} yourself or turn those on in Settings."
+    )
+}
+
 pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, runtime_allowed: bool) -> bool {
     match toolset {
         Some(craft_anything_engine::Toolset::Build) => true,

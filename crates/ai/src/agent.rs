@@ -321,6 +321,50 @@ pub struct LoopConfig {
 pub const PLAN_NUDGE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// The reminder, added after a step's tool results so the model reads it with them and carries on.
+/// Tool calls in a row with nothing written to app/ before a builder is asked to start building.
+pub const STUDY_NUDGE_CALLS: u32 = 40;
+
+fn study_nudge_text() -> String {
+    format!(
+        "That's {STUDY_NUDGE_CALLS} tool calls in a row without writing anything in app/. Write what you've learned and the questions still open to scratch/FACTS.md, then build the parts you already know (in High accuracy mode, the phase files in app/accuracy/ first); come back to the open questions when the build needs them."
+    )
+}
+
+/// Which checklist step a file in app/ belongs to: a High accuracy phase's file to its phase, any
+/// other file to the first step about building or writing code. None when no step says.
+fn step_of(checklist: &[(String, String)], path: &str) -> Option<usize> {
+    let find = |words: &[&str]| {
+        checklist.iter().position(|(text, _)| {
+            let t = text.to_lowercase();
+            words.iter().any(|w| t.contains(w))
+        })
+    };
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if path.starts_with("app/accuracy/") {
+        return match file {
+            "symbols.md" => find(&["symbol"]),
+            "interfaces.json" => find(&["interface"]),
+            "routines.json" => find(&["routine"]),
+            _ => None,
+        };
+    }
+    find(&["build", "write the", "implement", "code", "port", "translate"])
+}
+
+/// The note for a file written for a later step than the current one (the first not completed).
+fn plan_moved_text(checklist: &[(String, String)], path: &str) -> Option<String> {
+    let current = checklist.iter().position(|(_, status)| status != "completed")?;
+    let step = step_of(checklist, path)?;
+    if step <= current {
+        return None;
+    }
+    let (now, _) = checklist.get(current)?;
+    let (later, _) = checklist.get(step)?;
+    Some(format!(
+        "You wrote {path}, which belongs to the step \"{later}\", but your checklist still has \"{now}\" as the current step. Update it with build_checklist (mark what's done) so the person sees where the build is."
+    ))
+}
+
 fn plan_nudge_text(minutes: u64) -> String {
     format!(
         "It's been {minutes} minutes since you last updated your checklist. Update it with build_checklist (what's done, what's next), or, if it's still right, say in one line where you are on it. Then resume where you left off."
@@ -466,6 +510,12 @@ pub struct AgentLoop {
     /// When the checklist was last updated, or the reminder last given (see
     /// [`LoopConfig::plan_nudge`]); set at the first step that could need one.
     plan_touched: Option<Instant>,
+    /// Tool calls in a row that wrote nothing to app/ (see [`STUDY_NUDGE_CALLS`]).
+    calls_without_app: u32,
+    /// The builder's checklist as last sent (step text and status), for [`AgentLoop::work_nudges`].
+    checklist: Vec<(String, String)>,
+    /// The checklist step a "the plan has moved on" note was last given for.
+    plan_moved_told: Option<String>,
     /// The note that a set `context_tokens` holds the model well under its own window was said.
     said_window_cap: bool,
 }
@@ -605,6 +655,11 @@ impl AgentLoop {
                 (Some(a), Some(b)) => Some(a + b),
                 _ => None,
             };
+            self.emit(AgentEvent::Progress {
+                input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
+                output_tokens: msg_usage.output_tokens,
+                context_tokens: self.last_input,
+            });
             self.host.journal(
                 "model_turn",
                 json!({
@@ -648,6 +703,10 @@ impl AgentLoop {
                     }
                     if let Some(text) = self.plan_reminder(&uses, Instant::now()) {
                         self.host.journal("plan_nudge", json!({}));
+                        results.push(Block::Text { text });
+                    }
+                    for text in self.work_nudges(&uses) {
+                        self.host.journal("work_nudge", json!({"text": text}));
                         results.push(Block::Text { text });
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
@@ -720,6 +779,56 @@ impl AgentLoop {
         }
         self.plan_touched = Some(now);
         Some(plan_nudge_text(waited.as_secs() / 60))
+    }
+
+    /// What this step's calls call for, for a builder (one with [`LoopConfig::plan_nudge`]): a note
+    /// after [`STUDY_NUDGE_CALLS`] calls in a row that wrote nothing to app/ (the lz4 run spent three
+    /// hours and 106 calls before its first line of Rust), and a note when a file for a later
+    /// checklist step is written while an earlier step is still current (its checklist said step 1
+    /// for an hour while it wrote step 3's files).
+    fn work_nudges(&mut self, uses: &[(String, String, Value)]) -> Vec<String> {
+        if self.cfg.plan_nudge.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (_, name, input) in uses {
+            // A call through call_tool counts as the tool it calls.
+            let (name, input) = match (name.as_str(), input.get("tool").and_then(Value::as_str)) {
+                (tool_selection::CALL_TOOL, Some(inner)) => (inner, input.get("arguments").unwrap_or(&Value::Null)),
+                _ => (name.as_str(), input),
+            };
+            if crate::compact::CHECKLIST_TOOLS.contains(&name)
+                && let Some(todos) = input.get("todos").and_then(Value::as_array)
+            {
+                self.checklist = todos
+                    .iter()
+                    .map(|t| {
+                        (t.get("content").and_then(Value::as_str).unwrap_or("").to_string(), t.get("status").and_then(Value::as_str).unwrap_or("").to_string())
+                    })
+                    .collect();
+            }
+            let written = matches!(name, "build_file_write" | "build_file_edit")
+                .then(|| input.get("path").and_then(Value::as_str))
+                .flatten()
+                .map(|p| p.replace('\\', "/"))
+                .filter(|p| p.starts_with("app/"));
+            let Some(path) = written else {
+                self.calls_without_app = self.calls_without_app.saturating_add(1);
+                if self.calls_without_app >= STUDY_NUDGE_CALLS {
+                    self.calls_without_app = 0;
+                    out.push(study_nudge_text());
+                }
+                continue;
+            };
+            self.calls_without_app = 0;
+            if let Some(text) = plan_moved_text(&self.checklist, &path)
+                && self.plan_moved_told.as_deref() != Some(text.as_str())
+            {
+                self.plan_moved_told = Some(text.clone());
+                out.push(text);
+            }
+        }
+        out
     }
 
     /// Pair retained calls left unexecuted by a stop reason before reusing the history.
@@ -1452,6 +1561,9 @@ impl ApiConversation {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            calls_without_app: 0,
+            checklist: Vec::new(),
+            plan_moved_told: None,
             said_window_cap: false,
         };
         let busy2 = busy.clone();
@@ -2209,6 +2321,30 @@ pub(crate) mod tests {
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
     }
 
+    /// Each model request in a turn is followed by the turn's tokens so far and the request's size,
+    /// so a long turn's usage is known before it ends.
+    #[test]
+    fn each_step_reports_the_turns_usage_so_far() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let script = Scripted { turns: VecDeque::from([look, turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]), seen: Arc::default() };
+        let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        c.send("go");
+        let events = drain_until_done(&mut c, |_, _| {});
+        let steps: Vec<(u64, u64, u64)> = events
+            .iter()
+            .filter_map(|e| {
+                if let AgentEvent::Progress { input_tokens, output_tokens, context_tokens } = e {
+                    Some((*input_tokens, *output_tokens, *context_tokens))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(steps, [(10, 5, 10), (20, 10, 10)], "after each request, the turn so far");
+    }
+
     /// The lz4 run: the model's server was restarted mid-answer and the build waited on the dead
     /// request. A request that went silent is asked again (twice at most), saying so; a third
     /// silence fails the turn with the reason.
@@ -2380,6 +2516,41 @@ pub(crate) mod tests {
         assert!(journal.iter().any(|(kind, entry)| kind == "context" && entry["budget"] == budget && entry["blocks"] == 1));
     }
 
+    /// The lz4 run: 106 calls in three hours before the first line of Rust, and a checklist that
+    /// said step 1 while step 3's files were written. A builder is told after STUDY_NUDGE_CALLS
+    /// calls in a row with nothing written to app/, and when it writes a later step's file while an
+    /// earlier step is current (once per step), directly or through call_tool.
+    #[test]
+    fn a_builder_is_nudged_to_build_and_to_move_its_plan() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
+        let look = call("native_strings_find", json!({"text": "Usage"}));
+        assert!(agent.work_nudges(&look).is_empty(), "off unless it's a builder");
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        for _ in 1..STUDY_NUDGE_CALLS {
+            assert!(agent.work_nudges(&look).is_empty());
+        }
+        let told = agent.work_nudges(&look);
+        assert!(told.len() == 1 && told[0].contains("40 tool calls in a row") && told[0].contains("scratch/FACTS.md"), "{told:?}");
+        // A write to app/ starts the count again.
+        agent.work_nudges(&call("build_file_write", json!({"path": "app/accuracy/symbols.md", "content": ""})));
+        for _ in 1..STUDY_NUDGE_CALLS {
+            assert!(agent.work_nudges(&look).is_empty());
+        }
+        let todo = |c: &str, s: &str| json!({"content": c, "status": s});
+        let plan = json!({"todos": [todo("Symbol analysis", "in_progress"), todo("Interface analysis", "pending"), todo("Routine analysis", "pending"), todo("Build the Rust program", "pending")]});
+        agent.work_nudges(&call("call_tool", json!({"tool": "build_checklist", "arguments": plan})));
+        assert!(agent.work_nudges(&call("build_file_write", json!({"path": "app/accuracy/symbols.md"}))).is_empty(), "the current step's file");
+        let moved = agent.work_nudges(&call("build_file_edit", json!({"path": "app/accuracy/routines.json"})));
+        assert!(moved.len() == 1 && moved[0].contains("\"Routine analysis\"") && moved[0].contains("\"Symbol analysis\" as the current step"), "{moved:?}");
+        assert!(agent.work_nudges(&call("build_file_edit", json!({"path": "app/accuracy/routines.json"}))).is_empty(), "once");
+        let code = agent.work_nudges(&call("build_file_write", json!({"path": "app/src/main.rs"})));
+        assert!(code.len() == 1 && code[0].contains("\"Build the Rust program\""), "{code:?}");
+        let done = json!({"todos": [todo("Symbol analysis", "completed"), todo("Interface analysis", "completed"), todo("Routine analysis", "completed"), todo("Build the Rust program", "in_progress")]});
+        agent.work_nudges(&call("build_checklist", done));
+        assert!(agent.work_nudges(&call("build_file_write", json!({"path": "app/src/block.rs"}))).is_empty());
+    }
+
     /// A local builder worked for hours without touching its checklist unless asked. After an hour
     /// without an update, a step's results end with a reminder to update it or say where it is on
     /// it, then carry on; an update (directly or through call_tool) restarts the hour.
@@ -2435,6 +2606,9 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            calls_without_app: 0,
+            checklist: Vec::new(),
+            plan_moved_told: None,
             said_window_cap: false,
         };
         (agent, received, host)
@@ -2736,6 +2910,9 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            calls_without_app: 0,
+            checklist: Vec::new(),
+            plan_moved_told: None,
             said_window_cap: false,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];

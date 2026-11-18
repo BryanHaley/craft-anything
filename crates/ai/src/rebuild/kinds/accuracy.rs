@@ -12,12 +12,30 @@ use craft_anything_engine::accuracy::{self, Interfaces, Routine, RoutineReport, 
 use craft_anything_engine::managed_run::{self, MethodCall};
 use craft_anything_engine::workspace::Claim;
 
-/// What a first brief adds in high accuracy mode.
-pub const ACCURACY_BRIEF: &str = "\n\nHigh accuracy mode is on: the build must prove it behaves like the original, not only look like it. Before you build, work in three phases, each its own checklist step, finishing each one's file before the next:\n\
-1. Symbol analysis: decompile the parts that matter and name the functions, structs and their members, globals and locals you work out (native_name_set with confidence and evidence, native_struct_define then native_type_apply, native_variable_rename). Write app/accuracy/symbols.md: each name, where it is, and how sure you are.\n\
+/// What a first brief adds in high accuracy mode. "Never invent code" comes first: in the lz4 run
+/// Qwen recalled XXH32 from memory (wrongly) instead of reading the original's.
+pub const ACCURACY_BRIEF: &str = "\n\nHigh accuracy mode is on: the build must prove it behaves like the original, not only look like it.\n\
+Never invent code. Every routine you write translates a routine you decompiled from the original, and says which one: put its address or name in a comment above it and in app/accuracy/map.json. Don't write an algorithm the way it usually goes, from memory, even a well-known one (a checksum, a hash, a codec): read the original's own code, or emulate it, and translate what it does. Only glue may be new (argument parsing, file and console I/O, the program's entry), and the map says why for each.\n\
+Work in three phases first, each its own checklist step, in this order, as the first three steps of your checklist: \"Symbol analysis: name what matters, in app/accuracy/symbols.md\", \"Interface analysis: exact layouts, in app/accuracy/interfaces.json\", \"Routine analysis: cases from the original, in app/accuracy/routines.json\". Until symbols.md names things and every routine in routines.json has a case taken from the original, writes to app/ (other than app/accuracy/) are refused; scratch/ is always open for notes and probes.\n\
+1. Symbol analysis: decompile the parts that matter and name the functions, structs and their members, globals and locals you work out (native_name_set with confidence and evidence, native_struct_define then native_type_apply, native_variable_rename). Write app/accuracy/symbols.md: one line per name, where it is, and how sure you are; write each routine as `- fn FUN_00401000: hash_xxh32 (confirmed)`, as the check looks for every `fn` line's translation.\n\
 2. Interface analysis: find the important interfaces (file formats and saved data, network messages, structs passed between parts, function signatures, the controls) and write each one's exact layout to app/accuracy/interfaces.json: {\"version\": 1, \"interfaces\": [{\"name\": \"save header\", \"kind\": \"save\", \"size\": 16, \"source\": \"FUN_00439400\", \"fields\": [{\"name\": \"magic\", \"offset\": 0, \"size\": 4, \"type\": \"char[4]\"}]}]}.\n\
-3. Routine analysis: pick the important routines (the rules it runs on: damage, movement, scoring, parsing) and write cases for each to app/accuracy/routines.json: {\"version\": 1, \"routines\": [{\"name\": \"grab damage\", \"address\": \"0x487432\", \"summary\": \"what it does\", \"cases\": [{\"input\": {\"rnd\": 0.5}, \"output\": 15, \"how\": \"read\"}]}]}. Take each output from the original, and say how in how: emulated (native_function_emulate runs one of its functions on an emulated CPU with the inputs you give, without running the program; answer the imports it calls with imports), ran (Frida's tools call the function in a running copy; for a .NET program or Unity game, managed_method_run calls its methods in the original assembly, e.g. *_Data/Managed/Assembly-CSharp.dll) or read (worked out from its code exactly, only when neither can run it).\n\
-Then build from those files, and give the app's program two options the checks run: --interfaces <file> writes your build's layouts of the same interfaces in the same shape, and --routine-tests <file> runs every case in app/accuracy/routines.json against your version of each routine and writes {\"version\": 1, \"results\": [{\"routine\": \"grab damage\", \"case\": 0, \"passed\": true, \"detail\": \"what yours gave, when it differs\"}]}. A .NET build (C#, e.g. a Unity game rebuilt from ILSpy's output) may instead add \"build_assembly\": \"<its compiled .dll, relative to app/>\" to routines.json and give each routine \"method\": {\"type\": \"Namespace.Type\", \"method\": \"Name\"}: the check then calls each case on that method (input: the arguments as an array, or {\"args\": [..], \"fields\": {..}}), so it needs no --routine-tests. The accuracy check fails until every interface matches exactly and every case passes.";
+3. Routine analysis: pick the important routines (the rules it runs on: damage, movement, scoring, parsing, encoding) and write cases for each to app/accuracy/routines.json: {\"version\": 1, \"routines\": [{\"name\": \"grab damage\", \"address\": \"0x487432\", \"summary\": \"what it does\", \"cases\": [{\"input\": {\"rnd\": 0.5}, \"output\": 15, \"how\": \"emulated\"}]}]}. Take each output from the original, and say how in how: emulated (native_function_emulate runs one of its functions on an emulated CPU with the inputs you give, without running the program; answer the imports it calls with imports), ran (build_program_run runs the original with exact arguments; Frida's tools call a function in a running copy; for a .NET program or Unity game, managed_method_run calls its methods in the original assembly, e.g. *_Data/Managed/Assembly-CSharp.dll) or read (worked out from its code exactly, only as an extra case: every routine needs at least one emulated or ran case). Cover the sizes and shapes its inputs come in, not only small ones: empty, tiny, exactly one block or buffer, many blocks, the largest it takes, and data that doesn't compress or match; a behaviour that depends on size (a block size chosen from the input's) shows only across sizes.\n\
+Then build from those files: translate each routine, and write app/accuracy/map.json: {\"version\": 1, \"functions\": [{\"name\": \"compress_block\", \"file\": \"src/block.rs\", \"original\": \"FUN_1400295e0\"}, {\"name\": \"main\", \"file\": \"src/main.rs\", \"glue\": \"argument parsing\"}]}, one entry for every function you write. Give the app's program two options the checks run: --interfaces <file> writes your build's layouts of the same interfaces in the same shape, and --routine-tests <file> runs every case in app/accuracy/routines.json against your version of each routine and writes {\"version\": 1, \"results\": [{\"routine\": \"grab damage\", \"case\": 0, \"passed\": true, \"detail\": \"what yours gave, when it differs\"}]}. A .NET build (C#, e.g. a Unity game rebuilt from ILSpy's output) may instead add \"build_assembly\": \"<its compiled .dll, relative to app/>\" to routines.json and give each routine \"method\": {\"type\": \"Namespace.Type\", \"method\": \"Name\"}: the check then calls each case on that method (input: the arguments as an array, or {\"args\": [..], \"fields\": {..}}), so it needs no --routine-tests. The accuracy check fails until every interface matches exactly, every case passes, and every function maps to the original or is glue.";
+
+/// What a brief adds when High accuracy files are still missing as a build starts (or carries
+/// on): which phase each belongs to, in order. Empty when they're all there.
+pub fn missing_phase_files(app: &std::path::Path) -> String {
+    let dir = app.join(accuracy::DIR);
+    let missing: Vec<String> = [(accuracy::SYMBOLS, "symbol analysis"), (accuracy::INTERFACES, "interface analysis"), (accuracy::ROUTINES, "routine analysis")]
+        .iter()
+        .filter(|(file, _)| std::fs::metadata(dir.join(file)).map_or(true, |m| m.len() == 0))
+        .map(|(file, phase)| format!("app/{}/{file} ({phase})", accuracy::DIR))
+        .collect();
+    if missing.is_empty() {
+        return String::new();
+    }
+    format!("\n\nStill missing for High accuracy mode, in this order: {}. Finish these before the rebuild's own files.", missing.join(", "))
+}
 
 pub struct AccuracyCheck;
 
@@ -59,6 +77,29 @@ impl Check for AccuracyCheck {
             if r.build_assembly.is_some() && r.routines.iter().all(|r| r.method.is_none()) {
                 problems.push("routines.json names build_assembly, but no routine names its method.".into());
             }
+        }
+        // Nothing invented: each function the build wrote maps to one of the original's routines
+        // (or is glue, with a reason), and each routine symbols.md lists has a translation.
+        let app = cx.ws.app_dir();
+        let defined = source_functions(&app);
+        match accuracy::read::<accuracy::FunctionMap>(&dir.join(accuracy::MAP)) {
+            Ok(map) => {
+                let gaps = accuracy::compare_map(&defined, &map, &accuracy::symbol_routines(&symbols));
+                claims.push(Claim::new(
+                    "Every function translates one of the original's routines (or is glue)",
+                    gaps.is_empty(),
+                    gaps.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+                ));
+                if !gaps.is_empty() {
+                    problems.push(format!(
+                        "{} gaps between the build's functions and the original's: {}.",
+                        gaps.len(),
+                        gaps.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+                    ));
+                }
+            }
+            Err(e) if !defined.is_empty() => problems.push(format!("The map from the build's functions to the original's: {e}.")),
+            Err(_) => {}
         }
         let checks = cx.ws.checks_dir().join(format!("round-{round}"));
         // The build's interfaces, compared exactly.
@@ -137,6 +178,37 @@ impl Check for AccuracyCheck {
         };
         Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, passed, note) })
     }
+}
+
+/// The functions the build's source defines, with their files relative to app/: Rust, Go, Python,
+/// JavaScript and TypeScript files, outside build output, dependencies, tests and app/accuracy/.
+fn source_functions(app: &std::path::Path) -> Vec<(String, String)> {
+    const SKIP: &[&str] = &["target", "node_modules", "dist", "build", ".git", "tests", "test", "accuracy", "vendor", "Original"];
+    const SOURCE: &[&str] = &["rs", "go", "py", "js", "ts", "mjs"];
+    let mut out = Vec::new();
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    let mut files = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if depth < 8 && !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !path.extension().and_then(|x| x.to_str()).is_some_and(|x| SOURCE.contains(&x)) || files >= 2000 {
+                continue;
+            }
+            files += 1;
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let rel = path.strip_prefix(app).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(name);
+            out.extend(accuracy::defined_functions(&text).into_iter().map(|f| (f, rel.clone())));
+        }
+    }
+    out
 }
 
 /// Call each case of `routines` on its method in the build's .NET `assembly`, adding a claim per

@@ -3601,6 +3601,22 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
 }
 
+/// lz4: a console program with no recorded runs, its stack "Rust (console)". Its brief asked for a
+/// `--screenshot` option (1,400 characters of window advice) and the picture check would have
+/// held it to one. A console stack is a console program: no window paragraph, no picture check.
+#[test]
+fn a_console_stack_gets_no_window_advice_or_picture_check() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "lz4", "Recreate this command-line program in Rust", TargetRef::Local { path: d.path().join("lz4.exe") }).unwrap();
+    ws.manifest.stack = "Rust (console)".into();
+    let b = brief(&ws, "app", true, true, None, false, None);
+    assert!(!b.contains("--screenshot") && b.contains(kinds::CONSOLE_BRIEF), "{b}");
+    assert!(kinds::runs::console_project(&ws));
+    ws.manifest.stack = "Rust + egui (eframe)".into();
+    assert!(!kinds::runs::console_project(&ws));
+    assert!(brief(&ws, "app", true, true, None, false, None).contains("--screenshot"), "a windowed app is still pictured");
+}
+
 #[test]
 fn deep_mode_hands_the_builder_every_tool_and_clean_room_none_that_look_inside() {
     let d = tempfile::tempdir().unwrap();
@@ -4518,7 +4534,13 @@ fn main() {
 fn accuracy_files(ws: &Workspace, routines: &str) {
     let dir = ws.app_dir().join("accuracy");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("symbols.md"), "- FUN_00482490: update_people (confirmed)\n").unwrap();
+    std::fs::write(dir.join("symbols.md"), "- fn FUN_00482490: grab_damage (confirmed)\n- g_people at 0x4e35a4: per-person state\n").unwrap();
+    // The rebuild's functions: damage translates the original's routine, the rest is glue.
+    std::fs::write(
+        dir.join("map.json"),
+        r#"{"version": 1, "functions": [{"name": "damage", "file": "src/main.rs", "original": "FUN_00482490"}, {"name": "num", "file": "src/main.rs", "glue": "reading the cases file"}, {"name": "main", "file": "src/main.rs", "glue": "argument parsing"}]}"#,
+    )
+    .unwrap();
     std::fs::write(
         dir.join("interfaces.json"),
         r#"{"version": 1, "interfaces": [{"name": "save header", "size": 16, "fields": [{"name": "magic", "offset": 0, "size": 4, "type": "char[4]"}]}]}"#,
@@ -4547,7 +4569,21 @@ fn high_accuracy_mode_passes_a_matching_build_and_names_the_cases_a_wrong_one_fa
     let good = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
     assert!(good.passed, "{} {:?}", good.note, good.claims);
     assert!(good.note.contains("all 3 cases of 1 routines"), "{}", good.note);
-    assert_eq!(good.claims.iter().filter(|c| c.passed).count(), 4, "one interface and three cases: {:?}", good.claims);
+    assert_eq!(good.claims.iter().filter(|c| c.passed).count(), 5, "one interface, the map and three cases: {:?}", good.claims);
+    // A function the map leaves out is named: nothing in the rebuild may be invented.
+    let map = ws.app_dir().join("accuracy/map.json");
+    let full = std::fs::read_to_string(&map).unwrap();
+    std::fs::write(&map, r#"{"version": 1, "functions": [{"name": "num", "glue": "reading the cases file"}, {"name": "main", "glue": "argument parsing"}]}"#)
+        .unwrap();
+    let unmapped = w.run_checks(&ws, &AccuracyKind, 3).unwrap().remove(0);
+    assert!(
+        !unmapped.passed
+            && unmapped.note.contains("damage (src/main.rs) isn't in map.json")
+            && unmapped.note.contains("routine FUN_00482490: grab_damage (confirmed) has no translation"),
+        "{}",
+        unmapped.note
+    );
+    std::fs::write(&map, full).unwrap();
     accuracy_rebuild(&ws, true);
     let bad = w.run_checks(&ws, &AccuracyKind, 2).unwrap().remove(0);
     assert!(!bad.passed);
@@ -4603,6 +4639,103 @@ fn high_accuracy_mode_calls_a_dotnet_rebuilds_methods_with_the_originals_cases()
     let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
     let failed: Vec<(&str, &str)> = r.claims.iter().filter(|c| !c.passed).map(|c| (c.title.as_str(), c.detail.as_str())).collect();
     assert_eq!(failed, [("other damage case 2 gives the original's output", "gave 98, the original 99")], "{}", r.note);
-    assert_eq!(r.claims.len(), 5, "{:?}", r.claims);
+    assert_eq!(r.claims.len(), 6, "{:?}", r.claims);
     assert!(r.note.contains("1 routine cases called on the build's .NET methods"), "{}", r.note);
+}
+
+/// The High accuracy brief puts "never invent code" first, names the three checklist steps the
+/// checklist tool asks for, wants cases across input sizes; and a build is told which phases'
+/// files are still missing whenever it starts or carries on.
+#[test]
+fn the_accuracy_brief_forbids_inventing_and_names_whats_missing() {
+    let brief = kinds::accuracy::ACCURACY_BRIEF;
+    let invent = brief.find("Never invent code").unwrap();
+    assert!(invent < 200, "near the top: at {invent}");
+    assert!(brief.contains("from memory") && brief.contains("read the original's own code, or emulate it"));
+    for (_, step) in craft_anything_engine::tools::build_tools::ACCURACY_STEPS {
+        assert!(brief.contains(step), "the checklist tool's step {step:?} is in the brief");
+    }
+    assert!(brief.contains("empty, tiny, exactly one block") && brief.contains("many blocks"));
+    assert!(brief.contains("map.json") && brief.contains("- fn FUN_00401000"));
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path().join("app");
+    let missing = kinds::accuracy::missing_phase_files(&app);
+    assert!(missing.contains("symbols.md (symbol analysis), app/accuracy/interfaces.json (interface analysis), app/accuracy/routines.json"), "{missing}");
+    std::fs::create_dir_all(app.join("accuracy")).unwrap();
+    std::fs::write(app.join("accuracy/symbols.md"), "- fn FUN_1: f").unwrap();
+    let missing = kinds::accuracy::missing_phase_files(&app);
+    assert!(!missing.contains("symbols.md") && missing.contains("interfaces.json"), "{missing}");
+    for f in ["interfaces.json", "routines.json"] {
+        std::fs::write(app.join("accuracy").join(f), "{}").unwrap();
+    }
+    assert_eq!(kinds::accuracy::missing_phase_files(&app), "");
+}
+
+/// The Deep note says to read a checksum, hash or codec from the original (lz4: XXH32 recalled
+/// wrongly from memory), for apps and games alike.
+#[test]
+fn the_deep_note_says_to_read_known_algorithms_from_the_original() {
+    for game in [false, true] {
+        let note = super::brief::decompile_note(game, true);
+        assert!(note.contains(super::brief::KNOWN_ALGORITHMS));
+    }
+    assert!(super::brief::KNOWN_ALGORITHMS.contains("checksum") && super::brief::KNOWN_ALGORITHMS.contains("from memory"));
+}
+
+/// The lz4 run: usage.json said 0 tokens through a 6.5-hour turn. The turn so far is saved as it
+/// goes (tokens and the context's size), and folded into the totals when it ends.
+#[test]
+fn a_turns_usage_is_saved_as_it_goes() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "lz4", "Rebuild it", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now() });
+    w.record_progress(52_000, 1_200, 61_000);
+    let u = craft_anything_engine::workspace::ProjectUsage::load(&ws.root);
+    let turn = u.turn.clone().expect("the turn so far");
+    assert_eq!((turn.input_tokens, turn.output_tokens, turn.context_tokens), (52_000, 1_200, 61_000));
+    assert!(turn.updated_ms > 0 && u.input_tokens == 0, "not in the totals yet");
+    w.record_usage(Some((90_000, 2_000, None, false)));
+    let u = craft_anything_engine::workspace::ProjectUsage::load(&ws.root);
+    assert_eq!((u.input_tokens, u.output_tokens), (90_000, 2_000));
+    assert!(u.turn.is_none(), "folded into the totals when it ended");
+}
+
+/// A consent request the build answers isn't "Asking permission" in the log: an allowed one says
+/// nothing, a refused one says who refused and how to allow it.
+#[test]
+fn a_refusal_by_the_build_says_who_refused() {
+    let note = super::consent_refused_note("runtime_game_start");
+    assert!(note.contains("The build didn't let the builder run runtime_game_start") && note.contains("Settings"), "{note}");
+    assert!(super::build_consent(Some(craft_anything_engine::Toolset::Build), false), "a Build tool goes ahead, quietly");
+}
+
+/// The lz4 run: `--build-with rust` made a console compressor a macroquad game. A game engine for
+/// a console program (by its header or the request's words), or a console stack for a game, is
+/// refused before any folder is made; a stack that fits goes ahead.
+#[test]
+fn a_build_with_stack_that_doesnt_fit_is_refused() {
+    use super::project::{Place, build_with, new_project, stack_fits};
+    let d = tempfile::tempdir().unwrap();
+    let tool = d.path().join("lz4.exe");
+    let window = d.path().join("viewer.exe");
+    std::fs::write(&tool, craft_anything_testkit::pe64_subsystem(3)).unwrap();
+    std::fs::write(&window, craft_anything_testkit::pe64_subsystem(2)).unwrap();
+    let rust_game = build_with("rust").unwrap();
+    let console = build_with("Rust (console)").unwrap();
+    let local = |p: &Path| TargetRef::Local { path: p.to_path_buf() };
+    let e = stack_fits(rust_game, &local(&tool), "Recreate this program in Rust").unwrap_err();
+    assert!(e.message.contains("game engine") && e.message.contains("console program"), "{}", e.message);
+    assert!(e.remediation.as_deref().is_some_and(|r| r.contains("Rust (console)")), "{e:?}");
+    assert!(stack_fits(rust_game, &TargetRef::None, "A command-line tool that sorts lines").is_err(), "the request's words");
+    assert!(stack_fits(rust_game, &local(&window), "A small game like this one").is_ok());
+    assert!(stack_fits(console, &local(&tool), "Recreate this command-line program").is_ok());
+    assert!(stack_fits(console, &TargetRef::None, "A platform game with three levels").is_err());
+    // Refused before the project folder is made.
+    let settings = craft_anything_engine::testing::session().settings.clone();
+    let projects = d.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let request = "Recreate this command-line program in Rust";
+    assert!(new_project(&settings, &tool.display().to_string(), request, Place::In(&projects), Some("rust"), false, None).is_err());
+    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 0, "nothing left behind");
 }

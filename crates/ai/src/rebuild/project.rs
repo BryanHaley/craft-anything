@@ -25,6 +25,35 @@ pub fn build_with(name: &str) -> Result<&'static stacks::Stack, ToolError> {
     })
 }
 
+/// Whether a stack picked with `--build-with` fits what's being rebuilt: a game engine for a
+/// console program (its header says so, or the request says command-line), or a console stack
+/// for a game, is refused with the stack that fits. In the lz4 run `--build-with rust` made a
+/// command-line compressor a macroquad game ("Listing its maps, pictures, models and sounds").
+pub fn stack_fits(stack: &stacks::Stack, target: &TargetRef, request: &str) -> Result<(), ToolError> {
+    let words = format!(" {} ", request.to_lowercase().replace(['.', ',', '!', '?', ':'], " "));
+    let console_words = [" command-line ", " command line ", " console ", " cli ", " terminal "].iter().any(|w| words.contains(w));
+    let console_target = matches!(target, TargetRef::Local { path } if !path.is_dir() && kinds::runs::is_console(path));
+    let game = [" game ", " games ", " game's "].iter().any(|w| words.contains(w));
+    let fit = |want: &str| {
+        stacks::catalogue()
+            .iter()
+            .filter(|s| if want == "console" { s.console } else { s.engine.is_none() && !s.site && !s.console })
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if stack.engine.is_some() && (console_target || console_words) && !game {
+        let why = if console_target { "the program is a console program" } else { "the request asks for a command-line program" };
+        return Err(ToolError::invalid(format!("--build-with {} is a game engine, but {why}.", stack.engine.as_deref().unwrap_or(&stack.name)))
+            .with_remediation(format!("Leave --build-with out (\"in Rust\" in the request picks Rust), or name a console stack: {}.", fit("console"))));
+    }
+    if stack.console && game && !console_words {
+        return Err(ToolError::invalid(format!("--build-with {} builds a console program, but the request is for a game.", stack.name))
+            .with_remediation("Leave --build-with out, or name a game engine (unity, unreal, godot, rust)."));
+    }
+    Ok(())
+}
+
 /// The stack a project starts with. One edited in place keeps what its files are built with,
 /// unless its request names another; any other goes by its request and target.
 pub(super) fn first_stack(kinds: &KindRegistry, ws: &Workspace, deep: bool) -> Option<&'static str> {
@@ -52,6 +81,10 @@ pub fn new_project(
     if target_ref == TargetRef::None && target.trim() != "-" {
         return Err(ToolError::invalid(format!("{target:?} is neither a web address nor an existing absolute path"))
             .with_remediation("Pass https://… for a website, a full path for a program, or - for none."));
+    }
+    // Before any folder is made: a refused stack leaves nothing behind.
+    if let Some(s) = stack {
+        stack_fits(s, &target_ref, request)?;
     }
     let name = suggest_name(request, &target_ref);
     let mut ws = match place {
