@@ -65,6 +65,8 @@ pub const DEEP_PROGRAM_KIT: &[&str] = &[
     "native_bytes_show",
     "native_bytes_find",
     "native_name_set",
+    // Running the original with exact arguments: in the lz4 run quoting cost 25 minutes.
+    "build_program_run",
 ];
 
 /// Tools used in the last steps that a pick keeps, most recent first.

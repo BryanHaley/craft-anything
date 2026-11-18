@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	Chạy một thủ tục trên CPU giả lập
 Run .NET methods with chosen inputs	Chạy phương thức .NET với đầu vào đã chọn
 High accuracy	Độ chính xác cao
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, và một bản dựng chứng minh nó khớp: trước tiên tìm ra tên, giao diện và các thủ tục quan trọng của bản gốc, rồi kiểm thử các thủ tục của mình bằng các trường hợp lấy từ bản gốc và so sánh giao diện chính xác.
+Run a program with arguments, no shell	Chạy chương trình với đối số, không qua shell

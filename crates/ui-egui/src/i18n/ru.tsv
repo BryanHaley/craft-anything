@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	Выполнить процедуру на эм
 Run .NET methods with chosen inputs	Вызвать методы .NET с выбранными входными данными
 High accuracy	Высокая точность
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep и сборка, доказывающая совпадение: сначала выясняет имена, интерфейсы и важные процедуры оригинала, затем проверяет свои процедуры на случаях из оригинала и точно сравнивает интерфейсы.
+Run a program with arguments, no shell	Запустить программу с аргументами, без оболочки

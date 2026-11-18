@@ -1510,3 +1510,4 @@ Run a routine on an emulated CPU	Esegui una routine su una CPU emulata
 Run .NET methods with chosen inputs	Esegui metodi .NET con input scelti
 High accuracy	Alta precisione
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, e una build che dimostra di corrispondere: prima ricava nomi, interfacce e routine importanti dell'originale, poi verifica le proprie routine con casi presi da quelle dell'originale e confronta le interfacce esattamente.
+Run a program with arguments, no shell	Esegui un programma con argomenti, senza shell

@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	在模拟 CPU 上运行例程
 Run .NET methods with chosen inputs	用选定的输入运行 .NET 方法
 High accuracy	高精度
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep，并且构建要证明与原版一致：先弄清原版的名称、接口和重要例程，再用取自原版的用例测试自己的例程，并精确比较接口。
+Run a program with arguments, no shell	带参数运行程序，不经过 shell

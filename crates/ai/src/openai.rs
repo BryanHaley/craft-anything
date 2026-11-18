@@ -285,7 +285,7 @@ impl OpenAi {
         let stopped = |e: ToolError| if stop.is_stopped() { ToolError::cancelled() } else { e };
         let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req)).map_err(stopped)?;
         let mut st = ChatStream::default();
-        http::parse_sse(reader, |ev| {
+        http::parse_sse_within(reader, http::idle_for(self.stream_limit), |ev| {
             stop.check()?;
             st.apply(&ev, on_delta)?;
             Ok(!st.done)
@@ -923,12 +923,56 @@ fn extract_json_object(s: &str) -> Option<Value> {
 
 static REACT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The tool a reply starts to call in Qwen's markup (`<tool_call>` or `<function=` at the start of
+/// a line, outside a code fence), when it does: `Some("")` when the name itself was cut off.
+fn opened_call(text: &str) -> Option<String> {
+    let mut fenced = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if t.starts_with("<tool_call>") || t.starts_with("<function=") {
+            let after = text.get(text.find(t).unwrap_or(0)..).unwrap_or(t);
+            let name = after.split_once("<function=").and_then(|(_, rest)| rest.split_once('>')).map(|(n, _)| n.trim().to_string());
+            return Some(name.filter(|n| !n.is_empty() && !n.contains(['<', '\n'])).unwrap_or_default());
+        }
+    }
+    None
+}
+
+/// What the model is told when its reply began a tool call that didn't close: it is asked for the
+/// call again rather than having the reply taken as its answer (in the lz4 run a cut-off
+/// `build_checklist` call ended the builder's turn and the checks ran on a half-edited build).
+fn cut_off_message(tool: &str, hit_limit: bool) -> String {
+    let which = if tool.is_empty() { "a tool call".to_string() } else { format!("a call to {tool}") };
+    let why = if hit_limit { "it reached the output limit" } else { "it stopped" };
+    format!(
+        "Your previous response began {which} but {why} before the call was complete, so nothing ran and your turn isn't over. Send the call again, complete; keep long arguments short (a checklist's items in a few words each)."
+    )
+}
+
 /// Recover complete text calls as neutral tool-use blocks.
 fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
-    if !matches!(r.stop, StopReason::EndTurn | StopReason::ToolUse) || !r.message.tool_uses().is_empty() {
+    if !r.message.tool_uses().is_empty() {
         return;
     }
     let text = r.message.text();
+    // A reply cut off by the output limit inside a call: ask for the call again.
+    if matches!(r.stop, StopReason::MaxTokens) {
+        if let Some(tool) = opened_call(&text).filter(|_| parse_markup_calls(&text).is_none()) {
+            r.follow_up = Some(cut_off_message(&tool, true));
+            r.stop = StopReason::PauseTurn;
+        }
+        return;
+    }
+    if !matches!(r.stop, StopReason::EndTurn | StopReason::ToolUse) {
+        return;
+    }
     let json_call = json_action(&text);
     let from_json = json_call.is_some();
     // Calls after a sentence run only when every one names a tool the model was offered.
@@ -964,6 +1008,12 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
             r.message.blocks.push(Block::ToolUse { id: format!("react_{n}"), name, input });
         }
         r.stop = StopReason::ToolUse;
+        return;
+    }
+    // It began a call in the markup and the call didn't close: a broken call, never the answer.
+    if !from_json && let Some(tool) = opened_call(&text) {
+        r.follow_up = Some(cut_off_message(&tool, false));
+        r.stop = StopReason::PauseTurn;
         return;
     }
     if !from_json && let Some(calls) = fenced_calls(&text).filter(|calls| calls.iter().all(|(tool, _)| offered(tool))) {
@@ -1103,6 +1153,47 @@ mod tests {
         };
         assert_eq!(markup_input(&call, Some(&tool)), json!({"path":"123","offset":1580,"tags":["a"],"note":"true","other":false,"bad":"{not json"}));
         assert_eq!(markup_input(&call, None)["path"], json!(123));
+    }
+
+    /// The lz4 run: Qwen's `build_checklist` call stopped inside its JSON (no `</parameter>`), the
+    /// reply was taken as the answer and the turn ended. A call that doesn't close, whether the
+    /// reply stopped or hit the output limit, asks for the call again; an example in a code fence
+    /// and plain words still end the turn.
+    #[test]
+    fn a_cut_off_markup_call_asks_again_instead_of_ending_the_turn() {
+        let tools = [ToolDef { name: "build_checklist".into(), description: String::new(), schema: json!({"type":"object"}) }];
+        let turn = |text: &str, stop: StopReason| TurnResult {
+            message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.into() }] },
+            stop,
+            usage: Usage::default(),
+            model: String::new(),
+            follow_up: None,
+        };
+        let cut = "<tool_call>\n<function=build_checklist>\n<parameter=todos>\n[{\"activeForm\":\"Studying\",\"content\":\"Study the original\",\"status\":";
+        for stop in [StopReason::EndTurn, StopReason::MaxTokens] {
+            let mut r = turn(cut, stop.clone());
+            react_postprocess(&mut r, &tools, false);
+            assert_eq!(r.stop, StopReason::PauseTurn, "{stop:?}");
+            let told = r.follow_up.unwrap_or_default();
+            assert!(told.contains("build_checklist") && told.contains("again"), "{told}");
+            assert!(r.message.tool_uses().is_empty(), "nothing runs");
+        }
+        // Cut off before the name.
+        let mut r = turn("Updating the plan.\n<tool_call>\n<func", StopReason::EndTurn);
+        react_postprocess(&mut r, &tools, false);
+        assert_eq!(r.stop, StopReason::PauseTurn);
+        assert!(r.follow_up.unwrap_or_default().contains("a tool call"));
+        // Words, and a call shown as an example in a fence, are still the answer.
+        for text in ["All done: the build matches.", "Like this:\n```\n<tool_call>\n<function=x>\n```\nThat's the format."] {
+            let mut r = turn(text, StopReason::EndTurn);
+            react_postprocess(&mut r, &tools, false);
+            assert_eq!(r.stop, StopReason::EndTurn, "{text}");
+            assert!(r.follow_up.is_none());
+        }
+        // Words cut off by the limit, with no call, stay a cut-off answer.
+        let mut r = turn("A long explanation that", StopReason::MaxTokens);
+        react_postprocess(&mut r, &tools, false);
+        assert_eq!(r.stop, StopReason::MaxTokens);
     }
 
     #[test]

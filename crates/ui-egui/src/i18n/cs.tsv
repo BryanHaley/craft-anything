@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	Spustit rutinu na emulovaném procesoru
 Run .NET methods with chosen inputs	Spustit metody .NET se zvolenými vstupy
 High accuracy	Vysoká přesnost
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep a sestavení, které dokazuje shodu: nejprve zjistí názvy, rozhraní a důležité rutiny originálu, pak testuje své rutiny na případech z originálu a přesně porovná rozhraní.
+Run a program with arguments, no shell	Spustit program s argumenty, bez shellu

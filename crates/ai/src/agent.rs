@@ -15,7 +15,7 @@ use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ const BUILD_COMMAND_TOOL: &str = "build_command_run";
 /// stops (#399: a model wrote code against APIs that don't exist, never got it to compile, and
 /// spent 9.4M tokens in one stage). Each failed build sends the whole conversation again.
 pub const MAX_FAILED_BUILDS: u32 = 25;
+/// Minutes with nothing from the model between the feed's "Waiting for …" lines.
+pub const WAIT_NOTE_MINUTES: u64 = 2;
+/// Times a request that went silent ([`crate::http::went_silent`]) is asked again before the turn fails.
+pub const MAX_SILENT_RETRIES: u32 = 2;
 
 /// What the loop needs from the engine (a trait so tests can inject behaviour).
 pub trait ToolHost: Send + Sync {
@@ -244,12 +248,19 @@ fn error_text(e: &ToolError) -> String {
 
 /// What the feed says after a compaction: the messages' size, and the whole request's against the
 /// limit, so both numbers can be compared with the one that started it.
-fn compacted_status(before: u64, after: u64, request_before: u64, request_after: u64, limit: u64, parts: usize) -> String {
-    let rest = request_before.saturating_sub(before);
+fn compacted_status(before: u64, after: u64, rest: u64, request_after: u64, limit: u64, parts: usize) -> String {
+    let request_before = before.saturating_add(rest);
     format!(
         "Compacted the conversation's messages from about {before} to {after} tokens ({parts} part{} read). With the instructions and tools (about {rest} more), a request is now about {request_after} of its {limit}-token limit, down from {request_before}.",
         if parts == 1 { "" } else { "s" }
     )
+}
+
+/// The server's tokens per estimated token, from one request's reported count and our estimate of
+/// it; kept between 0.5 and 2 (tokenizers differ from characters / 4 by up to about that: Qwen on
+/// code and hex was about 1.6) so one odd count can't swing the budget far.
+fn scale_from(reported: u64, estimated: u64) -> f64 {
+    (reported as f64 / estimated.max(1) as f64).clamp(0.5, 2.0)
 }
 
 /// Consent waiters shared between the worker and the UI-facing handle.
@@ -361,6 +372,51 @@ const LOCAL_BUILDER_CORE: &[&str] = &[
 /// The most characters of a picked tool's description a local model is sent.
 const SHORT_DESCRIPTION_CHARS: usize = 160;
 
+/// The most characters of one parameter's description a local model is sent.
+const SHORT_FIELD_CHARS: usize = 90;
+
+/// A tool's input schema as a local model is sent it: each field's description cut to its first
+/// sentence, and what a model doesn't use (`$schema`, `title`, `examples`) left out. Types,
+/// required fields and enums stay as they are. In the lz4 run the schemas were 80% of the 30
+/// picked tools' size (14,700 of 18,000 characters).
+pub fn lean_schema(schema: &mut Value) {
+    fn walk(v: &mut Value, depth: u8) {
+        if depth > 12 {
+            return;
+        }
+        match v {
+            Value::Object(map) => {
+                map.remove("$schema");
+                map.remove("title");
+                map.remove("examples");
+                // The tool checks its parameters strictly when they arrive: these only cost tokens.
+                map.remove("additionalProperties");
+                map.remove("format");
+                if map.get("default").is_some_and(Value::is_null) {
+                    map.remove("default");
+                }
+                // An optional field is optional by not being required: `[T, "null"]` is `T`.
+                if let Some(Value::Array(types)) = map.get("type")
+                    && types.len() == 2
+                    && let Some(one) = types.iter().find(|t| t.as_str() != Some("null")).cloned()
+                    && types.iter().any(|t| t.as_str() == Some("null"))
+                {
+                    map.insert("type".into(), one);
+                }
+                if let Some(Value::String(d)) = map.get_mut("description") {
+                    *d = first_sentence(d, SHORT_FIELD_CHARS);
+                }
+                for (_, child) in map.iter_mut() {
+                    walk(child, depth + 1);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|c| walk(c, depth + 1)),
+            _ => {}
+        }
+    }
+    walk(schema, 0);
+}
+
 /// The first sentence of `text` (to its first ". " or line break), at most `max` characters.
 fn first_sentence(text: &str, max: usize) -> String {
     let t = text.trim();
@@ -394,6 +450,10 @@ pub struct AgentLoop {
     last_input: u64,
     /// Estimated history size sent with that turn, before its reply and tool results were added.
     last_history_estimate: u64,
+    /// The server's tokens per estimated token, learned from its reported counts (1 until one is):
+    /// our estimate (characters / 4) undercounted Qwen's tokens on code and hex by about 60% in the
+    /// lz4 run, so growth since the last count was underestimated and a request passed the limit.
+    token_scale: f64,
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
@@ -445,6 +505,7 @@ impl AgentLoop {
             if self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| s.local) {
                 for t in &mut tools {
                     t.description = first_sentence(&t.description, SHORT_DESCRIPTION_CHARS);
+                    lean_schema(&mut t.schema);
                 }
             }
             tools.push(ToolDef {
@@ -462,6 +523,9 @@ impl AgentLoop {
         let mut tools = self.host.tools(&self.enabled);
         if self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| s.local) {
             tools = lean_for_local(tools, self.host.as_ref());
+            for t in &mut tools {
+                lean_schema(&mut t.schema);
+            }
         }
         tools.push(ToolDef {
             name: "list_toolsets".into(),
@@ -525,6 +589,11 @@ impl AgentLoop {
             let Some(result) = self.one_turn(&system, &tools, effort, &mut msg_usage, &mut msg_cost) else { break };
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
+            // How the server counts against our estimate of the same request.
+            if self.last_input > 0 {
+                let estimated = self.last_history_estimate.saturating_add(context::estimate_overhead(&system, &tools)).max(1);
+                self.token_scale = scale_from(self.last_input, estimated);
+            }
             let (slot_name, local, model_id) = match self.chain.get(self.current) {
                 Some(s) => (s.name.clone(), s.local, result.model.clone()),
                 None => break,
@@ -737,9 +806,12 @@ impl AgentLoop {
         let unreported = (self.last_input == 0).then(|| context::estimate_overhead(system, tools));
         // Reported input includes prompt/tool overhead. Add the history accumulated since it
         // was measured; comparing only with the current estimate can miss that growth.
+        // Growth since the last count is in our estimate's units: scaled to the server's.
+        let token_scale = self.token_scale;
+        let scaled = |n: u64| (n as f64 * token_scale) as u64;
         let size = match unreported {
-            None => self.last_input.saturating_add(estimate.saturating_sub(self.last_history_estimate)),
-            Some(overhead) => estimate.saturating_add(overhead),
+            None => self.last_input.saturating_add(scaled(estimate.saturating_sub(self.last_history_estimate))),
+            Some(overhead) => scaled(estimate.saturating_add(overhead)),
         };
         if size > budget && self.learn_window() {
             budget = self.context_budget();
@@ -754,7 +826,8 @@ impl AgentLoop {
             if estimate <= budget / crate::compact::TARGET_DIVISOR {
                 return Ok(None);
             }
-            return self.compact(cfg, budget, size);
+            let overhead = scaled(context::estimate_overhead(system, tools));
+            return self.compact(cfg, budget, size, overhead);
         }
         // Use the same approximate scale to judge the trimmed history before the next turn.
         let scale = size as f64 / estimate as f64;
@@ -846,7 +919,7 @@ impl AgentLoop {
         })
     }
 
-    fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
+    fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64, overhead: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
         if !self.said_window_cap
             && let Some(note) = self.window_cap_note()
         {
@@ -920,15 +993,18 @@ impl AgentLoop {
                 // alone. What isn't messages (the instructions, the tools, and how far the
                 // estimate is from the server's count) goes with every request, so the request
                 // after compaction is about that plus the compacted messages.
-                let rest = size.saturating_sub(done.before);
-                let request_after = done.after.saturating_add(rest);
+                // The messages in the server's tokens: the request less the instructions and tools.
+                let scale = self.token_scale;
+                let before = size.saturating_sub(overhead).max((done.before as f64 * scale) as u64);
+                let after = (done.after as f64 * scale) as u64;
+                let request_after = after.saturating_add(overhead);
                 self.host.journal(
                     "context",
                     json!({"action": "compaction", "tokens_before": done.before, "tokens_after": done.after, "budget": budget,
                            "request_before": size, "request_after": request_after,
                            "chunks": done.chunks, "passes": done.passes, "messages_before": history.len(), "messages_after": done.history.len()}),
                 );
-                self.emit(AgentEvent::Status { text: compacted_status(done.before, done.after, size, request_after, budget, done.chunks) });
+                self.emit(AgentEvent::Status { text: compacted_status(before, after, overhead, request_after, budget, done.chunks) });
                 self.history = done.history;
                 self.last_input = 0;
                 self.last_history_estimate = 0;
@@ -966,6 +1042,8 @@ impl AgentLoop {
     ) -> Option<crate::model::TurnResult> {
         // Chain positions already fitted to a window their server reported: each is asked once more.
         let mut refitted = BTreeSet::new();
+        // Requests that went silent (a server restarted or stuck mid-answer), asked again.
+        let mut silent_retries = 0u32;
         loop {
             // A server that takes only so many tools (this one, or a fallback) gets that many.
             let limited = self
@@ -992,19 +1070,45 @@ impl AgentLoop {
             let stop = self.stop.clone();
             let req = TurnRequest { system, messages: &self.history, tools, effort, max_tokens: crate::anthropic::MAX_TOKENS, reasoning: self.cfg.reasoning };
             let slot = self.chain.get_mut(self.current)?;
-            let r = slot.model.turn(
-                &req,
-                &mut |d| {
-                    if let Delta::Text(t) = d {
-                        produced = true;
-                        let shown = markup.push(&t);
-                        if !shown.is_empty() {
-                            let _ = events.send(AgentEvent::TextDelta { text: shown });
+            let slot_name = slot.name.clone();
+            // While nothing comes from the model, the feed says how long it has been waiting.
+            let heard = std::sync::Arc::new(AtomicU64::new(0));
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+            let r = std::thread::scope(|s| {
+                let (heard_w, done_w, events_w) = (heard.clone(), done.clone(), events.clone());
+                // Best effort: without the watcher the request still runs, the feed just says less.
+                let _ = std::thread::Builder::new().name("model-wait".into()).spawn_scoped(s, move || {
+                    let mut told = 0u64;
+                    while !done_w.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let since = started.elapsed().as_secs().saturating_sub(heard_w.load(Ordering::Relaxed));
+                        let minutes = since / 60;
+                        if minutes >= WAIT_NOTE_MINUTES && minutes > told && minutes % WAIT_NOTE_MINUTES == 0 {
+                            told = minutes;
+                            let _ = events_w.send(AgentEvent::Status {
+                                text: format!("Waiting for {slot_name}: nothing from it for {minutes} min (the request is still open)."),
+                            });
                         }
                     }
-                },
-                &stop,
-            );
+                });
+                let r = slot.model.turn(
+                    &req,
+                    &mut |d| {
+                        heard.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                        if let Delta::Text(t) = d {
+                            produced = true;
+                            let shown = markup.push(&t);
+                            if !shown.is_empty() {
+                                let _ = events.send(AgentEvent::TextDelta { text: shown });
+                            }
+                        }
+                    },
+                    &stop,
+                );
+                done.store(true, Ordering::Relaxed);
+                r
+            });
             match r {
                 Ok(r) => {
                     // Markup the loop read as calls (run, or answered with a follow-up) isn't shown.
@@ -1019,8 +1123,15 @@ impl AgentLoop {
                     return None;
                 }
                 Err(e) => {
-                    let name = slot.name.clone();
+                    let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
                     self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
+                    // It went silent: its server was likely restarted or stuck. The same request
+                    // usually works once it's back, so ask again (twice at most) before failing.
+                    if crate::http::is_silence(&e) && silent_retries < MAX_SILENT_RETRIES {
+                        silent_retries += 1;
+                        self.emit(AgentEvent::Status { text: format!("{name}: {} Asking again ({silent_retries} of {MAX_SILENT_RETRIES}).", e.message) });
+                        continue;
+                    }
                     // The request didn't fit the server's context window, and it said how large that
                     // is: make room to fit it, measured with the server's own count, and ask once more.
                     let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k)).and_then(Value::as_u64);
@@ -1335,6 +1446,7 @@ impl ApiConversation {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            token_scale: 1.0,
             failure: failure.clone(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
@@ -2097,6 +2209,30 @@ pub(crate) mod tests {
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
     }
 
+    /// The lz4 run: the model's server was restarted mid-answer and the build waited on the dead
+    /// request. A request that went silent is asked again (twice at most), saying so; a third
+    /// silence fails the turn with the reason.
+    #[test]
+    fn a_request_that_went_silent_is_asked_again() {
+        let silent = || Err(crate::http::went_silent(Duration::from_secs(600), true));
+        let run = |turns: Vec<Result<TurnResult, ToolError>>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
+            let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+            c.send("go on");
+            drain_until_done(&mut c, |_, _| {})
+        };
+        let events = run(vec![silent(), silent(), turn(vec![Block::Text { text: "back".into() }], StopReason::EndTurn)]);
+        let said: Vec<String> = events.iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text.clone()) } else { None }).collect();
+        assert_eq!(said.iter().filter(|t| t.contains("sent nothing for 10 minutes") && t.contains("Asking again")).count(), 2, "{said:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "back")));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
+        let events = run(vec![silent(), silent(), silent()]);
+        let failed = events.iter().find_map(|e| if let AgentEvent::Error { message, .. } = e { Some(message.clone()) } else { None });
+        assert!(failed.is_some_and(|m| m.contains("sent nothing")), "the third silence fails the turn");
+    }
+
     #[test]
     fn the_build_tool_the_limit_counts_exists() {
         let e = craft_anything_engine::Engine::new(craft_anything_engine::testing::session());
@@ -2293,6 +2429,7 @@ pub(crate) mod tests {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),
@@ -2476,10 +2613,66 @@ pub(crate) mod tests {
     /// the one that started compaction (a live run's "73,527" read as far under a 120,000 limit).
     #[test]
     fn the_compaction_message_says_the_whole_requests_size_too() {
-        let text = compacted_status(73_527, 18_702, 123_524, 68_699, 120_000, 4);
-        assert!(text.contains("from about 73527 to 18702 tokens (4 parts read)"), "{text}");
-        assert!(text.contains("about 49997 more") && text.contains("about 68699 of its 120000-token limit, down from 123524"), "{text}");
-        assert!(compacted_status(10, 5, 10, 5, 100, 1).contains("(1 part read)"));
+        // The lz4 run: the instructions and tools are about 6,000 of a 121,000-token request; the
+        // rest was messages our estimate undercounted (it said "48,848 more").
+        let text = compacted_status(115_034, 19_000, 6_000, 25_000, 120_000, 4);
+        assert!(text.contains("from about 115034 to 19000 tokens (4 parts read)"), "{text}");
+        assert!(text.contains("about 6000 more") && text.contains("about 25000 of its 120000-token limit, down from 121034"), "{text}");
+        assert!(compacted_status(10, 5, 0, 5, 100, 1).contains("(1 part read)"));
+    }
+
+    /// The fixed part of every request a local Deep builder sends (its picked tools, the search and
+    /// call tools, the system prompt) stays small, and a lean schema keeps what a model needs to
+    /// call the tool: types, required fields, enums, real defaults. The lz4 run's tools' schemas
+    /// were 80% of their size.
+    #[test]
+    fn a_local_deep_builders_fixed_context_stays_small() {
+        let engine = craft_anything_engine::Engine::shared(craft_anything_engine::testing::session(), crate::tools());
+        let host = EngineHost(engine);
+        let every: BTreeSet<Toolset> = host.toolsets().into_iter().collect();
+        let all = host.tools(&every);
+        let mut kit: Vec<&str> = crate::tool_pick::ALWAYS_OFFERED.to_vec();
+        kit.extend(crate::tool_pick::DEEP_PROGRAM_KIT);
+        kit.extend(["build_files_list", "build_file_edit", "build_checklist", "native_functions_list", "native_functions_decompile", "native_data_show"]);
+        let mut size = 0;
+        let (mut whole, mut lean) = (0, 0);
+        for t in all.iter().filter(|t| kit.contains(&t.name.as_str())) {
+            let mut s = t.schema.clone();
+            lean_schema(&mut s);
+            whole += t.schema.to_string().len();
+            lean += s.to_string().len();
+            size += t.name.len() + first_sentence(&t.description, SHORT_DESCRIPTION_CHARS).len() + s.to_string().len();
+        }
+        size += tool_selection::search_description().len() + tool_selection::search_schema().to_string().len();
+        size += tool_selection::call_description().len() + tool_selection::call_schema().to_string().len();
+        size += crate::prompt::system_prompt(false, false, "{}", false).len();
+        assert!(size < 20_000, "{size} characters before any conversation");
+        assert!(lean * 100 < whole * 85, "lean schemas are {lean} of {whole} characters");
+        // What a model needs stays.
+        let mut s = json!({"$schema": "x", "title": "P", "type": "object", "additionalProperties": false, "required": ["function"],
+            "properties": {"function": {"type": "string", "description": "The function. Name or address, as listed."},
+                           "limit": {"type": "integer", "format": "uint", "minimum": 0, "default": 100},
+                           "path": {"type": ["string", "null"], "default": null},
+                           "mode": {"type": "string", "enum": ["a", "b"]}}});
+        lean_schema(&mut s);
+        assert_eq!(
+            s,
+            json!({"type": "object", "required": ["function"],
+                "properties": {"function": {"type": "string", "description": "The function."},
+                               "limit": {"type": "integer", "minimum": 0, "default": 100},
+                               "path": {"type": "string"},
+                               "mode": {"type": "string", "enum": ["a", "b"]}}})
+        );
+    }
+
+    /// Our estimate (characters / 4) undercounts some servers' tokens: the scale learned from a
+    /// reported count is applied to growth since, and one odd count can't swing it far.
+    #[test]
+    fn the_servers_count_scales_the_estimate() {
+        assert!((scale_from(121_034, 72_186 + 5_500) - 1.558).abs() < 0.01);
+        assert_eq!(scale_from(1_000_000, 10), 2.0);
+        assert_eq!(scale_from(1, 1_000), 0.5);
+        assert_eq!(scale_from(100, 0), 2.0, "no estimate doesn't divide by zero");
     }
 
     /// Keeping too much word for word can't reach a quarter: the turn ends with what to change,
@@ -2537,6 +2730,7 @@ pub(crate) mod tests {
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
+            token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
             server_windows: BTreeMap::new(),

@@ -25,6 +25,28 @@ pub fn agent(connect: Duration, first_byte: Duration, body: Duration) -> ureq::A
 pub const STREAM_BODY: Duration = Duration::from_secs(60 * 60);
 /// How long to wait for a streamed answer to start unless its AI sets `timeout_secs`.
 pub const STREAM_FIRST_BYTE: Duration = Duration::from_secs(300);
+/// How long a streamed answer that has started may go without sending anything (bytes, or events
+/// other than keep-alive comments) unless its AI sets a longer `timeout_secs`. In the lz4 run a
+/// model server was restarted mid-answer, and the build waited on the dead request for 20 minutes
+/// with nothing in the feed, as the whole answer may take an hour.
+pub const STREAM_IDLE: Duration = Duration::from_secs(600);
+
+/// The error for an answer that went silent: retryable, as the same request usually works when
+/// the server is back.
+pub fn went_silent(idle: Duration, pings: bool) -> ToolError {
+    let how = if pings { " (only keep-alive pings)" } else { "" };
+    ToolError::new(
+        ErrorCode::TimedOut,
+        format!("The model sent nothing for {} minutes{how}, so the request was given up.", idle.as_secs() / 60),
+    )
+    .with_details(serde_json::json!({"went_silent": true}))
+    .with_remediation("It's asked again automatically. If its server was restarted or is busy with another request, this is expected; if it keeps happening, set timeout_secs for this AI under [[ai.backends]] in config.toml to wait longer.")
+}
+
+/// Whether an error is [`went_silent`]'s.
+pub fn is_silence(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get("went_silent")).and_then(Value::as_bool) == Some(true)
+}
 
 /// The agent for streamed model turns. `limit` is the AI's own `timeout_secs`: it bounds the wait
 /// for the answer to start as well as the whole answer, as a request queued behind another tool's
@@ -36,6 +58,11 @@ pub const STREAM_FIRST_BYTE: Duration = Duration::from_secs(300);
 /// server that runs one request at a time it held the only slot, and every request after it was
 /// refused (429 "Concurrency limit reached").
 pub fn stream_agent(limit: Option<Duration>, stopped: StopCheck) -> ureq::Agent {
+    stream_agent_idle(limit, stopped, idle_for(limit))
+}
+
+/// [`stream_agent`] with the silence limit given (tests use a short one).
+fn stream_agent_idle(limit: Option<Duration>, stopped: StopCheck, idle: Duration) -> ureq::Agent {
     use ureq::unversioned::resolver::DefaultResolver;
     use ureq::unversioned::transport::{ConnectProxyConnector, Connector, RustlsConnector, TcpConnector};
     let config = ureq::Agent::config_builder()
@@ -47,7 +74,7 @@ pub fn stream_agent(limit: Option<Duration>, stopped: StopCheck) -> ureq::Agent 
         .build();
     // The default chain (no SOCKS: ureq is built without it), with the stop between the socket
     // and TLS so a wait at either level ends.
-    let connector = ().chain(ConnectProxyConnector::default()).chain(TcpConnector::default()).chain(Stoppable(stopped)).chain(RustlsConnector::default());
+    let connector = ().chain(ConnectProxyConnector::default()).chain(TcpConnector::default()).chain(Stoppable(stopped, idle)).chain(RustlsConnector::default());
     ureq::Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
@@ -57,8 +84,9 @@ pub type StopCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 /// How often a wait for the server looks at the stop.
 const STOP_POLL: Duration = Duration::from_millis(200);
 
-/// Wraps each connection so that its waits for the server end when the request is stopped.
-struct Stoppable(StopCheck);
+/// Wraps each connection so that its waits for the server end when the request is stopped, or
+/// when an answer that has started goes silent for the idle limit.
+struct Stoppable(StopCheck, Duration);
 
 impl std::fmt::Debug for Stoppable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,14 +98,17 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
     type Out = StoppableTransport<In>;
 
     fn connect(&self, _: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| StoppableTransport { inner, stopped: self.0.clone() }))
+        Ok(chained.map(|inner| StoppableTransport { inner, stopped: self.0.clone(), idle: self.1, last_input: None }))
     }
 }
 
 /// A connection whose waits for input are cut into short slices, the stop looked at between them.
+/// Once input has arrived, a wait longer than `idle` since the last of it ends as silence.
 struct StoppableTransport<T> {
     inner: T,
     stopped: StopCheck,
+    idle: Duration,
+    last_input: Option<std::time::Instant>,
 }
 
 impl<T> std::fmt::Debug for StoppableTransport<T> {
@@ -116,10 +147,17 @@ impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::T
             if left.is_some_and(|l| l.is_zero()) {
                 return Err(ureq::Error::Timeout(timeout.reason));
             }
+            if self.last_input.is_some_and(|t| t.elapsed() >= self.idle) {
+                return Err(ureq::Error::Timeout(ureq::Timeout::RecvBody));
+            }
             let slice = left.map_or(STOP_POLL, |l| l.min(STOP_POLL));
             match self.inner.await_input(NextTimeout { after: UreqDuration::Exact(slice), reason: timeout.reason }) {
                 // A slice that ran out is only a moment to look at the stop again.
                 Err(ureq::Error::Timeout(_)) => continue,
+                Ok(true) => {
+                    self.last_input = Some(std::time::Instant::now());
+                    return Ok(true);
+                }
                 other => return other,
             }
         }
@@ -371,16 +409,43 @@ fn stream_broke_off(e: std::io::Error) -> ToolError {
 
 /// Parse an SSE stream, calling `f` for each event. `f` returns false to stop early.
 /// Handles CRLF, multi-line `data:`, comments (`:`), and a final event without a blank line.
-pub fn parse_sse<R: Read>(r: R, mut f: impl FnMut(SseEvent) -> Result<bool, ToolError>) -> Result<(), ToolError> {
+pub fn parse_sse<R: Read>(r: R, f: impl FnMut(SseEvent) -> Result<bool, ToolError>) -> Result<(), ToolError> {
+    parse_sse_within(r, STREAM_IDLE, f)
+}
+
+/// The idle limit a streamed request has: [`STREAM_IDLE`], or the AI's own longer `timeout_secs`.
+pub fn idle_for(limit: Option<Duration>) -> Duration {
+    limit.map_or(STREAM_IDLE, |l| l.max(STREAM_IDLE))
+}
+
+/// [`parse_sse`] with its idle limit: a stream that sends only keep-alive comments (or nothing)
+/// for `idle` ends as [`went_silent`].
+pub fn parse_sse_within<R: Read>(r: R, idle: Duration, mut f: impl FnMut(SseEvent) -> Result<bool, ToolError>) -> Result<(), ToolError> {
     let mut reader = BufReader::new(r);
     let mut cur = SseEvent::default();
     let mut has_data = false;
     let mut line = Vec::new();
+    let mut last_event = std::time::Instant::now();
+    let mut pings = false;
     loop {
         line.clear();
-        let n = (&mut reader).take(MAX_SSE_LINE as u64).read_until(b'\n', &mut line).map_err(stream_broke_off)?;
+        let waited = std::time::Instant::now();
+        let n = match (&mut reader).take(MAX_SSE_LINE as u64).read_until(b'\n', &mut line) {
+            Ok(n) => n,
+            // The connection's own idle limit ended the wait.
+            Err(_) if waited.elapsed() >= idle.saturating_sub(Duration::from_secs(1)) => return Err(went_silent(idle, pings)),
+            Err(e) => return Err(stream_broke_off(e)),
+        };
         if n == 0 {
             break;
+        }
+        let blank_or_comment = line.first().is_some_and(|b| *b == b':') || line.iter().all(|b| b.is_ascii_whitespace());
+        if !blank_or_comment {
+            last_event = std::time::Instant::now();
+        } else if last_event.elapsed() >= idle {
+            return Err(went_silent(idle, true));
+        } else {
+            pings |= line.first() == Some(&b':');
         }
         if line.last() != Some(&b'\n') && line.len() >= MAX_SSE_LINE {
             return Err(ToolError::new(ErrorCode::OverLimit, "The stream sent a line that was too long."));
@@ -434,6 +499,51 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
+    /// A reader that hands out `lines`, waiting `gap` before each.
+    struct Slow {
+        lines: std::collections::VecDeque<&'static str>,
+        gap: Duration,
+    }
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(line) = self.lines.pop_front() else { return Ok(0) };
+            std::thread::sleep(self.gap);
+            let n = line.len().min(buf.len());
+            buf[..n].copy_from_slice(&line.as_bytes()[..n]);
+            Ok(n)
+        }
+    }
+
+    /// A stream that sends only keep-alive comments after its first event ends as silence once
+    /// the idle limit passes; events keep it going.
+    #[test]
+    fn a_stream_of_only_pings_ends_as_silence() {
+        let pings = Slow {
+            lines: ["data: {\"a\":1}\n", "\n", ": ping\n", ": ping\n", ": ping\n", ": ping\n", "data: late\n", "\n"].into(),
+            gap: Duration::from_millis(40),
+        };
+        let mut seen = 0;
+        let e = parse_sse_within(pings, Duration::from_millis(100), |_| {
+            seen += 1;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(is_silence(&e) && e.code == ErrorCode::TimedOut, "{e:?}");
+        assert!(e.message.contains("keep-alive"), "{}", e.message);
+        assert_eq!(seen, 1, "the event before the silence was read");
+        let steady = Slow { lines: ["data: 1\n", "\n", "data: 2\n", "\n", "data: 3\n", "\n"].into(), gap: Duration::from_millis(40) };
+        let mut n = 0;
+        parse_sse_within(steady, Duration::from_millis(100), |_| {
+            n += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert!(idle_for(None) == STREAM_IDLE && idle_for(Some(Duration::from_secs(1800))) == Duration::from_secs(1800));
+        assert_eq!(idle_for(Some(Duration::from_secs(5))), STREAM_IDLE, "a short limit doesn't make silence shorter than the default");
+    }
+
     /// A server that reads one whole request, sends `answer` after `delay`, then holds the
     /// connection open without a word; it reports whether the client closed it within 10 s.
     fn silent_server(answer: &'static str, delay: Duration) -> (String, std::sync::mpsc::Receiver<bool>) {
@@ -471,6 +581,29 @@ mod tests {
             let _ = tx.send(closed);
         });
         (url, rx)
+    }
+
+    /// A server that starts the answer and then sends nothing at all: the connection's idle limit
+    /// ends the wait, it's reported as silence (to be asked again), and the connection is closed.
+    #[test]
+    fn an_answer_that_stops_arriving_ends_as_silence() {
+        const STARTED: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"choices\":[]}\n\n";
+        let (url, closed) = silent_server(STARTED, Duration::ZERO);
+        let (_, check) = flag();
+        let idle = Duration::from_millis(600);
+        let agent = stream_agent_idle(None, check, idle);
+        let started = Instant::now();
+        let reader = post_json(&agent, "Stand-in", &url, &[], &serde_json::json!({})).unwrap();
+        let mut events = 0;
+        let e = parse_sse_within(reader, idle, |_| {
+            events += 1;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(is_silence(&e), "{e:?}");
+        assert_eq!(events, 1);
+        assert!(started.elapsed() < Duration::from_secs(5), "ended after {:?}", started.elapsed());
+        assert!(closed.recv_timeout(Duration::from_secs(10)).unwrap(), "the connection was closed");
     }
 
     fn flag() -> (Arc<AtomicBool>, StopCheck) {

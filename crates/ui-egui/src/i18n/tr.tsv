@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	Bir rutini öykünmüş bir işlemcide çalış
 Run .NET methods with chosen inputs	.NET yöntemlerini seçilen girdilerle çalıştır
 High accuracy	Yüksek doğruluk
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep ve eşleştiğini kanıtlayan bir yapı: önce orijinalin adlarını, arayüzlerini ve önemli rutinlerini çıkarır, sonra kendi rutinlerini orijinalinkilerden alınan durumlarla test eder ve arayüzlerini tam olarak karşılaştırır.
+Run a program with arguments, no shell	Bir programı argümanlarla, kabuk olmadan çalıştır

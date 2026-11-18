@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	Käivita rutiin emuleeritud protsessoril
 Run .NET methods with chosen inputs	Käivita .NET-i meetodid valitud sisenditega
 High accuracy	Suur täpsus
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep ja ehitus, mis tõestab vastavust: see selgitab kõigepealt välja originaali nimed, liidesed ja tähtsad rutiinid, seejärel testib oma rutiine originaali juhtumitega ja võrdleb liideseid täpselt.
+Run a program with arguments, no shell	Käivita programm argumentidega, ilma shellita

@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	რუტინის გაშვება ე
 Run .NET methods with chosen inputs	.NET მეთოდების გაშვება არჩეული შესავლებით
 High accuracy	მაღალი სიზუსტე
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep და აწყობა, რომელიც ამტკიცებს დამთხვევას: ჯერ არკვევს ორიგინალის სახელებს, ინტერფეისებსა და მნიშვნელოვან რუტინებს, შემდეგ ამოწმებს საკუთარ რუტინებს ორიგინალის შემთხვევებით და ზუსტად ადარებს ინტერფეისებს.
+Run a program with arguments, no shell	პროგრამის გაშვება არგუმენტებით, shell-ის გარეშე

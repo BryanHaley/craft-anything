@@ -87,13 +87,176 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "build_command_run",
             "Run a build command",
-            "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. Default limit 10 minutes, at most 2 hours.",
+            "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. Default limit 10 minutes, at most 2 hours. The command goes to cmd.exe on Windows (sh elsewhere). Don't pipe a build's output into grep/head/tail: the exit code is then the filter's; read `warnings` when there are any.",
             "Runs a build step.",
             Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
             schema_of::<CommandParams>,
             build_command_run,
         ),
+        spec(
+            "build_program_run",
+            "Run a program with arguments, no shell",
+            "Run one program with an argument list, without a shell, so nothing is quoted or split: program \"original\" is the original program (Deep mode), or a path (in app/ or scratch/, or an absolute one); args are passed exactly as given. Optional stdin (text, or stdin_file: a project path), cwd (\"app\", the default, or \"scratch\"). Returns the exit code, stdout and stderr (stdout also as hex when it isn't text, or with hex: true), and the files it created or changed in cwd with their sizes. For probing the original's behaviour (options, messages, output files) and comparing your build's with it; one call per run, no scripts.",
+            "Runs a program the way you'd type it, and shows what it did.",
+            Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
+            schema_of::<ProgramParams>,
+            build_program_run,
+        ),
     ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramParams {
+    /// "original" (the program being rebuilt), or a path: in app/ or scratch/, or absolute.
+    pub program: String,
+    /// The arguments, each passed exactly as written (no quoting, no splitting).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Text given to it on stdin.
+    #[serde(default)]
+    pub stdin: Option<String>,
+    /// A file (a project path) given to it on stdin, instead of `stdin`.
+    #[serde(default)]
+    pub stdin_file: Option<String>,
+    /// Where it runs: "app" (default) or "scratch".
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Show stdout as hex too (it's shown as hex anyway when it isn't text).
+    #[serde(default)]
+    pub hex: bool,
+    /// Time limit in seconds (default 60, at most 1800).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Files directly in `dir` and one level down: name → (size, modified).
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)> {
+    let mut out = std::collections::BTreeMap::new();
+    let walk = |d: &Path, depth: u8, out: &mut std::collections::BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>| {
+        let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
+        let mut subdirs = Vec::new();
+        for e in rd.flatten().take(5000) {
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                // A build's output folder holds thousands of files nobody asked about.
+                let name = e.file_name();
+                if depth == 0 && name != "target" && name != "node_modules" && name != ".git" {
+                    subdirs.push(e.path());
+                }
+            } else {
+                out.insert(e.path(), (m.len(), m.modified().ok()));
+            }
+        }
+        subdirs
+    };
+    for sub in walk(dir, 0, &mut out) {
+        walk(&sub, 1, &mut out);
+    }
+    out
+}
+
+/// The program a `build_program_run` names: the original's, or a file in the project or anywhere.
+fn program_path(ctx: &Ctx<'_>, ws: &Workspace, program: &str) -> Result<PathBuf, ToolError> {
+    if program.trim() == "original" {
+        if ctx.session.clean_room() {
+            return Err(ToolError::new(ErrorCode::FeatureMissing, "Clean room never runs the original's code this way.")
+                .with_remediation("Turn on Deep mode to probe the original program."));
+        }
+        return match &ws.manifest.target {
+            crate::workspace::TargetRef::Local { path } if path.is_file() => Ok(path.clone()),
+            _ => Err(ToolError::invalid("This project's original isn't a program on this computer.")),
+        };
+    }
+    let p = Path::new(program);
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    let given = program.replace('\\', "/");
+    if given.starts_with("scratch/") || given.starts_with("app/") {
+        return Ok(ws.root.join(&given));
+    }
+    // A bare name (cargo, python) is looked up on PATH by the runner.
+    if !given.contains('/') {
+        return Ok(PathBuf::from(program));
+    }
+    Ok(ws.app_dir().join(given))
+}
+
+/// Text when it's text, else none (the caller shows hex).
+fn as_text(bytes: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let controls = s.chars().filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')).count();
+    (controls * 50 <= s.len().max(1)).then(|| s.to_string())
+}
+
+fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ProgramParams = parse_params(params)?;
+    let ws = workspace(ctx)?;
+    let program = program_path(ctx, &ws, &p.program)?;
+    let cwd = match p.cwd.as_deref().unwrap_or("app") {
+        "app" => ws.app_dir(),
+        "scratch" => ws.scratch_dir(),
+        other => return Err(ToolError::invalid(format!("cwd is \"app\" or \"scratch\", not {other:?}"))),
+    };
+    std::fs::create_dir_all(&cwd).map_err(|e| ToolError::io(cwd.display(), e))?;
+    let stdin = match (&p.stdin, &p.stdin_file) {
+        (Some(_), Some(_)) => return Err(ToolError::invalid("Give stdin or stdin_file, not both.")),
+        (Some(t), None) => Some(t.clone().into_bytes()),
+        (None, Some(f)) => {
+            let (path, _) = readable(ctx, &ws, f)?;
+            Some(std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?)
+        }
+        (None, None) => None,
+    };
+    // Shown to the person (and judged by Auto mode) as the command it amounts to.
+    let shown = std::iter::once(program.display().to_string())
+        .chain(p.args.iter().map(|a| if a.is_empty() || a.contains([' ', '"', '&', '|', '<', '>']) { format!("\"{a}\"") } else { a.clone() }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    approve(ctx, "Bash", &json!({"command": shown}))?.map_err(refused)?;
+    let before = snapshot(&cwd);
+    let cancel = ctx.cancel.clone();
+    ctx.report(None, format!("Running {}", shown.chars().take(120).collect::<String>()));
+    let mut run = Process::new(&program)
+        .args(&p.args)
+        .cwd(&cwd)
+        .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(60).clamp(1, 1800)))
+        .stdout_cap(4 * 1024 * 1024)
+        .stderr_cap(1024 * 1024)
+        .cancel_when(move || cancel.is_cancelled())
+        .label("the program");
+    if let Some(bytes) = stdin {
+        run = run.stdin_bytes(bytes);
+    }
+    let out = run.run()?;
+    let after = snapshot(&cwd);
+    let files: Vec<Value> = after
+        .iter()
+        .filter(|(path, now)| before.get(*path) != Some(*now))
+        .take(200)
+        .map(|(path, (size, _))| {
+            let rel = path.strip_prefix(&ws.root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| path.display().to_string());
+            json!({"path": rel, "bytes": size, "new": !before.contains_key(path)})
+        })
+        .collect();
+    let tail = |b: &[u8]| -> Vec<u8> { b.get(b.len().saturating_sub(OUTPUT_TAIL)..).unwrap_or_default().to_vec() };
+    let stdout = tail(&out.stdout);
+    let text = as_text(&stdout);
+    let mut v = json!({
+        "program": shown,
+        "ran_in": if p.cwd.as_deref() == Some("scratch") { "scratch/" } else { "app/" },
+        "exit_code": out.code,
+        "succeeded": out.success,
+        "stdout": text.clone().unwrap_or_default(),
+        "stdout_bytes": out.stdout.len(),
+        "stderr": String::from_utf8_lossy(&tail(&out.stderr)),
+        "files": files,
+    });
+    if text.is_none() || p.hex {
+        v["stdout_hex"] = json!(hex::encode(stdout.get(..4096).unwrap_or(&stdout)));
+    }
+    Ok(ToolOutput::Value(v))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -408,6 +571,90 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     Ok(ToolOutput::Value(json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }})))
 }
 
+/// Commands that build or test: their exit code is the result a builder acts on.
+const BUILD_WORDS: &[&str] = &[
+    "cargo build",
+    "cargo test",
+    "cargo check",
+    "cargo run",
+    "cargo clippy",
+    "npm run build",
+    "npm test",
+    "npx tsc",
+    "dotnet build",
+    "dotnet test",
+    "go build",
+    "go test",
+    "cmake --build",
+    "msbuild",
+    "make",
+    "ninja",
+    "gradle",
+    "mvn",
+    "godot",
+    "python -m compileall",
+];
+
+/// Programs that read another's output; at the end of a pipe, the pipe's exit code is theirs.
+const FILTERS: &[&str] = &["grep", "head", "tail", "findstr", "select-string", "sort", "more", "less", "find", "awk", "sed", "cut", "wc", "tee"];
+
+/// Text that means a step failed even when the command's exit code says it didn't.
+const FAILURE_TEXT: &[&str] = &[
+    "error[e",
+    "error: could not compile",
+    "method invocation failed",
+    "is not recognized as an internal or external command",
+    "is not recognized as the name of a cmdlet",
+    "traceback (most recent call last)",
+    "cannot find path",
+    "the system cannot find the",
+    "command not found",
+    "fatal error",
+    "build failed",
+];
+
+/// What a builder could misread in a command's result: a build piped into a filter (the exit code
+/// is the filter's), and failure text in a run that exited 0. Kinds: `exit_code_not_the_builds`,
+/// `failure_text`.
+pub fn command_warnings(command: &str, stdout: &str, stderr: &str, success: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let lower = command.to_lowercase();
+    // Pipes, not `||` (or) between steps.
+    let pieces: Vec<&str> = lower.split('|').collect();
+    let mut i = 0;
+    while i + 1 < pieces.len() {
+        let (left, right) = (pieces.get(i).copied().unwrap_or(""), pieces.get(i + 1).copied().unwrap_or(""));
+        if right.is_empty() || left.is_empty() {
+            i += 2;
+            continue;
+        }
+        let first = right.split_whitespace().next().unwrap_or("").trim_start_matches('(').trim_end_matches(".exe");
+        // The last step before the pipe (`a && b | c` pipes b); `2>&1` isn't a step boundary.
+        let step = ["&&", ";", " & "].iter().fold(left, |s, sep| s.rsplit(sep).next().unwrap_or(s));
+        if FILTERS.contains(&first) && BUILD_WORDS.iter().any(|w| step.contains(w)) {
+            out.push(json!({
+                "kind": "exit_code_not_the_builds",
+                "text": format!("The build's output went through `{first}`, so this exit code is `{first}`'s, not the build's: it may have failed. Run the build without a pipe (or send its output to a file and read that) to know."),
+            }));
+            break;
+        }
+        i += 1;
+    }
+    if success {
+        let text = format!("{stdout}\n{stderr}");
+        if let Some(line) = text.lines().find(|l| {
+            let l = l.to_lowercase();
+            FAILURE_TEXT.iter().any(|m| l.contains(m))
+        }) {
+            out.push(json!({
+                "kind": "failure_text",
+                "text": format!("It exited 0, but its output says something failed: {}", line.trim().chars().take(200).collect::<String>()),
+            }));
+        }
+    }
+    out
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -436,6 +683,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         }
         s.get(start..).unwrap_or_default().to_string()
     };
+    let warnings = command_warnings(&p.command, &out.stdout_text(), &out.stderr_text(), out.success);
     let mut v = json!({
         "command": p.command,
         "ran_in": ws.app_place(),
@@ -444,6 +692,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "stdout": tail(out.stdout_text()),
         "stderr": tail(out.stderr_text()),
     });
+    if !warnings.is_empty() {
+        v["warnings"] = json!(warnings);
+    }
     // A model that reads file paths and commands from one base starts with `cd app`, or makes its
     // project with `cargo new app`, from inside app/.
     let first = p.command.split(['&', ';', '\n']).next().unwrap_or_default().trim().replace('\\', "/");
@@ -705,6 +956,77 @@ mod tests {
         // Dev servers never exit: refused before anything runs.
         let err = call(&e, "build_command_run", json!({"command": "npm run dev"})).unwrap_err();
         assert!(err.message.contains("dev servers"), "{}", err.message);
+    }
+
+    /// The lz4 run: `cargo build 2>&1 | grep … | head` exited 0 with nothing printed while the
+    /// build had 9 errors, and a script printed a PowerShell error but exited 0.
+    #[test]
+    fn a_piped_build_and_failure_text_are_flagged() {
+        let kinds =
+            |c: &str, out: &str, ok: bool| command_warnings(c, out, "", ok).iter().map(|w| w["kind"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        assert_eq!(kinds(r#"cargo build 2>&1 | grep -E "^error" -A 12 | head -120"#, "", true), ["exit_code_not_the_builds"]);
+        assert_eq!(kinds("cargo build 2>&1 | findstr /C:\"error\"", "", false), ["exit_code_not_the_builds"]);
+        assert_eq!(kinds("cd sub && cargo test | tail -20", "", true), ["exit_code_not_the_builds"]);
+        assert!(kinds("cargo build", "", true).is_empty());
+        assert!(kinds("cargo build > out.txt 2>&1", "", true).is_empty(), "a file, not a pipe");
+        assert!(kinds("dir | findstr lz4", "", true).is_empty(), "not a build");
+        assert!(kinds("cargo build || echo failed", "", true).is_empty(), "|| is or, not a pipe");
+        assert_eq!(kinds("call mkref2.bat", "Method invocation failed because [System.Object[]]", true), ["failure_text"]);
+        assert!(kinds("call x.bat", "error[E0308]: mismatched types", false).is_empty(), "a failed run says so already");
+        assert!(kinds("echo ok", "all fine", true).is_empty());
+    }
+
+    /// The lz4 run lost about 25 minutes to quoting in probe scripts. A program runs with its
+    /// arguments exactly as given: one with a space reaches it as one argument. This test's own
+    /// program stands in (libtest takes each argument as a filter: two filters would list the
+    /// test, one with a space lists nothing). The original runs only in Deep mode.
+    #[test]
+    fn a_program_runs_with_its_arguments_as_given_and_no_shell() {
+        let (_d, _ws, e) = building();
+        e.session().settings.auto_mode = true;
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let name = "a_program_runs_with_its_arguments_as_given_and_no_shell";
+        let one = call(&e, "build_program_run", json!({"program": me, "args": ["--list", name]})).unwrap();
+        assert_eq!(one["succeeded"], true, "{one}");
+        assert!(one["stdout"].as_str().unwrap().contains(name), "{one}");
+        let spaced = call(&e, "build_program_run", json!({"program": me, "args": ["--list", "a_program_runs_with its_arguments"]})).unwrap();
+        assert!(!spaced["stdout"].as_str().unwrap().contains(name), "an argument with a space stayed one argument: {spaced}");
+        assert_eq!(one["ran_in"], "app/");
+        assert!(one["files"].as_array().unwrap().is_empty());
+        let err = call(&e, "build_program_run", json!({"program": "original"})).unwrap_err();
+        assert!(err.message.contains("original"), "{}", err.message);
+        let (_g, _ws2, clean) = from_program(false);
+        let err = call(&clean, "build_program_run", json!({"program": "original"})).unwrap_err();
+        assert!(err.message.contains("Clean room"), "{}", err.message);
+        assert!(call(&e, "build_program_run", json!({"program": me, "cwd": "elsewhere"})).unwrap_err().message.contains("cwd"));
+    }
+
+    /// The original itself, run by hand: `CRAFT_ANYTHING_LIVE_PROGRAM=<lz4.exe> cargo test … --ignored`.
+    /// Compresses a file whose name has a space, from scratch/, and lists the file it wrote.
+    #[test]
+    #[ignore = "needs a real program; set CRAFT_ANYTHING_LIVE_PROGRAM"]
+    fn the_original_runs_with_exact_arguments_live() {
+        let Some(program) = std::env::var_os("CRAFT_ANYTHING_LIVE_PROGRAM") else { return };
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = true;
+        s.settings.auto_mode = true;
+        let dir = s.config_dir();
+        let ws = Workspace::create(&dir, "lz4", "The same program", TargetRef::Local { path: program.into() }).unwrap();
+        s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        let e = Engine::new(s);
+        std::fs::create_dir_all(ws.scratch_dir()).unwrap();
+        std::fs::write(ws.scratch_dir().join("probe in.txt"), "hello lz4 hello lz4 hello lz4\n").unwrap();
+        let v = call(&e, "build_program_run", json!({"program": "original", "args": ["-V"]})).unwrap();
+        eprintln!("-V: {v}");
+        let v = call(&e, "build_program_run", json!({"program": "original", "args": ["-f", "probe in.txt", "probe in.txt.lz4"], "cwd": "scratch"})).unwrap();
+        eprintln!("compress: {v}");
+        assert_eq!(v["succeeded"], true, "{v}");
+        assert!(v["files"].as_array().unwrap().iter().any(|f| f["path"] == "scratch/probe in.txt.lz4" && f["new"] == true), "{v}");
+        let v = call(&e, "build_program_run", json!({"program": "original", "args": ["-d", "-c", "probe in.txt.lz4"], "cwd": "scratch"})).unwrap();
+        eprintln!("decompress: {v}");
+        assert_eq!(v["stdout"], "hello lz4 hello lz4 hello lz4\n");
+        let v = call(&e, "build_program_run", json!({"program": "original", "args": ["-c", "probe in.txt"], "cwd": "scratch"})).unwrap();
+        assert!(v["stdout_hex"].as_str().unwrap().starts_with("04224d18"), "binary output comes back as hex: {v}");
     }
 
     /// R5.4: a local model ran `cd app && cargo build` from inside app/, reading file paths and

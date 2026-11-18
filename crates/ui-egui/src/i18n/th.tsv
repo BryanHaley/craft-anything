@@ -1508,3 +1508,4 @@ Run a routine on an emulated CPU	รันรูทีนบน CPU จำลอ
 Run .NET methods with chosen inputs	รันเมธอด .NET ด้วยอินพุตที่เลือก
 High accuracy	ความแม่นยำสูง
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep และบิลด์ที่พิสูจน์ว่าตรงกัน: ขั้นแรกหาชื่อ อินเทอร์เฟซ และรูทีนสำคัญของต้นฉบับ จากนั้นทดสอบรูทีนของตัวเองด้วยกรณีจากต้นฉบับ และเปรียบเทียบอินเทอร์เฟซอย่างตรงทุกประการ
+Run a program with arguments, no shell	รันโปรแกรมพร้อมอาร์กิวเมนต์ โดยไม่ใช้เชลล์

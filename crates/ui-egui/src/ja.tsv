@@ -981,3 +981,4 @@ Run a routine on an emulated CPU	エミュレートした CPU でルーチンを
 Run .NET methods with chosen inputs	選んだ入力で .NET メソッドを実行
 High accuracy	高精度
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep に加え、一致を証明するビルド：まず元の名前、インターフェース、重要なルーチンを調べ、元から取ったケースで自分のルーチンをテストし、インターフェースを厳密に比較します。
+Run a program with arguments, no shell	シェルを使わず引数付きでプログラムを実行
