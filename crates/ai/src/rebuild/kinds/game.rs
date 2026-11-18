@@ -187,6 +187,7 @@ impl TargetKind for GameKind {
             v.push(Box::new(MechanicsCheck));
             v.push(Box::new(DeepOnly(CreditsCheck)));
             v.push(Box::new(super::accuracy::AccuracyCheck));
+            v.push(Box::new(super::audit::AccuracyAuditCheck));
         }
         // Plays both when the person turned it on (it takes over the screen).
         if matches!(ws.manifest.target, TargetRef::Local { .. }) {

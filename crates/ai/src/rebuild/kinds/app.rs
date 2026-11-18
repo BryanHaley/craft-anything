@@ -71,6 +71,13 @@ impl TargetKind for AppKind {
 
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
         // The sheet is asked for only when Deep mode decompiles a program target.
-        vec![Box::new(BuildCheck), Box::new(RunsCheck), Box::new(ScreenshotCheck), Box::new(DeepOnly(MechanicsCheck)), Box::new(super::accuracy::AccuracyCheck)]
+        vec![
+            Box::new(BuildCheck),
+            Box::new(RunsCheck),
+            Box::new(ScreenshotCheck),
+            Box::new(DeepOnly(MechanicsCheck)),
+            Box::new(super::accuracy::AccuracyCheck),
+            Box::new(super::audit::AccuracyAuditCheck),
+        ]
     }
 }

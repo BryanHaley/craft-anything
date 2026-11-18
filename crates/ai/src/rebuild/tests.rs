@@ -2878,7 +2878,7 @@ fn apps_keep_the_sheet_only_when_deep_mode_decompiles_a_program() {
     let d = tempfile::tempdir().unwrap();
     let prog = Workspace::create(d.path(), "Tool", "Rebuild this app", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
     let ids = AppKind.checks(&prog).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "accuracy"]);
+    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "accuracy", "accuracy-audit"]);
     assert!(brief(&prog, "app", true, false, None, false, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
     assert!(!brief(&prog, "app", false, false, None, false, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
 
@@ -2899,7 +2899,7 @@ fn games_are_asked_for_the_sheet_checks_read() {
     let ids = |ws: &Workspace| GameKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
     assert_eq!(
         ids(&ws),
-        ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "accuracy", "play"],
+        ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "accuracy", "accuracy-audit", "play"],
         "play runs only when the person turned it on"
     );
     let b = brief(&ws, "game", false, false, None, false, None);
@@ -4738,4 +4738,91 @@ fn a_build_with_stack_that_doesnt_fit_is_refused() {
     let request = "Recreate this command-line program in Rust";
     assert!(new_project(&settings, &tool.display().to_string(), request, Place::In(&projects), Some("rust"), false, None).is_err());
     assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 0, "nothing left behind");
+}
+
+/// High accuracy mode's last pass: each mapped function is audited line by line against the
+/// original's routine by the builder's own model, one function to a request. A sure difference
+/// fails the check and is named; a verdict is kept under a hash of the code it judged, so an
+/// unchanged function isn't asked about again; a changed one is, and a reply not in the asked
+/// shape is asked for once more.
+#[test]
+fn the_audit_compares_each_function_with_the_originals_routine() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let (elf, _) = craft_anything_testkit::elf64(craft_anything_testkit::ElfArch::X86_64, true);
+    let original = d.path().join("prog");
+    std::fs::write(&original, &elf).unwrap();
+    let ws = Workspace::create(d.path(), "Prog", "The same program", TargetRef::Local { path: original.clone() }).unwrap();
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("accuracy")).unwrap();
+    std::fs::write(app.join("src/main.rs"), "fn main() {}\n\n// helper\nfn sum_to(n: u64) -> u64 {\n    (1..n).sum()\n}\n").unwrap();
+    std::fs::write(
+        app.join("accuracy/map.json"),
+        r#"{"version": 1, "functions": [{"name": "sum_to", "file": "src/main.rs", "original": "helper"}, {"name": "main", "file": "src/main.rs", "glue": "entry"}]}"#,
+    )
+    .unwrap();
+    let answer = |text: &str| turn(vec![Block::Text { text: text.into() }], StopReason::EndTurn);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([
+            answer(
+                r#"{"matches": false, "differences": [{"rebuild": "(1..n).sum()", "original": "for (i = 1; i <= n; i++)", "problem": "stops before n where the original includes it", "sure": true}, {"rebuild": "u64", "original": "long", "problem": "maybe signed in the original", "sure": false}]}"#,
+            ),
+            answer("It looks fine to me."),
+            answer(r#"{"matches": true, "differences": []}"#),
+        ]),
+        seen: seen.clone(),
+    };
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let slot =
+        crate::agent::ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 1, context_tokens: 0, compact: None };
+    let mut w = w;
+    w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
+    let run = |w: &Worker, round: u32| w.run_checks(&ws, &AuditKind, round).unwrap().remove(0);
+    let first = run(&w, 1);
+    assert!(!first.passed, "{}", first.note);
+    assert!(first.note.contains("sum_to: stops before n where the original includes it"), "{}", first.note);
+    assert!(!first.note.contains("maybe signed"), "an unsure difference is shown in the claim, not failed: {}", first.note);
+    assert!(first.claims[0].detail.contains("maybe: maybe signed"), "{:?}", first.claims);
+    let asked = seen.lock().unwrap()[0][0].text();
+    assert!(asked.contains("fn sum_to(n: u64) -> u64") && asked.contains("The original's routine helper, decompiled"), "{asked}");
+    assert!(!asked.contains("fn main"), "one function at a time");
+    // Unchanged: the kept verdict, no new question (the script's next answer is still unread).
+    let again = run(&w, 2);
+    assert!(!again.passed && seen.lock().unwrap().len() == 1, "{}", again.note);
+    // Changed: asked again; an answer not in the asked shape is asked for once more.
+    std::fs::write(app.join("src/main.rs"), "fn main() {}\n\nfn sum_to(n: u64) -> u64 {\n    (1..=n).sum()\n}\n").unwrap();
+    let fixed = run(&w, 3);
+    assert!(fixed.passed, "{}", fixed.note);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(seen.lock().unwrap()[2][0].text().ends_with("Reply with the JSON object only."));
+    let kept: kinds::audit::AuditRecord = serde_json::from_slice(&std::fs::read(app.join("accuracy/audit.json")).unwrap()).unwrap();
+    assert!(kept.functions["sum_to"].matches);
+}
+
+/// A kind with only the audit, for the test above.
+struct AuditKind;
+
+impl TargetKind for AuditKind {
+    fn id(&self) -> &'static str {
+        "audit"
+    }
+    fn words(&self) -> KindWords {
+        KindWords { button: "Run", icon: "play", ready: "Ready", change_hint: "Ask for a change" }
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        None
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Rust (console)"
+    }
+    fn goal(&self) -> &'static str {
+        "a program"
+    }
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(kinds::audit::AccuracyAuditCheck)]
+    }
 }

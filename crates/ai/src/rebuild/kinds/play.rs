@@ -131,10 +131,13 @@ pub fn incomplete(result: &Value) -> Option<String> {
     Some(why)
 }
 
-/// The builder's own model, which looks at the side-by-side pictures as a player would.
+/// The builder's own model, asked by checks: it looks at the play check's side-by-side pictures as
+/// a player would (when it can see pictures), and audits High accuracy builds line by line.
 pub struct Judge {
     pub slot: ModelSlot,
     pub prices: BTreeMap<String, Price>,
+    /// Whether it can look at pictures: the play check asks it only then.
+    pub sees_pictures: bool,
 }
 
 /// What the judge is told.
@@ -192,15 +195,13 @@ impl Judge {
     /// One turn, no tools: the pictures in `blocks` and the question. Returns the reply's text, its
     /// usage and cost.
     pub fn ask(&mut self, blocks: Vec<Block>, stop: &Stop) -> Result<(String, Usage, Option<f64>), ToolError> {
+        self.ask_with(JUDGE_SYSTEM, blocks, stop)
+    }
+
+    /// One turn, no tools, with `system` as its instructions.
+    pub fn ask_with(&mut self, system: &str, blocks: Vec<Block>, stop: &Stop) -> Result<(String, Usage, Option<f64>), ToolError> {
         let messages = [Msg { role: Speaker::User, blocks }];
-        let req = TurnRequest {
-            system: JUDGE_SYSTEM,
-            messages: &messages,
-            tools: &[],
-            effort: self.slot.effort.unwrap_or_default(),
-            max_tokens: 16_000,
-            reasoning: None,
-        };
+        let req = TurnRequest { system, messages: &messages, tools: &[], effort: self.slot.effort.unwrap_or_default(), max_tokens: 16_000, reasoning: None };
         let r = self.slot.model.turn(&req, &mut |_| {}, stop)?;
         let cost = crate::price::cost(&r.model, &r.usage, &self.prices, self.slot.local);
         let text = r

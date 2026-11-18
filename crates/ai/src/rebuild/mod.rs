@@ -319,9 +319,13 @@ impl RebuildRun {
             .try_session()
             .map(|s| s.settings.build.play_check)
             .unwrap_or_else(|| craft_anything_engine::Settings::load_from(&hub.settings_path()).build.play_check);
-        let judge = (play_check && entry.config.kind != BackendKind::AgentCli && entry.sees_pictures())
+        // High accuracy mode's audit asks it too, pictures or not.
+        let accurate =
+            hub.engine.try_session().map(|s| s.accurate()).unwrap_or_else(|| craft_anything_engine::Settings::load_from(&hub.settings_path()).accurate_mode);
+        let sees_pictures = entry.sees_pictures();
+        let judge = (entry.config.kind != BackendKind::AgentCli && ((play_check && sees_pictures) || accurate))
             .then(|| match hub.build_model(&entry) {
-                Ok(slot) => Some(Mutex::new(kinds::play::Judge { slot, prices: cfg.prices.clone() })),
+                Ok(slot) => Some(Mutex::new(kinds::play::Judge { slot, prices: cfg.prices.clone(), sees_pictures })),
                 Err(e) => {
                     log::warn!("The play check's judge couldn't start: {}", e.message);
                     None

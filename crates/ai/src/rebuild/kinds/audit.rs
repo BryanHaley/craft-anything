@@ -1,0 +1,244 @@
+//! High accuracy mode's last pass: every function the rebuild maps to one of the original's
+//! routines (`app/accuracy/map.json`) is audited line by line against that routine's pseudo-C by
+//! the builder's own model, one function to a request, so a small model sees one pair at a time.
+//! A local model costs nothing but time, and it catches what it got wrong while translating (the
+//! lz4 run's Qwen recalled XXH32's tail step instead of reading it). Verdicts are kept in
+//! `app/accuracy/audit.json` with a hash of the code they judged, so a later round audits only
+//! the functions that changed.
+
+use super::*;
+use craft_anything_engine::accuracy;
+use craft_anything_engine::workspace::Claim;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// The audit's record, next to the other High accuracy files.
+pub const AUDIT: &str = "audit.json";
+/// Differences shown in the check's note, at most.
+const SHOWN: usize = 12;
+
+/// What the auditor is told.
+pub const AUDIT_SYSTEM: &str = "You audit one function of a rebuild against the original program's routine it claims to translate. You get the rebuild's function and the original's decompiled pseudo-C. Go through the rebuild line by line, and for each line find what the original does at that point. Report every difference in behaviour: a constant or a magic number, an operator, a comparison (< against <=), signed against unsigned, an integer's width or overflow, a shift, a mask, the order of steps, a loop's bounds or step, a branch missing, added or inverted, a value read or written in another place, a call missing or added, an error case handled differently. Don't report what doesn't change behaviour: names, formatting, comments, the language's own idioms (a for loop for a while loop, an iterator for an index), or the decompiler's artefacts (casts, temporary variables, goto for a loop). If the rebuild does something the original doesn't, that's a difference; if the original does something the rebuild leaves out, that's one too. Be exact and strict: a difference you aren't sure of is still worth reporting, marked as unsure. Reply with JSON only, no other text: {\"matches\": true or false, \"differences\": [{\"rebuild\": \"the rebuild's line or expression\", \"original\": \"the original's matching pseudo-C, or none\", \"problem\": \"what differs, briefly\", \"sure\": true or false}]}";
+
+/// One function's audit, as kept in audit.json.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Audited {
+    /// The hash of the code and pseudo-C it judged: when either changes, it's audited again.
+    pub hash: String,
+    pub original: String,
+    pub matches: bool,
+    #[serde(default)]
+    pub differences: Vec<Difference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Difference {
+    #[serde(default)]
+    pub rebuild: String,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub problem: String,
+    #[serde(default = "yes")]
+    pub sure: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// audit.json: each audited function by name.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    #[serde(default = "version")]
+    pub version: u32,
+    #[serde(default)]
+    pub functions: BTreeMap<String, Audited>,
+}
+
+fn version() -> u32 {
+    accuracy::ACCURACY_VERSION
+}
+
+/// What the auditor said, when it said it in the asked shape.
+#[derive(Debug, Deserialize)]
+struct Answer {
+    matches: bool,
+    #[serde(default)]
+    differences: Vec<Difference>,
+}
+
+/// The answer in a reply (its outermost JSON object); a "matches" with differences listed isn't a
+/// match.
+pub fn parse_answer(text: &str) -> Option<(bool, Vec<Difference>)> {
+    let a = text.find('{')?;
+    let b = text.rfind('}')?;
+    let answer: Answer = serde_json::from_str(text.get(a..=b)?).ok()?;
+    let real: Vec<Difference> = answer.differences.into_iter().filter(|d| !d.problem.trim().is_empty()).collect();
+    Some((answer.matches && real.is_empty(), real))
+}
+
+/// The hash a verdict is kept under.
+pub fn hash_of(code: &str, pseudo: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(code.as_bytes());
+    h.update([0u8]);
+    h.update(pseudo.as_bytes());
+    hex::encode(h.finalize()).chars().take(16).collect()
+}
+
+/// The question for one function.
+pub fn question(name: &str, file: &str, code: &str, original: &str, pseudo: &str) -> String {
+    format!("The rebuild's function {name} (app/{file}):\n```\n{code}\n```\n\nThe original's routine {original}, decompiled:\n```\n{pseudo}\n```")
+}
+
+pub struct AccuracyAuditCheck;
+
+impl AccuracyAuditCheck {
+    pub const ID: &'static str = "accuracy-audit";
+}
+
+impl Check for AccuracyAuditCheck {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    /// High accuracy mode on a program, once the build has a map, with a model to ask (an API
+    /// builder; a coding agent isn't one the checks can ask).
+    fn applies(&self, cx: &CheckCx) -> bool {
+        matches!(cx.ws.manifest.target, TargetRef::Local { .. })
+            && cx.accurate()
+            && cx.can_ask_builder_model()
+            && cx.ws.app_dir().join(accuracy::DIR).join(accuracy::MAP).is_file()
+    }
+
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let round = cx.round;
+        let app = cx.ws.app_dir();
+        let dir = app.join(accuracy::DIR);
+        let map = accuracy::read::<accuracy::FunctionMap>(&dir.join(accuracy::MAP)).map_err(|e| ToolError::invalid(format!("High accuracy audit: {e}.")))?;
+        let path = dir.join(AUDIT);
+        let mut record: AuditRecord = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut claims = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+        let mut couldnt: Vec<String> = Vec::new();
+        let (mut asked, mut kept) = (0usize, 0usize);
+        // Decompiling reads the original: open it if the study left nothing open.
+        if let Err(e) = cx.open_original() {
+            return Ok(CheckResult::couldnt_check(self.id(), round, format!("the original couldn't be opened to audit against: {}", e.message)));
+        }
+        for m in &map.functions {
+            let Some(original) = m.original.as_deref().map(str::trim).filter(|o| !o.is_empty()) else { continue };
+            let cx_stop = cx.stop();
+            cx_stop.check()?;
+            let code = std::fs::read_to_string(app.join(&m.file)).ok().and_then(|text| accuracy::function_source(&text, &m.name));
+            let Some(code) = code else {
+                couldnt.push(format!("{} isn't in app/{}", m.name, m.file));
+                continue;
+            };
+            let pseudo = match cx
+                .call("native_function_pseudocode", json!({"function": original, "limit": craft_anything_engine::tools::native_function::PSEUDO_MAX_PAGE}))
+            {
+                Ok(out) => out.to_json().pointer("/result/pseudo_code").and_then(Value::as_str).unwrap_or_default().to_string(),
+                Err(e) => {
+                    couldnt.push(format!("{} (the original's {original} couldn't be decompiled: {})", m.name, e.message));
+                    continue;
+                }
+            };
+            let hash = hash_of(&code, &pseudo);
+            let verdict = match record.functions.get(&m.name).filter(|a| a.hash == hash) {
+                Some(done) => {
+                    kept += 1;
+                    done.clone()
+                }
+                None => {
+                    cx.say(&format!("Auditing {} against the original's {original}, line by line…", m.name));
+                    let ask = |extra: &str| {
+                        let text = format!("{}{extra}", question(&m.name, &m.file, &code, original, &pseudo));
+                        cx.ask_builder_model(AUDIT_SYSTEM, vec![crate::model::Block::Text { text }])
+                    };
+                    // A reply not in the asked shape is asked for once more.
+                    let reply = match ask("") {
+                        None => break,
+                        Some(r) => r?,
+                    };
+                    let parsed = match parse_answer(&reply) {
+                        Some(p) => Some(p),
+                        None => match ask("\n\nReply with the JSON object only.") {
+                            None => break,
+                            Some(r) => parse_answer(&r?),
+                        },
+                    };
+                    let Some((matches, differences)) = parsed else {
+                        couldnt.push(format!("{} (the audit's answer wasn't readable)", m.name));
+                        continue;
+                    };
+                    asked += 1;
+                    let a = Audited { hash, original: original.to_string(), matches, differences };
+                    record.functions.insert(m.name.clone(), a.clone());
+                    a
+                }
+            };
+            let sure: Vec<&Difference> = verdict.differences.iter().filter(|d| d.sure).collect();
+            let detail = verdict
+                .differences
+                .iter()
+                .map(|d| {
+                    format!("{}{} (original: {})", if d.sure { "" } else { "maybe: " }, d.problem, if d.original.is_empty() { "none" } else { &d.original })
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            claims.push(Claim::new(format!("{} does what the original's {original} does", m.name), sure.is_empty(), detail));
+            for d in sure {
+                problems.push(format!(
+                    "{}: {} (rebuild: {}; original: {})",
+                    m.name,
+                    d.problem,
+                    d.rebuild,
+                    if d.original.is_empty() { "none" } else { &d.original }
+                ));
+            }
+        }
+        record.version = accuracy::ACCURACY_VERSION;
+        if let Ok(json) = serde_json::to_vec_pretty(&record) {
+            let _ = craft_anything_platform::fs::write_atomic(&path, &json);
+        }
+        let audited = claims.len();
+        if audited == 0 && !couldnt.is_empty() {
+            return Ok(CheckResult::couldnt_check(self.id(), round, format!("no function could be audited: {}.", couldnt.join("; "))));
+        }
+        let passed = problems.is_empty();
+        let mut note = if passed {
+            format!("All {audited} mapped functions do what the original's routines do ({asked} audited now, {kept} unchanged since their last audit).")
+        } else {
+            format!(
+                "The line-by-line audit found {} differences from the original: {}. Fix each to do what the original's pseudo-C does (read it again with native_function_pseudocode); the audit is kept in app/accuracy/audit.json.",
+                problems.len(),
+                problems.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("; ")
+            )
+        };
+        if !couldnt.is_empty() {
+            note.push_str(&format!(" Not audited: {}.", couldnt.join("; ")));
+        }
+        Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, passed, note) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A "matches" that lists differences isn't a match; empty problems don't count; the JSON may
+    /// come with words around it; anything else isn't an answer.
+    #[test]
+    fn answers_are_read_strictly() {
+        let (ok, diffs) =
+            parse_answer(r#"Here: {"matches": true, "differences": [{"rebuild": "a", "original": "b", "problem": "a shift by 3, not 2"}]} done"#).unwrap();
+        assert!(!ok && diffs.len() == 1 && diffs[0].sure, "unsure only when it says so");
+        assert_eq!(parse_answer(r#"{"matches": true, "differences": [{"problem": " "}]}"#).map(|(m, d)| (m, d.len())), Some((true, 0)));
+        assert!(parse_answer("looks right").is_none() && parse_answer(r#"{"differences": []}"#).is_none());
+        assert_ne!(hash_of("a", "b"), hash_of("a", "c"));
+        assert_ne!(hash_of("ab", ""), hash_of("a", "b"), "the code and the pseudo-C are kept apart");
+    }
+}

@@ -263,6 +263,83 @@ pub fn defined_functions(source: &str) -> Vec<String> {
     out
 }
 
+/// The most lines of one function an audit is given.
+pub const MAX_FUNCTION_LINES: usize = 2000;
+
+/// The source of the function `name` in `source`: from the line that defines it (as
+/// [`defined_functions`] finds it) to its closing brace, counted outside strings, characters and
+/// comments; or, for Python, to where the indentation goes back. None when it isn't there.
+pub fn function_source(source: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines.iter().position(|l| {
+        let words: Vec<&str> = l.trim_start().split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
+        words
+            .iter()
+            .position(|w| matches!(*w, "fn" | "func" | "def" | "function"))
+            .and_then(|i| words.get(i + 1))
+            .is_some_and(|w| w.trim_end_matches([':', '{']) == name)
+    })?;
+    let first = lines.get(start)?;
+    // Python: the body is what's indented further than the `def`.
+    if first.trim_start().starts_with("def ") || first.trim_start().starts_with("async def ") {
+        let indent = first.len() - first.trim_start().len();
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, l)| !l.trim().is_empty() && l.len() - l.trim_start().len() <= indent)
+            .map_or(lines.len(), |(i, _)| i);
+        return Some(lines.get(start..end.min(start + MAX_FUNCTION_LINES))?.join("\n"));
+    }
+    // Brace languages: count braces outside strings, characters and comments.
+    let mut depth = 0i64;
+    let mut opened = false;
+    let mut block_comment = false;
+    for (i, line) in lines.iter().enumerate().skip(start).take(MAX_FUNCTION_LINES) {
+        let mut chars = line.chars().peekable();
+        let mut in_str: Option<char> = None;
+        while let Some(c) = chars.next() {
+            if block_comment {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    block_comment = false;
+                }
+                continue;
+            }
+            match (in_str, c) {
+                (Some(_), '\\') => {
+                    chars.next();
+                }
+                (Some(q), c) if c == q => in_str = None,
+                (Some(_), _) => {}
+                // A Rust lifetime ('a) isn't a character: only `'x'` and `'\n'` are skipped.
+                (None, '\'') => {
+                    let rest: String = chars.clone().take(3).collect();
+                    if rest.chars().nth(1) == Some('\'') || rest.starts_with('\\') {
+                        in_str = Some('\'');
+                    }
+                }
+                (None, '"') | (None, '`') => in_str = Some(c),
+                (None, '/') if chars.peek() == Some(&'/') => break,
+                (None, '/') if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    block_comment = true;
+                }
+                (None, '{') => {
+                    depth += 1;
+                    opened = true;
+                }
+                (None, '}') => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            return Some(lines.get(start..=i)?.join("\n"));
+        }
+    }
+    None
+}
+
 /// What doesn't hold between the rebuild's functions (`defined`, name and file), its map and the
 /// routines symbols.md lists: functions with no counterpart and no glue reason, mapped functions
 /// that aren't in the source, and routines nothing translates. Each line names one.
@@ -318,6 +395,21 @@ fn schema<T: JsonSchema>() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An audit reads one function at a time: its whole body, braces in strings, characters and
+    /// comments not counted; a Python function to where its indentation ends.
+    #[test]
+    fn one_functions_source_is_taken_whole() {
+        let rust = "use std::io;\n\nfn helper() -> u8 { 1 }\n\npub fn xxh32(data: &[u8], seed: u32) -> u32 {\n    let s = \"}{\"; // a } in a comment\n    let c = '}';\n    /* { */\n    if seed > 0 {\n        return seed;\n    }\n    data.len() as u32\n}\n\nfn after() {}\n";
+        let f = function_source(rust, "xxh32").unwrap();
+        assert!(f.starts_with("pub fn xxh32(") && f.ends_with("    data.len() as u32\n}"), "{f}");
+        assert_eq!(function_source(rust, "helper").as_deref(), Some("fn helper() -> u8 { 1 }"));
+        assert!(function_source(rust, "missing").is_none());
+        let lifetimes = "fn view<'a>(s: &'a str) -> &'a str {\n    s\n}\nfn next() {}";
+        assert_eq!(function_source(lifetimes, "view").as_deref(), Some("fn view<'a>(s: &'a str) -> &'a str {\n    s\n}"));
+        let py = "def a(x):\n    if x:\n        return 1\n\n    return 2\n\ndef b():\n    pass\n";
+        assert_eq!(function_source(py, "a").as_deref(), Some("def a(x):\n    if x:\n        return 1\n\n    return 2\n"));
+    }
 
     /// Every function the rebuild writes is a translation of one of the original's routines, or
     /// glue with a reason; every routine symbols.md lists is translated. Each gap is named.

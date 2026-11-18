@@ -5,6 +5,7 @@
 
 pub mod accuracy;
 mod app;
+pub mod audit;
 mod game;
 pub mod mechanics;
 pub mod own;
@@ -213,6 +214,21 @@ impl From<&CancelToken> for CheckStop {
 }
 
 impl CheckCx<'_> {
+    /// Open the project's original program as the active target, unless one is open already.
+    pub fn open_original(&self) -> Result<(), ToolError> {
+        let TargetRef::Local { path } = &self.ws.manifest.target else { return Ok(()) };
+        let open = self.worker.engine.session().active().is_ok();
+        if open {
+            return Ok(());
+        }
+        self.call("core_target_open", json!({"path": path})).map(|_| ())
+    }
+
+    /// A line in the feed about what the check is doing now.
+    pub fn say(&self, text: &str) {
+        self.worker.emit(RunEvent::Agent(crate::AgentEvent::Status { text: text.to_string() }));
+    }
+
     /// Run an engine tool (the same ones the builder has).
     pub fn call(&self, tool: &str, params: Value) -> Result<ToolOutput, ToolError> {
         within_limit(self.until, Instant::now())?;
@@ -258,10 +274,26 @@ impl CheckCx<'_> {
     /// its tokens and cost to the project's usage. None when there's no judge: the builder is a
     /// coding agent (which opens the pictures itself) or its model can't see pictures.
     pub fn judge(&self, blocks: Vec<crate::model::Block>) -> Option<Result<String, ToolError>> {
+        let sees = self.worker.judge.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner).sees_pictures;
+        if !sees {
+            return None;
+        }
+        self.ask_builder_model(play::JUDGE_SYSTEM, blocks)
+    }
+
+    /// Whether checks can ask the builder's own model (an API builder; a coding agent can't be).
+    pub fn can_ask_builder_model(&self) -> bool {
+        self.worker.judge.is_some()
+    }
+
+    /// Ask the builder's own model one question (one turn, no tools) with `system` as its
+    /// instructions, adding its tokens and cost to the project's usage. None when there's no such
+    /// model for checks.
+    pub fn ask_builder_model(&self, system: &str, blocks: Vec<crate::model::Block>) -> Option<Result<String, ToolError>> {
         let judge = self.worker.judge.as_ref()?;
         let mut judge = judge.lock().unwrap_or_else(PoisonError::into_inner);
         let stop = crate::model::Stop::for_tool(self.worker.stop.clone());
-        let asked = within_limit(self.until, Instant::now()).and_then(|()| judge.ask(blocks, &stop));
+        let asked = within_limit(self.until, Instant::now()).and_then(|()| judge.ask_with(system, blocks, &stop));
         Some(asked.map(|(text, usage, cost)| {
             if let Some(clock) = &self.worker.usage {
                 let saved = ProjectUsage::update(&clock.root, |u| u.add_turn(usage.input_tokens, usage.output_tokens, cost, false));

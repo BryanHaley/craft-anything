@@ -10,6 +10,9 @@ publish = false
 workspace = true
 
 [dependencies]
+# The High accuracy audit keeps each verdict under a hash of the code it judged.
+sha2 = { workspace = true }
+hex = { workspace = true }
 schemars = { workspace = true }
 # Pictures go to a model that can see as base64 (the engine's version).
 base64 = "0.22"
