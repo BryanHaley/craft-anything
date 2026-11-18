@@ -3182,3 +3182,74 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
     let start = h.get_by_label("Start").rect();
     assert!(start.left() >= 0.0 && start.right() <= content.right(), "Start ({start:?}) stays inside the window ({content:?})");
 }
+
+/// High accuracy is a Settings row beside Deep mode: turning it on also turns on Deep, which it
+/// needs, and turning Deep off (Clean room) leaves it on but not in effect.
+#[test]
+fn high_accuracy_is_turned_on_in_settings_and_brings_deep_mode() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        a.settings.deep_mode = false;
+        a.engine.session().settings.deep_mode = false;
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Engines;
+        a
+    });
+    h.run_steps(3);
+    let row = h.get_by_label("High accuracy").rect();
+    assert!(!h.state().settings.accurate_mode && !h.state().settings.deep_mode);
+    // Its own On, on the same line as its title (the other rows have theirs).
+    let on =
+        h.get_all_by_label("On").min_by(|a, b| (a.rect().center().y - row.center().y).abs().total_cmp(&(b.rect().center().y - row.center().y).abs())).unwrap();
+    assert!((on.rect().center().y - row.center().y).abs() < 80.0, "On sits beside High accuracy: {:?} {row:?}", on.rect());
+    on.click();
+    h.run_steps(3);
+    assert!(h.state().settings.accurate_mode && h.state().settings.deep_mode, "High accuracy brings Deep");
+    assert!(h.state().engine.session().accurate());
+}
+
+/// In Experienced mode a project's side panel lists the tools always offered to its builder; one
+/// added there is saved in craft.json and listed, and Remove takes it off again. In Clean room:
+/// it changes the project's settings, never looks at the original.
+#[test]
+fn a_projects_always_offered_tools_are_added_and_removed_in_its_side_panel() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(&d.path().join("projects"), "SCZ", "The same game", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        assert!(a.engine.session().clean_room());
+        a.workspace = Some(ws);
+        a.state.screen = Screen::Project;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Tools always offered");
+    h.state_mut().state.always_tool_draft = "native_function_emulate".into();
+    h.run_steps(2);
+    let field = h.get_by_label("Tools always offered").rect();
+    let adds: Vec<_> = h.get_all_by_label("Add").map(|n| n.rect()).collect();
+    let add = h.get_all_by_label("Add").filter(|n| n.rect().top() > field.top()).min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
+    let add = add.unwrap_or_else(|| panic!("no Add under the caption {field:?}: {adds:?}"));
+    add.click();
+    let saved = |a: &CraftApp| a.workspace.as_ref().is_some_and(|w| w.manifest.always_tools == ["native_function_emulate"]);
+    assert!(
+        wait(&mut h, saved),
+        "{:?} {} {:?}",
+        h.state().workspace.as_ref().map(|w| &w.manifest.always_tools),
+        std::fs::read_to_string(root.join("craft.json")).unwrap().contains("native_function_emulate"),
+        h.state().state.toasts
+    );
+    assert!(std::fs::read_to_string(root.join("craft.json")).unwrap().contains("native_function_emulate"));
+    h.run_steps(2);
+    h.get_by_label("native_function_emulate");
+    let label = h.get_by_label("native_function_emulate").rect();
+    let remove = h.get_all_by_label("Remove").find(|r| (r.rect().center().y - label.center().y).abs() < 12.0).unwrap();
+    remove.click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.always_tools.is_empty())));
+    // Beginner mode doesn't show it.
+    h.state_mut().set_mode(Mode::Beginner);
+    h.run_steps(3);
+    assert!(h.query_by_label("Tools always offered").is_none());
+}

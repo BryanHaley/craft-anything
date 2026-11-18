@@ -106,7 +106,7 @@ impl Fal {
     }
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
+pub(super) fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent("CraftAnything")
@@ -118,7 +118,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 /// Fetch a generated file (fal answers with its address, or a `data:` URI in sync mode).
-fn download(url: &str) -> Result<Vec<u8>, ToolError> {
+pub(super) fn download(url: &str) -> Result<Vec<u8>, ToolError> {
     if let Some(data) = url.strip_prefix("data:") {
         let b64 =
             data.split_once(";base64,").map(|(_, b)| b).ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "fal.ai sent a file in an unknown form."))?;
@@ -170,7 +170,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, ToolError> {
+pub(super) fn base64_decode(s: &str) -> Result<Vec<u8>, ToolError> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.decode(s.trim()).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("invalid base64: {e}")))
 }

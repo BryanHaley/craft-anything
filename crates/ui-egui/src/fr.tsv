@@ -1472,3 +1472,37 @@ Couldn't change the approvals:	Impossible de modifier les autorisations :
 What the builder may do without asking you, in this project.	Ce que le constructeur peut faire sans vous demander, dans ce projet.
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Par défaut suit le mode automatique : activé, ce qui peut être annulé se fait et le reste est refusé ; désactivé, le constructeur demande.
 Connecting to {name}… {seconds} s	Connexion à {name}… {seconds} s
+Add a picture server	Ajouter un serveur d'images
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Tout service qui parle l'API d'images d'OpenAI : OpenAI lui-même, une passerelle comme LiteLLM ou un serveur sur cet ordinateur.
+name, e.g. My images	nom, par ex. Mes images
+Picture server name	Nom du serveur d'images
+address, e.g. https://api.openai.com/v1	adresse, par ex. https://api.openai.com/v1
+Picture server address	Adresse du serveur d'images
+model, e.g. gpt-image-1	modèle, par ex. gpt-image-1
+Picture model name	Nom du modèle d'images
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Ce que coûte une image là-bas, compté dans le budget de chaque projet (0 pour un serveur sur cet ordinateur).
+Picture server key	Clé du serveur d'images
+The address starts with https:// or http://.	L'adresse commence par https:// ou http://.
+No key	Pas de clé
+Edit a picture	Modifier une image
+Start a game to play	Lancer un jeu à jouer
+Play a game	Jouer à un jeu
+Watch a game	Regarder un jeu
+Stop a game	Arrêter un jeu
+Play the original and the rebuild	Jouer à l'original et à la reconstruction
+Look at a picture or video	Regarder une image ou une vidéo
+Pause a game	Mettre un jeu en pause
+Play to compare	Jouer pour comparer
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Jeux : chaque vérification joue aussi l'original et la version construite de la même façon et les montre côte à côte. Elle prend le contrôle de l'écran et du clavier pendant ce temps.
+Play both	Jouer aux deux
+Tools always offered	Outils toujours proposés
+A tool's id	ID d'un outil
+Change the tools always offered	Modifier les outils toujours proposés
+Tools always offered in a project	Outils toujours proposés dans un projet
+Define a struct	Définir une structure
+Name a local	Nommer une variable locale
+Set the type at an address	Définir le type à une adresse
+Run a routine on an emulated CPU	Exécuter une routine sur un processeur émulé
+Run .NET methods with chosen inputs	Exécuter des méthodes .NET avec des entrées choisies
+High accuracy	Haute précision
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, et une compilation qui prouve qu'elle correspond : elle détermine d'abord les noms, interfaces et routines importantes de l'original, puis teste ses propres routines avec des cas issus de l'original et compare ses interfaces exactement.

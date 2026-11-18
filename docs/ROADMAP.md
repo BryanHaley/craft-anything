@@ -413,6 +413,21 @@ been run live.
       minutes. Read that markup as a call when it names an offered tool; when it names one that
       isn't, say so and name the tools it has, and ask again
       — claimed: youkaicountry, branch bugfix/r5.4-text-tool-calls
+- [x] Keep that markup out of the feed: the reply streams before it's read as calls, so the
+      person saw every recovered call as raw `<tool_call>` text. The builder loop holds back from a
+      line starting `<tool_call>` and shows it only if it turns out to be words. Fenced JSON calls
+      and `Action:` text still stream as they are
+- [ ] Hold back fenced JSON calls and ReAct `Action:` lines the same way
+- [x] A stopped request closes its connection at once: the stop was looked at only when the
+      server sent something, so a request still queued, or one whose model had gone quiet, stayed
+      connected for its whole time limit. On a gateway that runs one request at a time (a live
+      build: "Concurrency limit reached … 1 concurrent flash request"), the tool picker's request,
+      given up after 180 s, held the slot and the builder's next request was refused with 429.
+      The HTTP connection's waits are cut into 200 ms slices that look at the stop (OpenAI-style
+      and Claude backends). Not run against the live gateway
+- [ ] Cap a reply's length for an API backend (`max_answer_tokens`), so a model that repeats
+      itself can't hold a one-request server for an hour
+- [ ] Wait out a 429 that names a concurrency limit and ask again, rather than stopping the step
 - [ ] A local builder spends its rounds on the project file and never writes the app: run 4 had a
       compiling `Cargo.toml` by check 3, its last, with `main.rs` still "Hello, world!". See whether
       more rounds get there, or whether a small model needs the window and the `--screenshot`
@@ -502,6 +517,17 @@ been run live.
 - [ ] `build_files_list` with no path returned `{"entries": []}` for a Godot project whose `app/`
       is full (an SCZ rebuild, after compaction; `core_investigation_show` was empty in the same
       step); explicit paths listed fine. Not reproduced
+- [x] A builder on an API backend whose model can see (`vision = true` in config.toml) is told
+      so and is sent the pictures it reads: `build_file_read` on a PNG, JPEG, GIF or WebP in the
+      project returns the picture (OpenAI-style `image_url` after the tool results; Claude's
+      `image` block); only the latest 4 stay in the conversation. PNG and JPEG go as they are; GIF
+      and WebP are sent as PNG (a LiteLLM server refused WebP: "image data URL must use base64 PNG
+      or JPEG"), and a picture over 3.75 MB is scaled down until it fits; a kept conversation's
+      pictures are converted when it's loaded. A PNG reached the live server; its answer wasn't seen
+- [ ] Offer `vision` in Settings → AI, and find it out (a tiny test picture, or the server's
+      `/props` modalities) rather than leaving it to config.toml; say so when a server refuses a
+      picture (llama.cpp started without `--mmproj`)
+- [ ] Send pictures to a chat or question on an API backend that can see, not only to a builder
 - [ ] Offer `compact_effort` and `pick_effort` in Settings → AI (with `auto_compact` and
       `pick_tools`, which are config-only too), and refuse a level the backend's API doesn't take
 - [ ] When a server refuses `reasoning_effort` for a model (400 naming it), say so and offer
@@ -567,6 +593,7 @@ been run live.
       on a helper thread and the wait checks the job's cancel, so Stop beside "Connecting to…"
       ends it at once (`AiHub::add_server_until`); the request given up on ends by its own limits
       — claimed: FuryNocturn, branch bugfix/r5.4-stop-adding-a-server
+
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
@@ -676,6 +703,11 @@ yet, and the quick start is how every new person begins.
       Confirm on a real invoice whether a 1024×1024 picture bills as 1 or 2 megapixels, then round
       in the table (needs a key)
 - [ ] A live extraction run with Kimi K3.1 Pro (needs the person's OpenRouter key)
+- [ ] Make a picture through OpenAI itself (`gpt-image-1`) and a 3D model from an image API's picture
+      (a self-hosted FLUX server has run; OpenAI and the picture-to-model path haven't)
+- [ ] `assets_image_edit` on macOS and Linux, and ImageMagick 6 (`convert` only), which it doesn't find
+- [ ] Image APIs only make pictures: 3D models still need a fal.ai key. A builder with only an image
+      API is offered both tools; offer only the picture tool then
 
 **A second computer or another system:**
 - [ ] A live run of a project copied between two real computers with Claude Code (#451, #452); done
@@ -1083,7 +1115,25 @@ Owner: maintainers · Status: in progress
 - [ ] Run `apple_calls_observe` on a Mac against a small program with `lldb` (the #251 probe):
       the hit for `alpha` is recorded, and a program lldb can't debug says so
 - [ ] Window capture tried on macOS and Linux (only Windows so far); games behind a launcher
-- [ ] Short scripted input sessions (enigo) to record screens of the original
+- [x] Short scripted input sessions to play the original and the rebuild, record their screens and
+      compare them side by side (`runtime_game_*`, `runtime_games_compare`; Windows input), and
+      `core_media_view` for pictures, folders and videos (FFmpeg)
+- [ ] Game input on macOS and Linux (the tools start, watch and stop there; keys and clicks don't)
+- [x] Run the comparison in the game check (`[build] play_check`, off by default: it takes over
+      the screen)
+- [x] The play check fails an incomplete comparison and asks the builder's model to judge the
+      pictures against the picture bar (SCZ was called ready with 3 of 12 checkpoints compared)
+- [ ] Judge the play check's pictures for coding-agent builders too (they only get the paths)
+- [ ] Notice a game's own error box (a `#32770` window of its process) and report its text: SCZ
+      sat frozen behind a hidden VB run-time error and every picture looked like a still screen
+- [ ] Size the original's window to its own resolution: SCZ's form fills a 16:9 screen, so its
+      pictures are stretched (the judge is told to ignore it)
+- [x] Keys reach DirectInput games: SCZ was played from its menus into gameplay (in a window)
+- [x] Pause a game and play it in steps (`runtime_game_pause`, `then_pause`)
+- [ ] Size a game's window without restarting it: resizing SCZ's from outside lost its
+      DirectDraw surfaces and crashed it
+- [ ] `native_name_xrefs_list` found 1 of dx7vb.dll's 6 calls to GetSystemDirectoryA (all
+      `call dword ptr [__imp_…]`); find why the others were missed
 
 ### R2.5 Behaviour checks for non-web builds
 Owner: open · Status: in progress

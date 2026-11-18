@@ -87,6 +87,8 @@ const MAX_PAGE: usize = 200;
 const SCHEMA_HITS: usize = 5;
 /// The most of a query read, in characters.
 const MAX_QUERY_CHARS: usize = 500;
+/// The most of a tool's summary a search result shows.
+const LINE_CHARS: usize = 120;
 
 /// One tool as [`search`] sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +103,8 @@ pub fn search_description() -> String {
     format!(
         "Search every tool you may use, including the many not in your list this step (your list holds only those picked for it). \
          Give words for what you need (\"extract pak archive\", \"page screenshot\") or a tool id; an empty query lists them all, \
-         a page at a time. The best matches come with their input schema: run one with {CALL_TOOL}."
+         a page at a time. Results are ids with one line each: search for a tool's exact id (or set schema: true) to get its input \
+         schema, then run it with {CALL_TOOL}."
     )
 }
 
@@ -110,10 +113,20 @@ pub fn search_schema() -> Value {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Words for what you need, or a tool id. Empty lists every tool."},
+            "schema": {"type": "boolean", "description": "Include the input schema of the best few matches (a search for an exact id always does)."},
             "offset": {"type": "integer", "minimum": 0, "description": "Skip this many results (for the next page)."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE, "description": "Results per page (40 unless set)."}
         }
     })
+}
+
+/// The first line of a summary, at most [`LINE_CHARS`] characters, for a compact result.
+fn one_line(summary: &str) -> String {
+    let line = summary.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(LINE_CHARS) {
+        Some((i, _)) => format!("{}…", line.get(..i).unwrap_or(line)),
+        None => line.to_string(),
+    }
 }
 
 pub fn call_description() -> String {
@@ -138,6 +151,47 @@ fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).map(str::to_lowercase).collect()
 }
 
+/// How people ask for the tools they reach for most when reading a program, as phrases a query
+/// contains: these tools existed, and a builder wrote scripts for them because a search by their
+/// names didn't find them.
+const ASKED_AS: &[(&str, &[&str])] = &[
+    ("native_function_callers_list", &["who calls", "callers of", "calls to this", "called from"]),
+    ("native_xrefs_list", &["references to", "who uses", "who reads", "who writes", "writes to", "reads from", "uses of", "xrefs"]),
+    ("native_function_find", &["function containing", "which function", "function at an address", "inside which function"]),
+    ("native_function_pseudocode", &["decompile", "pseudo-c", "pseudocode", "c code"]),
+    ("native_function_disassemble", &["disassemble", "assembly", "instructions of"]),
+    ("native_strings_find", &["find a string", "find strings", "where is the string", "text in the program"]),
+    ("native_bytes_find", &["find bytes", "byte pattern", "search the bytes"]),
+    ("native_data_show", &["read a value", "constant at", "float at", "data at"]),
+];
+
+/// The bonus a phrase from [`ASKED_AS`] adds: more than any word match.
+const ASKED_AS_SCORE: usize = 50;
+
+/// Words that say nothing about which tool is meant ("who calls this").
+const FILLER: [&str; 22] =
+    ["a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "this", "that", "it", "its", "is", "are", "what", "which", "who", "me", "my", "and"];
+
+/// The searched words, without filler.
+fn wanted_words(text: &str) -> Vec<String> {
+    words(text).into_iter().filter(|w| !FILLER.contains(&w.as_str())).collect()
+}
+
+/// A word's stem for matching: "calls" and "callers" share "call", "references" and "refs" share "ref".
+fn stem(w: &str) -> &str {
+    let w = w.strip_suffix("ences").or_else(|| w.strip_suffix("ers")).or_else(|| w.strip_suffix("es")).or_else(|| w.strip_suffix('s')).unwrap_or(w);
+    if w.chars().count() >= 3 { w } else { w.get(..w.len().min(3)).unwrap_or(w) }
+}
+
+/// One of `words` has the stem of `w` (or is a short form of it: "ref" for "reference").
+fn has_stem(words: &[String], w: &str) -> bool {
+    let s = stem(w);
+    words.iter().any(|x| {
+        let t = stem(x);
+        t == s || (t.len() >= 3 && s.starts_with(t)) || (s.len() >= 4 && t.starts_with(s))
+    })
+}
+
 /// [`SEARCH_TOOL`]'s answer: the tools matching `input.query` (all of them when it's empty), best
 /// first, a page at a time, each saying whether this step's list offers it (`offered`).
 pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) -> Value {
@@ -149,7 +203,7 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
         entries.iter().collect()
     } else {
         let id_like = query.to_lowercase().replace([' ', '-'], "_");
-        let wanted = words(&query);
+        let wanted = wanted_words(&query);
         let mut scored: Vec<(usize, usize, &ToolEntry)> = entries
             .iter()
             .enumerate()
@@ -164,13 +218,17 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
                 } else if id.contains(&id_like) {
                     score = score.saturating_add(20);
                 }
+                let asked = query.to_lowercase();
+                if ASKED_AS.iter().any(|(id, phrases)| *id == e.id && phrases.iter().any(|ph| asked.contains(ph))) {
+                    score = score.saturating_add(ASKED_AS_SCORE);
+                }
                 for w in &wanted {
                     if id_words.contains(w) {
                         score = score.saturating_add(3);
-                    } else if id.contains(w.as_str()) {
+                    } else if id.contains(w.as_str()) || has_stem(&id_words, w) {
                         score = score.saturating_add(2);
                     }
-                    if summary_words.contains(w) {
+                    if summary_words.contains(w) || has_stem(&summary_words, w) {
                         score = score.saturating_add(1);
                     }
                     if toolset_words.contains(w) {
@@ -185,17 +243,18 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
         scored.into_iter().map(|(_, _, e)| e).collect()
     };
     let total = matches.len();
+    // Schemas only when asked: for an exact id, or with `schema: true` for the best few matches.
+    let asked = input.get("schema").and_then(Value::as_bool).unwrap_or(false);
+    let exact = query.to_lowercase().replace([' ', '-'], "_");
     let tools: Vec<Value> = matches
         .iter()
         .enumerate()
         .skip(offset)
         .take(limit)
         .map(|(rank, e)| {
-            let mut v = json!({"id": e.id, "summary": e.summary, "toolset": e.toolset, "offered": offered.contains(&e.id)});
-            if !query.is_empty()
-                && rank < SCHEMA_HITS
-                && let Some(o) = v.as_object_mut()
-            {
+            let mut v = json!({"id": e.id, "summary": one_line(&e.summary), "toolset": e.toolset, "offered": offered.contains(&e.id)});
+            let wanted = e.id.to_lowercase() == exact || (asked && !query.is_empty() && rank < SCHEMA_HITS);
+            if wanted && let Some(o) = v.as_object_mut() {
                 o.insert("input_schema".into(), e.schema.clone());
             }
             v
@@ -209,10 +268,8 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
         }
         let note = if total == 0 {
             format!("No tool matches {query:?}. Try other words, or an empty query to list them all.")
-        } else if query.is_empty() {
-            format!("Search with words to get input schemas; run a tool with {CALL_TOOL}.")
         } else {
-            format!("Run one with {CALL_TOOL} {{\"tool\": <id>, \"arguments\": {{…}}}}; search for an id to see its input schema.")
+            format!("Search for a tool's exact id to see its input schema, then run it with {CALL_TOOL} {{\"tool\": <id>, \"arguments\": {{…}}}}.")
         };
         o.insert("note".into(), json!(note));
     }
@@ -293,11 +350,19 @@ mod tests {
         let found = search(&entries(), &offered, &json!({"query": "extract pak archive"}));
         assert_eq!(ids(&found), ["game_pak_extract", "game_pak_list"]);
         assert_eq!(found["tools"][0]["offered"], false);
-        assert_eq!(found["tools"][0]["input_schema"], json!({"type": "object", "properties": {"game_pak_extract": {}}}));
-        // An id finds that tool first, and says whether it's already offered.
+        assert!(found["tools"][0].get("input_schema").is_none(), "words give ids and one line each");
+        let asked = search(&entries(), &offered, &json!({"query": "extract pak archive", "schema": true}));
+        assert_eq!(asked["tools"][0]["input_schema"], json!({"type": "object", "properties": {"game_pak_extract": {}}}));
+        // An id finds that tool first with its input schema, and says whether it's already offered.
         let by_id = search(&entries(), &offered, &json!({"query": "build_file_write"}));
         assert_eq!(ids(&by_id)[0], "build_file_write");
         assert_eq!(by_id["tools"][0]["offered"], true);
+        assert!(by_id["tools"][0].get("input_schema").is_some());
+        assert!(by_id["tools"].as_array().unwrap().iter().skip(1).all(|t| t.get("input_schema").is_none()));
+        // A long summary is cut to one short line.
+        let long = vec![entry("x_tool", &format!("{}\nsecond line", "word ".repeat(60)), "x")];
+        let line = search(&long, &offered, &json!({"query": "word"}))["tools"][0]["summary"].as_str().unwrap().to_string();
+        assert!(line.chars().count() <= LINE_CHARS + 1 && !line.contains("second"), "{line}");
         let none = search(&entries(), &offered, &json!({"query": "zzz"}));
         assert_eq!(none["total"], 0);
         assert!(none["note"].as_str().unwrap().contains("empty query"));
@@ -326,6 +391,33 @@ mod tests {
         assert!(unwrap_call(&json!({"tool": CALL_TOOL})).is_err(), "no calls through itself");
         assert!(unwrap_call(&json!({"tool": "x", "arguments": "{broken"})).is_err());
         assert!(unwrap_call(&json!({"tool": "x", "arguments": [1]})).is_err());
+    }
+
+    /// A builder wrote scripts for callers, references and "which function is this in" because a
+    /// search didn't find those tools. Asked the way people ask, each comes first; filler and word
+    /// forms ("calls" for "callers") don't keep a tool from matching.
+    #[test]
+    fn tools_are_found_the_way_people_ask_for_them() {
+        let all = crate::tools::all();
+        let entries: Vec<ToolEntry> = all
+            .iter()
+            .map(|s| ToolEntry { id: s.id.into(), summary: format!("{}. {}", s.title, s.summary), toolset: s.toolset.id().into(), schema: Value::Null })
+            .collect();
+        for (id, _) in ASKED_AS {
+            assert!(all.iter().any(|s| s.id == *id), "{id} in ASKED_AS is a real tool");
+        }
+        for (query, first) in [
+            ("who calls this", "native_function_callers_list"),
+            ("references to an address", "native_xrefs_list"),
+            ("who writes this global", "native_xrefs_list"),
+            ("function containing an address", "native_function_find"),
+            ("decompile a function", "native_function_pseudocode"),
+        ] {
+            let found = search(&entries, &BTreeSet::new(), &json!({"query": query}));
+            assert_eq!(ids(&found)[0], first, "{query}: {:?}", &ids(&found)[..3.min(ids(&found).len())]);
+        }
+        assert!(has_stem(&words("native function callers list"), "calls"));
+        assert!(wanted_words("who calls this").iter().all(|w| w == "calls"));
     }
 
     #[test]

@@ -1,0 +1,548 @@
+//! Run one routine of a program on an emulated CPU, from inputs to outputs, without running the
+//! program: its memory is mapped as the loader would map it, a stack is made, the routine is
+//! called with the arguments in the CPU's calling convention, and it runs until it returns (or a
+//! limit). Calls into imported libraries stop it, or return what the caller says they return. For
+//! high accuracy mode's routine cases: the original's own output for each input.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, RegisterARM, RegisterARM64, RegisterX86, Unicorn};
+
+/// Which CPU and calling convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cpu {
+    /// 32-bit x86, arguments on the stack (cdecl and stdcall alike: the stack is ours).
+    X86,
+    /// 64-bit x86, Windows: rcx, rdx, r8, r9, then the stack after 32 bytes of shadow space.
+    X64Windows,
+    /// 64-bit x86, System V: rdi, rsi, rdx, rcx, r8, r9, then the stack.
+    X64SysV,
+    /// 32-bit ARM: r0-r3, then the stack; returns to lr.
+    Arm,
+    /// 64-bit ARM: x0-x7, then the stack; returns to x30.
+    Arm64,
+}
+
+/// Part of the program's memory: `bytes` at `addr`, then zeros up to `size`.
+#[derive(Debug, Clone)]
+pub struct Region {
+    pub addr: u64,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// What an import returns when the routine calls it, and how many bytes of arguments it takes off
+/// the stack (stdcall).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub ret: u64,
+    pub pops: u32,
+}
+
+/// One call.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub cpu: Cpu,
+    pub regions: Vec<Region>,
+    pub entry: u64,
+    pub args: Vec<u64>,
+    /// Registers set before the call, by name (`eax`, `ecx`, `x9`…).
+    pub registers: Vec<(String, u64)>,
+    /// Memory set before the call (a global the routine reads).
+    pub memory: Vec<(u64, Vec<u8>)>,
+    /// The program's import slots (pointers the loader fills) and the names they import.
+    pub imports: Vec<(u64, String)>,
+    /// What an import returns, by name; one not listed stops the run where it's called.
+    pub answers: BTreeMap<String, Answer>,
+    pub max_steps: usize,
+    pub timeout: Duration,
+    /// Memory read back after the run.
+    pub watch: Vec<(u64, usize)>,
+}
+
+/// How a run ended and what it left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// It returned to its caller.
+    pub returned: bool,
+    /// Why it stopped, in words, when it didn't return.
+    pub stop: Option<String>,
+    /// The return register (eax, rax, r0, x0).
+    pub return_value: u64,
+    /// x86's x87 top of stack, where a routine returns a float.
+    pub st0: Option<f64>,
+    /// Writes to memory outside the stack, in order: (address, bytes); at most [`MAX_WRITES`].
+    pub writes: Vec<(u64, Vec<u8>)>,
+    /// The `watch` memory after the run.
+    pub watched: Vec<(u64, Vec<u8>)>,
+    /// Imports it called that were answered, in order.
+    pub imports_called: Vec<String>,
+}
+
+/// The most writes kept.
+pub const MAX_WRITES: usize = 512;
+const PAGE: u64 = 0x1000;
+/// Where the stack goes, and the page the routine returns to and imports lead to.
+const STACK_TOP: u64 = 0x7ff0_0000;
+const STACK_SIZE: u64 = 0x10_0000;
+const STUBS: u64 = 0x7ffe_0000;
+const STUBS_SIZE: u64 = 0x1_0000;
+/// The return address the call is made with: reaching it is returning.
+const RETURNED: u64 = STUBS;
+
+/// What the hooks keep while it runs.
+#[derive(Default)]
+struct Run {
+    returned: bool,
+    stop: Option<String>,
+    writes: Vec<(u64, Vec<u8>)>,
+    imports_called: Vec<String>,
+}
+
+fn arch_mode(cpu: Cpu) -> (Arch, Mode) {
+    match cpu {
+        Cpu::X86 => (Arch::X86, Mode::MODE_32),
+        Cpu::X64Windows | Cpu::X64SysV => (Arch::X86, Mode::MODE_64),
+        Cpu::Arm => (Arch::ARM, Mode::ARM),
+        Cpu::Arm64 => (Arch::ARM64, Mode::LITTLE_ENDIAN),
+    }
+}
+
+fn err(what: &str, e: unicorn_engine::uc_error) -> String {
+    format!("{what}: {e:?}")
+}
+
+/// The pages covering `[addr, addr + size)`.
+fn pages(addr: u64, size: u64) -> (u64, u64) {
+    let start = addr & !(PAGE - 1);
+    let end = addr.saturating_add(size.max(1)).saturating_add(PAGE - 1) & !(PAGE - 1);
+    (start, end)
+}
+
+/// Map every region (merging the pages they share), the stack and the stub page.
+fn map(uc: &mut Unicorn<'_, Run>, regions: &[Region]) -> Result<(), String> {
+    let mut spans: Vec<(u64, u64)> = regions.iter().map(|r| pages(r.addr, r.size.max(r.bytes.len() as u64))).collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in spans {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    for (s, e) in &merged {
+        if *s < STUBS + STUBS_SIZE && *e > STACK_TOP - STACK_SIZE {
+            return Err("the program overlaps the emulator's stack".into());
+        }
+        uc.mem_map(*s, e - s, Prot::ALL).map_err(|e| err("mapping the program", e))?;
+    }
+    for r in regions {
+        uc.mem_write(r.addr, &r.bytes).map_err(|e| err("loading the program", e))?;
+    }
+    uc.mem_map(STACK_TOP - STACK_SIZE, STACK_SIZE, Prot::ALL).map_err(|e| err("mapping the stack", e))?;
+    uc.mem_map(STUBS, STUBS_SIZE, Prot::ALL).map_err(|e| err("mapping the stubs", e))?;
+    uc.mem_write(POP_RET, &[0xdd, 0xd8, 0xc3]).map_err(|e| err("writing the stubs", e))
+}
+
+fn x86_reg(name: &str) -> Option<RegisterX86> {
+    use RegisterX86::*;
+    Some(match name {
+        "eax" => EAX,
+        "ebx" => EBX,
+        "ecx" => ECX,
+        "edx" => EDX,
+        "esi" => ESI,
+        "edi" => EDI,
+        "ebp" => EBP,
+        "rax" => RAX,
+        "rbx" => RBX,
+        "rcx" => RCX,
+        "rdx" => RDX,
+        "rsi" => RSI,
+        "rdi" => RDI,
+        "rbp" => RBP,
+        "r8" => R8,
+        "r9" => R9,
+        "r10" => R10,
+        "r11" => R11,
+        "r12" => R12,
+        "r13" => R13,
+        "r14" => R14,
+        "r15" => R15,
+        _ => return None,
+    })
+}
+
+fn arm_reg(name: &str) -> Option<RegisterARM> {
+    use RegisterARM::*;
+    Some(match name {
+        "r0" => R0,
+        "r1" => R1,
+        "r2" => R2,
+        "r3" => R3,
+        "r4" => R4,
+        "r5" => R5,
+        "r6" => R6,
+        "r7" => R7,
+        "r8" => R8,
+        "r9" => R9,
+        "r10" => R10,
+        "r11" => R11,
+        "r12" => R12,
+        _ => return None,
+    })
+}
+
+const ARM64_X: [RegisterARM64; 31] = {
+    use RegisterARM64::*;
+    [X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30]
+};
+
+fn arm64_reg(name: &str) -> Option<RegisterARM64> {
+    let n: usize = name.strip_prefix('x')?.parse().ok()?;
+    ARM64_X.get(n).copied()
+}
+
+fn set_reg(uc: &mut Unicorn<'_, Run>, cpu: Cpu, name: &str, value: u64) -> Result<(), String> {
+    let n = name.trim().to_ascii_lowercase();
+    let r = match cpu {
+        Cpu::X86 | Cpu::X64Windows | Cpu::X64SysV => x86_reg(&n).map(|r| uc.reg_write(r, value)),
+        Cpu::Arm => arm_reg(&n).map(|r| uc.reg_write(r, value)),
+        Cpu::Arm64 => arm64_reg(&n).map(|r| uc.reg_write(r, value)),
+    };
+    match r {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(err(&format!("setting {n}"), e)),
+        None => Err(format!("{n} isn't a register this emulator sets for this CPU")),
+    }
+}
+
+/// Make the call: arguments in registers and on the stack, the return address, the stack pointer.
+fn set_up_call(uc: &mut Unicorn<'_, Run>, call: &Call) -> Result<(), String> {
+    let wide = !matches!(call.cpu, Cpu::X86 | Cpu::Arm);
+    let word = if wide { 8u64 } else { 4 };
+    let put = |uc: &mut Unicorn<'_, Run>, at: u64, v: u64| -> Result<(), String> {
+        let bytes = if wide { v.to_le_bytes().to_vec() } else { (v as u32).to_le_bytes().to_vec() };
+        uc.mem_write(at, &bytes).map_err(|e| err("writing the stack", e))
+    };
+    let in_regs: &[&str] = match call.cpu {
+        Cpu::X86 => &[],
+        Cpu::X64Windows => &["rcx", "rdx", "r8", "r9"],
+        Cpu::X64SysV => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        Cpu::Arm => &["r0", "r1", "r2", "r3"],
+        Cpu::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+    };
+    for (name, v) in in_regs.iter().zip(call.args.iter()) {
+        set_reg(uc, call.cpu, name, *v)?;
+    }
+    let on_stack: Vec<u64> = call.args.iter().skip(in_regs.len()).copied().collect();
+    let mut sp = STACK_TOP - 0x1000;
+    // Stack arguments from the last; Windows x64 keeps 32 bytes of shadow space below them.
+    let shadow = if call.cpu == Cpu::X64Windows { 32 } else { 0 };
+    sp -= (on_stack.len() as u64) * word;
+    sp &= !0xf;
+    for (i, v) in on_stack.iter().enumerate() {
+        put(uc, sp + shadow + (i as u64) * word, *v)?;
+    }
+    match call.cpu {
+        Cpu::X86 | Cpu::X64Windows | Cpu::X64SysV => {
+            sp -= word;
+            put(uc, sp, RETURNED)?;
+            let r = if wide { RegisterX86::RSP } else { RegisterX86::ESP };
+            uc.reg_write(r, sp).map_err(|e| err("setting the stack pointer", e))?;
+        }
+        Cpu::Arm => {
+            uc.reg_write(RegisterARM::SP, sp).map_err(|e| err("setting sp", e))?;
+            uc.reg_write(RegisterARM::LR, RETURNED).map_err(|e| err("setting lr", e))?;
+        }
+        Cpu::Arm64 => {
+            uc.reg_write(RegisterARM64::SP, sp).map_err(|e| err("setting sp", e))?;
+            uc.reg_write(RegisterARM64::X30, RETURNED).map_err(|e| err("setting x30", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Return to the caller from an answered import: the return register, then the return address.
+fn return_from_import(uc: &mut Unicorn<'_, Run>, cpu: Cpu, answer: Answer) -> Result<(), unicorn_engine::uc_error> {
+    match cpu {
+        Cpu::X86 | Cpu::X64Windows | Cpu::X64SysV => {
+            let wide = cpu != Cpu::X86;
+            let (spr, ret, word) = if wide { (RegisterX86::RSP, RegisterX86::RAX, 8u64) } else { (RegisterX86::ESP, RegisterX86::EAX, 4) };
+            let sp = uc.reg_read(spr)?;
+            let mut back = [0u8; 8];
+            uc.mem_read(sp, back.get_mut(..word as usize).unwrap_or(&mut []))?;
+            let to = if wide { u64::from_le_bytes(back) } else { u64::from(u32::from_le_bytes([back[0], back[1], back[2], back[3]])) };
+            uc.reg_write(ret, answer.ret)?;
+            uc.reg_write(spr, sp + word + u64::from(answer.pops))?;
+            uc.set_pc(to)
+        }
+        Cpu::Arm => {
+            uc.reg_write(RegisterARM::R0, answer.ret)?;
+            let lr = uc.reg_read(RegisterARM::LR)?;
+            uc.set_pc(lr)
+        }
+        Cpu::Arm64 => {
+            uc.reg_write(RegisterARM64::X0, answer.ret)?;
+            let lr = uc.reg_read(RegisterARM64::X30)?;
+            uc.set_pc(lr)
+        }
+    }
+}
+
+/// Where an answered x87 maths import with two operands returns through: `fstp st(0); ret`, which
+/// drops its second operand as the C runtime does.
+const POP_RET: u64 = STUBS + STUBS_SIZE - 16;
+
+/// One of [`x87_math`]'s operations: (st1, st0) or (st0, unused) to the result.
+type MathFn = fn(f64, f64) -> f64;
+
+/// x87 maths the C runtime does on the FPU stack (msvcrt's `_CIsin`, `_CIpow`…): computed here,
+/// as the run can't call the DLL. Operands: 1 (st0) or 2 (st1, st0), the result in st0.
+fn x87_math(name: &str) -> Option<(u8, MathFn)> {
+    Some(match name.strip_prefix("_CI")? {
+        "sin" => (1, |x, _| x.sin()),
+        "cos" => (1, |x, _| x.cos()),
+        "tan" => (1, |x, _| x.tan()),
+        "asin" => (1, |x, _| x.asin()),
+        "acos" => (1, |x, _| x.acos()),
+        "atan" => (1, |x, _| x.atan()),
+        "sqrt" => (1, |x, _| x.sqrt()),
+        "exp" => (1, |x, _| x.exp()),
+        "log" => (1, |x, _| x.ln()),
+        "log10" => (1, |x, _| x.log10()),
+        "sinh" => (1, |x, _| x.sinh()),
+        "cosh" => (1, |x, _| x.cosh()),
+        "tanh" => (1, |x, _| x.tanh()),
+        "atan2" => (2, |y, x| y.atan2(x)),
+        "pow" => (2, |x, y| x.powf(y)),
+        "fmod" => (2, |x, y| x % y),
+        _ => return None,
+    })
+}
+
+/// Do an x87 maths import (see [`x87_math`]) and return from it.
+fn do_x87_math(uc: &mut Unicorn<'_, Run>, operands: u8, f: MathFn) -> Result<(), unicorn_engine::uc_error> {
+    let st0 = extended_to_f64(&uc.reg_read_long(RegisterX86::ST0)?).unwrap_or(f64::NAN);
+    if operands == 1 {
+        uc.reg_write_long(RegisterX86::ST0, &f64_to_extended(f(st0, 0.0)))?;
+        let eax = uc.reg_read(RegisterX86::EAX)?;
+        return return_from_import(uc, Cpu::X86, Answer { ret: eax, pops: 0 });
+    }
+    let st1 = extended_to_f64(&uc.reg_read_long(RegisterX86::ST1)?).unwrap_or(f64::NAN);
+    uc.reg_write_long(RegisterX86::ST1, &f64_to_extended(f(st1, st0)))?;
+    uc.set_pc(POP_RET)
+}
+
+/// An f64 as x87's 80-bit extended float.
+pub fn f64_to_extended(v: f64) -> [u8; 10] {
+    let bits = v.to_bits();
+    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (e, m): (i32, u64) = if exp == 0 && frac == 0 {
+        (0, 0)
+    } else if exp == 0x7ff {
+        (0x7fff, (1u64 << 63) | (frac << 11))
+    } else if exp == 0 {
+        // A subnormal f64 is a normal extended float.
+        let lz = frac.leading_zeros();
+        (63 - 1074 - lz as i32 + 16383, frac << lz)
+    } else {
+        (exp - 1023 + 16383, (1u64 << 63) | (frac << 11))
+    };
+    let mut out = [0u8; 10];
+    let (lo, hi) = out.split_at_mut(8);
+    lo.copy_from_slice(&m.to_le_bytes());
+    hi.copy_from_slice(&(sign | (e as u16 & 0x7fff)).to_le_bytes());
+    out
+}
+
+/// x87's 80-bit extended float as an f64.
+pub fn extended_to_f64(b: &[u8]) -> Option<f64> {
+    let m = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
+    let se = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?);
+    let sign = if se & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = i32::from(se & 0x7fff);
+    if e == 0 && m == 0 {
+        return Some(0.0 * sign);
+    }
+    if e == 0x7fff {
+        return Some(if m << 1 == 0 { sign * f64::INFINITY } else { f64::NAN });
+    }
+    Some(sign * (m as f64 / 9_223_372_036_854_775_808.0) * 2f64.powi(e - 16383))
+}
+
+/// Run `call`. `Err` when it can't be set up; a run that stops early is an [`Outcome`] saying why.
+pub fn run(call: &Call) -> Result<Outcome, String> {
+    let (arch, mode) = arch_mode(call.cpu);
+    let mut uc = Unicorn::new_with_data(arch, mode, Run::default()).map_err(|e| err("starting the emulator", e))?;
+    map(&mut uc, &call.regions)?;
+    // Each import slot points at a stub of its own; reaching one is calling that import.
+    let wide = !matches!(call.cpu, Cpu::X86 | Cpu::Arm);
+    let mut stub_names: BTreeMap<u64, String> = BTreeMap::new();
+    for (i, (slot, name)) in call.imports.iter().enumerate().take(((STUBS_SIZE / 16) - 2) as usize) {
+        let stub = STUBS + 16 * (i as u64 + 1);
+        let bytes = if wide { stub.to_le_bytes().to_vec() } else { (stub as u32).to_le_bytes().to_vec() };
+        if uc.mem_write(*slot, &bytes).is_ok() {
+            stub_names.insert(stub, name.clone());
+        }
+    }
+    for (at, bytes) in &call.memory {
+        uc.mem_write(*at, bytes).map_err(|e| err(&format!("setting memory at {at:#x}"), e))?;
+    }
+    for (name, v) in &call.registers {
+        set_reg(&mut uc, call.cpu, name, *v)?;
+    }
+    set_up_call(&mut uc, call)?;
+    let cpu = call.cpu;
+    let answers = call.answers.clone();
+    uc.add_code_hook(STUBS, STUBS + STUBS_SIZE - 1, move |uc, pc, _| {
+        if pc == RETURNED {
+            uc.get_data_mut().returned = true;
+            let _ = uc.emu_stop();
+            return;
+        }
+        if (POP_RET..POP_RET + 16).contains(&pc) {
+            return;
+        }
+        let name = stub_names.get(&pc).cloned().unwrap_or_else(|| format!("{pc:#x}"));
+        let math = if cpu == Cpu::X86 && !answers.contains_key(&name) { x87_math(&name) } else { None };
+        match answers.get(&name) {
+            Some(a) if return_from_import(uc, cpu, *a).is_ok() => uc.get_data_mut().imports_called.push(name),
+            None if math.is_some_and(|(n, f)| do_x87_math(uc, n, f).is_ok()) => uc.get_data_mut().imports_called.push(name),
+            _ => {
+                uc.get_data_mut().stop = Some(format!("it called {name}, an import with no answer given (give one in imports)"));
+                let _ = uc.emu_stop();
+            }
+        }
+    })
+    .map_err(|e| err("hooking the stubs", e))?;
+    let stack = (STACK_TOP - STACK_SIZE, STACK_TOP);
+    uc.add_mem_hook(HookType::MEM_WRITE, 0, u64::MAX, move |uc, kind, addr, size, value| {
+        if kind == MemType::WRITE && !(stack.0..stack.1).contains(&addr) && uc.get_data().writes.len() < MAX_WRITES {
+            let bytes = value.to_le_bytes().get(..size.min(8)).map(<[u8]>::to_vec).unwrap_or_default();
+            uc.get_data_mut().writes.push((addr, bytes));
+        }
+        true
+    })
+    .map_err(|e| err("hooking writes", e))?;
+    let started = uc.emu_start(call.entry, 0, u64::try_from(call.timeout.as_micros()).unwrap_or(u64::MAX), call.max_steps);
+    let pc = uc.pc_read().unwrap_or(0);
+    let returned = uc.get_data().returned;
+    let stop = match (&started, returned) {
+        (_, true) => None,
+        (Err(e), false) => Some(uc.get_data().stop.clone().unwrap_or_else(|| format!("the CPU stopped at {pc:#x}: {e:?}"))),
+        (Ok(()), false) => Some(
+            uc.get_data()
+                .stop
+                .clone()
+                .unwrap_or_else(|| format!("it hadn't returned after {} instructions or {} ms (at {pc:#x})", call.max_steps, call.timeout.as_millis())),
+        ),
+    };
+    let return_value = match call.cpu {
+        Cpu::X86 => uc.reg_read(RegisterX86::EAX),
+        Cpu::X64Windows | Cpu::X64SysV => uc.reg_read(RegisterX86::RAX),
+        Cpu::Arm => uc.reg_read(RegisterARM::R0),
+        Cpu::Arm64 => uc.reg_read(RegisterARM64::X0),
+    }
+    .unwrap_or(0);
+    let st0 = match call.cpu {
+        Cpu::X86 | Cpu::X64Windows | Cpu::X64SysV => uc.reg_read_long(RegisterX86::ST0).ok().and_then(|b| extended_to_f64(&b)),
+        _ => None,
+    };
+    let watched = call.watch.iter().map(|(a, n)| (*a, uc.mem_read_as_vec(*a, (*n).min(4096)).unwrap_or_default())).collect();
+    let data = uc.get_data();
+    Ok(Outcome { returned, stop, return_value, st0, writes: data.writes.clone(), watched, imports_called: data.imports_called.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(cpu: Cpu, code: Vec<u8>, args: Vec<u64>) -> Call {
+        Call {
+            cpu,
+            regions: vec![Region { addr: 0x40_1000, size: 0x2000, bytes: code }],
+            entry: 0x40_1000,
+            args,
+            registers: Vec::new(),
+            memory: Vec::new(),
+            imports: Vec::new(),
+            answers: BTreeMap::new(),
+            max_steps: 10_000,
+            timeout: Duration::from_secs(5),
+            watch: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_routine_runs_from_its_arguments_to_its_return_value() {
+        // mov eax, [esp+4]; add eax, [esp+8]; mov [0x402000], eax; ret
+        let code = vec![0x8b, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xa3, 0x00, 0x20, 0x40, 0x00, 0xc3];
+        let out = run(&Call { watch: vec![(0x40_2000, 4)], ..call(Cpu::X86, code, vec![40, 2]) }).unwrap();
+        assert!(out.returned, "{out:?}");
+        assert_eq!(out.return_value, 42);
+        assert_eq!(out.writes, vec![(0x40_2000, vec![42, 0, 0, 0])]);
+        assert_eq!(out.watched, vec![(0x40_2000, vec![42, 0, 0, 0])]);
+        // 64-bit Windows: lea rax, [rcx+rdx]; ret
+        let out = run(&call(Cpu::X64Windows, vec![0x48, 0x8d, 0x04, 0x11, 0xc3], vec![40, 2])).unwrap();
+        assert_eq!((out.returned, out.return_value), (true, 42));
+    }
+
+    #[test]
+    fn a_float_comes_back_in_st0_and_an_endless_loop_stops_at_its_limit() {
+        // fld dword [esp+4]; fadd st0, st0; ret
+        let code = vec![0xd9, 0x44, 0x24, 0x04, 0xd8, 0xc0, 0xc3];
+        let out = run(&call(Cpu::X86, code, vec![u64::from(1.25f32.to_bits())])).unwrap();
+        assert_eq!(out.st0, Some(2.5));
+        // jmp $
+        let out = run(&Call { max_steps: 1000, ..call(Cpu::X86, vec![0xeb, 0xfe], vec![]) }).unwrap();
+        assert!(!out.returned && out.stop.unwrap().contains("hadn't returned"));
+    }
+
+    #[test]
+    fn an_import_is_answered_or_stops_the_run_by_name() {
+        // call [0x402000]; add eax, 1; ret     (0x402000 is the import slot)
+        let code = vec![0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0x83, 0xc0, 0x01, 0xc3];
+        let base = Call { imports: vec![(0x40_2000, "__vbaFpI2".into())], ..call(Cpu::X86, code, vec![]) };
+        let stopped = run(&base).unwrap();
+        assert!(!stopped.returned && stopped.stop.unwrap().contains("__vbaFpI2"));
+        let mut answered = base.clone();
+        answered.answers.insert("__vbaFpI2".into(), Answer { ret: 9, pops: 0 });
+        let out = run(&answered).unwrap();
+        assert_eq!((out.returned, out.return_value, out.imports_called), (true, 10, vec!["__vbaFpI2".to_string()]));
+    }
+
+    /// msvcrt's x87 maths imports are done by the emulator: one operand, and two with a pop.
+    #[test]
+    fn the_c_runtimes_x87_maths_is_done_without_an_answer() {
+        // fld dword [esp+4]; call [0x402000]; ret
+        let code = vec![0xd9, 0x44, 0x24, 0x04, 0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0xc3];
+        let c = Call { imports: vec![(0x40_2000, "_CIatan".into())], ..call(Cpu::X86, code, vec![u64::from(1.0f32.to_bits())]) };
+        let out = run(&c).unwrap();
+        assert!(out.returned, "{out:?}");
+        assert!((out.st0.unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        // fld dword [esp+4]; fld dword [esp+8]; call [0x402000]; fadd st0, st0; ret   (2^3, doubled)
+        let code = vec![0xd9, 0x44, 0x24, 0x04, 0xd9, 0x44, 0x24, 0x08, 0xff, 0x15, 0x00, 0x20, 0x40, 0x00, 0xd8, 0xc0, 0xc3];
+        let c = Call { imports: vec![(0x40_2000, "_CIpow".into())], ..call(Cpu::X86, code, vec![u64::from(2.0f32.to_bits()), u64::from(3.0f32.to_bits())]) };
+        let out = run(&c).unwrap();
+        assert_eq!((out.returned, out.st0), (true, Some(16.0)), "{out:?}");
+        for v in [1.0, -2.5, 1e-310, f64::INFINITY, 0.0, 123456.789] {
+            assert_eq!(extended_to_f64(&f64_to_extended(v)), Some(v));
+        }
+    }
+
+    #[test]
+    fn an_unknown_register_is_refused_and_extended_floats_convert() {
+        let mut c = call(Cpu::X86, vec![0xc3], vec![]);
+        c.registers.push(("xmm9".into(), 1));
+        assert!(run(&c).unwrap_err().contains("xmm9"));
+        // 1.0 as x87 extended: mantissa 0x8000…, exponent 16383.
+        let mut one = 0x8000_0000_0000_0000u64.to_le_bytes().to_vec();
+        one.extend_from_slice(&16383u16.to_le_bytes());
+        assert_eq!(extended_to_f64(&one), Some(1.0));
+        assert_eq!(extended_to_f64(&[0; 10]), Some(0.0));
+        assert_eq!(extended_to_f64(&[1, 2]), None);
+    }
+}

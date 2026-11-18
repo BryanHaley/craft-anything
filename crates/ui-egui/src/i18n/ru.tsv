@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Что констр
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	«По умолчанию» следует авторежиму: когда он включён, то, что можно отменить, выполняется, а остальное отклоняется; когда выключен, конструктор спрашивает.
 Connecting to {name}… {seconds} s	Подключение к {name}… {seconds} с
 Stopped adding {name}.	Добавление {name} остановлено.
+Add a picture server	Добавить сервер изображений
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Любой сервис с API изображений OpenAI: сам OpenAI, шлюз вроде LiteLLM или сервер на этом компьютере.
+name, e.g. My images	название, напр. Мои картинки
+Picture server name	Название сервера изображений
+address, e.g. https://api.openai.com/v1	адрес, напр. https://api.openai.com/v1
+Picture server address	Адрес сервера изображений
+model, e.g. gpt-image-1	модель, напр. gpt-image-1
+Picture model name	Название модели изображений
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Сколько там стоит одна картинка; учитывается в бюджете каждого проекта (0 для сервера на этом компьютере).
+Picture server key	Ключ сервера изображений
+The address starts with https:// or http://.	Адрес начинается с https:// или http://.
+No key	Нет ключа
+Edit a picture	Изменить картинку
+Start a game to play	Запустить игру
+Play a game	Играть в игру
+Watch a game	Смотреть игру
+Stop a game	Остановить игру
+Play the original and the rebuild	Сыграть в оригинал и в пересборку
+Look at a picture or video	Посмотреть картинку или видео
+Pause a game	Поставить игру на паузу
+Play to compare	Играть для сравнения
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Игры: каждая проверка также одинаково проходит оригинал и сборку и показывает их рядом. Пока она играет, экран и клавиатура заняты.
+Play both	Играть в обе
+Tools always offered	Всегда доступные инструменты
+A tool's id	ID инструмента
+Change the tools always offered	Изменить всегда доступные инструменты
+Tools always offered in a project	Всегда доступные инструменты проекта
+Define a struct	Описать структуру
+Name a local	Назвать локальную переменную
+Set the type at an address	Задать тип по адресу
+Run a routine on an emulated CPU	Выполнить процедуру на эмулируемом процессоре
+Run .NET methods with chosen inputs	Вызвать методы .NET с выбранными входными данными
+High accuracy	Высокая точность
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep и сборка, доказывающая совпадение: сначала выясняет имена, интерфейсы и важные процедуры оригинала, затем проверяет свои процедуры на случаях из оригинала и точно сравнивает интерфейсы.

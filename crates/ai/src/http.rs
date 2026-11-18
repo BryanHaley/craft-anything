@@ -29,8 +29,109 @@ pub const STREAM_FIRST_BYTE: Duration = Duration::from_secs(300);
 /// The agent for streamed model turns. `limit` is the AI's own `timeout_secs`: it bounds the wait
 /// for the answer to start as well as the whole answer, as a request queued behind another tool's
 /// on a shared server gets no bytes until its turn (#1239). Without one, the defaults apply.
-pub fn stream_agent(limit: Option<Duration>) -> ureq::Agent {
-    agent(Duration::from_secs(15), limit.unwrap_or(STREAM_FIRST_BYTE), limit.unwrap_or(STREAM_BODY))
+///
+/// `stopped` is asked every moment while the agent waits for the server, and once it says yes
+/// the connection is closed at once. A stop seen only when the next bytes arrived left a request
+/// that was queued, or reading a long prompt, connected for as long as its time limit: on a
+/// server that runs one request at a time it held the only slot, and every request after it was
+/// refused (429 "Concurrency limit reached").
+pub fn stream_agent(limit: Option<Duration>, stopped: StopCheck) -> ureq::Agent {
+    use ureq::unversioned::resolver::DefaultResolver;
+    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, RustlsConnector, TcpConnector};
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(limit.unwrap_or(STREAM_FIRST_BYTE)))
+        .timeout_recv_body(Some(limit.unwrap_or(STREAM_BODY)))
+        .build();
+    // The default chain (no SOCKS: ureq is built without it), with the stop between the socket
+    // and TLS so a wait at either level ends.
+    let connector = ().chain(ConnectProxyConnector::default()).chain(TcpConnector::default()).chain(Stoppable(stopped)).chain(RustlsConnector::default());
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// Whether the request's owner has stopped it.
+pub type StopCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How often a wait for the server looks at the stop.
+const STOP_POLL: Duration = Duration::from_millis(200);
+
+/// Wraps each connection so that its waits for the server end when the request is stopped.
+struct Stoppable(StopCheck);
+
+impl std::fmt::Debug for Stoppable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stoppable")
+    }
+}
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for Stoppable {
+    type Out = StoppableTransport<In>;
+
+    fn connect(&self, _: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| StoppableTransport { inner, stopped: self.0.clone() }))
+    }
+}
+
+/// A connection whose waits for input are cut into short slices, the stop looked at between them.
+struct StoppableTransport<T> {
+    inner: T,
+    stopped: StopCheck,
+}
+
+impl<T> std::fmt::Debug for StoppableTransport<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoppableTransport")
+    }
+}
+
+/// The error a stopped wait ends with; the connection is dropped with it, which closes it. Not
+/// `Interrupted`: readers take that as "try again", and the body's reader spun on it for ever.
+fn stopped_error() -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "stopped"))
+}
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport for StoppableTransport<T> {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: ureq::unversioned::transport::NextTimeout) -> Result<(), ureq::Error> {
+        if (self.stopped)() {
+            return Err(stopped_error());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> Result<bool, ureq::Error> {
+        use ureq::unversioned::transport::{NextTimeout, time::Duration as UreqDuration};
+        let started = std::time::Instant::now();
+        loop {
+            if (self.stopped)() {
+                return Err(stopped_error());
+            }
+            // What's left of the caller's limit; none means it may wait for ever.
+            let left = if timeout.after.is_not_happening() { None } else { Some(timeout.after.saturating_sub(started.elapsed())) };
+            if left.is_some_and(|l| l.is_zero()) {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let slice = left.map_or(STOP_POLL, |l| l.min(STOP_POLL));
+            match self.inner.await_input(NextTimeout { after: UreqDuration::Exact(slice), reason: timeout.reason }) {
+                // A slice that ran out is only a moment to look at the stop again.
+                Err(ureq::Error::Timeout(_)) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 /// Whether a request's error says the server took it and didn't answer in time: its address is
@@ -328,6 +429,99 @@ pub fn parse_sse<R: Read>(r: R, mut f: impl FnMut(SseEvent) -> Result<bool, Tool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    /// A server that reads one whole request, sends `answer` after `delay`, then holds the
+    /// connection open without a word; it reports whether the client closed it within 10 s.
+    fn silent_server(answer: &'static str, delay: Duration) -> (String, std::sync::mpsc::Receiver<bool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The header, then the body its Content-Length gives.
+            let body_start = loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0 && seen.len() < 1 << 20);
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&seen[..body_start]).to_ascii_lowercase();
+            let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap().trim().parse().unwrap();
+            while seen.len() < body_start + length {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                seen.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(delay);
+            socket.write_all(answer.as_bytes()).unwrap();
+            // Closed is end of stream or a reset, not the 10 s running out.
+            let closed = match socket.read(&mut buf) {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+            };
+            let _ = tx.send(closed);
+        });
+        (url, rx)
+    }
+
+    fn flag() -> (Arc<AtomicBool>, StopCheck) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let check = stopped.clone();
+        (stopped, Arc::new(move || check.load(Ordering::SeqCst)))
+    }
+
+    /// A stopped request held its connection, and on a one-request-at-a-time server the only
+    /// slot, until the server spoke or its time limit ran out (429 "Concurrency limit reached" for
+    /// every request after it). A stop now closes it at once, whether the answer hadn't started
+    /// or had started and gone quiet.
+    #[test]
+    fn a_stop_closes_a_request_waiting_on_a_silent_server() {
+        const STARTED: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"choices\":[]}\n\n";
+        for answer in ["", STARTED] {
+            let (url, closed) = silent_server(answer, Duration::ZERO);
+            let (stopped, check) = flag();
+            let agent = stream_agent(None, check);
+            let started = Instant::now();
+            // As the backends do: a body read to the connection's close may end without an error
+            // when it's cut, so the stop is looked at once the stream ends.
+            let flag = stopped.clone();
+            let waiting = std::thread::spawn(move || -> Result<(), ToolError> {
+                let reader = post_json(&agent, "Test", &url, &[], &serde_json::json!({"stream": true}))?;
+                parse_sse(reader, |_| Ok(true))?;
+                if flag.load(Ordering::SeqCst) { Err(ToolError::cancelled()) } else { Ok(()) }
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            stopped.store(true, Ordering::SeqCst);
+            assert!(waiting.join().unwrap().is_err(), "{answer:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "ended {:?} after the stop", started.elapsed());
+            assert!(closed.recv_timeout(Duration::from_secs(10)).unwrap(), "the server saw the connection close ({answer:?})");
+        }
+    }
+
+    /// Waiting in short slices to look at the stop doesn't end a slow answer that isn't stopped.
+    #[test]
+    fn an_answer_slower_than_the_stop_checks_still_arrives() {
+        let answer = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 12\r\n\r\ndata: done\n\n";
+        let (url, _closed) = silent_server(answer, STOP_POLL * 4);
+        let (_stopped, check) = flag();
+        let reader = post_json(&stream_agent(None, check), "Test", &url, &[], &serde_json::json!({})).unwrap();
+        let mut events = Vec::new();
+        parse_sse(reader, |e| {
+            events.push(e.data);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(events, ["done"]);
+    }
 
     /// #1096: a stream that ran out of time says which setting gives it more; another break doesn't.
     #[test]

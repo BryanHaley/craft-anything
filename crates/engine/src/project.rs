@@ -199,7 +199,13 @@ impl Project {
     pub fn load_annotations(&self, sha256: &str) -> Result<Annotations, ToolError> {
         let path = self.annotations_path(sha256);
         let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
-        serde_json::from_slice(&bytes).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))
+        let a: Annotations = serde_json::from_slice(&bytes).map_err(|e| ToolError::new(ErrorCode::BadSettings, e.to_string()))?;
+        // A newer file may hold what this version can't keep: refused, not overwritten with less.
+        if a.version > crate::session::ANNOTATIONS_VERSION {
+            return Err(ToolError::new(ErrorCode::BadSettings, format!("{} was written by a newer Craft Anything (version {}).", path.display(), a.version))
+                .with_remediation("Update Craft Anything to read this project's names and types."));
+        }
+        Ok(a)
     }
 
     pub fn save_annotations(&self, sha256: &str, a: &Annotations) -> Result<(), ToolError> {

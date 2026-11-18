@@ -342,10 +342,10 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None).unwrap().resumed(), "Clean room starts fresh");
+    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -1454,6 +1454,9 @@ fn a_qwen_markup_call_to_a_missing_tool_is_answered_and_the_build_goes_on() {
     let events = run(&mut conversation, "status?");
     assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { tool, ok: true, .. } if tool == "core_session_show")).count(), 1, "{events:?}");
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { tool, .. } if tool == "web_search")), "{events:?}");
+    // Neither call's markup reaches the feed; the answer does.
+    let shown: String = events.iter().filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(shown, "Nothing open.", "{events:?}");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 3, "the turn must go on after the missing tool");
     let told = seen[1].body["messages"].as_array().unwrap().last().unwrap();
@@ -1640,4 +1643,20 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     let mut other = openai::OpenAi::compatible("Other", &url, Some("k".into()), "m");
     assert!(other.turn(&request, &mut |_| {}, &Stop::default()).is_err());
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// The Models API says how much a Claude model can read (`max_input_tokens`), so a 1M-token model's
+/// conversation isn't trimmed at the cloud guess; a service that can't say leaves the guess.
+#[test]
+fn a_claude_models_window_comes_from_the_models_api() {
+    use crate::model::ChatModel;
+    let base = serve("200 OK", r#"{"id":"claude-opus-5-5","max_input_tokens":1000000,"max_tokens":128000}"#);
+    let mut m = crate::anthropic::Anthropic::new(Some(&base), "sk-test".into(), "claude-opus-5-5");
+    assert_eq!(m.context_window(), Some(1_000_000));
+    assert_eq!(m.context_window(), Some(1_000_000), "asked once, then kept");
+    let missing = serve("404 Not Found", r#"{"type":"error","error":{"type":"not_found_error","message":"model: x"}}"#);
+    let mut m = crate::anthropic::Anthropic::new(Some(&missing), "sk-test".into(), "x");
+    assert_eq!(m.context_window(), None, "no window when it can't say");
+    assert_eq!(crate::anthropic::window_of(&serde_json::json!({"max_input_tokens": 5})), None, "a nonsense size isn't used");
+    assert_eq!(crate::anthropic::window_of(&serde_json::json!({"id": "x"})), None);
 }

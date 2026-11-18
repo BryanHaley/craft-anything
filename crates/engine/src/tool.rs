@@ -307,16 +307,50 @@ pub fn empty_schema() -> Value {
     serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
+/// How many nested values written as JSON text one call may have decoded ([`parse_params`]).
+const MAX_TEXT_REPAIRS: usize = 8;
+
 /// Parse tool params; `null` is treated as `{}` so programmatic callers can omit them.
+///
+/// Models often send a nested object or list as JSON text (`"game": "{\"build\": true}"`). When
+/// the value a parse rejects is such a string, that one value is decoded and the parse tried
+/// again, so other string fields (a file's contents that happen to be JSON) are never touched.
+/// The first error is reported when decoding doesn't help.
 pub fn parse_params<T: DeserializeOwned>(v: Value) -> Result<T, ToolError> {
-    let v = if v.is_null() { Value::Object(Default::default()) } else { v };
-    serde_path_to_error::deserialize(v).map_err(|error| {
+    let mut v = if v.is_null() { Value::Object(Default::default()) } else { v };
+    let first = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
+        Ok(parsed) => return Ok(parsed),
+        Err(error) => error,
+    };
+    let mut error_path = parameter_pointer(first.path());
+    for _ in 0..MAX_TEXT_REPAIRS {
+        let Some(pointer) = error_path.as_deref().filter(|p| !p.is_empty()) else { break };
+        let Some(decoded) = v.pointer(pointer).and_then(Value::as_str).and_then(decode_json_text) else { break };
+        let Some(slot) = v.pointer_mut(pointer) else { break };
+        *slot = decoded;
+        match serde_path_to_error::deserialize::<_, T>(v.clone()) {
+            Ok(parsed) => return Ok(parsed),
+            Err(next) => error_path = parameter_pointer(next.path()),
+        }
+    }
+    Err(first).map_err(|error: serde_path_to_error::Error<serde_json::Error>| {
         let pointer = parameter_pointer(error.path());
         let location = pointer.as_deref().filter(|p| !p.is_empty()).map(|p| format!(" at {p:?}")).unwrap_or_default();
         ToolError::invalid(format!("invalid params{location}: {}", error.inner()))
             .with_remediation("Correct the parameter to match the tool's input schema, then call the tool again.")
             .with_details(serde_json::json!({"parameter_path": pointer}))
     })
+}
+
+/// The object or list a string holds as JSON text, if it holds one (bounded: a value bigger than
+/// a tool's input can't be one).
+fn decode_json_text(text: &str) -> Option<Value> {
+    const MAX_TEXT: usize = 1 << 20;
+    let t = text.trim();
+    if t.len() > MAX_TEXT || !(t.starts_with('{') || t.starts_with('[')) {
+        return None;
+    }
+    serde_json::from_str::<Value>(t).ok().filter(|v| v.is_object() || v.is_array())
 }
 
 /// A JSON Pointer to the rejected value, without guessing when Serde cannot locate it.
@@ -366,6 +400,48 @@ mod parameter_tests {
         }
         let valid = parse_params::<Question>(json!({"question": "Where?", "probes": ["inspect"]})).unwrap();
         assert_eq!(valid, Question { question: "Where?".into(), probes: vec!["inspect".into()] });
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Game {
+        build: bool,
+        #[serde(default)]
+        args: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Show {
+        Part { name: String },
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Start {
+        game: Game,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        show: Option<Show>,
+    }
+
+    #[test]
+    fn a_nested_object_sent_as_json_text_is_read_as_the_object() {
+        // As Opus sent runtime_game_start and core_evidence_browse in a live build.
+        let parsed = parse_params::<Start>(json!({
+            "game": "{\"args\": [\"--seed\", \"1\"], \"build\": true}",
+            "show": " {\"kind\": \"part\", \"name\": \"pseudocode\"} "
+        }))
+        .unwrap();
+        assert_eq!(parsed.game, Game { build: true, args: vec!["--seed".into(), "1".into()] });
+        assert_eq!(parsed.show, Some(Show::Part { name: "pseudocode".into() }));
+        // A string field that holds JSON text stays text.
+        let kept = parse_params::<Start>(json!({"game": {"build": false}, "note": "{\"a\": 1}"})).unwrap();
+        assert_eq!(kept.note.as_deref(), Some("{\"a\": 1}"));
+        // Text that isn't JSON, or JSON of the wrong shape, keeps the first error.
+        let error = parse_params::<Start>(json!({"game": "{build"})).unwrap_err();
+        assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game");
+        let error = parse_params::<Start>(json!({"game": "{\"build\": \"yes\"}"})).unwrap_err();
+        assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game", "{error:?}");
     }
 
     #[test]

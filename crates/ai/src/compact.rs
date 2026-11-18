@@ -54,6 +54,24 @@ const CHECKLIST_CLOSE: &str = "<<<end of checklist>>>";
 /// The tools a builder sets its checklist with (the plan the person watches): ours for API
 /// builders, and Claude Code's, which has the same shape (`{todos: [{content, activeForm, status}]}`).
 pub const CHECKLIST_TOOLS: &[&str] = &["build_checklist", "TodoWrite"];
+/// Where a builder writes what it learns about the original (addresses, offsets, layouts), kept
+/// word for word through every compaction: notes round and reword such values.
+pub const FACTS_FILE: &str = "scratch/FACTS.md";
+/// The most of the facts file a compaction carries; past it, the builder is told to read the rest.
+pub const MAX_FACTS_CHARS: usize = 12_000;
+const FACTS_OPEN: &str = "<<<facts>>>";
+const FACTS_CLOSE: &str = "<<<end of facts>>>";
+
+/// The facts file as a compaction's notes carry it: word for word, cut to [`MAX_FACTS_CHARS`] with
+/// a note saying where the rest is.
+pub fn facts_block(text: &str) -> String {
+    let (shown, more) = match text.char_indices().nth(MAX_FACTS_CHARS) {
+        Some((i, _)) => (text.get(..i).unwrap_or(text), true),
+        None => (text, false),
+    };
+    let rest = if more { format!("\n(It goes on: read the rest of {FACTS_FILE} with build_file_read.)") } else { String::new() };
+    format!("Your facts about the original as you wrote them in {FACTS_FILE}, word for word:\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}{rest}", shown.trim())
+}
 /// Characters of a kept checklist (a plan of a few dozen steps fits easily).
 const MAX_CHECKLIST_CHARS: usize = 8_000;
 
@@ -456,6 +474,7 @@ fn render(m: &Msg) -> String {
                 let label = if *is_error { "TOOL FAILED" } else { "TOOL RESULT" };
                 out.push_str(&format!("{label}: {}\n", cut(content, MAX_RESULT_CHARS)));
             }
+            Block::Image { path, .. } => out.push_str(&format!("{who} SHOWED THE PICTURE {path}\n")),
             _ => {}
         }
     }

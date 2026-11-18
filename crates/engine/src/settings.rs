@@ -65,7 +65,27 @@ macro_rules! tool_paths {
 }
 
 // Ghidra is not here: its folder is `GhidraSettings::install_dir`.
-tool_paths!(adb, jadx, apktool, chromium, frida, gdb, lldb, mitmdump, binwalk, unblob, ilspy, java, tshark, objdump, rizin, rtl433, vineflower);
+tool_paths!(
+    adb,
+    jadx,
+    apktool,
+    chromium,
+    frida,
+    gdb,
+    lldb,
+    mitmdump,
+    binwalk,
+    unblob,
+    ilspy,
+    java,
+    tshark,
+    objdump,
+    rizin,
+    rtl433,
+    vineflower,
+    imagemagick,
+    ffmpeg
+);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,6 +113,11 @@ pub struct Settings {
     /// own engines and with Ghidra when it's installed. Off is Clean room: nothing inside the
     /// original is read, only what can be seen from outside ([`crate::clean_room`]).
     pub deep_mode: bool,
+    /// High accuracy mode: Deep mode, and a build that proves it matches the original. Before
+    /// building it analyses symbols, interfaces and routines; then its routines are tested with
+    /// cases from the original's, and its interfaces compared with the original's exactly
+    /// ([`crate::accuracy`]). On means Deep mode is on too.
+    pub accurate_mode: bool,
     /// `studio` (dark) or `studio-light`.
     pub theme: String,
     /// UI language (BCP 47), empty = system.
@@ -151,11 +176,23 @@ pub struct BuildSettings {
     pub picture_good_enough: Option<f64>,
     /// Projects that may build at the same time; more wait their turn (at least 1).
     pub parallel: usize,
+    /// Games: each check also plays the original and the build the same way and puts them side by
+    /// side (`runtime_games_compare`). It takes over the screen and keyboard while it plays, so
+    /// it's off unless the person turns it on.
+    pub play_check: bool,
 }
 
 impl Default for BuildSettings {
     fn default() -> Self {
-        BuildSettings { good_enough: 90.0, max_rounds: 6, web_widths: vec![1440, 768, 390], max_pages: 4, picture_good_enough: None, parallel: 2 }
+        BuildSettings {
+            good_enough: 90.0,
+            max_rounds: 6,
+            web_widths: vec![1440, 768, 390],
+            max_pages: 4,
+            picture_good_enough: None,
+            parallel: 2,
+            play_check: false,
+        }
     }
 }
 
@@ -175,17 +212,104 @@ pub struct AssetSettings {
     /// asked (US dollars). Each project keeps its own budget once created.
     pub budget_usd: f64,
     /// The picture model, by its id in the asset table (`nano-banana-pro`, `flux-dev`…); `None` = the
-    /// table's default.
+    /// table's default, or one of `image_apis` by its id.
     pub image_model: Option<String>,
+    /// The person's own picture servers: anything that speaks OpenAI's image API
+    /// (`[[assets.image_apis]]`). Each one's key is kept in the keychain as `assets:image:<id>`.
+    pub image_apis: Vec<ImageApi>,
+}
+
+/// A picture server the person added: an OpenAI-compatible image API (OpenAI, a gateway, or a
+/// server on this computer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ImageApi {
+    /// Picked by `image_model`; letters, digits, `-` and `_`.
+    pub id: String,
+    /// Shown in Settings; the id when empty.
+    pub name: String,
+    /// Where it answers, like `https://api.openai.com/v1` (`/images/generations` is added).
+    pub base_url: String,
+    /// The model it's asked for (`gpt-image-1`); empty sends none, for servers with one model.
+    pub model: String,
+    /// What one picture costs there, counted against the project's asset budget (0 for a server
+    /// on this computer).
+    pub usd_per_image: f64,
+    /// `WIDTHxHEIGHT` for square, wide and tall pictures; empty ones are 1024x1024, 1536x1024 and
+    /// 1024x1536.
+    pub sizes: [String; 3],
+    /// How long to wait for one picture, in minutes; 0 waits up to 200 minutes, for a server
+    /// that holds requests while it's busy with other work.
+    pub timeout_minutes: u32,
+}
+
+impl ImageApi {
+    /// Why it can't be used yet, if it can't.
+    pub fn problem(&self) -> Option<String> {
+        let id_ok = !self.id.is_empty() && self.id.len() <= 64 && self.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !id_ok {
+            return Some("Its id must be 1 to 64 letters, digits, - or _.".into());
+        }
+        let url = self.base_url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Some("Its address must start with https:// or http://.".into());
+        }
+        if !(self.usd_per_image.is_finite() && self.usd_per_image >= 0.0) {
+            return Some("Its price must be 0 or more.".into());
+        }
+        None
+    }
+
+    /// As a picture model of the asset table, made by the OpenAI-compatible provider.
+    pub fn to_model(&self) -> craft_anything_engines::assets::ImageModel {
+        craft_anything_engines::assets::ImageModel {
+            id: self.id.clone(),
+            provider: craft_anything_engines::assets::openai_images::ID.into(),
+            name: if self.name.trim().is_empty() { self.id.clone() } else { self.name.trim().to_string() },
+            endpoint: self.model.trim().to_string(),
+            usd_per_megapixel: 0.0,
+            usd_per_image: if self.usd_per_image.is_finite() { self.usd_per_image.max(0.0) } else { 0.0 },
+            size_by: Default::default(),
+            licence: String::new(),
+            base_url: self.base_url.trim().to_string(),
+            sizes: self.sizes.clone(),
+            timeout_secs: u64::from(self.timeout_minutes).saturating_mul(60),
+        }
+    }
 }
 
 impl Default for AssetSettings {
     fn default() -> Self {
-        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None }
+        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None, image_apis: Vec::new() }
     }
 }
 
 impl AssetSettings {
+    /// The person's usable image APIs, as picture models.
+    pub fn custom_pictures(&self) -> Vec<craft_anything_engines::assets::ImageModel> {
+        self.image_apis.iter().filter(|a| a.problem().is_none()).map(ImageApi::to_model).collect()
+    }
+
+    /// Every picture model to choose from: the asset table's, then the person's own.
+    pub fn pictures(&self) -> Vec<craft_anything_engines::assets::ImageModel> {
+        let mut all = craft_anything_engines::assets::Catalogue::built_in().images().to_vec();
+        all.extend(self.custom_pictures());
+        all
+    }
+
+    /// The picture model in use: the chosen one (from the table or the person's image APIs), or
+    /// the table's default.
+    pub fn picture_model(&self) -> Result<craft_anything_engines::assets::ImageModel, ToolError> {
+        let custom = self.custom_pictures();
+        craft_anything_engines::assets::Catalogue::built_in().image_model_with(self.image_model.as_deref(), &custom).cloned()
+    }
+
+    /// The chosen picture model, else the default (for showing a price; using an unknown one is
+    /// refused by the tool itself).
+    pub fn picture_model_or_default(&self) -> Option<craft_anything_engines::assets::ImageModel> {
+        self.picture_model().ok().or_else(|| craft_anything_engines::assets::Catalogue::built_in().image_model(None).ok().cloned())
+    }
+
     /// The budget for a new project; a negative or non-number value gives the built-in default.
     pub fn budget(&self) -> f64 {
         if self.budget_usd.is_finite() && self.budget_usd >= 0.0 { self.budget_usd } else { crate::workspace::ASSET_BUDGET_USD }
@@ -198,6 +322,7 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             mode: Mode::Beginner,
             deep_mode: false,
+            accurate_mode: false,
             theme: "studio".into(),
             language: String::new(),
             first_run_done: false,
@@ -675,6 +800,30 @@ default = "Claude Code"
         assert_eq!(Settings::load_from(&path), s);
         let odd: Settings = toml::from_str("[assets]\nbudget_usd = -3.0\n").unwrap();
         assert_eq!(odd.assets.budget(), 5.0, "a negative budget isn't used");
+        assert!(old.assets.image_apis.is_empty());
+    }
+
+    #[test]
+    fn the_persons_own_image_apis_are_picture_models() {
+        let text = "[assets]\nimage_model = \"mine\"\n[[assets.image_apis]]\nid = \"mine\"\nname = \"My images\"\nbase_url = \"https://images.example.com/v1\"\nmodel = \"gpt-image-1\"\nusd_per_image = 0.04\n[[assets.image_apis]]\nid = \"bad id\"\nbase_url = \"ftp://x\"\n";
+        let s: Settings = toml::from_str(text).unwrap();
+        let m = s.assets.picture_model().unwrap();
+        assert_eq!((m.id.as_str(), m.provider.as_str(), m.endpoint.as_str()), ("mine", "openai-images", "gpt-image-1"));
+        assert_eq!((m.base_url.as_str(), m.cost(craft_anything_engines::assets::Shape::Wide)), ("https://images.example.com/v1", 0.04));
+        assert!(s.assets.image_apis[1].problem().is_some(), "an id with a space and an address that isn't http(s)");
+        assert_eq!(s.assets.custom_pictures().len(), 1, "an unusable one isn't offered");
+        assert!(s.assets.pictures().iter().any(|m| m.id == "nano-banana-pro") && s.assets.pictures().iter().any(|m| m.id == "mine"));
+        // Saved and read back; a removed API that's still chosen is refused, with the default's price shown.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).assets, s.assets);
+        let mut gone = s.clone();
+        gone.assets.image_apis.clear();
+        assert_eq!(gone.assets.picture_model().unwrap_err().code, ErrorCode::BadSettings);
+        assert_eq!(gone.assets.picture_model_or_default().map(|m| m.id), Some("nano-banana-pro".to_string()));
+        let negative = ImageApi { id: "x".into(), base_url: "http://localhost:7860".into(), usd_per_image: -1.0, ..ImageApi::default() };
+        assert!(negative.problem().is_some());
     }
 
     #[test]

@@ -264,6 +264,11 @@ pub struct CheckResult {
     /// being good enough, however alike the rest looks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<Claim>,
+    /// The check couldn't look, for a reason that isn't the build's (the person moved the mouse,
+    /// the original closed): it says nothing about the build, so the build isn't sent to fix it,
+    /// and the note says why. `passed` stays true so it doesn't count as not working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inconclusive: bool,
 }
 
 /// One thing a build must do, checked on its own ("The start page doesn't scroll sideways at
@@ -314,7 +319,13 @@ impl CheckResult {
             pages: Vec::new(),
             unknowns: Vec::new(),
             claims: Vec::new(),
+            inconclusive: false,
         }
+    }
+
+    /// A check that couldn't look for a reason that isn't the build's: "Couldn't check: <why>".
+    pub fn couldnt_check(check: &str, round: u32, why: impl AsRef<str>) -> CheckResult {
+        CheckResult { inconclusive: true, ..CheckResult::new(check, round, true, format!("Couldn't check: {}", why.as_ref().trim())) }
     }
 
     /// Passed with nothing left unknown and every claim holding, and (when compared) at least as
@@ -354,6 +365,8 @@ struct CheckRecord {
     unknowns: Vec<String>,
     #[serde(default)]
     claims: Vec<Claim>,
+    #[serde(default)]
+    inconclusive: bool,
 }
 
 impl From<CheckRecord> for CheckResult {
@@ -372,6 +385,7 @@ impl From<CheckRecord> for CheckResult {
             pages: r.pages,
             unknowns: r.unknowns,
             claims: r.claims,
+            inconclusive: r.inconclusive,
         }
     }
 }
@@ -459,6 +473,15 @@ pub struct Manifest {
     /// saves, which costs at most one more reminder, so the format version stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decompiled: bool,
+    /// The model that built it last (`claude-opus-5-5`, `qwen3.8-flash-next`), written by the run.
+    /// When another model takes over, its first message asks it to check what the build assumes
+    /// (a SCZ build carried a local model's wrong premises into Opus's turns). Missing: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_with_model: Option<String>,
+    /// Tools this project's builder is always offered when its tools are picked for each step (a
+    /// local model that takes only some): the person's, like the budget. Ids as the tools have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_tools: Vec<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -500,6 +523,8 @@ impl Manifest {
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            built_with_model: None,
+            always_tools: Vec::new(),
         }
     }
 
@@ -524,6 +549,7 @@ impl Manifest {
         self.questions = other.questions;
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
+        self.always_tools.clone_from(&other.always_tools);
     }
 }
 
@@ -882,6 +908,12 @@ impl Workspace {
         let own = |root: &Path, p: &Path| OWN_NAMES.iter().filter(|n| **n != "checks").any(|n| inside(&root.join(n), p));
         // Also where a link would really take it.
         own(&self.root, p) || matches!((real_path(&self.root), real_path(p)), (Some(root), Some(p)) if own(&root, &p))
+    }
+    /// The builder's own helper scripts and notes, outside the app so they never ship in it (a
+    /// SCZ build kept its measuring scripts and notes in app/tools and app/notes). Writes there go
+    /// ahead without asking, as in app/.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.root.join("scratch")
     }
     /// Separate from capture/, which a website study replaces.
     pub fn reference_dir(&self) -> PathBuf {

@@ -859,6 +859,38 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(12.0);
 }
 
+/// The tools always offered to this project's builder when its tools are picked for each step (a
+/// local model that takes only some), with a way to add and remove them (project_tools_always).
+fn always_tools_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let t = Tokens::get(ui.ctx());
+    widgets::caption(ui, "Tools always offered");
+    ui.add_space(4.0);
+    let mut remove: Option<String> = None;
+    for id in &ws.manifest.always_tools {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(id).font(theme::mono(12.5)).color(t.text_dim));
+            if widgets::link(ui, &tr("Remove")).clicked() {
+                remove = Some(id.clone());
+            }
+        });
+    }
+    let mut add = false;
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut app.state.always_tool_draft).hint_text(tr("A tool's id")).desired_width(170.0).frame(widgets::text_field_frame(&t)),
+        );
+        add = (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | widgets::link(ui, &tr("Add")).clicked();
+    });
+    let root = ws.root.clone();
+    if let Some(id) = remove {
+        app.act("project_tools_always", serde_json::json!({"project": root, "remove": [id]}), tr("Change the tools always offered"));
+    } else if add && !app.state.always_tool_draft.trim().is_empty() {
+        let id = std::mem::take(&mut app.state.always_tool_draft).trim().to_string();
+        app.act("project_tools_always", serde_json::json!({"project": root, "add": [id]}), tr("Change the tools always offered"));
+    }
+    ui.add_space(12.0);
+}
+
 /// Which step is current, from the feed and the project's status, and whether it's being worked
 /// on now (a paused or interrupted build shows where it stopped, not nothing).
 fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
@@ -962,6 +994,10 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(14.0);
     open_questions(app, ui);
     asset_line(app, ui, ws);
+    // For people who choose tools: Experienced mode.
+    if !app.beginner() {
+        always_tools_line(app, ui, ws);
+    }
     if outcome(app).is_some() {
         outcome_button(app, ui, ws, 32.0, 12.5);
         ui.add_space(6.0);

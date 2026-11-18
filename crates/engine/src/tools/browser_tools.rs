@@ -110,7 +110,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "web_pixels_compare",
             "Compare two screenshots",
-            "Compare two PNG screenshots pixel by pixel with a per-channel threshold (0..255): whether they are comparable, how many pixels differ, the difference fraction, the largest channel delta and the changed bounding box. No pixel data is returned. Pure computation.",
+            "Compare two pictures (screenshots, the person's pictures, a game's frames: a path, full or relative to the project) pixel by pixel with a per-channel threshold (0..255): whether they are comparable, how many pixels differ, the difference fraction, the largest channel delta and the changed bounding box. No pixel data is returned. Pure computation.",
             "Measure how two pictures of a web page differ.",
             Toolset::Browser,
             Effects::EVIDENCE,
@@ -1511,7 +1511,7 @@ fn diff_walkthroughs(before: &Value, after: &Value) -> Value {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompareScreenshotsParams {
-    /// Earlier PNG: a web_page_screenshot_take evidence (inline/retained), or inline {base64} / {path}.
+    /// Earlier picture (PNG, JPEG, WebP, GIF or BMP): its path (full, or relative to the project), {path}, inline {base64}, or a web_page_screenshot_take evidence.
     pub before: Value,
     /// Later PNG.
     pub after: Value,
@@ -1535,8 +1535,9 @@ fn web_pixels_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let a = load_png(ctx, &p.before, "before")?;
     let b = load_png(ctx, &p.after, "after")?;
     let mask = p.ignore.as_ref().map(|v| load_png(ctx, v, "ignore").and_then(|m| web_common::NoiseMask::from_png(&m))).transpose()?;
-    let mut img_a = web_common::decode_png(&a)?;
-    let mut img_b = web_common::decode_png(&b)?;
+    // Any picture: the person's are often JPEG or WebP.
+    let mut img_a = web_common::decode_picture(&a)?;
+    let mut img_b = web_common::decode_picture(&b)?;
     let sizes = json!({"before": {"width": img_a.width, "height": img_a.height}, "after": {"width": img_b.width, "height": img_b.height}});
     if p.common_area {
         let (w, h) = (img_a.width.min(img_b.width), img_a.height.min(img_b.height));
@@ -1581,13 +1582,41 @@ fn web_pixels_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     Ok(ToolOutput::evidence(ev))
 }
 
-/// Load PNG bytes from capture evidence, inline {base64}, or {path}.
+/// A picture's file: a full path, or one relative to the project (where a builder's paths are).
+fn picture_path(ctx: &Ctx<'_>, path: &str, what: &str) -> Result<std::path::PathBuf, ToolError> {
+    let p = std::path::PathBuf::from(path.trim());
+    if p.is_absolute() {
+        return Ok(p);
+    }
+    let ws = super::interaction_tools::inbox(ctx).and_then(|i| super::interaction_tools::workspace_of(&i));
+    match ws.and_then(|w| super::interaction_tools::resolve(&w.root, path.trim()).filter(|r| super::interaction_tools::inside(&w.root, r))) {
+        Some(r) => Ok(r),
+        None => super::artifact_tools::abs_path(path, &format!("{what}.path")),
+    }
+}
+
+/// Load a picture's bytes from capture evidence, inline {base64}, {path}, or a path given as a
+/// string (a builder often writes `"before": "D:\\…\\picture-1.png"`, or the object as text).
 fn load_png(ctx: &Ctx<'_>, v: &Value, what: &str) -> Result<Vec<u8>, ToolError> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.starts_with('{')
+            && let Ok(inner) = serde_json::from_str::<Value>(t)
+            && inner.is_object()
+        {
+            return load_png(ctx, &inner, what);
+        }
+        let lower = t.to_ascii_lowercase();
+        if [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].iter().any(|e| lower.ends_with(e)) {
+            let path = picture_path(ctx, t, what)?;
+            return super::artifact_tools::read_capped(&path, web_common::MAX_SCREENSHOT_BYTES as u64);
+        }
+    }
     if let Some(b64) = v.get("base64").and_then(Value::as_str) {
         return web_common::b64_decode(b64);
     }
     if let Some(path) = v.get("path").and_then(Value::as_str) {
-        let path = super::artifact_tools::abs_path(path, &format!("{what}.path"))?;
+        let path = picture_path(ctx, path, what)?;
         return super::artifact_tools::read_capped(&path, web_common::MAX_SCREENSHOT_BYTES as u64);
     }
     // Evidence from web_page_screenshot_take.

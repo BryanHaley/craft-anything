@@ -284,7 +284,7 @@ impl RebuildRun {
                     crate::context::forget(&ws.transcript_path());
                 }
                 let notes = notes::notes_dir(&ws.inbox_dir());
-                Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes))?)
+                Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes), Some(ws.root.clone()))?)
             }
         };
         // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh
@@ -312,6 +312,22 @@ impl RebuildRun {
         if let Some(shown) = opts.shown.clone() {
             feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures.clone())));
         }
+        // The play check's judge is the builder's own model, when it can look at pictures. A coding
+        // agent opens the pictures itself.
+        let play_check = hub
+            .engine
+            .try_session()
+            .map(|s| s.settings.build.play_check)
+            .unwrap_or_else(|| craft_anything_engine::Settings::load_from(&hub.settings_path()).build.play_check);
+        let judge = (play_check && entry.config.kind != BackendKind::AgentCli && entry.sees_pictures())
+            .then(|| match hub.build_model(&entry) {
+                Ok(slot) => Some(Mutex::new(kinds::play::Judge { slot, prices: cfg.prices.clone() })),
+                Err(e) => {
+                    log::warn!("The play check's judge couldn't start: {}", e.message);
+                    None
+                }
+            })
+            .flatten();
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -329,6 +345,7 @@ impl RebuildRun {
             reset_progress_after_notes: false,
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
+            judge,
         };
         let r2 = running.clone();
         let key_store = hub.keys.clone();
@@ -506,6 +523,66 @@ fn needs_decompile_reminder(deep: bool, manifest: &craft_anything_engine::worksp
     deep && matches!(manifest.target, TargetRef::Local { .. }) && !manifest.decompiled
 }
 
+/// Deep builds think at `high` unless the person set a level ([`crate::prompt::choose_effort`]); a
+/// level set lower for the backend is kept, and said, once a run: Opus rebuilt SCZ at `medium`
+/// for 23 hours, reading little of the code.
+fn deep_effort_note(entry: &crate::BackendEntry, deep: bool) -> Option<String> {
+    let set = entry.options.effort.filter(|e| deep && *e < crate::model::Effort::High)?;
+    let name = &entry.config.name;
+    Some(format!(
+        "{name} thinks at {} effort (its effort setting). Reading a program's code in Deep mode goes better at high: set effort = \"high\" for {name}, or leave it unset.",
+        set.as_str()
+    ))
+}
+
+/// Claude through its API builds in our own loop; Claude Code, when it's installed, brings its own
+/// file tools, context handling and caching. The same model built SCZ far further through Claude
+/// Code than through the API, so a build on the API says it's there (nothing is changed for the
+/// person).
+fn claude_code_note(entry: &crate::BackendEntry, claude_code_found: bool) -> Option<String> {
+    (entry.config.kind == crate::BackendKind::Anthropic && claude_code_found).then(|| {
+        format!(
+            "{} builds through the Claude API here. Claude Code is installed too: as the builder (add it in Settings → AI, then choose it for this project) it brings its own file tools, context handling and caching.",
+            entry.config.name
+        )
+    })
+}
+
+/// The model that built the project until now, when it isn't `model` and something was built:
+/// a model taking over a build.
+fn taken_over_from(m: &craft_anything_engine::workspace::Manifest, model: &str) -> Option<String> {
+    let before = m.built_with_model.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
+    (before != model.trim() && !m.checks.is_empty()).then(|| before.to_string())
+}
+
+/// What a model taking over a build is asked first: a SCZ build's local model left wrong premises
+/// in its notes (the shipped map instead of the account's, a tick of 1/24 s instead of 24 ms, a HUD
+/// the original doesn't have), and Opus built on them for days.
+fn premises_check(before: &str, deep: bool) -> String {
+    let against = if deep {
+        "the original itself: its code (native_function_pseudocode) or its own files (original/<path>)"
+    } else {
+        "the evidence in capture/ and reference/ and what the person said"
+    };
+    format!(
+        "You're taking over this build from another model ({before}). Its code, notes and checklist may rest on premises it never checked. \
+Before you build on them: list the main things the build assumes about the original (which of its files it reads, sizes, timings and units, \
+what each screen shows and what's on it), check each against {against}, and record each with core_finding_record as confirmed or wrong, \
+with its evidence. Fix what's wrong first, then carry on.\n\n"
+    )
+}
+
+/// The key in [`Worker::seen`] that marks the Deep-mode fallback note as said in this run.
+const SAID_DEEP_FALLBACK: &str = "said:deep-fallback";
+
+/// The feed's note when Deep mode reads code with the built-in decompiler although Ghidra is
+/// installed: a broken Ghidra project left a week of SCZ builds reading rough pseudo-C unnoticed.
+fn deep_fallback_note(why: &str) -> String {
+    format!(
+        "Deep mode isn't decompiling with Ghidra: {why} The builder is reading the built-in decompiler's rougher output, and that doesn't count as decompiling. Check Ghidra in Settings → Engines, or restart the build to try it again."
+    )
+}
+
 /// The tools picked for the builder's current message, which its tool server lists
 /// (`crate::tool_pick`; format in `engine::tool_selection`). Written only by the run.
 pub(crate) const TOOL_SELECTION_FILE: &str = "tool-selection.json";
@@ -536,6 +613,9 @@ struct Worker {
     keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
     kept_checks: Mutex<kept_check::KeptChecks>,
+    /// The builder's own model, judging the play check's pictures (an API builder that sees
+    /// pictures, when the play check is on).
+    judge: Option<Mutex<kinds::play::Judge>>,
 }
 
 /// The project a run records its usage in, and when it last did.
@@ -656,9 +736,11 @@ impl Worker {
         let mut session = self.engine.session();
         session.label("Load the asset keys");
         let providers = session.ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-        let keys = crate::keys::asset_keys(store, &providers);
-        // The brief offers the built-in models, so a key for another provider doesn't count.
-        self.assets = craft_anything_engines::assets::AssetProviders::built_in().ids().into_iter().any(|id| keys.get(id).is_some());
+        let keys = crate::keys::asset_keys(store, &providers, &session.settings.assets.image_apis);
+        // The brief offers the built-in models, so a key for another provider doesn't count; a
+        // picture server of the person's own counts once it's chosen, with or without a key.
+        let own_pictures = session.settings.assets.picture_model().is_ok_and(|m| m.provider == craft_anything_engines::assets::openai_images::ID);
+        self.assets = own_pictures || keys.get(craft_anything_engines::assets::fal::ID).is_some();
         session.ext.insert(Arc::new(keys));
     }
 
@@ -784,17 +866,28 @@ impl Worker {
         remote: bool,
     ) -> Box<dyn Conversation> {
         use crate::tool_pick::{self, Picker, ToolPicking};
-        let limit = tool_pick::limit_for(&entry.options);
         let catalog = tool_pick::catalog(self.engine.registry(), !spec.deep, None);
+        if let Some(note) = deep_effort_note(entry, spec.deep) {
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: note }));
+        }
+        let claude_code = entry.config.kind == crate::BackendKind::Anthropic && crate::cli_agents::find_program("claude").is_some();
+        if let Some(note) = claude_code_note(entry, claude_code) {
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: note }));
+        }
+        let plan = tool_pick::plan_for(entry, catalog.len());
+        let budget = plan.budget;
+        if let Some(note) = plan.note {
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: note }));
+        }
         // The pick leaves room for search_tools and call_tool, which reach the tools it leaves out.
-        let picks = limit.filter(|l| Picker::needed(catalog.len(), *l)).map(tool_pick::pick_size);
-        let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| Picker {
-            backend: entry.config.name.clone(),
-            catalog: catalog.clone(),
-            limit,
-            sink,
-            session_b,
-            wait: tool_pick::PICK_WAIT,
+        let picks = plan.limit.filter(|l| Picker::needed(catalog.len(), *l)).map(tool_pick::pick_size);
+        // A Deep build of a program keeps the tools it reads the original with in every pick.
+        let program = matches!(ws.manifest.target, TargetRef::Local { .. });
+        // The tools the person chose to always offer in this project come first (`always_tools`).
+        let mut kit = ws.manifest.always_tools.clone();
+        kit.extend(tool_pick::kit_for(spec.deep, program));
+        let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| {
+            Picker::new(entry.config.name.clone(), catalog.clone(), limit, sink, session_b, tool_pick::PICK_WAIT).with_kit(kit.clone()).with_budget(budget)
         };
         match api {
             Some(mut a) => {
@@ -905,9 +998,9 @@ impl Worker {
         // A coding agent resumes its own session; our loop resumes its kept transcript.
         let resumable = api.as_ref().is_none_or(crate::agent::ApiConversation::resumed);
         let api_loop = api.is_some();
-        // Agent apps open pictures with their Read tool; the API loop sends text only, so its
-        // builder is told what to use instead (R5.4: models that can see get pictures later).
-        let sees_pictures = !api_loop;
+        // Agent apps open pictures with their Read tool; the API loop sends a picture its builder
+        // reads only to a model marked as able to see (`vision`), and tells any other what to use.
+        let sees_pictures = !api_loop || entry.sees_pictures();
         // A session another coding agent saved can't be continued by this one (#469).
         if !api_loop && ws.manifest.agent_session_by.as_deref() != Some(entry.config.model.as_str()) {
             ws.manifest.agent_session = ws.manifest.agent_session_for(&entry.config.model).map(str::to_string);
@@ -936,9 +1029,17 @@ impl Worker {
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
         let ghidra = s.settings.ghidra_launcher().is_some();
-        let image_model = s.settings.assets.image_model.clone();
+        let accurate = s.accurate();
+        let image_model = s.settings.assets.picture_model().ok();
         drop(s);
-        let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), assets: self.assets, image_model: image_model.as_deref(), sees_pictures };
+        // Which model built it before this run, recorded now for the next one.
+        let model = entry.config.model.trim().to_string();
+        let taken_over = taken_over_from(&ws.manifest, &model);
+        if !model.is_empty() && ws.manifest.built_with_model.as_deref() != Some(model.as_str()) {
+            ws.manifest.built_with_model = Some(model);
+            ws.save()?;
+        }
+        let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), assets: self.assets, image_model: image_model.as_ref(), sees_pictures };
         // The project's settings as they are now, for an agent that carries on its session.
         let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
@@ -949,12 +1050,20 @@ impl Worker {
             None if carrying_on && !first && has_history => continue_prompt(kind, api_loop) + &now(),
             _ => {
                 let b = brief(kind, &cx, opts.message.as_deref());
-                if api_loop { format!("{API_BUILDER}{}\n\n{b}", if sees_pictures { "" } else { BLIND_BUILDER }) } else { b }
+                if api_loop { format!("{API_BUILDER}{}\n\n{b}", if sees_pictures { SIGHTED_BUILDER } else { BLIND_BUILDER }) } else { b }
             }
         };
         // The extraction step left the original's files in app/Original/: the builder starts from them.
         if first && ws.app_dir().join(ORIGINALS_MANIFEST).is_file() {
             prompt.push_str(ORIGINALS_READY);
+        }
+        // High accuracy mode on a program: the three analysis phases come before the build.
+        if accurate && first && matches!(ws.manifest.target, TargetRef::Local { .. }) {
+            prompt.push_str(kinds::accuracy::ACCURACY_BRIEF);
+        }
+        // Another model built it until now: its premises are checked before anything is built on them.
+        if let Some(before) = &taken_over {
+            prompt.insert_str(0, &premises_check(before, deep));
         }
         // A saved session may not be on this computer (the project was copied here): then a new
         // one starts from the brief and what the project already has.
@@ -1037,10 +1146,16 @@ impl Worker {
                 // The stack is recorded as the one the build uses, once it shows: left to the builder,
                 // or another than the default because the request asked for it. A game engine stays
                 // (it says the project is a game, and its editor is found for it).
-                if game::Builder::from_stack(&ws.manifest.stack).is_none()
-                    && let Some(s) = stacks::used_in(&ws.app_dir())
-                {
+                if game::Builder::from_stack(&ws.manifest.stack).is_none() {
+                    if let Some(s) = stacks::used_in(&ws.app_dir()) {
+                        ws.manifest.stack = s.name.clone();
+                    }
+                } else if let Some(s) = switched_engine(&ws.manifest.stack, &ws.app_dir()) {
+                    // A game moved to another engine (Unity to Godot): its project file says so, and
+                    // the checks must build with that engine, not the one it started with.
+                    log::info!("the game is now a {} project (it was recorded as {})", s.name, ws.manifest.stack);
                     ws.manifest.stack = s.name.clone();
+                    self.editor = self.find_editor(&ws.manifest.stack)?;
                 }
                 ws.manifest.awaiting_check = true;
                 ws.save()?;
@@ -1377,16 +1492,32 @@ impl Worker {
                 match &e {
                     AgentEvent::TextDelta { text } => reply.push_str(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
-                    // builder's job (they apply the approval policy themselves); nothing else runs.
+                    // builder's job (they apply the approval policy themselves). Running the
+                    // original and the build (the Runtime tools: playing, picturing, watching) is
+                    // allowed when the person turned on runtime study or the play check, which
+                    // are their say-so for exactly that; nothing else runs.
                     AgentEvent::ConsentNeeded { call_id, tool, .. } => {
-                        let build = self.engine.registry().get(tool).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build);
-                        agent.answer_consent(call_id, build);
+                        let toolset = self.engine.registry().get(tool).map(|s| s.toolset);
+                        let runtime_allowed = {
+                            let s = self.engine.session();
+                            s.settings.runtime_study || s.settings.build.play_check
+                        };
+                        agent.answer_consent(call_id, build_consent(toolset, runtime_allowed));
                     }
-                    // Decided on the tool's own id (its CLI and `mcp__…__` names included).
-                    AgentEvent::ToolStarted { tool, .. }
-                        if self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL) =>
+                    // Decided on the tool's own id (its CLI and `mcp__…__` names included). A read
+                    // through the built-in decompiler while Ghidra is installed but failing doesn't
+                    // count, and the feed says so once (`deep_fallback`).
+                    AgentEvent::ToolFinished { tool, ok, evidence_id, .. }
+                        if *ok && self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL) =>
                     {
-                        ws.manifest.decompiled = true
+                        match self.deep_fallback(evidence_id.as_deref()) {
+                            Some(why) => {
+                                if self.seen.insert(SAID_DEEP_FALLBACK.to_string()) {
+                                    self.emit(RunEvent::Agent(AgentEvent::Status { text: deep_fallback_note(&why) }));
+                                }
+                            }
+                            None => ws.manifest.decompiled = true,
+                        }
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
                     _ => {}
@@ -1443,6 +1574,17 @@ impl Worker {
             self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });
         }
         self.reset_progress_after_notes |= new_request;
+    }
+
+    /// Why a decompile came from the built-in decompiler although Ghidra is installed (its
+    /// evidence's `deep_engine_unavailable` limitation), or `None` when it didn't: Ghidra
+    /// answered, Ghidra isn't installed (the brief says the built-in one is all there is), or the
+    /// evidence can't be found to tell.
+    fn deep_fallback(&self, evidence_id: Option<&str>) -> Option<String> {
+        let s = self.engine.session();
+        s.settings.ghidra_launcher()?;
+        let ev = s.resolve_evidence(evidence_id?).ok()?;
+        ev.limitations.iter().find(|l| l.code == "deep_engine_unavailable").map(|l| l.message.clone())
     }
 
     fn relay_inbox(&mut self) {
@@ -1549,6 +1691,9 @@ fn kept_session(ws: &Workspace) -> Option<String> {
 /// What an API-backend builder is told first: its tools differ from an agent app's.
 const API_BUILDER: &str = "Your tools: build_files_list, build_file_read, build_file_write and build_file_edit for the project's files (paths relative to the project folder, e.g. app/src/main.rs), and build_command_run for commands, which run in app/ (never start dev servers or watchers). Where the steps below mention Read, Write, Edit or Bash, use these. For the checklist step use build_checklist (the same shape as TodoWrite: todos with content, activeForm and status) and call it again as you go. Ask the person with core_person_ask only when a choice really changes the result. Other Craft Anything tools are available too; enable a toolset with enable_toolset when you need it. rebuild_check isn't available in this loop: Craft Anything checks your build after each turn instead.";
 
+/// Added to the API loop's note for a builder whose model can see (`vision`).
+const SIGHTED_BUILDER: &str = " You can look at pictures: build_file_read on a .png, .jpg, .gif or .webp file shows it to you.";
+
 /// Added to the API loop's note for a builder that can't look at pictures.
 const BLIND_BUILDER: &str = " You can't look at pictures: use capture/README.md, capture/capture.json and the evidence instead.";
 
@@ -1588,6 +1733,23 @@ pub fn builder_replacement(cfg: &crate::AiConfig, ws: &Workspace, explicit: Opti
 /// English for now: the wording needs a native speaker's check before it joins the catalogs.
 pub fn replaced_builder_notice(saved: &str, used: &str) -> String {
     format!("The AI chosen for this project ({saved}) is turned off or no longer set up. {used} builds instead.")
+}
+
+/// The game engine `app` is now a project of, when it isn't `recorded` (a game that moved from Unity
+/// to Godot): an engine's own project file decides, never a guess.
+pub(crate) fn switched_engine(recorded: &str, app: &Path) -> Option<&'static stacks::Stack> {
+    stacks::found_in(app).filter(|s| s.engine.is_some() && s.name != recorded)
+}
+
+/// Whether a build lets its API builder run a tool that needs consent: the Build tools always (they
+/// apply the project's approval policy themselves), the Runtime tools (playing and picturing the
+/// original and the build) when the person turned on runtime study or the play check, nothing else.
+pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, runtime_allowed: bool) -> bool {
+    match toolset {
+        Some(craft_anything_engine::Toolset::Build) => true,
+        Some(craft_anything_engine::Toolset::Runtime) => runtime_allowed,
+        _ => false,
+    }
 }
 
 /// The backend that builds: the one named while it is set up and on, else the Builder role's,

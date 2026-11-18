@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Routines",
+  "description": "The original's important routines, each with cases: inputs and the output the original gives.",
+  "type": "object",
+  "properties": {
+    "build_assembly": {
+      "description": "A .NET rebuild's compiled assembly (relative to app/): its routines' cases are called on\nthe methods they name (`method`), without the program's --routine-tests option.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "routines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Routine"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "routines"
+  ],
+  "$defs": {
+    "Case": {
+      "type": "object",
+      "properties": {
+        "how": {
+          "description": "`ran` (the original was run with it: Frida, or managed_method_run on its .NET assembly),\n`emulated` (its code run on an emulated CPU: native_function_emulate) or `read` (worked out\nfrom its code).",
+          "type": "string"
+        },
+        "input": true,
+        "output": {
+          "description": "What the original gives for `input`."
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "how"
+      ]
+    },
+    "ManagedMethod": {
+      "description": "A .NET method by type and name; a case's input is its arguments (an array), or\n`{\"args\": [..], \"fields\": {..}, \"statics\": {..}}`.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "method"
+      ]
+    },
+    "Routine": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Its function in the original (an address or a decompiler's name).",
+          "type": "string"
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Case"
+          }
+        },
+        "method": {
+          "description": "The .NET method that is this routine in the rebuild, for `build_assembly`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ManagedMethod"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "summary": {
+          "description": "What it does, in a sentence.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "name",
+        "address",
+        "cases"
+      ]
+    }
+  }
+}

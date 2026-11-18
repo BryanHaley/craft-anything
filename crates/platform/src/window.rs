@@ -60,22 +60,64 @@ fn is_named(owner: &str, want: &str) -> bool {
     })
 }
 
-/// Picture the largest visible window that belongs to `pid`, or (when none does, as with a
-/// launcher that starts the real program) to a process whose name matches `app_name`.
+/// Where a program's window is: its handle (`id`, an HWND on Windows), its owner, and its place and
+/// size on the screen in pixels (the same frame its picture covers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowRef {
+    pub id: u32,
+    pub pid: u32,
+    pub title: String,
+    pub app: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[cfg(any(windows, target_os = "macos"))]
-pub fn capture_window(pid: u32, app_name: Option<&str>) -> Result<WindowShot, ToolError> {
-    let windows = xcap::Window::all().map_err(|e| ToolError::new(ErrorCode::FeatureMissing, format!("Can't list windows on this computer: {e}")))?;
-    let usable = |w: &xcap::Window| !w.is_minimized().unwrap_or(true) && w.width().unwrap_or(0) > 32 && w.height().unwrap_or(0) > 32;
+fn window_ref(w: &xcap::Window) -> WindowRef {
+    WindowRef {
+        id: w.id().unwrap_or(0),
+        pid: w.pid().unwrap_or(0),
+        title: w.title().unwrap_or_default(),
+        app: w.app_name().unwrap_or_default(),
+        x: w.x().unwrap_or(0),
+        y: w.y().unwrap_or(0),
+        width: w.width().unwrap_or(0),
+        height: w.height().unwrap_or(0),
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn all_windows() -> Result<Vec<xcap::Window>, ToolError> {
+    xcap::Window::all().map_err(|e| ToolError::new(ErrorCode::FeatureMissing, format!("Can't list windows on this computer: {e}")))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn usable(w: &xcap::Window) -> bool {
+    !w.is_minimized().unwrap_or(true) && w.width().unwrap_or(0) > 32 && w.height().unwrap_or(0) > 32
+}
+
+/// The largest visible window that belongs to `pid`, or (when none does, as with a launcher that
+/// starts the real program) to a process whose name matches `app_name`.
+#[cfg(any(windows, target_os = "macos"))]
+fn choose(windows: &[xcap::Window], pid: u32, app_name: Option<&str>) -> Option<usize> {
     let area = |w: &xcap::Window| u64::from(w.width().unwrap_or(0)) * u64::from(w.height().unwrap_or(0));
-    let by_pid = windows.iter().filter(|w| usable(w) && w.pid().ok() == Some(pid)).max_by_key(|w| area(w));
-    let chosen = by_pid.or_else(|| {
+    let pick = |ok: &dyn Fn(&xcap::Window) -> bool| windows.iter().enumerate().filter(|(_, w)| usable(w) && ok(w)).max_by_key(|(_, w)| area(w)).map(|(i, _)| i);
+    pick(&|w| w.pid().ok() == Some(pid)).or_else(|| {
         let want = app_name?.to_ascii_lowercase();
-        windows.iter().filter(|w| usable(w) && w.app_name().is_ok_and(|n| is_named(&n, &want))).max_by_key(|w| area(w))
-    });
-    let Some(w) = chosen else {
-        return Err(ToolError::new(ErrorCode::NotFound, "The program didn't show a window to picture.")
-            .with_remediation("Give it longer to start (wait_secs), or check that it opens a window."));
-    };
+        pick(&|w| w.app_name().is_ok_and(|n| is_named(&n, &want)))
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn no_window() -> ToolError {
+    ToolError::new(ErrorCode::NotFound, "The program didn't show a window to picture.")
+        .with_remediation("Give it longer to start (wait_secs), or check that it opens a window.")
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn shot_of(w: &xcap::Window) -> Result<WindowShot, ToolError> {
     let img = w.capture_image().map_err(|e| ToolError::new(ErrorCode::ProgramFailed, format!("Couldn't picture the window: {e}")))?;
     Ok(WindowShot {
         title: w.title().unwrap_or_default(),
@@ -86,9 +128,90 @@ pub fn capture_window(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
     })
 }
 
+/// Picture the largest visible window that belongs to `pid`, or (when none does, as with a
+/// launcher that starts the real program) to a process whose name matches `app_name`.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn capture_window(pid: u32, app_name: Option<&str>) -> Result<WindowShot, ToolError> {
+    let windows = all_windows()?;
+    let i = choose(&windows, pid, app_name).ok_or_else(no_window)?;
+    windows.get(i).ok_or_else(no_window).and_then(shot_of)
+}
+
+/// Find the window [`capture_window`] would picture, without picturing it.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn find_window(pid: u32, app_name: Option<&str>) -> Result<WindowRef, ToolError> {
+    let windows = all_windows()?;
+    choose(&windows, pid, app_name).and_then(|i| windows.get(i)).map(window_ref).ok_or_else(no_window)
+}
+
+/// Picture the screen where `w` is: what's shown there, copied from the screen. Unlike
+/// [`capture_window`] it doesn't ask the program to draw a copy, so a busy or paused game can't make
+/// it wait (asking a busy game took 40 s a picture), but a window on top of it would be in the
+/// picture too. `NotFound` when the window is off every screen.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn capture_screen_area(w: &WindowRef) -> Result<WindowShot, ToolError> {
+    let (x, y, width, height) = (i64::from(w.x), i64::from(w.y), i64::from(w.width), i64::from(w.height));
+    let centre = |a: i64, len: i64| i32::try_from(a.saturating_add(len / 2)).unwrap_or(0);
+    let failed = |e: xcap::XCapError| ToolError::new(ErrorCode::ProgramFailed, format!("Couldn't picture the screen: {e}"));
+    let m = xcap::Monitor::from_point(centre(x, width), centre(y, height)).map_err(failed)?;
+    let (mx, my) = (i64::from(m.x().map_err(failed)?), i64::from(m.y().map_err(failed)?));
+    let (mw, mh) = (i64::from(m.width().map_err(failed)?), i64::from(m.height().map_err(failed)?));
+    // The part of the window on this screen, relative to the screen.
+    let (left, top) = (x.max(mx), y.max(my));
+    let (right, bottom) = (x.saturating_add(width).min(mx.saturating_add(mw)), y.saturating_add(height).min(my.saturating_add(mh)));
+    if right <= left || bottom <= top {
+        return Err(ToolError::new(ErrorCode::NotFound, "The window is off screen."));
+    }
+    let to_u32 = |v: i64| u32::try_from(v).unwrap_or(0);
+    let img = m.capture_region(to_u32(left - mx), to_u32(top - my), to_u32(right - left), to_u32(bottom - top)).map_err(failed)?;
+    Ok(WindowShot { title: w.title.clone(), app: w.app.clone(), width: img.width(), height: img.height(), rgba: img.into_raw() })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture_screen_area(_w: &WindowRef) -> Result<WindowShot, ToolError> {
+    Err(unsupported())
+}
+
+/// Where the window with handle `id` is now; `NotFound` once it's closed or minimised.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn locate_window(id: u32) -> Result<WindowRef, ToolError> {
+    all_windows()?
+        .iter()
+        .find(|w| w.id().ok() == Some(id) && usable(w))
+        .map(window_ref)
+        .ok_or_else(|| ToolError::new(ErrorCode::NotFound, "The window is gone (closed or minimised).").with_remediation("Start the game again."))
+}
+
+/// The window with handle `id` as it is now (it may have moved), with its picture; `NotFound` once
+/// it's closed or minimised.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn capture_window_id(id: u32) -> Result<(WindowRef, WindowShot), ToolError> {
+    let windows = all_windows()?;
+    let w = windows
+        .iter()
+        .find(|w| w.id().ok() == Some(id) && usable(w))
+        .ok_or_else(|| ToolError::new(ErrorCode::NotFound, "The window is gone (closed or minimised).").with_remediation("Start the game again."))?;
+    Ok((window_ref(w), shot_of(w)?))
+}
+
 /// Linux and the BSDs: not built in yet (ROADMAP R2.4).
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn capture_window(_pid: u32, _app_name: Option<&str>) -> Result<WindowShot, ToolError> {
+    Err(unsupported())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn find_window(_pid: u32, _app_name: Option<&str>) -> Result<WindowRef, ToolError> {
+    Err(unsupported())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn locate_window(_id: u32) -> Result<WindowRef, ToolError> {
+    Err(unsupported())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture_window_id(_id: u32) -> Result<(WindowRef, WindowShot), ToolError> {
     Err(unsupported())
 }
 

@@ -300,6 +300,9 @@ pub struct LoopConfig {
     /// A thinking level for every request, in place of the backend's own (a tool pick's
     /// `pick_effort`). None keeps the backend's.
     pub reasoning: Option<Effort>,
+    /// The project folder of a builder whose model can see (`vision`): `build_file_read` on a
+    /// picture in it sends the picture. None reads pictures as any other file (refused as binary).
+    pub pictures: Option<std::path::PathBuf>,
 }
 
 /// How long a builder may go without updating its checklist before the next step reminds it: the
@@ -327,6 +330,7 @@ impl Default for LoopConfig {
             notes: None,
             plan_nudge: None,
             reasoning: None,
+            pictures: None,
         }
     }
 }
@@ -341,6 +345,8 @@ const LOCAL_BUILDER_CORE: &[&str] = &[
     "rebuild_check",
     "rebuild_words",
     "assets_image_generate",
+    "assets_image_edit",
+    "core_media_view",
     "assets_model_generate",
     "assets_spent",
     "assets_note",
@@ -352,6 +358,20 @@ const LOCAL_BUILDER_CORE: &[&str] = &[
 
 /// Drop the Core tools a local builder doesn't need (the models that can take them all don't pass
 /// through here).
+/// The most characters of a picked tool's description a local model is sent.
+const SHORT_DESCRIPTION_CHARS: usize = 160;
+
+/// The first sentence of `text` (to its first ". " or line break), at most `max` characters.
+fn first_sentence(text: &str, max: usize) -> String {
+    let t = text.trim();
+    let end = [t.find(". ").map(|i| i + 1), t.find('\n')].into_iter().flatten().min().unwrap_or(t.len());
+    let s = t.get(..end).unwrap_or(t).trim();
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", s.get(..i).unwrap_or(s)),
+        None => s.to_string(),
+    }
+}
+
 fn lean_for_local(tools: Vec<ToolDef>, host: &dyn ToolHost) -> Vec<ToolDef> {
     tools.into_iter().filter(|t| host.toolset_of(&t.name) != Some(Toolset::Core) || LOCAL_BUILDER_CORE.contains(&t.name.as_str())).collect()
 }
@@ -386,6 +406,8 @@ pub struct AgentLoop {
     /// When the checklist was last updated, or the reminder last given (see
     /// [`LoopConfig::plan_nudge`]); set at the first step that could need one.
     plan_touched: Option<Instant>,
+    /// The note that a set `context_tokens` holds the model well under its own window was said.
+    said_window_cap: bool,
 }
 
 impl AgentLoop {
@@ -419,6 +441,12 @@ impl AgentLoop {
             // more reach the tools it left out (the pick leaves room for them).
             let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
             let mut tools: Vec<ToolDef> = self.host.tools(&every).into_iter().filter(|t| picked.contains(&t.name)).collect();
+            // A local model's context is small: each picked tool says only its first sentence.
+            if self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| s.local) {
+                for t in &mut tools {
+                    t.description = first_sentence(&t.description, SHORT_DESCRIPTION_CHARS);
+                }
+            }
             tools.push(ToolDef {
                 name: tool_selection::SEARCH_TOOL.into(),
                 description: tool_selection::search_description(),
@@ -554,6 +582,7 @@ impl AgentLoop {
                         results.push(Block::Text { text });
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
+                    context::keep_recent_pictures(&mut self.history);
                     self.save_transcript();
                     if self.failed_builds >= MAX_FAILED_BUILDS {
                         self.emit(AgentEvent::Error {
@@ -684,8 +713,24 @@ impl AgentLoop {
     /// successful summary call's usage so the message and build account for it too. With
     /// `auto_compact`, the oldest part is compacted instead ([`crate::compact`]); when that can't
     /// reach its target, the error ends the turn rather than a request the server would refuse.
+    /// The model's own window, asked from its service (the Models API for Claude) only once the
+    /// conversation outgrows the guess, so a short chat sends nothing extra; it counts as reported,
+    /// so a 1M-token model isn't held to the cloud default. True when one was learned.
+    fn learn_window(&mut self) -> bool {
+        if self.server_windows.contains_key(&self.current) {
+            return false;
+        }
+        match self.chain.get_mut(self.current).and_then(|s| s.model.context_window()) {
+            Some(window) => {
+                self.server_windows.insert(self.current, window);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
-        let budget = self.context_budget();
+        let mut budget = self.context_budget();
         let estimate = context::estimate_tokens(&self.history).max(1);
         // Without a reported count (a local server often sends none), the system prompt and tool
         // schemas are added from their text; with one, it already includes them.
@@ -696,6 +741,9 @@ impl AgentLoop {
             None => self.last_input.saturating_add(estimate.saturating_sub(self.last_history_estimate)),
             Some(overhead) => estimate.saturating_add(overhead),
         };
+        if size > budget && self.learn_window() {
+            budget = self.context_budget();
+        }
         if size <= budget {
             return Ok(None);
         }
@@ -768,7 +816,43 @@ impl AgentLoop {
 
     /// Compact the conversation to a quarter of `budget` with requests to this backend, none of
     /// which carry tools or the conversation besides the part being read. Returns their usage.
+    /// The builder's facts file ([`crate::compact::FACTS_FILE`]) as the notes carry it, read with
+    /// its own tool; `None` outside a build or before it wrote one. Cut to
+    /// [`crate::compact::MAX_FACTS_CHARS`], saying so.
+    fn facts_text(&self) -> Option<String> {
+        let input = json!({"path": crate::compact::FACTS_FILE});
+        let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
+        let v = out.to_json();
+        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        Some(crate::compact::facts_block(&text))
+    }
+
+    /// What to say when the person's `context_tokens` holds the model to less than half of what its
+    /// own window leaves room for: Opus on SCZ was held to 120,000 tokens and compacted 10 times in
+    /// 23 hours, 91 minutes in all, each time losing detail.
+    fn window_cap_note(&self) -> Option<String> {
+        let slot = self.chain.get(self.current)?;
+        let configured = if self.cfg.context_tokens == 0 { slot.context_tokens } else { self.cfg.context_tokens };
+        let window = *self.server_windows.get(&self.current)?;
+        let room = window - window / 4;
+        (configured > 0 && room >= configured.saturating_mul(2)).then(|| {
+            format!(
+                "{} is held to {configured} tokens by its context_tokens setting, but its model takes {window}, so it compacts the conversation more often than it needs to, and each compaction loses detail. Raise or remove context_tokens for {} to use the model's own window.",
+                slot.name, slot.name
+            )
+        })
+    }
+
     fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
+        if !self.said_window_cap
+            && let Some(note) = self.window_cap_note()
+        {
+            self.said_window_cap = true;
+            self.emit(AgentEvent::Status { text: note });
+        }
         let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
         let local = self.chain.get(self.current).is_some_and(|s| s.local);
         self.emit(AgentEvent::Status {
@@ -781,7 +865,12 @@ impl AgentLoop {
         let history = self.history.clone();
         let events = self.events.clone();
         let stop = self.stop.clone();
-        let recall = self.cfg.transcript.is_some().then_some(context::RECALL_HINT);
+        // The builder's facts file comes back word for word: notes round and reword the numbers it
+        // keeps (addresses, offsets, layouts).
+        let recall =
+            [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        let recall = (!recall.is_empty()).then_some(recall);
+        let recall = recall.as_deref();
         let result = {
             let current = self.current;
             let chain = &mut self.chain;
@@ -899,6 +988,7 @@ impl AgentLoop {
             }
             let events = self.events.clone();
             let mut produced = false;
+            let mut markup = CallMarkupFilter::default();
             let stop = self.stop.clone();
             let req = TurnRequest { system, messages: &self.history, tools, effort, max_tokens: crate::anthropic::MAX_TOKENS, reasoning: self.cfg.reasoning };
             let slot = self.chain.get_mut(self.current)?;
@@ -907,13 +997,23 @@ impl AgentLoop {
                 &mut |d| {
                     if let Delta::Text(t) = d {
                         produced = true;
-                        let _ = events.send(AgentEvent::TextDelta { text: t });
+                        let shown = markup.push(&t);
+                        if !shown.is_empty() {
+                            let _ = events.send(AgentEvent::TextDelta { text: shown });
+                        }
                     }
                 },
                 &stop,
             );
             match r {
-                Ok(r) => return Some(r),
+                Ok(r) => {
+                    // Markup the loop read as calls (run, or answered with a follow-up) isn't shown.
+                    let rest = markup.finish(!r.message.tool_uses().is_empty() || r.follow_up.is_some());
+                    if !rest.is_empty() {
+                        self.emit(AgentEvent::TextDelta { text: rest });
+                    }
+                    return Some(r);
+                }
                 Err(e) if e.code == ErrorCode::Cancelled => {
                     self.emit(AgentEvent::Status { text: "Stopped.".into() });
                     return None;
@@ -981,6 +1081,7 @@ impl AgentLoop {
     /// Run every tool call of one assistant message; all results go back in one user message.
     fn run_tools(&mut self, uses: &[(String, String, Value)]) -> Vec<Block> {
         let mut out = Vec::with_capacity(uses.len());
+        let mut shown = Vec::new();
         for (id, name, input) in uses {
             if self.stop.is_stopped() {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
@@ -998,13 +1099,56 @@ impl AgentLoop {
             } else {
                 (name.clone(), input.clone())
             };
+            // Another agent's name for one of our tools (`read`, `Bash`) runs as ours, and says so.
+            let loop_tool = |n: &str| matches!(n, "list_toolsets" | "enable_toolset") || n == tool_selection::SEARCH_TOOL || n == tool_selection::CALL_TOOL;
+            let (name, input, asked) = match crate::tool_alias::ours(&name, &input, |n| loop_tool(n) || self.host.toolset_of(n).is_some()) {
+                Some((ours, mapped)) => (ours, mapped, Some(name)),
+                None => (name, input, None),
+            };
             let (name, input) = (&name, &input);
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
-            let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            let (content, ok, summary, evidence_id) = match self.picture(name, input) {
+                Some(Ok(picture)) => {
+                    let path = match &picture {
+                        Block::Image { path, .. } => path.clone(),
+                        _ => String::new(),
+                    };
+                    shown.push(picture);
+                    (json!({"path": path, "picture": "shown to you below"}).to_string(), true, format!("Looked at {path}"), None)
+                }
+                Some(Err(e)) => (error_text(&e), false, e.message, None),
+                None => self.run_one(id, name, input.clone()),
+            };
+            let content = match &asked {
+                Some(asked) => format!("{}\n{content}", crate::tool_alias::note(asked, name)),
+                None => content,
+            };
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
+        // After every result: a tool message takes only text, so the pictures follow them.
+        for picture in shown {
+            if let Block::Image { path, .. } = &picture {
+                out.push(Block::Text { text: format!("{path}:") });
+            }
+            out.push(picture);
+        }
         out
+    }
+
+    /// For a builder that can see, `build_file_read` on a picture: the picture itself, or why it
+    /// can't be shown. None for anything else, which runs as usual.
+    fn picture(&self, name: &str, input: &Value) -> Option<Result<Block, ToolError>> {
+        let root = self.cfg.pictures.as_deref()?;
+        if name != "build_file_read" {
+            return None;
+        }
+        let rel = input.get("path").and_then(Value::as_str)?;
+        let ext = std::path::Path::new(rel).extension()?.to_string_lossy().to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            return None;
+        }
+        Some(crate::picture::read(root, rel))
     }
 
     fn run_one(&mut self, call_id: &str, name: &str, input: Value) -> (String, bool, String, Option<String>) {
@@ -1076,8 +1220,11 @@ impl AgentLoop {
         {
             r = match self.ask_consent(call_id, name, &e.message) {
                 Some(true) => self.host.call(name, input, true, cancel),
-                Some(false) => Err(ToolError::new(ErrorCode::ConsentRequired, "The user said no to running this tool.")
-                    .with_remediation("Find another way that doesn't run code or change a device, or explain why it's needed.")),
+                // Not always the person: a build answers for them by its settings. Say what's
+                // known, so nobody is told they refused something they never saw.
+                Some(false) => Err(ToolError::new(ErrorCode::ConsentRequired, "Running this tool wasn't allowed here.").with_remediation(
+                    "Find another way that doesn't run code or change a device, or tell the person what it's for and how to allow it (in a build: Settings → Builds → Play to compare, or runtime study, for playing and picturing programs).",
+                )),
                 None => Err(ToolError::cancelled()),
             };
         }
@@ -1165,7 +1312,8 @@ impl ApiConversation {
         let waiters: Waiters = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
         // A kept conversation continues where it stopped, in the mode it ran in.
-        let history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
+        let mut history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
+        crate::picture::make_sendable(&mut history);
         let resumed = !history.is_empty();
         // A new conversation replaces the kept one at its first save: the old one's archive goes
         // with it, so the builder never reads another conversation's messages as its own.
@@ -1192,6 +1340,7 @@ impl ApiConversation {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            said_window_cap: false,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1279,11 +1428,106 @@ impl Conversation for ApiConversation {
     }
 }
 
+/// Holds back a reply's words from a line that starts a tool call written as text
+/// (`<tool_call>`, the markup a Qwen model writes when the server doesn't turn it into a call),
+/// so the feed doesn't show markup the loop then reads as a call. Other lines stream as they
+/// come; a line that might still become `<tool_call>` waits until it can't.
+#[derive(Default)]
+struct CallMarkupFilter {
+    /// The current line, while it might still start a call.
+    line: String,
+    /// The current line has been shown: it doesn't start a call.
+    shown: bool,
+    /// Everything from the line that starts a call.
+    held: Option<String>,
+}
+
+impl CallMarkupFilter {
+    const MARK: &'static str = "<tool_call>";
+
+    /// What of `text` can be shown now.
+    fn push(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        for piece in text.split_inclusive('\n') {
+            if let Some(held) = &mut self.held {
+                held.push_str(piece);
+                continue;
+            }
+            let ends = piece.ends_with('\n');
+            if self.shown {
+                out.push_str(piece);
+                self.shown = !ends;
+                continue;
+            }
+            self.line.push_str(piece);
+            let start = self.line.trim_start();
+            if start.starts_with(Self::MARK) {
+                self.held = Some(std::mem::take(&mut self.line));
+            } else if ends || (!start.is_empty() && !Self::MARK.starts_with(start)) {
+                out.push_str(&std::mem::take(&mut self.line));
+                self.shown = !ends;
+            }
+        }
+        out
+    }
+
+    /// The rest once the reply is complete: what was held is dropped when the loop read it as
+    /// calls (`called`), and shown when it turned out to be words.
+    fn finish(&mut self, called: bool) -> String {
+        let mut rest = std::mem::take(&mut self.line);
+        if let Some(held) = self.held.take()
+            && !called
+        {
+            rest.push_str(&held);
+        }
+        rest
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::model::TurnResult;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_local_model_is_sent_the_first_sentence_of_a_picked_tool() {
+        assert_eq!(first_sentence("Reads a file. Paged: offset and limit.", 160), "Reads a file.");
+        assert_eq!(first_sentence("One line\nthen details", 160), "One line");
+        assert_eq!(first_sentence("v1.2 is fine. More.", 160), "v1.2 is fine.", "a dot inside a word isn't an end");
+        assert_eq!(first_sentence(&"é".repeat(300), 10), format!("{}…", "é".repeat(10)), "cut on characters");
+        assert_eq!(first_sentence("  ", 10), "");
+    }
+
+    /// Qwen's tool-call markup reached the feed as text while the loop ran it (or told the model
+    /// the tool doesn't exist): it's held back, words around it stream, and markup that turns out
+    /// to be words is shown at the end.
+    #[test]
+    fn tool_call_markup_is_kept_out_of_the_feed() {
+        let call = "<tool_call>\n<function=read>\n<parameter=path>\napp/game.gd\n</parameter>\n</function>\n</tool_call>";
+        let reply = format!("I'll look at the script.\n\n{call}");
+        // Every way the stream can be split.
+        for size in 1..=reply.len() {
+            let mut filter = CallMarkupFilter::default();
+            let chars = reply.chars().collect::<Vec<_>>();
+            let mut shown = chars.chunks(size).map(|c| filter.push(&c.iter().collect::<String>())).collect::<String>();
+            assert_eq!(shown, "I'll look at the script.\n\n", "split every {size}");
+            shown.push_str(&filter.finish(true));
+            assert_eq!(shown, "I'll look at the script.\n\n");
+        }
+        let mut filter = CallMarkupFilter::default();
+        assert_eq!(filter.push("  <tool_call>\nnot really"), "");
+        assert_eq!(filter.finish(false), "  <tool_call>\nnot really", "words after all");
+        let mut filter = CallMarkupFilter::default();
+        assert_eq!(filter.push("<to"), "", "might still be a call");
+        assert_eq!(filter.push("p of the file"), "<top of the file");
+        assert_eq!(filter.push(" says <tool_call>\n"), " says <tool_call>\n", "only at the start of a line");
+        assert_eq!(filter.push("<b>"), "<b>");
+        assert_eq!(filter.finish(true), "");
+        let mut filter = CallMarkupFilter::default();
+        assert_eq!(filter.push("<tool"), "");
+        assert_eq!(filter.finish(false), "<tool", "an unfinished line is shown at the end");
+    }
 
     /// Paths of boolean sub-schemas in `v`.
     fn boolean_subschemas(v: &Value, path: &str, out: &mut Vec<String>) {
@@ -1495,7 +1739,7 @@ pub(crate) mod tests {
         fn toolset_of(&self, id: &str) -> Option<Toolset> {
             match id {
                 "look" => Some(Toolset::Core),
-                "build_command_run" => Some(Toolset::Core),
+                "build_command_run" | "build_file_read" => Some(Toolset::Core),
                 "danger" => Some(Toolset::Runtime),
                 _ => None,
             }
@@ -1512,6 +1756,11 @@ pub(crate) mod tests {
             }
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
+            }
+            if id == "build_file_read" && input.get("path").and_then(Value::as_str) == Some(crate::compact::FACTS_FILE) {
+                return Ok(ToolOutput::Value(
+                    json!({"path": crate::compact::FACTS_FILE, "text": "Zombie sight: 400 world units (FUN_00482490 at 0x484920).\n"}),
+                ));
             }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
@@ -1590,7 +1839,9 @@ pub(crate) mod tests {
         assert!(matches!(&r2.blocks[2], Block::ToolResult { is_error: true, content, .. } if content.contains("INVALID_JSON")));
         // turn 3 allowed, turn 4 declined
         assert!(matches!(&seen[3].last().unwrap().blocks[0], Block::ToolResult { is_error: false, .. }));
-        assert!(matches!(&seen[4].last().unwrap().blocks[0], Block::ToolResult { is_error: true, content, .. } if content.contains("said no")));
+        assert!(
+            matches!(&seen[4].last().unwrap().blocks[0], Block::ToolResult { is_error: true, content, .. } if content.contains("wasn't allowed here") && !content.contains("said no"))
+        );
         let calls = host.calls.lock().unwrap().clone();
         assert!(calls.contains(&("danger".into(), true)));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
@@ -1639,6 +1890,73 @@ pub(crate) mod tests {
         assert!(wire[0]["role"] == "tool" && wire[1]["role"] == "user", "{wire:?}");
     }
 
+    /// A model that can see (`vision`) is sent the pictures its builder reads: the result says so,
+    /// the picture follows every result, and each API gets it in its own shape. A builder without
+    /// it, a path outside the project, a picture too large and a file that isn't one are told why.
+    #[test]
+    fn a_builder_that_can_see_is_sent_the_pictures_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nrest of the picture";
+        std::fs::create_dir_all(dir.path().join("reference")).unwrap();
+        std::fs::write(dir.path().join("reference/picture-1.png"), png).unwrap();
+        std::fs::write(dir.path().join("reference/fake.png"), b"plain text").unwrap();
+        let read = |id: &str, path: &str| Block::ToolUse { id: id.into(), name: "build_file_read".into(), input: json!({"path": path}) };
+        let run = |pictures: Option<std::path::PathBuf>, uses: Vec<Block>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let script = Scripted {
+                turns: VecDeque::from([turn(uses, StopReason::ToolUse), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
+                seen: seen.clone(),
+            };
+            let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { pictures, ..LoopConfig::default() }).unwrap();
+            c.send("Look at the reference.");
+            drain_until_done(&mut c, |_, _| {});
+            let last = seen.lock().unwrap()[1].last().unwrap().clone();
+            let calls = host.calls.lock().unwrap().len();
+            (last, calls)
+        };
+        let (sent, calls) = run(Some(dir.path().to_path_buf()), vec![read("a", "reference/picture-1.png"), read("b", "notes.txt")]);
+        assert_eq!(calls, 1, "only the text file reaches the engine's tool");
+        assert!(matches!(&sent.blocks[0], Block::ToolResult { content, is_error: false, .. } if content.contains("shown to you below")), "{sent:?}");
+        assert!(matches!(&sent.blocks[1], Block::ToolResult { tool_use_id, .. } if tool_use_id == "b"), "every result comes before the pictures");
+        assert!(matches!(&sent.blocks[3], Block::Image { path, media_type, .. } if path == "reference/picture-1.png" && media_type == "image/png"), "{sent:?}");
+        let wire = crate::openai::messages_json(&sent, false);
+        assert!(wire[0]["role"] == "tool" && wire[1]["role"] == "tool" && wire[2]["role"] == "user", "{wire:?}");
+        let url = wire[2]["content"][1]["image_url"]["url"].as_str().unwrap();
+        use base64::Engine as _;
+        assert_eq!(url, format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)));
+        let claude = crate::anthropic::message_json(&sent);
+        assert!(claude["content"][3]["type"] == "image" && claude["content"][3]["source"]["media_type"] == "image/png", "{claude}");
+
+        let (blind, calls) = run(None, vec![read("a", "reference/picture-1.png")]);
+        assert_eq!(calls, 1, "without vision a picture is read as any file");
+        assert!(!blind.blocks.iter().any(|b| matches!(b, Block::Image { .. })));
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.png"), png).unwrap();
+        let escape = format!("../{}/secret.png", outside.path().file_name().unwrap().to_string_lossy());
+        for (path, why) in [(escape.as_str(), "outside the project"), ("reference/fake.png", "isn't a PNG, JPEG, GIF or WebP")] {
+            let (refused, _) = run(Some(dir.path().to_path_buf()), vec![read("a", path)]);
+            assert!(matches!(&refused.blocks[0], Block::ToolResult { content, is_error: true, .. } if content.contains(why)), "{path}: {refused:?}");
+            assert!(!refused.blocks.iter().any(|b| matches!(b, Block::Image { .. })));
+        }
+    }
+
+    /// Each picture goes with every request, so only the latest few stay; older ones say where
+    /// they were.
+    #[test]
+    fn only_the_latest_pictures_stay_in_the_conversation() {
+        let picture = |n: usize| Block::Image { path: format!("p{n}.png"), media_type: "image/png".into(), data: "AAAA".into() };
+        let mut history: Vec<Msg> = (0..6).map(|n| Msg { role: Speaker::User, blocks: vec![picture(n)] }).collect();
+        assert_eq!(context::keep_recent_pictures(&mut history), 2);
+        assert!(matches!(&history[0].blocks[0], Block::Text { text } if text.contains("p0.png") && text.contains("read it again")));
+        assert!(matches!(&history[1].blocks[0], Block::Text { .. }));
+        assert!(history[2..].iter().all(|m| matches!(m.blocks[0], Block::Image { .. })));
+        assert_eq!(context::keep_recent_pictures(&mut history), 0);
+        assert_eq!(context::estimate_tokens(&history[5..]), context::PICTURE_TOKENS, "a picture's size isn't its base64's");
+    }
+
     /// A [`Scripted`] model that also records the tools each request offers.
     struct OfferedTools {
         script: Scripted,
@@ -1653,6 +1971,44 @@ pub(crate) mod tests {
         fn model(&self) -> String {
             "scripted".into()
         }
+    }
+
+    /// A local model called `read` and `build_file_run` (names from other coding agents) and lost
+    /// a turn each time. A name we know runs as our tool, with our argument names, and its result
+    /// says which tool that was.
+    #[test]
+    fn another_agents_tool_name_runs_as_ours_and_says_so() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let use_ = |id: &str, name: &str, input: Value| turn(vec![Block::ToolUse { id: id.into(), name: name.into(), input }], StopReason::ToolUse);
+        let script = Scripted {
+            turns: VecDeque::from([
+                use_("a", "Bash", json!({"command": "cargo build", "description": "Build it"})),
+                use_("b", "frobnicate", json!({})),
+                turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+            ]),
+            seen: seen.clone(),
+        };
+        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig::default()).unwrap();
+        c.send("Go");
+        let events = drain_until_done(&mut c, |_, _| {});
+        assert!(host.calls.lock().unwrap().contains(&("build_command_run".into(), false)), "{:?}", host.calls.lock().unwrap());
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolStarted { tool, input, .. } if tool == "build_command_run" && input == &json!({"command": "cargo build"}))
+            ),
+            "{events:?}"
+        );
+        let seen = seen.lock().unwrap();
+        let result = |i: usize| match &seen[i].last().unwrap().blocks[0] {
+            Block::ToolResult { content, is_error, .. } => (content.clone(), *is_error),
+            other => panic!("{other:?}"),
+        };
+        let (ran, failed) = result(1);
+        assert!(!failed && ran.starts_with("(`Bash` isn't a tool here; it ran as build_command_run"), "{ran}");
+        let (unknown, failed) = result(2);
+        assert!(failed && unknown.contains("No tool named frobnicate"), "{unknown}");
     }
 
     /// A picked list can miss a tool the model needs. Beside the pick it's offered search_tools,
@@ -1942,6 +2298,7 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            said_window_cap: false,
         };
         (agent, received, host)
     }
@@ -1981,6 +2338,57 @@ pub(crate) mod tests {
         assert!(done.contains(&format!("of its {budget}-token limit")), "{done}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
+    }
+
+    /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
+    /// file comes back after each compaction word for word, and again after the next one, once.
+    #[test]
+    fn the_facts_file_comes_back_word_for_word_after_each_compaction() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app.", "Goal: a notes app, still."]);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        let fact = "Zombie sight: 400 world units (FUN_00482490 at 0x484920).";
+        let carried = |agent: &AgentLoop| agent.history.iter().map(Msg::text).filter(|t| t.contains(fact)).count();
+        assert_eq!(carried(&agent), 1, "{:?}", agent.history.iter().map(Msg::text).collect::<Vec<_>>());
+        assert!(agent.history.iter().any(|m| m.text().contains(crate::compact::FACTS_FILE)));
+        // Grown past the limit again: still once, not twice.
+        agent.history.extend(long_build(30).into_iter().skip(1));
+        agent.cfg.context_tokens = context::estimate_tokens(&agent.history) - 100;
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert_eq!(carried(&agent), 1);
+    }
+
+    /// Opus was held to 120,000 tokens by a setting while its model takes far more. Once its window
+    /// is known, the first compaction says so, once; a setting near the window says nothing.
+    #[test]
+    fn a_setting_far_under_the_models_window_is_said_once() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, events, _host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app.", "Goal: still."]);
+        agent.server_windows.insert(0, budget * 10);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        agent.history.extend(long_build(30).into_iter().skip(1));
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        let said: Vec<String> = events
+            .try_iter()
+            .filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None })
+            .filter(|t| t.contains("context_tokens setting"))
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&format!("held to {budget} tokens")) && said[0].contains(&format!("takes {}", budget * 10)), "{}", said[0]);
+        let (mut near, events, _host) = compacting_loop(long_build(30), budget, 1, vec!["Goal: a notes app."]);
+        near.server_windows.insert(0, budget + budget / 2);
+        near.fit_context("A system prompt.", &[]).unwrap();
+        assert!(!events.try_iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("context_tokens setting"))));
+    }
+
+    #[test]
+    fn a_long_facts_file_is_cut_and_says_where_the_rest_is() {
+        let short = crate::compact::facts_block("a = 1");
+        assert!(short.contains("<<<facts>>>\na = 1\n<<<end of facts>>>") && !short.contains("goes on"), "{short}");
+        let long = crate::compact::facts_block(&"x".repeat(crate::compact::MAX_FACTS_CHARS + 50));
+        assert!(long.contains("It goes on") && long.len() < crate::compact::MAX_FACTS_CHARS + 400);
     }
 
     /// Records the thinking level each request asked for.
@@ -2134,9 +2542,33 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            said_window_cap: false,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
+        // The model's own window (the Models API for Claude) counts as reported.
+        struct Wide;
+        impl ChatModel for Wide {
+            fn turn(&mut self, _req: &TurnRequest<'_>, _on: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                Err(ToolError::internal("not called"))
+            }
+            fn model(&self) -> String {
+                "wide".into()
+            }
+            fn context_window(&mut self) -> Option<u64> {
+                Some(1_000_000)
+            }
+        }
+        let real = std::mem::replace(&mut agent.chain[0].model, Box::new(Wide));
+        let set = std::mem::replace(&mut agent.chain[0].context_tokens, 0);
+        assert!(agent.learn_window(), "asked once the conversation outgrows the guess");
+        assert!(!agent.learn_window(), "and not again");
+        assert_eq!(agent.context_budget(), 750_000, "three quarters of the model's own window");
+        agent.chain[0].context_tokens = 900_000;
+        assert_eq!(agent.context_budget(), 750_000, "a larger set budget doesn't pass the window");
+        agent.chain[0].model = real;
+        agent.chain[0].context_tokens = set;
+        agent.server_windows.clear();
         // A window the server reported (#962) replaces the local guess but not a smaller set budget.
         agent.server_windows.insert(0, 65_536);
         assert_eq!(agent.context_budget(), 1000, "a budget that was set stays the most");

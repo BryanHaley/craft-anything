@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Mida ehitaja tohib 
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Vaikimisi järgib automaatrežiimi: kui see on sees, tehakse tagasipööratavad toimingud ära ja ülejäänud keeldutakse; kui see on väljas, küsib ehitaja.
 Connecting to {name}… {seconds} s	Ühendamine: {name}… {seconds} s
 Stopped adding {name}.	{name} lisamine peatati.
+Add a picture server	Lisa piltide server
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Iga teenus, mis räägib OpenAI pildi-API-d: OpenAI ise, lüüs nagu LiteLLM või server selles arvutis.
+name, e.g. My images	nimi, nt Minu pildid
+Picture server name	Piltide serveri nimi
+address, e.g. https://api.openai.com/v1	aadress, nt https://api.openai.com/v1
+Picture server address	Piltide serveri aadress
+model, e.g. gpt-image-1	mudel, nt gpt-image-1
+Picture model name	Pildimudeli nimi
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Mis üks pilt seal maksab, arvestatakse iga projekti eelarvest (0 selle arvuti serveri puhul).
+Picture server key	Piltide serveri võti
+The address starts with https:// or http://.	Aadress algab https:// või http://.
+No key	Võtit pole
+Edit a picture	Muuda pilti
+Start a game to play	Käivita mäng mängimiseks
+Play a game	Mängi mängu
+Watch a game	Jälgi mängu
+Stop a game	Peata mäng
+Play the original and the rebuild	Mängi originaali ja ülesehitust
+Look at a picture or video	Vaata pilti või videot
+Pause a game	Peata mäng ajutiselt
+Play to compare	Mängi võrdlemiseks
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Mängud: iga kontroll mängib ka originaali ja ehitust samamoodi ning näitab neid kõrvuti. Mängimise ajal võtab see ekraani ja klaviatuuri üle.
+Play both	Mängi mõlemat
+Tools always offered	Alati pakutavad tööriistad
+A tool's id	Tööriista ID
+Change the tools always offered	Muuda alati pakutavaid tööriistu
+Tools always offered in a project	Projektis alati pakutavad tööriistad
+Define a struct	Määra struktuur
+Name a local	Nimeta kohalik muutuja
+Set the type at an address	Määra tüüp aadressil
+Run a routine on an emulated CPU	Käivita rutiin emuleeritud protsessoril
+Run .NET methods with chosen inputs	Käivita .NET-i meetodid valitud sisenditega
+High accuracy	Suur täpsus
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep ja ehitus, mis tõestab vastavust: see selgitab kõigepealt välja originaali nimed, liidesed ja tähtsad rutiinid, seejärel testib oma rutiine originaali juhtumitega ja võrdleb liideseid täpselt.

@@ -491,6 +491,48 @@ that checks the PID), and test by killing the owner, not by dropping the guard.
 **Stopping a long run leaves children behind** unless every program goes through
 `craft_anything_platform::process`. After stopping one, check that its child processes are gone.
 
+**An old game that asked for administrator rights, and a fix that quietly granted them.** SCZ's
+"Windows XP SP2" compatibility mode makes Windows refuse a plain start (error 740). Starting it
+through the shell with `__COMPAT_LAYER=RunAsInvoker` looked like a fix, but on a computer set to
+elevate without asking (`ConsentPromptBehaviorAdmin = 0`) the shell simply ran it as
+administrator, so its keys and pauses were refused while every call "succeeded". Stored
+compatibility layers can't be dropped from the environment either. Refuse to start such a
+program and say which mode asks for it; check a started program's rights (a readable process
+handle), not only that it started.
+
+**A Windows switch read as a folder.** Auto mode's "deletes outside the project" check took every
+word starting with `/` as an absolute path, so `rmdir /s /q D:\…\app\Library` deleted "/s" and "/q",
+outside the project, and was refused; every Windows delete with a switch was, wherever it pointed.
+A builder then moved 600 files aside instead of deleting them. Read a command's words as that shell
+does: in `rmdir`, `rd`, `del` and `erase`, `/x` is a switch.
+
+**An engine recorded once and kept for good.** A game's stack was never updated once it was a game
+engine (so the project stayed a game), so SCZ, started as Unity and rebuilt in Godot, was built by
+Unity on every check: licensing errors and Unity package imports in a Godot game. An engine's own
+project file in app/ decides which engine a game is now.
+
+**A refusal blamed on the person.** A build answers its API builder's consent requests itself
+(yes for the Build tools, no for the rest), and the agent loop reported every no as "The user said no
+to running this tool". New game tools that need consent were refused at once, and the builder told
+the person they had declined something they never saw. When code answers for the person, say so
+and say how to allow it; and when adding a tool that needs consent, check how a build answers for it.
+
+**A picture that waited for the game.** `xcap`'s window capture uses `PrintWindow`, which asks the
+program to draw a copy; a busy game took 40 s a picture, and a stuck one would never answer.
+Picture the window's area from the screen (`capture_screen_area`), and give anything that waits
+on another program's thread a time limit.
+
+**A DLL beside the game that the game never loaded.** DirectX 7 for VB (`dx7vb.dll`) is created
+through COM and loads `ddraw.dll` and the rest by full system path, so a wrapper DLL beside the
+game changed nothing. A manifest beside the exe (registration-free COM for `dx7vb`'s class)
+plus a patch of the copy's loader (no system folder, no leading backslash) made it load the
+wrapper. Check which DLLs a process really loaded (32-bit PowerShell's `Get-Process … .Modules`)
+before believing a wrapper works.
+
+**A PowerShell variable that wasn't the one it looked like.** The input helper kept the helper type
+in `` and a point in ``; PowerShell names ignore case, so one overwrote the other and every
+call failed. Give PowerShell variables names that differ by more than case.
+
 **Separate target folders fill the disk.** Agents given their own `CARGO_TARGET_DIR` under
 `target/` (to avoid locking a running exe) left them behind; one reached 79 GB and the disk filled
 mid-build ("not enough space", os error 112). Delete an agent's target folder when its work is
@@ -745,6 +787,11 @@ field what it counts, and test each producer with the case where they differ (he
 Update STATUS, the roadmap and generated docs (`cargo xtask tools`, `cargo xtask schemas`) in the
 same PR as the change.
 
+**A settings tool that only worked in Deep mode.** `project_tools_always` changes a project's own
+`craft.json`, but wasn't added to `clean_room.rs`, so in Clean room the app's Add did nothing; its
+unit test ran in Deep mode and passed. A tool that never touches the target goes on the Clean room
+list when it's added, and its UI is tested in the mode the app starts in.
+
 **A tool's title is a UI string.** A PR that added an engine tool and no UI passed every check run
 for it locally, and CI's `cargo xtask i18n-coverage` failed: the app shows tool titles, so each
 needs a translation in every catalog. Run `cargo xtask i18n-coverage` for any PR that adds a tool
@@ -779,6 +826,45 @@ Test the next serialized request as well as whether a tool ran.
 builder loop saved the reset only after a successful turn. A failed or cancelled turn had already
 removed the note, so reopening kept the old unchanged-turn count. Persist deferred request state
 on terminal errors too, outside provider retries; keep the original outcome if that save also fails.
+
+**A model's ability decided by the kind of backend.** Every API backend was treated as blind
+(`sees_pictures = !api_loop`) because the loop had no way to send a picture, so a multimodal Qwen
+was told "You can't look at pictures" and said so to the person. What a model can do belongs to the
+model (a setting, or a probe), not to the transport; when a limit is ours, say so in the code and
+the roadmap rather than in the prompt as a fact about the model.
+The first version then sent pictures in whatever format the file was; a LiteLLM server took the
+PNG and refused the WebP with 400, and as the picture stayed in the kept conversation, every retry
+would have failed too. Send the formats every API takes (PNG, JPEG) and convert the rest, and make
+anything kept in a conversation sendable when it's loaded, not only when it's added.
+It happened again the other way: `vision` unset meant "can't see" for every API backend, Claude
+included, so an Opus builder got the play check's pictures only as paths, and a build that looked
+nothing like SCZ was called ready. A setting that's unset uses what the model is known to do
+(`BackendEntry::sees_pictures`: Claude sees pictures).
+
+**A game started behind another window.** Windows doesn't let a program started from the
+background take the front, so SCZ opened behind the Craft Anything window; its DirectDraw set-up
+failed with a VB error box hidden behind its own full-screen form, and it took no keys. The next
+Escape closed the box and the game, and the guard said "Another window came to the front". Every
+picture was of the app, or of a frozen screen. Bring a game to the front as soon as its window
+appears, and when a run stops, say what's in front (the guard now names it) before believing
+the person did something.
+And an argument the original never had: the builder gave the original `--seed 1` (meant for its
+rebuild); SCZ reads its command line and hung in its story. Pass the original only what it's
+known to take.
+
+**A check that passed on what it never looked at.** The play check compared 3 of 12 checkpoints
+(the original stopped when another window came to the front) and passed, and its pixel score
+was only reported; the picture likeness of 33% passed too, as no bar was set. A comparison that
+stopped early is a failure that names what's missing, and a verdict that decides a pass needs a
+judge that can see (the builder's model), not a score that only reports.
+
+**A stop that waited for the server to speak.** A model request looked at its stop only as each
+event arrived, so one still queued, or reading a long prompt, stayed connected after it was given
+up: the tool picker stopped waiting after 180 s, but its request kept the only slot of a
+one-at-a-time gateway, and the builder's next request was refused with 429. A stop must end the
+wait itself and close the connection (`http::stream_agent`'s stoppable transport). And end such
+a wait with `ConnectionAborted`, never `Interrupted`: std's readers retry that kind, and the first
+version spun in a loop instead of stopping.
 
 **A cap sized for a runaway, met by a productive build.** The builder's 400-step cap was set
 after a model spent 9.4M tokens never compiling (#399); once failed builds in a row stopped that,
@@ -984,6 +1070,10 @@ answer, so a 512k-window build that called `web_search` stopped its turn after 3
 failed its check. Text recovery that only knows the formats seen so far ends a turn silently on
 the next one: read a model's own call format, and when it names a tool it doesn't have, tell it
 so and name the ones it has, rather than ending.
+The fix read the calls only once the reply was complete, but the reply had already streamed to
+the feed word by word, so the person saw every recovered call as raw markup. Whatever a reply's
+text can turn into after it's read (a call, a request to try again) is held back while it
+streams, and shown only if it turns out to be words.
 
 **A view that asked to be scrolled on every frame.** The command palette called `scroll_to_me` on
 the selected row each frame, so the wheel's scroll was pulled back to it at once and the list

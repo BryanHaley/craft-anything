@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 schemars = { workspace = true }
+# Pictures go to a model that can see as base64 (the engine's version).
+base64 = "0.22"
+# Pictures some servers refuse (WebP, GIF) or that are too large are sent as PNG or JPEG.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 craft-anything-evidence = { workspace = true }
 craft-anything-engine = { workspace = true }
 craft-anything-engines = { workspace = true }

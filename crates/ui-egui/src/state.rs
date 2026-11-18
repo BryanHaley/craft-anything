@@ -437,6 +437,9 @@ pub struct UiState {
     /// dismissed, so a later message never hides one.
     pub toasts: Vec<(String, bool)>,
     pub make: MakeDraft,
+    /// A tool id being typed for the open project's always-offered tools.
+    #[serde(default)]
+    pub always_tool_draft: String,
     /// The open project's activity.
     pub feed: Vec<FeedItem>,
     /// The follow-up box on the project screen.
@@ -565,6 +568,7 @@ impl Default for UiState {
             url_input: String::new(),
             toasts: Vec::new(),
             make: MakeDraft::default(),
+            always_tool_draft: String::new(),
             feed: Vec::new(),
             project_input: String::new(),
             project_attachments: Vec::new(),

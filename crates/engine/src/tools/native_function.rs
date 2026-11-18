@@ -34,12 +34,12 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_function_disassemble",
             "Function assembly",
-            "The function's assembly as one text listing (address, bytes, instruction, names).",
+            "The function's assembly as text (address, bytes, instruction, names), a page at a time: offset/limit in instructions (400 a page), or from/to addresses for a range.",
             "See the machine instructions of a function.",
             Native,
             e,
             t,
-            schema_of::<ProcParams>,
+            schema_of::<DisasmParams>,
             native_function_disassemble,
         ),
         spec(
@@ -165,6 +165,33 @@ pub struct ProcParams {
     pub function: String,
 }
 
+/// The instructions a page of [`native_function_disassemble`] shows unless asked for more.
+pub const DISASM_PAGE: usize = 400;
+/// The most instructions one page may show.
+pub const DISASM_MAX_PAGE: usize = 4000;
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisasmParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Function name or address (0x-hex; any address inside it works).
+    pub function: String,
+    /// Skip this many instructions (for the next page).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Instructions per page (400 unless set; 4000 at most).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Only instructions at or after this address (0x-hex).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Only instructions before this address (0x-hex).
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -241,11 +268,21 @@ fn native_function_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 }
 
 fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    with_proc!(ctx, params, ProcParams, |p, st, t, f| {
-        let insns = st.prog.instructions(&st.img, f, true);
+    with_proc!(ctx, params, DisasmParams, |p, st, t, f| {
+        let all = st.prog.instructions(&st.img, f, true);
+        // A big function was one 190 KB string: it comes a page at a time, within an address range
+        // when one is given.
+        let from = p.from.as_deref().map(super::parse_address).transpose()?;
+        let to = p.to.as_deref().map(super::parse_address).transpose()?;
+        let in_range: Vec<_> = all.iter().filter(|i| from.is_none_or(|a| i.addr >= a) && to.is_none_or(|b| i.addr < b)).collect();
+        let offset = p.offset.unwrap_or(0).min(in_range.len());
+        let limit = p.limit.unwrap_or(DISASM_PAGE).clamp(1, DISASM_MAX_PAGE);
+        let insns: Vec<_> = in_range.iter().skip(offset).take(limit).copied().collect();
+        let next = offset.saturating_add(insns.len());
+        let more = next < in_range.len();
         let mut text = String::new();
         let mut last_block = None;
-        for i in &insns {
+        for i in insns.iter().copied() {
             let block = f.block_at(i.addr).map(|b| b.start);
             if block != last_block {
                 if let Some(n) = name_of(t, &st.prog, i.addr) {
@@ -276,10 +313,23 @@ fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
             text.push('\n');
         }
         let name = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
+        let mut result = json!({
+            "function": f.name, "entry": hex(f.entry), "assembly": text, "instructions": insns.len(),
+            "offset": offset, "total": in_range.len(), "more": more,
+        });
+        if more {
+            result["next_offset"] = json!(next);
+        }
+        let coverage =
+            if more || offset > 0 { Coverage::page(insns.len() as u64, in_range.len() as u64, offset as u64) } else { Coverage::complete(insns.len() as u64) };
         let e = ev(ctx, "native_function_disassemble", params_json(&p))?
-            .result(json!({"function": f.name, "entry": hex(f.entry), "assembly": text, "instructions": insns.len()}))
-            .summary(format!("{} instructions of {name}.", insns.len()))
-            .coverage(Coverage::complete(insns.len() as u64))
+            .result(result)
+            .summary(if more || offset > 0 {
+                format!("Instructions {}-{} of {} in {name}.", offset.saturating_add(1), next, in_range.len())
+            } else {
+                format!("{} instructions of {name}.", insns.len())
+            })
+            .coverage(coverage)
             .location(Location::address(f.entry))
             .build()?;
         Ok(ToolOutput::evidence(e))
@@ -383,22 +433,28 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     // which analysed the whole program and finds the function containing it.
     // Ghidra may load the program somewhere else (a position-independent ELF goes to 0x100000),
     // so the deep hook is told whose address this is: ours, or one from a name Ghidra made.
-    let (at, our_base, unknown) = {
+    let (at, our_base, unknown, cases) = {
         let st = native(ctx)?;
         let t = ctx.session.active()?;
         let our_base = st.img.bin.image_base;
         match resolve_function(t, &st.prog, &p.function) {
-            Ok(f) => (super::deep::At::Ours(f.entry), our_base, None),
+            Ok(f) => (super::deep::At::Ours(f.entry), our_base, None, (switch_strings(&st.img, &st.prog, f), vb6_hints(&st.img, &st.prog, f))),
             Err(e) => match ghidra_address(&p.function).filter(|_| !ctx.session.clean_room()) {
-                Some(a) if is_ghidra_name(&p.function) => (super::deep::At::Engine(a), our_base, Some(e)),
-                Some(a) => (super::deep::At::Ours(a), our_base, Some(e)),
+                Some(a) if is_ghidra_name(&p.function) => (super::deep::At::Engine(a), our_base, Some(e), Default::default()),
+                Some(a) => (super::deep::At::Ours(a), our_base, Some(e), Default::default()),
                 None => return Err(e),
             },
         }
     };
+    // The strings each switch case loads, which a decompiler may print as an empty case.
+    let (cases, vb6) = cases;
+    let mut extra = vb6.clone();
+    if !cases.is_empty() {
+        extra.insert("switch_cases".into(), Value::Array(cases.clone()));
+    }
     // Deep mode (Ghidra) is preferred through this same tool id when it is on and available;
     // otherwise, and whenever anything about it fails, we use the built-in clean-room lifter.
-    let why_not_deep = match super::deep::pseudo_code(ctx, at, our_base, params_json(&p)) {
+    let why_not_deep = match super::deep::pseudo_code(ctx, at, our_base, params_json(&p), extra) {
         Ok(result) => return result,
         Err(why) => why,
     };
@@ -418,8 +474,18 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let names = |a: u64| user.get(&a).cloned();
     let name = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
     let ps = lift(&st.img, &st.prog, f, &names);
+    let (text, guesses) = super::deep::with_names(&ps.text, f.entry, &t.annotations);
     let e = ev(ctx, "native_function_pseudocode", params_json(&p))?
-        .result(json!({"function": name_of(t, &st.prog, f.entry), "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": ps.text, "calls": ps.calls, "strings": ps.strings, "structured": ps.structured, "gotos": ps.gotos, "inline_asm": ps.asm_fallbacks, "engine": "clean-room lifter"}))
+        .result({
+            let mut r = json!({"function": name_of(t, &st.prog, f.entry), "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": text, "guessed_names": guesses, "calls": ps.calls, "strings": ps.strings, "structured": ps.structured, "gotos": ps.gotos, "inline_asm": ps.asm_fallbacks, "engine": "clean-room lifter"});
+            if !cases.is_empty() {
+                r["switch_cases"] = Value::Array(cases);
+            }
+            if let Some(o) = r.as_object_mut() {
+                o.extend(vb6);
+            }
+            r
+        })
         .summary(format!("Pseudo-C for {name} ({} lines{}).", ps.text.lines().count(), if ps.structured { "" } else { ", partly unstructured" }))
         .confidence(Confidence::Inferred)
         .target_content(true)
@@ -428,6 +494,154 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         .location(Location::address(f.entry))
         .build()?;
     Ok(ToolOutput::evidence(e))
+}
+
+/// A string literal at `a` that the string list left out: VB6 keeps its literals as UTF-16 in the
+/// code section, which the list doesn't scan. Three printable characters at least, ending at a NUL.
+fn literal_at(img: &craft_anything_disasm::Image, a: u64) -> Option<String> {
+    let bytes = img.read(a, 512).or_else(|| img.read(a, 64))?;
+    let printable = |c: char| !c.is_control() || c == '\t';
+    let utf16: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|u| *u != 0).collect();
+    let wide = String::from_utf16(&utf16).ok().filter(|s| s.chars().count() >= 3 && s.chars().all(printable) && s.is_ascii());
+    wide.or_else(|| {
+        let end = bytes.iter().position(|b| *b == 0)?;
+        std::str::from_utf8(bytes.get(..end)?).ok().filter(|s| s.chars().count() >= 3 && s.chars().all(printable)).map(str::to_string)
+    })
+}
+
+/// The most VB6 calls described for one function.
+const MAX_VB6_CALLS: usize = 512;
+/// The most x87 instructions kept before one call.
+const MAX_X87: usize = 24;
+
+/// What a VB6 program's decompiled code leaves out ([`vb6_hints`] adds it to the pseudocode result):
+/// where each `Input #` read (`__vbaInputFile`) puts its value, from the data addresses pushed
+/// before the call, and the x87 maths that feeds `__vbaFpI2`/`__vbaFpI4`/`__vbaFpR4` and the
+/// runtime's `_CIcos`/`_CIsin`, with each constant read from the program. Ghidra drops both: a
+/// mission loader's intro line showed as a bare `__vbaInputFile()`, and layouts built with
+/// `cos`/`sin` had to be read from the disassembly by hand. Empty for other programs.
+pub fn vb6_hints(
+    img: &craft_anything_disasm::Image,
+    prog: &craft_anything_disasm::Program,
+    f: &craft_anything_disasm::Function,
+) -> serde_json::Map<String, Value> {
+    use craft_anything_disasm::decode::{Kind, Op};
+    let mut out = serde_json::Map::new();
+    let vb6 = prog.import_slots.values().any(|s| s.name.starts_with("__vba") || s.name.starts_with("rtc"));
+    if !vb6 {
+        return out;
+    }
+    let mut insns = prog.instructions(img, f, true);
+    insns.sort_by_key(|i| i.addr);
+    let slot_name = |a: u64| prog.import_slots.get(&a).map(|s| s.name.clone());
+    // A register loaded from an import slot (`mov ebx, [__vbaFpI2]` … `call ebx`).
+    let mut reg_import: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut pushed: Vec<u64> = Vec::new();
+    let mut x87: Vec<String> = Vec::new();
+    let (mut reads, mut maths) = (Vec::new(), Vec::new());
+    for i in &insns {
+        let callee = match i.flow {
+            Flow::Call { target } => Some(slot_name(target).or_else(|| prog.name_at(target)).unwrap_or_default()),
+            Flow::IndirectCall { slot: Some(s) } => Some(slot_name(s).unwrap_or_default()),
+            Flow::IndirectCall { slot: None } => Some(match i.ops.first() {
+                Some(Op::Reg(r)) => reg_import.get(r).cloned().unwrap_or_default(),
+                _ => String::new(),
+            }),
+            _ => None,
+        };
+        if let Some(name) = callee {
+            if name.contains("__vbaInputFile") && reads.len() < MAX_VB6_CALLS {
+                reads.push(json!({"call": hex(i.addr), "into": pushed.iter().map(|a| hex(*a)).collect::<Vec<_>>()}));
+            }
+            let fpu = ["__vbaFp", "_CIcos", "_CIsin", "_CIsqrt", "_CIatan", "_CIpow", "__vbaPower"];
+            if !x87.is_empty() && fpu.iter().any(|p| name.contains(p)) && maths.len() < MAX_VB6_CALLS {
+                maths.push(json!({"call": hex(i.addr), "callee": name, "x87": x87.clone()}));
+            }
+            pushed.clear();
+            x87.clear();
+            continue;
+        }
+        // Registers written by anything but a load from an import slot lose what they held.
+        let from_slot = match (i.kind, i.ops.first()) {
+            (Kind::Mov, Some(Op::Reg(r))) => i.refs.iter().find_map(|&a| slot_name(a)).map(|n| (r.clone(), n)),
+            _ => None,
+        };
+        for w in &i.writes {
+            reg_import.remove(w);
+        }
+        if let Some((r, n)) = from_slot {
+            reg_import.insert(r, n);
+        }
+        if i.kind == Kind::Push
+            && let Some(Op::Imm(v)) = i.ops.first()
+            && let Ok(a) = u64::try_from(*v)
+            && img.is_mapped(a)
+            && !img.is_exec(a)
+        {
+            pushed.push(a);
+        }
+        if i.mnemonic.starts_with('f') && x87.len() < MAX_X87 {
+            let mut line = format!("{:#x}  {} {}", i.addr, i.mnemonic, i.operands);
+            let size = if i.operands.contains("qword") {
+                8
+            } else if i.operands.contains("dword") {
+                4
+            } else {
+                0
+            };
+            if size > 0
+                && let Some(bytes) = i.refs.first().and_then(|&a| img.read(a, size))
+            {
+                let value = match size {
+                    8 => bytes.try_into().ok().map(f64::from_le_bytes),
+                    _ => bytes.try_into().ok().map(f32::from_le_bytes).map(f64::from),
+                };
+                if let Some(v) = value.filter(|v| v.is_finite()) {
+                    line.push_str(&format!("  ; {v}"));
+                }
+            }
+            x87.push(line);
+        }
+    }
+    if !reads.is_empty() {
+        out.insert("vb6_input_reads".into(), Value::Array(reads));
+    }
+    if !maths.is_empty() {
+        out.insert("vb6_float_maths".into(), Value::Array(maths));
+    }
+    out
+}
+
+/// The most switch cases listed for one function, and strings for one case.
+const MAX_CASES: usize = 512;
+const MAX_CASE_STRINGS: usize = 4;
+
+/// For each jump table in `f` (a `switch`): each case's index, where it goes, and the strings the
+/// block there refers to. Ghidra prints a case that only loads a string as an empty `case n:
+/// break;` (the string is in a register its output drops), so a VB6 game's item, skill and
+/// description names had to be read from the tables by hand.
+pub fn switch_strings(img: &craft_anything_disasm::Image, prog: &craft_anything_disasm::Program, f: &craft_anything_disasm::Function) -> Vec<Value> {
+    let mut out = Vec::new();
+    for jt in &f.jump_tables {
+        let mut cases = Vec::new();
+        for (i, &target) in jt.targets.iter().enumerate().take(MAX_CASES) {
+            let end = f.block_at(target).map_or(target, |b| b.end);
+            let strings: Vec<String> = prog
+                .xrefs_from
+                .range(target..end.max(target.saturating_add(1)))
+                .flat_map(|(_, xs)| xs.iter())
+                .filter_map(|x| prog.string_at(x.to).map(|s| s.text.clone()).or_else(|| literal_at(img, x.to)).map(|t| t.chars().take(120).collect::<String>()))
+                .take(MAX_CASE_STRINGS)
+                .collect();
+            if !strings.is_empty() {
+                cases.push(json!({"case": i, "target": hex(target), "strings": strings}));
+            }
+        }
+        if !cases.is_empty() {
+            out.push(json!({"site": hex(jt.site), "table": hex(jt.table), "cases": cases}));
+        }
+    }
+    out
 }
 
 /// An address Ghidra can look up: `0x…`, a bare hex address, or a generated name like `FUN_…`.
@@ -774,6 +988,31 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_names_the_strings_its_cases_load() {
+        use craft_anything_disasm::{Image, Limits, NoControl, Program};
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let img = Image::parse(std::sync::Arc::from(elf)).unwrap();
+        let prog = Program::analyze(&img, &Limits::default(), &NoControl).unwrap();
+        let dispatch = prog.function_by_name("dispatch").unwrap().clone();
+        assert!(!dispatch.jump_tables.is_empty(), "the fixture's dispatch is a switch");
+        assert!(super::switch_strings(&img, &prog, &dispatch).is_empty(), "its cases return numbers: nothing to say");
+        // A case that loads a string, as a VB6 game's item names do: point a case at main's load.
+        let loads_hello = prog
+            .xrefs_from
+            .iter()
+            .find(|(_, xs)| xs.iter().any(|x| prog.string_at(x.to).is_some_and(|s| s.text.contains("Hello, Craft!"))))
+            .map(|(a, _)| *a)
+            .unwrap();
+        assert!(super::vb6_hints(&img, &prog, &dispatch).is_empty(), "not a VB6 program: nothing added");
+        let mut switch = dispatch;
+        switch.jump_tables[0].targets = vec![0x0, loads_hello];
+        let cases = super::switch_strings(&img, &prog, &switch);
+        assert_eq!(cases.len(), 1, "{cases:?}");
+        assert_eq!(cases[0]["cases"][0]["case"], 1, "{cases:?}");
+        assert!(cases[0]["cases"][0]["strings"][0].as_str().unwrap().contains("Hello, Craft!"));
+    }
+
+    #[test]
     fn function_tools() {
         let (elf, l) = tk::elf64(tk::ElfArch::X86_64, true);
         let e = engine_with("prog", &elf);
@@ -782,6 +1021,22 @@ mod tests {
         assert_eq!(r["confidence"], "derived");
         let r = call(&e, "native_function_disassemble", json!({"function": "main"}));
         assert!(r["result"]["assembly"].as_str().unwrap().contains("; \"Hello, Craft!\""));
+        // A page at a time (one function was a 190 KB string), and within an address range.
+        let total = r["result"]["total"].as_u64().unwrap();
+        assert!(total >= 3 && r["result"]["more"] == false, "{r}");
+        let page = call(&e, "native_function_disassemble", json!({"function": "main", "limit": 2}));
+        assert_eq!(
+            (page["result"]["instructions"].as_u64(), page["result"]["more"].as_bool(), page["result"]["next_offset"].as_u64()),
+            (Some(2), Some(true), Some(2))
+        );
+        let rest = call(&e, "native_function_disassemble", json!({"function": "main", "offset": 2, "limit": 4000}));
+        assert_eq!(rest["result"]["instructions"].as_u64().unwrap(), total - 2);
+        assert!(rest["result"].get("next_offset").is_none());
+        let first_line =
+            |v: &serde_json::Value| v["result"]["assembly"].as_str().unwrap().lines().find(|l| l.trim_start().starts_with("0x")).unwrap().trim().to_string();
+        let second = first_line(&rest).split_whitespace().next().unwrap().to_string();
+        let ranged = call(&e, "native_function_disassemble", json!({"function": "main", "from": second}));
+        assert_eq!(ranged["result"]["total"].as_u64().unwrap(), total - 2, "from the third instruction on: {ranged}");
         let r = call(&e, "native_function_callees_list", json!({"function": "main"}));
         assert_eq!(r["result"]["callees"].as_array().unwrap().len(), 3);
         let r = call(&e, "native_function_callers_list", json!({"function": "dispatch"}));

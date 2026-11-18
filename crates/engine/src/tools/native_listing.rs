@@ -127,12 +127,12 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_xrefs_list",
             "Cross-references",
-            "References to an address (calls, jumps, data, strings, pointers, imports) and the references made from it. Defaults to the cursor. Paged.",
+            "References to an address (calls, jumps, data, strings, pointers, imports) and the references made from it; data references say whether they read or write it, and access: \"write\" lists only the writes. Defaults to the cursor. Paged.",
             "See what uses this address.",
             Native,
             e,
             t,
-            schema_of::<AddrPageParams>,
+            schema_of::<XrefParams>,
             native_xrefs_list,
         ),
         spec(
@@ -219,6 +219,34 @@ pub struct StringsParams {
     /// Items per page (default 200, at most 5000).
     #[serde(default = "default_limit")]
     pub limit: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct XrefParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Only this address (0x-hex).
+    #[serde(default)]
+    pub address: Option<String>,
+    /// Only the data references that read the address (`read`) or that write it (`write`).
+    #[serde(default)]
+    pub access: Option<Access>,
+    /// First item to return.
+    #[serde(default)]
+    pub offset: usize,
+    /// Items per page (default 200, at most 5000).
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+/// What an instruction does with the data it refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Read,
+    Write,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -601,16 +629,34 @@ fn native_address_offset_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 }
 
 fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: AddrPageParams = parse_params(params)?;
+    let p: XrefParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
     let a = address_or_cursor(ctx.session, &p.address)?;
     let st = native(ctx)?;
     let t = ctx.session.active()?;
+    // A data reference reads or writes the address, from the instruction that makes it (finding
+    // who writes a global took a script over the raw bytes). Other kinds have no access.
+    let access = |x: &craft_anything_disasm::program::Xref| match x.kind {
+        craft_anything_disasm::program::XrefKind::Data => st.img.decode(x.from, false).map(|i| if i.writes_memory() { Access::Write } else { Access::Read }),
+        _ => None,
+    };
     let to: Vec<Value> = st
         .prog
         .xrefs_to
         .get(&a)
-        .map(|v| v.iter().map(|x| json!({"from": hex(x.from), "kind": x.kind, "function": st.prog.function_containing(x.from).map(|f| name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone()))})).collect())
+        .map(|v| {
+            v.iter()
+                .map(|x| (x, access(x)))
+                .filter(|(_, acc)| p.access.is_none_or(|want| *acc == Some(want)))
+                .map(|(x, acc)| {
+                    let mut row = json!({"from": hex(x.from), "kind": x.kind, "function": st.prog.function_containing(x.from).map(|f| name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone()))});
+                    if let Some(acc) = acc {
+                        row["access"] = json!(acc);
+                    }
+                    row
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let from: Vec<Value> = st
         .prog

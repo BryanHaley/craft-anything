@@ -12,9 +12,11 @@ pub mod clean_room;
 /// Everything else keeps the app's own policy; a test in the AI crate checks each is registered
 /// and asks for consent.
 pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start"];
+pub mod accuracy;
 pub mod feed;
 pub mod inbox;
 pub mod journal;
+pub mod managed_run;
 pub mod mechanics;
 pub mod outputs;
 pub mod pins;

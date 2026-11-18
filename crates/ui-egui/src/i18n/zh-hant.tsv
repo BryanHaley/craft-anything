@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	在這個專案中�
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	預設跟隨自動模式：開啟時，可復原的操作會執行，其餘會被拒絕；關閉時，建置助手會詢問。
 Connecting to {name}… {seconds} s	正在連線 {name}… {seconds} 秒
 Stopped adding {name}.	已停止新增 {name}。
+Add a picture server	新增圖片伺服器
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	任何支援 OpenAI 圖片 API 的服務：OpenAI 本身、LiteLLM 等閘道，或這台電腦上的伺服器。
+name, e.g. My images	名稱，例如 我的圖片
+Picture server name	圖片伺服器名稱
+address, e.g. https://api.openai.com/v1	位址，例如 https://api.openai.com/v1
+Picture server address	圖片伺服器位址
+model, e.g. gpt-image-1	模型，例如 gpt-image-1
+Picture model name	圖片模型名稱
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	那裡每張圖片的費用，計入每個專案的預算（這台電腦上的伺服器為 0）。
+Picture server key	圖片伺服器金鑰
+The address starts with https:// or http://.	位址以 https:// 或 http:// 開頭。
+No key	沒有金鑰
+Edit a picture	編輯圖片
+Start a game to play	啟動遊戲來玩
+Play a game	玩遊戲
+Watch a game	觀看遊戲
+Stop a game	停止遊戲
+Play the original and the rebuild	玩原版和重建版
+Look at a picture or video	查看圖片或影片
+Pause a game	暫停遊戲
+Play to compare	遊玩比較
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	遊戲：每次檢查還會以相同方式遊玩原版和建置版本，並並排顯示。遊玩期間會占用螢幕和鍵盤。
+Play both	兩個都玩
+Tools always offered	一律提供的工具
+A tool's id	工具 ID
+Change the tools always offered	變更一律提供的工具
+Tools always offered in a project	專案中一律提供的工具
+Define a struct	定義結構
+Name a local	命名區域變數
+Set the type at an address	設定位址處的型別
+Run a routine on an emulated CPU	在模擬 CPU 上執行常式
+Run .NET methods with chosen inputs	以選定的輸入執行 .NET 方法
+High accuracy	高精確度
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep，並且建置要證明與原版一致：先弄清原版的名稱、介面和重要常式，再用取自原版的案例測試自己的常式，並精確比較介面。

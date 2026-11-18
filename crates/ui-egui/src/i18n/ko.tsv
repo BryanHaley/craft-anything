@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	이 프로젝트에
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	기본값은 자동 모드를 따릅니다. 켜져 있으면 되돌릴 수 있는 일은 진행하고 나머지는 거부하며, 꺼져 있으면 빌더가 묻습니다.
 Connecting to {name}… {seconds} s	{name}에 연결하는 중… {seconds}초
 Stopped adding {name}.	{name} 추가를 멈췄습니다.
+Add a picture server	그림 서버 추가
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	OpenAI 이미지 API를 지원하는 모든 서비스: OpenAI 자체, LiteLLM 같은 게이트웨이, 또는 이 컴퓨터의 서버.
+name, e.g. My images	이름, 예: 내 그림
+Picture server name	그림 서버 이름
+address, e.g. https://api.openai.com/v1	주소, 예: https://api.openai.com/v1
+Picture server address	그림 서버 주소
+model, e.g. gpt-image-1	모델, 예: gpt-image-1
+Picture model name	그림 모델 이름
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	그곳에서 그림 한 장의 비용으로, 각 프로젝트 예산에 포함됩니다(이 컴퓨터의 서버는 0).
+Picture server key	그림 서버 키
+The address starts with https:// or http://.	주소는 https:// 또는 http://로 시작합니다.
+No key	키 없음
+Edit a picture	그림 편집
+Start a game to play	플레이할 게임 시작
+Play a game	게임 플레이
+Watch a game	게임 지켜보기
+Stop a game	게임 중지
+Play the original and the rebuild	원본과 재구성본 플레이
+Look at a picture or video	그림이나 동영상 보기
+Pause a game	게임 일시 정지
+Play to compare	비교하며 플레이
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	게임: 각 검사에서 원본과 빌드를 같은 방식으로 플레이하고 나란히 보여 줍니다. 플레이하는 동안 화면과 키보드를 사용합니다.
+Play both	둘 다 플레이
+Tools always offered	항상 제공되는 도구
+A tool's id	도구 ID
+Change the tools always offered	항상 제공되는 도구 변경
+Tools always offered in a project	프로젝트에서 항상 제공되는 도구
+Define a struct	구조체 정의
+Name a local	지역 변수 이름 짓기
+Set the type at an address	주소의 타입 설정
+Run a routine on an emulated CPU	에뮬레이션된 CPU에서 루틴 실행
+Run .NET methods with chosen inputs	선택한 입력으로 .NET 메서드 실행
+High accuracy	높은 정확도
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep에 더해 일치함을 증명하는 빌드: 먼저 원본의 이름, 인터페이스, 중요한 루틴을 알아낸 뒤, 원본에서 얻은 사례로 자체 루틴을 테스트하고 인터페이스를 정확히 비교합니다.

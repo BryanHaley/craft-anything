@@ -8,13 +8,78 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// Per-target annotations made by people or agents (names, comments, bookmarks).
+/// The annotations file format version. Missing means 0: names and comments only.
+pub const ANNOTATIONS_VERSION: u32 = 1;
+
+/// Per-target annotations made by people or agents (names, comments, bookmarks), and what the
+/// decompiler is told about the program: structs, the types of globals, names of locals. A
+/// person decompiling feeds these back so what uses them reads more clearly (`deep` pushes them
+/// into Ghidra's own analysis).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Annotations {
+    #[serde(default)]
+    pub version: u32,
     pub names: BTreeMap<u64, String>,
     pub comments: BTreeMap<u64, String>,
     pub inline_comments: BTreeMap<u64, String>,
     pub bookmarks: BTreeMap<u64, String>,
+    /// How sure each name is and where it came from; a name without one is the person's own.
+    #[serde(default)]
+    pub name_notes: BTreeMap<u64, NameNote>,
+    /// Structs (and classes) by name.
+    #[serde(default)]
+    pub structs: BTreeMap<String, StructDef>,
+    /// The type at an address (a struct's name, or a basic type such as `int`).
+    #[serde(default)]
+    pub types: BTreeMap<u64, String>,
+    /// Names of locals and parameters: function entry → (the decompiler's name → ours).
+    #[serde(default)]
+    pub locals: BTreeMap<u64, BTreeMap<String, String>>,
+}
+
+/// How a name was arrived at.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct NameNote {
+    /// `confirmed` (read in the code), `likely`, or `guess`: a guessed name is said to be one
+    /// wherever it's shown, as a wrong name makes the rest harder to read.
+    pub confidence: NameConfidence,
+    /// What it rests on: an evidence id, a function, a string.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NameConfidence {
+    Confirmed,
+    Likely,
+    Guess,
+}
+
+/// A struct or class as the decompiler is told it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct StructDef {
+    /// Its size in bytes.
+    pub size: u32,
+    pub fields: Vec<StructField>,
+}
+
+/// One member of a [`StructDef`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct StructField {
+    pub name: String,
+    /// Bytes from the start of the struct.
+    pub offset: u32,
+    /// `byte`, `short`, `int`, `long`, `float`, `double`, `char`, `pointer`, or another struct's name.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// How many of them (an array), 1 unless set.
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// Where the user (or agent) is looking in a target.
@@ -88,6 +153,9 @@ pub struct Session {
     /// Deep mode (`true`) or Clean room (`false`) for this process only, over
     /// `settings.deep_mode` and never saved: the CLI's `--deep` and `--clean-room`.
     pub deep_for_run: Option<bool>,
+    /// High accuracy mode for this process only (the CLI's `--accurate`), over
+    /// `settings.accurate_mode` and never saved.
+    pub accurate_for_run: Option<bool>,
 }
 
 impl Session {
@@ -123,7 +191,17 @@ impl Session {
 
     /// True in Clean room: nothing inside a target is read ([`crate::clean_room`]).
     pub fn clean_room(&self) -> bool {
-        !self.deep_for_run.unwrap_or(self.settings.deep_mode)
+        // High accuracy mode implies Deep mode; an explicit Clean room for this run still wins.
+        match self.deep_for_run {
+            Some(deep) => !deep,
+            None => !(self.settings.deep_mode || self.settings.accurate_mode),
+        }
+    }
+
+    /// High accuracy mode ([`crate::settings::Settings::accurate_mode`]), for this run or as set;
+    /// never in Clean room.
+    pub fn accurate(&self) -> bool {
+        self.accurate_for_run.unwrap_or(self.settings.accurate_mode) && !self.clean_room()
     }
 
     // ---- targets ----
@@ -231,7 +309,9 @@ impl Session {
     /// Persist the active target's annotations to the project, if one is open.
     pub fn save_annotations(&self) -> Result<(), ToolError> {
         if let (Some(project), Ok(t)) = (&self.project, self.active()) {
-            project.save_annotations(&t.target.sha256, &t.annotations)?;
+            let mut a = t.annotations.clone();
+            a.version = ANNOTATIONS_VERSION;
+            project.save_annotations(&t.target.sha256, &a)?;
         }
         Ok(())
     }

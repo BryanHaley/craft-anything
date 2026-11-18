@@ -2,8 +2,9 @@
 //! usual environment variables. Keys are never logged or written to project files.
 
 use crate::BackendKind;
+use craft_anything_engine::settings::ImageApi;
 use craft_anything_engine::tools::asset_tools::AssetKeys;
-use craft_anything_engines::assets::{AssetProvider, AssetProviders};
+use craft_anything_engines::assets::{AssetProvider, AssetProviders, openai_images};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,11 +31,18 @@ pub fn asset_key(store: &KeyStore, provider: &dyn AssetProvider) -> Option<Strin
     store.get(&asset_key_name(provider.id())).or_else(|| provider.key_env().and_then(|v| std::env::var(v).ok())).filter(|k| !k.trim().is_empty())
 }
 
-/// Every provider's key that is set up, for the builder's tool server.
-pub fn asset_keys(store: &KeyStore, providers: &AssetProviders) -> AssetKeys {
-    AssetKeys(
-        providers.ids().into_iter().filter_map(|id| providers.get(id)).filter_map(|p| asset_key(store, p.as_ref()).map(|k| (p.id().to_string(), k))).collect(),
-    )
+/// Every provider's key that is set up, and the key of each of the person's own image APIs
+/// (`image_apis`, from Settings), for the builder's tool server.
+pub fn asset_keys(store: &KeyStore, providers: &AssetProviders, image_apis: &[ImageApi]) -> AssetKeys {
+    let mut keys: std::collections::BTreeMap<String, String> =
+        providers.ids().into_iter().filter_map(|id| providers.get(id)).filter_map(|p| asset_key(store, p.as_ref()).map(|k| (p.id().to_string(), k))).collect();
+    for api in image_apis {
+        let slot = openai_images::key_slot(&api.id);
+        if let Some(k) = store.get(&asset_key_name(&slot)).filter(|k| !k.trim().is_empty()) {
+            keys.insert(slot, k);
+        }
+    }
+    AssetKeys(keys)
 }
 
 /// After a key changed: keys a run already loaded into `session` follow, so a removed one stops being
@@ -43,7 +51,8 @@ pub fn asset_keys(store: &KeyStore, providers: &AssetProviders) -> AssetKeys {
 pub fn refresh_loaded(session: &mut craft_anything_engine::Session, store: &KeyStore) {
     if session.ext.get::<AssetKeys>().is_some() {
         let providers = session.ext.get::<AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-        session.ext.insert(std::sync::Arc::new(asset_keys(store, &providers)));
+        let keys = asset_keys(store, &providers, &session.settings.assets.image_apis);
+        session.ext.insert(std::sync::Arc::new(keys));
     }
 }
 
@@ -231,16 +240,21 @@ mod tests {
         let mut providers = AssetProviders::built_in();
         providers.register(std::sync::Arc::new(Other));
         s.set(&asset_key_name("other"), "o-1").unwrap();
-        let keys = asset_keys(&s, &providers);
+        let keys = asset_keys(&s, &providers, &[]);
         assert_eq!(keys.get("other"), Some("o-1"));
         // fal's is stored where it always was, apart from the other provider's.
         assert_eq!(asset_key_name("fal"), FAL_KEY);
         s.set(FAL_KEY, "f-1").unwrap();
-        let keys = asset_keys(&s, &providers);
+        let keys = asset_keys(&s, &providers, &[]);
         assert_eq!((keys.get("fal"), keys.get("other")), (Some("f-1"), Some("o-1")));
         s.delete(&asset_key_name("other")).unwrap();
-        assert_eq!(asset_keys(&s, &providers).get("other"), None);
+        assert_eq!(asset_keys(&s, &providers, &[]).get("other"), None);
         assert_eq!(fal_key(&s).as_deref(), Some("f-1"));
+        // Each of the person's own image APIs has its own key, by its id.
+        let apis = [ImageApi { id: "mine".into(), ..ImageApi::default() }, ImageApi { id: "local".into(), ..ImageApi::default() }];
+        s.set(&asset_key_name("image:mine"), "sk-test").unwrap();
+        let keys = asset_keys(&s, &providers, &apis);
+        assert_eq!((keys.get("image:mine"), keys.get("image:local"), keys.get("fal")), (Some("sk-test"), None, Some("f-1")));
     }
 
     /// #923: a key removed in Settings must stop being spent, in a run that already loaded it too.

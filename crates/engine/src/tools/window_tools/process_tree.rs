@@ -9,7 +9,7 @@ use std::time::Duration;
 const MAX_PROCESSES: usize = 32_768;
 
 /// Read only numeric process relationships, with bounded output and a deadline.
-pub(super) fn snapshot(cancel: &crate::tool::CancelToken) -> Result<String, ToolError> {
+pub(in crate::tools) fn snapshot(cancel: &crate::tool::CancelToken) -> Result<String, ToolError> {
     #[cfg(windows)]
     let command = {
         let windir = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
@@ -62,7 +62,7 @@ fn descendants(root: u32, text: &str) -> Vec<u32> {
 }
 
 /// Return the window owner's PID alongside its picture so accessibility uses that same process.
-pub(super) fn capture<T>(
+pub(in crate::tools) fn capture<T>(
     root: u32,
     snapshot: impl FnOnce() -> Result<String, ToolError>,
     mut picture: impl FnMut(u32) -> Result<T, ToolError>,
@@ -87,7 +87,11 @@ pub(super) fn capture<T>(
 }
 
 /// Look until something other than "no window yet" comes back, or `can_wait` says to stop.
-pub(super) fn keep_looking<T>(mut look: impl FnMut() -> Result<T, ToolError>, mut can_wait: impl FnMut() -> bool, pause: Duration) -> Result<T, ToolError> {
+pub(in crate::tools) fn keep_looking<T>(
+    mut look: impl FnMut() -> Result<T, ToolError>,
+    mut can_wait: impl FnMut() -> bool,
+    pause: Duration,
+) -> Result<T, ToolError> {
     loop {
         match look() {
             Err(e) if e.code == ErrorCode::NotFound && can_wait() => std::thread::sleep(pause),

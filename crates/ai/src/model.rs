@@ -37,6 +37,28 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
+    /// A picture for a model that can see: the project file `path`, its `media_type` and its
+    /// bytes in base64. Only the latest few stay in a conversation ([`crate::context::keep_recent_pictures`]).
+    Image {
+        path: String,
+        media_type: String,
+        data: String,
+    },
+}
+
+/// The picture formats every API that takes pictures accepts, by their first bytes.
+pub fn picture_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +290,12 @@ impl Stop {
     pub fn check(&self) -> Result<(), ToolError> {
         if self.is_stopped() { Err(ToolError::cancelled()) } else { Ok(()) }
     }
+
+    /// This stop as a check an HTTP request looks at while it waits for the server.
+    pub fn as_check(&self) -> crate::http::StopCheck {
+        let stop = self.clone();
+        std::sync::Arc::new(move || stop.is_stopped())
+    }
 }
 
 /// A model that can take one turn. Implemented by the HTTP backends (and fakes in tests).
@@ -275,4 +303,9 @@ pub trait ChatModel: Send {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError>;
     /// Model id, for display, journal and pricing.
     fn model(&self) -> String;
+    /// The model's context window (input tokens), when its service can say; asked at most once.
+    /// None leaves the budget to settings and defaults.
+    fn context_window(&mut self) -> Option<u64> {
+        None
+    }
 }

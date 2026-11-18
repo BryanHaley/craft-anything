@@ -379,11 +379,14 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
             // approvals are answered), the manifest and the person's pictures stay out of reach,
             // also when the app is the project folder itself.
             let checks = ws.map(Workspace::checks_dir);
+            // scratch/ holds its own helper scripts and notes, kept out of the app.
+            let scratch = ws.map(Workspace::scratch_dir);
             // Followed through links, so a link in app/ can't lead a write out of it; and wherever
             // the agent opens a relative path from, so `craft.json` isn't taken for app/craft.json.
             let ours = |p: &Path| {
-                app.as_ref().is_some_and(|app| really_inside(app, p) || checks.as_ref().is_some_and(|c| really_inside(c, p)))
-                    && !ws.is_some_and(|w| w.is_own_record(p))
+                app.as_ref().is_some_and(|app| {
+                    really_inside(app, p) || checks.as_ref().is_some_and(|c| really_inside(c, p)) || scratch.as_ref().is_some_and(|s| really_inside(s, p))
+                }) && !ws.is_some_and(|w| w.is_own_record(p))
             };
             if opened_at(ws, &target).iter().all(|p| p.as_deref().is_some_and(ours)) {
                 Decision::Allow
@@ -793,8 +796,19 @@ const DELETES: &[&str] = &["rm ", "rmdir", "rd /s", "del ", "erase ", "remove-it
 fn deletes_outside(command: &str, ws: Option<&Workspace>) -> bool {
     let temp = std::env::temp_dir();
     let roots: Vec<PathBuf> = ws.map(|w| w.root.clone()).into_iter().chain([temp, PathBuf::from("/tmp"), PathBuf::from("c:/tmp")]).collect();
+    // Windows' own delete commands take switches like paths (`rmdir /s /q`, `del /f /q /a:h`): in
+    // them a slash, one letter and an optional `:value` is a switch, not the folder `/s`.
+    let lower = command.to_ascii_lowercase();
+    let cmd_deletes = ["rmdir", "rd ", "del ", "erase "].iter().any(|k| lower.contains(k));
+    let switch = |t: &str| {
+        let mut c = t.chars();
+        c.next() == Some('/') && c.next().is_some_and(|l| l.is_ascii_alphabetic() || l == '?') && c.next().is_none_or(|n| n == ':')
+    };
     shell_words(command).iter().any(|tok| {
         let tok = tok.as_str();
+        if cmd_deletes && switch(tok) {
+            return false;
+        }
         let lower = tok.to_ascii_lowercase();
         if tok.contains("..") || tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:") {
             return true;
@@ -1044,6 +1058,19 @@ mod tests {
         assert_eq!(write(format!("{}/src/../main.rs", w.app_dir().display())), Decision::Allow);
         assert_eq!(write(w.app_dir().join("main.rs").display().to_string()), Decision::Allow);
         assert!(matches!(write(format!("{}/../../outside.txt", w.app_dir().display())), Decision::Ask { .. }));
+    }
+
+    /// A builder's own helper scripts and notes go in scratch/, outside the app, without asking:
+    /// a SCZ build kept them in app/tools and app/notes, where they'd have shipped with the game.
+    #[test]
+    fn scratch_is_the_builders_own_like_app() {
+        let (_d, w) = ws();
+        let write = |p: std::path::PathBuf| decide(Some(&w), "Write", &json!({"file_path": p.display().to_string()}));
+        assert_eq!(write(w.scratch_dir().join("measure.py")), Decision::Allow, "scratch/ needn't exist yet");
+        std::fs::create_dir_all(w.scratch_dir()).unwrap();
+        assert_eq!(write(w.scratch_dir().join("notes").join("map.md")), Decision::Allow);
+        assert!(matches!(write(w.root.join("scratchpad.txt")), Decision::Ask { .. }), "a name beside it isn't it");
+        assert!(matches!(write(w.scratch_dir().join("..").join("craft.json")), Decision::Ask { .. }));
     }
 
     #[test]
@@ -1574,6 +1601,34 @@ mod tests {
         assert!(rm("rm -rf $HOME/stuff".into()).is_some());
         let elsewhere = if cfg!(windows) { "D:/Projects/Other" } else { "/Users/Me/Projects/Other" };
         assert!(rm(format!("rm -rf \"{elsewhere}\"")).is_some(), "a neighbouring folder is still outside");
+    }
+
+    #[test]
+    fn auto_mode_reads_windows_delete_switches_as_switches() {
+        // Regression: `rmdir /s /q <the project's own folder>` was refused as deleting outside the
+        // project, because `/s` and `/q` read as the folders `/s` and `/q`. Every Windows delete
+        // with a switch was refused, wherever it pointed.
+        let (_d, mut w) = ws();
+        w.root = PathBuf::from("D:/Projects/SCZ");
+        // Windows paths where they are paths; with `/` elsewhere, so CI on Linux checks the same thing.
+        let run = |cmd: &str| {
+            let cmd = if cfg!(windows) { cmd.to_string() } else { cmd.replace('\\', "/") };
+            never_unasked(Some(&w), "PowerShell", &json!({"command": cmd}))
+        };
+        for own in [
+            r"rmdir /s /q D:\Projects\SCZ\app\Library",
+            r"rd /s /q D:\Projects\SCZ\app\Temp",
+            r"del /f /q /a:h D:\Projects\SCZ\app\old.meta",
+            r"rmdir /s /q Library & del /q app.sln",
+            r"erase /? ",
+        ] {
+            assert_eq!(run(own), None, "{own}");
+        }
+        for outside in [r"rmdir /s /q D:\Projects\Other", r"del /q C:\Windows\x.dll", r"rmdir /s /q ..\Other", r"rd /s /q D:\Projects\SCZ\..\Other"] {
+            assert!(run(outside).is_some(), "{outside}");
+        }
+        // A Unix `rm` keeps reading `/s` as a path: it is one there.
+        assert!(never_unasked(Some(&w), "Bash", &json!({"command": "rm -rf /s"})).is_some());
     }
 
     #[test]

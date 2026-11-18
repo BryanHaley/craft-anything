@@ -175,6 +175,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_assets_budget,
         },
         ToolSpec {
+            id: "project_tools_always",
+            title: "Tools always offered in a project",
+            summary: "The tools a project's builder is always offered when its tools are picked for each step (a local model that takes only some): set the list (`tools`), add or remove some, or read it with none. Ids are checked against the tools there are.",
+            beginner: "Chooses tools the AI always has for this project.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<AlwaysToolsParams>,
+            run: project_tools_always,
+        },
+        ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
@@ -278,6 +289,77 @@ fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         ws.set_person(|m| m.asset_budget_usd = b)?;
     }
     Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
+}
+
+/// The most tools a project may always offer.
+pub const MAX_ALWAYS_TOOLS: usize = 40;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AlwaysToolsParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The whole list, replacing what's there.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// Tools to add to the list.
+    #[serde(default)]
+    pub add: Vec<String>,
+    /// Tools to take off the list.
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// A tool id as written anywhere (`native-xrefs-list`, `mcp__craft-anything__native_xrefs_list`),
+/// as the tool's own id.
+fn bare_tool_id(id: &str) -> String {
+    let id = id.trim();
+    let bare = id.strip_prefix("mcp__").and_then(|rest| rest.split_once("__").map(|(_, t)| t)).unwrap_or(id);
+    bare.to_lowercase().replace('-', "_")
+}
+
+/// [`bare_tool_id`], checked: an engine tool, or an id in the scheme in a known area.
+fn always_tool_id(id: &str, known: &[&str]) -> Result<String, ToolError> {
+    let bare = bare_tool_id(id);
+    let in_scheme = bare.split('_').count() >= 2
+        && bare.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && bare.split('_').next().is_some_and(|area| crate::registry::AREAS.contains(&area));
+    if known.contains(&bare.as_str()) || (in_scheme && !bare.starts_with("native_") && !bare.starts_with("core_")) {
+        Ok(bare)
+    } else {
+        Err(ToolError::invalid(format!("There's no tool {id:?}.")).with_remediation("Find tools with `craft-anything-cli commands <words>` or search_tools."))
+    }
+}
+
+fn project_tools_always(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: AlwaysToolsParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    if p.tools.is_none() && p.add.is_empty() && p.remove.is_empty() {
+        return Ok(ToolOutput::Value(json!({"tools": ws.manifest.always_tools})));
+    }
+    // Each id as tools have it (their CLI and `mcp__…__` spellings too). An engine tool must exist;
+    // a tool a higher layer adds (rebuild_check) is known only to the apps, so its id must follow
+    // the scheme in a known area. Anything else is refused rather than kept, as it'd never be offered.
+    let known: Vec<&'static str> = crate::tools::all().iter().map(|s| s.id).collect();
+    let canon = |id: &str| -> Result<String, ToolError> { always_tool_id(id, &known) };
+    let mut list: Vec<String> = match &p.tools {
+        Some(t) => t.iter().map(|id| canon(id)).collect::<Result<_, _>>()?,
+        None => ws.manifest.always_tools.clone(),
+    };
+    for id in &p.add {
+        let id = canon(id)?;
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+    let gone: Vec<String> = p.remove.iter().map(|id| bare_tool_id(id)).collect();
+    list.retain(|id| !gone.contains(id));
+    list.dedup();
+    if list.len() > MAX_ALWAYS_TOOLS {
+        return Err(ToolError::invalid(format!("At most {MAX_ALWAYS_TOOLS} tools can always be offered.")));
+    }
+    ws.set_person(|m| m.always_tools = list)?;
+    Ok(ToolOutput::Value(json!({"tools": ws.manifest.always_tools})))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -727,6 +809,30 @@ mod tests {
         let again = call("project_inbox_answer", json!({"project": ws.root, "id": q, "choice": "Red"}));
         assert!(again.is_err(), "a question is answered once");
         assert!(call("project_show", json!({"project": d.path().join("nope")})).is_err());
+    }
+
+    /// A local model's pick missed the tools SCZ's build needed most; the person can name tools
+    /// that are always offered in a project, checked against the tools there are.
+    #[test]
+    fn a_projects_always_offered_tools_are_set_added_removed_and_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |p: Value| e.call("project_tools_always", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+        assert_eq!(call(json!({"project": ws.root})).unwrap()["tools"], json!([]));
+        let set =
+            call(json!({"project": ws.root, "tools": ["native-function-pseudocode", "mcp__craft-anything__native_xrefs_list", "rebuild_check"]})).unwrap();
+        assert_eq!(set["tools"], json!(["native_function_pseudocode", "native_xrefs_list", "rebuild_check"]), "any spelling is the tool's id");
+        let added = call(json!({"project": ws.root, "add": ["native_strings_find", "native_xrefs_list"], "remove": ["rebuild-check"]})).unwrap();
+        assert_eq!(added["tools"], json!(["native_function_pseudocode", "native_xrefs_list", "native_strings_find"]));
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.always_tools, ["native_function_pseudocode", "native_xrefs_list", "native_strings_find"]);
+        assert!(call(json!({"project": ws.root, "add": ["native_function_psuedocode"]})).is_err(), "a misspelt engine tool is refused");
+        assert!(call(json!({"project": ws.root, "add": ["nonsense"]})).is_err());
+        // The person's, like the budget: a run saving the project keeps it.
+        let mut run = Workspace::open(&ws.root).unwrap();
+        run.manifest.always_tools.clear();
+        run.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.always_tools.len(), 3);
     }
 
     #[test]

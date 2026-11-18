@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Co smí sestavovac�
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Výchozí se řídí automatickým režimem: když je zapnutý, co lze vrátit, proběhne, a zbytek se odmítne; když je vypnutý, sestavovací agent se ptá.
 Connecting to {name}… {seconds} s	Připojování k {name}… {seconds} s
 Stopped adding {name}.	Přidávání {name} bylo zastaveno.
+Add a picture server	Přidat server obrázků
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Jakákoli služba, která mluví obrázkovým API OpenAI: samotné OpenAI, brána jako LiteLLM nebo server na tomto počítači.
+name, e.g. My images	název, např. Moje obrázky
+Picture server name	Název serveru obrázků
+address, e.g. https://api.openai.com/v1	adresa, např. https://api.openai.com/v1
+Picture server address	Adresa serveru obrázků
+model, e.g. gpt-image-1	model, např. gpt-image-1
+Picture model name	Název modelu obrázků
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Kolik tam stojí jeden obrázek, počítá se do rozpočtu každého projektu (0 pro server na tomto počítači).
+Picture server key	Klíč serveru obrázků
+The address starts with https:// or http://.	Adresa začíná https:// nebo http://.
+No key	Bez klíče
+Edit a picture	Upravit obrázek
+Start a game to play	Spustit hru ke hraní
+Play a game	Hrát hru
+Watch a game	Sledovat hru
+Stop a game	Zastavit hru
+Play the original and the rebuild	Zahrát originál i přestavbu
+Look at a picture or video	Prohlédnout obrázek nebo video
+Pause a game	Pozastavit hru
+Play to compare	Hrát pro porovnání
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Hry: každá kontrola také stejně zahraje originál i sestavení a ukáže je vedle sebe. Během hraní převezme obrazovku a klávesnici.
+Play both	Hrát obě
+Tools always offered	Vždy nabízené nástroje
+A tool's id	ID nástroje
+Change the tools always offered	Změnit vždy nabízené nástroje
+Tools always offered in a project	Vždy nabízené nástroje projektu
+Define a struct	Definovat strukturu
+Name a local	Pojmenovat lokální proměnnou
+Set the type at an address	Nastavit typ na adrese
+Run a routine on an emulated CPU	Spustit rutinu na emulovaném procesoru
+Run .NET methods with chosen inputs	Spustit metody .NET se zvolenými vstupy
+High accuracy	Vysoká přesnost
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep a sestavení, které dokazuje shodu: nejprve zjistí názvy, rozhraní a důležité rutiny originálu, pak testuje své rutiny na případech z originálu a přesně porovná rozhraní.

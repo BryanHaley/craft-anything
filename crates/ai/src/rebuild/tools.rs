@@ -208,8 +208,9 @@ pub struct CheckParams {
     /// The project's folder; default: the project this tool server was started for.
     #[serde(default)]
     pub project: Option<PathBuf>,
-    /// Longest wait for the result, in minutes (1..=60, default 35): a website with several pages
-    /// or a game's engine build takes a few minutes, and the run stops a check at 30.
+    /// Longest wait for the result, in minutes (1..=120, default 95): a website with several pages
+    /// or a game's engine build takes a few minutes, a long play check up to an hour, and the run
+    /// stops a check at 90.
     #[serde(default = "d_wait_minutes")]
     pub wait_minutes: u64,
 }
@@ -532,8 +533,8 @@ fn rebuild_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
 /// wait for what it found.
 fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CheckParams = parse_params(params)?;
-    if !(1..=60).contains(&p.wait_minutes) {
-        return Err(ToolError::invalid("wait_minutes must be 1..=60"));
+    if !(1..=120).contains(&p.wait_minutes) {
+        return Err(ToolError::invalid("wait_minutes must be 1..=120"));
     }
     // The tool server is started with the project's inbox (<project>/inbox).
     let project = p

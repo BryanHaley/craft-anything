@@ -1,7 +1,7 @@
 use super::*;
 
 fn brief(id: &str, summary: &str) -> ToolBrief {
-    ToolBrief { id: id.into(), summary: summary.into() }
+    ToolBrief::new(id, summary, summary, &Value::Null)
 }
 
 /// A catalogue of `n` filler tools plus the always-offered ones and a few named ones.
@@ -72,7 +72,7 @@ fn session_b(answer: Option<&str>, error: Option<&str>) -> (SessionB, Spy) {
 }
 
 fn picker(limit: usize, b: SessionB, sel: SharedSelection, wait: Duration) -> Picker {
-    Picker { backend: "Copilot".into(), catalog: catalog_of(300), limit, sink: Box::new(SharedSink(sel)), session_b: b, wait }
+    Picker::new("Copilot".into(), catalog_of(300), limit, Box::new(SharedSink(sel)), b, wait)
 }
 
 #[test]
@@ -91,6 +91,43 @@ fn the_default_limit_is_128_and_picking_is_off_unless_asked() {
     // A pick leaves room for search_tools and call_tool, so the list stays within the limit.
     assert_eq!(pick_size(32), 30);
     assert_eq!(pick_size(1), 1);
+}
+
+fn backend(name: &str, kind: crate::BackendKind, model: &str) -> crate::BackendEntry {
+    crate::BackendEntry {
+        config: crate::BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+        options: crate::config::BackendOptions::default(),
+    }
+}
+
+#[test]
+fn a_model_that_takes_every_tool_gets_every_tool_unless_the_person_asked_for_picking() {
+    // Opus building SCZ was offered 30 of 331 tools because its options turned picking on.
+    let mut claude = backend("Claude", crate::BackendKind::Anthropic, "claude-opus-5-5");
+    assert_eq!(plan_for(&claude, 331), PickPlan::default(), "unset: Claude is offered them all, with nothing to say");
+    claude.options.pick_tools = Some(true);
+    claude.options.tool_limit = Some(32);
+    let plan = plan_for(&claude, 331);
+    assert_eq!(plan.limit, Some(32), "the person's setting still wins");
+    let note = plan.note.unwrap();
+    assert!(note.contains("30 of 331") && note.contains("Turn pick_tools off for Claude"), "{note}");
+    claude.options.pick_tools = Some(false);
+    assert_eq!(plan_for(&claude, 331), PickPlan::default());
+    // A service known to take at most 128 has them picked when there are more, and says why.
+    let copilot = backend("Copilot", crate::BackendKind::AgentCli, "copilot");
+    let plan = plan_for(&copilot, 331);
+    assert_eq!(plan.limit, Some(128));
+    assert!(plan.note.unwrap().contains("takes at most 128 tools"));
+    assert_eq!(plan_for(&copilot, 100), PickPlan::default(), "nothing to pick when they all fit");
+    let mut off = copilot.clone();
+    off.options.pick_tools = Some(false);
+    assert_eq!(plan_for(&off, 331).limit, None, "turned off stays off");
+    // A local server isn't known: as before, picking only when asked.
+    let mut gmk = backend("GMK", crate::BackendKind::OpenaiCompatible, "qwen3.8-flash-next");
+    assert_eq!(plan_for(&gmk, 331), PickPlan::default());
+    gmk.options.pick_tools = Some(true);
+    gmk.options.tool_limit = Some(32);
+    assert_eq!(plan_for(&gmk, 331), PickPlan { limit: Some(32), note: None, budget: None });
 }
 
 #[test]
@@ -209,6 +246,10 @@ impl Conversation for FakeA {
     fn send(&mut self, text: &str) {
         self.sent.lock().unwrap().push(format!("send:{text}"));
         self.queued.push(AgentEvent::TextDelta { text: format!("done {text}") });
+        // A message about a plan makes it write its checklist, as builders do.
+        if text.contains("plan") {
+            self.queued.push(AgentEvent::ToolStarted { call_id: "p".into(), tool: "build_checklist".into(), input: Value::Null });
+        }
         self.queued.push(AgentEvent::TurnDone { backend: "A".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
     }
     fn retry(&mut self, text: &str) {
@@ -260,13 +301,19 @@ fn each_message_is_picked_for_before_session_a_gets_it_and_a_retry_keeps_the_pic
     c.retry("build the site");
     turn(&mut c);
     assert_eq!(spy.sent.lock().unwrap().len(), 1, "a retry of the same message keeps its pick");
+    // On the same checklist step the next message keeps the pick, without asking session B.
+    c.send("now plan the cart");
+    let events = turn(&mut c);
+    assert_eq!(spy.sent.lock().unwrap().len(), 1, "kept");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("checklist hasn't changed"))), "{events:?}");
+    // It wrote its checklist, so the message after that is picked for afresh.
     c.send("now the cart");
     turn(&mut c);
     let prompts = spy.sent.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("Agent: done build the site"), "session A's reply is in the next prompt:\n{}", prompts[1]);
     assert_eq!(spy.sessions.lock().unwrap().last().cloned().flatten().as_deref(), Some("a-1"));
-    assert_eq!(sent.lock().unwrap().clone(), ["send:build the site", "retry:build the site", "send:now the cart"]);
+    assert_eq!(sent.lock().unwrap().clone(), ["send:build the site", "retry:build the site", "send:now plan the cart", "send:now the cart"]);
 }
 
 #[test]
@@ -297,6 +344,37 @@ fn a_deep_catalogue_is_over_the_default_limit_and_clean_room_is_smaller() {
     for id in ALWAYS_OFFERED {
         assert!(deep.iter().any(|t| t.id == *id), "{id} is a real tool");
     }
+    for id in DEEP_PROGRAM_KIT {
+        assert!(deep.iter().any(|t| t.id == *id), "{id} in the Deep kit is a real tool");
+    }
+}
+
+/// Measured with the real registry: a token budget keeps the picked tools' size within it, the
+/// essentials always stay, and 30 tools picked by count alone can be far bigger.
+#[test]
+fn a_token_budget_keeps_the_real_tools_within_it() {
+    let r = Registry::new(craft_anything_engine::tools::all().into_iter().chain(crate::tools()).collect());
+    let deep = catalog(&r, false, None);
+    assert!(deep.iter().all(|t| t.tokens > 0), "every tool has a size");
+    let total: usize = deep.iter().map(|t| t.tokens).sum();
+    assert!(total > 20_000, "the whole Deep catalogue is big: {total} tokens");
+    let ids: Vec<String> = deep.iter().map(|t| t.id.clone()).collect();
+    let size = |v: &[String]| v.iter().map(|id| deep.iter().find(|t| &t.id == id).unwrap().tokens).sum::<usize>();
+    let essentials: usize = ALWAYS_OFFERED.iter().map(|id| deep.iter().find(|t| t.id == *id).unwrap().tokens).sum();
+    let budget = essentials + 3_000;
+    let fitted = within_budget(assemble(&[&ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &ids], &deep, 30), &deep, budget);
+    assert!(size(&fitted) <= budget, "{} > {budget}", size(&fitted));
+    for id in ALWAYS_OFFERED {
+        assert!(fitted.contains(&id.to_string()));
+    }
+    // The essentials alone over a tiny budget are still all offered.
+    assert_eq!(within_budget(fitted.clone(), &deep, 1).len(), ALWAYS_OFFERED.len());
+    // Through a picker with a budget.
+    let (b, _) = session_b(Some(&format!("{{\"tools\": {}}}", serde_json::to_string(&ids).unwrap())), None);
+    let p =
+        Picker::new("Qwen".into(), deep.clone(), 128, Box::new(SharedSink(SharedSelection::default())), b, Duration::from_secs(5)).with_budget(Some(budget));
+    let got = p.pick(&SessionNotes::default(), None, "build it", &CancelToken::default()).unwrap();
+    assert!(size(&got.tools) <= budget && got.tools.len() < 128, "{} tools, {} tokens", got.tools.len(), size(&got.tools));
 }
 
 #[test]
@@ -317,4 +395,67 @@ fn trim_to_keeps_the_essentials_then_the_best_matches_in_order() {
     assert_eq!(names(trim_to(tools.clone(), "capture the web page", 3)), ["web_page_capture", "build_file_write", "core_person_ask"]);
     assert_eq!(names(trim_to(tools.clone(), "anything", 9)).len(), 5, "under the limit, nothing goes");
     assert_eq!(names(trim_to(tools, "extract the game", 1)), ["core_person_ask"], "the essentials come before matches");
+}
+
+fn started(tool: &str) -> AgentEvent {
+    AgentEvent::ToolStarted { call_id: "c".into(), tool: tool.into(), input: Value::Null }
+}
+
+#[test]
+fn a_later_message_on_the_same_step_keeps_the_pick_without_asking_again() {
+    let sel = SharedSelection::default();
+    let (b, spy) = session_b(Some("{\"tools\": [\"filler_tool_7\", \"filler_tool_8\"]}"), None);
+    let p = picker(40, b, sel.clone(), Duration::from_secs(5));
+    let mut notes = SessionNotes::default();
+    notes.saw(&started("build_checklist"));
+    let first = p.pick(&notes, None, "Build the game", &CancelToken::default()).unwrap();
+    assert_eq!(first.by, PickedBy::SessionB);
+    assert_eq!(spy.sessions.lock().unwrap().len(), 1);
+    // The agent used a tool session B didn't pick (through call_tool), then a nudge arrives.
+    notes.saw(&started("mcp__craft-anything__android_apk_open"));
+    let kept = p.pick(&notes, None, "Capture the web page of the shop", &CancelToken::default()).unwrap();
+    assert_eq!(spy.sessions.lock().unwrap().len(), 1, "session B wasn't asked: same checklist");
+    assert!(matches!(kept.by, PickedBy::Kept(n) if (1..=MAX_SWAPS + 1).contains(&n)), "{:?}", kept.by);
+    for id in ["filler_tool_7", "filler_tool_8", "android_apk_open", "web_page_capture"] {
+        assert!(kept.tools.contains(&id.to_string()), "{id} in {:?}", kept.tools);
+    }
+    assert!(kept.tools.len() <= 40);
+    let changed = kept.tools.iter().filter(|t| !first.tools.contains(t)).count();
+    assert!(changed <= MAX_SWAPS + 1, "only a few change: {changed}");
+    assert_eq!(sel.lock().unwrap().clone().unwrap(), kept.tools.iter().cloned().collect::<BTreeSet<_>>());
+    // A new checklist asks session B again.
+    notes.saw(&started("build_checklist"));
+    let again = p.pick(&notes, None, "Next step", &CancelToken::default()).unwrap();
+    assert_eq!(again.by, PickedBy::SessionB);
+    assert_eq!(spy.sessions.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn session_b_is_asked_again_after_a_few_messages_on_one_step() {
+    let (b, spy) = session_b(Some("{\"tools\": [\"filler_tool_1\"]}"), None);
+    let p = picker(40, b, SharedSelection::default(), Duration::from_secs(5));
+    let notes = SessionNotes::default();
+    for _ in 0..=REPICK_AFTER {
+        p.pick(&notes, None, "Keep going", &CancelToken::default()).unwrap();
+    }
+    assert_eq!(spy.sessions.lock().unwrap().len(), 1);
+    let fresh = p.pick(&notes, None, "Keep going", &CancelToken::default()).unwrap();
+    assert_eq!(fresh.by, PickedBy::SessionB);
+    assert_eq!(spy.sessions.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_deep_program_build_always_keeps_its_reading_kit() {
+    assert!(kit_for(false, true).is_empty() && kit_for(true, false).is_empty(), "only Deep builds of programs");
+    let kit = kit_for(true, true);
+    assert!(kit.contains(&"native_function_pseudocode".to_string()) && kit.contains(&"core_target_open".to_string()));
+    let mut catalog = catalog_of(300);
+    catalog.extend(DEEP_PROGRAM_KIT.iter().map(|id| brief(id, "read the program")));
+    let (b, _) = session_b(Some("{\"tools\": [\"filler_tool_1\"]}"), None);
+    let p = Picker::new("Qwen".into(), catalog, 30, Box::new(SharedSink(SharedSelection::default())), b, Duration::from_secs(5)).with_kit(kit.clone());
+    let got = p.pick(&SessionNotes::default(), None, "Make the menu look right", &CancelToken::default()).unwrap();
+    for id in &kit {
+        assert!(got.tools.contains(id), "{id} kept: {:?}", got.tools);
+    }
+    assert!(got.tools.contains(&"filler_tool_1".to_string()));
 }

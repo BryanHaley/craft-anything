@@ -1,0 +1,262 @@
+//! High accuracy mode's files in `app/accuracy/`: what the original's important interfaces look
+//! like, byte for byte (`interfaces.json`), and cases for its important routines with the outputs
+//! the original gives (`routines.json`). The build proves it matches by running its own program
+//! with `--interfaces <file>` (it writes its layouts in the same shape) and `--routine-tests
+//! <file>` (it runs every case and reports each). Schemas are published in `docs/schemas/`
+//! (`cargo xtask schemas`).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+/// The files' current version; a file without one is read as this version.
+pub const ACCURACY_VERSION: u32 = 1;
+/// The folder inside `app/` that holds them.
+pub const DIR: &str = "accuracy";
+/// The symbol analysis phase's output: the names, structs and globals that matter, for people.
+pub const SYMBOLS: &str = "symbols.md";
+/// The interface analysis phase's output.
+pub const INTERFACES: &str = "interfaces.json";
+/// The routine analysis phase's output.
+pub const ROUTINES: &str = "routines.json";
+/// A bigger file isn't read.
+pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn current_version() -> u32 {
+    ACCURACY_VERSION
+}
+
+/// The original's important interfaces, or the rebuild's (the same shape, written by its program).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Interfaces {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    pub interfaces: Vec<Interface>,
+}
+
+/// One interface: a file format, saved data, a network message, a struct passed between modules,
+/// a function's signature, the controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Interface {
+    pub name: String,
+    /// `file`, `save`, `message`, `struct`, `signature`, `controls` or another word.
+    #[serde(default)]
+    pub kind: String,
+    /// Its size in bytes, when it has one.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Its fields in order: for a signature its parameters, for the controls each key.
+    #[serde(default)]
+    pub fields: Vec<Field>,
+    /// Where in the original it was read (a function or address, a file); the rebuild's may leave it out.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// One field of an [`Interface`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Field {
+    pub name: String,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// `u8`, `i16`, `f32`, `char[16]`, a key name… as the original has it.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+/// The original's important routines, each with cases: inputs and the output the original gives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Routines {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    pub routines: Vec<Routine>,
+    /// A .NET rebuild's compiled assembly (relative to app/): its routines' cases are called on
+    /// the methods they name (`method`), without the program's --routine-tests option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_assembly: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Routine {
+    pub name: String,
+    /// Its function in the original (an address or a decompiler's name).
+    pub address: String,
+    /// What it does, in a sentence.
+    #[serde(default)]
+    pub summary: String,
+    /// The .NET method that is this routine in the rebuild, for `build_assembly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<ManagedMethod>,
+    pub cases: Vec<Case>,
+}
+
+/// A .NET method by type and name; a case's input is its arguments (an array), or
+/// `{"args": [..], "fields": {..}, "statics": {..}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ManagedMethod {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub method: String,
+}
+
+/// The ways a case's output may have been taken from the original.
+pub const HOW: &[&str] = &["ran", "emulated", "read"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Case {
+    pub input: Value,
+    /// What the original gives for `input`.
+    pub output: Value,
+    /// `ran` (the original was run with it: Frida, or managed_method_run on its .NET assembly),
+    /// `emulated` (its code run on an emulated CPU: native_function_emulate) or `read` (worked out
+    /// from its code).
+    pub how: String,
+}
+
+/// What the rebuild's program reports for `--routine-tests <file>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RoutineReport {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    pub results: Vec<CaseResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaseResult {
+    pub routine: String,
+    /// The case's index in its routine's `cases`.
+    pub case: usize,
+    pub passed: bool,
+    /// What the rebuild gave, when it differs.
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Read one of these files: `Err` says why it can't be used.
+pub fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let len = std::fs::metadata(path).map_err(|_| format!("there's no {}", shown(path)))?.len();
+    if len > MAX_BYTES {
+        return Err(format!("{} is over {} MB", shown(path), MAX_BYTES / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{} can't be read: {e}", shown(path)))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} isn't valid JSON: {e}", shown(path)))?;
+    if v.get("version").and_then(Value::as_u64).is_some_and(|n| n > u64::from(ACCURACY_VERSION)) {
+        return Err(format!("{} is a newer version than this Craft Anything reads", shown(path)));
+    }
+    serde_json::from_value(v).map_err(|e| format!("{} doesn't have the expected shape: {e}", shown(path)))
+}
+
+fn shown(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| format!("app/{DIR}/{}", n.to_string_lossy()))
+}
+
+/// Every way the rebuild's interfaces differ from the original's, exactly: an interface missing,
+/// a size, or a field's name, offset, size or type, in order. Empty when they match.
+pub fn compare_interfaces(original: &Interfaces, rebuild: &Interfaces) -> Vec<String> {
+    let mut out = Vec::new();
+    for o in &original.interfaces {
+        let Some(r) = rebuild.interfaces.iter().find(|r| r.name == o.name) else {
+            out.push(format!("{}: missing from the rebuild", o.name));
+            continue;
+        };
+        if o.size.is_some() && o.size != r.size {
+            out.push(format!("{}: size {} in the original, {} in the rebuild", o.name, opt(o.size), opt(r.size)));
+        }
+        if o.fields.len() != r.fields.len() {
+            out.push(format!("{}: {} fields in the original, {} in the rebuild", o.name, o.fields.len(), r.fields.len()));
+        }
+        for (i, (of, rf)) in o.fields.iter().zip(r.fields.iter()).enumerate() {
+            let mut diff = Vec::new();
+            if of.name != rf.name {
+                diff.push(format!("named {:?} not {:?}", rf.name, of.name));
+            }
+            if of.offset.is_some() && of.offset != rf.offset {
+                diff.push(format!("at offset {} not {}", opt(rf.offset), opt(of.offset)));
+            }
+            if of.size.is_some() && of.size != rf.size {
+                diff.push(format!("{} bytes not {}", opt(rf.size), opt(of.size)));
+            }
+            if !of.kind.is_empty() && of.kind != rf.kind {
+                diff.push(format!("type {:?} not {:?}", rf.kind, of.kind));
+            }
+            if !diff.is_empty() {
+                out.push(format!("{} field {} ({}): {}", o.name, i + 1, of.name, diff.join(", ")));
+            }
+        }
+    }
+    out
+}
+
+fn opt(n: Option<u64>) -> String {
+    n.map_or_else(|| "none".into(), |n| n.to_string())
+}
+
+/// The JSON schemas, for `cargo xtask schemas`.
+pub fn interfaces_schema() -> String {
+    schema::<Interfaces>()
+}
+pub fn routines_schema() -> String {
+    schema::<Routines>()
+}
+pub fn routine_report_schema() -> String {
+    schema::<RoutineReport>()
+}
+
+fn schema<T: JsonSchema>() -> String {
+    let schema = schemars::generate::SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<T>();
+    serde_json::to_string_pretty(&schema).map(|s| s + "\n").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn interfaces(v: Value) -> Interfaces {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn interfaces_are_compared_exactly_and_each_difference_is_named() {
+        let original = interfaces(json!({"interfaces": [
+            {"name": "save header", "kind": "save", "size": 16, "source": "FUN_00439400", "fields": [
+                {"name": "magic", "offset": 0, "size": 4, "type": "char[4]"},
+                {"name": "slot", "offset": 4, "size": 2, "type": "i16"},
+                {"name": "cash", "offset": 6, "size": 4, "type": "i32"}]},
+            {"name": "controls", "kind": "controls", "fields": [{"name": "fire", "type": "Ctrl"}]}
+        ]}));
+        assert!(compare_interfaces(&original, &original).is_empty());
+        let rebuild = interfaces(json!({"interfaces": [
+            {"name": "save header", "size": 16, "fields": [
+                {"name": "magic", "offset": 0, "size": 4, "type": "char[4]"},
+                {"name": "slot", "offset": 4, "size": 4, "type": "i32"},
+                {"name": "money", "offset": 8, "size": 4, "type": "i32"}]}
+        ]}));
+        let diff = compare_interfaces(&original, &rebuild);
+        assert_eq!(diff.len(), 3, "{diff:?}");
+        assert!(diff[0].contains("slot") && diff[0].contains("4 bytes not 2") && diff[0].contains("\"i32\" not \"i16\""), "{diff:?}");
+        assert!(diff[1].contains("named \"money\" not \"cash\"") && diff[1].contains("offset 8 not 6"), "{diff:?}");
+        assert_eq!(diff[2], "controls: missing from the rebuild");
+    }
+
+    #[test]
+    fn files_are_read_with_their_version_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(ROUTINES);
+        assert!(read::<Routines>(&p).unwrap_err().contains("there's no"));
+        std::fs::write(
+            &p,
+            r#"{"routines": [{"name": "grab damage", "address": "0x487432", "cases": [{"input": {"rnd": 0.5}, "output": 15, "how": "read"}]}]}"#,
+        )
+        .unwrap();
+        let r: Routines = read(&p).unwrap();
+        assert_eq!((r.version, r.routines[0].cases[0].output.clone()), (ACCURACY_VERSION, json!(15)));
+        std::fs::write(&p, r#"{"version": 9, "routines": []}"#).unwrap();
+        assert!(read::<Routines>(&p).unwrap_err().contains("newer"));
+        std::fs::write(&p, "{").unwrap();
+        assert!(read::<Routines>(&p).unwrap_err().contains("valid JSON"));
+    }
+}

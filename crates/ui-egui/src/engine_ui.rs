@@ -376,10 +376,24 @@ pub fn ghidra_status(app: &mut CraftApp, ui: &mut Ui) {
     }
 }
 
-/// Which asset providers have a key stored, by id.
-fn stored_keys(hub: &craft_anything_ai::AiHub) -> BTreeMap<String, bool> {
+/// Which asset providers have a key stored, by id, and which of the person's image APIs
+/// (`image:<id>`).
+fn stored_keys(hub: &craft_anything_ai::AiHub, image_apis: &[String]) -> BTreeMap<String, bool> {
     let all = AssetProviders::built_in();
-    all.ids().into_iter().map(|id| (id.to_string(), hub.has_asset_key(&all, id))).collect()
+    let mut keys: BTreeMap<String, bool> = all.ids().into_iter().map(|id| (id.to_string(), hub.has_asset_key(&all, id))).collect();
+    for id in image_apis {
+        let slot = craft_anything_engines::assets::openai_images::key_slot(id);
+        let stored = hub.has_stored_asset_key(&slot);
+        keys.insert(slot, stored);
+    }
+    keys
+}
+
+impl CraftApp {
+    /// The ids of the person's image APIs, for [`stored_keys`].
+    fn image_api_ids(&self) -> Vec<String> {
+        self.settings.assets.image_apis.iter().map(|a| a.id.clone()).collect()
+    }
 }
 
 impl CraftApp {
@@ -388,8 +402,8 @@ impl CraftApp {
         if self.headless {
             return;
         }
-        let hub = self.hub.clone();
-        self.jobs.spawn("Check the asset keys", false, move |_| Ok(Done::AssetKeys(stored_keys(&hub))));
+        let (hub, apis) = (self.hub.clone(), self.image_api_ids());
+        self.jobs.spawn("Check the asset keys", false, move |_| Ok(Done::AssetKeys(stored_keys(&hub, &apis))));
     }
 
     /// Whether a fal.ai key is set up: it makes the generated pictures and models.
@@ -399,20 +413,24 @@ impl CraftApp {
 
     /// Save an asset provider's key in the system keychain.
     pub fn save_asset_key(&mut self, provider: String, key: String) {
-        let hub = self.hub.clone();
+        let (hub, mut apis) = (self.hub.clone(), self.image_api_ids());
+        // An image API added in the same frame isn't in the settings yet.
+        if let Some(id) = provider.strip_prefix("image:") {
+            apis.push(id.to_string());
+        }
         self.jobs.spawn(tr("Save the key"), true, move |_| {
             hub.set_asset_key(&provider, &key).map_err(|e| e.message)?;
             hub.refresh_loaded_asset_keys();
-            Ok(Done::AssetKeys(stored_keys(&hub)))
+            Ok(Done::AssetKeys(stored_keys(&hub, &apis)))
         });
     }
 
     pub fn remove_asset_key(&mut self, provider: String) {
-        let hub = self.hub.clone();
+        let (hub, apis) = (self.hub.clone(), self.image_api_ids());
         self.jobs.spawn(tr("Forget the key"), true, move |_| {
             hub.remove_asset_key(&provider).map_err(|e| e.message)?;
             hub.refresh_loaded_asset_keys();
-            Ok(Done::AssetKeys(stored_keys(&hub)))
+            Ok(Done::AssetKeys(stored_keys(&hub, &apis)))
         });
     }
 
@@ -539,8 +557,7 @@ impl AssetPrices {
         use crate::usage::asset_cost_words;
         use craft_anything_engines::assets::{Catalogue, Shape, usd};
         let table = Catalogue::built_in();
-        let picture =
-            table.image_model(app.settings.assets.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.cost(Shape::Square)).unwrap_or(0.0);
+        let picture = app.settings.assets.picture_model_or_default().map(|m| m.cost(Shape::Square)).unwrap_or(0.0);
         let model = table.model_3d(None).map(|m| m.cost(true)).unwrap_or(0.0) + picture;
         AssetPrices { model: asset_cost_words(model), picture: asset_cost_words(picture), budget: tr(&usd(app.settings.assets.budget())) }
     }
@@ -574,7 +591,8 @@ pub fn assets_settings(app: &mut CraftApp, ui: &mut Ui) {
         .wrap(),
     );
     let all = AssetProviders::built_in();
-    for provider in all.ids().into_iter().filter_map(|id| all.get(id)) {
+    // Image APIs keep a key each, set up with the picture model in Settings → Builds.
+    for provider in all.ids().into_iter().filter(|id| *id != craft_anything_engines::assets::openai_images::ID).filter_map(|id| all.get(id)) {
         ui.add_space(6.0);
         ui.label(RichText::new(provider.name()).size(theme::SMALL));
         let stored = app.asset_keys.as_ref().and_then(|k| k.get(provider.id()).copied());

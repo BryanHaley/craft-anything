@@ -78,7 +78,16 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
     let report = |f: f32, m: &str| (progress)(crate::tool::Progress { fraction: Some(f), message: m.to_string() });
 
     match ghidra::Session::start(&cfg, bytes.as_ref(), &sha256, &digest, &cancel_fn, &report) {
-        Ok(session) => remember(ctx, Ok(Arc::new(session))),
+        Ok(session) => {
+            // What was worked out before goes into this run's analysis first: the saved analysis
+            // is read-only, so it's sent on every start.
+            if let Some(r) = send_symbols(ctx, &session, false)
+                && let Some(e) = r.get("error")
+            {
+                log::warn!("Ghidra didn't take the names and types: {e}");
+            }
+            remember(ctx, Ok(Arc::new(session)))
+        }
         // Stopped by the caller: try again next time rather than remembering a failure.
         Err(ghidra::GhidraError::Cancelled) => Err(Some("Ghidra was stopped before it was ready.".into())),
         Err(e) => {
@@ -136,6 +145,45 @@ pub fn stop_analyses(within: Duration) {
     CLOSING.store(false, Ordering::SeqCst);
 }
 
+/// What the person and the builder worked out about the active target, as the deep engine takes
+/// it ([`DeepDecompiler::apply_symbols`]), with our addresses moved into its space.
+/// Everything worked out, for the deep engine. With `even_empty` false (Ghidra starting), `None`
+/// when there's nothing; after a change it's sent even empty, so a cleared last name is cleared there.
+fn symbols_for(ctx: &mut Ctx<'_>, rebase: ghidra::Rebase, even_empty: bool) -> Option<serde_json::Value> {
+    let t = ctx.session.active().ok()?;
+    let a = &t.annotations;
+    if !even_empty && a.names.is_empty() && a.structs.is_empty() && a.types.is_empty() && a.locals.is_empty() {
+        return None;
+    }
+    let at = |addr: u64| format!("{:#x}", rebase.to_engine(addr));
+    let names: Vec<_> = a.names.iter().map(|(&addr, name)| serde_json::json!({"address": at(addr), "name": name})).collect();
+    let structs: Vec<_> = a.structs.iter().map(|(name, s)| serde_json::json!({"name": name, "size": s.size, "fields": s.fields})).collect();
+    let types: Vec<_> = a.types.iter().map(|(&addr, ty)| serde_json::json!({"address": at(addr), "type": ty})).collect();
+    let locals: Vec<_> =
+        a.locals.iter().flat_map(|(&f, m)| m.iter().map(move |(from, to)| serde_json::json!({"function": at(f), "from": from, "to": to}))).collect();
+    Some(serde_json::json!({"names": names, "structs": structs, "types": types, "locals": locals}))
+}
+
+/// Push the active target's names, structs, types and locals into a deep engine that is already
+/// running for it (never starts one). `None` when there's no running engine or nothing to send;
+/// otherwise what it took, or why it couldn't.
+pub fn push_symbols(ctx: &mut Ctx<'_>) -> Option<serde_json::Value> {
+    if ctx.session.clean_room() {
+        return None;
+    }
+    let provider = ctx.session.active().ok()?.ext.get::<DeepSlot>()?.provider.clone().ok()?;
+    send_symbols(ctx, provider.as_ref(), true)
+}
+
+fn send_symbols(ctx: &mut Ctx<'_>, provider: &dyn DeepDecompiler, even_empty: bool) -> Option<serde_json::Value> {
+    let our_base = super::native_common::native(ctx).ok()?.img.bin.image_base;
+    let symbols = symbols_for(ctx, ghidra::Rebase::new(our_base, provider.image_base()), even_empty)?;
+    Some(match provider.apply_symbols(&symbols) {
+        Ok(v) => v,
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    })
+}
+
 fn remember(ctx: &mut Ctx<'_>, provider: Result<Arc<dyn DeepDecompiler>, String>) -> Result<Arc<dyn DeepDecompiler>, Option<String>> {
     if let Ok(t) = ctx.session.active_mut() {
         t.ext.insert(Arc::new(DeepSlot { provider: provider.clone() }));
@@ -157,7 +205,15 @@ pub enum At {
 /// position-independent ELF goes to 0x100000), so addresses are moved between the two.
 /// `Err(why)` → the caller uses the built-in lifter and passes on why Ghidra wasn't used (`None`
 /// in Clean room). `Ok(Err(..))` only for a cancellation the caller should surface.
-pub fn pseudo_code(ctx: &mut Ctx<'_>, at: At, our_base: u64, params: serde_json::Value) -> Result<Result<ToolOutput, ToolError>, Option<String>> {
+/// `extra` is added to the result as it is (what the built-in analysis knows about the function
+/// that Ghidra's text leaves out, such as the strings each switch case loads).
+pub fn pseudo_code(
+    ctx: &mut Ctx<'_>,
+    at: At,
+    our_base: u64,
+    params: serde_json::Value,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<Result<ToolOutput, ToolError>, Option<String>> {
     let provider = provider_for_active(ctx)?;
     let rebase = ghidra::Rebase::new(our_base, provider.image_base());
     let entry = match at {
@@ -167,7 +223,7 @@ pub fn pseudo_code(ctx: &mut Ctx<'_>, at: At, our_base: u64, params: serde_json:
     match provider.decompile(entry) {
         Ok(Some(df)) => {
             let renames = user_renames(ctx, rebase);
-            Ok(build_evidence(ctx, provider.as_ref(), df, rebase, &renames, params))
+            Ok(build_evidence(ctx, provider.as_ref(), df, rebase, &renames, params, extra))
         }
         Ok(None) => Err(Some("Ghidra had no answer for this function.".into())),
         Err(ghidra::GhidraError::Cancelled) => Ok(Err(ToolError::cancelled())),
@@ -270,7 +326,27 @@ fn c_pieces(code: &str) -> Vec<Piece<'_>> {
 /// `code` with every whole identifier that is a key of `renames` replaced by its value
 /// (`check_key` is replaced; `check_key_v2`, `my_check_key`, a struct field `obj->check_key` or
 /// `s.check_key`, a qualified `A::check_key`, comments and the text of a string or character literal aren't).
-fn rename_identifiers(code: &str, renames: &HashMap<String, String>) -> String {
+/// Pseudo-C as the reader should see it: the person's names for this function's locals, and a
+/// first line naming any guessed names it uses (a wrong name makes the rest harder to read, so a
+/// guess is said to be one). Returns the code and the guesses it uses.
+pub(crate) fn with_names(code: &str, entry: u64, a: &crate::session::Annotations) -> (String, Vec<String>) {
+    let locals: HashMap<String, String> = a.locals.get(&entry).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    let code = rename_identifiers(code, &locals);
+    let guesses: Vec<String> = a
+        .name_notes
+        .iter()
+        .filter(|(_, n)| n.confidence == crate::session::NameConfidence::Guess)
+        .filter_map(|(addr, _)| a.names.get(addr))
+        .filter(|name| code.contains(name.as_str()))
+        .cloned()
+        .collect();
+    if guesses.is_empty() {
+        return (code, guesses);
+    }
+    (format!("// Guessed names, not confirmed: {}\n{code}", guesses.join(", ")), guesses)
+}
+
+pub(crate) fn rename_identifiers(code: &str, renames: &HashMap<String, String>) -> String {
     if renames.is_empty() {
         return code.to_string();
     }
@@ -346,6 +422,7 @@ fn build_evidence(
     rebase: ghidra::Rebase,
     renames: &Renames,
     params: serde_json::Value,
+    extra: serde_json::Map<String, serde_json::Value>,
 ) -> Result<ToolOutput, ToolError> {
     let subject = ctx.session.active()?.target.subject();
     let env = Environment {
@@ -372,6 +449,14 @@ fn build_evidence(
     let (in_code, not_in_code) = renames_for_code(&texts, &renames);
     let signature = df.signature.as_deref().map(|s| rename_identifiers(s, &in_code));
     let pseudocode = df.pseudocode.as_deref().map(|p| rename_identifiers(p, &in_code));
+    // Locals by the person's names (also when Ghidra's analysis didn't take them), and guesses said.
+    let (pseudocode, guesses) = match pseudocode {
+        Some(p) => {
+            let (p, g) = with_names(&p, entry, &ctx.session.active()?.annotations);
+            (Some(p), g)
+        }
+        None => (None, Vec::new()),
+    };
     let renamed = name != df.name || signature != df.signature || pseudocode != df.pseudocode;
     let mut result = serde_json::json!({
         "function": name,
@@ -379,9 +464,13 @@ fn build_evidence(
         "signature": signature,
         "pseudo_code": pseudocode,
         "engine": provider.engine(),
+        "guessed_names": guesses,
     });
     if !rebase.is_identity() {
         result["engine_entry"] = serde_json::json!(format!("{:#x}", df.entry));
+    }
+    if let Some(r) = result.as_object_mut() {
+        r.extend(extra);
     }
     let mut e = EvidenceBuilder::new("native_function_pseudocode", subject, env)
         .params(params)
@@ -492,6 +581,96 @@ mod tests {
         let r = call(&e, "native_function_pseudocode", json!({"function": ghidra_name}));
         assert_eq!(moved.asked.load(Ordering::SeqCst), l.code_va + SHIFT + 0x7a00);
         assert_eq!(r["result"]["entry"], format!("{:#x}", l.code_va + 0x7a00));
+    }
+
+    /// A deep engine that loaded the program elsewhere and records what it's told about the program.
+    struct Told {
+        base: u64,
+        told: craft_anything_platform::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl DeepDecompiler for Told {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(self.base)
+        }
+        fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            let pseudocode = Some("int f(int param_1) { return param_1 + g_score; }".to_string());
+            Ok(Some(DeepFunction { entry, name: format!("FUN_{entry:08x}"), signature: None, pseudocode, created: false }))
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+        fn apply_symbols(&self, symbols: &serde_json::Value) -> Result<serde_json::Value, ghidra::GhidraError> {
+            self.told.lock().unwrap().push(symbols.clone());
+            Ok(json!({"names": symbols["names"].as_array().map_or(0, Vec::len), "errors": []}))
+        }
+    }
+
+    /// A person decompiling names what they've worked out and puts it back into the decompiler,
+    /// so what uses it reads more clearly. Names, structs, types and locals reach a running Ghidra
+    /// in its own addresses, a guessed name is said to be one, and locals read by their names.
+    #[test]
+    fn names_structs_types_and_locals_reach_ghidra_and_guesses_are_said() {
+        let (elf, l) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        const SHIFT: u64 = 0x10_0000;
+        let told = Arc::new(Told { base: tk::ELF_BASE + SHIFT, told: craft_anything_platform::sync::Mutex::new(Vec::new()) });
+        {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            let provider: Arc<dyn DeepDecompiler> = told.clone();
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+        }
+        let helper = format!("{:#x}", l.code_va + tk::x64::HELPER);
+        let r = call(&e, "native_name_set", json!({"address": helper, "name": "g_score", "confidence": "guess", "evidence": "only read in main"}));
+        assert_eq!(r["result"]["ghidra"]["names"], 1, "{r}");
+        let last = told.told.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last["names"][0]["address"], format!("{:#x}", l.code_va + tk::x64::HELPER + SHIFT), "in Ghidra's addresses");
+        call(
+            &e,
+            "native_struct_define",
+            json!({"name": "Player", "size": 8, "fields": [{"name": "health", "offset": 0, "type": "short"}, {"name": "pos", "offset": 2, "type": "short", "count": 2}]}),
+        );
+        call(&e, "native_type_apply", json!({"address": helper, "type": "Player"}));
+        call(&e, "native_variable_rename", json!({"function": "main", "from": "param_1", "to": "lives"}));
+        let last = told.told.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last["structs"][0]["name"], "Player");
+        assert_eq!(last["structs"][0]["fields"][1]["count"], 2);
+        assert_eq!(last["types"][0]["type"], "Player");
+        assert_eq!(last["locals"][0]["to"], "lives");
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        let code = r["result"]["pseudo_code"].as_str().unwrap();
+        assert!(code.starts_with("// Guessed names, not confirmed: g_score\n"), "{code}");
+        assert!(code.contains("int lives") || code.contains("(int lives)"), "the local reads by its name: {code}");
+        assert_eq!(r["result"]["guessed_names"], json!(["g_score"]));
+        // Wrong input is refused, not kept.
+        assert!(call_err(&e, "native_type_apply", json!({"address": helper, "type": "Nope"})).message.contains("Nope"));
+        assert!(
+            call_err(&e, "native_struct_define", json!({"name": "Bad", "size": 4, "fields": [{"name": "x", "offset": 9, "type": "int"}]}))
+                .message
+                .contains("offset")
+        );
+        assert!(call_err(&e, "native_variable_rename", json!({"function": "main", "from": "param 1", "to": "x"})).message.contains("letters"));
+        // A name made sure again is no longer a guess.
+        call(&e, "native_name_set", json!({"address": helper, "name": "g_score", "confidence": "confirmed"}));
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert!(!r["result"]["pseudo_code"].as_str().unwrap().starts_with("// Guessed"));
+        // Clearing everything still tells Ghidra, with an empty set, so its analysis drops them too.
+        call(&e, "native_name_set", json!({"address": helper, "name": ""}));
+        call(&e, "native_type_apply", json!({"address": helper, "type": ""}));
+        let r = call(&e, "native_variable_rename", json!({"function": "main", "from": "param_1", "to": ""}));
+        assert!(r["result"]["ghidra"].is_object(), "{r}");
+        let last = told.told.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            (last["names"].as_array().map(Vec::len), last["types"].as_array().map(Vec::len), last["locals"].as_array().map(Vec::len)),
+            (Some(0), Some(0), Some(0))
+        );
     }
 
     /// A deep engine at our base that gives the same answer for every function: Ghidra's view of

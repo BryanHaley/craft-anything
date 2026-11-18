@@ -135,7 +135,9 @@ fn job(ctx: &Ctx<'_>) -> Result<Job, ToolError> {
     let keys = ctx.session.ext.get::<AssetKeys>().unwrap_or_default();
     // A session can bring its own providers (a fork, a test); otherwise the built-in ones.
     let providers = ctx.session.ext.get::<AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-    if !providers.ids().iter().any(|id| keys.get(id).is_some()) {
+    // A picture server of the person's own may need no key; otherwise one must be set up.
+    let keyless_pictures = ctx.session.settings.assets.picture_model().ok().and_then(|m| providers.get(&m.provider)).is_some_and(|p| !p.needs_key());
+    if !keyless_pictures && keys.0.values().all(|k| k.trim().is_empty()) {
         return Err(no_key("fal.ai"));
     }
     if !ws.manifest.generate_assets {
@@ -153,9 +155,14 @@ fn no_key(provider: &str) -> ToolError {
 }
 
 impl Job {
-    /// The key for `provider`, checked before anything is asked or spent.
-    fn key(&self, provider: &dyn AssetProvider) -> Result<String, ToolError> {
-        self.keys.get(provider.id()).map(str::to_string).ok_or_else(|| no_key(provider.name()))
+    /// The key `req` is made with, checked before anything is asked or spent; empty for a provider
+    /// that can run without one.
+    fn key(&self, provider: &dyn AssetProvider, req: &AssetRequest) -> Result<String, ToolError> {
+        match self.keys.get(&provider.key_slot(req)) {
+            Some(k) => Ok(k.to_string()),
+            None if !provider.needs_key() => Ok(String::new()),
+            None => Err(no_key(provider.name())),
+        }
     }
 }
 
@@ -241,13 +248,13 @@ fn assets_image_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     };
     let mut j = job(ctx)?;
     let (path, rel) = save_path(&j.ws, &p.save_as, "png")?;
-    let model = Catalogue::built_in().image_model(ctx.session.settings.assets.image_model.as_deref())?;
-    let req = AssetRequest::Image { model, prompt, shape };
+    let model = ctx.session.settings.assets.picture_model()?;
+    let req = AssetRequest::Image { model: &model, prompt, shape };
     let provider = j.providers.for_request(&req)?;
-    let key = j.key(provider.as_ref())?;
+    let key = j.key(provider.as_ref(), &req)?;
     within_budget(ctx, &j.inbox, &mut j.ws, provider.estimate(&req)?)?;
     ctx.report(None, "Making a picture…");
-    let g = provider.generate(&key, &req)?;
+    let g = as_png(generate(ctx, &provider, &key, &req)?)?;
     keep(&j.ws, &path, &rel, "image", prompt, &g)?;
     Ok(summary(&j.ws, &rel, g.cost_usd, json!({})))
 }
@@ -269,15 +276,16 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     // The picture's address isn't known yet; the estimate doesn't depend on it.
     let model_req = AssetRequest::Model3d { model, image_url: "", textured, faces };
     let provider = j.providers.for_request(&model_req)?;
-    let key = j.key(provider.as_ref())?;
+    let key = j.key(provider.as_ref(), &model_req)?;
     let mut estimate = provider.estimate(&model_req)?;
     // From a prompt, a picture is made first: with the picture model chosen in Settings.
     let mut picture_maker = None;
+    let image_model = ctx.session.settings.assets.picture_model();
     if from_prompt {
-        let image_model = catalogue.image_model(ctx.session.settings.assets.image_model.as_deref())?;
+        let image_model = image_model.as_ref().map_err(Clone::clone)?;
         let picture_req = AssetRequest::Image { model: image_model, prompt: &p.prompt, shape: Shape::Square };
         let picture_provider = j.providers.for_request(&picture_req)?;
-        let picture_key = j.key(picture_provider.as_ref())?;
+        let picture_key = j.key(picture_provider.as_ref(), &picture_req)?;
         estimate += picture_provider.estimate(&picture_req)?;
         picture_maker = Some((image_model, picture_provider, picture_key));
     }
@@ -295,7 +303,8 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             let described = format!(
                 "{prompt}. One whole object, centred and fully in view, on a plain light-grey background, soft even lighting, three-quarter view, no text."
             );
-            let g = picture_provider.generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?;
+            let g =
+                as_png(generate(ctx, &picture_provider, &picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?)?;
             let (pic_path, pic_rel) = save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?;
             keep(&j.ws, &pic_path, &pic_rel, "image", prompt, &g)?;
             cost += g.cost_usd;
@@ -304,10 +313,60 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         }
     };
     ctx.report(None, "Turning it into a 3D model (a minute or two)…");
-    let g = provider.generate(&key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })?;
+    let g = generate(ctx, &provider, &key, &AssetRequest::Model3d { model, image_url: &url, textured, faces })?;
     keep(&j.ws, &path, &rel, "model", &made_from, &g)?;
     cost += g.cost_usd;
     Ok(summary(&j.ws, &rel, cost, json!({"picture": picture, "textured": textured, "faces": faces})))
+}
+
+/// Make the request on a worker while this call watches for a stop: a server that queues work may hold
+/// a request for hours, and the person's Pause or Stop must not wait for it. A stopped request is
+/// left to its own time limit; nothing it makes afterwards is kept or counted.
+fn generate(ctx: &Ctx<'_>, provider: &std::sync::Arc<dyn AssetProvider>, key: &str, req: &AssetRequest) -> Result<Generated, ToolError> {
+    enum Owned {
+        Image(craft_anything_engines::assets::ImageModel, String, Shape),
+        Model(craft_anything_engines::assets::Model3d, String, bool, u32),
+    }
+    let owned = match *req {
+        AssetRequest::Image { model, prompt, shape } => Owned::Image(model.clone(), prompt.to_string(), shape),
+        AssetRequest::Model3d { model, image_url, textured, faces } => Owned::Model(model.clone(), image_url.to_string(), textured, faces),
+        _ => return provider.generate(key, req),
+    };
+    let (provider, key) = (provider.clone(), key.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("asset-generate".into())
+        .spawn(move || {
+            let made = match &owned {
+                Owned::Image(model, prompt, shape) => provider.generate(&key, &AssetRequest::Image { model, prompt, shape: *shape }),
+                Owned::Model(model, image_url, textured, faces) => {
+                    provider.generate(&key, &AssetRequest::Model3d { model, image_url, textured: *textured, faces: *faces })
+                }
+            };
+            let _ = tx.send(made);
+        })
+        .map_err(|e| ToolError::internal(format!("couldn't start the generation: {e}")))?;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(made) => return made,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if ctx.cancel.is_cancelled() => return Err(ToolError::cancelled()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(ToolError::internal("the generation stopped without an answer")),
+        }
+    }
+}
+
+/// A generated picture as a PNG: some servers answer with JPEG, WebP or GIF, and pictures are saved
+/// as .png. Anything else is kept as it came.
+fn as_png(mut g: Generated) -> Result<Generated, ToolError> {
+    let b = &g.bytes;
+    let other = b.starts_with(&[0xFF, 0xD8, 0xFF]) || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP")) || b.starts_with(b"GIF8");
+    if other {
+        let img = crate::tools::web_common::decode_picture(&g.bytes)
+            .map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("The picture that came back is {}", e.message)))?;
+        g.bytes = crate::tools::web_common::encode_png(&img)?;
+    }
+    Ok(g)
 }
 
 /// The picture a model is made from: a web address as it is, or a picture in the project sent
@@ -422,6 +481,110 @@ mod tests {
         let spent = w.assets_spent();
         assert!((spent - (0.50 + 0.003 * 1.048576)).abs() < 1e-9, "{spent}");
         assert_eq!(w.assets().len(), 2);
+    }
+
+    /// A local OpenAI-style image server: reads one whole request, answers `body`, and hands back
+    /// what it was sent.
+    fn image_server(body: String) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut stream, _) = l.accept().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let (mut head, mut len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut req = vec![0; len];
+            r.read_exact(&mut req).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            format!("{head}{}", String::from_utf8_lossy(&req))
+        });
+        (base, h)
+    }
+
+    #[test]
+    fn a_picture_from_the_persons_own_image_api_without_a_fal_key() {
+        use base64::Engine as _;
+        let (_d, w) = ws();
+        // It answers with a JPEG, which is saved as a PNG.
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 2, image::Rgb([200, 30, 30]))).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner());
+        let (base, sent) = image_server(json!({"data": [{"b64_json": b64}]}).to_string());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_apis.push(crate::settings::ImageApi {
+            id: "mine".into(),
+            name: "My images".into(),
+            base_url: base,
+            model: "gpt-image-1".into(),
+            usd_per_image: 0.04,
+            sizes: Default::default(),
+            timeout_minutes: 0,
+        });
+        session.settings.assets.image_model = Some("mine".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        // No key at all: a server on this computer needs none.
+        let out = e
+            .call("assets_image_generate", json!({"prompt": "a sky", "save_as": "sky.png", "shape": "wide"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .unwrap();
+        let ToolOutput::Value(v) = out else { panic!("{out:?}") };
+        assert_eq!((v["saved"].as_str(), v["cost_usd"].as_f64()), (Some("sky.png"), Some(0.04)));
+        let saved = std::fs::read(w.app_dir().join("sky.png")).unwrap();
+        assert!(saved.starts_with(&[0x89, b'P', b'N', b'G']), "saved as a PNG");
+        let sent = sent.join().unwrap();
+        assert!(sent.starts_with("POST /v1/images/generations "), "{sent}");
+        assert!(sent.contains("\"model\":\"gpt-image-1\"") && sent.contains("\"size\":\"1536x1024\""), "{sent}");
+        assert!(!sent.to_ascii_lowercase().contains("authorization"), "{sent}");
+        assert!((w.assets_spent() - 0.04).abs() < 1e-9);
+    }
+
+    /// A live picture from a real image API, through the tool: set CRAFT_ANYTHING_LIVE_IMAGE_URL
+    /// (the base address), CRAFT_ANYTHING_LIVE_IMAGE_KEY and optionally CRAFT_ANYTHING_LIVE_IMAGE_MODEL
+    /// and CRAFT_ANYTHING_LIVE_IMAGE_OUT (a folder to copy the pictures to), then run with
+    /// `--ignored`. Uses the network and may wait as long as the server holds the request.
+    #[test]
+    #[ignore = "live: needs a real image API"]
+    fn live_pictures_from_an_image_api() {
+        let Ok(base_url) = std::env::var("CRAFT_ANYTHING_LIVE_IMAGE_URL") else { return };
+        let (_d, w) = ws();
+        let mut session = crate::testing::session();
+        session.settings.assets.image_apis.push(crate::settings::ImageApi {
+            id: "live".into(),
+            name: "Live images".into(),
+            base_url,
+            model: std::env::var("CRAFT_ANYTHING_LIVE_IMAGE_MODEL").unwrap_or_default(),
+            ..Default::default()
+        });
+        session.settings.assets.image_model = Some("live".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        if let Ok(key) = std::env::var("CRAFT_ANYTHING_LIVE_IMAGE_KEY") {
+            e.session().ext.insert(std::sync::Arc::new(AssetKeys([("image:live".to_string(), key)].into())));
+        }
+        for (shape, file) in [("square", "icon.png"), ("wide", "sky.png")] {
+            let started = std::time::Instant::now();
+            let prompt = "a game icon of a golden key, flat colours, centred, on a plain pure green background";
+            let out = e
+                .call("assets_image_generate", json!({"prompt": prompt, "save_as": file, "shape": shape}), crate::CallOptions::new(crate::Caller::Mcp))
+                .unwrap();
+            let bytes = std::fs::read(w.app_dir().join(file)).unwrap();
+            let img = crate::tools::web_common::decode_png(&bytes).unwrap();
+            eprintln!("{file}: {}x{} in {:.1} s: {}", img.width, img.height, started.elapsed().as_secs_f64(), out.to_json());
+            if let Ok(dir) = std::env::var("CRAFT_ANYTHING_LIVE_IMAGE_OUT") {
+                std::fs::copy(w.app_dir().join(file), std::path::Path::new(&dir).join(file)).unwrap();
+            }
+        }
     }
 
     #[test]

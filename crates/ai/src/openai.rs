@@ -280,14 +280,17 @@ impl OpenAi {
     }
 
     fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req))?;
+        let agent = http::stream_agent(self.stream_limit, stop.as_check());
+        // A wait the stop cut off fails as "stopped", not as a broken connection.
+        let stopped = |e: ToolError| if stop.is_stopped() { ToolError::cancelled() } else { e };
+        let reader = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req)).map_err(stopped)?;
         let mut st = ChatStream::default();
         http::parse_sse(reader, |ev| {
             stop.check()?;
             st.apply(&ev, on_delta)?;
             Ok(!st.done)
-        })?;
+        })
+        .map_err(stopped)?;
         stop.check()?;
         let mut r = st.finish(&self.model)?;
         if self.react || self.auto_react {
@@ -390,9 +393,14 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
         Speaker::User => {
             let mut out = Vec::new();
             let mut text = String::new();
+            let mut pictures = Vec::new();
             for b in &m.blocks {
                 match b {
                     Block::Text { text: t } => text.push_str(t),
+                    // A `tool` message takes only text, so pictures go in the user message after.
+                    Block::Image { media_type, data, .. } => {
+                        pictures.push(json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}));
+                    }
                     Block::ToolResult { tool_use_id, content, is_error } => {
                         if react {
                             let tag = if *is_error { "Observation (error)" } else { "Observation" };
@@ -404,7 +412,14 @@ pub fn messages_json(m: &Msg, react: bool) -> Vec<Value> {
                     _ => {}
                 }
             }
-            if !text.is_empty() {
+            if !pictures.is_empty() {
+                let mut parts = Vec::with_capacity(pictures.len() + 1);
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                parts.extend(pictures);
+                out.push(json!({"role": "user", "content": parts}));
+            } else if !text.is_empty() {
                 out.push(json!({"role": "user", "content": text}));
             }
             out
@@ -919,7 +934,9 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
     // Calls after a sentence run only when every one names a tool the model was offered.
     let offered = |tool: &str| tools.iter().any(|definition| definition.name == tool);
     if !from_json && let Some((calls, words_after)) = parse_markup_calls(&text) {
-        let missing = calls.iter().map(|call| call.tool.as_str()).filter(|tool| !offered(tool)).collect::<Vec<_>>();
+        // Another agent's name for one of our tools (`read`) counts as ours.
+        let renamed = |call: &MarkupCall| crate::tool_alias::ours(&call.tool, &markup_input(call, None), offered);
+        let missing = calls.iter().filter(|call| !offered(&call.tool) && renamed(call).is_none()).map(|call| call.tool.as_str()).collect::<Vec<_>>();
         if !missing.is_empty() {
             let mut unique = Vec::new();
             for tool in missing {
@@ -938,8 +955,13 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
         }
         for call in calls {
             let n = REACT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let input = markup_input(&call, tools.iter().find(|definition| definition.name == call.tool));
-            r.message.blocks.push(Block::ToolUse { id: format!("react_{n}"), name: call.tool, input });
+            let (name, input) = match renamed(&call) {
+                // The loop runs it as ours and tells the model the name (`tool_alias`); the
+                // original name stays on the call so the note can say what was asked for.
+                Some(_) => (call.tool.clone(), markup_input(&call, None)),
+                None => (call.tool.clone(), markup_input(&call, tools.iter().find(|definition| definition.name == call.tool))),
+            };
+            r.message.blocks.push(Block::ToolUse { id: format!("react_{n}"), name, input });
         }
         r.stop = StopReason::ToolUse;
         return;
@@ -1132,6 +1154,14 @@ mod tests {
             let mut r = turn(&format!("{}\n{}", call("web_search"), call("web_fetch")));
             react_postprocess(&mut r, &tools, react);
             assert!(r.follow_up.unwrap().contains("`web_search`, `web_fetch` aren't tools"));
+
+            // Another agent's name for one of ours (as Qwen called `read`) is kept as a call: the
+            // loop runs it as build_file_read (`tool_alias`), rather than losing a turn.
+            let mut r = turn(&call("read"));
+            react_postprocess(&mut r, &tools, react);
+            assert_eq!(r.stop, StopReason::ToolUse, "react={react}");
+            assert_eq!(r.message.tool_uses()[0].1, "read");
+            assert!(r.follow_up.is_none());
 
             // Words after the call: not run, and asked again without them.
             let mut r = turn(&format!("{}\nThat should show the file.", call("build_file_read")));

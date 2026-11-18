@@ -1476,3 +1476,37 @@ What the builder may do without asking you, in this project.	Cosa può fare il c
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Predefinito segue la modalità automatica: se è attiva, ciò che si può annullare va avanti e il resto è rifiutato; se è spenta, il costruttore chiede.
 Connecting to {name}… {seconds} s	Connessione a {name}… {seconds} s
 Stopped adding {name}.	Aggiunta di {name} interrotta.
+Add a picture server	Aggiungi un server di immagini
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Qualsiasi servizio che parli l'API immagini di OpenAI: OpenAI stesso, un gateway come LiteLLM o un server su questo computer.
+name, e.g. My images	nome, ad es. Le mie immagini
+Picture server name	Nome del server di immagini
+address, e.g. https://api.openai.com/v1	indirizzo, ad es. https://api.openai.com/v1
+Picture server address	Indirizzo del server di immagini
+model, e.g. gpt-image-1	modello, ad es. gpt-image-1
+Picture model name	Nome del modello di immagini
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Quanto costa lì un'immagine, conteggiato nel budget di ogni progetto (0 per un server su questo computer).
+Picture server key	Chiave del server di immagini
+The address starts with https:// or http://.	L'indirizzo inizia con https:// o http://.
+No key	Nessuna chiave
+Edit a picture	Modifica un'immagine
+Start a game to play	Avvia un gioco da giocare
+Play a game	Gioca a un gioco
+Watch a game	Osserva un gioco
+Stop a game	Ferma un gioco
+Play the original and the rebuild	Gioca all'originale e alla ricostruzione
+Look at a picture or video	Guarda un'immagine o un video
+Pause a game	Metti in pausa un gioco
+Play to compare	Gioca per confrontare
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Giochi: ogni controllo gioca anche l'originale e la build nello stesso modo e li mostra affiancati. Mentre gioca prende il controllo di schermo e tastiera.
+Play both	Gioca a entrambi
+Tools always offered	Strumenti sempre offerti
+A tool's id	ID di uno strumento
+Change the tools always offered	Cambia gli strumenti sempre offerti
+Tools always offered in a project	Strumenti sempre offerti in un progetto
+Define a struct	Definisci una struct
+Name a local	Dai un nome a una variabile locale
+Set the type at an address	Imposta il tipo a un indirizzo
+Run a routine on an emulated CPU	Esegui una routine su una CPU emulata
+Run .NET methods with chosen inputs	Esegui metodi .NET con input scelti
+High accuracy	Alta precisione
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, e una build che dimostra di corrispondere: prima ricava nomi, interfacce e routine importanti dell'originale, poi verifica le proprie routine con casi presi da quelle dell'originale e confronta le interfacce esattamente.

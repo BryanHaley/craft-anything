@@ -360,6 +360,9 @@ fn schemas(root: &Path, check: bool) -> bool {
         ("build-progress.schema.json", craft_anything_engine::workspace::progress::build_progress_schema()),
         ("mechanics.schema.json", craft_anything_engine::mechanics::mechanics_schema()),
         ("self-test.schema.json", craft_anything_engine::self_test::self_test_schema()),
+        ("accuracy-interfaces.schema.json", craft_anything_engine::accuracy::interfaces_schema()),
+        ("accuracy-routines.schema.json", craft_anything_engine::accuracy::routines_schema()),
+        ("accuracy-routine-report.schema.json", craft_anything_engine::accuracy::routine_report_schema()),
     ];
     let mut ok = true;
     for (name, schema) in files {

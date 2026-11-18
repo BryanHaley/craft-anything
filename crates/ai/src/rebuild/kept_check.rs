@@ -32,8 +32,10 @@ impl KeptChecks {
     }
 }
 
+/// Every check worked and looked: a round with a check that couldn't look is checked again, so a
+/// play comparison the person interrupted isn't kept as if it had been made.
 fn all_worked(round: &[CheckResult]) -> bool {
-    !round.is_empty() && round.iter().all(|c| c.passed)
+    !round.is_empty() && round.iter().all(|c| c.passed && !c.inconclusive)
 }
 
 impl Worker {

@@ -24,13 +24,46 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_name_set",
             "Name an address",
-            "Give an address a name (an empty name clears yours). Names show everywhere: listings, assembly, pseudo-C, call graphs. Saved with the project.",
+            "Give an address a name (an empty name clears yours), with how sure it is (confirmed, likely or guess) and what it rests on. Names show everywhere: listings, assembly, pseudo-C (Ghidra's too: they go into its analysis, so what calls or uses the address reads with the name), call graphs; a guess is marked as one. Saved with the project.",
             "Give a place in the program a meaningful name.",
             Native,
             edit,
             t,
             schema_of::<SetNameParams>,
             native_name_set,
+        ),
+        spec(
+            "native_struct_define",
+            "Define a struct",
+            "Define (or redefine) a struct or class by name: its size and its members (name, offset, type: byte, char, short, int, long, float, double, pointer or another struct's name, and count for an array). Apply it to an address with native_type_apply; Ghidra then decompiles uses of it as members (`player.health`). Saved with the project.",
+            "Describe the layout of a piece of data.",
+            Native,
+            edit,
+            t,
+            schema_of::<StructParams>,
+            native_struct_define,
+        ),
+        spec(
+            "native_type_apply",
+            "Set the type at an address",
+            "Say what type the data at an address is (a struct from native_struct_define, or byte, char, short, int, long, float, double, pointer); an empty type clears it. Ghidra decompiles code that uses the address with that type. Saved with the project.",
+            "Say what kind of data is at a place in the program.",
+            Native,
+            edit,
+            t,
+            schema_of::<TypeParams>,
+            native_type_apply,
+        ),
+        spec(
+            "native_variable_rename",
+            "Name a local",
+            "Rename a local variable or parameter in one function's pseudo-C (`from` as the decompiler names it, `to` yours; an empty `to` clears yours). Saved with the project and given to Ghidra's analysis.",
+            "Give a variable in a function a meaningful name.",
+            Native,
+            edit,
+            t,
+            schema_of::<RenameLocalParams>,
+            native_variable_rename,
         ),
         spec(
             "native_names_set",
@@ -210,6 +243,53 @@ pub struct SetNameParams {
     pub address: String,
     /// New name; empty clears your name.
     pub name: String,
+    /// How sure the name is: confirmed (read in the code), likely, or guess. A guess is marked as
+    /// one wherever it's shown. Leave out for your own name.
+    #[serde(default)]
+    pub confidence: Option<crate::session::NameConfidence>,
+    /// What the name rests on (an evidence id, a function, a string).
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StructParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// The struct's name.
+    pub name: String,
+    /// Its size in bytes.
+    pub size: u32,
+    pub fields: Vec<crate::session::StructField>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TypeParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Virtual address (0x-hex).
+    pub address: String,
+    /// A struct's name or a basic type; empty clears it.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameLocalParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// The function (name or address).
+    pub function: String,
+    /// The local's name as the decompiler gives it (`local_38`, `param_1`, `iVar20`).
+    pub from: String,
+    /// Your name for it; empty clears yours.
+    pub to: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -315,8 +395,96 @@ fn native_name_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let t = ctx.session.active_mut()?;
     let previous = t.annotations.names.get(&a).cloned();
     let now = put(&mut t.annotations.names, a, p.name.trim());
+    match (&now, p.confidence) {
+        (Some(_), Some(confidence)) => {
+            t.annotations.name_notes.insert(a, crate::session::NameNote { confidence, evidence: p.evidence.clone().unwrap_or_default() });
+        }
+        _ => {
+            t.annotations.name_notes.remove(&a);
+        }
+    }
     ctx.session.save_annotations()?;
-    Ok(ToolOutput::Value(json!({"address": hex(a), "name": now, "previous": previous, "persisted": ctx.session.project.is_some()})))
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(
+        json!({"address": hex(a), "name": now, "previous": previous, "confidence": p.confidence, "persisted": ctx.session.project.is_some(), "ghidra": ghidra}),
+    ))
+}
+
+/// The types a struct member or an address may have besides another struct.
+const BASIC_TYPES: [&str; 8] = ["byte", "char", "short", "int", "long", "float", "double", "pointer"];
+
+fn native_struct_define(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: StructParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let name = p.name.trim().to_string();
+    check_name(&name)?;
+    if name.is_empty() || p.size == 0 || p.size > 1 << 20 || p.fields.len() > 4096 {
+        return Err(ToolError::invalid("A struct needs a name, a size of 1 byte to 1 MiB and at most 4096 members."));
+    }
+    let t = ctx.session.active_mut()?;
+    for f in &p.fields {
+        check_name(&f.name)?;
+        let known = BASIC_TYPES.contains(&f.kind.as_str()) || t.annotations.structs.contains_key(&f.kind);
+        if f.name.trim().is_empty() || !known || f.count == 0 || f.offset >= p.size {
+            return Err(ToolError::invalid(format!(
+                "Member {:?} needs a name, an offset inside the struct, a count of 1 or more and a type: one of {} or a struct defined first.",
+                f.name,
+                BASIC_TYPES.join(", ")
+            )));
+        }
+    }
+    t.annotations.structs.insert(name.clone(), crate::session::StructDef { size: p.size, fields: p.fields });
+    ctx.session.save_annotations()?;
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(json!({"struct": name, "size": p.size, "persisted": ctx.session.project.is_some(), "ghidra": ghidra})))
+}
+
+fn native_type_apply(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: TypeParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let a = super::parse_address(&p.address)?;
+    check_mapped(ctx, a)?;
+    let kind = p.kind.trim().to_string();
+    let t = ctx.session.active_mut()?;
+    if kind.is_empty() {
+        t.annotations.types.remove(&a);
+    } else if BASIC_TYPES.contains(&kind.as_str()) || t.annotations.structs.contains_key(&kind) {
+        t.annotations.types.insert(a, kind.clone());
+    } else {
+        return Err(ToolError::invalid(format!("There's no type {kind:?}.")).with_remediation("Define it with native_struct_define, or use a basic type."));
+    }
+    ctx.session.save_annotations()?;
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(json!({"address": hex(a), "type": (!kind.is_empty()).then_some(kind), "ghidra": ghidra})))
+}
+
+fn native_variable_rename(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: RenameLocalParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let entry = {
+        let st = native(ctx)?;
+        let t = ctx.session.active()?;
+        resolve_function(t, &st.prog, &p.function)?.entry
+    };
+    let (from, to) = (p.from.trim().to_string(), p.to.trim().to_string());
+    check_name(&to)?;
+    let is_ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit());
+    if !is_ident(&from) || (!to.is_empty() && !is_ident(&to)) {
+        return Err(ToolError::invalid("Local names are letters, digits and _, not starting with a digit."));
+    }
+    let t = ctx.session.active_mut()?;
+    let names = t.annotations.locals.entry(entry).or_default();
+    if to.is_empty() {
+        names.remove(&from);
+    } else {
+        names.insert(from.clone(), to.clone());
+    }
+    if names.is_empty() {
+        t.annotations.locals.remove(&entry);
+    }
+    ctx.session.save_annotations()?;
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(json!({"function": hex(entry), "from": from, "to": (!to.is_empty()).then_some(to), "ghidra": ghidra})))
 }
 
 fn native_names_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -347,7 +515,8 @@ fn native_names_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         }
     }
     ctx.session.save_annotations()?;
-    Ok(ToolOutput::Value(json!({"results": results, "succeeded": ok, "failed": p.names.len() - ok})))
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(json!({"results": results, "succeeded": ok, "failed": p.names.len() - ok, "ghidra": ghidra})))
 }
 
 fn set_comment_kind(ctx: &mut Ctx<'_>, params: Value, inline: bool) -> Result<ToolOutput, ToolError> {

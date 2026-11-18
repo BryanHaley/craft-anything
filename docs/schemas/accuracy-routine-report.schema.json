@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RoutineReport",
+  "description": "What the rebuild's program reports for `--routine-tests <file>`.",
+  "type": "object",
+  "properties": {
+    "results": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CaseResult"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "results"
+  ],
+  "$defs": {
+    "CaseResult": {
+      "type": "object",
+      "properties": {
+        "case": {
+          "description": "The case's index in its routine's `cases`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "detail": {
+          "description": "What the rebuild gave, when it differs.",
+          "type": "string",
+          "default": ""
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "routine": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "routine",
+        "case",
+        "passed"
+      ]
+    }
+  }
+}

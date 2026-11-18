@@ -42,18 +42,18 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "build_files_list",
             "List project files",
-            "List files and folders in the app: app/ usually, or the project folder when the app is edited in place. A few levels deep; paths are relative to the project folder; build output and dependencies (node_modules, target, vendor, dist…) are skipped.",
+            "List files and folders in the app: app/ usually, or the project folder when the app is edited in place. A few levels deep; paths are relative to the project folder; build output and dependencies (node_modules, target, vendor, dist…) are skipped. In Deep mode, path original/ lists the original program's own folder (read-only).",
             "Shows the files being built.",
-            Effects::READ_ONLY,
+            Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
             schema_of::<ListParams>,
             build_files_list,
         ),
         spec(
             "build_file_read",
             "Read a project file",
-            "Read a text file in the project (app/, capture/, reference/…), paged by lines with offset/limit for big files.",
+            "Read a text file in the project (app/, capture/, reference/…), paged by lines with offset/limit for big files. In Deep mode, original/<path> reads a file in the original program's own folder (read-only).",
             "Reads one of the project's files.",
-            Effects::READ_ONLY,
+            Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
             schema_of::<ReadParams>,
             build_file_read,
         ),
@@ -207,6 +207,74 @@ fn in_project(ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
     )
 }
 
+/// How the builder names the original program's own folder when reading it in Deep mode.
+pub const ORIGINAL_PREFIX: &str = "original/";
+
+/// The original program's folder, for reading in Deep mode: the folder of a program the project
+/// was made from (a file's own folder, or the folder itself). `None` in Clean room, which never
+/// looks inside the original, and for a website or no target.
+fn original_dir(ctx: &Ctx<'_>, ws: &Workspace) -> Option<PathBuf> {
+    if ctx.session.clean_room() {
+        return None;
+    }
+    match &ws.manifest.target {
+        crate::workspace::TargetRef::Local { path } if path.is_dir() => Some(path.clone()),
+        crate::workspace::TargetRef::Local { path } => path.parent().map(Path::to_path_buf),
+        _ => None,
+    }
+}
+
+/// `rel` for reading: inside the project, or, in Deep mode, inside the original's own folder,
+/// as `original/<path>` or as an absolute path there (a Deep build of SCZ couldn't read the
+/// game's `missions/start.scm`, "outside the project"). Never for writing.
+fn readable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<(PathBuf, bool), ToolError> {
+    let base = original_dir(ctx, ws);
+    let given = rel.replace('\\', "/");
+    let inner = given.strip_prefix(ORIGINAL_PREFIX).or_else(|| (given.trim_end_matches('/') == "original").then_some("."));
+    let outside = match (&base, inner) {
+        // Deep mode: original/ names the original's folder, whatever the project holds.
+        (Some(_), Some(_)) => ToolError::invalid(format!("{rel} is outside the original's folder.")),
+        _ => match in_project(ws, rel) {
+            Ok(p) => return Ok((p, false)),
+            Err(e) => e,
+        },
+    };
+    let Some(base) = base else { return Err(outside) };
+    let candidate = match inner {
+        Some(inner) => resolve(&base, inner),
+        None if Path::new(rel).is_absolute() => resolve(&base, rel),
+        None => None,
+    };
+    candidate.filter(|p| really_inside(&base, p)).map(|p| (p, true)).ok_or_else(|| {
+        outside.with_remediation(format!(
+            "Use a path relative to the project folder, like app/src/main.rs; in Deep mode, read the original's own folder as {ORIGINAL_PREFIX}<path>."
+        ))
+    })
+}
+
+/// `rel` for writing: inside the project only. In Deep mode `original/…` names the original's
+/// folder, which is read-only, so it's refused rather than made as a project folder of that name.
+fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
+    let given = rel.replace('\\', "/");
+    if original_dir(ctx, ws).is_some() && (given.starts_with(ORIGINAL_PREFIX) || given.trim_end_matches('/') == "original") {
+        return Err(ToolError::invalid(format!("{rel} is in the original's folder, which is read-only."))
+            .with_remediation("Write the app's files in app/, and your own scripts and notes in scratch/."));
+    }
+    in_project(ws, rel)
+}
+
+/// A path in the original's folder as the builder names it (`original/<path>`).
+fn shown_original(base: &Path, p: &Path) -> String {
+    let root = real_path_or(base);
+    let rel = p.strip_prefix(&root).or_else(|_| p.strip_prefix(base)).unwrap_or(p);
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() { "original".to_string() } else { format!("{ORIGINAL_PREFIX}{rel}") }
+}
+
+fn real_path_or(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 fn shown(ws: &Workspace, p: &Path) -> String {
     let root = resolve(&ws.root, ".").unwrap_or_else(|| ws.root.clone());
     let rel = p.strip_prefix(&root).unwrap_or(p);
@@ -221,10 +289,15 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: ListParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let default = if ws.manifest.app_in_root { "." } else { "app" };
-    let root = in_project(&ws, p.path.as_deref().unwrap_or(default))?;
+    let (root, in_original) = readable(ctx, &ws, p.path.as_deref().unwrap_or(default))?;
+    let base = if in_original { original_dir(ctx, &ws) } else { None };
+    let show = |path: &Path| match &base {
+        Some(b) => shown_original(b, path),
+        None => shown(&ws, path),
+    };
     // Our records are hidden from a listing of the project, but a listing of one of them (the
     // builder is told to read capture/ and reference/) shows what is in it.
-    let listing_own = ws.is_own_record(&root);
+    let listing_own = in_original || ws.is_own_record(&root);
     let depth = p.depth.unwrap_or(4).min(8);
     const SKIP: [&str; 9] = ["node_modules", "target", "vendor", "dist", "build", ".git", "Library", "Temp", "Intermediate"];
     let mut entries = Vec::new();
@@ -247,24 +320,24 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             let name = e.file_name().to_string_lossy().into_owned();
             // A link is listed but never followed: it may lead out of the project.
             if e.file_type().is_ok_and(|t| t.is_symlink()) {
-                entries.push(json!({"path": shown(&ws, &path), "link": true}));
+                entries.push(json!({"path": show(&path), "link": true}));
             } else if path.is_dir() {
-                entries.push(json!({"path": format!("{}/", shown(&ws, &path))}));
+                entries.push(json!({"path": format!("{}/", show(&path))}));
                 if d + 1 < depth && !SKIP.contains(&name.as_str()) {
                     stack.push((path, d + 1));
                 }
             } else {
-                entries.push(json!({"path": shown(&ws, &path), "bytes": e.metadata().map(|m| m.len()).unwrap_or(0)}));
+                entries.push(json!({"path": show(&path), "bytes": e.metadata().map(|m| m.len()).unwrap_or(0)}));
             }
         }
     }
-    Ok(ToolOutput::Value(json!({"root": shown(&ws, &root), "entries": entries, "truncated": truncated})))
+    Ok(ToolOutput::Value(json!({"root": show(&root), "entries": entries, "truncated": truncated})))
 }
 
 fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ReadParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
+    let (path, _) = readable(ctx, &ws, &p.path)?;
     let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return Err(ToolError::invalid(format!("{} is a binary file.", p.path)).with_remediation("Read text files; look at pictures with your own viewer."));
@@ -307,7 +380,7 @@ fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), To
 fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: WriteParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
+    let path = writable(ctx, &ws, &p.path)?;
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
@@ -320,7 +393,7 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: EditParams = parse_params(params)?;
     let ws = workspace(ctx)?;
-    let path = in_project(&ws, &p.path)?;
+    let path = writable(ctx, &ws, &p.path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
     let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
     let new = match (count, p.replace_all) {
@@ -403,6 +476,52 @@ mod tests {
 
     fn call(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
         e.call(id, p, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
+    }
+
+    /// A project made from a program in its own folder, in Deep mode or Clean room.
+    fn from_program(deep: bool) -> (tempfile::TempDir, Workspace, Engine) {
+        let game = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(game.path().join("missions")).unwrap();
+        std::fs::write(game.path().join("missions").join("start.scm"), "\"The Beginning Of The End\"\n2\n").unwrap();
+        std::fs::write(game.path().join("SCZ.exe"), b"MZ\0\0").unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = deep;
+        let dir = s.config_dir();
+        let ws = Workspace::create(&dir, "SCZ", "The same game", TargetRef::Local { path: game.path().join("SCZ.exe") }).unwrap();
+        s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        (game, ws, Engine::new(s))
+    }
+
+    #[test]
+    fn a_deep_build_reads_the_originals_own_folder_but_never_writes_there() {
+        let (game, _ws, e) = from_program(true);
+        let r = call(&e, "build_file_read", json!({"path": "original/missions/start.scm"})).unwrap();
+        assert!(r["text"].as_str().unwrap().contains("Beginning Of The End"), "{r}");
+        let abs = game.path().join("missions").join("start.scm");
+        assert_eq!(call(&e, "build_file_read", json!({"path": abs.display().to_string()})).unwrap()["total_lines"], 2);
+        let list = call(&e, "build_files_list", json!({"path": "original"})).unwrap();
+        assert_eq!(list["root"], "original");
+        assert!(list["entries"].to_string().contains("original/missions/start.scm"), "{list}");
+        // Never above its folder, and never written.
+        assert!(call(&e, "build_file_read", json!({"path": "original/../../etc/passwd"})).is_err());
+        assert!(call(&e, "build_file_write", json!({"path": "original/missions/new.scm", "content": "x"})).is_err());
+        assert!(call(&e, "build_file_write", json!({"path": abs.display().to_string(), "content": "x"})).is_err());
+        assert!(std::fs::read_to_string(&abs).unwrap().contains("Beginning"));
+        // A file outside both still says to use original/.
+        let outside = call(&e, "build_file_read", json!({"path": "../elsewhere.txt"})).unwrap_err();
+        assert!(outside.remediation.unwrap_or_default().contains("original/"));
+    }
+
+    #[test]
+    fn clean_room_never_reads_the_originals_folder() {
+        let (game, _ws, e) = from_program(false);
+        assert!(call(&e, "build_file_read", json!({"path": "original/missions/start.scm"})).is_err());
+        let abs = game.path().join("missions").join("start.scm");
+        let err = call(&e, "build_file_read", json!({"path": abs.display().to_string()})).unwrap_err();
+        assert!(!err.remediation.unwrap_or_default().contains("original/"), "Clean room isn't told about it");
+        // original/ is only a (missing) project folder there: nothing of the game is listed.
+        let list = call(&e, "build_files_list", json!({"path": "original"}));
+        assert!(list.map_or(true, |l| !l.to_string().contains("start.scm")));
     }
 
     #[test]

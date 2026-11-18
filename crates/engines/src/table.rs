@@ -512,7 +512,25 @@ pub const ENGINES: &[ExternalEngine] = &[
         path_setting: true,
         install: Install::Pinned(VINEFLOWER_PINS),
     },
+    ExternalEngine {
+        id: "imagemagick",
+        name: "ImageMagick",
+        needed_for: "Resizing, cropping and cutting out generated pictures",
+        // ImageMagick 7's one program; never `convert`, which on Windows is a disk tool.
+        exes: &["magick"],
+        exes_windows: &["magick.exe"],
+        known_paths: NO_PATHS,
+        known_roots: IMAGEMAGICK_ROOTS,
+        path_setting: true,
+        install: Install::Manual,
+    },
+    // Reading videos (the original's walkthroughs). Often unpacked by hand or shipped inside another
+    // tool under a longer name: set its path in Settings → Engines then.
+    manual("ffmpeg", "FFmpeg", "Looking at videos frame by frame", &["ffmpeg"], &["ffmpeg.exe"]),
 ];
+
+/// Windows installs ImageMagick in a versioned folder (`ImageMagick-7.1.1-Q16-HDRI`) under Program Files.
+const IMAGEMAGICK_ROOTS: &[KnownRoot] = &[root("windows", Base::Env("ProgramFiles"), "", 1)];
 
 #[cfg(test)]
 mod tests {

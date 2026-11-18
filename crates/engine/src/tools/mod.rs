@@ -22,6 +22,7 @@ pub mod investigation_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
 pub mod native_annotate;
 pub mod native_common;
+pub mod native_emulate;
 pub mod native_formats;
 pub mod native_function;
 pub mod native_listing;
@@ -58,6 +59,7 @@ pub mod apple_tools;
 pub mod artifact_tools;
 pub mod js_tools;
 // .NET assemblies (built-in ECMA-335 reader).
+pub mod managed_method_tools;
 pub mod managed_tools;
 pub mod web_tools;
 // Browser via the Chrome DevTools Protocol (loopback CDP): transport and shared helpers.
@@ -71,7 +73,10 @@ pub mod standin_tools;
 pub mod window_tools;
 // Asking the person a question, and approving a coding agent's actions, through the inbox.
 pub mod asset_tools;
+pub mod game_play_tools;
+pub mod image_edit_tools;
 pub mod interaction_tools;
+pub mod media_view_tools;
 pub mod project_tools;
 // Pinned builds: kept copies of a project's build, and what they started.
 pub mod pin_tools;
@@ -129,6 +134,9 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(build_tools::specs());
     v.extend(window_tools::specs());
     v.extend(asset_tools::specs());
+    v.extend(image_edit_tools::specs());
+    v.extend(game_play_tools::specs());
+    v.extend(media_view_tools::specs());
     v.extend(electron_runtime_tools::specs());
     v.extend(web_runtime_tools::specs());
     v.extend(application_tools::specs());
@@ -137,6 +145,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_listing::specs());
     v.extend(native_function::specs());
     v.extend(native_annotate::specs());
+    v.extend(native_emulate::specs());
     v.extend(native_workflows::specs());
     v.extend(native_formats::specs());
     v.extend(apple_tools::specs());
@@ -154,6 +163,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(il2cpp_tools::specs());
     v.extend(install_tools::specs());
     v.extend(managed_tools::specs());
+    v.extend(managed_method_tools::specs());
     v.extend(process_tools::specs());
     v.extend(compare_tools::specs());
     v.extend(apple_runtime::specs());

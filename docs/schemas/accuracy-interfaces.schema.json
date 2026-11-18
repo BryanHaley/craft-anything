@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Interfaces",
+  "description": "The original's important interfaces, or the rebuild's (the same shape, written by its program).",
+  "type": "object",
+  "properties": {
+    "interfaces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Interface"
+      }
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "interfaces"
+  ],
+  "$defs": {
+    "Field": {
+      "description": "One field of an [`Interface`].",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "type": {
+          "description": "`u8`, `i16`, `f32`, `char[16]`, a key name… as the original has it.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "Interface": {
+      "description": "One interface: a file format, saved data, a network message, a struct passed between modules,\na function's signature, the controls.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "description": "Its fields in order: for a signature its parameters, for the controls each key.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        },
+        "kind": {
+          "description": "`file`, `save`, `message`, `struct`, `signature`, `controls` or another word.",
+          "type": "string",
+          "default": ""
+        },
+        "name": {
+          "type": "string"
+        },
+        "size": {
+          "description": "Its size in bytes, when it has one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "source": {
+          "description": "Where in the original it was read (a function or address, a file); the rebuild's may leave it out.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  }
+}

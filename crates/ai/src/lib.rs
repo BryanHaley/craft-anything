@@ -19,15 +19,18 @@ pub mod http;
 pub mod key_tools;
 pub mod keys;
 pub mod model;
+pub mod model_caps;
 pub mod model_options;
 pub mod model_tools;
 pub mod openai;
 mod pace;
+pub mod picture;
 pub mod price;
 pub mod prompt;
 pub mod providers;
 pub mod rebuild;
 pub mod ssh;
+pub mod tool_alias;
 pub mod tool_pick;
 
 pub use cli_agents::models::{AgentModel, ModelContext};
@@ -862,6 +865,11 @@ impl AiHub {
         keys::refresh_loaded(&mut self.engine.session(), &self.keys);
     }
 
+    /// A key is stored under `slot` (`image:<id>` for one of the person's image APIs).
+    pub fn has_stored_asset_key(&self, slot: &str) -> bool {
+        self.keys.get(&keys::asset_key_name(slot)).is_some_and(|k| !k.trim().is_empty())
+    }
+
     /// The provider's key is stored or in its environment variable.
     pub fn has_asset_key(&self, providers: &craft_anything_engines::assets::AssetProviders, provider: &str) -> bool {
         providers.get(provider).is_some_and(|p| keys::asset_key(&self.keys, p.as_ref()).is_some())
@@ -1030,11 +1038,14 @@ impl AiHub {
         transcript: Option<PathBuf>,
         deep: bool,
         notes: Option<PathBuf>,
+        project: Option<PathBuf>,
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        // With `pick_tools` on, the run picks the tools for each message (`tool_pick`).
-        let picked = tool_pick::limit_for(&entry.options).map(|_| tool_pick::SharedSelection::default());
+        // When the tools are picked (`tool_pick::plan_for`), the run picks them for each message,
+        // counted the same way the builder counts them.
+        let catalog_len = tool_pick::catalog(self.engine.registry(), !deep, None).len();
+        let picked = tool_pick::plan_for(entry, catalog_len).limit.map(|_| tool_pick::SharedSelection::default());
         let cfg = LoopConfig {
             beginner,
             transcript,
@@ -1043,6 +1054,7 @@ impl AiHub {
             picked_tools: picked.clone(),
             notes,
             plan_nudge: Some(agent::PLAN_NUDGE_AFTER),
+            pictures: project.filter(|_| entry.sees_pictures()),
             ..LoopConfig::default()
         };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;

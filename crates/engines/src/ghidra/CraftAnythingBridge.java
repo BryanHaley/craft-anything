@@ -13,7 +13,8 @@
 //   request:  {"id":<int>,"token":"<hex>","method":"<name>","params":{...}}
 //   response: {"id":<int>,"ok":true,"result":<json>} | {"id":<int>,"ok":false,"error":{"code","message"}}
 //
-// Methods: ping, shutdown, native_functions_list, native_function_address, native_function_pseudocode.
+// Methods: ping, shutdown, native_functions_list, native_function_address, native_function_pseudocode,
+// symbols_apply (names, structs, types and locals, applied in memory for this run).
 //
 //@category CraftAnything
 
@@ -27,6 +28,32 @@ import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.util.task.TimeoutTaskMonitor;
+import ghidra.program.model.data.ArrayDataType;
+import ghidra.program.model.data.ByteDataType;
+import ghidra.program.model.data.CharDataType;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeConflictHandler;
+import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.FloatDataType;
+import ghidra.program.model.data.IntegerDataType;
+import ghidra.program.model.data.LongLongDataType;
+import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.data.ShortDataType;
+import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.HighFunctionDBUtil;
+import ghidra.program.model.pcode.HighSymbol;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.listing.Data;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -154,6 +181,9 @@ public class CraftAnythingBridge extends GhidraScript {
             if (f == null) return null;
             return "{\"name\":\"" + jsonEscape(f.getName()) + "\",\"address\":\"0x" + f.getEntryPoint().toString() + "\"}";
         }
+        if ("symbols_apply".equals(method)) {
+            return applySymbols(line);
+        }
         if ("native_function_pseudocode".equals(method)) {
             Function f = resolveFunction(line);
             if (f == null) {
@@ -174,6 +204,207 @@ public class CraftAnythingBridge extends GhidraScript {
                 + "\",\"created\":" + made.contains(f.getEntryPoint()) + "}";
         }
         return null;
+    }
+
+    // What has been worked out about the program, told to this run's analysis so what uses it
+    // decompiles with it: names, structs, the types at addresses, names of locals. In memory only
+    // (the saved analysis is read-only); Craft Anything sends it again on each start.
+    // What earlier calls applied, so a name, type or local missing from the next call (the person
+    // cleared it) is put back as the analysis had it.
+    private final Set<Address> namedHere = new HashSet<>();
+    private final Set<Address> typedHere = new HashSet<>();
+    private final Map<String, String[]> renamedHere = new HashMap<>();
+
+    private String applySymbols(String line) {
+        JsonObject params = JsonParser.parseString(line).getAsJsonObject().getAsJsonObject("params");
+        if (params == null) params = new JsonObject();
+        int names = 0, structs = 0, types = 0, locals = 0, cleared = 0;
+        List<String> errors = new ArrayList<>();
+        DataTypeManager dtm = currentProgram.getDataTypeManager();
+        Map<String, DataType> defined = new HashMap<>();
+        int tx = currentProgram.startTransaction("Craft Anything: names and types");
+        try {
+            for (JsonElement e : items(params, "structs")) {
+                JsonObject s = e.getAsJsonObject();
+                String name = text(s, "name");
+                try {
+                    StructureDataType st = new StructureDataType(name, s.get("size").getAsInt());
+                    for (JsonElement fe : items(s, "fields")) {
+                        JsonObject f = fe.getAsJsonObject();
+                        DataType dt = typeNamed(text(f, "type"), defined, dtm);
+                        int count = f.has("count") ? f.get("count").getAsInt() : 1;
+                        if (count > 1) dt = new ArrayDataType(dt, count, dt.getLength());
+                        st.replaceAtOffset(f.get("offset").getAsInt(), dt, dt.getLength(), text(f, "name"), null);
+                    }
+                    defined.put(name, dtm.addDataType(st, DataTypeConflictHandler.REPLACE_HANDLER));
+                    structs++;
+                } catch (Exception ex) {
+                    errors.add("struct " + name + ": " + safe(ex.getMessage()));
+                }
+            }
+            FunctionManager fm = currentProgram.getFunctionManager();
+            Set<Address> wantNames = new HashSet<>();
+            for (JsonElement e : items(params, "names")) {
+                Address a = addressOf(text(e.getAsJsonObject(), "address"));
+                if (a != null) wantNames.add(a);
+            }
+            for (Address a : new ArrayList<>(namedHere)) {
+                if (wantNames.contains(a)) continue;
+                try {
+                    Function f = fm.getFunctionAt(a);
+                    if (f != null) {
+                        f.setName(null, SourceType.DEFAULT);
+                    } else {
+                        for (Symbol sym : currentProgram.getSymbolTable().getSymbols(a)) {
+                            if (sym.getSource() == SourceType.USER_DEFINED) sym.delete();
+                        }
+                    }
+                    cleared++;
+                } catch (Exception ex) {
+                    errors.add("clearing the name at 0x" + a + ": " + safe(ex.getMessage()));
+                }
+                namedHere.remove(a);
+            }
+            for (JsonElement e : items(params, "names")) {
+                JsonObject n = e.getAsJsonObject();
+                String name = text(n, "name");
+                try {
+                    Address a = addressOf(text(n, "address"));
+                    if (a == null) throw new IllegalArgumentException("no such address");
+                    Function f = fm.getFunctionAt(a);
+                    if (f != null) {
+                        f.setName(name, SourceType.USER_DEFINED);
+                    } else {
+                        currentProgram.getSymbolTable().createLabel(a, name, SourceType.USER_DEFINED).setPrimary();
+                    }
+                    namedHere.add(a);
+                    names++;
+                } catch (Exception ex) {
+                    errors.add("name " + name + ": " + safe(ex.getMessage()));
+                }
+            }
+            Set<Address> wantTypes = new HashSet<>();
+            for (JsonElement e : items(params, "types")) {
+                Address a = addressOf(text(e.getAsJsonObject(), "address"));
+                if (a != null) wantTypes.add(a);
+            }
+            for (Address a : new ArrayList<>(typedHere)) {
+                if (wantTypes.contains(a)) continue;
+                Data d = currentProgram.getListing().getDataAt(a);
+                if (d != null) {
+                    currentProgram.getListing().clearCodeUnits(a, a.add(Math.max(1, d.getLength()) - 1), false);
+                    cleared++;
+                }
+                typedHere.remove(a);
+            }
+            for (JsonElement e : items(params, "types")) {
+                JsonObject t = e.getAsJsonObject();
+                String type = text(t, "type");
+                try {
+                    Address a = addressOf(text(t, "address"));
+                    if (a == null) throw new IllegalArgumentException("no such address");
+                    DataType dt = typeNamed(type, defined, dtm);
+                    currentProgram.getListing().clearCodeUnits(a, a.add(Math.max(1, dt.getLength()) - 1), false);
+                    currentProgram.getListing().createData(a, dt);
+                    typedHere.add(a);
+                    types++;
+                } catch (Exception ex) {
+                    errors.add("type " + type + " at " + text(t, "address") + ": " + safe(ex.getMessage()));
+                }
+            }
+            Set<String> wantLocals = new HashSet<>();
+            for (JsonElement e : items(params, "locals")) {
+                JsonObject l = e.getAsJsonObject();
+                wantLocals.add(text(l, "function") + "|" + text(l, "from"));
+            }
+            for (String key : new ArrayList<>(renamedHere.keySet())) {
+                if (wantLocals.contains(key)) continue;
+                String[] was = renamedHere.remove(key);
+                try {
+                    Address a = addressOf(was[0]);
+                    Function f = a == null ? null : fm.getFunctionContaining(a);
+                    HighSymbol hs = f == null ? null : localNamed(f, was[2]);
+                    if (hs != null) {
+                        HighFunctionDBUtil.updateDBVariable(hs, was[1], null, SourceType.USER_DEFINED);
+                        cleared++;
+                    }
+                } catch (Exception ex) {
+                    errors.add("putting back local " + was[1] + ": " + safe(ex.getMessage()));
+                }
+            }
+            for (JsonElement e : items(params, "locals")) {
+                JsonObject l = e.getAsJsonObject();
+                String from = text(l, "from");
+                String key = text(l, "function") + "|" + from;
+                String[] before = renamedHere.get(key);
+                if (before != null && before[2].equals(text(l, "to"))) {
+                    locals++;
+                    continue;
+                }
+                try {
+                    Address a = addressOf(text(l, "function"));
+                    Function f = a == null ? null : fm.getFunctionContaining(a);
+                    if (f == null) throw new IllegalArgumentException("no function there");
+                    // Renamed before to another name: that one is what the decompiler shows now.
+                    HighSymbol found = localNamed(f, before != null ? before[2] : from);
+                    if (found == null) throw new IllegalArgumentException("no local named " + from);
+                    HighFunctionDBUtil.updateDBVariable(found, text(l, "to"), null, SourceType.USER_DEFINED);
+                    renamedHere.put(key, new String[] {text(l, "function"), from, text(l, "to")});
+                    locals++;
+                } catch (Exception ex) {
+                    errors.add("local " + from + ": " + safe(ex.getMessage()));
+                }
+            }
+        } finally {
+            currentProgram.endTransaction(tx, true);
+        }
+        decompiler.flushCache();
+        StringBuilder sb = new StringBuilder("{\"names\":").append(names).append(",\"structs\":").append(structs)
+            .append(",\"types\":").append(types).append(",\"locals\":").append(locals).append(",\"cleared\":").append(cleared)
+            .append(",\"errors\":[");
+        for (int i = 0; i < errors.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append("\"").append(jsonEscape(errors.get(i))).append("\"");
+        }
+        return sb.append("]}").toString();
+    }
+
+    private HighSymbol localNamed(Function f, String name) {
+        DecompileResults r = decompiler.decompileFunction(f, 60, monitor);
+        HighFunction hf = r == null ? null : r.getHighFunction();
+        if (hf == null) throw new IllegalStateException("the decompiler gave no result");
+        for (java.util.Iterator<HighSymbol> it = hf.getLocalSymbolMap().getSymbols(); it.hasNext(); ) {
+            HighSymbol hs = it.next();
+            if (name.equals(hs.getName())) return hs;
+        }
+        return null;
+    }
+
+    private static JsonArray items(JsonObject o, String key) {
+        return o.has(key) && o.get(key).isJsonArray() ? o.getAsJsonArray(key) : new JsonArray();
+    }
+
+    private static String text(JsonObject o, String key) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : "";
+    }
+
+    // A basic type by our name, a struct defined in this call, or one the program already has.
+    private static DataType typeNamed(String name, Map<String, DataType> defined, DataTypeManager dtm) {
+        switch (name) {
+            case "byte": return ByteDataType.dataType;
+            case "char": return CharDataType.dataType;
+            case "short": return ShortDataType.dataType;
+            case "int": return IntegerDataType.dataType;
+            case "long": return LongLongDataType.dataType;
+            case "float": return FloatDataType.dataType;
+            case "double": return DoubleDataType.dataType;
+            case "pointer": return PointerDataType.dataType;
+            default:
+                DataType d = defined.get(name);
+                if (d == null) d = dtm.getDataType("/" + name);
+                if (d == null) throw new IllegalArgumentException("unknown type " + name);
+                return d;
+        }
     }
 
     private Function resolveFunction(String line) {

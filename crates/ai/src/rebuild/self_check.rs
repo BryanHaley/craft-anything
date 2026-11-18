@@ -9,8 +9,9 @@ use super::*;
 pub const SELF_CHECK_ROUND: u32 = 0;
 
 /// How long one of the builder's own checks may take. The build waits for it, so a check still
-/// going after this is stopped and reported. Longer than a build's own steps need.
-pub const SELF_CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// going after this is stopped and reported. Longer than a build's own steps need, and than a play
+/// check that plays the original and then the build for up to 30 minutes each.
+pub const SELF_CHECK_LIMIT: Duration = Duration::from_secs(90 * 60);
 
 /// Where `rebuild_check` asks a project's run for a check.
 pub fn asks_dir(project: &Path) -> PathBuf {
@@ -77,11 +78,15 @@ pub fn summary(checks: &[CheckResult], good_enough: f64) -> String {
     let claims: Vec<_> = checks.iter().flat_map(|c| &c.claims).collect();
     let held = claims.iter().filter(|c| c.passed).count();
     let claims_part = if claims.is_empty() { String::new() } else { format!(", {held} of {} claims hold", claims.len()) };
-    let good = checks.iter().filter(|c| c.good(good_enough)).count();
+    // A check that couldn't look is said apart: it neither passed nor failed the build.
+    let unlooked: Vec<&str> = checks.iter().filter(|c| c.inconclusive).map(|c| c.check.as_str()).collect();
+    let looked = checks.len() - unlooked.len();
+    let good = checks.iter().filter(|c| !c.inconclusive && c.good(good_enough)).count();
+    let couldnt = if unlooked.is_empty() { String::new() } else { format!("; couldn't check {}", unlooked.join(", ")) };
     match checks.iter().find_map(|c| c.similarity) {
-        Some(s) => format!("about {s:.0}% like the original{claims_part}"),
-        None if good == checks.len() => format!("all {} checks pass{claims_part}", checks.len()),
-        None => format!("{good} of {} checks pass{claims_part}", checks.len()),
+        Some(s) => format!("about {s:.0}% like the original{claims_part}{couldnt}"),
+        None if good == looked => format!("all {looked} checks pass{claims_part}{couldnt}"),
+        None => format!("{good} of {looked} checks pass{claims_part}{couldnt}"),
     }
 }
 
@@ -94,7 +99,17 @@ pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_e
     }
     let mut lines = Vec::new();
     for c in checks {
-        let mut line = format!("{}: {}", c.check, if c.passed { "passed" } else { "failed" });
+        let mut line = format!(
+            "{}: {}",
+            c.check,
+            if c.inconclusive {
+                "couldn't check"
+            } else if c.passed {
+                "passed"
+            } else {
+                "failed"
+            }
+        );
         if let Some(s) = c.similarity {
             line.push_str(&format!(", {s:.0}% alike (needs {:.0}%)", c.good_enough.unwrap_or(good_enough)));
         }
@@ -179,6 +194,15 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_that_couldnt_look_is_said_apart() {
+        let built = CheckResult::new(CheckResult::BUILD, 3, true, "Built.");
+        let play = CheckResult::couldnt_check("play", 3, "The person moved the mouse, so playing stopped.");
+        assert_eq!(summary(&[built.clone(), play.clone()], 90.0), "all 1 checks pass; couldn't check play");
+        let r = report(&[built, play], 90.0, &[]);
+        assert!(r.contains("play: couldn't check — Couldn't check: The person moved the mouse"), "{r}");
+    }
 
     #[test]
     fn the_report_says_what_differs_and_whether_it_would_pass() {

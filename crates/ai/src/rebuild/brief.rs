@@ -2,12 +2,13 @@
 //! refinements.
 
 use super::*;
-use craft_anything_engines::assets::{Catalogue, Shape, about_usd};
+use craft_anything_engines::assets::{Catalogue, ImageModel, Shape, about_usd, openai_images};
 
 pub(super) const RULES: &str = "\
 Rules:
 - Their request comes first. When it says how to build (a language, framework, engine, library or platform), build with exactly that, even where these instructions name something else: the stack given here is only the default for what the request leaves open. Don't switch away from what they asked for to get past a failing build or check; fix the build instead.
-- Change files only inside app/. Everything else in the workspace is read-only evidence.
+- Change files only inside app/, and keep your own helper scripts and notes in scratch/ (outside the app, so they never ship). Everything else in the workspace is read-only evidence.
+- Write each fact you learn about the original (addresses, offsets, sizes, timings, layouts, names) into scratch/FACTS.md as you learn it, with where you found it: when the conversation is cut down to fit, that file comes back word for word while the rest becomes notes.
 - Rebuild the layout, styling and behaviour yourself from the evidence. Don't copy logos, photos, brand names or long passages of text unless the person confirms they own the original or have permission (ask once with core_person_ask if it matters); otherwise use neutral placeholders: simple shapes or gradients for images, short sample copy for text.
 - Use the core_person_ask tool (craft-anything MCP server) only for choices that really change the result. Give 2-4 short choices. Never ask about technical details you can decide yourself.
 - Build what the person asked for. If part of it won't fit this version (for example online co-op, a whole game mode or another platform), ask with core_person_ask before leaving it out, with the smaller version as one of the choices; never drop it silently.
@@ -20,7 +21,7 @@ Rules:
 /// nothing inside the original is looked at.
 pub(super) fn steps(deep: bool) -> String {
     let follow_up = if deep {
-        "capture another width or an opened state into a new folder under checks/, inspect a page or a bundle, look up a program's strings or functions by their exact names, read a game's settings or files."
+        "capture another width or an opened state into a new folder under checks/, inspect a page or a bundle, look up a program's strings or functions by their exact names, read a game's settings or files (the original's own folder reads as original/<path> with build_files_list and build_file_read; it is read-only)."
     } else {
         "capture another width or an opened state of a website into a new folder under checks/, or ask the person with core_person_ask. Clean room: nothing inside the original is looked at, so never open, read, list, fetch, run or decompile its files, its folder, its pages' code or its program, with any tool."
     };
@@ -177,7 +178,7 @@ pub(super) fn start_files_note(m: &craft_anything_engine::workspace::Manifest) -
 /// Realistic assets with fal.ai: what each tool makes and costs (prices from the asset table,
 /// for the picture model `image_model` names), the budget, where the engine loads them from, and
 /// that every design is original.
-pub(super) fn assets_note(ws: &Workspace, image_model: Option<&str>) -> String {
+pub(super) fn assets_note(ws: &Workspace, image_model: Option<&ImageModel>) -> String {
     let folder = match game::Builder::from_stack(&ws.manifest.stack) {
         Some(game::Builder::Unity) => "Unity loads them from Assets/, e.g. Assets/Generated/",
         Some(game::Builder::Godot) => "Godot loads them from the project, e.g. assets/generated/",
@@ -188,13 +189,23 @@ pub(super) fn assets_note(ws: &Workspace, image_model: Option<&str>) -> String {
     let spent = ws.assets_spent();
     let table = Catalogue::built_in();
     // An unknown picture model is reported by the tool itself; the note quotes the default's price.
-    let picture = table.image_model(image_model).or_else(|_| table.image_model(None)).map(|m| m.cost(Shape::Square));
+    let chosen = image_model.or_else(|| table.image_model(None).ok());
+    let picture = chosen.map(|m| m.cost(Shape::Square)).ok_or(());
+    // Pictures from the person's own image API are credited to it, not to fal.ai.
+    let made_with = match chosen {
+        Some(m) if m.provider == openai_images::ID => format!("pictures with {} and 3D models with fal.ai", m.name),
+        _ => "fal.ai".to_string(),
+    };
+    let credit = match chosen {
+        Some(m) if m.provider == openai_images::ID => format!("{} (pictures) or fal.ai (3D models)", m.name),
+        _ => "fal.ai".to_string(),
+    };
     let (model_cost, picture_cost) = match (table.model_3d(None).map(|m| m.cost(true)), picture) {
         (Ok(model), Ok(picture)) => (format!(" ({} each)", about_usd(model + picture)), format!(" ({})", about_usd(picture))),
         _ => (String::new(), String::new()),
     };
     format!(
-        "Realistic assets: you can make them with fal.ai. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description{model_cost}; set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture{picture_cost} for textures, skies, backgrounds and menu art. This project's asset budget is ${budget:.2} (${spent:.2} used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it ({folder}). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with fal.ai."
+        "Realistic assets: you can make them with {made_with}. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description{model_cost}; set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture{picture_cost} for textures, skies, backgrounds and menu art; assets_image_edit (free, needs ImageMagick) then resizes, crops, trims, pads or cuts out a plain background (remove_background), so for icons and sprites ask for one solid background colour unlike the subject (such as pure green) and remove it. This project's asset budget is ${budget:.2} (${spent:.2} used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it ({folder}). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with {credit}."
     )
 }
 
@@ -210,7 +221,7 @@ pub(super) fn decompile_note(game: bool, ghidra: bool) -> String {
         "the code behind the features the person asked for (native_strings_find for their words, messages and settings, then follow the references to the functions)"
     };
     let mut s = format!(
-        "\n- Deep mode is on: decompile the program before you estimate anything. Open its main program with core_target_open, find {what}, and read each with native_function_pseudocode. Write the constants, formulas and rules you find into app/MECHANICS.md with their function addresses, and mark a value \"estimated\" only after you looked for it in the code. Then write your own code from that sheet: never paste decompiled code into app/."
+        "\n- Deep mode is on: decompile the program before you estimate anything. Open its main program with core_target_open, find {what}, and read each with native_function_pseudocode. Write the constants, formulas and rules you find into app/MECHANICS.md with their function addresses, and mark a value \"estimated\" only after you looked for it in the code. Do this before you change the code in app/, for each part you build: study it, write the sheet, then build from it. A number's source says where in the original it is (an address like 0x4a60f0, a function like FUN_00482490, or one of its own files); a value measured from a picture or a video is an estimate, and the mechanics check fails a number that says neither. Then write your own code from that sheet: never paste decompiled code into app/. As you work out what a function, a global, a struct or a local is, name it (native_name_set with confidence and evidence, native_struct_define then native_type_apply, native_variable_rename): the names go into Ghidra's own analysis, so the code that uses them reads with them. Mark a name you aren't sure of as a guess, and list the names you set in scratch/FACTS.md."
     );
     s.push_str(if ghidra {
         " native_function_pseudocode reads the code with Ghidra, which has already analysed the program, so it answers in moments (the first call takes a minute or two while Ghidra opens it). If a call takes long, wait for it: never skip decompiling because it's slow."

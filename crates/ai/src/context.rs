@@ -37,9 +37,35 @@ pub fn estimate_tokens(history: &[Msg]) -> u64 {
             Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
             Block::ToolExtra { extra, .. } => extra.to_string().len(),
             Block::ToolResult { content, .. } => content.len(),
+            // A model reads a picture as a fixed number of tokens, whatever its file's size.
+            Block::Image { .. } => PICTURE_TOKENS as usize * 4,
         })
         .sum();
     (chars / 4) as u64
+}
+
+/// About how many tokens a model reads a picture as (a screenshot, scaled by its server).
+pub const PICTURE_TOKENS: u64 = 1_600;
+/// Pictures kept in a conversation; older ones become a line saying where they were.
+pub const MAX_PICTURES_KEPT: usize = 4;
+
+/// Keep only the latest [`MAX_PICTURES_KEPT`] pictures in `history`: each is sent with every
+/// request, so an older one is replaced with a line naming it, which the model can open again.
+pub fn keep_recent_pictures(history: &mut [Msg]) -> usize {
+    let mut seen = 0usize;
+    let mut dropped = 0usize;
+    for m in history.iter_mut().rev() {
+        for b in m.blocks.iter_mut().rev() {
+            if let Block::Image { path, .. } = b {
+                seen += 1;
+                if seen > MAX_PICTURES_KEPT {
+                    *b = Block::Text { text: format!("[The picture {path} was shown here; read it again to look at it.]") };
+                    dropped += 1;
+                }
+            }
+        }
+    }
+    dropped
 }
 
 /// About how many tokens go with every turn besides the conversation: the system prompt, and each

@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	在这个项目中�
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	默认跟随自动模式：开启时，可撤销的操作会执行，其余的会被拒绝；关闭时，构建助手会询问。
 Connecting to {name}… {seconds} s	正在连接 {name}… {seconds} 秒
 Stopped adding {name}.	已停止添加 {name}。
+Add a picture server	添加图片服务器
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	任何支持 OpenAI 图片 API 的服务：OpenAI 本身、LiteLLM 等网关，或这台电脑上的服务器。
+name, e.g. My images	名称，例如 我的图片
+Picture server name	图片服务器名称
+address, e.g. https://api.openai.com/v1	地址，例如 https://api.openai.com/v1
+Picture server address	图片服务器地址
+model, e.g. gpt-image-1	模型，例如 gpt-image-1
+Picture model name	图片模型名称
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	那里每张图片的费用，计入每个项目的预算（这台电脑上的服务器为 0）。
+Picture server key	图片服务器密钥
+The address starts with https:// or http://.	地址以 https:// 或 http:// 开头。
+No key	没有密钥
+Edit a picture	编辑图片
+Start a game to play	启动游戏来玩
+Play a game	玩游戏
+Watch a game	观看游戏
+Stop a game	停止游戏
+Play the original and the rebuild	玩原版和重建版
+Look at a picture or video	查看图片或视频
+Pause a game	暂停游戏
+Play to compare	游玩对比
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	游戏：每次检查还会以相同方式游玩原版和构建版本，并并排显示。游玩期间会占用屏幕和键盘。
+Play both	两个都玩
+Tools always offered	始终提供的工具
+A tool's id	工具 ID
+Change the tools always offered	更改始终提供的工具
+Tools always offered in a project	项目中始终提供的工具
+Define a struct	定义结构体
+Name a local	命名局部变量
+Set the type at an address	设置地址处的类型
+Run a routine on an emulated CPU	在模拟 CPU 上运行例程
+Run .NET methods with chosen inputs	用选定的输入运行 .NET 方法
+High accuracy	高精度
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep，并且构建要证明与原版一致：先弄清原版的名称、接口和重要例程，再用取自原版的用例测试自己的例程，并精确比较接口。

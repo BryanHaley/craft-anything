@@ -34,6 +34,13 @@
         "type": "string"
       }
     },
+    "always_tools": {
+      "description": "Tools this project's builder is always offered when its tools are picked for each step (a\nlocal model that takes only some): the person's, like the budget. Ids as the tools have them.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "app_in_root": {
       "description": "The app is the project folder itself: the person's own files, which the builder edits in\nplace, instead of app/.",
       "type": "boolean"
@@ -68,6 +75,13 @@
     },
     "builder": {
       "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "built_with_model": {
+      "description": "The model that built it last (`claude-opus-5-5`, `qwen3.8-flash-next`), written by the run.\nWhen another model takes over, its first message asks it to check what the build assumes\n(a SCZ build carried a local model's wrong premises into Opus's turns). Missing: not known.",
       "type": [
         "string",
         "null"
@@ -225,6 +239,10 @@
           ],
           "format": "double",
           "default": null
+        },
+        "inconclusive": {
+          "type": "boolean",
+          "default": false
         },
         "note": {
           "type": "string"

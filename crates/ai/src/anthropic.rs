@@ -45,6 +45,8 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
+    /// The model's context window from the Models API, once asked (`Some(None)`: it couldn't say).
+    window: Option<Option<u64>>,
 }
 
 impl Anthropic {
@@ -55,7 +57,15 @@ impl Anthropic {
             model: if model.is_empty() { DEFAULT_MODEL.to_string() } else { model.to_string() },
             fallbacks: true,
             stream_limit: None,
+            window: None,
         }
+    }
+
+    /// The model's context window (`max_input_tokens`) from the Models API; None when it can't say.
+    pub fn model_window(&self, timeout: std::time::Duration) -> Result<Option<u64>, ToolError> {
+        let agent = http::quick_agent(timeout);
+        let v = http::get_json(&agent, "Anthropic", &self.url(&format!("models/{}", self.model)), &self.headers())?;
+        Ok(window_of(&v))
     }
 
     fn url(&self, path: &str) -> String {
@@ -122,6 +132,11 @@ impl Anthropic {
     }
 }
 
+/// `max_input_tokens` from a Models API model object, when it's a sensible size.
+pub fn window_of(model: &Value) -> Option<u64> {
+    model.get("max_input_tokens").and_then(Value::as_u64).filter(|n| (1_000..=100_000_000).contains(n))
+}
+
 pub fn message_json(m: &Msg) -> Value {
     let role = match m.role {
         Speaker::User => "user",
@@ -137,6 +152,9 @@ pub fn message_json(m: &Msg) -> Value {
                 Block::RedactedThinking { data } => json!({"type": "redacted_thinking", "data": data}),
                 Block::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
                 Block::ToolExtra { .. } => return None,
+                Block::Image { media_type, data, .. } => {
+                    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                }
                 Block::ToolResult { tool_use_id, content, is_error } => {
                     json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
                 }
@@ -319,20 +337,34 @@ impl StreamState {
 
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        let agent = http::stream_agent(self.stream_limit);
-        let reader = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req))?;
+        let agent = http::stream_agent(self.stream_limit, stop.as_check());
+        // A wait the stop cut off fails as "stopped", not as a broken connection.
+        let stopped = |e: ToolError| if stop.is_stopped() { ToolError::cancelled() } else { e };
+        let reader = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req)).map_err(stopped)?;
         let mut state = StreamState::default();
         http::parse_sse(reader, |ev| {
             stop.check()?;
             state.apply(&ev, on_delta)?;
             Ok(!state.done)
-        })?;
+        })
+        .map_err(stopped)?;
         stop.check()?;
         state.finish(&self.model)
     }
 
     fn model(&self) -> String {
         self.model.clone()
+    }
+
+    fn context_window(&mut self) -> Option<u64> {
+        if self.window.is_none() {
+            let asked = self.model_window(std::time::Duration::from_secs(15));
+            if let Err(e) = &asked {
+                log::warn!("couldn't read {}'s context window from the Models API: {}", self.model, e.message);
+            }
+            self.window = Some(asked.ok().flatten());
+        }
+        self.window.flatten()
     }
 }
 

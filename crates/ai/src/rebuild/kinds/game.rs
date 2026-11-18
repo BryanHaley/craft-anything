@@ -157,18 +157,26 @@ impl TargetKind for GameKind {
         }
         s.push(screenshot::contract(cx.sees_pictures));
         s.push(self_test::SELF_TEST_CONTRACT.to_string());
+        if matches!(target, TargetRef::Local { .. }) {
+            s.push(play_note(target));
+        }
         s
     }
 
     /// The person may have turned generated assets on (or added a key) or off since the brief.
     fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
-        if cx.assets && cx.ws.manifest.generate_assets {
+        let mut s = if cx.assets && cx.ws.manifest.generate_assets {
             vec![assets_note(cx.ws, cx.image_model)]
         } else if !cx.ws.assets().is_empty() {
             vec![ASSETS_NOW_OFF.to_string()]
         } else {
             Vec::new()
+        };
+        // A build that carries on its session was briefed before these tools existed.
+        if matches!(cx.ws.manifest.target, TargetRef::Local { .. }) && !cx.ws.manifest.own_project() {
+            s.push(play_note(&cx.ws.manifest.target));
         }
+        s
     }
 
     /// Every game must play its core loop; a game of a website has no mechanics sheet (its brief
@@ -178,6 +186,11 @@ impl TargetKind for GameKind {
         if !matches!(ws.manifest.target, TargetRef::Website { .. }) {
             v.push(Box::new(MechanicsCheck));
             v.push(Box::new(DeepOnly(CreditsCheck)));
+            v.push(Box::new(super::accuracy::AccuracyCheck));
+        }
+        // Plays both when the person turned it on (it takes over the screen).
+        if matches!(ws.manifest.target, TargetRef::Local { .. }) {
+            v.push(Box::new(super::play::PlayCheck));
         }
         v
     }
@@ -284,6 +297,19 @@ fn credits(app: &Path) -> (bool, String) {
     } else {
         (false, format!("This build uses the original game's own files, so {}.", add.join(", and ")))
     }
+}
+
+/// How to play the original and the build and look at recordings, to compare them as a player would.
+pub(crate) fn play_note(target: &TargetRef) -> String {
+    let original = match target {
+        // Quoted and escaped as JSON would have it (backslashes doubled).
+        TargetRef::Local { path } if path.is_file() => format!("{{program: {:?}}}", path.display().to_string()),
+        TargetRef::Local { path } => format!("{{program: <the game's .exe in {}>}}", path.display()),
+        _ => "{program: <the original's .exe>}".to_string(),
+    };
+    format!(
+        "Play both games to compare them, not only your self-test: runtime_games_compare plays the same steps on the original (original: {original}) and on your build (rebuild: {{build: true}}) and saves side-by-side pictures with a likeness score; runtime_game_start, runtime_game_input_send (keys, clicks, waits; look: true takes a picture), runtime_game_frames_capture and runtime_game_stop play one game step by step. Use them for the intro, menus, controls, movement and timing, and open the pictures they name. Playing takes over the screen: if it stops because the person moved the mouse, ask before playing again. core_media_view shows a picture, a folder of pictures, or frames from a video (a walkthrough recording of the original) anywhere in the project, and web_pixels_compare scores two pictures given by their paths."
+    )
 }
 
 #[cfg(test)]

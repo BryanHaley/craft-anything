@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	สิ่งที�
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	ค่าเริ่มต้นตามโหมดอัตโนมัติ: เปิดไว้จะทำสิ่งที่ย้อนกลับได้ต่อและปฏิเสธที่เหลือ ปิดไว้ตัวสร้างจะถาม
 Connecting to {name}… {seconds} s	กำลังเชื่อมต่อกับ {name}… {seconds} วินาที
 Stopped adding {name}.	หยุดเพิ่ม {name} แล้ว
+Add a picture server	เพิ่มเซิร์ฟเวอร์รูปภาพ
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	บริการใดก็ได้ที่ใช้ API รูปภาพของ OpenAI: OpenAI เอง, เกตเวย์อย่าง LiteLLM หรือเซิร์ฟเวอร์บนคอมพิวเตอร์เครื่องนี้
+name, e.g. My images	ชื่อ เช่น รูปของฉัน
+Picture server name	ชื่อเซิร์ฟเวอร์รูปภาพ
+address, e.g. https://api.openai.com/v1	ที่อยู่ เช่น https://api.openai.com/v1
+Picture server address	ที่อยู่เซิร์ฟเวอร์รูปภาพ
+model, e.g. gpt-image-1	โมเดล เช่น gpt-image-1
+Picture model name	ชื่อโมเดลรูปภาพ
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	ราคาต่อรูปที่นั่น นับรวมในงบของแต่ละโปรเจกต์ (0 สำหรับเซิร์ฟเวอร์บนคอมพิวเตอร์เครื่องนี้)
+Picture server key	คีย์ของเซิร์ฟเวอร์รูปภาพ
+The address starts with https:// or http://.	ที่อยู่ขึ้นต้นด้วย https:// หรือ http://
+No key	ไม่มีคีย์
+Edit a picture	แก้ไขรูปภาพ
+Start a game to play	เริ่มเกมเพื่อเล่น
+Play a game	เล่นเกม
+Watch a game	ดูเกม
+Stop a game	หยุดเกม
+Play the original and the rebuild	เล่นต้นฉบับและเวอร์ชันที่สร้างใหม่
+Look at a picture or video	ดูรูปภาพหรือวิดีโอ
+Pause a game	หยุดเกมชั่วคราว
+Play to compare	เล่นเพื่อเปรียบเทียบ
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	เกม: การตรวจแต่ละครั้งจะเล่นต้นฉบับและบิลด์ด้วยวิธีเดียวกันแล้วแสดงคู่กัน ระหว่างเล่นจะใช้หน้าจอและคีย์บอร์ด
+Play both	เล่นทั้งสอง
+Tools always offered	เครื่องมือที่เสนอเสมอ
+A tool's id	ID ของเครื่องมือ
+Change the tools always offered	เปลี่ยนเครื่องมือที่เสนอเสมอ
+Tools always offered in a project	เครื่องมือที่เสนอเสมอในโปรเจกต์
+Define a struct	กำหนดโครงสร้าง
+Name a local	ตั้งชื่อตัวแปรภายใน
+Set the type at an address	กำหนดชนิดที่แอดเดรส
+Run a routine on an emulated CPU	รันรูทีนบน CPU จำลอง
+Run .NET methods with chosen inputs	รันเมธอด .NET ด้วยอินพุตที่เลือก
+High accuracy	ความแม่นยำสูง
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep และบิลด์ที่พิสูจน์ว่าตรงกัน: ขั้นแรกหาชื่อ อินเทอร์เฟซ และรูทีนสำคัญของต้นฉบับ จากนั้นทดสอบรูทีนของตัวเองด้วยกรณีจากต้นฉบับ และเปรียบเทียบอินเทอร์เฟซอย่างตรงทุกประการ

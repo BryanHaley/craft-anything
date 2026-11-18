@@ -34,7 +34,7 @@ dirs = "6"
 base64 = "0.22"
 png = "0.17"
 # The person's reference pictures may be JPEG, WebP or GIF (decoders only; pure Rust, MIT/Apache).
-image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [features]
 # WASM component plugins (R1.8): compiles wasmtime, so off by default.

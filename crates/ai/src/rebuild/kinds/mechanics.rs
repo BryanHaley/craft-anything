@@ -62,6 +62,27 @@ impl Check for MechanicsCheck {
                 _ => None,
             })
             .collect();
+        // Deep mode on a program: a number found in the original says where in its code (an
+        // address or a function), not a picture it was measured from. A SCZ build passed with
+        // values measured from screenshots while the code that had them went unread.
+        let program = matches!(cx.ws.manifest.target, TargetRef::Local { .. });
+        let not_from_code: Vec<&str> = if program && cx.deep() {
+            sheet
+                .values
+                .iter()
+                .filter(|v| matches!(v.value, MechanicValue::Number(_)) && !v.estimated && !v.source.trim().is_empty() && !code_source(&v.source))
+                .map(|v| v.name.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !not_from_code.is_empty() {
+            note.push_str(&format!(
+                " {} numbers don't say where in the original they are (its code: an address like 0x4a60f0 or a function like FUN_00482490; or one of its own files): {}. Read them in the code with native_function_pseudocode (or its files) and give that as the source, or mark them \"estimated\".",
+                not_from_code.len(),
+                listed(&not_from_code)
+            ));
+        }
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(String::as_str).collect();
             note.push_str(&format!(
@@ -84,8 +105,33 @@ impl Check for MechanicsCheck {
             })
             .take(60)
             .collect();
-        Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, missing.is_empty(), note) })
+        Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, missing.is_empty() && not_from_code.is_empty(), note) })
     }
+}
+
+/// Whether a value's source says where in the original it is: a place in its code (a hex address
+/// such as `0x4a60f0`, or a name a decompiler gives one: `FUN_004a60f0`, `sub_…`, `DAT_…`,
+/// `LAB_…`), or one of its own files (`pak: ENE_Grunt`, `missions/start.scm`). A picture or video
+/// it was measured from doesn't count.
+pub fn code_source(source: &str) -> bool {
+    let hex_after = |prefix: &str| {
+        source.match_indices(prefix).any(|(i, p)| source.get(i + p.len()..).is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_hexdigit())))
+    };
+    let in_code = hex_after("0x") || hex_after("0X") || ["FUN_", "sub_", "DAT_", "LAB_"].iter().any(|p| hex_after(p));
+    let lower = source.to_lowercase();
+    const LOOKED_AT: [&str; 8] = ["screenshot", "picture", "measured", "video", "reference/", "frame", "pixel", "walkthrough"];
+    const PICTURES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "mkv", "avi"];
+    let a_file = lower.contains("pak:")
+        || lower.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'')).any(|word| {
+            word.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && (1..=5).contains(&ext.len())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    && ext.chars().any(|c| c.is_ascii_alphabetic())
+                    && !PICTURES.contains(&ext)
+            })
+        });
+    in_code || (a_file && !LOOKED_AT.iter().any(|w| lower.contains(w)))
 }
 
 fn problem_note(p: &SheetProblem) -> String {
@@ -213,6 +259,33 @@ mod tests {
         }
         assert!(!f.contains(&key(3.0)) && !f.contains(&key(2.0)), "digits inside words aren't numbers: {f:?}");
         assert!(nums("1.2.3").contains(&key(1.2)) || nums("1.2.3").is_empty(), "a version string never panics");
+    }
+
+    #[test]
+    fn a_source_in_the_original_is_its_code_or_its_own_files_not_a_picture() {
+        for yes in [
+            "FUN_00482490",
+            "function 0x140012a0",
+            "DAT_004e3728 written in sub_47c4fd",
+            "pak: ENE_Spider_Grunt_Base",
+            "missions/start.scm line 3",
+            "MAP40.SCD (header)",
+        ] {
+            assert!(code_source(yes), "{yes}");
+        }
+        for no in [
+            "measured from reference/street.png",
+            "screenshot 0027",
+            "the walkthrough video at 2:32",
+            "picture.png",
+            "estimated from the frames",
+            "guess",
+            "Opus",
+            "0x",
+            "FUN_",
+        ] {
+            assert!(!code_source(no), "{no}");
+        }
     }
 
     #[test]

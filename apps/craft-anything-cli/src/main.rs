@@ -22,11 +22,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// `--accurate` was given: every engine this run makes is in high accuracy mode.
+static ACCURATE_FOR_RUN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(name = "craft-anything-cli", version, about = "Craft Anything on the command line: every tool, the MCP server, setup and doctor.")]
-#[command(after_help = "Every tool is also a subcommand: `craft-anything-cli commands` lists them, `craft-anything-cli <tool> --help` shows its options.\n\
-When a tool has its own --format option (core-target-open, ...), --format after the tool name goes to the tool; pick the output with --output-format (or --format before the tool name). `report` has no format option of its own: use `report --html` for HTML.")]
+#[command(
+    after_help = "Every tool is also a subcommand: `craft-anything-cli commands` lists them, `craft-anything-cli commands <words>` finds the ones for what you need (\"who calls this\"), `craft-anything-cli <tool> --help` shows its options.\n\
+When a tool has its own --format option (core-target-open, ...), --format after the tool name goes to the tool; pick the output with --output-format (or --format before the tool name). `report` has no format option of its own: use `report --html` for HTML."
+)]
 pub struct Cli {
     /// Output format. `--output-format` always means this, even after a tool that has its own `--format`.
     #[arg(long, global = true, value_enum, default_value_t = Format::Json, alias = "output-format")]
@@ -46,6 +50,10 @@ pub struct Cli {
     /// Clean room for this run only, whatever Settings say: nothing inside a target is read.
     #[arg(long, global = true)]
     pub clean_room: bool,
+    /// High accuracy mode for this run only (implies --deep): a build analyses symbols, interfaces
+    /// and routines first, and proves its routines and interfaces match the original's.
+    #[arg(long, global = true, conflicts_with = "clean_room")]
+    pub accurate: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -85,8 +93,11 @@ pub enum Command {
     Doctor(setup_cmd::DoctorArgs),
     /// Remove Craft Anything's registrations and skill from agent apps.
     Uninstall(setup_cmd::UninstallArgs),
-    /// List every tool.
-    Commands,
+    /// List every tool, or with words, the tools that match them best ("who calls this").
+    Commands {
+        /// Words for what you need ("who calls this", "references to an address"), or a tool id.
+        words: Vec<String>,
+    },
     /// What this install can do: toolsets, tool availability, engines.
     Capabilities,
     /// Open a file and run a first look at it.
@@ -129,9 +140,12 @@ impl Cli {
         if self.json { Format::Json } else { self.format }
     }
 
-    /// The mode `--deep` or `--clean-room` asks for, if either.
+    /// The mode `--deep`, `--accurate` or `--clean-room` asks for, if any (`--accurate` is Deep).
     pub fn deep_for_run(&self) -> Option<bool> {
-        (self.deep || self.clean_room).then_some(self.deep)
+        if self.accurate {
+            ACCURATE_FOR_RUN.store(true, Ordering::SeqCst);
+        }
+        (self.deep || self.accurate || self.clean_room).then_some(self.deep || self.accurate)
     }
 }
 
@@ -213,6 +227,9 @@ pub fn make_engine(project: Option<&Path>, deep_for_run: Option<bool>) -> Result
     craft_anything_platform::sync::start_watchdog(craft_anything_engine::settings::config_dir().join("logs"));
     let mut session = Session::new(Settings::load());
     session.deep_for_run = deep_for_run;
+    if ACCURATE_FOR_RUN.load(Ordering::SeqCst) {
+        session.accurate_for_run = Some(true);
+    }
     if let Some(dir) = project {
         session.open_project(open_or_create_project(dir)?)?;
     }
@@ -280,7 +297,8 @@ fn run(cli: Cli) -> u8 {
                 // provider), read here from the keychain so none appears on a command line or in
                 // a log.
                 let providers = engine.session().ext.get::<craft_anything_engines::assets::AssetProviders>().map(|p| p.as_ref().clone()).unwrap_or_default();
-                let keys = craft_anything_ai::keys::asset_keys(&craft_anything_ai::KeyStore::system(), &providers);
+                let image_apis = engine.session().settings.assets.image_apis.clone();
+                let keys = craft_anything_ai::keys::asset_keys(&craft_anything_ai::KeyStore::system(), &providers, &image_apis);
                 engine.session().ext.insert(Arc::new(keys));
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
@@ -312,7 +330,7 @@ fn run(cli: Cli) -> u8 {
         Command::Setup(a) => setup_cmd::setup(a, f),
         Command::Doctor(a) => setup_cmd::doctor(a, f),
         Command::Uninstall(a) => setup_cmd::uninstall(a, f),
-        Command::Commands => commands(f),
+        Command::Commands { words } => commands(f, words.clone()),
         Command::Capabilities => capabilities(&cli, f),
         Command::Triage { path } => triage(&cli, path, f),
         Command::Report { path, html, out, no_evidence } => {
@@ -325,12 +343,48 @@ fn run(cli: Cli) -> u8 {
     }
 }
 
-fn commands(f: Format) -> u8 {
+/// The tools matching `words` best, as `search_tools` ranks them (id, title and summary), the
+/// best few first. Callers, references to an address and the function containing one were all
+/// tools already, and were written again as scripts because a listing by toolset didn't lead to them.
+fn matching_tools(engine: &craft_anything_engine::Engine, words: &[String]) -> Value {
+    use craft_anything_engine::tool_selection::{ToolEntry, search};
+    let entries: Vec<ToolEntry> = engine
+        .registry()
+        .all()
+        .iter()
+        .map(|s| ToolEntry { id: s.id.to_string(), summary: format!("{}. {}", s.title, s.summary), toolset: s.toolset.id().to_string(), schema: Value::Null })
+        .collect();
+    search(&entries, &Default::default(), &json!({"query": words.join(" "), "limit": 15}))
+}
+
+fn commands(f: Format, words: Vec<String>) -> u8 {
     // The same engine every command gets: settings, the AI layer's tools and plugins.
     let engine = match make_engine(None, None) {
         Ok(e) => e,
         Err(e) => return fail(&e, f),
     };
+    if !words.is_empty() {
+        let found = matching_tools(&engine, &words);
+        let tools = found.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+        if f == Format::Json || f == Format::Jsonl {
+            let v: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    let id = t.get("id").and_then(Value::as_str).unwrap_or_default();
+                    json!({"command": id.replace('_', "-"), "tool": id, "toolset": t.get("toolset"), "summary": t.get("summary")})
+                })
+                .collect();
+            emit(&Value::Array(v), f);
+        } else if tools.is_empty() {
+            out("No tool matches those words. `craft-anything-cli commands` lists them all.");
+        } else {
+            for t in &tools {
+                let id = t.get("id").and_then(Value::as_str).unwrap_or_default();
+                out(&format!("  {:<34} {}", id.replace('_', "-"), t.get("summary").and_then(Value::as_str).unwrap_or_default()));
+            }
+        }
+        return 0;
+    }
     if f == Format::Json || f == Format::Jsonl {
         let v: Vec<Value> = engine
             .registry()
@@ -493,7 +547,7 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     let Some((name, rest)) = args.split_first() else { return usage("missing command") };
     // Global flags written after the tool name land here; pick them out.
     let mut f = f;
-    let (mut allow_run, mut deep, mut clean_room) = (cli.allow_run, cli.deep, cli.clean_room);
+    let (mut allow_run, mut deep, mut clean_room, mut accurate) = (cli.allow_run, cli.deep, cli.clean_room, cli.accurate);
     let mut rest_args = Vec::new();
     let mut it = rest.iter().peekable();
     // `--format` and `--project` are left to tool_args when the tool has an option of that name
@@ -503,16 +557,18 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
             "--allow-run" => allow_run = true,
             "--deep" => deep = true,
             "--clean-room" => clean_room = true,
+            "--accurate" => accurate = true,
             "--json" if it.peek().is_none_or(|n| !(n.starts_with('{') || n.starts_with('@') || n.as_str() == "-")) => f = Format::Json,
             _ => rest_args.push(a.clone()),
         }
     }
     // The engine first (tools from higher layers are only known through it), with the project
     // given before the tool name.
-    if deep && clean_room {
-        return usage("--deep and --clean-room can't be used together");
+    if (deep || accurate) && clean_room {
+        return usage("--deep (or --accurate) and --clean-room can't be used together");
     }
-    let mut cli = Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, command: Command::Commands };
+    let mut cli =
+        Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, accurate, command: Command::Commands { words: Vec::new() } };
     let mut engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(&e, f),

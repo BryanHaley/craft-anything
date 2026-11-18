@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Oluşturucunun bu p
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Varsayılan, otomatik modu izler: açıkken geri alınabilenler yapılır, gerisi reddedilir; kapalıyken oluşturucu sorar.
 Connecting to {name}… {seconds} s	{name} sunucusuna bağlanılıyor… {seconds} sn
 Stopped adding {name}.	{name} eklenmesi durduruldu.
+Add a picture server	Resim sunucusu ekle
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	OpenAI'nin resim API'sini konuşan her hizmet: OpenAI'nin kendisi, LiteLLM gibi bir ağ geçidi ya da bu bilgisayardaki bir sunucu.
+name, e.g. My images	ad, ör. Resimlerim
+Picture server name	Resim sunucusunun adı
+address, e.g. https://api.openai.com/v1	adres, ör. https://api.openai.com/v1
+Picture server address	Resim sunucusunun adresi
+model, e.g. gpt-image-1	model, ör. gpt-image-1
+Picture model name	Resim modelinin adı
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Orada bir resmin maliyeti; her projenin bütçesinden düşülür (bu bilgisayardaki bir sunucu için 0).
+Picture server key	Resim sunucusunun anahtarı
+The address starts with https:// or http://.	Adres https:// veya http:// ile başlar.
+No key	Anahtar yok
+Edit a picture	Resmi düzenle
+Start a game to play	Oynamak için oyun başlat
+Play a game	Oyun oyna
+Watch a game	Oyunu izle
+Stop a game	Oyunu durdur
+Play the original and the rebuild	Orijinali ve yeniden yapımı oyna
+Look at a picture or video	Resme veya videoya bak
+Pause a game	Oyunu duraklat
+Play to compare	Karşılaştırmak için oyna
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Oyunlar: her kontrol orijinali ve derlemeyi aynı şekilde oynar ve yan yana gösterir. Oynarken ekranı ve klavyeyi kullanır.
+Play both	İkisini de oyna
+Tools always offered	Her zaman sunulan araçlar
+A tool's id	Bir aracın kimliği
+Change the tools always offered	Her zaman sunulan araçları değiştir
+Tools always offered in a project	Bir projede her zaman sunulan araçlar
+Define a struct	Bir yapı tanımla
+Name a local	Yerel değişkene ad ver
+Set the type at an address	Bir adresteki türü ayarla
+Run a routine on an emulated CPU	Bir rutini öykünmüş bir işlemcide çalıştır
+Run .NET methods with chosen inputs	.NET yöntemlerini seçilen girdilerle çalıştır
+High accuracy	Yüksek doğruluk
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep ve eşleştiğini kanıtlayan bir yapı: önce orijinalin adlarını, arayüzlerini ve önemli rutinlerini çıkarır, sonra kendi rutinlerini orijinalinkilerden alınan durumlarla test eder ve arayüzlerini tam olarak karşılaştırır.

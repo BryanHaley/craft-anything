@@ -5,6 +5,7 @@
 //! what it cost. Audio would be one more [`AssetRequest`] variant and table.
 
 pub mod fal;
+pub mod openai_images;
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::Deserialize;
@@ -81,9 +82,32 @@ pub struct ImageModel {
     /// The model weights' licence, for the person choosing one.
     #[serde(default)]
     pub licence: String,
+    /// The server's address, for a provider that serves any number of servers (an
+    /// OpenAI-compatible image API: `https://api.openai.com/v1`). Empty for fal's models.
+    #[serde(default)]
+    pub base_url: String,
+    /// The sizes asked for, as `WIDTHxHEIGHT`, for square, wide and tall pictures; an empty one is
+    /// the provider's usual size.
+    #[serde(default)]
+    pub sizes: [String; 3],
+    /// How long to wait for a picture, in seconds; 0 is the provider's usual wait. A server that
+    /// queues work (a shared computer) can hold a request for hours.
+    #[serde(default)]
+    pub timeout_secs: u64,
 }
 
 impl ImageModel {
+    /// The size asked for a shape (`""` = the provider's usual one).
+    pub fn size_for(&self, shape: Shape) -> &str {
+        let [square, wide, tall] = &self.sizes;
+        match shape {
+            Shape::Square => square,
+            Shape::Wide => wide,
+            Shape::Tall => tall,
+        }
+        .trim()
+    }
+
     /// What a picture of this shape costs.
     pub fn cost(&self, shape: Shape) -> f64 {
         self.usd_per_image + self.usd_per_megapixel * shape.megapixels()
@@ -177,6 +201,9 @@ impl Catalogue {
                 usd_per_image: 0.15,
                 size_by: SizeBy::AspectRatio,
                 licence: "Commercial use enabled through fal.ai".into(),
+                base_url: String::new(),
+                sizes: Default::default(),
+                timeout_secs: 0,
             }],
             model_3d: vec![Model3d {
                 id: "tripo-p1".into(),
@@ -201,9 +228,15 @@ impl Catalogue {
 
     /// The picture model `id` names, or the default one when `id` is `None` or empty.
     pub fn image_model(&self, id: Option<&str>) -> Result<&ImageModel, ToolError> {
+        self.image_model_with(id, &[])
+    }
+
+    /// The picture model `id` names among the table's and the person's own (`custom`: their
+    /// image APIs from Settings, which win over a table entry with the same id), or the default.
+    pub fn image_model_with<'a>(&'a self, id: Option<&str>, custom: &'a [ImageModel]) -> Result<&'a ImageModel, ToolError> {
         let id = id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.default.image);
-        self.image.iter().find(|m| m.id == id).ok_or_else(|| {
-            let known: Vec<&str> = self.image.iter().map(|m| m.id.as_str()).collect();
+        custom.iter().chain(&self.image).find(|m| m.id == id).ok_or_else(|| {
+            let known: Vec<&str> = self.image.iter().chain(custom).map(|m| m.id.as_str()).collect();
             missing("picture model", id, &known)
         })
     }
@@ -285,6 +318,15 @@ pub trait AssetProvider: Send + Sync {
     fn keys_page(&self) -> Option<&'static str> {
         None
     }
+    /// Which stored key `req` is made with: the provider's own (its id) unless it serves several
+    /// servers, each with its own key.
+    fn key_slot(&self, _req: &AssetRequest) -> String {
+        self.id().to_string()
+    }
+    /// False when it can run without a key (a server on this computer needs none).
+    fn needs_key(&self) -> bool {
+        true
+    }
     /// What `req` will cost, before anything is spent (the budget is checked against it).
     fn estimate(&self, req: &AssetRequest) -> Result<f64, ToolError> {
         Ok(req.listed_cost())
@@ -312,9 +354,9 @@ impl Default for AssetProviders {
 }
 
 impl AssetProviders {
-    /// fal.ai.
+    /// fal.ai, and any OpenAI-compatible image API the person adds.
     pub fn built_in() -> AssetProviders {
-        AssetProviders { providers: vec![Arc::new(fal::Fal::default())] }
+        AssetProviders { providers: vec![Arc::new(fal::Fal::default()), Arc::new(openai_images::OpenAiImages)] }
     }
 
     /// Add a provider, or replace the one with the same id.
@@ -439,7 +481,7 @@ mod tests {
             }
         }
         let mut r = AssetProviders::built_in();
-        assert_eq!(r.ids(), vec!["fal"]);
+        assert_eq!(r.ids(), vec!["fal", "openai-images"]);
         let mut m = Catalogue::fallback().image_model(None).unwrap().clone();
         m.provider = "stub".into();
         let req = AssetRequest::Image { model: &m, prompt: "a crate", shape: Shape::Square };

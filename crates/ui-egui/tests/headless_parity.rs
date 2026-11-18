@@ -88,6 +88,7 @@ const ACTIONS: &[Action] = &[
     a("get_ghidra",          "download Ghidra for Deep mode",                  Tool(&["engines_install"])),
     a("detect_game_engine",  "find the engine the original game was made with", Cli("rebuild <target> <request>")),
     a("set_deep",            "Clean room or Deep mode (Ghidra)",               Tool(&["settings_set"])),
+    a("set_accurate",        "High accuracy mode (implies Deep)",              Tool(&["settings_set"])),
     a("check_asset_keys",    "which asset providers have a key set up",        Tool(&["assets_key_status"])),
     a("save_asset_key",      "save an asset provider's key in the keychain",   Tool(&["assets_key_set"])),
     a("remove_asset_key",    "forget an asset provider's key",                 Tool(&["assets_key_remove"])),

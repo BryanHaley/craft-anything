@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Những gì trình 
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Mặc định theo chế độ tự động: khi bật, việc có thể hoàn tác sẽ được làm và phần còn lại bị từ chối; khi tắt, trình xây dựng sẽ hỏi.
 Connecting to {name}… {seconds} s	Đang kết nối với {name}… {seconds} giây
 Stopped adding {name}.	Đã dừng thêm {name}.
+Add a picture server	Thêm máy chủ hình ảnh
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Bất kỳ dịch vụ nào dùng API hình ảnh của OpenAI: chính OpenAI, một cổng như LiteLLM, hoặc máy chủ trên máy tính này.
+name, e.g. My images	tên, ví dụ: Ảnh của tôi
+Picture server name	Tên máy chủ hình ảnh
+address, e.g. https://api.openai.com/v1	địa chỉ, ví dụ: https://api.openai.com/v1
+Picture server address	Địa chỉ máy chủ hình ảnh
+model, e.g. gpt-image-1	mô hình, ví dụ: gpt-image-1
+Picture model name	Tên mô hình hình ảnh
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Giá một ảnh ở đó, tính vào ngân sách của mỗi dự án (0 với máy chủ trên máy tính này).
+Picture server key	Khóa của máy chủ hình ảnh
+The address starts with https:// or http://.	Địa chỉ bắt đầu bằng https:// hoặc http://.
+No key	Không có khóa
+Edit a picture	Chỉnh sửa ảnh
+Start a game to play	Khởi động trò chơi để chơi
+Play a game	Chơi trò chơi
+Watch a game	Xem trò chơi
+Stop a game	Dừng trò chơi
+Play the original and the rebuild	Chơi bản gốc và bản dựng lại
+Look at a picture or video	Xem ảnh hoặc video
+Pause a game	Tạm dừng trò chơi
+Play to compare	Chơi để so sánh
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Trò chơi: mỗi lần kiểm tra cũng chơi bản gốc và bản dựng theo cùng một cách rồi đặt cạnh nhau. Trong lúc chơi, nó chiếm màn hình và bàn phím.
+Play both	Chơi cả hai
+Tools always offered	Công cụ luôn được cung cấp
+A tool's id	ID của công cụ
+Change the tools always offered	Thay đổi công cụ luôn được cung cấp
+Tools always offered in a project	Công cụ luôn được cung cấp trong dự án
+Define a struct	Định nghĩa struct
+Name a local	Đặt tên biến cục bộ
+Set the type at an address	Đặt kiểu tại một địa chỉ
+Run a routine on an emulated CPU	Chạy một thủ tục trên CPU giả lập
+Run .NET methods with chosen inputs	Chạy phương thức .NET với đầu vào đã chọn
+High accuracy	Độ chính xác cao
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, và một bản dựng chứng minh nó khớp: trước tiên tìm ra tên, giao diện và các thủ tục quan trọng của bản gốc, rồi kiểm thử các thủ tục của mình bằng các trường hợp lấy từ bản gốc và so sánh giao diện chính xác.

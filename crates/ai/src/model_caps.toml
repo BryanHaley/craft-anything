@@ -1,0 +1,33 @@
+# What a model can take in one request, by backend kind and model name, for deciding whether its
+# tools are picked for each step (`tool_pick::plan_for`). The first entry that matches wins.
+#
+# `kind` is the backend kind as config.toml writes it (anthropic, openai, openrouter, gemini,
+# openai_compatible, agent_cli). `model` is the start of the model id, lower-case; "" matches any.
+# `all_tools = true` marks a model that takes every tool we have (300 and more), so picking only
+# costs it tools. `max_tools` is the most tools a request may carry; a build with more picks that
+# many for each step unless the person turned `pick_tools` off. A model with neither isn't known:
+# its tools are offered as they are, and cut to the number a server names when it refuses.
+
+# The Claude API takes every tool.
+[[model]]
+kind = "anthropic"
+model = ""
+all_tools = true
+
+# Claude Code finds tools by itself when there are many (its tool search).
+[[model]]
+kind = "agent_cli"
+model = "claude-code"
+all_tools = true
+
+# GitHub Copilot's models take at most 128.
+[[model]]
+kind = "agent_cli"
+model = "copilot"
+max_tools = 128
+
+# OpenAI's Chat Completions API takes at most 128 tools.
+[[model]]
+kind = "openai"
+model = ""
+max_tools = 128

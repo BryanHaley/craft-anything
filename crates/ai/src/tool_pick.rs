@@ -52,22 +52,61 @@ pub const ALWAYS_OFFERED: &[&str] = &[
     "build_command_run",
 ];
 
+/// The tools a Deep build of a program reads the original with: its brief sends it to these, so a
+/// pick never leaves them out ([`kit_for`]).
+pub const DEEP_PROGRAM_KIT: &[&str] = &[
+    "core_target_open",
+    "native_function_pseudocode",
+    "native_function_disassemble",
+    "native_strings_find",
+    "native_xrefs_list",
+    "native_function_callers_list",
+    "native_function_find",
+    "native_bytes_show",
+    "native_bytes_find",
+    "native_name_set",
+];
+
+/// Tools used in the last steps that a pick keeps, most recent first.
+pub const RECENT_TOOLS: usize = 10;
+/// Messages after a full pick before session B is asked again, while the checklist hasn't changed.
+pub const REPICK_AFTER: u32 = 4;
+/// The most tools a kept pick swaps for ones the new message's words call for.
+pub const MAX_SWAPS: usize = 4;
+
+/// What a build always keeps when its tools are picked, besides [`ALWAYS_OFFERED`]: the reading
+/// kit for a Deep build of a program (not a website, which has its own tools for that).
+pub fn kit_for(deep: bool, program: bool) -> Vec<String> {
+    if deep && program { DEEP_PROGRAM_KIT.iter().map(|s| s.to_string()).collect() } else { Vec::new() }
+}
+
 /// One tool as session B sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolBrief {
     pub id: String,
     pub summary: String,
+    /// About how many tokens offering it takes: its name, description and input schema, as
+    /// characters / 4 (as [`crate::context`] estimates).
+    pub tokens: usize,
+}
+
+impl ToolBrief {
+    /// A tool whose offer is its id, `description` and `schema`.
+    pub fn new(id: &str, summary: &str, description: &str, schema: &Value) -> Self {
+        let chars = id.len().saturating_add(description.len()).saturating_add(schema.to_string().len());
+        ToolBrief { id: id.to_string(), summary: summary.to_string(), tokens: chars / 4 }
+    }
 }
 
 /// The tools the agent could be offered: those in `toolsets` (every toolset when `None`) that the
-/// run's mode allows, in the registry's order.
+/// run's mode allows, in the registry's order, each sized by its real input schema.
 pub fn catalog(registry: &Registry, clean_room: bool, toolsets: Option<&BTreeSet<Toolset>>) -> Vec<ToolBrief> {
     registry
         .all()
         .iter()
         .filter(|s| toolsets.is_none_or(|t| t.contains(&s.toolset)))
         .filter(|s| !clean_room || craft_anything_engine::clean_room::allows(s.id))
-        .map(|s| ToolBrief { id: s.id.to_string(), summary: s.summary.to_string() })
+        .map(|s| ToolBrief::new(s.id, s.summary, s.summary, &registry.input_schema(s)))
         .collect()
 }
 
@@ -76,7 +115,57 @@ pub fn limit_for(options: &crate::config::BackendOptions) -> Option<usize> {
     if options.pick_tools != Some(true) {
         return None;
     }
-    Some(options.tool_limit.filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok()).unwrap_or(DEFAULT_TOOL_LIMIT))
+    Some(set_limit(options).unwrap_or(DEFAULT_TOOL_LIMIT))
+}
+
+fn set_limit(options: &crate::config::BackendOptions) -> Option<usize> {
+    options.tool_limit.filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok())
+}
+
+/// Whether a backend's tools are picked for each step, and what the feed should say about it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PickPlan {
+    /// The most tools offered for each step; `None` offers them all.
+    pub limit: Option<usize>,
+    /// Said once in the feed: why tools are picked, or that a model which takes them all is
+    /// offered only some because `pick_tools` is on.
+    pub note: Option<String>,
+    /// The most tokens the picked tools may take (`tool_budget_tokens`), when set.
+    pub budget: Option<usize>,
+}
+
+/// Decide picking for `entry` when there are `catalog_len` tools. `pick_tools` set by the person
+/// wins; unset, a model the table ([`crate::model_caps`]) says takes at most N tools has N picked
+/// for each step when there are more, and every other model is offered them all. A model that
+/// takes every tool but has `pick_tools` on is still picked for (the person asked), and the feed
+/// says what it costs.
+pub fn plan_for(entry: &crate::BackendEntry, catalog_len: usize) -> PickPlan {
+    let name = &entry.config.name;
+    let caps = crate::model_caps::caps(entry.config.kind, &entry.config.model);
+    match entry.options.pick_tools {
+        Some(false) => PickPlan::default(),
+        Some(true) => {
+            let limit = set_limit(&entry.options).or(caps.and_then(|c| c.max_tools)).unwrap_or(DEFAULT_TOOL_LIMIT);
+            let note = (caps.is_some_and(|c| c.all_tools) && catalog_len > limit).then(|| {
+                format!(
+                    "{name} can take every tool, but pick_tools is on for it, so it's offered {} of {catalog_len} for each step. Turn pick_tools off for {name} to offer them all.",
+                    pick_size(limit)
+                )
+            });
+            let budget = entry.options.tool_budget_tokens.filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok());
+            PickPlan { limit: Some(limit), note, budget }
+        }
+        None => match caps.and_then(|c| c.max_tools) {
+            Some(max) if catalog_len > max => PickPlan {
+                limit: Some(max),
+                note: Some(format!(
+                    "{name} takes at most {max} tools and there are {catalog_len}, so they're picked for each step. Set pick_tools = false for {name} to offer them as they are."
+                )),
+                budget: None,
+            },
+            _ => PickPlan::default(),
+        },
+    }
 }
 
 /// How many tools a pick names under `limit`: the rest of the limit holds search_tools and
@@ -157,10 +246,15 @@ pub fn cli_session_b(builder: crate::cli_agents::CliSpec) -> SessionB {
     })
 }
 
-/// What session B reads about session A, newest last.
+/// What session B reads about session A, newest last, plus what a kept pick needs: the tools it
+/// used lately and how many times its checklist changed.
 #[derive(Debug, Default, Clone)]
 pub struct SessionNotes {
     entries: VecDeque<Note>,
+    /// Tool ids used lately, most recent first, each once.
+    used: VecDeque<String>,
+    /// Bumped each time the agent writes its checklist.
+    checklist_rev: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,9 +287,28 @@ impl SessionNotes {
     pub fn saw(&mut self, e: &AgentEvent) {
         match e {
             AgentEvent::TextDelta { text } => self.push(Note::Agent(text.clone())),
-            AgentEvent::ToolStarted { tool, .. } => self.push(Note::Tool(tool.clone())),
+            AgentEvent::ToolStarted { tool, .. } => {
+                self.push(Note::Tool(tool.clone()));
+                let id = own_id(tool);
+                if id == "build_checklist" {
+                    self.checklist_rev = self.checklist_rev.saturating_add(1);
+                }
+                self.used.retain(|t| *t != id);
+                self.used.push_front(id);
+                self.used.truncate(RECENT_TOOLS);
+            }
             _ => {}
         }
+    }
+
+    /// Tool ids used lately, most recent first.
+    pub fn recent_tools(&self) -> Vec<String> {
+        self.used.iter().cloned().collect()
+    }
+
+    /// How many times the agent wrote its checklist.
+    pub fn checklist_rev(&self) -> u64 {
+        self.checklist_rev
     }
 
     /// The notes as text, newest kept when they don't all fit in `budget` characters.
@@ -328,18 +441,43 @@ pub fn rank_by_words(text: &str, catalog: &[ToolBrief]) -> Vec<String> {
 /// The final list: the always-offered tools, then `picked`, keeping only ids in the catalogue, once
 /// each, at most `limit`.
 pub fn finish(picked: &[String], catalog: &[ToolBrief], limit: usize) -> Vec<String> {
+    let always: Vec<String> = ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect();
+    assemble(&[&always, picked], catalog, limit)
+}
+
+/// The groups' ids in order (earlier groups first), keeping only ids in the catalogue, once each,
+/// at most `limit`.
+pub fn assemble(groups: &[&[String]], catalog: &[ToolBrief], limit: usize) -> Vec<String> {
     let known: HashSet<&str> = catalog.iter().map(|t| t.id.as_str()).collect();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
-    for id in ALWAYS_OFFERED.iter().map(|s| s.to_string()).chain(picked.iter().cloned()) {
+    for id in groups.iter().flat_map(|g| g.iter()) {
         if out.len() >= limit {
             break;
         }
-        if known.contains(id.as_str()) && seen.insert(id.clone()) {
-            out.push(id);
+        if known.contains(id.as_str()) && seen.insert(id.as_str()) {
+            out.push(id.clone());
         }
     }
     out
+}
+
+/// `ids` in order while their tokens fit in `budget`: the always-offered tools are counted but
+/// always kept; any other that would go over is left out, and smaller ones after it still fit.
+pub fn within_budget(ids: Vec<String>, catalog: &[ToolBrief], budget: usize) -> Vec<String> {
+    let size = |id: &str| catalog.iter().find(|t| t.id == id).map(|t| t.tokens).unwrap_or(0);
+    let mut used = 0usize;
+    ids.into_iter()
+        .filter(|id| {
+            let t = size(id);
+            if ALWAYS_OFFERED.contains(&id.as_str()) || used.saturating_add(t) <= budget {
+                used = used.saturating_add(t);
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
 }
 
 /// At most `limit` of `tools`, the always-offered ones first and then those sharing the most words
@@ -349,7 +487,7 @@ pub fn trim_to(tools: Vec<crate::model::ToolDef>, text: &str, limit: usize) -> V
     if tools.len() <= limit {
         return tools;
     }
-    let catalog: Vec<ToolBrief> = tools.iter().map(|t| ToolBrief { id: t.name.clone(), summary: t.description.clone() }).collect();
+    let catalog: Vec<ToolBrief> = tools.iter().map(|t| ToolBrief::new(&t.name, &t.description, &t.description, &t.schema)).collect();
     let keep: HashSet<String> = finish(&rank_by_words(text, &catalog), &catalog, limit).into_iter().collect();
     tools.into_iter().filter(|t| keep.contains(&t.name)).collect()
 }
@@ -361,6 +499,18 @@ pub enum PickedBy {
     SessionB,
     /// Session B couldn't, for this reason: the words of the message chose them.
     Words(String),
+    /// The last pick was kept (the checklist hasn't changed), with this many tools swapped in
+    /// for the new message, without asking session B.
+    Kept(usize),
+}
+
+/// The last full pick, which later messages keep while the work stays on the same step.
+#[derive(Debug, Clone, Default)]
+struct LastPick {
+    tools: Vec<String>,
+    checklist_rev: u64,
+    /// Messages since session B was last asked.
+    since: u32,
 }
 
 /// One pick.
@@ -379,9 +529,42 @@ pub struct Picker {
     pub sink: Box<dyn SelectionSink>,
     pub session_b: SessionB,
     pub wait: Duration,
+    /// Tools this build always keeps besides [`ALWAYS_OFFERED`] ([`kit_for`]).
+    pub kit: Vec<String>,
+    /// The most tokens the picked tools may take ([`PickPlan::budget`]).
+    pub budget: Option<usize>,
+    last: Mutex<Option<LastPick>>,
 }
 
 impl Picker {
+    pub fn new(backend: String, catalog: Vec<ToolBrief>, limit: usize, sink: Box<dyn SelectionSink>, session_b: SessionB, wait: Duration) -> Self {
+        Picker { backend, catalog, limit, sink, session_b, wait, kit: Vec::new(), budget: None, last: Mutex::new(None) }
+    }
+
+    /// The same picker, always keeping `kit` too.
+    pub fn with_kit(mut self, kit: Vec<String>) -> Self {
+        self.kit = kit;
+        self
+    }
+
+    /// The same picker, keeping the picked tools within `budget` tokens.
+    pub fn with_budget(mut self, budget: Option<usize>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// What every pick starts with: the always-offered tools, the build's kit and the tools used
+    /// lately, then `rest`, within the limit and the token budget.
+    fn steady(&self, recent: &[String], rest: &[&[String]]) -> Vec<String> {
+        let always: Vec<String> = ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect();
+        let mut groups: Vec<&[String]> = vec![&always, &self.kit, recent];
+        groups.extend_from_slice(rest);
+        let ids = assemble(&groups, &self.catalog, self.limit);
+        match self.budget {
+            Some(budget) => within_budget(ids, &self.catalog, budget),
+            None => ids,
+        }
+    }
     /// Whether the catalogue is over the limit, so there's anything to pick.
     pub fn needed(catalog_len: usize, limit: usize) -> bool {
         catalog_len > limit
@@ -390,18 +573,36 @@ impl Picker {
     /// Pick the tools for `message` and hand them to the sink. Never offers more than the limit:
     /// when session B can't answer, the words of the message rank the tools. `Err` only when
     /// cancelled, or when the sink couldn't take the pick.
+    ///
+    /// While the agent stays on the same checklist step, a later message keeps the last pick and
+    /// swaps in at most [`MAX_SWAPS`] tools its words call for, without asking session B; it's
+    /// asked again when the checklist changes or after [`REPICK_AFTER`] messages. Every pick keeps
+    /// the build's kit and the tools used lately.
     pub fn pick(&self, notes: &SessionNotes, session_a: Option<String>, message: &str, cancel: &CancelToken) -> Result<Picked, ToolError> {
+        let recent = notes.recent_tools();
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(last) = last.filter(|l| l.checklist_rev == notes.checklist_rev() && l.since < REPICK_AFTER) {
+            let fresh: Vec<String> =
+                rank_by_words(message, &self.catalog).into_iter().filter(|id| !last.tools.contains(id) && !recent.contains(id)).take(MAX_SWAPS).collect();
+            let tools = self.steady(&recent, &[&fresh, &last.tools]);
+            let swapped = tools.iter().filter(|id| !last.tools.contains(id)).count();
+            self.sink.apply(&tools)?;
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(LastPick { tools: tools.clone(), checklist_rev: last.checklist_rev, since: last.since.saturating_add(1) });
+            return Ok(Picked { tools, by: PickedBy::Kept(swapped) });
+        }
         let context = notes.render(MAX_CONTEXT_CHARS);
         let prompt = pick_prompt(&context, message, &self.catalog, self.limit);
         let answer = (self.session_b)(session_a).and_then(|mut b| ask(b.as_mut(), &prompt, cancel, self.wait));
+        let baseline = self.steady(&recent, &[]).len();
         let picked = match answer {
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => Err(e.message),
             Ok(text) => match parse_answer(&text) {
                 Some(ids) => {
-                    let tools = finish(&ids, &self.catalog, self.limit);
-                    // Only the always-offered tools survived: it named nothing we have.
-                    if tools.len() > finish(&[], &self.catalog, self.limit).len() { Ok(tools) } else { Err("it named no tool from the list".to_string()) }
+                    let tools = self.steady(&recent, &[&ids]);
+                    // Only the kept tools survived: it named nothing we have.
+                    if tools.len() > baseline { Ok(tools) } else { Err("it named no tool from the list".to_string()) }
                 }
                 None => Err("its answer had no list of tools".to_string()),
             },
@@ -410,10 +611,12 @@ impl Picker {
             Ok(tools) => Picked { tools, by: PickedBy::SessionB },
             Err(why) => {
                 let ranked = rank_by_words(&format!("{message}\n{context}"), &self.catalog);
-                Picked { tools: finish(&ranked, &self.catalog, self.limit), by: PickedBy::Words(why) }
+                Picked { tools: self.steady(&recent, &[&ranked]), by: PickedBy::Words(why) }
             }
         };
         self.sink.apply(&picked.tools)?;
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(LastPick { tools: picked.tools.clone(), checklist_rev: notes.checklist_rev(), since: 0 });
         Ok(picked)
     }
 }
@@ -528,6 +731,8 @@ impl ToolPicking {
                     let how = match &p.by {
                         PickedBy::SessionB => "chosen by a second session".to_string(),
                         PickedBy::Words(why) => format!("matched to the words of the message, since the second session couldn't choose ({why})"),
+                        PickedBy::Kept(0) => "the same as the last step's, as the checklist hasn't changed".to_string(),
+                        PickedBy::Kept(n) => format!("the last step's with {n} changed for this message, as the checklist hasn't changed"),
                     };
                     let _ = tx.send(AgentEvent::Status { text: format!("Offering {} tools, {how}.", p.tools.len()) });
                     true

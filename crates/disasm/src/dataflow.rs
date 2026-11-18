@@ -237,7 +237,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                     }
                 }
             }
-            let is_store = matches!(i.kind, Kind::Store | Kind::StorePair) || (i.mode_writes_memory());
+            let is_store = i.writes_memory();
             if is_store && out.effects.len() < 4096 {
                 out.effects.push(Effect { addr: i.addr, kind: "store", text: i.text(), inputs: i.reads.iter().filter(|r| !ignored(r)).cloned().collect() });
             }
@@ -267,6 +267,12 @@ impl Insn {
         matches!(self.ops.first(), Some(Op::Mem(_)))
             && matches!(self.kind, Kind::Mov | Kind::Add | Kind::Sub | Kind::And | Kind::Or | Kind::Xor | Kind::Inc | Kind::Dec)
     }
+
+    /// True when it writes memory: a store (`str`, `stp`, `sw`…), or an x86 instruction whose
+    /// destination is a memory operand. A data reference it makes is then a write, not a read.
+    pub fn writes_memory(&self) -> bool {
+        matches!(self.kind, Kind::Store | Kind::StorePair) || self.mode_writes_memory()
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +282,25 @@ mod tests {
     use crate::program::Limits;
     use craft_anything_testkit as tk;
     use std::sync::Arc;
+
+    /// Who writes a global, told from who reads it: `mov [0x2000], eax` writes, `mov eax, [0x2000]`
+    /// and `cmp [0x2000], eax` read.
+    #[test]
+    fn a_store_to_a_global_is_a_write_and_a_load_is_a_read() {
+        let bytes = vec![
+            0x89, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // mov [0x2000], eax
+            0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // mov eax, [0x2000]
+            0x39, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // cmp [0x2000], eax
+            0xc3,
+        ];
+        let bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x1000, bytes.len() as u64, 0);
+        let img = Image::from_binary(Arc::from(bytes), bin);
+        let at = |va: u64| img.decode(va, false).unwrap();
+        assert!(at(0x1000).writes_memory(), "{}", at(0x1000).text());
+        assert!(!at(0x1007).writes_memory(), "{}", at(0x1007).text());
+        assert!(!at(0x100e).writes_memory(), "a compare only reads: {}", at(0x100e).text());
+        assert!(at(0x1000).refs.contains(&0x2000) && at(0x1007).refs.contains(&0x2000));
+    }
 
     fn raw_flow(bytes: Vec<u8>, arch: craft_anything_formats::Arch, thumb: bool) -> DefUse {
         let mut bin = craft_anything_formats::Binary::raw(arch, 0x1000, bytes.len() as u64, 0);

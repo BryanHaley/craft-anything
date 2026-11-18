@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	Was der Builder in 
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	Standard folgt dem Automatikmodus: Ist er an, geschieht, was sich rückgängig machen lässt, und der Rest wird abgelehnt; ist er aus, fragt der Builder.
 Connecting to {name}… {seconds} s	Verbinde mit {name}… {seconds} s
 Stopped adding {name}.	Hinzufügen von {name} abgebrochen.
+Add a picture server	Bildserver hinzufügen
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	Jeder Dienst, der die Bild-API von OpenAI spricht: OpenAI selbst, ein Gateway wie LiteLLM oder ein Server auf diesem Computer.
+name, e.g. My images	Name, z. B. Meine Bilder
+Picture server name	Name des Bildservers
+address, e.g. https://api.openai.com/v1	Adresse, z. B. https://api.openai.com/v1
+Picture server address	Adresse des Bildservers
+model, e.g. gpt-image-1	Modell, z. B. gpt-image-1
+Picture model name	Name des Bildmodells
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	Was ein Bild dort kostet, angerechnet auf das Budget jedes Projekts (0 für einen Server auf diesem Computer).
+Picture server key	Schlüssel des Bildservers
+The address starts with https:// or http://.	Die Adresse beginnt mit https:// oder http://.
+No key	Kein Schlüssel
+Edit a picture	Bild bearbeiten
+Start a game to play	Spiel zum Spielen starten
+Play a game	Ein Spiel spielen
+Watch a game	Ein Spiel beobachten
+Stop a game	Spiel beenden
+Play the original and the rebuild	Original und Nachbau spielen
+Look at a picture or video	Bild oder Video ansehen
+Pause a game	Spiel pausieren
+Play to compare	Zum Vergleich spielen
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	Spiele: Jede Prüfung spielt auch das Original und den Build auf dieselbe Weise und zeigt sie nebeneinander. Währenddessen übernimmt sie Bildschirm und Tastatur.
+Play both	Beide spielen
+Tools always offered	Immer angebotene Tools
+A tool's id	ID eines Tools
+Change the tools always offered	Immer angebotene Tools ändern
+Tools always offered in a project	Immer angebotene Tools eines Projekts
+Define a struct	Struct definieren
+Name a local	Lokale Variable benennen
+Set the type at an address	Typ an einer Adresse festlegen
+Run a routine on an emulated CPU	Eine Routine auf einer emulierten CPU ausführen
+Run .NET methods with chosen inputs	.NET-Methoden mit gewählten Eingaben ausführen
+High accuracy	Hohe Genauigkeit
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep und ein Build, der beweist, dass er passt: Er ermittelt zuerst die Namen, Schnittstellen und wichtigen Routinen des Originals, testet dann seine eigenen Routinen mit Fällen aus denen des Originals und vergleicht seine Schnittstellen exakt.

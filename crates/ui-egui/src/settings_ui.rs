@@ -259,6 +259,17 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
+    row(
+        ui,
+        "High accuracy",
+        "Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.",
+        |ui| {
+            let sel = usize::from(app.settings.accurate_mode);
+            if let Some(i) = widgets::segmented(ui, &["Off", "On"], sel, 30.0) {
+                app.set_accurate(i == 1);
+            }
+        },
+    );
     ui.add_space(12.0);
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);
@@ -870,6 +881,14 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             changed |= number(ui, v, 30.0..=100.0, "", " %");
         }
     });
+    row(
+        ui,
+        "Play to compare",
+        "Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.",
+        |ui| {
+            changed |= widgets::toggle(ui, &mut b.play_check, "Play both").changed();
+        },
+    );
     row(ui, "Builds at once", "How many projects may build at the same time. More wait their turn.", |ui| {
         changed |= number(ui, &mut b.parallel, 1..=8, "", "");
     });
@@ -889,23 +908,154 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             changed |= number(ui, &mut a.budget_usd, 0.0..=10_000.0, "$", "");
         },
     );
-    let table = craft_anything_engines::assets::Catalogue::built_in();
     row(ui, "Picture model", "What pictures and textures are made with.", |ui| {
-        let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
+        let current = a.picture_model_or_default().map(|m| m.name).unwrap_or_default();
         egui::ComboBox::from_id_salt("image-model").icon(widgets::combo_icon).selected_text(current).show_ui(ui, |ui| {
-            for m in table.images() {
+            for m in a.pictures() {
                 let price = crate::usage::asset_cost_words(m.cost(craft_anything_engines::assets::Shape::Square));
                 let label = format!("{} · {} {}", m.name, price, tr("a picture"));
                 let on = a.image_model.as_deref() == Some(m.id.as_str());
-                if ui.selectable_label(on, label).on_hover_text(&m.licence).clicked() && !on {
+                let hover = if m.base_url.is_empty() { m.licence.clone() } else { m.base_url.clone() };
+                if ui.selectable_label(on, label).on_hover_text(hover).clicked() && !on {
                     a.image_model = Some(m.id.clone());
                     changed = true;
                 }
             }
         });
     });
+    changed |= image_apis(app, ui);
     if changed {
         app.settings_changed();
+    }
+}
+
+/// The person's own picture servers (anything that speaks OpenAI's image API): each listed with
+/// its key and a way to remove it, and a form to add one. True when the settings changed.
+fn image_apis(app: &mut CraftApp, ui: &mut Ui) -> bool {
+    use craft_anything_engines::assets::openai_images;
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    let mut remove = None;
+    for api in &app.settings.assets.image_apis {
+        let slot = openai_images::key_slot(&api.id);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(300.0);
+                ui.label(RichText::new(api.to_model().name).font(theme::medium(theme::SMALL)));
+                let place = if api.model.trim().is_empty() { api.base_url.clone() } else { format!("{} · {}", api.base_url, api.model) };
+                ui.label(RichText::new(place).font(theme::mono(theme::CAPTION)).color(t.text_faint));
+                if let Some(problem) = api.problem() {
+                    ui.label(RichText::new(tr(&problem)).color(t.warning).size(theme::CAPTION));
+                }
+            });
+            match app.asset_keys.as_ref().and_then(|k| k.get(&slot).copied()) {
+                Some(true) => {
+                    widgets::pill(ui, "Key saved", t.success, t.raised);
+                }
+                Some(false) => {
+                    widgets::pill(ui, "No key", t.text_faint, t.raised);
+                }
+                None => {}
+            }
+            if icons::button(ui, "trash-2", 26.0, false, "Remove").clicked() {
+                remove = Some(api.id.clone());
+            }
+        });
+        ui.add_space(6.0);
+    }
+    if let Some(id) = remove {
+        let a = &mut app.settings.assets;
+        a.image_apis.retain(|x| x.id != id);
+        if a.image_model.as_deref() == Some(id.as_str()) {
+            a.image_model = None;
+        }
+        // Its key goes with it, so a later server with the same name doesn't pick it up.
+        if app.asset_keys.as_ref().and_then(|k| k.get(&openai_images::key_slot(&id)).copied()) == Some(true) {
+            app.remove_asset_key(openai_images::key_slot(&id));
+        }
+        changed = true;
+    }
+
+    ui.add_space(4.0);
+    ui.label(RichText::new(tr("Add a picture server")).font(theme::medium(theme::SMALL)));
+    ui.label(
+        RichText::new(tr("Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer."))
+            .color(t.text_faint)
+            .size(theme::CAPTION),
+    );
+    ui.add_space(4.0);
+    const FRAME: f32 = 18.0;
+    let form = &mut app.image_api_form;
+    let field = |ui: &mut Ui, text: &mut String, hint: &str, width: f32, name: &str, secret: bool| {
+        let r = ui.add(egui::TextEdit::singleline(text).password(secret).hint_text(tr(hint)).desired_width(width).frame(widgets::text_field_frame_compact(&t)));
+        widgets::named(r, &tr(name));
+    };
+    ui.horizontal(|ui| {
+        field(ui, &mut form.name, "name, e.g. My images", 150.0, "Picture server name", false);
+        let w = ui.available_width() - FRAME;
+        field(ui, &mut form.address, "address, e.g. https://api.openai.com/v1", w, "Picture server address", false);
+    });
+    let address = form.address.trim().to_string();
+    let address_ok = address.starts_with("https://") || address.starts_with("http://");
+    let ready = !form.name.trim().is_empty() && address_ok;
+    let mut add = false;
+    ui.horizontal(|ui| {
+        field(ui, &mut form.model, "model, e.g. gpt-image-1", 150.0, "Picture model name", false);
+        ui.add(egui::DragValue::new(&mut form.price).range(0.0..=10.0).speed(0.01).max_decimals(3).prefix("$").suffix(format!(" {}", tr("a picture"))))
+            .on_hover_text(tr("What one picture costs there, counted against each project's budget (0 for a server on this computer)."));
+    });
+    ui.horizontal(|ui| {
+        // Room for the Add button after it.
+        let w = (ui.available_width() - FRAME - 90.0).max(0.0);
+        field(ui, &mut form.key, "API key, if it needs one", w, "Picture server key", true);
+        add = widgets::primary_icon(ui, Some("plus"), "Add", ready).clicked() && ready;
+    });
+    if !address.is_empty() && !address_ok {
+        ui.label(RichText::new(tr("The address starts with https:// or http://.")).color(t.warning).size(theme::CAPTION));
+    }
+    if add {
+        let form = std::mem::take(&mut app.image_api_form);
+        let api = new_image_api(&app.settings.assets, form.name.trim(), form.address.trim(), form.model.trim(), form.price);
+        if let Some(problem) = api.problem() {
+            app.toast(tr(&problem), true);
+            app.image_api_form = form;
+        } else {
+            let key = form.key.trim().to_string();
+            if !key.is_empty() {
+                app.save_asset_key(openai_images::key_slot(&api.id), key);
+            }
+            app.settings.assets.image_model = Some(api.id.clone());
+            app.settings.assets.image_apis.push(api);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A new image API from the form, with an id made from its name that no other picture model has.
+fn new_image_api(
+    a: &craft_anything_engine::settings::AssetSettings,
+    name: &str,
+    address: &str,
+    model: &str,
+    price: f64,
+) -> craft_anything_engine::settings::ImageApi {
+    let mut base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    base = base.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+    base.truncate(48);
+    if base.is_empty() {
+        base = "images".into();
+    }
+    let taken = |id: &str| a.pictures().iter().any(|m| m.id == id) || a.image_apis.iter().any(|x| x.id == id);
+    let id = std::iter::once(base.clone()).chain((2..1000).map(|i| format!("{base}-{i}"))).find(|id| !taken(id)).unwrap_or(base);
+    craft_anything_engine::settings::ImageApi {
+        id,
+        name: name.to_string(),
+        base_url: address.to_string(),
+        model: model.to_string(),
+        usd_per_image: price,
+        sizes: Default::default(),
+        timeout_minutes: 0,
     }
 }
 

@@ -271,6 +271,17 @@ pub enum Done {
     Nothing,
 }
 
+/// A picture server added by its address (Settings → Builds → Picture model): anything that speaks
+/// OpenAI's image API. Its key goes to the keychain; the price is what one picture costs there.
+#[derive(Debug, Clone, Default)]
+pub struct ImageApiForm {
+    pub name: String,
+    pub address: String,
+    pub model: String,
+    pub price: f64,
+    pub key: String,
+}
+
 /// An AI server added by its address (Settings → AI): another computer's Ollama or LM Studio, or a
 /// service that speaks the OpenAI API.
 #[derive(Debug, Clone, Default)]
@@ -468,6 +479,7 @@ pub struct CraftApp {
     /// Settings → AI's "Add an AI by its address" form. Not kept with the UI state: its key goes
     /// only to the keychain.
     pub server_form: ServerForm,
+    pub image_api_form: ImageApiForm,
     /// Every project's rebuild in this window: working, waiting their turn, or finished.
     pub runs: craft_anything_ai::rebuild::RunSet,
     /// What was typed for each note still waiting for a builder, by note id, to put back in the
@@ -587,6 +599,7 @@ impl CraftApp {
             log: Vec::new(),
             key_inputs: Default::default(),
             server_form: ServerForm::default(),
+            image_api_form: ImageApiForm::default(),
             runs: craft_anything_ai::rebuild::RunSet::new(craft_anything_engine::settings::BuildSettings::default().parallel),
             drafts: Default::default(),
             pending_paste: None,
@@ -839,6 +852,18 @@ impl CraftApp {
         }
     }
 
+    /// High accuracy mode, which needs Deep mode: turning it on turns Deep on too.
+    pub fn set_accurate(&mut self, on: bool) {
+        if self.settings.accurate_mode != on {
+            self.settings.accurate_mode = on;
+            self.settings_changed();
+            self.log(false, if on { "High accuracy mode on" } else { "High accuracy mode off" });
+            if on {
+                self.set_deep(true);
+            }
+        }
+    }
+
     pub fn finish_first_run(&mut self) {
         self.settings.first_run_done = true;
         self.settings_changed();
@@ -976,7 +1001,7 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
+            ("project_assets_budget" | "project_assets_allow" | "project_tools_always", Ok(_)) => self.assets_changed(),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {

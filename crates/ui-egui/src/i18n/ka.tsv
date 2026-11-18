@@ -1474,3 +1474,37 @@ What the builder may do without asking you, in this project.	რისი გა
 Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	ნაგულისხმევი ავტორეჟიმს მიჰყვება: როცა ჩართულია, რისი გაუქმებაც შეიძლება, სრულდება, დანარჩენი კი უარყოფილია; როცა გამორთულია, ამწყობი გეკითხებათ.
 Connecting to {name}… {seconds} s	{name}-თან დაკავშირება… {seconds} წმ
 Stopped adding {name}.	{name}-ის დამატება შეჩერდა.
+Add a picture server	სურათების სერვერის დამატება
+Any service that speaks OpenAI's image API: OpenAI itself, a gateway such as LiteLLM, or a server on this computer.	ნებისმიერი სერვისი, რომელიც OpenAI-ის სურათების API-ს იყენებს: თავად OpenAI, LiteLLM-ის მსგავსი შლუზი ან სერვერი ამ კომპიუტერზე.
+name, e.g. My images	სახელი, მაგ. ჩემი სურათები
+Picture server name	სურათების სერვერის სახელი
+address, e.g. https://api.openai.com/v1	მისამართი, მაგ. https://api.openai.com/v1
+Picture server address	სურათების სერვერის მისამართი
+model, e.g. gpt-image-1	მოდელი, მაგ. gpt-image-1
+Picture model name	სურათების მოდელის სახელი
+What one picture costs there, counted against each project's budget (0 for a server on this computer).	რა ღირს იქ ერთი სურათი, ითვლება თითოეული პროექტის ბიუჯეტში (0 ამ კომპიუტერზე არსებული სერვერისთვის).
+Picture server key	სურათების სერვერის გასაღები
+The address starts with https:// or http://.	მისამართი იწყება https:// ან http://-ით.
+No key	გასაღები არ არის
+Edit a picture	სურათის რედაქტირება
+Start a game to play	თამაშის გაშვება სათამაშოდ
+Play a game	თამაშის თამაში
+Watch a game	თამაშზე დაკვირვება
+Stop a game	თამაშის შეჩერება
+Play the original and the rebuild	ორიგინალისა და ახალი ვერსიის თამაში
+Look at a picture or video	სურათის ან ვიდეოს ნახვა
+Pause a game	თამაშის დაპაუზება
+Play to compare	თამაში შესადარებლად
+Games: each check also plays the original and the build the same way and shows them side by side. It takes over the screen and keyboard while it plays.	თამაშები: ყოველი შემოწმება ორიგინალსაც და აწყობილ ვერსიასაც ერთნაირად თამაშობს და გვერდიგვერდ აჩვენებს. თამაშისას ეკრანსა და კლავიატურას იკავებს.
+Play both	ორივეს თამაში
+Tools always offered	ყოველთვის შეთავაზებული ხელსაწყოები
+A tool's id	ხელსაწყოს ID
+Change the tools always offered	ყოველთვის შეთავაზებული ხელსაწყოების შეცვლა
+Tools always offered in a project	პროექტში ყოველთვის შეთავაზებული ხელსაწყოები
+Define a struct	სტრუქტურის განსაზღვრა
+Name a local	ლოკალური ცვლადის დასახელება
+Set the type at an address	ტიპის მითითება მისამართზე
+Run a routine on an emulated CPU	რუტინის გაშვება ემულირებულ პროცესორზე
+Run .NET methods with chosen inputs	.NET მეთოდების გაშვება არჩეული შესავლებით
+High accuracy	მაღალი სიზუსტე
+Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep და აწყობა, რომელიც ამტკიცებს დამთხვევას: ჯერ არკვევს ორიგინალის სახელებს, ინტერფეისებსა და მნიშვნელოვან რუტინებს, შემდეგ ამოწმებს საკუთარ რუტინებს ორიგინალის შემთხვევებით და ზუსტად ადარებს ინტერფეისებს.

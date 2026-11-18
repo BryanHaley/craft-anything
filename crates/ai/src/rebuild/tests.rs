@@ -426,11 +426,23 @@ fn the_assets_note_reads_prices_from_the_asset_table() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     // The default picture model is Nano Banana Pro ($0.15 a picture).
-    let before = "Realistic assets: you can make them with fal.ai. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description (about $0.65 each); set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture (about $0.15) for textures, skies, backgrounds and menu art. This project's asset budget is $5.00 ($0.00 used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it (e.g. assets/generated/). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with fal.ai.";
+    let before = "Realistic assets: you can make them with fal.ai. assets_model_generate makes a textured, game-ready low-poly 3D model (GLB) of one object from a description (about $0.65 each); set faces to the fewest that still look right (about 500-1500 for small props, 2000-5000 for weapons and vehicles, 6000-15000 for main characters) so the game stays fast; assets_image_generate makes a picture (about $0.15) for textures, skies, backgrounds and menu art; assets_image_edit (free, needs ImageMagick) then resizes, crops, trims, pads or cuts out a plain background (remove_background), so for icons and sprites ask for one solid background colour unlike the subject (such as pure green) and remove it. This project's asset budget is $5.00 ($0.00 used), so spend it on what the player sees most (the main characters, weapons, vehicles and the level's key props) and use simple shapes for the rest. Save each one inside app/ where the engine loads it (e.g. assets/generated/). Every asset is an original design in the original's style: describe what it is, its shape, materials and colours, never a recognisable character, logo or brand artwork. List each generated file in app/CREDITS.md as made with fal.ai.";
     assert_eq!(assets_note(&ws, None), before);
-    assert_eq!(assets_note(&ws, Some("no-such-model")), before, "an unknown model quotes the default's prices");
-    let schnell = assets_note(&ws, Some("flux-schnell"));
+    let table = craft_anything_engines::assets::Catalogue::built_in();
+    let schnell = assets_note(&ws, Some(table.image_model(Some("flux-schnell")).unwrap()));
     assert!(schnell.contains("(about $0.50 each)") && schnell.contains("a picture (under $0.01)"), "{schnell}");
+    // The person's own image API: its price, and its name where the pictures are credited.
+    let mine = craft_anything_engine::settings::ImageApi {
+        id: "mine".into(),
+        name: "My images".into(),
+        base_url: "http://localhost:8080/v1".into(),
+        usd_per_image: 0.04,
+        ..Default::default()
+    }
+    .to_model();
+    let own = assets_note(&ws, Some(&mine));
+    assert!(own.contains("pictures with My images and 3D models with fal.ai") && own.contains("a picture (about $0.04)"), "{own}");
+    assert!(own.contains("as made with My images (pictures) or fal.ai (3D models)."), "{own}");
 }
 
 #[test]
@@ -452,6 +464,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -649,6 +662,7 @@ fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
     assert_eq!(said_to_look(super::kinds::screenshot::SCREENSHOT_CONTRACT), None, "a check's note may reach a blind builder");
     // The API loop's own note says it once; agent apps aren't told.
     assert!(!API_BUILDER.contains("can't look at pictures") && BLIND_BUILDER.contains("can't look at pictures"));
+    assert!(SIGHTED_BUILDER.contains("build_file_read") && !SIGHTED_BUILDER.contains("can't"), "a builder whose model can see is told how to look");
 }
 
 mod typed_retries {
@@ -1360,6 +1374,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1478,6 +1493,7 @@ fn the_mechanics_sheet_is_required_and_held_against_the_code() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1527,6 +1543,39 @@ fn the_mechanics_sheet_is_required_and_held_against_the_code() {
     assert!(unused.note.contains("mark it \"estimated\""), "{}", unused.note);
     let failed: Vec<&str> = unused.failed_claims().map(|c| c.title.as_str()).collect();
     assert_eq!(failed, ["grunt speed (290) is used in the code", "guard health (270) is used in the code"]);
+}
+
+/// A SCZ build passed its checks with numbers measured from screenshots. In Deep mode on a
+/// program, a number from the original says where in its code or files it is, or is an estimate.
+#[test]
+fn a_deep_programs_numbers_come_from_its_code_not_its_pictures() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("game.gd"), "const SIGHT := 200.0\nconst GRAB := 5.0\n").unwrap();
+    let sheet = |sight_source: &str| {
+        std::fs::write(
+            ws.mechanics_path(),
+            format!(
+                r#"{{"version": 1, "values": [
+                    {{"name": "zombie sight", "value": 200, "source": "{sight_source}"}},
+                    {{"name": "grab reach", "value": 5, "source": "FUN_00482490, 0x4848f0"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    sheet("measured from reference/street.png");
+    let deep = check_worker(&ws, true);
+    let measured = deep.run_checks(&ws, &SheetKind, 1).unwrap().remove(0);
+    assert!(!measured.passed, "{}", measured.note);
+    assert!(measured.note.contains("1 numbers don't say where in the original they are") && measured.note.contains("zombie sight"), "{}", measured.note);
+    // Clean room never reads the code, so it isn't asked for an address.
+    let clean = check_worker(&ws, false);
+    assert!(clean.run_checks(&ws, &SheetKind, 2).unwrap().remove(0).passed);
+    sheet("FUN_00482490 (400 in the original's units, halved)");
+    let read = deep.run_checks(&ws, &SheetKind, 3).unwrap().remove(0);
+    assert!(read.passed, "{}", read.note);
 }
 
 #[test]
@@ -2626,6 +2675,7 @@ fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         reset_progress_after_notes: false,
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
     }
 }
 
@@ -2828,7 +2878,7 @@ fn apps_keep_the_sheet_only_when_deep_mode_decompiles_a_program() {
     let d = tempfile::tempdir().unwrap();
     let prog = Workspace::create(d.path(), "Tool", "Rebuild this app", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
     let ids = AppKind.checks(&prog).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics"]);
+    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "accuracy"]);
     assert!(brief(&prog, "app", true, false, None, false, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
     assert!(!brief(&prog, "app", false, false, None, false, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
 
@@ -2847,7 +2897,11 @@ fn games_are_asked_for_the_sheet_checks_read() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
     let ids = |ws: &Workspace| GameKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids(&ws), ["build", "app-screenshot", "game-self-test", "mechanics", "credits"]);
+    assert_eq!(
+        ids(&ws),
+        ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "accuracy", "play"],
+        "play runs only when the person turned it on"
+    );
     let b = brief(&ws, "game", false, false, None, false, None);
     assert!(b.contains("app/mechanics.json") && b.contains(kinds::mechanics::MECHANICS_CONTRACT), "{b}");
     let web = Workspace::create(d.path(), "Web game", "A game of this site", TargetRef::Website { url: "https://example.com".into() }).unwrap();
@@ -3044,6 +3098,14 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     ws.set_person(|m| m.generate_assets = false).unwrap();
     assert!(game.follow_up_sections(&cx(&ws, true))[0].contains("now off"));
     assert!(kind("website").follow_up_sections(&cx(&ws, true)).is_empty());
+    // A game of a program on this computer is told how to play both and look at recordings.
+    let d2 = tempfile::tempdir().unwrap();
+    let exe = d2.path().join("Game.exe");
+    std::fs::write(&exe, b"MZ").unwrap();
+    let local = Workspace::create(d.path(), "Copy", "Copy this game", TargetRef::Local { path: exe.clone() }).unwrap();
+    let notes = game.follow_up_sections(&cx(&local, false)).join(" ");
+    assert!(notes.contains("runtime_games_compare") && notes.contains("core_media_view") && notes.contains("{build: true}"), "{notes}");
+    assert!(notes.contains(&format!("{:?}", exe.display().to_string())), "the original's program, quoted: {notes}");
 }
 
 #[test]
@@ -3186,6 +3248,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3229,6 +3292,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -3268,6 +3332,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -3287,13 +3352,16 @@ fn a_stopped_build_answers_the_check_it_took() {
 /// its turn.
 struct Decompiles {
     events: Vec<AgentEvent>,
+    /// The evidence its decompile answers with.
+    evidence: Option<String>,
 }
 
 impl Conversation for Decompiles {
     fn send(&mut self, _text: &str) {
         let tool = format!("mcp__craft-anything__{}", craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL);
         self.events = vec![
-            AgentEvent::ToolStarted { call_id: "1".into(), tool, input: json!({"function": "entry"}) },
+            AgentEvent::ToolStarted { call_id: "1".into(), tool: tool.clone(), input: json!({"function": "entry"}) },
+            AgentEvent::ToolFinished { call_id: "1".into(), tool, ok: true, summary: "Pseudo-C".into(), evidence_id: self.evidence.clone() },
             AgentEvent::TextDelta { text: "Read it.".into() },
             AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false },
         ];
@@ -3329,16 +3397,72 @@ fn decompiling_once_is_remembered_by_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
     };
-    let mut builder = Decompiles { events: Vec::new() };
+    let mut builder = Decompiles { events: Vec::new(), evidence: None };
     w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
     assert!(ws.manifest.decompiled, "the decompile is seen by its MCP name");
     ws.save().unwrap();
     assert!(Workspace::open(&ws.root).unwrap().manifest.decompiled, "a later run reads it from craft.json");
+}
+
+/// A broken Ghidra project left a week of SCZ builds reading the built-in decompiler's output
+/// while each read counted as decompiling. With Ghidra installed, a read that fell back doesn't
+/// count, and the feed says why, once.
+#[test]
+fn a_fallback_read_with_ghidra_installed_does_not_count_and_is_said() {
+    use craft_anything_evidence::{Environment, EvidenceBuilder, Limitation, Subject};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    let launcher = d.path().join("analyzeHeadless");
+    std::fs::write(&launcher, "stand-in").unwrap();
+    let mut session = craft_anything_engine::testing::session();
+    session.settings.engines.ghidra.install_dir = Some(launcher);
+    let fallback = EvidenceBuilder::new("native_function_pseudocode", Subject::default(), Environment::builtin(false))
+        .result(json!({"engine": "clean-room lifter"}))
+        .limitation(Limitation::new("deep_engine_unavailable", "Ghidra stopped before the bridge started. So this came from the built-in decompiler."))
+        .build()
+        .unwrap();
+    let id = fallback.id.clone();
+    session.record(fallback).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut w = Worker {
+        wake: Default::default(),
+        engine: Arc::new(Engine::new(session)),
+        tx,
+        stop: CancelToken::default(),
+        preview: Arc::default(),
+        seen: HashSet::new(),
+        inbox: Inbox::new(ws.inbox_dir()),
+        editor: None,
+        notes: Arc::default(),
+        feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
+        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
+        kept_checks: Mutex::default(),
+        judge: None,
+        assets: false,
+        usage: None,
+        self_check: None,
+        reset_progress_after_notes: false,
+    };
+    for _ in 0..2 {
+        let mut builder = Decompiles { events: Vec::new(), evidence: Some(id.clone()) };
+        w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    }
+    assert!(!ws.manifest.decompiled, "a fallback read isn't decompiling");
+    let notes: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            RunEvent::Agent(AgentEvent::Status { text }) if text.starts_with("Deep mode isn't decompiling with Ghidra") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "said once: {notes:?}");
+    assert!(notes[0].contains("Ghidra stopped before the bridge started"), "{}", notes[0]);
 }
 
 /// A later request's run, reading the project from disk, reminds only a builder that never
@@ -3541,6 +3665,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3900,6 +4025,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3956,6 +4082,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4023,6 +4150,7 @@ fn the_builders_conversation_travels_with_the_project() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4101,6 +4229,7 @@ fn a_build_says_when_it_waits_for_an_analysis_started_earlier() {
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
+        judge: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4163,6 +4292,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
+            judge: None,
             assets: false,
             usage: None,
             self_check: None,
@@ -4180,4 +4310,299 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             assert!(opened.is_empty(), "Clean room opens nothing");
         }
     }
+}
+
+/// A build answers its API builder's consent requests itself: the Build tools always, playing and
+/// picturing programs (the Runtime tools) only with runtime study or the play check on, and
+/// nothing else. A refusal doesn't claim the person said no.
+#[test]
+fn a_build_lets_its_builder_play_games_only_when_the_person_turned_it_on() {
+    use craft_anything_engine::Toolset;
+    assert!(super::build_consent(Some(Toolset::Build), false));
+    assert!(super::build_consent(Some(Toolset::Runtime), true), "play check or runtime study on");
+    assert!(!super::build_consent(Some(Toolset::Runtime), false), "both off");
+    assert!(!super::build_consent(Some(Toolset::Native), true), "other tools that run code stay refused");
+    assert!(!super::build_consent(None, true));
+    let engine = craft_anything_engine::Engine::new(craft_anything_engine::testing::session());
+    for id in ["runtime_game_start", "runtime_game_pause", "runtime_games_compare"] {
+        assert_eq!(engine.registry().get(id).map(|s| s.toolset), Some(Toolset::Runtime), "{id} is a Runtime tool");
+    }
+}
+
+/// A game recorded as Unity whose app/ became a Godot project is checked as Godot (it kept building
+/// with Unity, which failed on licensing and imported Unity packages into a Godot game).
+#[test]
+fn a_game_that_changed_engine_is_recorded_as_its_new_engine() {
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path();
+    assert!(super::switched_engine("Unity", app).is_none(), "an empty folder says nothing");
+    std::fs::write(app.join("project.godot"), "config_version=5\n").unwrap();
+    assert_eq!(super::switched_engine("Unity", app).map(|s| s.name.as_str()), Some("Godot"));
+    assert!(super::switched_engine("Godot", app).is_none(), "already recorded");
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("package.json"), "{}").unwrap();
+    assert!(super::switched_engine("Unity", web.path()).is_none(), "only another engine's project changes an engine game");
+}
+
+/// Opus took over a SCZ build from a local model and built on its wrong premises for days. A
+/// model taking over a build that has checks is first asked to check what the build assumes.
+#[test]
+fn a_model_taking_over_a_build_checks_its_premises_first() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::None).unwrap();
+    assert_eq!(taken_over_from(&ws.manifest, "claude-opus-5-5"), None, "nobody built it yet");
+    ws.manifest.built_with_model = Some("qwen3.8-flash-next".into());
+    assert_eq!(taken_over_from(&ws.manifest, "claude-opus-5-5"), None, "nothing was checked: nothing built to inherit");
+    ws.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 1, true, "Built."));
+    assert_eq!(taken_over_from(&ws.manifest, "claude-opus-5-5").as_deref(), Some("qwen3.8-flash-next"));
+    assert_eq!(taken_over_from(&ws.manifest, " qwen3.8-flash-next "), None, "the same model carries on");
+    let deep = premises_check("qwen3.8-flash-next", true);
+    assert!(deep.contains("qwen3.8-flash-next") && deep.contains("native_function_pseudocode") && deep.contains("core_finding_record"), "{deep}");
+    let clean = premises_check("qwen3.8-flash-next", false);
+    assert!(!clean.contains("native_function_pseudocode") && clean.contains("capture/"), "Clean room never looks inside: {clean}");
+    // Saved and read back.
+    ws.save().unwrap();
+    assert_eq!(Workspace::open(&ws.root).unwrap().manifest.built_with_model.as_deref(), Some("qwen3.8-flash-next"));
+}
+
+/// Opus rebuilt SCZ at `medium` (its backend's setting) for 23 hours. Unset means `high`; a level
+/// set lower is kept, and a Deep build says so.
+#[test]
+fn a_deep_build_says_when_its_builder_thinks_below_high() {
+    let entry = |effort: Option<crate::model::Effort>| crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::Anthropic,
+            model: "claude-opus-5-5".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: crate::config::BackendOptions { effort, ..Default::default() },
+    };
+    let note = deep_effort_note(&entry(Some(crate::model::Effort::Medium)), true).unwrap();
+    assert!(note.contains("medium effort") && note.contains("effort = \"high\" for Claude"), "{note}");
+    assert_eq!(deep_effort_note(&entry(Some(crate::model::Effort::Medium)), false), None, "Clean room isn't reading code");
+    assert_eq!(deep_effort_note(&entry(None), true), None, "unset is high");
+    assert_eq!(deep_effort_note(&entry(Some(crate::model::Effort::Max)), true), None);
+    assert_eq!(crate::prompt::choose_effort(None), crate::model::Effort::High);
+}
+
+#[test]
+fn a_build_on_the_claude_api_says_when_claude_code_is_installed() {
+    let entry = |kind: crate::BackendKind, model: &str| crate::BackendEntry {
+        config: crate::BackendConfig { name: "Claude".into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true },
+        options: crate::config::BackendOptions::default(),
+    };
+    let api = entry(crate::BackendKind::Anthropic, "claude-opus-5-5");
+    let note = claude_code_note(&api, true).unwrap();
+    assert!(note.contains("Claude builds through the Claude API") && note.contains("Claude Code is installed"), "{note}");
+    assert_eq!(claude_code_note(&api, false), None, "not installed: nothing to suggest");
+    assert_eq!(claude_code_note(&entry(crate::BackendKind::AgentCli, "claude-code"), true), None, "already Claude Code");
+    assert_eq!(claude_code_note(&entry(crate::BackendKind::OpenaiCompatible, "qwen"), true), None);
+}
+
+/// Only the accuracy check, so a test needn't build anything first.
+struct AccuracyKind;
+
+impl TargetKind for AccuracyKind {
+    fn id(&self) -> &'static str {
+        "accuracy"
+    }
+    fn words(&self) -> KindWords {
+        KindWords { button: "Play", icon: "play", ready: "Ready", change_hint: "Ask for a change" }
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        None
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Rust"
+    }
+    fn goal(&self) -> &'static str {
+        "a game"
+    }
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(kinds::accuracy::AccuracyCheck)]
+    }
+}
+
+/// High accuracy mode: the three phases' files must be there and readable before the build is
+/// tested against them, and the check says what's missing. Off, or in Clean room, it doesn't run.
+#[test]
+fn high_accuracy_mode_wants_its_three_phases_and_a_program_to_test() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    let off = check_worker(&ws, true);
+    assert!(off.run_checks(&ws, &AccuracyKind, 1).unwrap().is_empty(), "off: no accuracy check");
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let none = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    assert!(!none.passed, "{}", none.note);
+    assert!(
+        none.note.contains("symbols.md") && none.note.contains("Interface analysis: there's no") && none.note.contains("Routine analysis: there's no"),
+        "{}",
+        none.note
+    );
+    let dir = ws.app_dir().join("accuracy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("symbols.md"), "- FUN_00482490: update_people (confirmed)\n").unwrap();
+    std::fs::write(
+        dir.join("interfaces.json"),
+        r#"{"interfaces": [{"name": "save header", "size": 16, "fields": [{"name": "magic", "offset": 0, "size": 4, "type": "char[4]"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("routines.json"),
+        r#"{"routines": [{"name": "grab damage", "address": "0x487432", "cases": [{"input": {"rnd": 0.5}, "output": 15, "how": "guessed"}]}]}"#,
+    )
+    .unwrap();
+    let files = w.run_checks(&ws, &AccuracyKind, 2).unwrap().remove(0);
+    assert!(!files.passed);
+    assert!(files.note.contains("how: ran, emulated or read") && files.note.contains("no built program"), "{}", files.note);
+    // Clean room never reads the original, so it never runs in high accuracy mode either.
+    let clean = check_worker(&ws, false);
+    clean.engine.session().settings.accurate_mode = true;
+    clean.engine.session().deep_for_run = Some(false);
+    assert!(clean.run_checks(&ws, &AccuracyKind, 3).unwrap().is_empty());
+    assert!(!clean.engine.session().accurate() && w.engine.session().accurate());
+}
+
+/// The rebuild a high accuracy check runs against: a real program, compiled here with rustc, whose
+/// `--interfaces` writes its layouts and `--routine-tests` runs every case in app/accuracy/routines.json
+/// through its own `damage` routine. `buggy` makes the routine round where the original truncates.
+fn accuracy_rebuild(ws: &Workspace, buggy: bool) {
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("target/release")).unwrap();
+    std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"game\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let routine = if buggy { "10 + (rnd * 10.0).round() as i64" } else { "10 + (rnd * 10.0) as i64" };
+    let source = r##"use std::{env, fs};
+fn damage(rnd: f64) -> i64 { ROUTINE }
+fn num(s: &str) -> f64 {
+    s.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next().unwrap_or("").parse().unwrap_or(f64::NAN)
+}
+fn main() {
+    let a: Vec<String> = env::args().collect();
+    match (a.get(1).map(String::as_str), a.get(2)) {
+        (Some("--interfaces"), Some(f)) => fs::write(f, r#"{"version": 1, "interfaces": [{"name": "save header", "size": 16, "fields": [{"name": "magic", "offset": 0, "size": 4, "type": "char[4]"}]}]}"#).unwrap(),
+        (Some("--routine-tests"), Some(f)) => {
+            let text = fs::read_to_string("accuracy/routines.json").unwrap();
+            let mut results = Vec::new();
+            for (i, case) in text.split("\"rnd\":").skip(1).enumerate() {
+                let got = damage(num(case));
+                let want = num(case.split("\"output\":").nth(1).unwrap_or(""));
+                results.push(format!(r#"{{"routine": "grab damage", "case": {i}, "passed": {}, "detail": "gave {got}"}}"#, got as f64 == want));
+            }
+            fs::write(f, format!(r#"{{"version": 1, "results": [{}]}}"#, results.join(", "))).unwrap();
+        }
+        _ => {}
+    }
+}
+"##
+    .replace("ROUTINE", routine);
+    std::fs::write(app.join("src/main.rs"), source).unwrap();
+    let exe = app.join("target/release").join(format!("game{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let out = craft_anything_platform::process::Process::new(rustc)
+        .arg("-O")
+        .arg("-o")
+        .arg(&exe)
+        .arg(app.join("src/main.rs"))
+        .timeout(std::time::Duration::from_secs(120))
+        .run()
+        .unwrap();
+    assert!(out.success, "{}", out.stderr_text());
+}
+
+/// The accuracy files of a SCZ-like original: names, the save header's layout and the routines.
+fn accuracy_files(ws: &Workspace, routines: &str) {
+    let dir = ws.app_dir().join("accuracy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("symbols.md"), "- FUN_00482490: update_people (confirmed)\n").unwrap();
+    std::fs::write(
+        dir.join("interfaces.json"),
+        r#"{"version": 1, "interfaces": [{"name": "save header", "size": 16, "fields": [{"name": "magic", "offset": 0, "size": 4, "type": "char[4]"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("routines.json"), routines).unwrap();
+}
+
+/// A grab takes 10 + Rnd × 10, truncated (SCZ's FUN_00482490).
+const GRAB_DAMAGE: &str = r#"{"version": 1, "routines": [{"name": "grab damage", "address": "0x487432", "cases": [
+    {"input": {"rnd": 0.0}, "output": 10, "how": "emulated"},
+    {"input": {"rnd": 0.55}, "output": 15, "how": "emulated"},
+    {"input": {"rnd": 0.99}, "output": 19, "how": "ran"}]}]}"#;
+
+/// A whole high accuracy check against a real built program: its interfaces match, every case of
+/// the original's routine passes through the program's own --routine-tests, and a routine that
+/// rounds where the original truncates fails on exactly the cases it gets wrong.
+#[test]
+fn high_accuracy_mode_passes_a_matching_build_and_names_the_cases_a_wrong_one_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    accuracy_files(&ws, GRAB_DAMAGE);
+    accuracy_rebuild(&ws, false);
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let good = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    assert!(good.passed, "{} {:?}", good.note, good.claims);
+    assert!(good.note.contains("all 3 cases of 1 routines"), "{}", good.note);
+    assert_eq!(good.claims.iter().filter(|c| c.passed).count(), 4, "one interface and three cases: {:?}", good.claims);
+    accuracy_rebuild(&ws, true);
+    let bad = w.run_checks(&ws, &AccuracyKind, 2).unwrap().remove(0);
+    assert!(!bad.passed);
+    assert!(bad.note.contains("2 routine cases don't give the original's output"), "{}", bad.note);
+    let failed: Vec<&str> = bad.claims.iter().filter(|c| !c.passed).map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        failed,
+        ["grab damage case 2 gives the original's output", "grab damage case 3 gives the original's output"],
+        "rounding gives 16 and 20; the original truncates to 15 and 19"
+    );
+}
+
+/// The .NET route, end to end: a C# rebuild compiled with the SDK, its routines named by method,
+/// and the check calling each case on them by reflection (no --routine-tests). Needs the .NET SDK.
+#[test]
+#[ignore = "needs the .NET SDK; builds a C# library and the method runner"]
+fn high_accuracy_mode_calls_a_dotnet_rebuilds_methods_with_the_originals_cases() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    // The program answers --interfaces; its (wrong) --routine-tests isn't used, as every routine is named by method.
+    accuracy_rebuild(&ws, true);
+    let lib = ws.app_dir().join("Rules");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(
+        lib.join("Rules.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>",
+    )
+    .unwrap();
+    std::fs::write(
+        lib.join("Rules.cs"),
+        "namespace Game { public class Zombie { public int hp; public static int GrabDamage(float rnd) => 10 + (int)(rnd * 10f);\n\
+         public int Hit(int amount) { hp -= amount / 4; return hp; } } }",
+    )
+    .unwrap();
+    let out = craft_anything_platform::process::Process::new("dotnet")
+        .args(["build", "-c", "Release", "-o", "out", "--nologo"])
+        .cwd(&lib)
+        .timeout(std::time::Duration::from_secs(600))
+        .run()
+        .unwrap();
+    assert!(out.success, "{}", out.stdout_text());
+    accuracy_files(
+        &ws,
+        r#"{"version": 1, "build_assembly": "Rules/out/Rules.dll", "routines": [
+            {"name": "grab damage", "address": "0x487432", "method": {"type": "Game.Zombie", "method": "GrabDamage"}, "cases": [
+                {"input": [0.0], "output": 10, "how": "emulated"}, {"input": [0.99], "output": 19, "how": "emulated"}]},
+            {"name": "other damage", "address": "0x4a2be0", "method": {"type": "Game.Zombie", "method": "Hit"}, "cases": [
+                {"input": {"args": [40], "fields": {"hp": 100}}, "output": 90, "how": "ran"},
+                {"input": {"args": [8], "fields": {"hp": 100}}, "output": 99, "how": "ran"}]}]}"#,
+    );
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    let failed: Vec<(&str, &str)> = r.claims.iter().filter(|c| !c.passed).map(|c| (c.title.as_str(), c.detail.as_str())).collect();
+    assert_eq!(failed, [("other damage case 2 gives the original's output", "gave 98, the original 99")], "{}", r.note);
+    assert_eq!(r.claims.len(), 5, "{:?}", r.claims);
+    assert!(r.note.contains("1 routine cases called on the build's .NET methods"), "{}", r.note);
 }

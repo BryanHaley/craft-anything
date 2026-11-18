@@ -26,6 +26,8 @@
 //! # level unless set).
 //! compact_effort = "low"
 //! pick_effort = "low"
+//! # The model can look at pictures (API backends): builders are sent the ones they open.
+//! vision = true
 //!
 //! [ai.roles]
 //! lead = "Claude"
@@ -114,6 +116,12 @@ pub struct BackendOptions {
     /// Copilot's models take 128). Zero counts as unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_limit: Option<u32>,
+    /// With `pick_tools`, the most tokens the picked tools' descriptions and input schemas may take
+    /// (estimated as characters / 4), as well as at most `tool_limit` tools: for a model whose
+    /// context is small rather than its tool count. The always-offered tools are counted but never
+    /// left out. Zero counts as unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_budget_tokens: Option<u32>,
     /// API backends: when the conversation outgrows `context_tokens` (or the window its server
     /// reported), separate requests read its oldest part in chunks and replace it with notes that
     /// keep every path and id, until it fits in a quarter of that limit (see [`crate::compact`]).
@@ -136,6 +144,11 @@ pub struct BackendOptions {
     /// backend's own level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pick_effort: Option<Effort>,
+    /// API backends: the model can look at pictures. A builder is told so, and `build_file_read`
+    /// on a PNG, JPEG, GIF or WebP file sends it the picture itself. Unset: on for Claude, off for
+    /// the rest (a model that can't see would refuse the request); see [`BackendEntry::sees_pictures`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
     /// Agent CLIs: the program to run instead of the default for `model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -252,6 +265,13 @@ pub struct BackendEntry {
 }
 
 impl BackendEntry {
+    /// The model can look at pictures: as set (`vision`), else yes for Claude, whose current models
+    /// all can. An OpenAI-compatible server is left off unless set (a model that can't see would
+    /// refuse the request).
+    pub fn sees_pictures(&self) -> bool {
+        self.options.vision.unwrap_or(self.config.kind == BackendKind::Anthropic)
+    }
+
     /// Older configurations can put OpenCode's variant directly in its model reference.
     fn thinking_from_model(&mut self) {
         if self.config.kind != BackendKind::AgentCli || self.config.model != "opencode" {
@@ -457,6 +477,18 @@ mod tests {
     }
 
     #[test]
+    fn claude_sees_pictures_unless_told_otherwise() {
+        let mut a = entry("Claude", BackendKind::Anthropic);
+        assert!(a.sees_pictures(), "Claude models take pictures, so no vision setting means yes");
+        a.options.vision = Some(false);
+        assert!(!a.sees_pictures());
+        let mut o = entry("Local", BackendKind::OpenaiCompatible);
+        assert!(!o.sees_pictures(), "an unknown server's model is asked first");
+        o.options.vision = Some(true);
+        assert!(o.sees_pictures());
+    }
+
+    #[test]
     fn round_trip_through_settings_toml() {
         let mut c = AiConfig::default();
         let mut a = entry("Claude", BackendKind::Anthropic);
@@ -471,6 +503,7 @@ mod tests {
         a.options.compact_keep = Some(0);
         a.options.compact_effort = Some(Effort::Low);
         a.options.pick_effort = Some(Effort::Minimal);
+        a.options.vision = Some(true);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
         c.roles.insert("reviewer".into(), "Local".into());
@@ -487,6 +520,7 @@ mod tests {
         assert!(text.contains("requests_per_minute = 60"), "{text}");
         assert!(text.contains("pick_tools = true") && text.contains("tool_limit = 100"), "{text}");
         assert!(text.contains("auto_compact = true") && text.contains("compact_chunk_tokens = 8000") && text.contains("compact_keep = 0"), "{text}");
+        assert!(text.contains("vision = true"), "{text}");
         assert!(text.contains("compact_effort = \"low\"") && text.contains("pick_effort = \"minimal\""), "{text}");
     }
 

@@ -462,9 +462,21 @@ fn spawn_error_kind(name: &str, program: &OsStr, e: std::io::Error, kind: std::i
             .with_details(serde_json::json!({"program": program.to_string_lossy(), "reason": "not_found"})),
         std::io::ErrorKind::PermissionDenied => ToolError::new(ErrorCode::NoPermission, format!("{name} could not be started: permission denied."))
             .with_remediation("Check that the file is executable and that you're allowed to run it."),
-        _ => ToolError::new(ErrorCode::ProgramFailed, format!("{name} could not be started: {e}")),
+        // Windows: the program (or its compatibility settings) asks for administrator rights.
+        _ if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) => {
+            ToolError::new(ErrorCode::NoPermission, format!("{name} asks to run as administrator, so it couldn't be started from here."))
+                .with_remediation("Start it yourself, or turn off Run this program as an administrator in its Properties → Compatibility.")
+                .with_details(serde_json::json!({"program": program.to_string_lossy(), "reason": NEEDS_ELEVATION, "os_error": ERROR_ELEVATION_REQUIRED}))
+        }
+        _ => ToolError::new(ErrorCode::ProgramFailed, format!("{name} could not be started: {e}"))
+            .with_details(serde_json::json!({"program": program.to_string_lossy(), "os_error": e.raw_os_error()})),
     }
 }
+
+/// Windows' "The requested operation requires elevation".
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
+/// `details.reason` of a start refused because the program asks for administrator rights.
+pub const NEEDS_ELEVATION: &str = "needs_elevation";
 
 fn tail(bytes: &[u8], n: usize) -> String {
     let start = bytes.len().saturating_sub(n);

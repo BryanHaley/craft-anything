@@ -3,10 +3,12 @@
 //! [`Check`]s that judge a build. A [`KindRegistry`] holds them; add a kind by implementing the
 //! trait and calling [`KindRegistry::register`].
 
+pub mod accuracy;
 mod app;
 mod game;
 pub mod mechanics;
 pub mod own;
+pub mod play;
 pub mod plugin_check;
 pub mod runs;
 pub mod screenshot;
@@ -77,8 +79,8 @@ pub struct BriefCx<'a> {
     /// An asset provider's key is set up; assets are offered only if the project also allows them
     /// (`Manifest::generate_assets`).
     pub assets: bool,
-    /// The picture model chosen in Settings (an asset-table id); `None` = the table's default.
-    pub image_model: Option<&'a str>,
+    /// The picture model chosen in Settings (the table's or one of the person's image APIs); `None` = the table's default.
+    pub image_model: Option<&'a craft_anything_engines::assets::ImageModel>,
     /// The builder can look at pictures (an agent app opens them with its Read tool). One that
     /// can't (the API loop) is never sent to open a screenshot; it's told what to use instead.
     pub sees_pictures: bool,
@@ -245,6 +247,35 @@ impl CheckCx<'_> {
     /// Deep mode is on (Ghidra enabled): the builder had to decompile a program target.
     pub fn deep(&self) -> bool {
         !self.worker.engine.session().clean_room()
+    }
+
+    /// High accuracy mode ([`craft_anything_engine::session::Session::accurate`]).
+    pub fn accurate(&self) -> bool {
+        self.worker.engine.session().accurate()
+    }
+
+    /// Ask the builder's own model to judge the play check's pictures (one turn, no tools), and add
+    /// its tokens and cost to the project's usage. None when there's no judge: the builder is a
+    /// coding agent (which opens the pictures itself) or its model can't see pictures.
+    pub fn judge(&self, blocks: Vec<crate::model::Block>) -> Option<Result<String, ToolError>> {
+        let judge = self.worker.judge.as_ref()?;
+        let mut judge = judge.lock().unwrap_or_else(PoisonError::into_inner);
+        let stop = crate::model::Stop::for_tool(self.worker.stop.clone());
+        let asked = within_limit(self.until, Instant::now()).and_then(|()| judge.ask(blocks, &stop));
+        Some(asked.map(|(text, usage, cost)| {
+            if let Some(clock) = &self.worker.usage {
+                let saved = ProjectUsage::update(&clock.root, |u| u.add_turn(usage.input_tokens, usage.output_tokens, cost, false));
+                if let Err(e) = saved {
+                    log::warn!("Couldn't save the project's usage: {}", e.message);
+                }
+            }
+            text
+        }))
+    }
+
+    /// Where engines and helpers are kept (the .NET method runner is built there).
+    pub fn store_dir(&self) -> PathBuf {
+        self.worker.engine.session().settings.engine_store_dir()
     }
 
     /// The Godot installed on this computer, which opens a Godot project.

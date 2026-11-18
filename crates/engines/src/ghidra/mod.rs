@@ -78,6 +78,14 @@ pub trait DeepDecompiler: Send + Sync {
     fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError>;
     /// List the functions the engine found.
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError>;
+    /// Tell the engine's own analysis what has been worked out, so what uses it decompiles with it:
+    /// `symbols` is `{"names": [{address, name}], "structs": [{name, size, fields: [{name, offset,
+    /// type, count}]}], "types": [{address, type}], "locals": [{function, from, to}]}`, addresses in
+    /// the engine's own space. Returns how many of each took and why any didn't. Kept in memory for
+    /// this session (the saved analysis is opened read-only), so it's sent again on each start.
+    fn apply_symbols(&self, _symbols: &Value) -> Result<Value, GhidraError> {
+        Err(GhidraError::Protocol("this engine can't be told names and types".into()))
+    }
 }
 
 /// Moves addresses between our built-in engine's view of a program and the Deep engine's, which
@@ -741,6 +749,10 @@ pub fn analyse(
 impl Session {
     /// Launch Ghidra on `target_bytes` and connect: analyse it first if no one has (see
     /// [`analyse`]), then open the saved analysis with our bridge. Never hangs past its deadlines.
+    ///
+    /// A saved analysis that won't open (a damaged project: an empty `.gpr`, "Unsupported file
+    /// system schema") is analysed again once, in this same call. Without that, the failure was
+    /// remembered for the session and every decompile fell back to the built-in engine for a week.
     pub fn start(
         cfg: &Config,
         target_bytes: &[u8],
@@ -748,6 +760,29 @@ impl Session {
         settings_hash: &str,
         cancel: &Cancel<'_>,
         progress: &Progress<'_>,
+    ) -> Result<Session, GhidraError> {
+        let was_saved = is_analysed(&project_cache_dir(&ghidra_root(&cfg.store_dir)?, target_sha256, settings_hash));
+        let mut wont_open = false;
+        match Self::start_once(cfg, target_bytes, target_sha256, settings_hash, cancel, progress, &mut wont_open) {
+            Err(e) if was_saved && wont_open => {
+                log::warn!("Ghidra couldn't open its saved analysis ({e}); analysing the program again");
+                progress(0.02, "Ghidra's saved analysis wouldn't open, so the program is analysed again");
+                Self::start_once(cfg, target_bytes, target_sha256, settings_hash, cancel, progress, &mut wont_open)
+            }
+            other => other,
+        }
+    }
+
+    /// One start. `wont_open` is set when Ghidra ended before its bridge started, which is a saved
+    /// analysis that didn't open (its marker is removed, so the next start analyses again).
+    fn start_once(
+        cfg: &Config,
+        target_bytes: &[u8],
+        target_sha256: &str,
+        settings_hash: &str,
+        cancel: &Cancel<'_>,
+        progress: &Progress<'_>,
+        wont_open: &mut bool,
     ) -> Result<Session, GhidraError> {
         let run_id = random_token();
         let token = random_token();
@@ -801,6 +836,7 @@ impl Session {
                 // The saved analysis didn't open (moved, damaged): analyse again next time.
                 let _ = std::fs::remove_file(project_dir.join(ANALYSED_MARKER));
                 let kept = keep_log(&[&log, &script_log], &project_dir.with_extension("bridge.log"));
+                *wont_open = true;
                 return Err(GhidraError::Launch(format!("Ghidra stopped before the bridge started; see {}", kept.display())));
             }
             if Instant::now() >= deadline {
@@ -869,6 +905,11 @@ impl DeepDecompiler for Session {
             Self::request_deadline(),
         )?;
         Ok(decompiled(entry, &v))
+    }
+
+    fn apply_symbols(&self, symbols: &Value) -> Result<Value, GhidraError> {
+        let never_cancel = || false;
+        self.lock().request("symbols_apply", symbols.clone(), &never_cancel, Self::request_deadline())
     }
 
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError> {

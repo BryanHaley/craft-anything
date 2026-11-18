@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-mod process_tree;
+pub(super) mod process_tree;
 
 /// Largest picture kept inline in the evidence (bigger ones are only written to `output`).
 const MAX_INLINE: usize = 8 * 1024 * 1024;
