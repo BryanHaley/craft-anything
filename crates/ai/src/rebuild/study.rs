@@ -17,7 +17,7 @@ pub(super) fn program_to_reopen(target: &TargetRef, kind: &dyn TargetKind, deep:
         return None;
     }
     let TargetRef::Local { path } = target else { return None };
-    let program = locate(path, kind.studies_folder()).0;
+    let program = find_program(path, kind).0;
     program.exists().then_some(program)
 }
 
@@ -87,7 +87,7 @@ impl Worker {
             TargetRef::Local { path } if self.engine.session().clean_room() => self.study_from_outside(ws, &path)?,
             TargetRef::Local { path } => {
                 self.step(ws, Step::Study, Status::Inspecting, "Looking inside it (nothing is run)…")?;
-                let (program, folder) = locate(&path, kind.studies_folder());
+                let (program, folder) = find_program(&path, kind);
                 let mut notes = format!("# What we found in {}\n\n", path.display());
                 if program != path {
                     notes.push_str(&format!("{} starts {}, so that's what we looked at.\n\n", path.display(), program.display()));

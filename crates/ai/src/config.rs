@@ -99,6 +99,11 @@ pub struct BackendOptions {
     /// Most model turns per user message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// API backends: how long one request may go with nothing from the model (waiting for it to
+    /// start included) before it's given up and sent again; each retry waits twice as long.
+    /// Unset: 30 minutes, whatever `timeout_secs` allows in all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stall_secs: Option<u64>,
     /// Input tokens before trimming and summarising the conversation. Omitted or zero uses the
     /// local/cloud default; this does not change the model server's own context window.
     #[serde(skip_serializing_if = "Option::is_none")]

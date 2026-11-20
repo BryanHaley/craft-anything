@@ -248,6 +248,74 @@ pub fn pseudo_code(
     }
 }
 
+/// One instruction as the deep engine decodes it, at our address.
+pub struct DeepInsn {
+    pub addr: u64,
+    pub bytes: String,
+    pub text: String,
+    pub label: Option<String>,
+}
+
+/// A function's name, its instructions, and whether the list was cut short.
+pub type DeepListing = (String, Vec<DeepInsn>, bool);
+
+/// The instructions of the function at `at`, decoded by the deep engine (Ghidra), at our
+/// addresses: for code the built-in decoder doesn't read (the xv6 builder wrote RISC-V entry and
+/// trap code from memory because nothing would show it the instructions). `Err(why)` when there's
+/// no deep engine or it couldn't; `Ok(Err(e))` for a stop.
+pub fn disassembly(ctx: &mut Ctx<'_>, at: At, our_base: u64) -> Result<Result<DeepListing, ToolError>, String> {
+    let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
+    let rebase = ghidra::Rebase::new(our_base, provider.image_base());
+    let entry = match at {
+        At::Ours(a) => rebase.to_engine(a),
+        At::Engine(a) => a,
+    };
+    match provider.disassemble(entry) {
+        Ok(Some(v)) => {
+            let name = v.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+            let insns: Vec<DeepInsn> = v["instructions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| {
+                    let a = i.get("address").and_then(serde_json::Value::as_str).and_then(|s| {
+                        // An address Ghidra writes with its space (`ram:0000020a`) is read too.
+                        let s = s.trim_start_matches("0x");
+                        u64::from_str_radix(s.rsplit(':').next().unwrap_or(s), 16).ok()
+                    })?;
+                    Some(DeepInsn {
+                        addr: rebase.from_engine(a),
+                        bytes: i.get("bytes").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        text: i.get("text").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        label: i.get("label").and_then(serde_json::Value::as_str).map(str::to_string),
+                    })
+                })
+                .collect();
+            // Never an empty listing passed off as the function's: say what came back.
+            let listed = v["instructions"].as_array().map_or(0, Vec::len);
+            if insns.is_empty() {
+                let first = v["instructions"].get(0).map(|i| i.to_string()).unwrap_or_default();
+                return Err(if listed == 0 {
+                    format!("Ghidra listed no instructions for {name} at {entry:#x}.")
+                } else {
+                    format!("Ghidra listed {listed} instructions, but their addresses couldn't be read (the first: {first}).")
+                });
+            }
+            Ok(Ok((name, insns, v.get("truncated").and_then(serde_json::Value::as_bool).unwrap_or(false))))
+        }
+        Ok(None) => Err("Ghidra had no function there.".into()),
+        Err(ghidra::GhidraError::Cancelled) => Ok(Err(ToolError::cancelled())),
+        Err(e) => {
+            if matches!(e, ghidra::GhidraError::Connection(_) | ghidra::GhidraError::Protocol(_))
+                && let Ok(t) = ctx.session.active_mut()
+            {
+                t.ext.remove::<DeepSlot>();
+            }
+            Err(format!("Ghidra couldn't list its instructions ({e})."))
+        }
+    }
+}
+
 /// A name Ghidra may use → the person's name for it, and the address (ours) they named.
 type Renames = HashMap<String, (String, u64)>;
 

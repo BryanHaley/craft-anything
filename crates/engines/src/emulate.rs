@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::time::Duration;
-use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, RegisterARM, RegisterARM64, RegisterX86, Unicorn};
+use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, RegisterARM, RegisterARM64, RegisterRISCV, RegisterX86, Unicorn};
 
 /// Which CPU and calling convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub enum Cpu {
     X64SysV,
     /// 32-bit ARM: r0-r3, then the stack; returns to lr.
     Arm,
+    /// 64-bit RISC-V: a0-a7, then the stack; returns to ra.
+    Riscv64,
     /// 64-bit ARM: x0-x7, then the stack; returns to x30.
     Arm64,
 }
@@ -77,10 +79,17 @@ pub struct Outcome {
     pub watched: Vec<(u64, Vec<u8>)>,
     /// Imports it called that were answered, in order.
     pub imports_called: Vec<String>,
+    /// Pages no section, `memory` or `watch` covered that the routine touched (device registers,
+    /// a buffer past the image): mapped as zeros when first touched; at most [`MAX_DEMAND_PAGES`].
+    pub demand_pages: Vec<u64>,
 }
 
 /// The most writes kept.
 pub const MAX_WRITES: usize = 512;
+/// The most pages mapped on demand; past this an unmapped access stops the run.
+pub const MAX_DEMAND_PAGES: usize = 64;
+/// The most bytes `memory` and `watch` may map beyond the program.
+const MAX_EXTRA_MAP: u64 = 64 << 20;
 const PAGE: u64 = 0x1000;
 /// Where the stack goes, and the page the routine returns to and imports lead to.
 const STACK_TOP: u64 = 0x7ff0_0000;
@@ -97,6 +106,7 @@ struct Run {
     stop: Option<String>,
     writes: Vec<(u64, Vec<u8>)>,
     imports_called: Vec<String>,
+    demand_pages: Vec<u64>,
 }
 
 fn arch_mode(cpu: Cpu) -> (Arch, Mode) {
@@ -105,6 +115,7 @@ fn arch_mode(cpu: Cpu) -> (Arch, Mode) {
         Cpu::X64Windows | Cpu::X64SysV => (Arch::X86, Mode::MODE_64),
         Cpu::Arm => (Arch::ARM, Mode::ARM),
         Cpu::Arm64 => (Arch::ARM64, Mode::LITTLE_ENDIAN),
+        Cpu::Riscv64 => (Arch::RISCV, Mode::RISCV64),
     }
 }
 
@@ -142,6 +153,35 @@ fn map(uc: &mut Unicorn<'_, Run>, regions: &[Region]) -> Result<(), String> {
     uc.mem_map(STACK_TOP - STACK_SIZE, STACK_SIZE, Prot::ALL).map_err(|e| err("mapping the stack", e))?;
     uc.mem_map(STUBS, STUBS_SIZE, Prot::ALL).map_err(|e| err("mapping the stubs", e))?;
     uc.mem_write(POP_RET, &[0xdd, 0xd8, 0xc3]).map_err(|e| err("writing the stubs", e))
+}
+
+/// Whether the page at `page` is already mapped.
+fn is_mapped(uc: &Unicorn<'_, Run>, page: u64) -> bool {
+    uc.mem_regions().is_ok_and(|rs| rs.iter().any(|r| r.begin <= page && page <= r.end))
+}
+
+/// Map zero pages for the `memory` and `watch` ranges no section covers, so a test buffer or a
+/// device register block the caller names is there to write and read.
+fn map_named(uc: &mut Unicorn<'_, Run>, ranges: impl Iterator<Item = (u64, u64)>) -> Result<(), String> {
+    let mut extra = 0u64;
+    for (addr, len) in ranges {
+        let (start, end) = pages(addr, len);
+        let mut page = start;
+        while page < end {
+            if !is_mapped(uc, page) {
+                if page < STUBS + STUBS_SIZE && page + PAGE > STACK_TOP - STACK_SIZE {
+                    return Err(format!("{addr:#x} is inside the emulator's stack"));
+                }
+                extra = extra.saturating_add(PAGE);
+                if extra > MAX_EXTRA_MAP {
+                    return Err(format!("memory and watch ask for more than {} MiB outside the program", MAX_EXTRA_MAP >> 20));
+                }
+                uc.mem_map(page, PAGE, Prot::ALL).map_err(|e| err(&format!("mapping memory at {page:#x}"), e))?;
+            }
+            page = page.saturating_add(PAGE);
+        }
+    }
+    Ok(())
 }
 
 fn x86_reg(name: &str) -> Option<RegisterX86> {
@@ -203,12 +243,44 @@ fn arm64_reg(name: &str) -> Option<RegisterARM64> {
     ARM64_X.get(n).copied()
 }
 
+const RISCV_X: [RegisterRISCV; 32] = {
+    use RegisterRISCV::*;
+    [X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, X29, X30, X31]
+};
+
+/// A RISC-V register by number (`x10`) or ABI name (`a0`, `sp`, `ra`, `s0`/`fp`, `t3`).
+fn riscv_reg(name: &str) -> Option<RegisterRISCV> {
+    let n: usize = match name {
+        "zero" => 0,
+        "ra" => 1,
+        "sp" => 2,
+        "gp" => 3,
+        "tp" => 4,
+        "fp" => 8,
+        _ => {
+            let (kind, i) = name.split_at(1);
+            let i: usize = i.parse().ok()?;
+            match (kind, i) {
+                ("x", 0..=31) => i,
+                ("a", 0..=7) => 10 + i,
+                ("t", 0..=2) => 5 + i,
+                ("t", 3..=6) => 25 + i,
+                ("s", 0..=1) => 8 + i,
+                ("s", 2..=11) => 16 + i,
+                _ => return None,
+            }
+        }
+    };
+    RISCV_X.get(n).copied()
+}
+
 fn set_reg(uc: &mut Unicorn<'_, Run>, cpu: Cpu, name: &str, value: u64) -> Result<(), String> {
     let n = name.trim().to_ascii_lowercase();
     let r = match cpu {
         Cpu::X86 | Cpu::X64Windows | Cpu::X64SysV => x86_reg(&n).map(|r| uc.reg_write(r, value)),
         Cpu::Arm => arm_reg(&n).map(|r| uc.reg_write(r, value)),
         Cpu::Arm64 => arm64_reg(&n).map(|r| uc.reg_write(r, value)),
+        Cpu::Riscv64 => riscv_reg(&n).map(|r| uc.reg_write(r, value)),
     };
     match r {
         Some(Ok(())) => Ok(()),
@@ -231,6 +303,7 @@ fn set_up_call(uc: &mut Unicorn<'_, Run>, call: &Call) -> Result<(), String> {
         Cpu::X64SysV => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Cpu::Arm => &["r0", "r1", "r2", "r3"],
         Cpu::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        Cpu::Riscv64 => &["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
     };
     for (name, v) in in_regs.iter().zip(call.args.iter()) {
         set_reg(uc, call.cpu, name, *v)?;
@@ -259,6 +332,10 @@ fn set_up_call(uc: &mut Unicorn<'_, Run>, call: &Call) -> Result<(), String> {
             uc.reg_write(RegisterARM64::SP, sp).map_err(|e| err("setting sp", e))?;
             uc.reg_write(RegisterARM64::X30, RETURNED).map_err(|e| err("setting x30", e))?;
         }
+        Cpu::Riscv64 => {
+            uc.reg_write(RegisterRISCV::X2, sp).map_err(|e| err("setting sp", e))?;
+            uc.reg_write(RegisterRISCV::X1, RETURNED).map_err(|e| err("setting ra", e))?;
+        }
     }
     Ok(())
 }
@@ -286,6 +363,11 @@ fn return_from_import(uc: &mut Unicorn<'_, Run>, cpu: Cpu, answer: Answer) -> Re
             uc.reg_write(RegisterARM64::X0, answer.ret)?;
             let lr = uc.reg_read(RegisterARM64::X30)?;
             uc.set_pc(lr)
+        }
+        Cpu::Riscv64 => {
+            uc.reg_write(RegisterRISCV::X10, answer.ret)?;
+            let ra = uc.reg_read(RegisterRISCV::X1)?;
+            uc.set_pc(ra)
         }
     }
 }
@@ -388,6 +470,7 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
             stub_names.insert(stub, name.clone());
         }
     }
+    map_named(&mut uc, call.memory.iter().map(|(a, b)| (*a, b.len() as u64)).chain(call.watch.iter().map(|(a, n)| (*a, (*n).min(4096) as u64))))?;
     for (at, bytes) in &call.memory {
         uc.mem_write(*at, bytes).map_err(|e| err(&format!("setting memory at {at:#x}"), e))?;
     }
@@ -427,9 +510,26 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
         true
     })
     .map_err(|e| err("hooking writes", e))?;
+    // An address nothing covers (a device register, a buffer past the image) gets a zero page the
+    // first time it's touched, up to a limit; the null page stays unmapped, as a real fault.
+    uc.add_mem_hook(HookType::MEM_UNMAPPED, 0, u64::MAX, |uc, _kind, addr, _size, _value| {
+        let page = addr & !(PAGE - 1);
+        if page < 0x1_0000 || uc.get_data().demand_pages.len() >= MAX_DEMAND_PAGES {
+            return false;
+        }
+        if uc.mem_map(page, PAGE, Prot::ALL).is_err() {
+            return false;
+        }
+        uc.get_data_mut().demand_pages.push(page);
+        true
+    })
+    .map_err(|e| err("hooking unmapped memory", e))?;
     let started = uc.emu_start(call.entry, 0, u64::try_from(call.timeout.as_micros()).unwrap_or(u64::MAX), call.max_steps);
     let pc = uc.pc_read().unwrap_or(0);
-    let returned = uc.get_data().returned;
+    // On RISC-V the stub page's hook doesn't stop the CPU before it runs the zero bytes at the
+    // return address (an illegal instruction there), so it stops one instruction on: reaching the
+    // return address is returning.
+    let returned = uc.get_data().returned || (call.cpu == Cpu::Riscv64 && (RETURNED..RETURNED + 8).contains(&pc));
     let stop = match (&started, returned) {
         (_, true) => None,
         (Err(e), false) => Some(uc.get_data().stop.clone().unwrap_or_else(|| format!("the CPU stopped at {pc:#x}: {e:?}"))),
@@ -445,6 +545,7 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
         Cpu::X64Windows | Cpu::X64SysV => uc.reg_read(RegisterX86::RAX),
         Cpu::Arm => uc.reg_read(RegisterARM::R0),
         Cpu::Arm64 => uc.reg_read(RegisterARM64::X0),
+        Cpu::Riscv64 => uc.reg_read(RegisterRISCV::X10),
     }
     .unwrap_or(0);
     let st0 = match call.cpu {
@@ -453,7 +554,16 @@ pub fn run(call: &Call) -> Result<Outcome, String> {
     };
     let watched = call.watch.iter().map(|(a, n)| (*a, uc.mem_read_as_vec(*a, (*n).min(4096)).unwrap_or_default())).collect();
     let data = uc.get_data();
-    Ok(Outcome { returned, stop, return_value, st0, writes: data.writes.clone(), watched, imports_called: data.imports_called.clone() })
+    Ok(Outcome {
+        returned,
+        stop,
+        return_value,
+        st0,
+        writes: data.writes.clone(),
+        watched,
+        imports_called: data.imports_called.clone(),
+        demand_pages: data.demand_pages.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -531,6 +641,49 @@ mod tests {
         for v in [1.0, -2.5, 1e-310, f64::INFINITY, 0.0, 123456.789] {
             assert_eq!(extended_to_f64(&f64_to_extended(v)), Some(v));
         }
+    }
+
+    /// RISC-V: arguments in a0.., the result in a0, returning to ra (an OS kernel's routines).
+    #[test]
+    fn a_riscv_routine_runs_and_returns() {
+        // add a0, a0, a1; ret
+        let code = [0x00b5_0533u32, 0x0000_8067].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let out = run(&call(Cpu::Riscv64, code, vec![40, 2])).unwrap();
+        assert_eq!((out.returned, out.return_value), (true, 42), "{out:?}");
+        assert!(out.stop.is_none());
+        assert_eq!(riscv_reg("a0"), Some(RegisterRISCV::X10));
+        assert_eq!(riscv_reg("sp"), Some(RegisterRISCV::X2));
+        assert_eq!(riscv_reg("s2"), Some(RegisterRISCV::X18));
+        assert_eq!(riscv_reg("t6"), Some(RegisterRISCV::X31));
+        assert_eq!((riscv_reg("x32"), riscv_reg("a8")), (None, None));
+    }
+
+    #[test]
+    fn memory_outside_the_program_is_mapped_when_named_or_touched() {
+        // lbu a2, 0(a0); sb a2, 0(a1); mv a0, a2; ret: copy a byte from a buffer past the image
+        // to a device register nothing maps.
+        let code = [0x0005_4603u32, 0x00c5_8023, 0x0006_0513, 0x0000_8067].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut c = call(Cpu::Riscv64, code, vec![0x8020_0000, 0x1000_0000]);
+        c.memory.push((0x8020_0000, vec![0x5a]));
+        c.watch.push((0x1000_0000, 1));
+        let out = run(&c).unwrap();
+        assert_eq!((out.returned, out.return_value), (true, 0x5a), "{out:?}");
+        assert_eq!(out.watched, vec![(0x1000_0000, vec![0x5a])]);
+        assert!(out.demand_pages.is_empty(), "named memory and watch are mapped up front: {out:?}");
+        // Unnamed, the device page is mapped when it's touched, and said so.
+        c.watch.clear();
+        let out = run(&c).unwrap();
+        assert!(out.returned, "{out:?}");
+        assert_eq!(out.demand_pages, vec![0x1000_0000]);
+        // The null page is still a fault.
+        let mut c = call(Cpu::Riscv64, [0x0005_4603u32, 0x0000_8067].iter().flat_map(|w| w.to_le_bytes()).collect(), vec![0x10]);
+        c.max_steps = 10;
+        let out = run(&c).unwrap();
+        assert!(!out.returned && out.demand_pages.is_empty(), "{out:?}");
+        // Memory inside the emulator's stack is refused.
+        let mut c = call(Cpu::X86, vec![0xc3], vec![]);
+        c.memory.push((STACK_TOP + 0x100, vec![1]));
+        assert!(run(&c).unwrap_err().contains("stack"));
     }
 
     #[test]

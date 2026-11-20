@@ -74,6 +74,7 @@ pub const TOOLS: &[&str] = &[
     "rebuild_activity_show",
     "rebuild_conversation_search",
     "rebuild_check",
+    "rebuild_kernel_boot",
     "rebuild_note",
     "rebuild_note_withdraw",
     "rebuild_question_ask",
@@ -86,6 +87,9 @@ pub const TOOLS: &[&str] = &[
     "build_file_edit",
     "build_checklist",
     "build_command_run",
+    "build_file_restore",
+    "build_files_edit",
+    "build_hypothesis_note",
     "build_program_run",
     // Settings, engines, plugins and this computer's setup.
     "settings_show",

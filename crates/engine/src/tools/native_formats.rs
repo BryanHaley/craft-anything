@@ -221,7 +221,7 @@ pub struct ShowParams {
 }
 
 /// Bytes, a subject and a display name: from `path`, or the active target.
-fn input(ctx: &Ctx<'_>, path: &Option<String>, max: u64) -> Result<(Arc<[u8]>, Subject), ToolError> {
+pub(super) fn input(ctx: &Ctx<'_>, path: &Option<String>, max: u64) -> Result<(Arc<[u8]>, Subject), ToolError> {
     match path {
         Some(p) => {
             let pb = PathBuf::from(p);
@@ -251,7 +251,7 @@ fn input(ctx: &Ctx<'_>, path: &Option<String>, max: u64) -> Result<(Arc<[u8]>, S
     }
 }
 
-fn builder(ctx: &Ctx<'_>, op: &str, subject: Subject, params: Value) -> EvidenceBuilder {
+pub(super) fn builder(ctx: &Ctx<'_>, op: &str, subject: Subject, params: Value) -> EvidenceBuilder {
     EvidenceBuilder::new(op, subject, Environment::builtin(ctx.session.clean_room())).params(params)
 }
 

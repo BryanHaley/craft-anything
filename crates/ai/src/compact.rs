@@ -72,6 +72,24 @@ pub fn facts_block(text: &str) -> String {
     let rest = if more { format!("\n(It goes on: read the rest of {FACTS_FILE} with build_file_read.)") } else { String::new() };
     format!("Your facts about the original as you wrote them in {FACTS_FILE}, word for word:\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}{rest}", shown.trim())
 }
+/// The record of hypotheses a builder tested while debugging, kept word for word like the facts.
+pub const HYPOTHESES_FILE: &str = craft_anything_engine::tools::build_edits::HYPOTHESES_FILE;
+/// The most of the record a compaction carries.
+pub const MAX_HYPOTHESES_CHARS: usize = 8_000;
+
+/// The record of hypotheses as a compaction's notes carry it: word for word, cut to
+/// [`MAX_HYPOTHESES_CHARS`] with a note saying where the rest is.
+pub fn hypotheses_block(text: &str) -> String {
+    let (shown, more) = match text.char_indices().nth(MAX_HYPOTHESES_CHARS) {
+        Some((i, _)) => (text.get(..i).unwrap_or(text), true),
+        None => (text, false),
+    };
+    let rest = if more { format!("\n(It goes on: read the rest of {HYPOTHESES_FILE} with build_file_read.)") } else { String::new() };
+    format!(
+        "The hypotheses you tested while debugging, as {HYPOTHESES_FILE} has them, word for word (working notes: reopen an entry when something contradicts it):\n<<<hypotheses>>>\n{}\n<<<end of hypotheses>>>{rest}",
+        shown.trim()
+    )
+}
 /// Characters of a kept checklist (a plan of a few dozen steps fits easily).
 const MAX_CHECKLIST_CHARS: usize = 8_000;
 
@@ -258,9 +276,14 @@ fn text_tokens(text: &str) -> u64 {
 /// What the summariser is told.
 fn system_prompt(words: u64) -> String {
     format!(
-        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}"
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
     )
 }
+
+/// What the agent learned about its tools and this computer, kept like the findings: the xv6
+/// builder lost "the batch decompiler can't read RISC-V" and "this xv6 names it kfork" to
+/// compactions and paid for each again.
+const TOOL_LESSONS: &str = "Keep a \"Lessons about the tools and this computer\" section too, and never drop an entry from it unless it stopped being true: a tool that didn't work for something and what worked instead; parameters the agent got wrong and the right ones; names in the original that differ from what it expected; shell and quoting traps on this computer; where programs are (their paths); commands that hang, never exit or need a time limit. One line each, with the exact tool, parameter, path or command.";
 
 /// The part of the summariser's instructions for what was learned about the software studied:
 /// this is reverse-engineering work, and a finding paraphrased is a finding lost.
@@ -357,6 +380,44 @@ struct Verbatim {
 }
 
 /// The input of the newest checklist call in `messages`, as JSON text.
+/// The builder's latest checklist in a kept conversation, as (step, status): from its last
+/// checklist call (direct or through call_tool), else from a compaction's notes, which keep it word
+/// for word. Empty when there's none. A resumed builder's reminders count from it at once, rather
+/// than after its next checklist update.
+pub fn checklist_of(messages: &[Msg]) -> Vec<(String, String)> {
+    let parse = |todos: &serde_json::Value| -> Vec<(String, String)> {
+        todos
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|t| {
+                        (
+                            t.get("content").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                            t.get("status").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let found = messages.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|b| match b {
+        Block::ToolUse { name, input, .. } if CHECKLIST_TOOLS.contains(&name.as_str()) => input.get("todos").cloned(),
+        Block::ToolUse { name, input, .. }
+            if name == craft_anything_engine::tool_selection::CALL_TOOL
+                && input.get("tool").and_then(serde_json::Value::as_str).is_some_and(|t| CHECKLIST_TOOLS.contains(&t)) =>
+        {
+            input.get("arguments").and_then(|a| a.get("todos")).cloned()
+        }
+        Block::Text { text } => {
+            let start = text.find(CHECKLIST_OPEN)? + CHECKLIST_OPEN.len();
+            let end = start + text.get(start..)?.find(CHECKLIST_CLOSE)?;
+            serde_json::from_str::<serde_json::Value>(text.get(start..end)?.trim()).ok()?.get("todos").cloned()
+        }
+        _ => None,
+    });
+    found.map(|t| parse(&t)).unwrap_or_default()
+}
+
 fn latest_checklist(messages: &[Msg]) -> Option<String> {
     messages.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|b| match b {
         Block::ToolUse { name, input, .. } if CHECKLIST_TOOLS.contains(&name.as_str()) => {

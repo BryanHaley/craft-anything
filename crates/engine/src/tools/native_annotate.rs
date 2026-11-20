@@ -285,6 +285,7 @@ pub struct RenameLocalParams {
     #[serde(default)]
     pub document: Option<String>,
     /// The function (name or address).
+    #[serde(alias = "address")]
     pub function: String,
     /// The local's name as the decompiler gives it (`local_38`, `param_1`, `iVar20`).
     pub from: String,
@@ -334,6 +335,7 @@ pub struct AnnotateParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address.
+    #[serde(alias = "address")]
     pub function: String,
     /// New name (empty clears your name).
     #[serde(default)]

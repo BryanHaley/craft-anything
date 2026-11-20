@@ -264,6 +264,8 @@ pub enum Delta {
 pub struct Stop {
     stopped: Arc<AtomicBool>,
     tool: Option<craft_anything_engine::CancelToken>,
+    /// One request's own stop (it went silent too long), on top of the conversation's.
+    request: Option<Arc<AtomicBool>>,
 }
 
 impl Stop {
@@ -284,7 +286,15 @@ impl Stop {
 
     /// Whether the conversation or its owning engine tool has requested cancellation.
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || self.tool.as_ref().is_some_and(|c| c.is_cancelled())
+        self.stopped.load(Ordering::SeqCst)
+            || self.tool.as_ref().is_some_and(|c| c.is_cancelled())
+            || self.request.as_ref().is_some_and(|r| r.load(Ordering::SeqCst))
+    }
+
+    /// This stop, also stopped when `request` is set: for one request that may be given up on its
+    /// own, without stopping the conversation.
+    pub fn with_request(&self, request: Arc<AtomicBool>) -> Self {
+        Self { request: Some(request), ..self.clone() }
     }
 
     pub fn check(&self) -> Result<(), ToolError> {

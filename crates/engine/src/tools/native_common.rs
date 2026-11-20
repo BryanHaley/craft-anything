@@ -111,10 +111,25 @@ pub fn native(ctx: &mut Ctx<'_>) -> Result<Arc<NativeState>, ToolError> {
     let img = image(ctx)?.0.clone();
     let control = CtxControl { cancel: ctx.cancel.clone(), progress: ctx.progress };
     ctx.report(Some(0.0), "analysing the program (first time only)");
-    let prog = Program::analyze(&img, &Limits::default(), &control).map_err(disasm_err)?;
+    // Code the built-in decoder can't read (RISC-V) is still listed from its symbols, so a deep
+    // engine can be asked about each function by name.
+    let prog = if img.mode.is_none() {
+        Program::from_symbols(&img, &Limits::default())
+    } else {
+        Program::analyze(&img, &Limits::default(), &control).map_err(disasm_err)?
+    };
     let state = Arc::new(NativeState { img, prog });
     ctx.session.active_mut()?.ext.insert(state.clone());
     Ok(state)
+}
+
+/// An error for a tool that reads instructions, when the built-in decoder can't read this code.
+pub fn needs_decoder(st: &NativeState) -> Result<(), ToolError> {
+    if st.prog.decoded {
+        return Ok(());
+    }
+    Err(ToolError::unsupported(format!("The built-in decoder doesn't read {} code, so this tool can't look at its instructions.", st.img.bin.arch_name))
+        .with_remediation("In Deep mode, native_function_pseudocode reads each function with Ghidra (functions are listed from the symbol table)."))
 }
 
 /// User names first, then the engine's.
@@ -141,9 +156,67 @@ pub fn resolve_function<'a>(t: &OpenTarget, prog: &'a Program, s: &str) -> Resul
     {
         return Ok(f);
     }
-    Err(ToolError::invalid(format!("No function named or at {s}"))
+    let near = similar_names(t, prog, s);
+    let message =
+        if near.is_empty() { format!("No function named or at {s}") } else { format!("No function named or at {s}. Similar names here: {}", near.join(", ")) };
+    Err(ToolError::invalid(message)
         .with_remediation("Find it with native_functions_search or native_functions_list; pass a name or a 0x address.")
-        .with_details(serde_json::json!({"reason": "function_not_found", "function": s})))
+        .with_details(serde_json::json!({"reason": "function_not_found", "function": s, "similar": near})))
+}
+
+/// The most names suggested for one that wasn't found, and the most functions looked at.
+const MAX_SIMILAR: usize = 6;
+const MAX_SCANNED: usize = 500_000;
+
+/// Function names close to `wanted`: ones that contain it or that it contains (`fork` and
+/// `kfork`, `exit` and `kexit`), then ones a letter or two away, nearest first.
+fn similar_names(t: &OpenTarget, prog: &Program, wanted: &str) -> Vec<String> {
+    let w = wanted.to_ascii_lowercase();
+    if w.len() < 3 || w.len() > 128 || w.starts_with("0x") {
+        return Vec::new();
+    }
+    let names = prog.functions.values().map(|f| f.name.as_str()).chain(t.annotations.names.values().map(String::as_str));
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for name in names.take(MAX_SCANNED) {
+        let n = name.to_ascii_lowercase();
+        if n == w || n.len() > 128 {
+            continue;
+        }
+        let score = if n.contains(&w) || (n.len() >= 3 && w.contains(&n)) {
+            n.len().abs_diff(w.len())
+        } else if n.len().abs_diff(w.len()) <= 2 && edit_distance(&n, &w) <= 2 {
+            10 + edit_distance(&n, &w)
+        } else {
+            continue;
+        };
+        if !found.iter().any(|(_, f)| f == name) {
+            found.push((score, name.to_string()));
+        }
+    }
+    found.sort();
+    found.into_iter().take(MAX_SIMILAR).map(|(_, n)| n).collect()
+}
+
+/// Levenshtein distance of two short names (callers bound their length).
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row.first().copied().unwrap_or(0);
+        if let Some(first) = row.first_mut() {
+            *first = i + 1;
+        }
+        for (j, cb) in b.iter().enumerate() {
+            let above = row.get(j + 1).copied().unwrap_or(usize::MAX);
+            let left = row.get(j).copied().unwrap_or(usize::MAX);
+            let cost = prev + usize::from(ca != *cb);
+            prev = above;
+            if let Some(cell) = row.get_mut(j + 1) {
+                *cell = cost.min(above.saturating_add(1)).min(left.saturating_add(1));
+            }
+        }
+    }
+    row.last().copied().unwrap_or(0)
 }
 
 /// The address param, or the cursor when omitted.

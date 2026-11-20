@@ -315,7 +315,8 @@ const MAX_TEXT_REPAIRS: usize = 8;
 /// Models often send a nested object or list as JSON text (`"game": "{\"build\": true}"`). When
 /// the value a parse rejects is such a string, that one value is decoded and the parse tried
 /// again, so other string fields (a file's contents that happen to be JSON) are never touched.
-/// The first error is reported when decoding doesn't help.
+/// A whole number written as a float (`"max_steps": 200000.0`) where the parse wants an integer is
+/// read as that integer the same way. The first error is reported when neither helps.
 pub fn parse_params<T: DeserializeOwned>(v: Value) -> Result<T, ToolError> {
     let mut v = if v.is_null() { Value::Object(Default::default()) } else { v };
     let first = match serde_path_to_error::deserialize::<_, T>(v.clone()) {
@@ -325,7 +326,7 @@ pub fn parse_params<T: DeserializeOwned>(v: Value) -> Result<T, ToolError> {
     let mut error_path = parameter_pointer(first.path());
     for _ in 0..MAX_TEXT_REPAIRS {
         let Some(pointer) = error_path.as_deref().filter(|p| !p.is_empty()) else { break };
-        let Some(decoded) = v.pointer(pointer).and_then(Value::as_str).and_then(decode_json_text) else { break };
+        let Some(decoded) = v.pointer(pointer).and_then(|at| at.as_str().and_then(decode_json_text).or_else(|| whole_number(at))) else { break };
         let Some(slot) = v.pointer_mut(pointer) else { break };
         *slot = decoded;
         match serde_path_to_error::deserialize::<_, T>(v.clone()) {
@@ -340,6 +341,18 @@ pub fn parse_params<T: DeserializeOwned>(v: Value) -> Result<T, ToolError> {
             .with_remediation("Correct the parameter to match the tool's input schema, then call the tool again.")
             .with_details(serde_json::json!({"parameter_path": pointer}))
     })
+}
+
+/// The integer a float with no fraction stands for (`200000.0`), within the range a float holds
+/// exactly.
+fn whole_number(v: &Value) -> Option<Value> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let f = v.as_f64().filter(|_| v.is_f64())?;
+    if f.fract() != 0.0 || f.abs() > EXACT || !f.is_finite() {
+        return None;
+    }
+    // In range by the check above, so the conversion is exact.
+    if f < 0.0 { Some(Value::from(f as i64)) } else { Some(Value::from(f as u64)) }
 }
 
 /// The object or list a string holds as JSON text, if it holds one (bounded: a value bigger than
@@ -442,6 +455,25 @@ mod parameter_tests {
         assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game");
         let error = parse_params::<Start>(json!({"game": "{\"build\": \"yes\"}"})).unwrap_err();
         assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game", "{error:?}");
+    }
+
+    #[test]
+    fn a_whole_number_written_as_a_float_is_read_as_an_integer() {
+        // As Qwen sent native_function_emulate in the xv6 build: "max_steps": 200000.0.
+        #[derive(Debug, Deserialize)]
+        struct Steps {
+            max_steps: Option<usize>,
+            offset: i64,
+            #[serde(default)]
+            scale: f64,
+        }
+        let parsed = parse_params::<Steps>(json!({"max_steps": 200000.0, "offset": -3.0, "scale": 2.0})).unwrap();
+        assert_eq!((parsed.max_steps, parsed.offset, parsed.scale), (Some(200_000), -3, 2.0));
+        // A fraction, a negative for an unsigned field and a float past exact range are still refused.
+        for bad in [json!({"max_steps": 2.5, "offset": 0}), json!({"max_steps": -1.0, "offset": 0}), json!({"max_steps": 1e300, "offset": 0})] {
+            let error = parse_params::<Steps>(bad.clone()).unwrap_err();
+            assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/max_steps", "{bad}");
+        }
     }
 
     #[test]

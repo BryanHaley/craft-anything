@@ -362,13 +362,13 @@ fn a_token_budget_keeps_the_real_tools_within_it() {
     let size = |v: &[String]| v.iter().map(|id| deep.iter().find(|t| &t.id == id).unwrap().tokens).sum::<usize>();
     let essentials: usize = ALWAYS_OFFERED.iter().map(|id| deep.iter().find(|t| t.id == *id).unwrap().tokens).sum();
     let budget = essentials + 3_000;
-    let fitted = within_budget(assemble(&[&ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &ids], &deep, 30), &deep, budget);
+    let fitted = within_budget(assemble(&[&ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &ids], &deep, 30), &deep, budget, &[]);
     assert!(size(&fitted) <= budget, "{} > {budget}", size(&fitted));
     for id in ALWAYS_OFFERED {
         assert!(fitted.contains(&id.to_string()));
     }
     // The essentials alone over a tiny budget are still all offered.
-    assert_eq!(within_budget(fitted.clone(), &deep, 1).len(), ALWAYS_OFFERED.len());
+    assert_eq!(within_budget(fitted.clone(), &deep, 1, &[]).len(), ALWAYS_OFFERED.len());
     // Through a picker with a budget.
     let (b, _) = session_b(Some(&format!("{{\"tools\": {}}}", serde_json::to_string(&ids).unwrap())), None);
     let p =
@@ -392,9 +392,9 @@ fn trim_to_keeps_the_essentials_then_the_best_matches_in_order() {
         def("apple_calls_observe", "Observe calls"),
     ];
     let names = |v: Vec<crate::model::ToolDef>| v.into_iter().map(|t| t.name).collect::<Vec<_>>();
-    assert_eq!(names(trim_to(tools.clone(), "capture the web page", 3)), ["web_page_capture", "build_file_write", "core_person_ask"]);
-    assert_eq!(names(trim_to(tools.clone(), "anything", 9)).len(), 5, "under the limit, nothing goes");
-    assert_eq!(names(trim_to(tools, "extract the game", 1)), ["core_person_ask"], "the essentials come before matches");
+    assert_eq!(names(trim_to(tools.clone(), "capture the web page", 3, &[])), ["web_page_capture", "build_file_write", "core_person_ask"]);
+    assert_eq!(names(trim_to(tools.clone(), "anything", 9, &[])).len(), 5, "under the limit, nothing goes");
+    assert_eq!(names(trim_to(tools, "extract the game", 1, &[])), ["core_person_ask"], "the essentials come before matches");
 }
 
 fn started(tool: &str) -> AgentEvent {
@@ -465,4 +465,43 @@ fn a_deep_program_build_always_keeps_its_reading_kit() {
         assert!(got.tools.contains(id), "{id} kept: {:?}", got.tools);
     }
     assert!(got.tools.contains(&"filler_tool_1".to_string()));
+}
+
+/// The xv6 builder wasn't offered rebuild_kernel_boot in its pick of 30. A kind's required tools
+/// are in every pick (session B's, the words', a kept one), within any token budget, and kept when
+/// a server's tool limit trims the list.
+#[test]
+fn a_kinds_required_tools_are_offered_in_every_way_tools_are_chosen() {
+    let r = Registry::new(craft_anything_engine::tools::all().into_iter().chain(crate::tools()).collect());
+    let deep = catalog(&r, false, None);
+    let os = crate::rebuild::KindRegistry::built_in();
+    let required: Vec<String> = os.get("os").unwrap().builder_tools().iter().map(|s| s.to_string()).collect();
+    assert_eq!(required, ["rebuild_kernel_boot"]);
+    assert!(deep.iter().any(|t| t.id == "rebuild_kernel_boot"), "the tool the OS kind names exists");
+    // Session B picks other tools; a tiny budget leaves room for nothing else.
+    let (b, _) = session_b(Some("{\"tools\": [\"core_target_open\", \"native_function_pseudocode\"]}"), None);
+    let p = Picker::new("Qwen".into(), deep.clone(), 30, Box::new(SharedSink(SharedSelection::default())), b, Duration::from_secs(5))
+        .with_required(required.clone())
+        .with_budget(Some(1));
+    let got = p.pick(&SessionNotes::default(), None, "fix the page table code", &CancelToken::default()).unwrap();
+    assert!(got.tools.contains(&"rebuild_kernel_boot".to_string()), "{:?}", got.tools);
+    // Session B can't answer: the message's words choose, and the boot tool is still there.
+    let (b, _) = session_b(None, None);
+    let p = Picker::new("Qwen".into(), deep.clone(), 30, Box::new(SharedSink(SharedSelection::default())), b, Duration::from_secs(5))
+        .with_required(required.clone());
+    let got = p.pick(&SessionNotes::default(), None, "write the file table", &CancelToken::default()).unwrap();
+    assert!(got.tools.contains(&"rebuild_kernel_boot".to_string()), "{:?}", got.tools);
+    // A server that takes 10 tools (the essentials alone are 8).
+    let defs: Vec<crate::model::ToolDef> = deep
+        .iter()
+        .map(|t| crate::model::ToolDef { name: t.id.clone(), description: t.summary.clone(), schema: serde_json::json!({"type": "object"}) })
+        .collect();
+    let names: Vec<String> = trim_to(defs.clone(), "write the file table", 10, &required).into_iter().map(|t| t.name).collect();
+    assert!(names.contains(&"rebuild_kernel_boot".to_string()) && names.len() == 10, "{names:?}");
+    let without: Vec<String> = trim_to(defs, "write the file table", 10, &[]).into_iter().map(|t| t.name).collect();
+    assert!(!without.contains(&"rebuild_kernel_boot".to_string()), "only because the kind requires it: {without:?}");
+    // Other kinds require nothing of their own.
+    for id in ["website", "app", "game"] {
+        assert!(os.get(id).unwrap().builder_tools().is_empty(), "{id}");
+    }
 }

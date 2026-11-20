@@ -24,7 +24,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "native_function_emulate",
         "Run a routine on an emulated CPU",
-        "Run one function of the program on an emulated CPU, without running the program: its memory is loaded as the loader would, the function is called with `args` in its CPU's calling convention, and it runs until it returns (or max_steps / timeout_ms). Calls to imports stop it, unless `imports` says what each returns ({\"__vbaFpI2\": {\"return\": 5, \"pops\": 0}}). Returns the return value, the x87 st0 for a float, the memory it wrote and any `watch` memory. Set `registers` and `memory` first when the routine reads globals or registers. For high accuracy mode's routine cases (how: emulated). x86, x86-64, ARM and ARM64.",
+        "Run one function of the program on an emulated CPU, without running the program: its memory is loaded as the loader would, the function is called with `args` in its CPU's calling convention, and it runs until it returns (or max_steps / timeout_ms). Calls to imports stop it, unless `imports` says what each returns ({\"__vbaFpI2\": {\"return\": 5, \"pops\": 0}}). Returns the return value, the x87 st0 for a float, the memory it wrote and any `watch` memory. Set `registers` and `memory` first when the routine reads globals or registers. For high accuracy mode's routine cases (how: emulated). x86, x86-64, ARM, ARM64 and RISC-V (64-bit).",
         "Run one part of the program on its own, with inputs you choose, to see what it gives back.",
         Toolset::Native,
         Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
@@ -41,6 +41,7 @@ pub struct EmulateParams {
     #[serde(default)]
     pub document: Option<String>,
     /// The function (name or address).
+    #[serde(alias = "address")]
     pub function: String,
     /// Its arguments, in order: numbers (negative ones as two's complement) or 0x-hex.
     #[serde(default)]
@@ -48,7 +49,8 @@ pub struct EmulateParams {
     /// Registers to set first, by name (`ecx` for a `this` pointer, `x9`…).
     #[serde(default)]
     pub registers: BTreeMap<String, Value>,
-    /// Memory to set first: address (0x-hex) and bytes as hex.
+    /// Memory to set first: address (0x-hex) and bytes as hex. Any address works: one outside the
+    /// program (a test buffer, a device register block) is mapped for it.
     #[serde(default)]
     pub memory: Vec<MemorySet>,
     /// What imports return when called, by name; one not listed stops the run there.
@@ -95,16 +97,31 @@ pub struct Watch {
 /// A number as JSON gives it: an integer (a negative one as two's complement), a float's bits
 /// for an f32-sized slot are not guessed, or 0x-hex text.
 fn number(v: &Value, what: &str) -> Result<u64, ToolError> {
-    let bad = || ToolError::invalid(format!("{what} must be a whole number or 0x-hex, not {v}"));
+    let bad = || ToolError::invalid(format!("{what} must be a whole number (negative ones too) or 0x-hex, not {v}"));
     match v {
-        Value::Number(n) => n.as_u64().or_else(|| n.as_i64().map(|i| i as u64)).ok_or_else(bad),
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|i| i as u64))
+            // A whole number written as a float (models write 4096.0).
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15).map(|f| f as i64 as u64))
+            .ok_or_else(bad),
+        // "-4096" (the xv6 builder's growproc case): two's complement, as the register holds it.
+        Value::String(s) if s.trim().starts_with('-') => {
+            let rest = s.trim().trim_start_matches('-');
+            let magnitude = rest.parse::<u64>().ok().or_else(|| super::parse_address(rest).ok()).ok_or_else(bad)?;
+            Ok(0u64.wrapping_sub(magnitude))
+        }
         Value::String(s) => super::parse_address(s).map_err(|_| bad()),
         Value::Bool(b) => Ok(u64::from(*b)),
         _ => Err(bad()),
     }
 }
 
-fn cpu_of(arch: Arch, bits: u8, format: Format) -> Option<Cpu> {
+fn cpu_of(arch: Arch, bits: u8, format: Format, arch_name: &str) -> Option<Cpu> {
+    // RISC-V has no Arch of its own in formats yet: its name says.
+    if arch == Arch::Other && arch_name.eq_ignore_ascii_case("riscv64") {
+        return Some(Cpu::Riscv64);
+    }
     Some(match (arch, bits) {
         (Arch::X86, _) => Cpu::X86,
         (Arch::X86_64, _) if matches!(format, Format::Pe) => Cpu::X64Windows,
@@ -123,8 +140,9 @@ fn native_function_emulate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         let t = ctx.session.active()?;
         let f = resolve_function(t, &st.prog, &p.function)?;
         let bin = &st.img.bin;
-        let cpu = cpu_of(bin.arch, bin.bits, bin.format)
-            .ok_or_else(|| ToolError::unsupported(format!("Emulating runs x86, x86-64, ARM and ARM64 code; this program is {}.", bin.arch_name)))?;
+        let cpu = cpu_of(bin.arch, bin.bits, bin.format, &bin.arch_name).ok_or_else(|| {
+            ToolError::unsupported(format!("Emulating runs x86, x86-64, ARM, ARM64 and RISC-V (64-bit) code; this program is {}.", bin.arch_name))
+        })?;
         // The program's memory as the loader maps it: its headers and every section.
         let mut regions: Vec<Region> = Vec::new();
         if let Some(head) = st.img.read(bin.image_base, 0x1000) {
@@ -143,7 +161,11 @@ fn native_function_emulate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             .iter()
             .map(|m| {
                 let at = super::parse_address(&m.address)?;
-                let bytes = hex::decode(m.hex.trim()).map_err(|e| ToolError::invalid(format!("memory at {}: {e}", m.address)))?;
+                let given = m.hex.trim().trim_start_matches("0x").replace([' ', '_'], "");
+                let bytes = hex::decode(&given).map_err(|e| {
+                    let why = if given.len() % 2 == 1 { format!("{} hex digits; each byte takes two (write 05, not 5)", given.len()) } else { e.to_string() };
+                    ToolError::invalid(format!("memory at {}: the bytes aren't hex ({why})", m.address))
+                })?;
                 Ok((at, bytes))
             })
             .collect::<Result<Vec<_>, ToolError>>()?;
@@ -185,6 +207,7 @@ fn native_function_emulate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         "writes": out.writes.iter().map(|(a, b)| json!({"address": hex(*a), "hex": hex::encode(b)})).collect::<Vec<_>>(),
         "watched": out.watched.iter().map(|(a, b)| json!({"address": hex(*a), "hex": hex::encode(b)})).collect::<Vec<_>>(),
         "imports_called": out.imports_called,
+        "zero_pages_touched": out.demand_pages.iter().map(|a| hex(*a)).collect::<Vec<_>>(),
     });
     let summary = if out.returned {
         format!("{name} returned {} ({:#x}).", out.return_value as i64, out.return_value)
@@ -201,6 +224,15 @@ fn native_function_emulate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             "emulated",
             "Run on an emulated CPU with the program's own memory, not the running program: the operating system, other threads and imports not answered aren't there.",
         ));
+    if !out.demand_pages.is_empty() {
+        e = e.limitation(Limitation::new(
+            "zero_pages",
+            format!(
+                "it touched {} page(s) nothing in the program covers (device registers, or memory past the image); they read as zeros here, where the real machine may hold other values",
+                out.demand_pages.len()
+            ),
+        ));
+    }
     if out.writes.len() >= emulate::MAX_WRITES {
         e = e.limitation(Limitation::new("writes_truncated", format!("only the first {} writes are listed", emulate::MAX_WRITES)));
     }
@@ -212,6 +244,18 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// The xv6 builder passed growproc "-4096" and got "must be a whole number or 0x-hex".
+    #[test]
+    fn negative_and_float_written_numbers_are_read_as_the_register_holds_them() {
+        use super::number;
+        assert_eq!(number(&json!("-4096"), "args[0]").unwrap(), 0u64.wrapping_sub(4096));
+        assert_eq!(number(&json!("-0x10"), "args[0]").unwrap(), 0u64.wrapping_sub(16));
+        assert_eq!(number(&json!(-1), "args[0]").unwrap(), u64::MAX);
+        assert_eq!(number(&json!(4096.0), "args[0]").unwrap(), 4096);
+        assert!(number(&json!(2.5), "args[0]").is_err());
+        assert!(number(&json!("-x"), "args[0]").unwrap_err().message.contains("negative ones too"));
+    }
 
     /// The fixture's `helper(n)` sums 1..n: emulated, it gives what the code computes.
     #[test]

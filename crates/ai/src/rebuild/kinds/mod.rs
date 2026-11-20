@@ -7,7 +7,9 @@ pub mod accuracy;
 mod app;
 pub mod audit;
 mod game;
+pub mod hygiene;
 pub mod mechanics;
+pub mod os;
 pub mod own;
 pub mod play;
 pub mod plugin_check;
@@ -108,6 +110,16 @@ pub trait TargetKind: Send + Sync {
     fn default_stack(&self, cx: &DetectCx) -> &'static str;
     /// A stack the request names that only this kind understands ("in Godot" for a game).
     fn named_stack(&self, _cx: &DetectCx) -> Option<&'static str> {
+        None
+    }
+    /// Tools a builder of this kind is always offered, however its tools are chosen (each step's
+    /// pick, a server's tool limit, a local model's short list): its brief sends it to them.
+    fn builder_tools(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// For a folder target: the program in it to study, when this kind knows one that the usual
+    /// search (the biggest program beside a launcher) wouldn't find, such as a kernel ELF.
+    fn program_in(&self, _folder: &Path) -> Option<PathBuf> {
         None
     }
     /// For a folder target: also study the folder around the program (a game's content).
@@ -222,6 +234,16 @@ impl CheckCx<'_> {
             return Ok(());
         }
         self.call("core_target_open", json!({"path": path})).map(|_| ())
+    }
+
+    /// An external engine's program (`qemu`, `ffmpeg`…), from Settings → Engines or where it's
+    /// installed; none when it isn't.
+    pub fn engine_program(&self, id: &str) -> Option<PathBuf> {
+        let (tools, store) = {
+            let s = self.worker.engine.session();
+            (s.settings.engines.tools.clone(), s.settings.engine_store_dir())
+        };
+        craft_anything_engines::locate(id, &tools, &store)
     }
 
     /// A line in the feed about what the check is doing now.
@@ -441,7 +463,7 @@ impl Default for KindRegistry {
 impl KindRegistry {
     /// Website, game and app.
     pub fn built_in() -> KindRegistry {
-        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(AppKind)] }
+        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(os::OsKind), Arc::new(AppKind)] }
     }
 
     /// Add a kind, or replace the one with the same id.

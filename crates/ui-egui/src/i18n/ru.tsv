@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	Вызвать методы .NET с выбр
 High accuracy	Высокая точность
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep и сборка, доказывающая совпадение: сначала выясняет имена, интерфейсы и важные процедуры оригинала, затем проверяет свои процедуры на случаях из оригинала и точно сравнивает интерфейсы.
 Run a program with arguments, no shell	Запустить программу с аргументами, без оболочки
+Boot it	Загрузить
+Your kernel boots	Ваше ядро загружается
+Ask for a change, e.g. "add an uptime command"	Попросите изменение, например «добавь команду uptime»
+Project history	История проекта
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	Хранит файлы каждого проекта в git-репозитории в его папке, со снимком перед каждой командой сборки и после каждого хода, чтобы можно было вернуть файл, испорченный каким-то шагом. Нужен git.
+Keep a history	Вести историю
+Restore a project file	Восстановить файл проекта
+Boot my kernel	Загрузить моё ядро
+Edit several places	Изменить несколько мест
+Note a hypothesis	Записать гипотезу
+Types from debug info	Типы из отладочной информации
+Type layout	Раскладка типа

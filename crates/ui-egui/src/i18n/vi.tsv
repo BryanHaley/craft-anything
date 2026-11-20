@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	Chạy phương thức .NET với đầu và
 High accuracy	Độ chính xác cao
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, và một bản dựng chứng minh nó khớp: trước tiên tìm ra tên, giao diện và các thủ tục quan trọng của bản gốc, rồi kiểm thử các thủ tục của mình bằng các trường hợp lấy từ bản gốc và so sánh giao diện chính xác.
 Run a program with arguments, no shell	Chạy chương trình với đối số, không qua shell
+Boot it	Khởi động
+Your kernel boots	Nhân của bạn khởi động được
+Ask for a change, e.g. "add an uptime command"	Yêu cầu thay đổi, ví dụ “thêm lệnh uptime”
+Project history	Lịch sử dự án
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	Lưu các tệp của mỗi dự án trong một kho git trong thư mục của nó, với một bản chụp trước mỗi lệnh build và sau mỗi lượt, để có thể lấy lại tệp mà một bước đã làm hỏng. Cần git.
+Keep a history	Giữ lịch sử
+Restore a project file	Khôi phục một tệp của dự án
+Boot my kernel	Khởi động nhân của tôi
+Edit several places	Sửa nhiều chỗ
+Note a hypothesis	Ghi lại một giả thuyết
+Types from debug info	Các kiểu từ thông tin gỡ lỗi
+Type layout	Bố cục của kiểu

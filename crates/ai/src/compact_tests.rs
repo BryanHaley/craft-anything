@@ -125,9 +125,17 @@ fn every_request_asks_to_keep_findings_about_the_original_exactly() {
     let limit = estimate_tokens(&history);
     compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut |a| model.ask(a), &mut |_| {}).unwrap();
     for r in &model.seen {
-        for words in
-            ["Findings about the original", "character for character", "addresses, offsets", "magic bytes", "byte order", "confidence", "open unknowns"]
-        {
+        for words in [
+            "Findings about the original",
+            "character for character",
+            "addresses, offsets",
+            "magic bytes",
+            "byte order",
+            "confidence",
+            "open unknowns",
+            "Lessons about the tools and this computer",
+            "shell and quoting traps",
+        ] {
             assert!(r.contains(words), "{words}: {r}");
         }
     }
@@ -403,4 +411,26 @@ fn the_options_turn_it_on_with_defaults() {
     assert_eq!(Compaction::from_options(&on), Some(Compaction { chunk_tokens: DEFAULT_CHUNK_TOKENS, keep: DEFAULT_KEEP, effort: None }));
     let set = BackendOptions { auto_compact: Some(true), compact_chunk_tokens: Some(10), compact_keep: Some(0), ..Default::default() };
     assert_eq!(Compaction::from_options(&set), Some(Compaction { chunk_tokens: MIN_CHUNK_TOKENS, keep: 0, effort: None }));
+}
+
+/// The xv6 build resumed with no checklist in memory, so the long-step reminder couldn't start
+/// counting until the builder updated it, perhaps an hour later. The kept conversation has it: in
+/// its last checklist call (direct or through call_tool), or in a compaction's notes.
+#[test]
+fn a_resumed_conversation_gives_back_its_latest_checklist() {
+    let todo = |c: &str, s: &str| json!({"content": c, "status": s});
+    let checklist = |name: &str, input: Value| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: "c".into(), name: name.into(), input }] };
+    let old = checklist("build_checklist", json!({"todos": [todo("Write the kernel", "in_progress")]}));
+    let newer = checklist(
+        "call_tool",
+        json!({"tool": "build_checklist", "arguments": {"todos": [todo("Write the kernel", "completed"), todo("Boot to the shell", "in_progress")]}}),
+    );
+    let got = checklist_of(&[prompt("build it"), old.clone(), reply("ok"), newer]);
+    assert_eq!(got, [("Write the kernel".to_string(), "completed".to_string()), ("Boot to the shell".into(), "in_progress".into())]);
+    assert_eq!(checklist_of(&[old])[0].1, "in_progress");
+    // After a compaction the checklist is in the notes, word for word.
+    let notes = format!("Notes so far.\n{CHECKLIST_OPEN}\n{}\n{CHECKLIST_CLOSE}\nCarry on.", json!({"todos": [todo("Run the commands", "in_progress")]}));
+    assert_eq!(checklist_of(&[Msg::user_text(notes), reply("ok")]), [("Run the commands".to_string(), "in_progress".to_string())]);
+    assert!(checklist_of(&[prompt("build it"), reply("ok")]).is_empty());
+    assert!(checklist_of(&[Msg::user_text(format!("{CHECKLIST_OPEN} not json {CHECKLIST_CLOSE}"))]).is_empty());
 }

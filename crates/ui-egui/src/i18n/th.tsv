@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	รันเมธอด .NET ด้วย�
 High accuracy	ความแม่นยำสูง
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep และบิลด์ที่พิสูจน์ว่าตรงกัน: ขั้นแรกหาชื่อ อินเทอร์เฟซ และรูทีนสำคัญของต้นฉบับ จากนั้นทดสอบรูทีนของตัวเองด้วยกรณีจากต้นฉบับ และเปรียบเทียบอินเทอร์เฟซอย่างตรงทุกประการ
 Run a program with arguments, no shell	รันโปรแกรมพร้อมอาร์กิวเมนต์ โดยไม่ใช้เชลล์
+Boot it	บูต
+Your kernel boots	เคอร์เนลของคุณบูตได้
+Ask for a change, e.g. "add an uptime command"	ขอการเปลี่ยนแปลง เช่น “เพิ่มคำสั่ง uptime”
+Project history	ประวัติโปรเจกต์
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	เก็บไฟล์ของแต่ละโปรเจกต์ไว้ในที่เก็บ git ในโฟลเดอร์ของมัน พร้อมสแนปช็อตก่อนทุกคำสั่งบิลด์และหลังทุกรอบ เพื่อให้นำไฟล์ที่ขั้นตอนใดทำเสียกลับมาได้ ต้องมี git
+Keep a history	เก็บประวัติ
+Restore a project file	กู้คืนไฟล์ของโปรเจกต์
+Boot my kernel	บูตเคอร์เนลของฉัน
+Edit several places	แก้ไขหลายจุด
+Note a hypothesis	บันทึกสมมติฐาน
+Types from debug info	ชนิดข้อมูลจากข้อมูลดีบัก
+Type layout	การจัดวางของชนิดข้อมูล

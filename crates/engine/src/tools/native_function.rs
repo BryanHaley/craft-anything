@@ -2,7 +2,7 @@
 //! the containing function of an address, one instruction in detail, call-target resolution,
 //! and best-effort data typing.
 
-use super::native_common::{ev, hex, name_of, native, params_json, resolve_function, select_document, spec, user_names};
+use super::native_common::{ev, hex, name_of, native, needs_decoder, params_json, resolve_function, select_document, spec, user_names};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
@@ -162,6 +162,7 @@ pub struct ProcParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address (0x-hex; any address inside it works).
+    #[serde(alias = "address")]
     pub function: String,
 }
 
@@ -172,6 +173,7 @@ pub struct PseudoParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address (0x-hex; any address inside it works).
+    #[serde(alias = "address")]
     pub function: String,
     /// First line of the page (0-based).
     #[serde(default)]
@@ -222,6 +224,7 @@ pub struct DisasmParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address (0x-hex; any address inside it works).
+    #[serde(alias = "address")]
     pub function: String,
     /// Skip this many instructions (for the next page).
     #[serde(default)]
@@ -252,6 +255,7 @@ pub struct RefParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address.
+    #[serde(alias = "address")]
     pub function: String,
     /// incoming or outgoing (default).
     #[serde(default)]
@@ -313,7 +317,12 @@ fn native_function_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 }
 
 fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    // Code the built-in decoder doesn't read (RISC-V) is disassembled by the deep engine.
+    if !native(ctx)?.prog.decoded {
+        return disassemble_deep(ctx, params);
+    }
     with_proc!(ctx, params, DisasmParams, |p, st, t, f| {
+        needs_decoder(&st)?;
         let all = st.prog.instructions(&st.img, f, true);
         // A big function was one 190 KB string: it comes a page at a time, within an address range
         // when one is given.
@@ -469,6 +478,80 @@ fn native_function_references_list(ctx: &mut Ctx<'_>, params: Value) -> Result<T
     })
 }
 
+/// [`native_function_disassemble`] for code the built-in decoder doesn't read: Ghidra decodes it,
+/// paged the same way. The xv6 builder wrote its RISC-V entry and trap code from memory, as no tool
+/// would show it the original's instructions, and got the details wrong (`tp`, `sstatus`, stacks).
+fn disassemble_deep(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: DisasmParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let (entry, our_base, arch) = {
+        let st = native(ctx)?;
+        let t = ctx.session.active()?;
+        let f = resolve_function(t, &st.prog, &p.function)?;
+        (f.entry, st.img.bin.image_base, st.img.bin.arch_name.clone())
+    };
+    let (name, all, truncated) = match super::deep::disassembly(ctx, super::deep::At::Ours(entry), our_base) {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return Err(e),
+        Err(why) => {
+            return Err(ToolError::unsupported(format!("The built-in decoder doesn't read {arch} code, and the deep engine couldn't list it: {why}"))
+                .with_remediation("Turn on Deep mode with Ghidra installed: Ghidra disassembles it."));
+        }
+    };
+    let from = p.from.as_deref().map(super::parse_address).transpose()?;
+    let to = p.to.as_deref().map(super::parse_address).transpose()?;
+    let in_range: Vec<_> = all.iter().filter(|i| from.is_none_or(|a| i.addr >= a) && to.is_none_or(|b| i.addr < b)).collect();
+    let offset = p.offset.unwrap_or(0).min(in_range.len());
+    let limit = p.limit.unwrap_or(DISASM_PAGE).clamp(1, DISASM_MAX_PAGE);
+    let insns: Vec<_> = in_range.iter().skip(offset).take(limit).copied().collect();
+    let next = offset.saturating_add(insns.len());
+    let more = next < in_range.len();
+    let mut text = String::new();
+    for i in &insns {
+        if let Some(l) = &i.label {
+            text.push_str(&format!(
+                "{l}:
+"
+            ));
+        }
+        text.push_str(&format!(
+            "  {:#x}  {:<20} {}
+",
+            i.addr, i.bytes, i.text
+        ));
+    }
+    let mut result = json!({
+        "function": name, "entry": hex(entry), "assembly": text, "instructions": insns.len(),
+        "offset": offset, "total": in_range.len(), "more": more, "engine": "ghidra",
+    });
+    if more {
+        result["next_offset"] = json!(next);
+    }
+    let coverage =
+        if more || offset > 0 { Coverage::page(insns.len() as u64, in_range.len() as u64, offset as u64) } else { Coverage::complete(insns.len() as u64) };
+    let mut e = ev(ctx, "native_function_disassemble", params_json(&p))?
+        .result(result)
+        .summary(if more || offset > 0 {
+            format!("Instructions {}-{} of {} in {name} (decoded by Ghidra).", offset.saturating_add(1), next, in_range.len())
+        } else {
+            format!("{} instructions of {name} (decoded by Ghidra).", insns.len())
+        })
+        .confidence(Confidence::Observed)
+        .coverage(coverage)
+        .location(Location::address(entry))
+        .limitation(Limitation::new("deep_engine", format!("The built-in decoder doesn't read {arch} code: Ghidra decoded these instructions.")));
+    if truncated {
+        e = e.limitation(Limitation::new("instructions_capped", "Ghidra listed the first 20,000 instructions of this function"));
+    }
+    Ok(ToolOutput::evidence(e.build()?))
+}
+
+/// One function's pseudo-C, as native_function_pseudocode gives it (the whole function), for tools
+/// that decompile several.
+pub(crate) fn pseudocode_for(ctx: &mut Ctx<'_>, function: &str) -> Result<ToolOutput, ToolError> {
+    native_function_pseudocode(ctx, serde_json::json!({"function": function, "limit": PSEUDO_MAX_PAGE}))
+}
+
 fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: PseudoParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -513,6 +596,11 @@ fn native_function_pseudocode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     }
     // Built-in clean-room lifter.
     let st = native(ctx)?;
+    if !st.prog.decoded {
+        let why = why_not_deep.unwrap_or_else(|| "Deep mode is off".to_string());
+        return Err(ToolError::unsupported(format!("The built-in decompiler doesn't read {} code, and the deep engine couldn't: {why}", st.img.bin.arch_name))
+            .with_remediation("Turn on Deep mode with Ghidra installed: Ghidra decompiles it."));
+    }
     let t = ctx.session.active()?;
     let f = resolve_function(t, &st.prog, &p.function)?;
     let user = user_names(t);
@@ -1005,6 +1093,42 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// Code the built-in decoder can't read (RISC-V: here the fixture with its machine set to 243)
+    /// is listed from its symbols; disassembling it is refused, and the batch decompiler says per
+    /// function why it couldn't, never four empty bodies (the xv6 run took those for Ghidra gone).
+    #[test]
+    fn undecoded_code_is_listed_from_symbols_and_never_read_as_empty() {
+        let (mut elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        let e = engine_with("kernel", &elf);
+        let listed = call(&e, "native_functions_list", json!({}));
+        let names: Vec<String> = listed["result"]["functions"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str().map(String::from)).collect();
+        assert!(names.contains(&"helper".to_string()) && names.contains(&"main".to_string()), "{names:?}");
+        let err = call_err(&e, "native_function_disassemble", json!({"function": "helper"}));
+        assert!(err.message.contains("doesn't read riscv64"), "{}", err.message);
+        // Clean room has no deep engine: each function fails and says why.
+        let r = call(&e, "native_functions_decompile", json!({"addresses": ["helper", "main"]}));
+        assert_eq!(r["result"]["succeeded"], 0, "{r}");
+        let item = &r["result"]["items"][0];
+        assert!(item["ok"] == false && item["error"].as_str().unwrap().contains("doesn't read riscv64"), "{item}");
+    }
+
+    /// The xv6 build asked for `fork` in a kernel that names it `kfork`, twice: a miss names the
+    /// functions it may have meant.
+    #[test]
+    fn an_unknown_function_name_suggests_similar_ones() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let err = call_err(&e, "native_function_pseudocode", json!({"function": "helpr"}));
+        assert!(err.message.contains("Similar names here: helper"), "{}", err.message);
+        assert_eq!(err.details.as_ref().unwrap()["similar"][0], "helper");
+        let err = call_err(&e, "native_function_pseudocode", json!({"function": "elp"}));
+        assert!(err.message.contains("helper"), "{}", err.message);
+        let err = call_err(&e, "native_function_pseudocode", json!({"function": "zzzzzz"}));
+        assert!(!err.message.contains("Similar"), "{}", err.message);
+        assert_eq!(crate::tools::native_common::edit_distance("kfork", "fork"), 1);
+    }
 
     /// A long function's pseudo-C comes in pages (the lz4 run put 637 lines into a 120k-token
     /// context at once); each page says where it is and how to read on.

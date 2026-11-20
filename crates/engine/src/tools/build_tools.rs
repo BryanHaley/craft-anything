@@ -7,6 +7,7 @@
 //! what's never done unasked). Ids follow docs/tool-ids.md.
 
 use super::interaction_tools::{approve, inbox, inside, really_inside, resolve, workspace_of};
+use crate::history;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::Workspace;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -74,6 +75,15 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::WRITES_FILESYSTEM,
             schema_of::<EditParams>,
             build_file_edit,
+        ),
+        spec(
+            "build_file_restore",
+            "Restore a project file",
+            "Bring back a file in app/ or scratch/ from the project's history (snapshots before each build command and after each turn): the newest version unlike the file now, or a named snapshot.",
+            "Brings back an earlier version of one of the project's files.",
+            Effects::WRITES_FILESYSTEM.union(Effects::LAUNCHES_PROCESS),
+            schema_of::<RestoreParams>,
+            build_file_restore,
         ),
         spec(
             "build_checklist",
@@ -230,7 +240,34 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     if let Some(bytes) = stdin {
         run = run.stdin_bytes(bytes);
     }
-    let out = run.run()?;
+    let out = match run.run() {
+        Ok(out) => out,
+        // A program that keeps running (an emulator, a server, a game) is stopped at the limit:
+        // what it printed until then is the answer, not a failure (the xv6 builder ran QEMU this way
+        // and got only "took longer than 25 s and was stopped").
+        Err(e) if e.code == ErrorCode::TimedOut && e.details.as_ref().is_some_and(|d| d["deadline"] == "wall") => {
+            let partial = e.details.as_ref().map(|d| d["partial"].clone()).unwrap_or(Value::Null);
+            let after = snapshot(&cwd);
+            let files: Vec<Value> = after
+                .iter()
+                .filter(|(path, now)| before.get(*path) != Some(*now))
+                .take(200)
+                .map(|(path, (size, _))| {
+                    let rel = path.strip_prefix(&ws.root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| path.display().to_string());
+                    json!({"path": rel, "bytes": size, "new": !before.contains_key(path)})
+                })
+                .collect();
+            return Ok(ToolOutput::Value(json!({
+                "program": shown,
+                "timed_out": true,
+                "note": format!("It was still running at the {} s limit and was stopped (an emulator or a server keeps running): this is the end of what it printed by then. Raise timeout_secs to let it run longer, or have it write to a file.", p.timeout_secs.unwrap_or(60).clamp(1, 1800)),
+                "stdout": partial["stdout_tail"],
+                "stderr": partial["stderr_tail"],
+                "files": files,
+            })));
+        }
+        Err(e) => return Err(e),
+    };
     let after = snapshot(&cwd);
     let files: Vec<Value> = after
         .iter()
@@ -297,6 +334,19 @@ pub struct WriteParams {
     pub path: String,
     /// The whole new contents.
     pub content: String,
+    /// Add `content` to the end instead of replacing the file.
+    #[serde(default)]
+    pub append: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreParams {
+    /// A file in app/ or scratch/, e.g. `app/src/main.rs`.
+    pub path: String,
+    /// A snapshot id from an earlier result.
+    #[serde(default)]
+    pub snapshot: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -385,7 +435,7 @@ pub struct CommandParams {
 }
 
 /// The workspace this session is building, from the inbox a rebuild run attached.
-fn workspace(ctx: &Ctx<'_>) -> Result<Workspace, ToolError> {
+pub(super) fn workspace(ctx: &Ctx<'_>) -> Result<Workspace, ToolError> {
     inbox(ctx).as_ref().and_then(workspace_of).ok_or_else(|| {
         ToolError::new(ErrorCode::FeatureMissing, "These tools work only while a project is being built.")
             .with_remediation("Start a build (rebuild_start or the app), then use them from the builder.")
@@ -452,7 +502,7 @@ fn readable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<(PathBuf, bool),
 
 /// `rel` for writing: inside the project only. In Deep mode `original/…` names the original's
 /// folder, which is read-only, so it's refused rather than made as a project folder of that name.
-fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
+pub(super) fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
     let given = rel.replace('\\', "/");
     if original_dir(ctx, ws).is_some() && (given.starts_with(ORIGINAL_PREFIX) || given.trim_end_matches('/') == "original") {
         return Err(ToolError::invalid(format!("{rel} is in the original's folder, which is read-only."))
@@ -473,7 +523,7 @@ fn real_path_or(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn shown(ws: &Workspace, p: &Path) -> String {
+pub(super) fn shown(ws: &Workspace, p: &Path) -> String {
     let root = resolve(&ws.root, ".").unwrap_or_else(|| ws.root.clone());
     let rel = p.strip_prefix(&root).unwrap_or(p);
     if rel.as_os_str().is_empty() { ".".to_string() } else { rel.to_string_lossy().replace('\\', "/") }
@@ -564,7 +614,7 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     Ok(ToolOutput::Value(v))
 }
 
-fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
+pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
     if content.len() > MAX_WRITE {
         return Err(ToolError::invalid("That file is too big to write in one go (8 MB at most)."));
     }
@@ -704,8 +754,28 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let ws = workspace(ctx)?;
     let path = writable(ctx, &ws, &p.path)?;
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
-    write_checked(ctx, &path, &p.content)?;
-    let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
+    let before = std::fs::read_to_string(&path).ok();
+    let content = match (&before, p.append) {
+        (Some(old), true) if !old.is_empty() && !old.ends_with('\n') => format!("{old}\n{}", p.content),
+        (Some(old), true) => format!("{old}{}", p.content),
+        _ => p.content.clone(),
+    };
+    if path == ws.scratch_dir().join("FACTS.md")
+        && let Some(old) = &before
+        && old.len() >= FACTS_GUARD
+        && content.len() < old.len() / 2
+    {
+        return Err(ToolError::invalid(format!(
+            "This would replace scratch/FACTS.md ({} bytes) with {} bytes, dropping most of the facts in it: that file is what survives compaction.",
+            old.len(),
+            content.len()
+        ))
+        .with_remediation(
+            "Add new facts with append: true, correct one with build_file_edit, or write the whole file again with every fact that still holds.",
+        ));
+    }
+    write_checked(ctx, &path, &content)?;
+    let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
     if let Some(note) = place_note(&ws, &path) {
         out["note"] = json!(note);
     }
@@ -719,6 +789,45 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     Ok(ToolOutput::Value(out))
 }
 
+/// Below this size, a rewrite of scratch/FACTS.md isn't checked for what it drops.
+const FACTS_GUARD: usize = 1024;
+
+fn build_file_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: RestoreParams = parse_params(params)?;
+    let ws = workspace(ctx)?;
+    let path = writable(ctx, &ws, &p.path)?;
+    if ws.manifest.app_in_root || !(inside(&ws.app_dir(), &path) || inside(&ws.scratch_dir(), &path)) {
+        return Err(ToolError::invalid(format!("{} isn't in app/ or scratch/, the folders the project history keeps.", p.path)));
+    }
+    if p.snapshot.as_deref().is_some_and(|id| !(4..=40).contains(&id.len()) || !id.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err(ToolError::invalid("That isn't a snapshot id (4-40 hexadecimal digits).").with_remediation("Use an id from the snapshots this tool lists."));
+    }
+    accuracy_gate(ctx.session.accurate(), &ws, &path)?;
+    let enabled = ctx.session.settings.build.history;
+    let rel = path.strip_prefix(&ws.root).map(|r| r.to_string_lossy().replace('\\', "/")).map_err(|_| ToolError::invalid("That file isn't in the project."))?;
+    let off = |o: history::Off| ToolError::unsupported(format!("There's no history to restore from: {}.", o.words()));
+    let current = std::fs::read(&path).ok();
+    let Some((snap, bytes)) = history::contents(&ws, enabled, &rel, p.snapshot.as_deref(), current.as_deref()).map_err(off)? else {
+        let kept = history::snapshots_of(&ws, enabled, &rel).unwrap_or_default().len();
+        return Err(ToolError::invalid(format!("No snapshot holds a different version of {rel} ({kept} snapshot(s) have it)."))
+            .with_remediation("Name a snapshot from an earlier call, or rebuild the file from what you know."));
+    };
+    // Keep the file as it is now first, so this restore can be undone the same way.
+    let _ = history::snapshot(&ws, enabled, &format!("Before restoring {rel}"));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    }
+    craft_anything_platform::fs::write_atomic(&path, &bytes)?;
+    let snapshots: Vec<Value> =
+        history::snapshots_of(&ws, enabled, &rel).unwrap_or_default().iter().map(|s| json!({"snapshot": s.id, "when": s.when, "why": s.why})).collect();
+    Ok(ToolOutput::Value(json!({
+        "restored": rel,
+        "from": {"snapshot": snap.id, "when": snap.when, "why": snap.why},
+        "bytes": bytes.len(),
+        "snapshots": snapshots,
+    })))
+}
+
 fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: EditParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -727,7 +836,12 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
     let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
     let new = match (count, p.replace_all) {
-        (0, _) => return Err(ToolError::invalid(format!("old_text isn't in {}.", p.path)).with_remediation("Read the file again and copy the text exactly.")),
+        (0, _) => {
+            let near =
+                super::build_edits::nearest(&text, &p.old_text).map(|(line, near)| format!(" The closest line is {line}: {near:?}.")).unwrap_or_default();
+            return Err(ToolError::invalid(format!("old_text isn't in {}.{near}", p.path))
+                .with_remediation("Copy the text from the file exactly (read it again if the closest line isn't it)."));
+        }
         (1, _) | (_, true) => text.replace(p.old_text.as_str(), &p.new_text),
         (n, false) => {
             return Err(ToolError::invalid(format!("old_text appears {n} times in {}.", p.path))
@@ -736,6 +850,22 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     };
     write_checked(ctx, &path, &new)?;
     Ok(ToolOutput::Value(json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }})))
+}
+
+/// What to run after a build command that succeeded, set by a higher layer (the OS kind boots the
+/// kernel just built and compares it with the original). Its result goes in the command's result
+/// as `after_build`, so every build comes with evidence of what it does: the xv6 builder said its
+/// shell prompt appeared when the kernel still faulted, and nothing checked. `None` when it has
+/// nothing to say for this project (another kind, nothing new built).
+pub struct AfterBuild(pub AfterBuildFn);
+
+/// The check [`AfterBuild`] runs: the session, the project, and the call's cancel.
+pub type AfterBuildFn = std::sync::Arc<dyn Fn(&crate::Session, &Workspace, &crate::CancelToken) -> Option<Value> + Send + Sync>;
+
+/// Whether `command` builds or tests (one of [`BUILD_WORDS`]).
+fn builds(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    BUILD_WORDS.iter().any(|w| lower.contains(w))
 }
 
 /// Commands that build or test: their exit code is the result a builder acts on.
@@ -807,6 +937,16 @@ pub fn command_warnings(command: &str, stdout: &str, stderr: &str, success: bool
         }
         i += 1;
     }
+    // PowerShell inline through cmd.exe (the command's shell on Windows): cmd reads |, &, ^ and
+    // quotes first, so `$_`, pipes and quoted patterns reach PowerShell changed (the xv6 builder
+    // lost `$_` twice and its quoted greps found nothing).
+    let ps_inline = (lower.contains("powershell") || lower.contains("pwsh")) && (lower.contains(" -command") || lower.contains(" -c "));
+    if ps_inline && (command.contains("$_") || command.contains('|') || command.matches('"').count() > 2) {
+        out.push(json!({
+            "kind": "shell_quoting",
+            "text": "This runs PowerShell inline through cmd.exe, which handles |, &, ^ and quotes first, so $_, pipes and quoted text may not reach PowerShell as written. Write the script to scratch/ (a .ps1) and run powershell -File with it, or run the program with build_program_run (no shell).",
+        }));
+    }
     if success {
         let text = format!("{stdout}\n{stderr}");
         if let Some(line) = text.lines().find(|l| {
@@ -831,6 +971,8 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let inner = app.join("app");
     let had_inner = inner.is_dir();
     let before_top = top_files(&app);
+    // A command can change any file: keep the project as it is first (when anything changed).
+    let snapshot = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before running: {}", p.command.chars().take(160).collect::<String>()));
     let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
@@ -867,6 +1009,18 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     });
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
+    }
+    if let Ok(Some(s)) = snapshot {
+        v["snapshot_before"] = json!(s.id);
+    }
+    if out.success
+        && builds(&p.command)
+        && let Some(after) = ctx.session.ext.get::<AfterBuild>()
+    {
+        ctx.report(None, "Checking what the new build does…");
+        if let Some(result) = (after.0)(ctx.session, &ws, &ctx.cancel) {
+            v["after_build"] = result;
+        }
     }
     // A model that reads file paths and commands from one base starts with `cd app`, or makes its
     // project with `cargo new app`, from inside app/.
@@ -964,8 +1118,72 @@ mod tests {
         assert_eq!(page["more"], true);
         // Not found, ambiguous, outside the project.
         assert!(call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "nope", "new_text": "x"})).is_err());
+        let near = call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "println!(\"hullo\");", "new_text": "x"})).unwrap_err();
+        assert!(near.message.contains("closest line is 2"), "{near:?}");
         assert!(call(&e, "build_file_read", json!({"path": "../../etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
+    }
+
+    /// The xv6 build replaced its 24 KB FACTS.md with 5.7 KB of new facts, then rebuilt it from
+    /// memory: facts are appended, and a write that drops most of them is refused.
+    #[test]
+    fn facts_are_appended_and_never_wiped_by_one_write() {
+        let (_dir, ws, e) = building();
+        let facts = ws.scratch_dir().join("FACTS.md");
+        let first: String = (0..60).map(|i| format!("- fact {i}: offset 0x{i:x}\n")).collect();
+        call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": first})).unwrap();
+        call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- NOFILE is 16 (fdalloc)", "append": true})).unwrap();
+        let text = std::fs::read_to_string(&facts).unwrap();
+        assert!(text.starts_with("- fact 0:") && text.ends_with("- fact 59: offset 0x3b\n- NOFILE is 16 (fdalloc)"), "{text}");
+        let err = e
+            .call(
+                "build_file_write",
+                json!({"path": "scratch/FACTS.md", "content": "- only the new facts\n"}),
+                CallOptions::new(Caller::Mcp).with_consent(Consent::Granted),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("dropping most of the facts") && err.remediation.as_deref().unwrap_or("").contains("append: true"), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&facts).unwrap(), text, "the refused write changed nothing");
+        // A correction in place, and a rewrite that keeps the facts, go ahead.
+        call(&e, "build_file_edit", json!({"path": "scratch/FACTS.md", "old_text": "NOFILE is 16", "new_text": "NOFILE is 16 (argfd too)"})).unwrap();
+        call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": format!("# Facts\n{text}")})).unwrap();
+        // Other files are written as before.
+        call(&e, "build_file_write", json!({"path": "app/notes.txt", "content": "x"})).unwrap();
+    }
+
+    /// The xv6 build broke three files with a PowerShell replace and rebuilt them from its own
+    /// transcript: a snapshot before each command brings a file back in one call.
+    #[test]
+    fn a_file_a_command_broke_is_restored_from_the_snapshot_before_it() {
+        let has_git = Process::new("git").arg("--version").timeout(Duration::from_secs(20)).run().is_ok_and(|o| o.success);
+        if !has_git {
+            eprintln!("git isn't installed: skipped");
+            return;
+        }
+        let (_dir, ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/src/main.rs", "content": "fn main() { run(1); }\n"})).unwrap();
+        let breaking = if cfg!(windows) { "echo fn main* { run*1); }> src\\main.rs" } else { "echo 'fn main* { run*1); }' > src/main.rs" };
+        let ran = call(&e, "build_command_run", json!({"command": breaking})).unwrap();
+        assert!(ran["snapshot_before"].is_string(), "{ran}");
+        let main = ws.app_dir().join("src").join("main.rs");
+        assert!(std::fs::read_to_string(&main).unwrap().contains("main*"));
+        let restored = call(&e, "build_file_restore", json!({"path": "app/src/main.rs"})).unwrap();
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "fn main() { run(1); }\n");
+        assert_eq!(restored["from"]["snapshot"], ran["snapshot_before"]);
+        // The broken version was kept before the restore, so the restore can be undone.
+        assert!(restored["snapshots"].as_array().unwrap().len() >= 2, "{restored}");
+        // Nothing different to bring back, a bad id, and a file outside app/ and scratch/.
+        assert!(call(&e, "build_file_restore", json!({"path": "app/src/main.rs", "snapshot": "--output=x"})).is_err());
+        assert!(call(&e, "build_file_restore", json!({"path": "checks/notes.md"})).is_err());
+        // Turned off: nothing is kept.
+        let mut s = crate::testing::session();
+        s.settings.build.history = false;
+        let dir = s.config_dir();
+        let ws2 = Workspace::create(&dir, "Off", "A notes app", crate::workspace::TargetRef::None).unwrap();
+        s.ext.insert(Arc::new(InboxDir(ws2.inbox_dir())));
+        let e2 = Engine::new(s);
+        let ran = call(&e2, "build_command_run", json!({"command": "echo hi"})).unwrap();
+        assert!(ran.get("snapshot_before").is_none() && !ws2.root.join(".git").exists(), "{ran}");
     }
 
     /// "Work on my project" keeps the app in the project root: the default listing must be that
@@ -1141,6 +1359,10 @@ mod tests {
         assert_eq!(kinds("cargo build 2>&1 | findstr /C:\"error\"", "", false), ["exit_code_not_the_builds"]);
         assert_eq!(kinds("cd sub && cargo test | tail -20", "", true), ["exit_code_not_the_builds"]);
         assert!(kinds("cargo build", "", true).is_empty());
+        // PowerShell inline through cmd.exe.
+        assert_eq!(kinds(r#"powershell -NoProfile -Command "Get-ChildItem | ForEach-Object { $_.Name }""#, "", true), ["shell_quoting"]);
+        assert_eq!(kinds(r#"powershell -Command "Select-String -Path 'a.rs' -Pattern \"x\" ""#, "", true), ["shell_quoting"]);
+        assert!(kinds(r"powershell -ExecutionPolicy Bypass -File scratch\grep.ps1", "", true).is_empty(), "a script file is fine");
         assert!(kinds("cargo build > out.txt 2>&1", "", true).is_empty(), "a file, not a pipe");
         assert!(kinds("dir | findstr lz4", "", true).is_empty(), "not a build");
         assert!(kinds("cargo build || echo failed", "", true).is_empty(), "|| is or, not a pipe");
@@ -1260,6 +1482,28 @@ mod tests {
         assert!(call(&e, "build_program_run", json!({"program": me, "cwd": "elsewhere"})).unwrap_err().message.contains("cwd"));
     }
 
+    /// The xv6 builder ran QEMU with build_program_run, which never exits on its own, and every run
+    /// came back as a failure. A run stopped at its limit gives back what it printed by then.
+    #[test]
+    fn a_program_still_running_at_its_limit_gives_back_its_output() {
+        let (_d, _ws, e) = building();
+        e.session().settings.auto_mode = true;
+        let (program, args) = if cfg!(windows) {
+            (
+                std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+                vec!["/C".to_string(), "echo booting & ping -n 30 127.0.0.1 >NUL".to_string()],
+            )
+        } else {
+            ("/bin/sh".to_string(), vec!["-c".to_string(), "echo booting; sleep 30".to_string()])
+        };
+        let started = std::time::Instant::now();
+        let out = call(&e, "build_program_run", json!({"program": program, "args": args, "timeout_secs": 2})).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "stopped at its limit");
+        assert_eq!(out["timed_out"], true, "{out}");
+        assert!(out["stdout"].as_str().unwrap().contains("booting"), "{out}");
+        assert!(out["note"].as_str().unwrap().contains("still running"), "{out}");
+    }
+
     /// The original itself, run by hand: `CRAFT_ANYTHING_LIVE_PROGRAM=<lz4.exe> cargo test … --ignored`.
     /// Compresses a file whose name has a space, from scratch/, and lists the file it wrote.
     #[test]
@@ -1290,6 +1534,26 @@ mod tests {
 
     /// R5.4: a local model ran `cd app && cargo build` from inside app/, reading file paths and
     /// commands from one base.
+    /// The xv6 builder said its shell prompt appeared when the kernel still faulted: a build that
+    /// succeeded comes back with what the after-build check (set by a higher layer) found.
+    #[test]
+    fn a_build_that_succeeds_comes_back_with_the_after_build_check() {
+        let (_dir, _ws, e) = building();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        e.session().ext.insert(Arc::new(AfterBuild(Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(json!({"boot": "init faults at 0xbc"}))
+        }))));
+        let built = call(&e, "build_command_run", json!({"command": "echo make done"})).unwrap();
+        assert_eq!(built["after_build"]["boot"], "init faults at 0xbc", "{built}");
+        let failed = call(&e, "build_command_run", json!({"command": "echo make && exit 1"})).unwrap();
+        assert!(failed.get("after_build").is_none(), "only after a build that succeeded: {failed}");
+        let other = call(&e, "build_command_run", json!({"command": "echo hi"})).unwrap();
+        assert!(other.get("after_build").is_none(), "only after a build: {other}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn a_command_says_where_it_ran() {
         let (_d, _ws, e) = building();

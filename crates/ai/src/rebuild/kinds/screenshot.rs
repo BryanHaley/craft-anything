@@ -303,7 +303,8 @@ pub(super) const NO_PROGRAM: &str = "There's no built program to start yet.";
 pub(super) fn run_with(cx: &CheckCx, option: &str, file: &Path) -> Result<OwnRun, ToolError> {
     let app = cx.ws.app_dir();
     let godot = cx.godot();
-    let Some((program, args)) = launch(&app, godot.as_deref()) else { return Ok(OwnRun::NoProgram) };
+    // A kernel's checks run its host program (app/host), which can run on this computer.
+    let Some((program, args)) = super::os::host_program(&app).or_else(|| launch(&app, godot.as_deref())) else { return Ok(OwnRun::NoProgram) };
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     }

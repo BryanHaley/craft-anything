@@ -709,7 +709,18 @@ impl Workspace {
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
         std::fs::create_dir_all(projects_dir).map_err(|e| ToolError::io(projects_dir.display(), e))?;
-        let base = slug(name);
+        let mut base = slug(name);
+        // A target folder that sits in the projects folder under the same name (the xv6 target
+        // in D:/Projects/xv6-target) made its project `xv6-target-2`: name it for what it is.
+        let target_dir = match &target {
+            TargetRef::Local { path } if path.is_dir() => Some(path.clone()),
+            TargetRef::Local { path } => path.parent().map(Path::to_path_buf),
+            _ => None,
+        };
+        let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+        if target_dir.is_some_and(|t| same(&projects_dir.join(&base), &t)) {
+            base = format!("{base}-rebuild");
+        }
         let mut root = projects_dir.join(&base);
         let mut n = 2;
         // create_dir (not _all) fails if the folder exists, so two creators never share one.
@@ -1527,6 +1538,25 @@ pub fn default_projects_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The xv6 target sat in the projects folder as `xv6-target`, so its project became
+    /// `xv6-target-2`. A project named after a target folder beside it says what it is.
+    #[test]
+    fn a_project_beside_its_target_folder_is_named_as_its_rebuild() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("xv6-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("kernel"), b"\x7fELF").unwrap();
+        let ws = Workspace::create(d.path(), "xv6-target", "Rebuild it", TargetRef::Local { path: target.clone() }).unwrap();
+        assert!(ws.root.ends_with("xv6-target-rebuild"), "{}", ws.root.display());
+        // A file in that folder as the target, too.
+        let ws = Workspace::create(d.path(), "xv6-target", "Rebuild it", TargetRef::Local { path: target.join("kernel") }).unwrap();
+        assert!(ws.root.ends_with("xv6-target-rebuild-2"), "{}", ws.root.display());
+        // A name that only happens to match another folder still gets a number.
+        std::fs::create_dir_all(d.path().join("Snake")).unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        assert!(ws.root.ends_with("Snake-2") || ws.root.ends_with("snake-2"), "{}", ws.root.display());
+    }
 
     #[test]
     fn a_message_takes_picture_files_up_to_20_mb() {

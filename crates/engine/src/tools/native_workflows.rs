@@ -189,6 +189,7 @@ pub struct ProcParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address.
+    #[serde(alias = "address")]
     pub function: String,
 }
 
@@ -211,6 +212,7 @@ pub struct FunctionParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address.
+    #[serde(alias = "address")]
     pub function: String,
     /// complete (default) returns the full dossier; summary returns counts plus a reference to page
     /// big facets (assembly, callers…) with core_evidence_browse.
@@ -329,6 +331,7 @@ pub struct ValueParams {
     #[serde(default)]
     pub document: Option<String>,
     /// Function name or address.
+    #[serde(alias = "address")]
     pub function: String,
     /// Callee levels to follow (0..=16, default 3).
     #[serde(default = "v_depth")]
@@ -521,6 +524,12 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         return Err(ToolError::invalid("at most 64 functions per batch"));
     }
     let st = native(ctx)?;
+    // Code the built-in decoder can't read (RISC-V) goes to the deep engine one function at a
+    // time, as native_function_pseudocode does: in the xv6 run the built-in lifter gave four empty
+    // bodies here, and the builder took that to mean Ghidra was gone.
+    if !st.prog.decoded {
+        return decompile_each_deep(ctx, &p);
+    }
     let t = ctx.session.active()?;
     let user = user_names(t);
     let names = |a: u64| user.get(&a).cloned();
@@ -548,6 +557,37 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         .coverage(Coverage::complete(n as u64))
         .locations(locations)
         .limitation(Limitation::new("pseudo_code_inferred", "pseudo-C from the clean-room lifter is register-level and approximate"))
+        .build()?;
+    Ok(ToolOutput::evidence(e))
+}
+
+/// [`native_functions_decompile`] for undecoded code: each function through
+/// native_function_pseudocode (the deep engine), its failure said per function.
+fn decompile_each_deep(ctx: &mut Ctx<'_>, p: &BatchParams) -> Result<ToolOutput, ToolError> {
+    let mut items = Vec::new();
+    let mut ok = 0;
+    let mut engine = String::new();
+    for (i, a) in p.addresses.iter().enumerate() {
+        ctx.cancel.check()?;
+        ctx.report(Some(i as f32 / p.addresses.len().max(1) as f32), format!("decompiling {a}"));
+        match super::native_function::pseudocode_for(ctx, a) {
+            Ok(out) => {
+                let r = out.to_json();
+                let r = r.get("result").cloned().unwrap_or(Value::Null);
+                ok += 1;
+                engine = r.get("engine").and_then(Value::as_str).unwrap_or_default().to_string();
+                items.push(json!({"input": a, "ok": true, "entry": r.get("entry"), "signature": r.get("signature"), "pseudo_code": r.get("pseudo_code"), "more": r.get("more")}));
+            }
+            Err(e) => items.push(json!({"input": a, "ok": false, "error": e.message, "remediation": e.remediation})),
+        }
+    }
+    let n = p.addresses.len();
+    let e = super::native_common::ev(ctx, "native_functions_decompile", params_json(p))?
+        .result(json!({"items": items, "succeeded": ok, "failed": n - ok, "engine": engine}))
+        .summary(format!("Decompiled {ok} of {n} functions with the deep engine (the built-in decoder doesn't read this code)."))
+        .confidence(Confidence::Inferred)
+        .coverage(Coverage::complete(n as u64))
+        .limitation(Limitation::new("deep_engine", "pseudo-C from the deep engine (Ghidra), one function at a time"))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }

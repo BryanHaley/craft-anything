@@ -28,7 +28,7 @@ fn follow_up(message: &str, k: &str) -> String {
     super::follow_up(message, kind(k).as_ref(), false)
 }
 fn locate(path: &Path, k: &str) -> (PathBuf, Option<PathBuf>) {
-    super::locate(path, kind(k).studies_folder())
+    super::find_program(path, kind(k).as_ref())
 }
 
 #[test]
@@ -742,6 +742,43 @@ mod typed_retries {
         }
     }
 
+    /// The xv6 build's model server went down for hours; three tries over six minutes ended a build
+    /// that had run for a day. A server that can't be reached is waited for, longer each time, up
+    /// to UNREACHABLE_WAIT in all, and the build carries on once it answers.
+    #[test]
+    fn an_unreachable_server_is_waited_for_with_longer_gaps_then_the_build_carries_on() {
+        let unreachable = Some(TurnFailure::new(FailureKind::Unreachable));
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let mut agent = FailingConversation::new([unreachable, unreachable, unreachable, unreachable, unreachable, unreachable, unreachable, None], true);
+        agent.message = "GMK: Couldn't reach GMK: timeout: connect";
+        let mut waits = Vec::new();
+        let result = worker.turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+            waits.push(seconds);
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), "Done", "it carries on once the server answers");
+        assert_eq!(waits, [30, 60, 120, 240, 480, 900, 900], "longer each time, at most 15 minutes");
+        // A server that never comes back is given up after UNREACHABLE_WAIT in all.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let mut agent = FailingConversation::new(std::iter::repeat_n(unreachable, 200), true);
+        agent.message = "GMK: Couldn't reach GMK: timeout: connect";
+        let mut waited = 0u64;
+        let result = worker.turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, seconds| {
+            waited += seconds;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(waited, crate::failure::UNREACHABLE_WAIT);
+        // The classification comes from the typed detail on the network error.
+        let e = ToolError::new(ErrorCode::EngineMissing, "Couldn't reach GMK: timeout: connect").with_details(serde_json::json!({"unreachable": true}));
+        let f = TurnFailure::from_api(&e);
+        assert!(f.kind == FailureKind::Unreachable && f.retryable());
+    }
+
     /// Typed setup errors stop at once, even when their text contains a retry hint.
     #[test]
     fn setup_errors_do_not_retry_even_with_a_wait_in_the_message() {
@@ -905,8 +942,16 @@ mod typed_retries {
             }
             script.turns.push_back(Err(ToolError::new(ErrorCode::OverLimit, "服务限流").with_details(json!({"status":429,"retry_after_secs":3}))));
             script.turns.push_back(turn(vec![Block::Text { text: "Built the notes app".into() }], StopReason::EndTurn));
-            let slot =
-                ModelSlot { name: "Scripted".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let slot = ModelSlot {
+                name: "Scripted".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
             let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core, craft_anything_engine::Toolset::Build]);
             let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
             let mut waits = Vec::new();
@@ -1128,6 +1173,12 @@ fn games_get_the_mechanics_sheet_and_decompile_only_in_deep_mode() {
     assert!(clean.contains("nothing inside the program, its files or its folder was read") && !clean.contains("core_target_open"), "{clean}");
     // Deep mode requires decompiling before estimating, and says to wait for Ghidra.
     assert!(deep.contains("decompile the program before you estimate anything") && deep.contains("only after you looked for it in the code"));
+    // Debug information first: its types show the program's structure before any code is planned.
+    let (types, pseudo) = (deep.find("ask native_types_list").unwrap(), deep.find("read each with native_function_pseudocode").unwrap());
+    assert!(types < pseudo && deep.contains("before you plan any code"), "{deep}");
+    // What the xv6 kernel's review found: dropped failure paths, typed-out constants, unproven claims.
+    assert!(deep.contains("Keep every failure path") && deep.contains("TRAPFRAME + 1") && deep.contains("cites the evidence id"), "{deep}");
+    assert!(deep.contains("debug prints and probes"), "every build finishes clean");
     // It says which decompiler it really has.
     assert!(deep.contains("Ghidra isn't installed") && deep.contains("built-in decompiler"));
     // Generated assets replace the original's art; its sounds and the rest still come from the game.
@@ -1244,7 +1295,7 @@ impl TargetKind for SlidesKind {
 #[test]
 fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let mut kinds = KindRegistry::built_in();
-    assert_eq!(kinds.ids(), ["website", "game", "app"]);
+    assert_eq!(kinds.ids(), ["website", "game", "os", "app"]);
     kinds.register(Arc::new(SlidesKind));
     let (k, stack) = kinds.choose("Make slides about our product", &TargetRef::None, true).unwrap();
     assert_eq!((k.id(), stack), ("slides", "Markdown slides"));
@@ -1252,7 +1303,7 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     assert_eq!(kinds.choose("A notes tool", &TargetRef::None, true).unwrap().0.id(), "app", "app is still the fallback");
     // Registering the same id again replaces it.
     kinds.register(Arc::new(SlidesKind));
-    assert_eq!(kinds.ids(), ["website", "game", "app", "slides"]);
+    assert_eq!(kinds.ids(), ["website", "game", "os", "app", "slides"]);
 
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Deck", "Make slides", TargetRef::None).unwrap();
@@ -1390,7 +1441,16 @@ fn an_api_backend_builds_with_the_build_tools() {
         ]),
         seen: Arc::default(),
     };
-    let slot = ModelSlot { name: "Scripted".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+    let slot = ModelSlot {
+        name: "Scripted".into(),
+        model: Box::new(script),
+        local: false,
+        effort: None,
+        max_turns: 10,
+        context_tokens: 0,
+        compact: None,
+        stall: None,
+    };
     let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core, craft_anything_engine::Toolset::Build]);
     let mut api = ApiConversation::start_with(Arc::new(EngineHost(engine)), vec![slot], LoopConfig::default(), enabled).unwrap();
     let reply = w.turn(&mut ws, &mut api, "Build it.", true, None).unwrap();
@@ -2118,7 +2178,16 @@ mod picking_up_a_build {
             seen: Arc::clone(&seen),
         };
         let mut worker = check_worker(&ws, false);
-        let slot = ModelSlot { name: "Scripted".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot = ModelSlot {
+            name: "Scripted".into(),
+            model: Box::new(script),
+            local: true,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            compact: None,
+            stall: None,
+        };
         let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
         let entry = crate::BackendEntry {
             config: crate::BackendConfig {
@@ -2229,8 +2298,16 @@ mod picking_up_a_build {
                     dir: notes::notes_dir(&ws.inbox_dir()),
                     text,
                 };
-                let slot =
-                    ModelSlot { name: "Scripted".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+                let slot = ModelSlot {
+                    name: "Scripted".into(),
+                    model: Box::new(model),
+                    local: true,
+                    effort: None,
+                    max_turns: 10,
+                    context_tokens: 0,
+                    compact: None,
+                    stall: None,
+                };
                 let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
                 let entry = crate::BackendEntry {
                     config: crate::BackendConfig {
@@ -4652,6 +4729,9 @@ fn the_accuracy_brief_forbids_inventing_and_names_whats_missing() {
     let invent = brief.find("Never invent code").unwrap();
     assert!(invent < 200, "near the top: at {invent}");
     assert!(brief.contains("from memory") && brief.contains("read the original's own code, or emulate it"));
+    assert!(brief.contains("never copies of them") && brief.contains("never from a literal"), "the host tests the build's own code");
+    // The symbol phase starts from debug information when the program has it.
+    assert!(brief.find("native_types_list").unwrap() < brief.find("Then decompile the parts that matter").unwrap());
     for (_, step) in craft_anything_engine::tools::build_tools::ACCURACY_STEPS {
         assert!(brief.contains(step), "the checklist tool's step {step:?} is in the brief");
     }
@@ -4777,8 +4857,16 @@ fn the_audit_compares_each_function_with_the_originals_routine() {
     };
     let w = check_worker(&ws, true);
     w.engine.session().settings.accurate_mode = true;
-    let slot =
-        crate::agent::ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 1, context_tokens: 0, compact: None };
+    let slot = crate::agent::ModelSlot {
+        name: "GMK".into(),
+        model: Box::new(script),
+        local: true,
+        effort: None,
+        max_turns: 1,
+        context_tokens: 0,
+        compact: None,
+        stall: None,
+    };
     let mut w = w;
     w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
     let run = |w: &Worker, round: u32| w.run_checks(&ws, &AuditKind, round).unwrap().remove(0);
@@ -4825,4 +4913,37 @@ impl TargetKind for AuditKind {
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
         vec![Box::new(kinds::audit::AccuracyAuditCheck)]
     }
+}
+
+/// An operating system is its own kind: a folder with a RISC-V kernel and its disk, or a request
+/// for a kernel, is rebuilt as a bare-metal kernel, booted and compared by console sessions; an
+/// ordinary program stays an app.
+#[test]
+fn a_kernel_target_is_an_operating_system() {
+    let kinds = KindRegistry::built_in();
+    let d = tempfile::tempdir().unwrap();
+    let mut elf = vec![0u8; 0x200];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+    std::fs::write(d.path().join("kernel"), &elf).unwrap();
+    std::fs::write(d.path().join("fs.img"), [0u8; 512]).unwrap();
+    let (k, stack) = kinds.choose("Recreate it in Rust", &TargetRef::Local { path: d.path().to_path_buf() }, true).unwrap();
+    assert_eq!((k.id(), stack), ("os", kinds::os::KERNEL_STACK));
+    let (k, _) = kinds.choose("Write a small operating system kernel", &TargetRef::None, true).unwrap();
+    assert_eq!(k.id(), "os");
+    let (k, _) = kinds.choose("A notes app", &TargetRef::None, true).unwrap();
+    assert_eq!(k.id(), "app");
+    let ws = Workspace::create(d.path(), "xv6", "Recreate it in Rust", TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
+    let ids: Vec<&str> = kinds.get("os").unwrap().checks(&ws).iter().map(|c| c.id()).collect();
+    assert_eq!(ids, ["build", "boot", "accuracy", "accuracy-audit"]);
+    let b = brief(&ws, "os", true, true, None, false, None);
+    assert!(b.contains("app/kernel/") && b.contains("app/host/") && b.contains("riscv64gc-unknown-none-elf"), "{b}");
+    assert!(b.contains("native_function_disassemble") && b.contains("never write it from memory") && b.contains("thorough: true"), "{b}");
+    // The study looks at the kernel in the folder (so Ghidra analyses it ahead of the build), and
+    // doesn't list the folder's maps and pictures as for a game.
+    assert_eq!(locate(d.path(), "os"), (d.path().join("kernel"), None));
+    assert_eq!(locate(&d.path().join("kernel"), "os"), (d.path().join("kernel"), None));
 }

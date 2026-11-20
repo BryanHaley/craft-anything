@@ -527,6 +527,7 @@ pub const ENGINES: &[ExternalEngine] = &[
     // Reading videos (the original's walkthroughs). Often unpacked by hand or shipped inside another
     // tool under a longer name: set its path in Settings → Engines then.
     manual("ffmpeg", "FFmpeg", "Looking at videos frame by frame", &["ffmpeg"], &["ffmpeg.exe"]),
+    manual("qemu", "QEMU (RISC-V)", "Booting operating systems and firmware", &["qemu-system-riscv64"], &["qemu-system-riscv64.exe"]),
 ];
 
 /// Windows installs ImageMagick in a versioned folder (`ImageMagick-7.1.1-Q16-HDRI`) under Program Files.

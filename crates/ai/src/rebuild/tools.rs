@@ -114,6 +114,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: rebuild_questions_list,
         },
         ToolSpec {
+            id: "rebuild_kernel_boot",
+            title: "Boot my kernel",
+            summary: "For an operating system rebuild: boot the kernel built in app/kernel in QEMU, with a copy of the original's disk, type the same shell commands as the boot check, and compare the console with the original's, command by command (the boot's lines, then each command's output). Returns whether it matched, each difference, and your kernel's own console session. Build it first (cargo build --release in app/kernel). About a minute.",
+            beginner: "Boots the rebuilt kernel and compares it with the original.",
+            toolset: Toolset::Build,
+            effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<KernelBootParams>,
+            run: rebuild_kernel_boot,
+        },
+        ToolSpec {
             id: "rebuild_check",
             title: "Check my build",
             summary: "For the builder: test the project's current build against the original now, with the same checks Craft Anything runs after each turn (a website's likeness at each width with the padding, colour, font and layout differences; an app's or game's picture against the original's; whether it builds; the mechanics sheet; credits). The project's running build answers it, so the builder can fix what it lists and check again before replying. Not counted as a round. project defaults to the project this tool server works for.",
@@ -200,6 +211,18 @@ pub struct ConversationParams {
     /// Oldest first (default: newest first).
     #[serde(default)]
     pub oldest_first: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBootParams {
+    /// The project's folder; default: the project this tool server was started for.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+    /// Also boot a second time and run the original disk's own test programs on both kernels,
+    /// comparing their verdicts, as the boot check does: many minutes, for before finishing.
+    #[serde(default)]
+    pub thorough: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -564,6 +587,43 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     }
 }
 
+fn rebuild_kernel_boot(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: KernelBootParams = parse_params(params)?;
+    let project = p
+        .project
+        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
+        .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
+    let ws = open(&project)?;
+    let qemu = craft_anything_engines::locate("qemu", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir()).ok_or_else(|| {
+        ToolError::new(ErrorCode::EngineMissing, "QEMU isn't installed or set.")
+            .with_remediation("Set the path to qemu-system-riscv64 in Settings → Engines (engines.tools.qemu).")
+    })?;
+    // Its own folder, apart from the check rounds' (a check may run while the builder boots).
+    let work = ws.checks_dir().join("self-boot");
+    let _ = std::fs::remove_dir_all(&work);
+    let stop = kinds::CheckStop::from(&ctx.cancel);
+    let mut said = Vec::new();
+    let report = kinds::os::boot_and_compare(&ws, &qemu, &work, &stop, &mut |text| said.push(text.to_string()), p.thorough)?;
+    for text in said {
+        ctx.report(None, text);
+    }
+    let report = match report {
+        Ok(r) => r,
+        Err(kinds::os::BootBlocked::CouldntCheck(why)) => return Err(ToolError::new(ErrorCode::NotSupported, format!("Couldn't boot and compare: {why}"))),
+        Err(kinds::os::BootBlocked::NotBuilt(why)) => {
+            return Err(ToolError::new(ErrorCode::NotFound, why).with_remediation("Build the kernel, then boot it again."));
+        }
+    };
+    let rows: Vec<Value> = report.rows.iter().map(|(what, same, diff)| json!({"what": what, "matches": same, "difference": diff})).collect();
+    Ok(ToolOutput::Value(json!({
+        "matches": report.passed(),
+        "summary": report.note(),
+        "compared": rows,
+        "your_session": report.session,
+        "session_file": "checks/self-boot/session.json",
+    })))
+}
+
 /// Why `rebuild_check` got no report: a run took the check and it is still going (a step may be
 /// stuck), or no run took it at all.
 fn unanswered(taken: bool, minutes: u64) -> ToolError {
@@ -580,6 +640,43 @@ fn unanswered(taken: bool, minutes: u64) -> ToolError {
 mod tests {
     use super::*;
     use craft_anything_engine::{CallOptions, Caller, Consent, Engine};
+
+    /// The xv6 builder couldn't boot its kernel during its turn (QEMU isn't on its PATH, and an
+    /// API builder can't call rebuild_check): rebuild_kernel_boot boots it as the check does. Here,
+    /// what it says before booting anything; the boot itself is the os module's live test.
+    #[test]
+    fn the_builder_boots_its_kernel_only_once_it_is_built_and_qemu_is_set() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("xv6");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut elf = vec![0u8; 0x200];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        std::fs::write(target.join("kernel"), &elf).unwrap();
+        std::fs::write(target.join("fs.img"), [0u8; 512]).unwrap();
+        let ws = Workspace::create(d.path(), "xv6 rebuild", "Recreate this kernel", TargetRef::Local { path: target }).unwrap();
+        let call = |s: craft_anything_engine::Session| {
+            Engine::shared(s, specs())
+                .call("rebuild_kernel_boot", json!({"project": ws.root.display().to_string()}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted))
+                .unwrap_err()
+        };
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.deep_mode = true;
+        let err = call(s);
+        assert!(err.message.contains("QEMU isn't installed"), "{err:?}");
+        // With QEMU set (a stand-in: nothing is booted), a kernel not built yet is said first.
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.deep_mode = true;
+        let qemu = d.path().join("qemu-system-riscv64.exe");
+        std::fs::write(&qemu, b"not run").unwrap();
+        s.settings.engines.tools.qemu = Some(qemu.clone());
+        let err = call(s);
+        assert!(err.message.contains("No kernel built yet") && err.remediation.as_deref().unwrap_or("").contains("Build the kernel"), "{err:?}");
+        assert!(!ws.capture_dir().join("os").join("original-session.json").exists(), "the original wasn't booted for nothing");
+    }
 
     #[test]
     fn a_questions_cost_is_counted_in_the_projects_usage() {

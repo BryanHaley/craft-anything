@@ -889,6 +889,14 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             changed |= widgets::toggle(ui, &mut b.play_check, "Play both").changed();
         },
     );
+    row(
+        ui,
+        "Project history",
+        "Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.",
+        |ui| {
+            changed |= widgets::toggle(ui, &mut b.history, "Keep a history").changed();
+        },
+    );
     row(ui, "Builds at once", "How many projects may build at the same time. More wait their turn.", |ui| {
         changed |= number(ui, &mut b.parallel, 1..=8, "", "");
     });

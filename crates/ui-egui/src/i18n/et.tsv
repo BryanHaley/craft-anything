@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	Käivita .NET-i meetodid valitud sisenditega
 High accuracy	Suur täpsus
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep ja ehitus, mis tõestab vastavust: see selgitab kõigepealt välja originaali nimed, liidesed ja tähtsad rutiinid, seejärel testib oma rutiine originaali juhtumitega ja võrdleb liideseid täpselt.
 Run a program with arguments, no shell	Käivita programm argumentidega, ilma shellita
+Boot it	Käivita
+Your kernel boots	Sinu tuum käivitub
+Ask for a change, e.g. "add an uptime command"	Palu muudatust, nt „lisa käsk uptime“
+Project history	Projekti ajalugu
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	Hoiab iga projekti faile selle kaustas olevas git-hoidlas, hetktõmmisega enne iga ehituskäsku ja pärast iga käiku, et mõne sammu rikutud faili saaks tagasi tuua. Vajab gitti.
+Keep a history	Hoia ajalugu
+Restore a project file	Taasta projekti fail
+Boot my kernel	Käivita minu tuum
+Edit several places	Muuda mitut kohta
+Note a hypothesis	Märgi hüpotees üles
+Types from debug info	Tüübid silumisteabest
+Type layout	Tüübi paigutus

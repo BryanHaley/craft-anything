@@ -50,6 +50,9 @@ pub const ALWAYS_OFFERED: &[&str] = &[
     "build_file_write",
     "build_file_read",
     "build_command_run",
+    // Several edits at once (instead of a patch script) and the record of what was ruled out.
+    "build_files_edit",
+    "build_hypothesis_note",
 ];
 
 /// The tools a Deep build of a program reads the original with: its brief sends it to these, so a
@@ -65,6 +68,10 @@ pub const DEEP_PROGRAM_KIT: &[&str] = &[
     "native_bytes_show",
     "native_bytes_find",
     "native_name_set",
+    // Struct layouts from the program's own debug information (DWARF or its PDB): the xv6 builder
+    // spent hours parsing readelf output by hand.
+    "native_types_list",
+    "native_type_show",
     // Running the original with exact arguments: in the lz4 run quoting cost 25 minutes.
     "build_program_run",
 ];
@@ -218,6 +225,10 @@ impl SelectionSink for FileSink {
 
 /// The set the API loop offers its model (`LoopConfig::picked_tools`); `None` until a pick.
 pub type SharedSelection = Arc<Mutex<Option<BTreeSet<String>>>>;
+
+/// Tools a build requires in every offer (its kind's [`crate::rebuild::kinds::TargetKind::builder_tools`]),
+/// shared with the agent loop so a server's tool limit keeps them too ([`trim_to`]).
+pub type RequiredTools = Arc<Mutex<Vec<String>>>;
 
 /// A [`SharedSelection`] as a sink.
 pub struct SharedSink(pub SharedSelection);
@@ -489,15 +500,16 @@ pub fn assemble(groups: &[&[String]], catalog: &[ToolBrief], limit: usize) -> Ve
     out
 }
 
-/// `ids` in order while their tokens fit in `budget`: the always-offered tools are counted but
-/// always kept; any other that would go over is left out, and smaller ones after it still fit.
-pub fn within_budget(ids: Vec<String>, catalog: &[ToolBrief], budget: usize) -> Vec<String> {
+/// `ids` in order while their tokens fit in `budget`: the always-offered and `required` tools are
+/// counted but always kept; any other that would go over is left out, and smaller ones after it
+/// still fit.
+pub fn within_budget(ids: Vec<String>, catalog: &[ToolBrief], budget: usize, required: &[String]) -> Vec<String> {
     let size = |id: &str| catalog.iter().find(|t| t.id == id).map(|t| t.tokens).unwrap_or(0);
     let mut used = 0usize;
     ids.into_iter()
         .filter(|id| {
             let t = size(id);
-            if ALWAYS_OFFERED.contains(&id.as_str()) || used.saturating_add(t) <= budget {
+            if ALWAYS_OFFERED.contains(&id.as_str()) || required.contains(id) || used.saturating_add(t) <= budget {
                 used = used.saturating_add(t);
                 true
             } else {
@@ -507,15 +519,16 @@ pub fn within_budget(ids: Vec<String>, catalog: &[ToolBrief], budget: usize) -> 
         .collect()
 }
 
-/// At most `limit` of `tools`, the always-offered ones first and then those sharing the most words
-/// with `text`, in their original order. For a server that refused a request with more (it said
-/// how many it takes) when no second session picks them.
-pub fn trim_to(tools: Vec<crate::model::ToolDef>, text: &str, limit: usize) -> Vec<crate::model::ToolDef> {
+/// At most `limit` of `tools`: the always-offered ones first, then the build's `required` ones,
+/// then those sharing the most words with `text`, in their original order. For a server that
+/// refused a request with more (it said how many it takes) when no second session picks them.
+pub fn trim_to(tools: Vec<crate::model::ToolDef>, text: &str, limit: usize, required: &[String]) -> Vec<crate::model::ToolDef> {
     if tools.len() <= limit {
         return tools;
     }
     let catalog: Vec<ToolBrief> = tools.iter().map(|t| ToolBrief::new(&t.name, &t.description, &t.description, &t.schema)).collect();
-    let keep: HashSet<String> = finish(&rank_by_words(text, &catalog), &catalog, limit).into_iter().collect();
+    let always: Vec<String> = ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect();
+    let keep: HashSet<String> = assemble(&[&always, required, &rank_by_words(text, &catalog)], &catalog, limit).into_iter().collect();
     tools.into_iter().filter(|t| keep.contains(&t.name)).collect()
 }
 
@@ -558,6 +571,8 @@ pub struct Picker {
     pub wait: Duration,
     /// Tools this build always keeps besides [`ALWAYS_OFFERED`] ([`kit_for`]).
     pub kit: Vec<String>,
+    /// Tools this build's kind requires: first after [`ALWAYS_OFFERED`], and kept within any budget.
+    pub required: Vec<String>,
     /// The most tokens the picked tools may take ([`PickPlan::budget`]).
     pub budget: Option<usize>,
     last: Mutex<Option<LastPick>>,
@@ -565,12 +580,18 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(backend: String, catalog: Vec<ToolBrief>, limit: usize, sink: Box<dyn SelectionSink>, session_b: SessionB, wait: Duration) -> Self {
-        Picker { backend, catalog, limit, sink, session_b, wait, kit: Vec::new(), budget: None, last: Mutex::new(None) }
+        Picker { backend, catalog, limit, sink, session_b, wait, kit: Vec::new(), required: Vec::new(), budget: None, last: Mutex::new(None) }
     }
 
     /// The same picker, always keeping `kit` too.
     pub fn with_kit(mut self, kit: Vec<String>) -> Self {
         self.kit = kit;
+        self
+    }
+
+    /// The same picker, always offering `required` too, before the kit and whatever the budget.
+    pub fn with_required(mut self, required: Vec<String>) -> Self {
+        self.required = required;
         self
     }
 
@@ -584,11 +605,11 @@ impl Picker {
     /// lately, then `rest`, within the limit and the token budget.
     fn steady(&self, recent: &[String], rest: &[&[String]]) -> Vec<String> {
         let always: Vec<String> = ALWAYS_OFFERED.iter().map(|s| s.to_string()).collect();
-        let mut groups: Vec<&[String]> = vec![&always, &self.kit, recent];
+        let mut groups: Vec<&[String]> = vec![&always, &self.required, &self.kit, recent];
         groups.extend_from_slice(rest);
         let ids = assemble(&groups, &self.catalog, self.limit);
         match self.budget {
-            Some(budget) => within_budget(ids, &self.catalog, budget),
+            Some(budget) => within_budget(ids, &self.catalog, budget, &self.required),
             None => ids,
         }
     }

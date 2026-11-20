@@ -1,0 +1,844 @@
+//! Operating systems and firmware: a kernel that QEMU boots (RISC-V's `virt` machine for now),
+//! rebuilt as a bare-metal Rust kernel and judged by booting both and comparing their console
+//! sessions: the same commands typed into the original and the rebuild, the same output back.
+//!
+//! The rebuild lives in two cargo projects: `app/kernel/` (no_std, built for the target) and
+//! `app/host/` (an ordinary program on this computer that runs High accuracy mode's
+//! `--interfaces` and `--routine-tests` against the kernel's pure modules).
+
+use super::*;
+use craft_anything_engine::workspace::Claim;
+use craft_anything_platform::process::{Process, StdinMode};
+use craft_anything_platform::sync::Mutex as SyncMutex;
+use serde::{Deserialize, Serialize};
+use std::io::Write as _;
+use std::sync::Arc;
+
+/// The stack a kernel is rebuilt with.
+/// The builder's own boot of its kernel (`rebuild_kernel_boot`).
+pub const KERNEL_BOOT_TOOL: &str = "rebuild_kernel_boot";
+pub const KERNEL_STACK: &str = "Rust (bare-metal kernel)";
+/// The kernel crate's folder in app/.
+pub const KERNEL_DIR: &str = "kernel";
+/// The host program's folder in app/ (High accuracy mode's tests).
+pub const HOST_DIR: &str = "host";
+/// RISC-V's target triple, for the kernel's build output.
+pub const RISCV_TARGET: &str = "riscv64gc-unknown-none-elf";
+/// Commands typed into both shells, unless capture/os/commands.txt lists others (one a line).
+pub const DEFAULT_COMMANDS: &[&str] = &[
+    "ls",
+    "echo hello from the shell",
+    "cat README",
+    "wc README",
+    "grep Unix README",
+    "mkdir d",
+    "echo hi > d/f",
+    "cat d/f",
+    "ls d",
+    "rm d/f",
+    "ls d",
+    "forktest",
+];
+/// Where the person may list the commands, and where the original's session is kept.
+pub const SESSION_DIR: &str = "os";
+/// How long the boot may take before the first command.
+const BOOT_LIMIT: Duration = Duration::from_secs(60);
+/// Output stops for this long: the command is taken to be done.
+const QUIET: Duration = Duration::from_millis(900);
+/// The most one command may take.
+const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+/// The most one of the disk's own test programs may take (xv6's usertests runs for minutes).
+const TEST_LIMIT: Duration = Duration::from_secs(20 * 60);
+/// The most test programs from the disk that are run.
+const MAX_TESTS: usize = 4;
+/// Where the original's run of its own test programs is kept.
+const ORIGINAL_TESTS: &str = "original-tests.json";
+
+/// The test programs on the original's own disk, from its session's `ls`: files whose names say
+/// test or stress (`usertests`, `stressfs`, `logstress`), not already among `commands`. The xv6
+/// rebuild passed every typed command while truncation, inode reuse, sbrk failure and a full
+/// descriptor table were all wrong; the disk's own tests exercise exactly those.
+pub fn test_programs(original: &Transcript, commands: &[String]) -> Vec<String> {
+    let Some((_, listing)) = original.commands.iter().find(|(c, _)| c.trim() == "ls") else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for line in listing {
+        let mut words = line.split_whitespace();
+        let (Some(name), Some(kind)) = (words.next(), words.next()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if kind == "2"
+            && plain
+            && (lower.contains("test") || lower.contains("stress"))
+            && !commands.iter().any(|c| c.trim() == name)
+            && !out.iter().any(|o| o == name)
+        {
+            out.push(name.to_string());
+        }
+        if out.len() >= MAX_TESTS {
+            break;
+        }
+    }
+    out
+}
+
+/// The lines of a test program's output that state a result (OK, passed, failed, an error or a
+/// panic), in order: what two runs of the same tests must agree on, when the rest (pids, timings)
+/// may differ between runs.
+pub fn verdicts(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| {
+            let w = l.to_ascii_lowercase();
+            ["ok", "pass", "passed", "fail", "failed", "error", "panic"].iter().any(|k| w.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == *k))
+        })
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+pub struct OsKind;
+
+impl OsKind {
+    pub const ID: &'static str = "os";
+}
+
+/// What QEMU boots: a kernel (an ELF that loads no interpreter) and, beside it, a disk image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Boot {
+    pub kernel: PathBuf,
+    pub disk: Option<PathBuf>,
+}
+
+/// Whether `path` is a RISC-V kernel: a 64-bit RISC-V ELF executable with no interpreter.
+pub fn is_kernel(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    if std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut head)).is_err() {
+        return false;
+    }
+    let u16_at = |o: usize| head.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| head.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u64_at = |o: usize| head.get(o..o + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+    // ELF, 64-bit, little-endian, executable, RISC-V.
+    if head.get(..4) != Some(b"\x7fELF") || head.get(4) != Some(&2) || head.get(5) != Some(&1) || u16_at(16) != Some(2) || u16_at(18) != Some(243) {
+        return false;
+    }
+    let (Some(phoff), Some(phentsize), Some(phnum)) = (u64_at(32), u16_at(54), u16_at(56)) else { return false };
+    // No PT_INTERP among the program headers.
+    !(0..usize::from(phnum))
+        .any(|i| usize::try_from(phoff).ok().and_then(|o| o.checked_add(i.checked_mul(usize::from(phentsize))?)).and_then(u32_at) == Some(3))
+}
+
+/// The original's kernel and disk: the target itself when it's a kernel (with an image beside it),
+/// or the kernel and the image in the target folder.
+pub fn original_boot(target: &TargetRef) -> Option<Boot> {
+    let TargetRef::Local { path } = target else { return None };
+    let (dir, kernel) = if path.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(path).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        files.sort();
+        (path.clone(), files.into_iter().find(|p| is_kernel(p))?)
+    } else if is_kernel(path) {
+        (path.parent()?.to_path_buf(), path.clone())
+    } else {
+        return None;
+    };
+    let mut images: Vec<PathBuf> =
+        std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("img"))).collect();
+    images.sort();
+    Some(Boot { kernel, disk: images.into_iter().next() })
+}
+
+/// The rebuild's kernel: app/kernel's package, built for RISC-V (release first, then debug).
+pub fn rebuild_kernel(app: &Path) -> Option<PathBuf> {
+    let crate_dir = app.join(KERNEL_DIR);
+    let manifest: toml::Table = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?.parse().ok()?;
+    let name = manifest.get("package")?.get("name")?.as_str()?.to_string();
+    ["release", "debug"].iter().map(|p| crate_dir.join("target").join(RISCV_TARGET).join(p).join(&name)).find(|p| is_kernel(p))
+}
+
+/// The host program High accuracy mode runs for an OS rebuild: app/host's, when there's a kernel.
+pub fn host_program(app: &Path) -> Option<(PathBuf, Vec<String>)> {
+    if !app.join(KERNEL_DIR).join("Cargo.toml").is_file() {
+        return None;
+    }
+    craft_anything_engine::outputs::built_program(&app.join(HOST_DIR)).map(|p| (p, Vec::new()))
+}
+
+/// QEMU's arguments for `boot`, with the disk at `disk` (a copy: the session writes to it).
+pub fn qemu_args(kernel: &Path, disk: Option<&Path>) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["-machine", "virt", "-bios", "none", "-m", "128M", "-smp", "3", "-nographic", "-global", "virtio-mmio.force-legacy=false", "-kernel"]
+            .map(String::from)
+            .to_vec();
+    a.push(kernel.display().to_string());
+    if let Some(d) = disk {
+        a.push("-drive".into());
+        a.push(format!("file={},if=none,format=raw,id=x0", d.display()));
+        a.push("-device".into());
+        a.push("virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0".into());
+    }
+    a
+}
+
+/// One console session: what the boot printed, then each command and what it printed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Transcript {
+    pub boot: Vec<String>,
+    pub commands: Vec<(String, Vec<String>)>,
+    /// Why it stopped early, when it did.
+    #[serde(default)]
+    pub ended: Option<String>,
+}
+
+/// A console line as compared: no carriage return, no shell prompts before it, no trailing spaces.
+pub fn clean(line: &str) -> String {
+    let mut l = line.replace('\r', "");
+    while let Some(rest) = l.strip_prefix("$ ") {
+        l = rest.to_string();
+    }
+    l.trim_end().to_string()
+}
+
+/// The marker typed after each command, so its end is a line of its own.
+fn marker(i: usize) -> String {
+    format!("__cmd_end_{i}__")
+}
+
+/// Split console `lines` into a session: lines before the first command are the boot; each command's
+/// output runs from after its echoed line to the marker that follows it, the echoes left out.
+pub fn split_session(lines: &[String], commands: &[String]) -> Transcript {
+    let cleaned: Vec<String> = lines.iter().map(|l| clean(l)).collect();
+    let mut s = Transcript::default();
+    let mut at = 0usize;
+    for (i, cmd) in commands.iter().enumerate() {
+        let echo = cleaned.iter().skip(at).position(|l| l == cmd).map(|p| p + at);
+        if i == 0 {
+            s.boot = cleaned.get(..echo.unwrap_or(cleaned.len())).unwrap_or_default().iter().filter(|l| !l.is_empty()).cloned().collect();
+        }
+        let start = echo.map_or(at, |e| e + 1);
+        let mark = marker(i);
+        let end = cleaned.iter().skip(start).position(|l| *l == mark).map(|p| p + start);
+        let out: Vec<String> = cleaned
+            .get(start..end.unwrap_or(cleaned.len()))
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| !l.contains("__cmd_end_") && !l.is_empty())
+            .cloned()
+            .collect();
+        s.commands.push((cmd.clone(), out));
+        at = end.map_or(cleaned.len(), |e| e + 1);
+    }
+    // Harts start in any order: the boot is compared as a set of lines.
+    s.boot.sort();
+    s
+}
+
+/// Boot `boot` in `qemu`, type `commands`, and record the console. The disk is copied into `work`
+/// first, so the original's stays as it was.
+pub fn run_session(qemu: &Path, boot: &Boot, commands: &[String], work: &Path, stop: &CheckStop) -> Result<Transcript, ToolError> {
+    run_session_within(qemu, boot, commands, work, stop, COMMAND_LIMIT)
+}
+
+/// [`run_session`] with each command allowed up to `limit`.
+fn run_session_within(qemu: &Path, boot: &Boot, commands: &[String], work: &Path, stop: &CheckStop, limit: Duration) -> Result<Transcript, ToolError> {
+    std::fs::create_dir_all(work).map_err(|e| ToolError::io(work.display(), e))?;
+    let disk = match &boot.disk {
+        Some(d) => {
+            let copy = work.join("disk.img");
+            std::fs::copy(d, &copy).map_err(|e| ToolError::io(d.display(), e))?;
+            Some(copy)
+        }
+        None => None,
+    };
+    let lines: Arc<SyncMutex<Vec<String>>> = Arc::new(SyncMutex::new(Vec::new()));
+    let last: Arc<SyncMutex<Instant>> = Arc::new(SyncMutex::new(Instant::now()));
+    let (sink, seen) = (lines.clone(), last.clone());
+    let s = stop.clone();
+    let total = BOOT_LIMIT + limit * u32::try_from(commands.len() + 1).unwrap_or(u32::MAX);
+    let mut child = Process::new(qemu)
+        .args(qemu_args(&boot.kernel, disk.as_deref()))
+        .stdin(StdinMode::Piped)
+        .timeout(stop.time_left().map_or(total, |left| total.min(left)))
+        .stdout_cap(4 << 20)
+        .on_stdout_line(move |l| {
+            if let Ok(mut v) = sink.lock() {
+                v.push(l.to_string());
+            }
+            if let Ok(mut t) = seen.lock() {
+                *t = Instant::now();
+            }
+        })
+        .cancel_when(move || s.paused())
+        .label("QEMU")
+        .spawn()?;
+    let Some(mut stdin) = child.take_stdin() else {
+        child.kill_and_wait(Duration::from_secs(5));
+        return Err(ToolError::internal("QEMU's console input couldn't be opened."));
+    };
+    let count = |l: &Arc<SyncMutex<Vec<String>>>| l.lock().map(|v| v.len()).unwrap_or(0);
+    let quiet = |since: Duration| last.lock().map(|t| t.elapsed() >= since).unwrap_or(true);
+    let has = |l: &Arc<SyncMutex<Vec<String>>>, want: &str| l.lock().map(|v| v.iter().any(|x| clean(x) == want)).unwrap_or(false);
+    let mut ended = None;
+    // The boot: wait for output, then for it to go quiet.
+    let started = Instant::now();
+    while started.elapsed() < BOOT_LIMIT && !(count(&lines) > 0 && quiet(Duration::from_secs(2))) {
+        if child.is_finished() {
+            ended = Some("QEMU exited during the boot".to_string());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if ended.is_none() && count(&lines) == 0 {
+        ended = Some(format!("nothing on the console within {} s", BOOT_LIMIT.as_secs()));
+    }
+    for (i, cmd) in commands.iter().enumerate() {
+        if ended.is_some() {
+            break;
+        }
+        stop.check()?;
+        if stdin.write_all(format!("{cmd}\n").as_bytes()).and_then(|()| stdin.flush()).is_err() {
+            ended = Some(format!("the console stopped taking input at {cmd:?}"));
+            break;
+        }
+        // Done when it goes quiet; then the marker proves the shell is back.
+        let sent = Instant::now();
+        std::thread::sleep(QUIET);
+        while sent.elapsed() < limit && !quiet(QUIET) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mark = marker(i);
+        if stdin.write_all(format!("echo {mark}\n").as_bytes()).and_then(|()| stdin.flush()).is_err() {
+            ended = Some(format!("the console stopped taking input after {cmd:?}"));
+            break;
+        }
+        let waited = Instant::now();
+        while waited.elapsed() < limit && !has(&lines, &mark) {
+            if child.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !has(&lines, &mark) {
+            ended = Some(format!("the shell didn't come back after {cmd:?} within {} s", limit.as_secs()));
+        }
+    }
+    drop(stdin);
+    child.kill_and_wait(Duration::from_secs(10));
+    let all = lines.lock().map(|v| v.clone()).unwrap_or_default();
+    let mut session = split_session(&all, commands);
+    session.ended = ended;
+    Ok(session)
+}
+
+/// The commands typed into both: capture/os/commands.txt when the person wrote one, else the defaults.
+pub fn session_commands(ws: &Workspace) -> Vec<String> {
+    let listed = std::fs::read_to_string(ws.capture_dir().join(SESSION_DIR).join("commands.txt")).unwrap_or_default();
+    let mine: Vec<String> = listed.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
+    if mine.is_empty() { DEFAULT_COMMANDS.iter().map(|c| c.to_string()).collect() } else { mine }
+}
+
+/// The differences between two sessions, each named: the boot's lines, then each command's.
+pub fn compare_sessions(original: &Transcript, rebuild: &Transcript) -> Vec<(String, bool, String)> {
+    let mut out = Vec::new();
+    let boot_same = original.boot == rebuild.boot;
+    let boot_detail = if boot_same {
+        String::new()
+    } else {
+        let missing: Vec<&String> = original.boot.iter().filter(|l| !rebuild.boot.contains(l)).take(4).collect();
+        let extra: Vec<&String> = rebuild.boot.iter().filter(|l| !original.boot.contains(l)).take(4).collect();
+        format!("missing {missing:?}; extra {extra:?}")
+    };
+    out.push(("The boot prints what the original's does".to_string(), boot_same, boot_detail));
+    for (i, (cmd, want)) in original.commands.iter().enumerate() {
+        let got = rebuild.commands.get(i).map(|(_, o)| o.clone()).unwrap_or_default();
+        let same = &got == want;
+        let detail = if same {
+            String::new()
+        } else {
+            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+            format!(
+                "line {}: original {:?}, rebuild {:?} ({} lines against {})",
+                at + 1,
+                want.get(at).map(String::as_str).unwrap_or("<end>"),
+                got.get(at).map(String::as_str).unwrap_or("<end>"),
+                want.len(),
+                got.len()
+            )
+        };
+        out.push((format!("`{cmd}` prints what the original's does"), same, detail));
+    }
+    out
+}
+
+/// What a first brief says about an OS rebuild.
+pub const OS_BRIEF: &str = "The original is an operating system kernel. Craft Anything boots it in QEMU (RISC-V's virt machine: -machine virt -bios none -m 128M -smp 3, the kernel with -kernel, its disk image as a virtio block device) and types shell commands into its console; your kernel is booted the same way, with a copy of the original's own disk image, and must print the same for every command (the commands are in capture/os/commands.txt when it exists, else the shell's usual ones: ls, echo, cat, wc, grep, mkdir, rm, forktest). Rebuild the kernel only: the disk image and its programs stay the original's, so your kernel runs them unchanged: the same system calls and numbers, the same on-disk format, the same console behaviour. Lay the rebuild out as two cargo projects: app/kernel/ (the kernel: no_std, built with `cargo build --release` inside app/kernel for riscv64gc-unknown-none-elf, set in app/kernel/.cargo/config.toml with a linker script at 0x80000000) and app/host/ (an ordinary program on this computer for High accuracy mode's --interfaces and --routine-tests, including the kernel's pure modules with #[path]). The original's folder (original/) has notes on its architecture; its symbols name the functions, and native_function_pseudocode reads each with Ghidra (the built-in decoder doesn't read RISC-V). Read the original's assembly (its entry, trap vectors, trampoline and context switch) instruction by instruction with native_function_disassemble, which has Ghidra decode it, and reproduce it exactly; never write it from memory, as one register restored or a stack size misread breaks the kernel only now and then. QEMU isn't on your PATH: once the kernel builds, boot it yourself with rebuild_kernel_boot, which boots it as the check does, types the same commands and compares each with the original, and boot it again after each change to the boot, traps, processes, the file system or the console, rather than waiting for the check. Before you finish, boot it with thorough: true: it boots twice and runs the original disk's own test programs on both kernels, which reach the error paths the typed commands don't (a full table, a failed allocation, a truncated file).";
+
+impl TargetKind for OsKind {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn words(&self) -> KindWords {
+        KindWords { button: "Boot it", icon: "cpu", ready: "Your kernel boots", change_hint: "Ask for a change, e.g. \"add an uptime command\"" }
+    }
+
+    /// A kernel target (or a folder with one), a kernel stack, or a request for one.
+    fn detect(&self, cx: &DetectCx) -> Option<u32> {
+        if stacks::get(cx.stack).is_some_and(|s| s.kernel) {
+            return Some(300);
+        }
+        if original_boot(cx.target).is_some() {
+            return Some(150);
+        }
+        cx.says(&["operating system", " kernel ", "firmware", "bootloader", " os "]).then_some(120)
+    }
+
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        KERNEL_STACK
+    }
+
+    /// The xv6 builder wasn't offered the boot tool in its pick of 30, and debugged a boot that
+    /// printed nothing with QEMU by hand instead.
+    fn builder_tools(&self) -> &'static [&'static str] {
+        &[KERNEL_BOOT_TOOL]
+    }
+
+    fn program_in(&self, folder: &Path) -> Option<PathBuf> {
+        original_boot(&TargetRef::Local { path: folder.to_path_buf() }).map(|b| b.kernel)
+    }
+
+    fn goal(&self) -> &'static str {
+        "an operating system kernel that boots in QEMU and behaves like the original"
+    }
+
+    fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
+        let mut s = vec![OS_BRIEF.to_string()];
+        if cx.deep {
+            s.push(super::super::brief::decompile_note(false, cx.ghidra).trim_start().to_string());
+        }
+        s
+    }
+
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(KernelBuildCheck), Box::new(BootCheck), Box::new(super::accuracy::AccuracyCheck), Box::new(super::audit::AccuracyAuditCheck)]
+    }
+}
+
+/// Builds app/kernel (for the target) and app/host (for this computer).
+pub struct KernelBuildCheck;
+
+impl Check for KernelBuildCheck {
+    fn id(&self) -> &'static str {
+        CheckResult::BUILD
+    }
+
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let app = cx.ws.app_dir();
+        let stop = cx.stop();
+        let kernel = app.join(KERNEL_DIR);
+        if !kernel.join("Cargo.toml").is_file() {
+            return Ok(CheckResult::new(self.id(), cx.round, false, "No kernel project yet: app/kernel/Cargo.toml is missing."));
+        }
+        let args = ["build".to_string(), "--release".to_string(), "--quiet".to_string()];
+        let mut notes = Vec::new();
+        let mut passed = true;
+        for (dir, what) in [(kernel.clone(), "the kernel"), (app.join(HOST_DIR), "the host program")] {
+            if !dir.join("Cargo.toml").is_file() {
+                continue;
+            }
+            match super::super::check::run_in(&dir, Path::new("cargo"), &args, 10, &stop) {
+                Ok((true, _)) => {}
+                Ok((false, out)) => {
+                    passed = false;
+                    notes.push(format!("Building {what} failed: {}", super::super::check::error_lines(&out)));
+                }
+                Err(e) => {
+                    passed = false;
+                    notes.push(format!("Couldn't build {what}: {e}"));
+                }
+            }
+        }
+        if passed && rebuild_kernel(&app).is_none() {
+            passed = false;
+            notes.push(format!(
+                "The build left no kernel at app/kernel/target/{RISCV_TARGET}/release/<package name>: set the target in app/kernel/.cargo/config.toml."
+            ));
+        }
+        let note = if passed { "Build succeeded.".to_string() } else { notes.join(" ") };
+        Ok(CheckResult::new(self.id(), cx.round, passed, note))
+    }
+}
+
+/// Boots the original and the rebuild in QEMU and compares their console sessions.
+/// What booting the rebuild beside the original found.
+pub struct BootReport {
+    /// Each part compared (the boot, then each command): what, whether it matched, the difference.
+    pub rows: Vec<(String, bool, String)>,
+    /// The rebuild's console session.
+    pub session: Transcript,
+    pub commands: usize,
+}
+
+impl BootReport {
+    pub fn passed(&self) -> bool {
+        self.session.ended.is_none() && self.rows.iter().all(|r| r.1)
+    }
+
+    /// One paragraph for the builder and the feed.
+    pub fn note(&self) -> String {
+        let failed: Vec<String> = self.rows.iter().filter(|r| !r.1).map(|r| format!("{} ({})", r.0, r.2)).collect();
+        let mut note = if failed.is_empty() {
+            format!("Your kernel boots and prints what the original's does for all {} commands.", self.commands)
+        } else {
+            format!("{} of {} differ from the original: {}.", failed.len(), self.commands + 1, failed.iter().take(6).cloned().collect::<Vec<_>>().join("; "))
+        };
+        if let Some(why) = &self.session.ended {
+            note.push_str(&format!(" The session stopped: {why}."));
+        }
+        note
+    }
+}
+
+/// Why booting couldn't compare anything (no QEMU, no original, the original's own session
+/// failing), as opposed to the rebuild not matching.
+pub enum BootBlocked {
+    CouldntCheck(String),
+    NotBuilt(String),
+}
+
+/// Boot the original (once per command list: its session is kept in capture/os/) and the rebuild's
+/// kernel in QEMU, type the same commands into each, and compare. Sessions go under `work`.
+pub fn boot_and_compare(
+    ws: &Workspace,
+    qemu: &Path,
+    work: &Path,
+    stop: &CheckStop,
+    say: &mut dyn FnMut(&str),
+    thorough: bool,
+) -> Result<Result<BootReport, BootBlocked>, ToolError> {
+    let Some(original) = original_boot(&ws.manifest.target) else {
+        return Ok(Err(BootBlocked::CouldntCheck("the original's kernel wasn't found.".into())));
+    };
+    // Nothing to boot is said before the original is booted for nothing.
+    let Some(kernel) = rebuild_kernel(&ws.app_dir()) else {
+        return Ok(Err(BootBlocked::NotBuilt(format!(
+            "No kernel built yet at app/kernel/target/{RISCV_TARGET}/release/ (build it with cargo build --release in app/kernel)."
+        ))));
+    };
+    let commands = session_commands(ws);
+    let kept = ws.capture_dir().join(SESSION_DIR).join("original-session.json");
+    let original_session = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<(Vec<String>, Transcript)>(&b).ok()) {
+        Some((cmds, s)) if cmds == commands && s.ended.is_none() => s,
+        _ => {
+            say("Booting the original in QEMU and typing the commands…");
+            let s = run_session(qemu, &original, &commands, &work.join("original"), stop)?;
+            if let Some(why) = &s.ended {
+                return Ok(Err(BootBlocked::CouldntCheck(format!("the original's own session stopped: {why}"))));
+            }
+            if let Some(dir) = kept.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&kept, serde_json::to_vec_pretty(&(&commands, &s)).unwrap_or_default());
+            s
+        }
+    };
+    say("Booting your kernel in QEMU and typing the same commands…");
+    let rebuilt = Boot { kernel, disk: original.disk.clone() };
+    let mine = run_session(qemu, &rebuilt, &commands, &work.join("rebuild"), stop)?;
+    let _ = std::fs::write(work.join("session.json"), serde_json::to_vec_pretty(&mine).unwrap_or_default());
+    let mut rows = compare_sessions(&original_session, &mine);
+    // A second boot: a race (the xv6 rebuild's rare kerneltrap panic) shows up on some boots only.
+    if thorough && mine.ended.is_none() && rows.iter().all(|r| r.1) {
+        say("Booting your kernel a second time, as a race may show on one boot only…");
+        let again = run_session(qemu, &rebuilt, &commands, &work.join("rebuild-2"), stop)?;
+        let differs: Vec<String> = compare_sessions(&original_session, &again).into_iter().filter(|r| !r.1).map(|r| format!("{} ({})", r.0, r.2)).collect();
+        let fine = again.ended.is_none() && differs.is_empty();
+        let detail = match &again.ended {
+            Some(why) => format!("the second boot stopped: {why}"),
+            None => differs.join("; "),
+        };
+        rows.push(("A second boot prints what the original's does too".to_string(), fine, detail));
+    }
+    // The original's own test programs, run on both: their verdicts must agree.
+    let tests = test_programs(&original_session, &commands);
+    if thorough && !tests.is_empty() && mine.ended.is_none() {
+        let kept = ws.capture_dir().join(SESSION_DIR).join(ORIGINAL_TESTS);
+        let original_tests = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<(Vec<String>, Transcript)>(&b).ok()) {
+            Some((t, s)) if t == tests => Some(s),
+            _ => {
+                say(&format!("Running the original's own test programs ({}), which takes a while…", tests.join(", ")));
+                let s = run_session_within(qemu, &original, &tests, &work.join("original-tests"), stop, TEST_LIMIT)?;
+                if s.ended.is_none() {
+                    let _ = std::fs::write(&kept, serde_json::to_vec_pretty(&(&tests, &s)).unwrap_or_default());
+                    Some(s)
+                } else {
+                    // The original's own run didn't finish: these tests can't judge the rebuild.
+                    None
+                }
+            }
+        };
+        if let Some(original_tests) = original_tests {
+            say(&format!("Running the same test programs on your kernel ({})…", tests.join(", ")));
+            let mine_tests = run_session_within(qemu, &rebuilt, &tests, &work.join("rebuild-tests"), stop, TEST_LIMIT)?;
+            let _ = std::fs::write(work.join("tests-session.json"), serde_json::to_vec_pretty(&mine_tests).unwrap_or_default());
+            for (i, (name, want)) in original_tests.commands.iter().enumerate() {
+                let got = mine_tests.commands.get(i).map(|(_, o)| verdicts(o)).unwrap_or_default();
+                let want = verdicts(want);
+                let same = got == want && (mine_tests.ended.is_none() || i + 1 < mine_tests.commands.len());
+                let detail = if same {
+                    String::new()
+                } else {
+                    let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+                    let stopped = mine_tests.ended.as_deref().map(|w| format!("; it stopped: {w}")).unwrap_or_default();
+                    format!(
+                        "verdict {}: original {:?}, rebuild {:?} ({} verdicts against {}){stopped}",
+                        at + 1,
+                        want.get(at).map(String::as_str).unwrap_or("<end>"),
+                        got.get(at).map(String::as_str).unwrap_or("<end>"),
+                        want.len(),
+                        got.len()
+                    )
+                };
+                rows.push((format!("The original's own `{name}` gives the same results"), same, detail));
+            }
+        }
+    }
+    Ok(Ok(BootReport { rows, session: mine, commands: commands.len() }))
+}
+
+/// After a build command that succeeded in an OS rebuild: boot the kernel it built (once per new
+/// kernel file) and compare it with the original, as `rebuild_kernel_boot` does, for the command's
+/// result. `None` for another kind of project, no kernel built, the same kernel as last time, or no
+/// QEMU.
+pub fn after_build(session: &craft_anything_engine::Session, ws: &Workspace, cancel: &craft_anything_engine::CancelToken) -> Option<serde_json::Value> {
+    if !stacks::get(&ws.manifest.stack).is_some_and(|s| s.kernel) {
+        return None;
+    }
+    let kernel = rebuild_kernel(&ws.app_dir())?;
+    let meta = std::fs::metadata(&kernel).ok()?;
+    let stamp = format!("{}:{:?}", meta.len(), meta.modified().ok());
+    let work = ws.checks_dir().join("self-boot");
+    let mark = work.join("booted-kernel.txt");
+    if std::fs::read_to_string(&mark).ok().as_deref() == Some(stamp.as_str()) {
+        return None;
+    }
+    let qemu = craft_anything_engines::locate("qemu", &session.settings.engines.tools, &session.settings.engine_store_dir())?;
+    let _ = std::fs::remove_dir_all(&work);
+    let stop = CheckStop::from(cancel);
+    let report = match boot_and_compare(ws, &qemu, &work, &stop, &mut |_| {}, false) {
+        Ok(Ok(r)) => r,
+        Ok(Err(BootBlocked::CouldntCheck(why) | BootBlocked::NotBuilt(why))) => return Some(serde_json::json!({"boot": format!("Couldn't boot it: {why}")})),
+        Err(e) => return Some(serde_json::json!({"boot": format!("Couldn't boot it: {}", e.message)})),
+    };
+    let _ = std::fs::write(&mark, &stamp);
+    Some(serde_json::json!({
+        "boot": format!("Booted the kernel this build made, beside the original: {}", report.note()),
+        "matches": report.passed(),
+        "session_file": "checks/self-boot/session.json",
+    }))
+}
+
+pub struct BootCheck;
+
+impl BootCheck {
+    pub const ID: &'static str = "boot";
+}
+
+impl Check for BootCheck {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn applies(&self, cx: &CheckCx) -> bool {
+        original_boot(&cx.ws.manifest.target).is_some()
+    }
+
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let round = cx.round;
+        let Some(qemu) = cx.engine_program("qemu") else {
+            return Ok(CheckResult::couldnt_check(self.id(), round, "QEMU isn't installed or set: set its path (qemu-system-riscv64) in Settings → Engines."));
+        };
+        let stop = cx.stop();
+        let work = cx.ws.checks_dir().join(format!("round-{round}"));
+        let ws = cx.ws.clone();
+        let report = boot_and_compare(&ws, &qemu, &work, &stop, &mut |text| cx.say(text), true)?;
+        let report = match report {
+            Ok(r) => r,
+            Err(BootBlocked::CouldntCheck(why)) => return Ok(CheckResult::couldnt_check(self.id(), round, why)),
+            Err(BootBlocked::NotBuilt(why)) => return Ok(CheckResult::new(self.id(), round, false, why)),
+        };
+        let passed = report.passed();
+        let mut note = report.note();
+        if report.session.ended.is_some() {
+            note.push_str(&format!(" Your console session is in checks/round-{round}/session.json."));
+        }
+        let claims = report.rows.into_iter().map(|(title, ok, detail)| Claim::new(title, ok, detail)).collect();
+        Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, passed, note) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a build, the kernel is booted only in an OS rebuild, only when a kernel was built,
+    /// and once per kernel file; a failure to boot is said, not hidden.
+    #[test]
+    fn a_new_kernel_is_booted_after_its_build_and_only_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "xv6", "Recreate it", TargetRef::None).unwrap();
+        let mut s = craft_anything_engine::testing::session();
+        let qemu = d.path().join("qemu-system-riscv64.exe");
+        std::fs::write(&qemu, b"not a program").unwrap();
+        s.settings.engines.tools.qemu = Some(qemu);
+        let cancel = craft_anything_engine::CancelToken::default();
+        ws.manifest.stack = "Rust (console)".into();
+        assert!(after_build(&s, &ws, &cancel).is_none(), "not an OS rebuild");
+        ws.manifest.stack = KERNEL_STACK.into();
+        assert!(after_build(&s, &ws, &cancel).is_none(), "no kernel built yet");
+        // A kernel built: with no original to boot beside it, it says it couldn't.
+        let crate_dir = ws.app_dir().join(KERNEL_DIR);
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]
+name = \"xv6rs\"
+",
+        )
+        .unwrap();
+        let out = crate_dir.join("target").join(RISCV_TARGET).join("release");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut elf = vec![0u8; 0x200];
+        elf[..4].copy_from_slice(b"ELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        std::fs::write(out.join("xv6rs"), &elf).unwrap();
+        let said = after_build(&s, &ws, &cancel).unwrap();
+        assert!(said["boot"].as_str().unwrap().starts_with("Couldn't boot it"), "{said}");
+        // The same kernel file, once booted, isn't booted again.
+        let meta = std::fs::metadata(out.join("xv6rs")).unwrap();
+        let work = ws.checks_dir().join("self-boot");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("booted-kernel.txt"), format!("{}:{:?}", meta.len(), meta.modified().ok())).unwrap();
+        assert!(after_build(&s, &ws, &cancel).is_none());
+    }
+
+    /// A RISC-V executable with no interpreter is a kernel; a program that loads one, another
+    /// architecture or a non-ELF isn't.
+    #[test]
+    fn a_kernel_is_a_riscv_executable_with_no_interpreter() {
+        let elf = |machine: u16, interp: bool| {
+            let mut b = vec![0u8; 0x200];
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[16..18].copy_from_slice(&2u16.to_le_bytes());
+            b[18..20].copy_from_slice(&machine.to_le_bytes());
+            b[32..40].copy_from_slice(&64u64.to_le_bytes());
+            b[54..56].copy_from_slice(&56u16.to_le_bytes());
+            b[56..58].copy_from_slice(&2u16.to_le_bytes());
+            b[64..68].copy_from_slice(&1u32.to_le_bytes());
+            b[120..124].copy_from_slice(&(if interp { 3u32 } else { 1 }).to_le_bytes());
+            b
+        };
+        let d = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = d.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        assert!(is_kernel(&write("kernel", &elf(243, false))));
+        assert!(!is_kernel(&write("prog", &elf(243, true))), "loads an interpreter");
+        assert!(!is_kernel(&write("x86", &elf(62, false))));
+        assert!(!is_kernel(&write("text", b"hello")));
+        write("fs.img", &[0u8; 512]);
+        let boot = original_boot(&TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
+        assert!(boot.kernel.ends_with("kernel") && boot.disk.unwrap().ends_with("fs.img"));
+    }
+
+    /// The console is cut into the boot and each command's output, with prompts, echoes and the
+    /// markers left out; harts starting in another order is the same boot.
+    /// The xv6 rebuild matched every typed command while truncation, inode reuse, sbrk failure
+    /// and a full descriptor table were wrong: the disk's own test programs exercise those.
+    #[test]
+    fn the_disks_own_test_programs_are_found_and_judged_by_their_verdicts() {
+        let listing: Vec<String> = [
+            ".              1 1 1024",
+            "README         2 2 2441",
+            "forktest       2 5 17864",
+            "usertests      2 15 206936",
+            "stressfs       2 14 36936",
+            "logstress      2 19 38104",
+            "testdir        1 30 64",
+            "console        3 23 0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let original = Transcript { boot: Vec::new(), commands: vec![("ls".into(), listing)], ended: None };
+        let typed: Vec<String> = DEFAULT_COMMANDS.iter().map(|c| c.to_string()).collect();
+        assert_eq!(test_programs(&original, &typed), ["usertests", "stressfs", "logstress"], "files only, and forktest is typed already");
+        assert!(test_programs(&Transcript { boot: Vec::new(), commands: Vec::new(), ended: None }, &typed).is_empty());
+        let out: Vec<String> = ["usertests starting", "test copyin: OK", "pid 12 badarg: ok", "test sbrkfail: FAILED", "  some noise 42", "ALL TESTS PASSED"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(verdicts(&out), ["test copyin: OK", "pid 12 badarg: ok", "test sbrkfail: FAILED", "ALL TESTS PASSED"]);
+        assert!(verdicts(&["looking at the token".to_string(), "okay".to_string()]).is_empty(), "whole words only");
+    }
+
+    #[test]
+    fn a_console_is_cut_into_commands_and_compared() {
+        let commands: Vec<String> = ["ls", "echo hi"].iter().map(|s| s.to_string()).collect();
+        let console = |boot: &[&str], ls: &[&str], hi: &str| {
+            let mut v: Vec<String> = boot.iter().map(|s| s.to_string()).collect();
+            v.push("$ ls".into());
+            v.extend(ls.iter().map(|s| format!("{s}\r")));
+            v.push("$ echo __cmd_end_0__".into());
+            v.push("__cmd_end_0__".into());
+            v.push("$ echo hi".into());
+            v.push(hi.into());
+            v.push("$ echo __cmd_end_1__".into());
+            v.push("__cmd_end_1__".into());
+            v
+        };
+        let original = split_session(
+            &console(&["xv6 kernel is booting", "", "hart 1 starting", "hart 2 starting", "init: starting sh"], &[".  1 1 1024", "README 2 2 2441"], "hi"),
+            &commands,
+        );
+        assert_eq!(original.commands[0], ("ls".to_string(), vec![".  1 1 1024".to_string(), "README 2 2 2441".to_string()]));
+        assert_eq!(original.commands[1].1, ["hi"]);
+        let same = split_session(
+            &console(&["xv6 kernel is booting", "hart 2 starting", "hart 1 starting", "init: starting sh"], &[".  1 1 1024", "README 2 2 2441"], "hi"),
+            &commands,
+        );
+        assert!(compare_sessions(&original, &same).iter().all(|r| r.1), "{:?}", compare_sessions(&original, &same));
+        let wrong = split_session(&console(&["xv6 kernel is booting", "hart 1 starting", "init: starting sh"], &[".  1 1 1024"], "hi there"), &commands);
+        let rows = compare_sessions(&original, &wrong);
+        assert!(!rows[0].1 && rows[0].2.contains("hart 2 starting"), "{rows:?}");
+        assert!(!rows[1].1 && rows[1].2.contains("line 2"), "{rows:?}");
+        assert!(!rows[2].1 && rows[2].2.contains("\"hi there\""), "{rows:?}");
+    }
+
+    /// The real thing, run by hand: `CRAFT_ANYTHING_LIVE_QEMU=<qemu-system-riscv64>` and
+    /// `CRAFT_ANYTHING_LIVE_OS=<folder with kernel and fs.img>`.
+    #[test]
+    #[ignore = "needs QEMU and an OS image"]
+    fn the_original_boots_and_answers_commands_live() {
+        let (Some(qemu), Some(os)) = (std::env::var_os("CRAFT_ANYTHING_LIVE_QEMU"), std::env::var_os("CRAFT_ANYTHING_LIVE_OS")) else { return };
+        let boot = original_boot(&TargetRef::Local { path: PathBuf::from(os) }).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let commands: Vec<String> = DEFAULT_COMMANDS.iter().map(|s| s.to_string()).collect();
+        let s = run_session(Path::new(&qemu), &boot, &commands, work.path(), &CheckStop::default()).unwrap();
+        eprintln!("{}", serde_json::to_string_pretty(&s).unwrap());
+        assert!(s.ended.is_none(), "{:?}", s.ended);
+        assert!(s.boot.iter().any(|l| l.contains("init: starting sh")));
+        assert!(s.commands[0].1.iter().any(|l| l.starts_with("README")));
+        assert_eq!(s.commands[1].1, ["hello from the shell"]);
+        assert_eq!(s.commands[7].1, ["hi"], "cat d/f");
+        // The same again gives the same session.
+        let again = run_session(Path::new(&qemu), &boot, &commands, work.path(), &CheckStop::default()).unwrap();
+        assert!(compare_sessions(&s, &again).iter().all(|r| r.1), "{:?}", compare_sessions(&s, &again));
+    }
+}

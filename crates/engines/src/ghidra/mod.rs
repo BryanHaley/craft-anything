@@ -78,6 +78,12 @@ pub trait DeepDecompiler: Send + Sync {
     fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError>;
     /// List the functions the engine found.
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError>;
+    /// The instructions of the function at `entry` (the engine's own space), as the engine decodes
+    /// them: `{name, address, instructions: [{address, bytes, text, label?}], truncated}`. For
+    /// code the built-in decoder doesn't read (RISC-V). `Ok(None)`: the engine has no function there.
+    fn disassemble(&self, _entry: u64) -> Result<Option<Value>, GhidraError> {
+        Err(GhidraError::Protocol("this engine can't list instructions".into()))
+    }
     /// Tell the engine's own analysis what has been worked out, so what uses it decompiles with it:
     /// `symbols` is `{"names": [{address, name}], "structs": [{name, size, fields: [{name, offset,
     /// type, count}]}], "types": [{address, type}], "locals": [{function, from, to}]}`, addresses in
@@ -910,6 +916,17 @@ impl DeepDecompiler for Session {
     fn apply_symbols(&self, symbols: &Value) -> Result<Value, GhidraError> {
         let never_cancel = || false;
         self.lock().request("symbols_apply", symbols.clone(), &never_cancel, Self::request_deadline())
+    }
+
+    fn disassemble(&self, entry: u64) -> Result<Option<Value>, GhidraError> {
+        let never_cancel = || false;
+        let v = self.lock().request(
+            "native_function_disassemble",
+            serde_json::json!({"address": format!("{entry:#x}")}),
+            &never_cancel,
+            Self::request_deadline(),
+        )?;
+        Ok(v.get("instructions").is_some_and(Value::is_array).then_some(v))
     }
 
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError> {

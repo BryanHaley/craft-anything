@@ -38,6 +38,9 @@ pub struct Stack {
     /// Its build is a console program: no window to picture, compared by its runs.
     #[serde(default)]
     pub console: bool,
+    /// Its build is an operating system kernel: booted in QEMU, compared by its console sessions.
+    #[serde(default)]
+    pub kernel: bool,
 }
 
 pub use craft_anything_engine::toolchains::{Toolchain, found_in as toolchain_in};

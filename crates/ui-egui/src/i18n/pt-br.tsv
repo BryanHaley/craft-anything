@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	Executar métodos .NET com entradas escolhid
 High accuracy	Alta precisão
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep, e uma build que prova que corresponde: primeiro descobre os nomes, interfaces e rotinas importantes do original, depois testa as próprias rotinas com casos tirados das do original e compara as interfaces exatamente.
 Run a program with arguments, no shell	Executar um programa com argumentos, sem shell
+Boot it	Iniciar
+Your kernel boots	Seu kernel inicia
+Ask for a change, e.g. "add an uptime command"	Peça uma mudança, ex.: “adicionar um comando uptime”
+Project history	Histórico do projeto
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	Guarda os arquivos de cada projeto em um repositório git na pasta dele, com um instantâneo antes de cada comando de build e depois de cada turno, para recuperar um arquivo que uma etapa quebrou. Requer git.
+Keep a history	Manter um histórico
+Restore a project file	Restaurar um arquivo do projeto
+Boot my kernel	Iniciar meu kernel
+Edit several places	Editar vários lugares
+Note a hypothesis	Anotar uma hipótese
+Types from debug info	Tipos das informações de depuração
+Type layout	Layout de um tipo

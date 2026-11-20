@@ -188,6 +188,9 @@ pub struct Stats {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub mode: Mode,
+    /// Its code was decoded (false for [`Program::from_symbols`]: then `mode` means nothing and
+    /// the functions have no instructions).
+    pub decoded: bool,
     pub functions: BTreeMap<u64, Function>,
     pub strings: Vec<ProgString>,
     pub xrefs_to: BTreeMap<u64, Vec<Xref>>,
@@ -530,6 +533,7 @@ impl Program {
         ctl.progress(1.0, "done");
         Ok(Program {
             mode,
+            decoded: true,
             functions,
             strings,
             xrefs_to,
@@ -542,6 +546,79 @@ impl Program {
             name_index,
             symbol_noreturn: sym_noreturn,
         })
+    }
+
+    /// A program whose code the built-in decoder can't read (RISC-V, for one), from its symbol
+    /// table: each function's name, entry and size as one undecoded block, with its strings and
+    /// data names. Lists and finds work; reading the code is left to a deep engine (Ghidra), and
+    /// the tools that would decode say so. `decoded` is false, and `mode` means nothing.
+    pub fn from_symbols(img: &Image, limits: &Limits) -> Program {
+        let bin = &img.bin;
+        let defined: Vec<&craft_anything_formats::Symbol> = bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && s.addr != 0).collect();
+        let mut starts: Vec<u64> = defined.iter().map(|s| s.addr).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
+        for s in &defined {
+            // A symbol without a size runs to the next one.
+            let next = starts.iter().find(|a| **a > s.addr).copied();
+            let end = if s.size > 0 { s.addr.saturating_add(s.size) } else { next.unwrap_or(s.addr.saturating_add(4)) };
+            functions.entry(s.addr).or_insert_with(|| Function {
+                entry: s.addr,
+                name: s.name.clone(),
+                name_source: "symbol",
+                discovered_by: "symbol",
+                blocks: vec![Block { start: s.addr, end, insns: 0, succs: Vec::new(), term: Term::Unknown }],
+                calls: Vec::new(),
+                insn_count: 0,
+                end,
+                thunk_of: None,
+                truncated: false,
+                jump_tables: Vec::new(),
+                unresolved_indirect_jumps: 0,
+                tail_calls: Vec::new(),
+                returns: false,
+            });
+        }
+        let mut data_names = BTreeMap::new();
+        for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Data && s.addr != 0) {
+            data_names.entry(s.addr).or_insert_with(|| s.name.clone());
+        }
+        let mut name_index = BTreeMap::new();
+        let mut block_index = BTreeMap::new();
+        for f in functions.values() {
+            name_index.entry(f.name.clone()).or_insert(f.entry);
+            block_index.insert(f.entry, (f.end, f.entry));
+        }
+        let strings = collect_strings(img, limits);
+        let mut discovered_by = BTreeMap::new();
+        discovered_by.insert("symbol".to_string(), functions.len());
+        let stats = Stats { functions: functions.len(), strings: strings.len(), discovered_by, ..Default::default() };
+        let mut limitations = vec![(
+            "not_decoded".to_string(),
+            format!(
+                "the built-in decoder doesn't read {} code: functions come from the symbol table only, with no instructions, calls or cross-references; Deep mode reads the code with Ghidra",
+                bin.arch_name
+            ),
+        )];
+        if functions.is_empty() {
+            limitations.push(("no_symbols".into(), "the program has no function symbols, so no functions are listed".into()));
+        }
+        Program {
+            mode: Mode::X64,
+            decoded: false,
+            functions,
+            strings,
+            xrefs_to: BTreeMap::new(),
+            xrefs_from: BTreeMap::new(),
+            import_slots: BTreeMap::new(),
+            data_names,
+            stats,
+            limitations,
+            block_index,
+            name_index,
+            symbol_noreturn: BTreeSet::new(),
+        }
     }
 
     /// True when function discovery stopped at the function or instruction cap, so the function
@@ -628,6 +705,10 @@ impl Program {
     /// Every instruction of a function, in address order, with the given formatting.
     pub fn instructions(&self, img: &Image, f: &Function, fmt: bool) -> Vec<Insn> {
         let mut out = Vec::new();
+        // Undecoded code isn't decoded as anything else.
+        if !self.decoded {
+            return out;
+        }
         for b in &f.blocks {
             let mut consts = ArmConsts::default();
             let mut a = b.start;

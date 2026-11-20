@@ -22,6 +22,7 @@ pub mod investigation_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
 pub mod native_annotate;
 pub mod native_common;
+pub mod native_debuginfo;
 pub mod native_emulate;
 pub mod native_formats;
 pub mod native_function;
@@ -94,6 +95,7 @@ pub mod compare_tools;
 // Apple runtime: accessibility UI and native call tracing (macOS; wrong_os elsewhere).
 pub mod apple_runtime;
 // Byte-signature and text search over a file, with native addresses.
+pub mod build_edits;
 pub mod build_tools;
 pub mod byte_search;
 // Rust programs: toolchain, crates, panic paths, symbols, cargo-auditable data.
@@ -132,6 +134,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());
+    v.extend(build_edits::specs());
     v.extend(window_tools::specs());
     v.extend(asset_tools::specs());
     v.extend(image_edit_tools::specs());
@@ -148,6 +151,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_emulate::specs());
     v.extend(native_workflows::specs());
     v.extend(native_formats::specs());
+    v.extend(native_debuginfo::specs());
     v.extend(apple_tools::specs());
     v.extend(android_tools::specs());
     v.extend(java_tools::specs());

@@ -14,6 +14,9 @@ pub enum FailureKind {
     Configuration,
     Transient,
     RateLimited,
+    /// The server couldn't be reached at all (down, or the network to it): a build waits for it,
+    /// for hours if need be, rather than giving up after a few tries.
+    Unreachable,
     Unknown,
 }
 
@@ -26,6 +29,16 @@ pub struct TurnFailure {
 
 /// No failed turn waits more than fifteen minutes before its next attempt.
 pub(crate) const MAX_RETRY_WAIT: u64 = 15 * 60;
+/// How long a build keeps trying a model server it can't reach, in all, before it stops: the xv6
+/// build's gateway went down for hours, and three tries over six minutes ended a build that had
+/// run for a day.
+pub(crate) const UNREACHABLE_WAIT: u64 = 12 * 60 * 60;
+
+/// The wait before try `n` (1, 2, …) at a server that can't be reached: 30 s, doubling, at most
+/// [`MAX_RETRY_WAIT`].
+pub(crate) fn unreachable_wait(n: u32) -> u64 {
+    30u64.saturating_mul(1u64 << n.saturating_sub(1).min(10)).min(MAX_RETRY_WAIT)
+}
 pub(crate) const CONTINUE_TURN: &str =
     "Your last turn was cut off. Carry on from where you stopped: look at what's already in app/ and your checklist, then finish the task.";
 
@@ -35,7 +48,7 @@ impl TurnFailure {
     }
 
     pub fn retryable(self) -> bool {
-        matches!(self.kind, FailureKind::Transient | FailureKind::RateLimited)
+        matches!(self.kind, FailureKind::Transient | FailureKind::RateLimited | FailureKind::Unreachable)
     }
 
     pub(crate) fn from_api(error: &ToolError) -> Self {
@@ -43,8 +56,10 @@ impl TurnFailure {
         let provider = error.details.as_ref().and_then(|d| d.get("provider_error")).and_then(serde_json::Value::as_str);
         // A request too long for the server's context is refused the same way however often it's sent.
         let overflow = error.details.as_ref().and_then(|d| d.get("context_overflow")).and_then(serde_json::Value::as_bool) == Some(true);
+        let unreachable = error.details.as_ref().and_then(|d| d.get("unreachable")).and_then(serde_json::Value::as_bool) == Some(true);
         let kind = match (status, provider) {
             _ if overflow => FailureKind::Configuration,
+            _ if unreachable => FailureKind::Unreachable,
             (Some(401 | 403), _) | (_, Some("authentication_error" | "permission_error" | "invalid_api_key")) => FailureKind::Authentication,
             (Some(402), _) | (_, Some("billing_error" | "insufficient_quota")) => FailureKind::Billing,
             (Some(429), _) | (_, Some("rate_limit_error" | "rate_limit_exceeded")) => FailureKind::RateLimited,

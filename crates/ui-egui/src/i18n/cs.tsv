@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	Spustit metody .NET se zvolenými vstupy
 High accuracy	Vysoká přesnost
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep a sestavení, které dokazuje shodu: nejprve zjistí názvy, rozhraní a důležité rutiny originálu, pak testuje své rutiny na případech z originálu a přesně porovná rozhraní.
 Run a program with arguments, no shell	Spustit program s argumenty, bez shellu
+Boot it	Spustit
+Your kernel boots	Vaše jádro se spouští
+Ask for a change, e.g. "add an uptime command"	Požádejte o změnu, např. „přidej příkaz uptime“
+Project history	Historie projektu
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	Uchovává soubory každého projektu v repozitáři git v jeho složce, se snímkem před každým příkazem sestavení a po každém kole, aby šlo vrátit soubor, který nějaký krok poškodil. Vyžaduje git.
+Keep a history	Uchovávat historii
+Restore a project file	Obnovit soubor projektu
+Boot my kernel	Spustit můj kernel
+Edit several places	Upravit více míst
+Note a hypothesis	Zapsat hypotézu
+Types from debug info	Typy z ladicích informací
+Type layout	Rozložení typu

@@ -84,7 +84,8 @@ tool_paths!(
     rtl433,
     vineflower,
     imagemagick,
-    ffmpeg
+    ffmpeg,
+    qemu
 );
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +181,9 @@ pub struct BuildSettings {
     /// side (`runtime_games_compare`). It takes over the screen and keyboard while it plays, so
     /// it's off unless the person turns it on.
     pub play_check: bool,
+    /// Keep a history of each project's app/ and scratch/ in a git repository in its folder, with
+    /// a snapshot before each build command and after each builder turn (needs git).
+    pub history: bool,
 }
 
 impl Default for BuildSettings {
@@ -192,6 +196,7 @@ impl Default for BuildSettings {
             picture_good_enough: None,
             parallel: 2,
             play_check: false,
+            history: true,
         }
     }
 }

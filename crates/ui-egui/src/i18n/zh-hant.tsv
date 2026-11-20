@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	以選定的輸入執行 .NET 方法
 High accuracy	高精確度
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep，並且建置要證明與原版一致：先弄清原版的名稱、介面和重要常式，再用取自原版的案例測試自己的常式，並精確比較介面。
 Run a program with arguments, no shell	帶參數執行程式，不經過 shell
+Boot it	啟動
+Your kernel boots	你的核心能啟動了
+Ask for a change, e.g. "add an uptime command"	提出修改，例如「新增 uptime 指令」
+Project history	專案歷史
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	將每個專案的檔案保存在其資料夾中的 git 儲存庫裡，在每個建置命令之前與每一輪之後各留一個快照，讓某個步驟弄壞的檔案可以找回來。需要 git。
+Keep a history	保留歷史
+Restore a project file	還原專案檔案
+Boot my kernel	啟動我的核心
+Edit several places	編輯多處
+Note a hypothesis	記錄一個假設
+Types from debug info	除錯資訊中的型別
+Type layout	型別配置

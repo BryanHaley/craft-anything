@@ -184,6 +184,55 @@ public class CraftAnythingBridge extends GhidraScript {
         if ("symbols_apply".equals(method)) {
             return applySymbols(line);
         }
+        if ("native_function_disassemble".equals(method)) {
+            // The instructions of the function at (or containing) an address, as Ghidra decodes
+            // them: for code the built-in decoder doesn't read (RISC-V and others).
+            Function f = resolveFunction(line);
+            if (f == null) {
+                Address a = addressOf(jsonString(line, "address"));
+                if (a == null) return null;
+                f = createFunctionAt(a);
+                made.add(f.getEntryPoint());
+            }
+            StringBuilder sb = new StringBuilder("{\"name\":\"" + jsonEscape(f.getName()) + "\",\"address\":\"0x" + f.getEntryPoint().toString() + "\",\"instructions\":[");
+            // The fast analysis leaves code undisassembled (the decompiler decodes bytes itself), so
+            // a function's body may hold no instructions: decode from its entry, following the flow.
+            ghidra.program.model.address.AddressSetView body = f.getBody();
+            if (!currentProgram.getListing().getInstructions(body, true).hasNext()) {
+                int tx = currentProgram.startTransaction("Craft Anything: disassemble");
+                try {
+                    DisassembleCommand cmd = new DisassembleCommand(f.getEntryPoint(), null, true);
+                    cmd.applyTo(currentProgram, monitor);
+                    ghidra.program.model.address.AddressSetView done = cmd.getDisassembledAddressSet();
+                    if (done != null && !done.isEmpty()) body = done;
+                } finally {
+                    currentProgram.endTransaction(tx, true);
+                }
+            }
+            ghidra.program.model.listing.InstructionIterator it = currentProgram.getListing().getInstructions(body, true);
+            int count = 0;
+            while (it.hasNext() && count < 20000) {
+                ghidra.program.model.listing.Instruction insn = it.next();
+                if (count > 0) sb.append(",");
+                StringBuilder bytes = new StringBuilder();
+                try {
+                    for (byte b : insn.getBytes()) bytes.append(String.format("%02x", b & 0xff));
+                } catch (Exception ex) {
+                    // Bytes that can't be read are left out; the instruction text is still there.
+                }
+                Symbol label = currentProgram.getSymbolTable().getPrimarySymbol(insn.getAddress());
+                sb.append("{\"address\":\"0x").append(Long.toHexString(insn.getAddress().getOffset()))
+                  .append("\",\"bytes\":\"").append(bytes)
+                  .append("\",\"text\":\"").append(jsonEscape(insn.toString())).append("\"");
+                if (label != null && !insn.getAddress().equals(f.getEntryPoint())) {
+                    sb.append(",\"label\":\"").append(jsonEscape(label.getName())).append("\"");
+                }
+                sb.append("}");
+                count++;
+            }
+            sb.append("],\"truncated\":").append(it.hasNext()).append("}");
+            return sb.toString();
+        }
         if ("native_function_pseudocode".equals(method)) {
             Function f = resolveFunction(line);
             if (f == null) {

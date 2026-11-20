@@ -17,6 +17,7 @@ pub mod car;
 pub mod codesign;
 mod common;
 pub mod dart;
+pub mod debuginfo;
 pub mod decompress;
 pub mod der;
 pub mod dex;

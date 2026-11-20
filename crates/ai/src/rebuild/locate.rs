@@ -24,6 +24,17 @@ pub(super) fn game_root(picked: &Path) -> PathBuf {
     dir
 }
 
+/// The program to study in a local target, with the folder around it to study too: the one the
+/// kind finds in a folder (a kernel among its disk images), else [`locate`]'s.
+pub(super) fn find_program(path: &Path, kind: &dyn kinds::TargetKind) -> (PathBuf, Option<PathBuf>) {
+    if path.is_dir()
+        && let Some(program) = kind.program_in(path)
+    {
+        return (program, kind.studies_folder().then(|| path.to_path_buf()));
+    }
+    locate(path, kind.studies_folder())
+}
+
 /// What to study for a local target: the program itself (a launcher script points at it), and
 /// the folder whose maps, pictures and sounds show how it looks (for launchers, and for games
 /// when `game`).

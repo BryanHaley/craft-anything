@@ -771,6 +771,7 @@ impl Worker {
         let mut s = self.engine.session();
         s.open_project(project)?;
         s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        s.ext.insert(Arc::new(craft_anything_engine::tools::build_tools::AfterBuild(Arc::new(kinds::os::after_build))));
         Ok(())
     }
 
@@ -884,6 +885,7 @@ impl Worker {
         api: Option<crate::agent::ApiConversation>,
         mut spec: CliSpec,
         remote: bool,
+        kind_tools: &[&str],
     ) -> Box<dyn Conversation> {
         use crate::tool_pick::{self, Picker, ToolPicking};
         let catalog = tool_pick::catalog(self.engine.registry(), !spec.deep, None);
@@ -908,11 +910,17 @@ impl Worker {
         // The tools the person chose to always offer in this project come first (`always_tools`).
         let mut kit = ws.manifest.always_tools.clone();
         kit.extend(tool_pick::kit_for(spec.deep, program, accurate, dotnet));
+        // The kind's own tools (an OS build's boot) are offered in every pick, whatever the budget.
+        let required: Vec<String> = kind_tools.iter().map(|t| t.to_string()).collect();
         let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| {
-            Picker::new(entry.config.name.clone(), catalog.clone(), limit, sink, session_b, tool_pick::PICK_WAIT).with_kit(kit.clone()).with_budget(budget)
+            Picker::new(entry.config.name.clone(), catalog.clone(), limit, sink, session_b, tool_pick::PICK_WAIT)
+                .with_required(required.clone())
+                .with_kit(kit.clone())
+                .with_budget(budget)
         };
         match api {
             Some(mut a) => {
+                a.require_tools(required.clone());
                 let picking = a.take_tool_picking();
                 match (picks, picking) {
                     (Some(limit), Some((picked, session_b))) => {
@@ -1047,7 +1055,7 @@ impl Worker {
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);
-        let mut agent = self.builder_agent(ws, &entry, api, spec, remote);
+        let mut agent = self.builder_agent(ws, &entry, api, spec, remote, kind.builder_tools());
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
         let ghidra = s.settings.ghidra_launcher().is_some();
@@ -1408,13 +1416,20 @@ impl Worker {
     /// `fresh`: what to send instead when the agent's saved session turns out not to be on this
     /// computer.
     fn turn(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, prompt: &str, deep: bool, fresh: Option<String>) -> Result<String, ToolError> {
-        self.turn_with_wait(ws, agent, prompt, deep, fresh, |stop, seconds| {
+        let result = self.turn_with_wait(ws, agent, prompt, deep, fresh, |stop, seconds| {
             for _ in 0..seconds {
                 stop.check()?;
                 std::thread::sleep(Duration::from_secs(1));
             }
             stop.check()
-        })
+        });
+        // However the turn ended, keep what it left in the project's history.
+        let history = self.engine.session().settings.build.history;
+        match craft_anything_engine::history::snapshot(ws, history, "After a builder turn") {
+            Ok(_) | Err(craft_anything_engine::history::Off::TurnedOff | craft_anything_engine::history::Off::AppInPlace) => {}
+            Err(off) => log::info!("no project history: {}", off.words()),
+        }
+        result
     }
 
     /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
@@ -1437,6 +1452,10 @@ impl Worker {
     ) -> Result<String, ToolError> {
         let mut prompt = prompt.to_string();
         let mut tries = 0u64;
+        // A server that can't be reached is waited for apart from `tries`, for up to
+        // UNREACHABLE_WAIT in all, with longer waits as it stays down.
+        let mut unreachable_tries = 0u32;
+        let mut unreachable_waited = 0u64;
         let mut retry = false;
         loop {
             let result = self.converse_turn(ws, agent, &prompt, retry);
@@ -1461,7 +1480,38 @@ impl Worker {
                 // A missing session can only start fresh above, never resume. Only backend
                 // Error events become ProgramFailed here; a simultaneous backend failure must
                 // not make an inbox or workspace write failure retryable.
-                Err(e) if !lost && e.code == ErrorCode::ProgramFailed && tries < 3 && agent.last_failure().is_some_and(crate::TurnFailure::retryable) => {
+                Err(e)
+                    if !lost
+                        && e.code == ErrorCode::ProgramFailed
+                        && unreachable_waited < crate::failure::UNREACHABLE_WAIT
+                        && agent.last_failure().is_some_and(|f| f.kind == crate::FailureKind::Unreachable) =>
+                {
+                    unreachable_tries += 1;
+                    let seconds = crate::failure::unreachable_wait(unreachable_tries).min(crate::failure::UNREACHABLE_WAIT - unreachable_waited);
+                    let why = e.message.chars().take(160).collect::<String>();
+                    // What it has waited before this wait, not counting the one about to start.
+                    let so_far = match unreachable_waited / 60 {
+                        0 => String::new(),
+                        m => format!("; {m} min so far"),
+                    };
+                    unreachable_waited = unreachable_waited.saturating_add(seconds);
+                    let note = format!(
+                        "The AI's server can't be reached ({why}). Trying again in {} (waiting up to {} hours in all{so_far})…",
+                        if seconds >= 60 { format!("{} min", seconds / 60) } else { format!("{seconds} s") },
+                        crate::failure::UNREACHABLE_WAIT / 3600
+                    );
+                    self.step(ws, Step::Build, Status::Building, &note)?;
+                    wait_for(&self.stop, seconds)?;
+                    self.stop.check()?;
+                    retry = true;
+                }
+                // An unreachable server's own wait (above) is its whole allowance.
+                Err(e)
+                    if !lost
+                        && e.code == ErrorCode::ProgramFailed
+                        && tries < 3
+                        && agent.last_failure().is_some_and(|f| f.retryable() && f.kind != crate::FailureKind::Unreachable) =>
+                {
                     tries += 1;
                     let why = e.message.chars().take(160).collect::<String>();
                     // Typed status decides whether to retry. A display-only wait remains a

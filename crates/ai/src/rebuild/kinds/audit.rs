@@ -134,7 +134,10 @@ impl Check for AccuracyAuditCheck {
             cx_stop.check()?;
             let code = std::fs::read_to_string(app.join(&m.file)).ok().and_then(|text| accuracy::function_source(&text, &m.name));
             let Some(code) = code else {
-                couldnt.push(format!("{} isn't in app/{}", m.name, m.file));
+                // A map entry for a function that isn't there is a wrong map, not an unknown: the
+                // xv6 build mapped one that didn't exist.
+                problems.push(format!("{} isn't in app/{}: correct map.json (the function's name and file) or remove the entry", m.name, m.file));
+                claims.push(Claim::new(format!("{} is in app/{} as map.json says", m.name, m.file), false, "not found"));
                 continue;
             };
             let pseudo = match cx
@@ -203,6 +206,11 @@ impl Check for AccuracyAuditCheck {
         record.version = accuracy::ACCURACY_VERSION;
         if let Ok(json) = serde_json::to_vec_pretty(&record) {
             let _ = craft_anything_platform::fs::write_atomic(&path, &json);
+        }
+        // What a review would find that no behaviour check does.
+        for f in super::hygiene::scan(&app) {
+            claims.push(Claim::new(f.title, false, f.shown()));
+            problems.push(format!("{} ({}): {}", f.title.to_lowercase(), f.shown(), f.fix));
         }
         let audited = claims.len();
         if audited == 0 && !couldnt.is_empty() {

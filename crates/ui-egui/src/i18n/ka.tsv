@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	.NET მეთოდების გაშ�
 High accuracy	მაღალი სიზუსტე
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep და აწყობა, რომელიც ამტკიცებს დამთხვევას: ჯერ არკვევს ორიგინალის სახელებს, ინტერფეისებსა და მნიშვნელოვან რუტინებს, შემდეგ ამოწმებს საკუთარ რუტინებს ორიგინალის შემთხვევებით და ზუსტად ადარებს ინტერფეისებს.
 Run a program with arguments, no shell	პროგრამის გაშვება არგუმენტებით, shell-ის გარეშე
+Boot it	ჩატვირთვა
+Your kernel boots	თქვენი ბირთვი იტვირთება
+Ask for a change, e.g. "add an uptime command"	ითხოვეთ ცვლილება, მაგ. „დაამატე uptime ბრძანება“
+Project history	პროექტის ისტორია
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	ინახავს თითოეული პროექტის ფაილებს git-ის საცავში მის საქაღალდეში, სნეპშოტით ყოველი აწყობის ბრძანების წინ და ყოველი სვლის შემდეგ, რათა რომელიმე ნაბიჯის მიერ დაზიანებული ფაილი დაბრუნდეს. საჭიროა git.
+Keep a history	ისტორიის შენახვა
+Restore a project file	პროექტის ფაილის აღდგენა
+Boot my kernel	ჩემი ბირთვის ჩატვირთვა
+Edit several places	რამდენიმე ადგილის შეცვლა
+Note a hypothesis	ჰიპოთეზის ჩაწერა
+Types from debug info	ტიპები გამართვის ინფორმაციიდან
+Type layout	ტიპის განლაგება

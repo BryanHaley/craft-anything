@@ -1509,3 +1509,15 @@ Run .NET methods with chosen inputs	선택한 입력으로 .NET 메서드 실행
 High accuracy	높은 정확도
 Deep, and a build that proves it matches: it first works out the original's names, interfaces and important routines, then tests its own routines with cases from the original's and compares its interfaces exactly.	Deep에 더해 일치함을 증명하는 빌드: 먼저 원본의 이름, 인터페이스, 중요한 루틴을 알아낸 뒤, 원본에서 얻은 사례로 자체 루틴을 테스트하고 인터페이스를 정확히 비교합니다.
 Run a program with arguments, no shell	셸 없이 인수와 함께 프로그램 실행
+Boot it	부팅
+Your kernel boots	커널이 부팅됩니다
+Ask for a change, e.g. "add an uptime command"	변경을 요청하세요. 예: “uptime 명령 추가”
+Project history	프로젝트 기록
+Keep each project's files in a git repository in its folder, with a snapshot before each build command and after each turn, so a file a step broke can be brought back. Needs git.	각 프로젝트의 파일을 그 폴더의 git 저장소에 보관하고, 빌드 명령 전과 각 턴 후에 스냅샷을 남겨 어떤 단계가 망가뜨린 파일을 되살릴 수 있게 합니다. git이 필요합니다.
+Keep a history	기록 남기기
+Restore a project file	프로젝트 파일 복원
+Boot my kernel	내 커널 부팅
+Edit several places	여러 곳 편집
+Note a hypothesis	가설 기록
+Types from debug info	디버그 정보의 타입
+Type layout	타입 레이아웃

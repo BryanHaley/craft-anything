@@ -29,6 +29,12 @@ sha1 = { version = "0.10", default-features = false, features = ["oid"] }
 lzma-rs = "0.3"
 bzip2-rs = "0.1"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+# Debug information: DWARF (ELF, Mach-O, MinGW PE) and Microsoft PDB (pure Rust readers).
+gimli = { version = "0.33", default-features = false, features = ["read", "std"] }
+pdb = "0.8"
 
 [dev-dependencies]
 craft-anything-testkit = { workspace = true }
+# Writing synthetic DWARF into a small ELF for the debug-info tests.
+gimli = { version = "0.33", default-features = false, features = ["read", "write", "std"] }
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

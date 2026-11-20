@@ -278,7 +278,16 @@ pub struct ModelSlot {
     pub context_tokens: u64,
     /// Compact the conversation in chunks when it outgrows the budget (`auto_compact`).
     pub compact: Option<crate::compact::Compaction>,
+    /// How long one request may go with nothing from the model before it's given up and sent
+    /// again (`stall_secs`); [`STALL_LIMIT`] when unset.
+    pub stall: Option<Duration>,
 }
+
+/// How long one request may go with nothing from the model, waiting for it to start included,
+/// before it's given up and sent again (each retry waits twice as long). Apart from the backend's
+/// `timeout_secs`: the xv6 build's 12-hour limit (for long answers) also let one request that the
+/// model never answered hold the build for 56 minutes, and it would have held it for 12 hours.
+pub const STALL_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// Settings for one conversation.
 pub struct LoopConfig {
@@ -314,6 +323,9 @@ pub struct LoopConfig {
     /// The project folder of a builder whose model can see (`vision`): `build_file_read` on a
     /// picture in it sends the picture. None reads pictures as any other file (refused as binary).
     pub pictures: Option<std::path::PathBuf>,
+    /// Tools the build requires in every offer ([`crate::tool_pick::RequiredTools`]): kept when a
+    /// server's tool limit trims the list.
+    pub required_tools: Option<crate::tool_pick::RequiredTools>,
 }
 
 /// How long a builder may go without updating its checklist before the next step reminds it: the
@@ -323,6 +335,10 @@ pub const PLAN_NUDGE_AFTER: Duration = Duration::from_secs(60 * 60);
 /// The reminder, added after a step's tool results so the model reads it with them and carries on.
 /// Tool calls in a row with nothing written to app/ before a builder is asked to start building.
 pub const STUDY_NUDGE_CALLS: u32 = 40;
+/// How long one checklist step may stay current before the builder is reminded to keep a record
+/// of what it has ruled out (`build_hypothesis_note`), and again after as long: the xv6 builder
+/// spent hours on one boot step and went back to a cause it had ruled out.
+pub const STEP_NUDGE_AFTER: Duration = Duration::from_secs(45 * 60);
 
 fn study_nudge_text() -> String {
     format!(
@@ -365,6 +381,25 @@ fn plan_moved_text(checklist: &[(String, String)], path: &str) -> Option<String>
     ))
 }
 
+/// The open (or reopened) entries in a hypothesis record as the tool writes it: `H3 the idea`.
+fn open_hypotheses(record: &str) -> Vec<String> {
+    record
+        .lines()
+        .filter_map(|l| l.strip_prefix("- H"))
+        .filter_map(|l| {
+            let (id, rest) = l.split_once(' ')?;
+            let text = rest.strip_prefix("[open] ").or_else(|| rest.strip_prefix("[reopened] "))?;
+            Some(format!("H{id} {}", text.chars().take(80).collect::<String>()))
+        })
+        .collect()
+}
+
+fn step_nudge_text(step: &str, minutes: u64) -> String {
+    format!(
+        "You've been on \"{step}\" for {minutes} minutes. Before the next probe, note each idea you've tested with build_hypothesis_note (ruled out or confirmed, with the evidence) and read the record it returns, so you don't test one again. The record is working notes, not facts: if what you see now contradicts an entry, reopen it rather than trusting it. If every idea in it is ruled out, look again at the evidence for each before a new one."
+    )
+}
+
 fn plan_nudge_text(minutes: u64) -> String {
     format!(
         "It's been {minutes} minutes since you last updated your checklist. Update it with build_checklist (what's done, what's next), or, if it's still right, say in one line where you are on it. Then resume where you left off."
@@ -386,6 +421,7 @@ impl Default for LoopConfig {
             plan_nudge: None,
             reasoning: None,
             pictures: None,
+            required_tools: None,
         }
     }
 }
@@ -516,6 +552,10 @@ pub struct AgentLoop {
     checklist: Vec<(String, String)>,
     /// The checklist step a "the plan has moved on" note was last given for.
     plan_moved_told: Option<String>,
+    /// The current checklist step and when it became current, with when the "this step is taking
+    /// long" note was last given (see [`STEP_NUDGE_AFTER`]).
+    step_since: Option<(String, Instant)>,
+    step_told: Option<Instant>,
     /// The note that a set `context_tokens` holds the model well under its own window was said.
     said_window_cap: bool,
 }
@@ -525,10 +565,15 @@ impl AgentLoop {
         let _ = self.events.send(e);
     }
 
+    /// The tools this build requires in every offer.
+    fn required_tools(&self) -> Vec<String> {
+        self.cfg.required_tools.as_ref().map(|r| r.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default()
+    }
+
     fn tool_defs(&self) -> Vec<ToolDef> {
         let tools = self.all_tool_defs();
         match self.tool_limits.get(&self.current) {
-            Some(&limit) => crate::tool_pick::trim_to(tools, &self.request_text(), limit),
+            Some(&limit) => crate::tool_pick::trim_to(tools, &self.request_text(), limit, &self.required_tools()),
             None => tools,
         }
     }
@@ -709,6 +754,10 @@ impl AgentLoop {
                         self.host.journal("work_nudge", json!({"text": text}));
                         results.push(Block::Text { text });
                     }
+                    if let Some(text) = self.step_reminder(Instant::now()) {
+                        self.host.journal("step_nudge", json!({}));
+                        results.push(Block::Text { text });
+                    }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     context::keep_recent_pictures(&mut self.history);
                     self.save_transcript();
@@ -781,6 +830,47 @@ impl AgentLoop {
         Some(plan_nudge_text(waited.as_secs() / 60))
     }
 
+    /// The note for a finished checklist step when the hypothesis record still has open entries:
+    /// close those the step settled (the xv6 builder left the cause it had fixed open for hours).
+    /// `None` without a record or open entries.
+    fn open_hypotheses_note(&self, step: &str) -> Option<String> {
+        let input = json!({"path": crate::compact::HYPOTHESES_FILE});
+        let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
+        let v = out.to_json();
+        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.to_string();
+        let open = open_hypotheses(&text);
+        (!open.is_empty()).then(|| {
+            format!(
+                "You finished \"{step}\", and the hypothesis record still has {} open: {}. Close each this step settled with build_hypothesis_note (confirm or rule out, with what showed it), and leave open only what still is.",
+                if open.len() == 1 { "one entry".to_string() } else { format!("{} entries", open.len()) },
+                open.iter().take(6).cloned().collect::<Vec<_>>().join("; ")
+            )
+        })
+    }
+
+    /// The "this step is taking long" note, if one is due: the checklist's current step has been
+    /// current for [`STEP_NUDGE_AFTER`] since it became current or the note was last given. Only for
+    /// a builder ([`LoopConfig::plan_nudge`]); a new current step starts the count again.
+    fn step_reminder(&mut self, now: Instant) -> Option<String> {
+        self.cfg.plan_nudge?;
+        let current = self.checklist.iter().find(|(_, status)| status == "in_progress").map(|(step, _)| step.clone())?;
+        match &self.step_since {
+            Some((step, _)) if *step == current => {}
+            _ => {
+                self.step_since = Some((current, now));
+                self.step_told = None;
+                return None;
+            }
+        }
+        let (step, since) = self.step_since.clone()?;
+        let from = self.step_told.unwrap_or(since);
+        if now.checked_duration_since(from)? < STEP_NUDGE_AFTER {
+            return None;
+        }
+        self.step_told = Some(now);
+        Some(step_nudge_text(&step, now.checked_duration_since(since)?.as_secs() / 60))
+    }
+
     /// What this step's calls call for, for a builder (one with [`LoopConfig::plan_nudge`]): a note
     /// after [`STUDY_NUDGE_CALLS`] calls in a row that wrote nothing to app/ (the lz4 run spent three
     /// hours and 106 calls before its first line of Rust), and a note when a file for a later
@@ -800,12 +890,25 @@ impl AgentLoop {
             if crate::compact::CHECKLIST_TOOLS.contains(&name)
                 && let Some(todos) = input.get("todos").and_then(Value::as_array)
             {
-                self.checklist = todos
+                let updated: Vec<(String, String)> = todos
                     .iter()
                     .map(|t| {
                         (t.get("content").and_then(Value::as_str).unwrap_or("").to_string(), t.get("status").and_then(Value::as_str).unwrap_or("").to_string())
                     })
                     .collect();
+                // A step just finished while ideas it may have settled are still open in the
+                // hypothesis record (the xv6 builder left the cause it fixed open for hours).
+                let finished: Vec<String> = updated
+                    .iter()
+                    .filter(|(step, status)| status == "completed" && !self.checklist.iter().any(|(s, st)| s == step && st == "completed"))
+                    .map(|(step, _)| step.clone())
+                    .collect();
+                self.checklist = updated;
+                if let Some(step) = finished.first()
+                    && let Some(text) = self.open_hypotheses_note(step)
+                {
+                    out.push(text);
+                }
             }
             let written = matches!(name, "build_file_write" | "build_file_edit")
                 .then(|| input.get("path").and_then(Value::as_str))
@@ -1001,6 +1104,14 @@ impl AgentLoop {
     /// The builder's facts file ([`crate::compact::FACTS_FILE`]) as the notes carry it, read with
     /// its own tool; `None` outside a build or before it wrote one. Cut to
     /// [`crate::compact::MAX_FACTS_CHARS`], saying so.
+    fn hypotheses_text(&self) -> Option<String> {
+        let input = json!({"path": crate::compact::HYPOTHESES_FILE});
+        let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
+        let v = out.to_json();
+        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.trim().to_string();
+        (!text.is_empty()).then(|| crate::compact::hypotheses_block(&text))
+    }
+
     fn facts_text(&self) -> Option<String> {
         let input = json!({"path": crate::compact::FACTS_FILE});
         let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
@@ -1049,8 +1160,11 @@ impl AgentLoop {
         let stop = self.stop.clone();
         // The builder's facts file comes back word for word: notes round and reword the numbers it
         // keeps (addresses, offsets, layouts).
-        let recall =
-            [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        let recall = [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let recall = (!recall.is_empty()).then_some(recall);
         let recall = recall.as_deref();
         let result = {
@@ -1159,7 +1273,7 @@ impl AgentLoop {
                 .tool_limits
                 .get(&self.current)
                 .filter(|&&limit| offered.len() > limit)
-                .map(|&limit| crate::tool_pick::trim_to(offered.to_vec(), &self.request_text(), limit));
+                .map(|&limit| crate::tool_pick::trim_to(offered.to_vec(), &self.request_text(), limit, &self.required_tools()));
             let tools = limited.as_deref().unwrap_or(offered);
             // A fallback can have a smaller window than the backend that just failed.
             match self.fit_context(system, tools) {
@@ -1180,18 +1294,27 @@ impl AgentLoop {
             let req = TurnRequest { system, messages: &self.history, tools, effort, max_tokens: crate::anthropic::MAX_TOKENS, reasoning: self.cfg.reasoning };
             let slot = self.chain.get_mut(self.current)?;
             let slot_name = slot.name.clone();
+            // A request the model says nothing to for this long is given up and sent again, each
+            // time waiting twice as long (a slow server reading a long prompt gets its time).
+            let stall_limit = slot.stall.unwrap_or(STALL_LIMIT).saturating_mul(1u32 << silent_retries.min(4));
+            let stalled = std::sync::Arc::new(AtomicBool::new(false));
+            let stop = stop.with_request(stalled.clone());
             // While nothing comes from the model, the feed says how long it has been waiting.
             let heard = std::sync::Arc::new(AtomicU64::new(0));
             let done = std::sync::Arc::new(AtomicBool::new(false));
             let started = Instant::now();
             let r = std::thread::scope(|s| {
-                let (heard_w, done_w, events_w) = (heard.clone(), done.clone(), events.clone());
-                // Best effort: without the watcher the request still runs, the feed just says less.
+                let (heard_w, done_w, events_w, stalled_w) = (heard.clone(), done.clone(), events.clone(), stalled.clone());
+                // Best effort: without the watcher the request still runs, the feed just says less
+                // and a silent request waits for the backend's own time limit.
                 let _ = std::thread::Builder::new().name("model-wait".into()).spawn_scoped(s, move || {
                     let mut told = 0u64;
                     while !done_w.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(250));
                         let since = started.elapsed().as_secs().saturating_sub(heard_w.load(Ordering::Relaxed));
+                        if since >= stall_limit.as_secs() {
+                            stalled_w.store(true, Ordering::SeqCst);
+                        }
                         let minutes = since / 60;
                         if minutes >= WAIT_NOTE_MINUTES && minutes > told && minutes % WAIT_NOTE_MINUTES == 0 {
                             told = minutes;
@@ -1218,6 +1341,11 @@ impl AgentLoop {
                 done.store(true, Ordering::Relaxed);
                 r
             });
+            // Given up for its silence (not stopped by the person): ask again like a silent stream.
+            let r = match r {
+                Err(_) if stalled.load(Ordering::SeqCst) && !self.stop.is_stopped() => Err(crate::http::went_silent(stall_limit, false)),
+                r => r,
+            };
             match r {
                 Ok(r) => {
                     // Markup the loop read as calls (run, or answered with a follow-up) isn't shown.
@@ -1512,6 +1640,7 @@ pub struct ApiConversation {
     /// The set this loop offers from and the session that picks it, for a backend with
     /// `pick_tools` on ([`crate::tool_pick`]); taken by whoever runs the build.
     picking: Option<(crate::tool_pick::SharedSelection, crate::tool_pick::SessionB)>,
+    required: Option<crate::tool_pick::RequiredTools>,
 }
 
 impl ApiConversation {
@@ -1531,10 +1660,13 @@ impl ApiConversation {
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
         let waiters: Waiters = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
+        let required = cfg.required_tools.clone();
         // A kept conversation continues where it stopped, in the mode it ran in.
         let mut history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
         crate::picture::make_sendable(&mut history);
         let resumed = !history.is_empty();
+        // A resumed builder's checklist, so its reminders count from now, not from its next update.
+        let checklist = crate::compact::checklist_of(&history);
         // A new conversation replaces the kept one at its first save: the old one's archive goes
         // with it, so the builder never reads another conversation's messages as its own.
         if let Some(p) = cfg.transcript.as_deref().filter(|_| !resumed) {
@@ -1562,8 +1694,10 @@ impl ApiConversation {
             tool_limits: BTreeMap::new(),
             plan_touched: None,
             calls_without_app: 0,
-            checklist: Vec::new(),
+            checklist,
             plan_moved_told: None,
+            step_since: None,
+            step_told: None,
             said_window_cap: false,
         };
         let busy2 = busy.clone();
@@ -1583,7 +1717,7 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, picking: None })
+        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, picking: None, required })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -1595,6 +1729,14 @@ impl ApiConversation {
     /// one this loop's [`LoopConfig::picked_tools`] holds).
     pub fn set_tool_picking(&mut self, picked: crate::tool_pick::SharedSelection, session_b: crate::tool_pick::SessionB) {
         self.picking = Some((picked, session_b));
+    }
+
+    /// Tools this build requires in every offer: kept even when a server's tool limit trims the
+    /// list (a loop started without the shared list, as in tests, ignores them).
+    pub fn require_tools(&self, tools: Vec<String>) {
+        if let Some(r) = &self.required {
+            *r.lock().unwrap_or_else(PoisonError::into_inner) = tools;
+        }
     }
 
     /// The set and the picking session, when this backend picks its tools (see
@@ -1851,14 +1993,89 @@ pub(crate) mod tests {
         let host = EngineHost(engine);
         let enabled = BTreeSet::from([Toolset::Core, Toolset::Build]);
         let all = host.tools(&enabled);
-        let lean = lean_for_local(all.clone(), &host);
+        let mut lean = lean_for_local(all.clone(), &host);
+        // As a local model is sent them: each parameter's description cut to its first sentence.
+        for t in &mut lean {
+            lean_schema(&mut t.schema);
+        }
         let names: Vec<&str> = lean.iter().map(|t| t.name.as_str()).collect();
         let size = |v: &[ToolDef]| v.iter().map(|t| t.description.len() + t.schema.to_string().len()).sum::<usize>();
         for needed in ["build_file_write", "build_file_edit", "build_file_read", "build_files_list", "build_command_run", "core_person_ask", "rebuild_check"] {
             assert!(names.contains(&needed), "{needed} in {names:?}");
         }
         assert!(!names.contains(&"core_journal_read") && !names.contains(&"core_session_show"), "{names:?}");
-        assert!(lean.len() <= 20 && size(&lean) * 2 < size(&all), "{} tools, {} of {} characters", lean.len(), size(&lean), size(&all));
+        // As sent, below the smallest list that overflowed a local model's context in #417 (23,000
+        // characters), and well under every tool's: each Build tool counts on both sides, so a
+        // ratio alone tips over as the Build toolset grows. The count follows the Build toolset
+        // (21 with the batch edit and hypothesis tools); the size is what a context holds.
+        assert!(
+            lean.len() <= 24 && size(&lean) < 23_000 && size(&lean) * 5 < size(&all) * 3,
+            "{} tools, {} of {} characters",
+            lean.len(),
+            size(&lean),
+            size(&all)
+        );
+    }
+
+    /// A server that never answers its first request (it sends nothing and keeps the connection
+    /// open, as GMK did for 56 minutes in the xv6 build), then answers the next at once.
+    struct NeverAnswersFirst {
+        calls: Arc<Mutex<u32>>,
+    }
+
+    impl ChatModel for NeverAnswersFirst {
+        fn turn(&mut self, _req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if call == 1 {
+                // The request stays open until something gives it up (bounded, so a broken test ends).
+                let started = Instant::now();
+                while !stop.is_stopped() && started.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return Err(ToolError::cancelled());
+            }
+            on_delta(Delta::Text("answered".into()));
+            turn(vec![Block::Text { text: "answered".into() }], StopReason::EndTurn)
+        }
+        fn model(&self) -> String {
+            "silent".into()
+        }
+    }
+
+    /// A request the model says nothing to is given up after the backend's stall limit and sent
+    /// again, instead of waiting for the backend's whole time limit (12 hours in the xv6 build).
+    #[test]
+    fn a_request_the_model_never_answers_is_sent_again_after_the_stall_limit() {
+        let engine = craft_anything_engine::Engine::shared(craft_anything_engine::testing::session(), crate::tools());
+        let host: Arc<dyn ToolHost> = Arc::new(EngineHost(engine));
+        let calls = Arc::new(Mutex::new(0));
+        let model = NeverAnswersFirst { calls: calls.clone() };
+        let slot = ModelSlot {
+            name: "GMK".into(),
+            model: Box::new(model),
+            local: true,
+            effort: None,
+            max_turns: 5,
+            context_tokens: 0,
+            compact: None,
+            stall: Some(Duration::from_secs(1)),
+        };
+        let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        let started = Instant::now();
+        conversation.send("hello");
+        let events = drain_until_done(&mut conversation, |event, _| assert!(!matches!(event, AgentEvent::Error { .. }), "{event:?}"));
+        assert!(started.elapsed() < Duration::from_secs(20), "given up after its limit, not the model's 30 s: {:?}", started.elapsed());
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("sent nothing") && text.contains("Asking again (1 of"))),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "answered")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text == "Stopped.")), "the conversation itself wasn't stopped: {events:?}");
     }
 
     /// A server behind LiteLLM that refuses more than `limit` tools, saying so, and records how many
@@ -1892,7 +2109,8 @@ pub(crate) mod tests {
         let host: Arc<dyn ToolHost> = Arc::new(EngineHost(engine));
         let offered = Arc::new(Mutex::new(Vec::new()));
         let model = TakesAtMost { limit: 12, offered: offered.clone() };
-        let slot = ModelSlot { name: "GMK".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None };
+        let slot =
+            ModelSlot { name: "GMK".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None, stall: None };
         let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig { deep: true, ..Default::default() }).unwrap();
         conversation.send("capture the web page and write the files");
         let events = drain_until_done(&mut conversation, |event, _| assert!(!matches!(event, AgentEvent::Error { .. }), "{event:?}"));
@@ -2040,7 +2258,16 @@ pub(crate) mod tests {
             ]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            compact: None,
+            stall: None,
+        };
         let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
         c.send("How does it work?");
         assert!(c.is_busy());
@@ -2092,7 +2319,8 @@ pub(crate) mod tests {
             turns: VecDeque::from([look("a"), look("b"), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot =
+            ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None, stall: None };
         crate::rebuild::notes::hand_over(&notes, 1, "make the header blue").unwrap();
         crate::rebuild::notes::hand_over(&notes, 2, "never mind").unwrap();
         assert!(crate::rebuild::notes::take_back(&notes, 2));
@@ -2132,7 +2360,16 @@ pub(crate) mod tests {
                 turns: VecDeque::from([turn(uses, StopReason::ToolUse), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
                 seen: seen.clone(),
             };
-            let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let slot = ModelSlot {
+                name: "GMK".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
             let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { pictures, ..LoopConfig::default() }).unwrap();
             c.send("Look at the reference.");
             drain_until_done(&mut c, |_, _| {});
@@ -2213,7 +2450,8 @@ pub(crate) mod tests {
             ]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None, stall: None };
         let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig::default()).unwrap();
         c.send("Go");
         let events = drain_until_done(&mut c, |_, _| {});
@@ -2254,7 +2492,8 @@ pub(crate) mod tests {
             seen: seen.clone(),
         };
         let model = OfferedTools { script, offered: offered.clone() };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None, stall: None };
         let picked: crate::tool_pick::SharedSelection = Arc::new(Mutex::new(Some(BTreeSet::from(["look".to_string()]))));
         let cfg = LoopConfig { picked_tools: Some(picked), ..LoopConfig::default() };
         let mut c = ApiConversation::start(host.clone(), vec![slot], cfg).unwrap();
@@ -2297,7 +2536,16 @@ pub(crate) mod tests {
         let run = |turns: Vec<Result<TurnResult, ToolError>>| {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
-            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 400, context_tokens: 0, compact: None };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: false,
+                effort: None,
+                max_turns: 400,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
             let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
             c.send("build it");
             drain_until_done(&mut c, |_, _| {})
@@ -2328,7 +2576,8 @@ pub(crate) mod tests {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
         let script = Scripted { turns: VecDeque::from([look, turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]), seen: Arc::default() };
-        let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot =
+            ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None, stall: None };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
         c.send("go");
         let events = drain_until_done(&mut c, |_, _| {});
@@ -2354,7 +2603,16 @@ pub(crate) mod tests {
         let run = |turns: Vec<Result<TurnResult, ToolError>>| {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
-            let slot = ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let slot = ModelSlot {
+                name: "GMK".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
             let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
             c.send("go on");
             drain_until_done(&mut c, |_, _| {})
@@ -2389,7 +2647,16 @@ pub(crate) mod tests {
             turns: VecDeque::from([look("a"), look("b"), Ok(summary), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
             seen: seen.clone(),
         };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            compact: None,
+            stall: None,
+        };
         // Ordinary turns report 10 input tokens, over this budget, so room is made before the third.
         let cfg = || LoopConfig {
             transcript: Some(path.clone()),
@@ -2433,7 +2700,16 @@ pub(crate) mod tests {
         // A new conversation with the same file continues it.
         let seen2 = Arc::new(Mutex::new(Vec::new()));
         let script = Scripted { turns: VecDeque::from([turn(vec![Block::Text { text: "blue now".into() }], StopReason::EndTurn)]), seen: seen2.clone() };
-        let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            compact: None,
+            stall: None,
+        };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig { transcript: Some(path.clone()), deep: true, ..LoopConfig::default() }).unwrap();
         assert!(c.resumed());
         c.send("Make it blue");
@@ -2460,7 +2736,8 @@ pub(crate) mod tests {
                 turns: VecDeque::from([look("a"), look("b"), summary, turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
                 seen: seen.clone(),
             };
-            let slot = ModelSlot { name: "Fake".into(), model: Box::new(script), local, effort: None, max_turns: 10, context_tokens: 0, compact: None };
+            let slot =
+                ModelSlot { name: "Fake".into(), model: Box::new(script), local, effort: None, max_turns: 10, context_tokens: 0, compact: None, stall: None };
             let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { context_tokens: 5, ..LoopConfig::default() }).unwrap();
             c.send("Build it");
             let events = drain_until_done(&mut c, |_, _| {});
@@ -2500,7 +2777,16 @@ pub(crate) mod tests {
         let mut first = turn(vec![Block::ToolUse { id: "new".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse).unwrap();
         first.usage.input_tokens = budget + 1;
         let script = Scripted { turns: VecDeque::from([Ok(first), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]), seen: seen.clone() };
-        let slot = ModelSlot { name: "Large".into(), model: Box::new(script), local: false, effort: None, max_turns: 5, context_tokens: budget, compact: None };
+        let slot = ModelSlot {
+            name: "Large".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 5,
+            context_tokens: budget,
+            compact: None,
+            stall: None,
+        };
         let mut conversation =
             ApiConversation::start(host.clone(), vec![slot], LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
         assert!(conversation.resumed());
@@ -2514,6 +2800,45 @@ pub(crate) mod tests {
         assert!(events.iter().any(|event| matches!(event, AgentEvent::TextDelta { text } if text == "done")), "{events:?}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, entry)| kind == "context" && entry["budget"] == budget && entry["blocks"] == 1));
+    }
+
+    /// The xv6 builder fixed the cause in H8, then left H8 open for hours: finishing a step with
+    /// open entries in the record says which, so the record stays true.
+    #[test]
+    fn open_entries_are_read_from_the_record_as_written() {
+        let record = "# Hypotheses\n\nWorking notes, not facts: …\n\n- H1 [ruled out] wrong stack pointer\n  - ruled out: sp=0x3fe0\n- H8 [open] stvec set PC-relative from the trampoline\n- H9 [confirmed] same cause\n- H10 [reopened] sleep forgets its lock\n";
+        assert_eq!(open_hypotheses(record), ["H8 stvec set PC-relative from the trampoline", "H10 sleep forgets its lock"]);
+        assert!(open_hypotheses("no record").is_empty());
+    }
+
+    /// The xv6 builder spent hours on its boot step and went back to a cause it had ruled out: a
+    /// step current for STEP_NUDGE_AFTER is reminded to keep (and doubt) a record of hypotheses,
+    /// again after as long, and a new current step starts the count again.
+    #[test]
+    fn a_long_step_is_reminded_to_keep_a_record_it_can_doubt() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
+        let todo = |c: &str, s: &str| json!({"content": c, "status": s});
+        let start = Instant::now();
+        assert!(agent.step_reminder(start + STEP_NUDGE_AFTER * 3).is_none(), "off unless it's a builder");
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        assert!(agent.step_reminder(start + STEP_NUDGE_AFTER * 3).is_none(), "no checklist, no current step");
+        agent.work_nudges(&call("build_checklist", json!({"todos": [todo("Boot to the shell", "in_progress")]})));
+        assert!(agent.step_reminder(start).is_none(), "the count starts");
+        assert!(agent.step_reminder(start + STEP_NUDGE_AFTER - Duration::from_secs(1)).is_none());
+        let told = agent.step_reminder(start + STEP_NUDGE_AFTER).unwrap();
+        assert!(told.contains("\"Boot to the shell\" for 45 minutes") && told.contains("build_hypothesis_note"), "{told}");
+        assert!(told.contains("not facts") && told.contains("reopen it"), "the record can be wrong: {told}");
+        assert!(agent.step_reminder(start + STEP_NUDGE_AFTER + Duration::from_secs(60)).is_none(), "not again at once");
+        assert!(agent.step_reminder(start + STEP_NUDGE_AFTER * 2).unwrap().contains("for 90 minutes"));
+        // The next step is current: counted from now.
+        let later = start + STEP_NUDGE_AFTER * 2;
+        agent.work_nudges(&call("build_checklist", json!({"todos": [todo("Boot to the shell", "completed"), todo("Run the commands", "in_progress")]})));
+        assert!(agent.step_reminder(later).is_none());
+        assert!(agent.step_reminder(later + STEP_NUDGE_AFTER).unwrap().contains("\"Run the commands\""));
+        // The record is kept through compaction word for word, labelled as working notes.
+        let block = crate::compact::hypotheses_block("- H1 [ruled out] wrong stack pointer\n  - ruled out: sp=0x3fe0");
+        assert!(block.contains("sp=0x3fe0") && block.contains("reopen an entry"), "{block}");
     }
 
     /// The lz4 run: 106 calls in three hours before the first line of Rust, and a checklist that
@@ -2587,7 +2912,16 @@ pub(crate) mod tests {
         let (events, received) = std::sync::mpsc::channel();
         let agent = AgentLoop {
             host: host.clone(),
-            chain: vec![ModelSlot { name: "GMK".into(), model: Box::new(script), local: true, effort: None, max_turns: 5, context_tokens: budget, compact }],
+            chain: vec![ModelSlot {
+                name: "GMK".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 5,
+                context_tokens: budget,
+                compact,
+                stall: None,
+            }],
             current: 0,
             history,
             system: None,
@@ -2609,6 +2943,8 @@ pub(crate) mod tests {
             calls_without_app: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
+            step_since: None,
+            step_told: None,
             said_window_cap: false,
         };
         (agent, received, host)
@@ -2776,6 +3112,7 @@ pub(crate) mod tests {
             max_turns: 5,
             context_tokens: 0,
             compact: None,
+            stall: None,
         };
         std::fs::remove_file(&transcript).unwrap();
         let fresh = ApiConversation::start(host, vec![slot], LoopConfig { transcript: Some(transcript.clone()), deep: false, ..Default::default() }).unwrap();
@@ -2891,6 +3228,7 @@ pub(crate) mod tests {
                 max_turns: 5,
                 context_tokens: 1000,
                 compact: None,
+                stall: None,
             }],
             current: 0,
             history: vec![Msg::user_text("Build it")],
@@ -2913,6 +3251,8 @@ pub(crate) mod tests {
             calls_without_app: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
+            step_since: None,
+            step_told: None,
             said_window_cap: false,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
@@ -2987,6 +3327,7 @@ pub(crate) mod tests {
                 max_turns: 5,
                 context_tokens: backend_budget,
                 compact: None,
+                stall: None,
             };
             let mut conversation = ApiConversation::start(host, vec![slot], LoopConfig { context_tokens: override_budget, ..Default::default() }).unwrap();
             conversation.send("Build it");
@@ -3019,8 +3360,26 @@ pub(crate) mod tests {
             seen: seen.clone(),
         };
         let chain = vec![
-            ModelSlot { name: "Large".into(), model: Box::new(first), local: false, effort: None, max_turns: 5, context_tokens: 100, compact: None },
-            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: 5, compact: None },
+            ModelSlot {
+                name: "Large".into(),
+                model: Box::new(first),
+                local: false,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 100,
+                compact: None,
+                stall: None,
+            },
+            ModelSlot {
+                name: "Small".into(),
+                model: Box::new(fallback),
+                local: false,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 5,
+                compact: None,
+                stall: None,
+            },
         ];
         let mut conversation = ApiConversation::start(host.clone(), chain, LoopConfig::default()).unwrap();
         conversation.send("Build it");
@@ -3069,8 +3428,26 @@ pub(crate) mod tests {
         let fallback_seen = Arc::new(Mutex::new(Vec::new()));
         let fallback = Scripted { turns: VecDeque::from([answer("done"), answer("next done")]), seen: fallback_seen.clone() };
         let chain = vec![
-            ModelSlot { name: "Large".into(), model: Box::new(primary), local: false, effort: None, max_turns: 5, context_tokens: 30_000, compact: None },
-            ModelSlot { name: "Small".into(), model: Box::new(fallback), local: false, effort: None, max_turns: 5, context_tokens: budget, compact: None },
+            ModelSlot {
+                name: "Large".into(),
+                model: Box::new(primary),
+                local: false,
+                effort: None,
+                max_turns: 5,
+                context_tokens: 30_000,
+                compact: None,
+                stall: None,
+            },
+            ModelSlot {
+                name: "Small".into(),
+                model: Box::new(fallback),
+                local: false,
+                effort: None,
+                max_turns: 5,
+                context_tokens: budget,
+                compact: None,
+                stall: None,
+            },
         ];
         let mut conversation =
             ApiConversation::start(host.clone(), chain, LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
@@ -3149,6 +3526,7 @@ pub(crate) mod tests {
                 max_turns: 5,
                 context_tokens: 0,
                 compact: None,
+                stall: None,
             }];
             let mut conversation =
                 ApiConversation::start(host.clone(), chain, LoopConfig { transcript: Some(transcript), deep: true, ..Default::default() }).unwrap();
@@ -3223,6 +3601,7 @@ pub(crate) mod tests {
             max_turns: 5,
             context_tokens: 0,
             compact: None,
+            stall: None,
         };
 
         // No count of the refused request: it was larger than the window, so room is made all the same.
@@ -3271,8 +3650,8 @@ pub(crate) mod tests {
             seen: Arc::default(),
         };
         let chain = vec![
-            ModelSlot { name: "A".into(), model: Box::new(failing), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None },
-            ModelSlot { name: "B".into(), model: Box::new(refusing), local: true, effort: None, max_turns: 5, context_tokens: 0, compact: None },
+            ModelSlot { name: "A".into(), model: Box::new(failing), local: false, effort: None, max_turns: 5, context_tokens: 0, compact: None, stall: None },
+            ModelSlot { name: "B".into(), model: Box::new(refusing), local: true, effort: None, max_turns: 5, context_tokens: 0, compact: None, stall: None },
         ];
         let mut c = ApiConversation::start(host, chain, LoopConfig::default()).unwrap();
         c.send("q");

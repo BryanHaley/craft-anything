@@ -999,6 +999,7 @@ impl AiHub {
             max_turns: e.options.max_turns.unwrap_or(agent::DEFAULT_MAX_TURNS),
             context_tokens: e.options.context_tokens.unwrap_or(0),
             compact: compact::Compaction::from_options(&e.options),
+            stall: e.options.stall_secs.filter(|&s| s > 0).map(Duration::from_secs),
         })
     }
 
@@ -1064,6 +1065,7 @@ impl AiHub {
             notes,
             plan_nudge: Some(agent::PLAN_NUDGE_AFTER),
             pictures: project.filter(|_| entry.sees_pictures()),
+            required_tools: Some(tool_pick::RequiredTools::default()),
             ..LoopConfig::default()
         };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;

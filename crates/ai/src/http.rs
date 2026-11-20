@@ -206,7 +206,9 @@ fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
     } else {
         "Check your internet connection or that the server is running, then try again."
     };
-    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation)
+    // `unreachable`: no answer came at all (no connection, or none before the time limit), so the
+    // server may be down for a while; a build waits for it rather than stopping (`FailureKind::Unreachable`).
+    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation).with_details(serde_json::json!({ "unreachable": true }))
 }
 
 /// Whether `url` points at this computer: `localhost`, a `127.x.x.x` address or `::1`.

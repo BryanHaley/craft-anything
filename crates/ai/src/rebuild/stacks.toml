@@ -72,6 +72,12 @@ found_by = ["index.html"]
 steps = "Use plain HTML, CSS and a little JavaScript only if the page needs it: no framework, no bundler, no build step. Create the project directly in app/: index.html at the top, one .css file (and .js only if needed) beside it, with each other page at its own path (about.html, contact.html). Link the stylesheet with a relative path. Then check that the pages open and look right when served as static files; there is nothing to build."
 
 [[stack]]
+name = "Rust (bare-metal kernel)"
+kernel = true
+uses = []
+steps = "Use Rust with no standard library for the kernel: a cargo project in app/kernel/ (app/kernel/Cargo.toml, #![no_std] and #![no_main]) with app/kernel/.cargo/config.toml setting the build target (riscv64gc-unknown-none-elf for RISC-V) and a linker script placing it where the original loads (0x80000000 on QEMU's virt machine), a panic handler, and the start-up in assembly through core::arch::global_asm!. Build it with `cargo build --release` inside app/kernel. Logic you want to test on this computer (layouts, allocators, path parsing, the routines' cases) lives in modules that the host program in app/host/ (an ordinary cargo project, built with `cargo build --release` inside app/host) includes with #[path]. Build both until they succeed."
+
+[[stack]]
 name = "Rust (console)"
 console = true
 uses = []
