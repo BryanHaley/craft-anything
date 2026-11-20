@@ -52,6 +52,7 @@ pub const CLIPPY_CONF: &str = "allow-unwrap-in-tests = true\nallow-expect-in-tes
 /// clang-tidy checks, in its own glob syntax: everything not named is off.
 pub const CLANG_TIDY: &[Rule] = &[
     rule("-*", "only the checks below"),
+    rule("clang-diagnostic-*", "the compiler's own warnings, the ones listed for C and C++ below"),
     rule("clang-analyzer-*", "null dereferences, leaks, use after free, uninitialized reads (standards 3)"),
     rule("bugprone-*", "off-by-one, misplaced widening, suspicious memory and string calls (standards 3)"),
     rule("-bugprone-easily-swappable-parameters", "too noisy to be required"),
@@ -175,6 +176,11 @@ pub struct Run {
     pub cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where [`CLIPPY_CONF`] is written for Clippy (a folder of ours, never the app).
     pub conf_dir: PathBuf,
+    /// Use clang-tidy for C and C++ when it's installed; false uses the compiler's warnings only.
+    pub clang_tidy: bool,
+    /// The C/C++ compiler for the warnings-only lint, instead of the first of clang, gcc and cc
+    /// (and their C++ names) found on the PATH.
+    pub compiler: Option<PathBuf>,
 }
 
 /// Lint the code under `app`: every Cargo project, then the C and C++ files.
@@ -375,7 +381,7 @@ fn compile_db(app: &Path) -> Option<PathBuf> {
 
 fn c_family(app: &Path, c: &[PathBuf], cxx: &[PathBuf], includes: &[PathBuf], run: &Run, report: &mut Report) {
     let inc: Vec<String> = includes.iter().map(|d| format!("-I{}", craft_anything_platform::process::native_path(d).to_string_lossy())).collect();
-    let tidy = craft_anything_platform::which::which("clang-tidy");
+    let tidy = if run.clang_tidy { craft_anything_platform::which::which("clang-tidy") } else { None };
     for (files, lang, std, compilers, warnings) in
         [(c, "C", "-std=gnu17", ["clang", "gcc", "cc"], C_WARNINGS), (cxx, "C++", "-std=gnu++20", ["clang++", "g++", "c++"], CXX_WARNINGS)]
     {
@@ -383,8 +389,11 @@ fn c_family(app: &Path, c: &[PathBuf], cxx: &[PathBuf], includes: &[PathBuf], ru
             continue;
         }
         let names: Vec<String> = files.iter().map(|f| craft_anything_platform::process::native_path(f).to_string_lossy().to_string()).collect();
-        let (program, args, what) = if let Some(t) = &tidy {
+        let (program, runs, what) = if let Some(t) = &tidy {
             let mut a = vec![format!("-checks={}", clang_tidy_checks()), "-warnings-as-errors=*".into(), "--quiet".into()];
+            // The compiler's warnings too, so clang-tidy finds all the fallback would and more
+            // (it reports them as clang-diagnostic-*): with a compilation database as well.
+            a.extend(warnings.iter().map(|w| format!("--extra-arg={}", w.name)));
             let db = compile_db(app);
             if let Some(db) = &db {
                 a.push(format!("-p={}", craft_anything_platform::process::native_path(db).to_string_lossy()));
@@ -395,35 +404,66 @@ fn c_family(app: &Path, c: &[PathBuf], cxx: &[PathBuf], includes: &[PathBuf], ru
                 a.push(std.into());
                 a.extend(inc.iter().cloned());
             }
-            (t.clone(), a, "clang-tidy")
-        } else if let Some(cc) = compilers.iter().find_map(|c| craft_anything_platform::which::which(c)) {
-            let mut a = vec!["-fsyntax-only".to_string(), std.into()];
-            a.extend(warnings.iter().map(|w| w.name.to_string()));
-            a.extend(inc.iter().cloned());
-            a.extend(names.iter().cloned());
-            (cc, a, "the compiler's warnings")
+            (t.clone(), vec![a], "clang-tidy")
+        } else if let Some(cc) = run.compiler.clone().or_else(|| compilers.iter().find_map(|c| craft_anything_platform::which::which(c))) {
+            let mut common = vec![std.to_string()];
+            common.extend(warnings.iter().map(|w| w.name.to_string()));
+            common.extend(inc.iter().cloned());
+            let runs = if is_clang(&cc) {
+                // clang gives every warning while only parsing, all files in one run.
+                let mut a = vec!["-fsyntax-only".to_string()];
+                a.extend(common);
+                a.extend(names.iter().cloned());
+                vec![a]
+            } else {
+                // gcc finds a fallthrough (and others) only while it compiles: each file is
+                // compiled to nowhere, one at a time, as -o takes one output.
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                names.iter().map(|n| [vec!["-c".to_string(), "-O1".into(), "-o".into(), null.into()], common.clone(), vec![n.clone()]].concat()).collect()
+            };
+            (cc, runs, "the compiler's warnings")
         } else {
             report.unlinted.push(format!("{lang} ({} files): neither clang-tidy nor a {lang} compiler is installed", files.len()));
             continue;
         };
-        let cancel = run.cancel.clone();
-        let out = Process::new(&program)
-            .args(&args)
-            .cwd(app)
-            .timeout(run.timeout)
-            .stdout_cap(16 << 20)
-            .stderr_cap(16 << 20)
-            .cancel_when(move || cancel())
-            .label("the C/C++ lint")
-            .run();
-        let out = match out {
-            Ok(o) => o,
-            Err(e) => {
-                report.unlinted.push(format!("{lang}: {what} couldn't run: {}", e.message));
-                continue;
+        let deadline = std::time::Instant::now() + run.timeout;
+        let mut text = String::new();
+        let mut failed_code: Option<Option<i32>> = None;
+        let mut couldnt = None;
+        for args in &runs {
+            let cancel = run.cancel.clone();
+            let out = Process::new(&program)
+                .args(args)
+                .env("PATH", own_dir_first(&program))
+                .cwd(app)
+                .timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .stdout_cap(16 << 20)
+                .stderr_cap(16 << 20)
+                .cancel_when(move || cancel())
+                .label("the C/C++ lint")
+                .run();
+            match out {
+                Ok(o) => {
+                    text.push_str(&format!("{}\n{}\n", o.stdout_text(), o.stderr_text()));
+                    if !o.success && failed_code.is_none() {
+                        failed_code = Some(o.code);
+                    }
+                }
+                Err(e) => {
+                    couldnt = Some(e.message);
+                    break;
+                }
             }
-        };
-        let text = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+        }
+        if let Some(why) = couldnt {
+            report.unlinted.push(format!("{lang}: {what} couldn't run: {why}"));
+            continue;
+        }
+        struct Ran {
+            success: bool,
+            code: Option<i32>,
+        }
+        let out = Ran { success: failed_code.is_none(), code: failed_code.flatten() };
         let (found, missing) = c_findings(&text, app);
         if !missing.is_empty() {
             // Our flags aren't the project's: a header we can't find says nothing about the code.
@@ -445,6 +485,22 @@ fn c_family(app: &Path, c: &[PathBuf], cxx: &[PathBuf], includes: &[PathBuf], ru
         report.ran.push(format!("{what} on {} {lang} files", files.len()));
         report.add(found);
     }
+}
+
+/// Whether a compiler is clang (by its name: `clang`, `clang++`, `clang-19`…).
+fn is_clang(program: &Path) -> bool {
+    program.file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().starts_with("clang"))
+}
+
+/// The search path with `program`'s own folder first. A toolchain's programs load the DLLs beside
+/// them on Windows only if nothing earlier on the PATH has one of the same name: Git for Windows
+/// puts its own, older MinGW folder first, and MSYS2's gcc then started cc1.exe with Git's
+/// libgmp and libzstd, which exited 127 with no output on every file.
+fn own_dir_first(program: &Path) -> std::ffi::OsString {
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) else { return rest };
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest).filter(|p| p != dir));
+    std::env::join_paths(dirs).unwrap_or(rest)
 }
 
 /// Findings from clang-tidy's or a compiler's `file:line:col: warning: text [rule]` lines, and
@@ -470,6 +526,8 @@ pub fn c_findings(text: &str, app: &Path) -> (Vec<Finding>, Vec<String>) {
             (Some(i), true) => (message.get(..i).unwrap_or(message), message.get(i + 2..message.len() - 1).unwrap_or_default()),
             _ => (message, if level.contains("error") { "error" } else { "warning" }),
         };
+        // clang-tidy names why a warning failed beside the check: keep the check alone.
+        let rule = rule.split(',').find(|r| !r.starts_with('-') || r.starts_with("-W")).unwrap_or(rule);
         found.push(Finding { file: rel(app, Path::new(file.trim())), line: line_no, rule: rule.to_string(), message: message.chars().take(300).collect() });
     }
     (found, missing)
@@ -524,7 +582,7 @@ src/a.c:1:10: fatal error: 'riscv.h' file not found
         assert_eq!(missing, ["riscv.h"]);
         assert_eq!(found.len(), 3, "{found:?}");
         assert_eq!((found[0].file.as_str(), found[0].line, found[0].rule.as_str()), ("src/main.c", 12, "-Wunused-variable"));
-        assert_eq!(found[1].rule, "modernize-use-nullptr,-warnings-as-errors");
+        assert_eq!(found[1].rule, "modernize-use-nullptr", "the reason it failed is left out");
         assert_eq!(found[1].message, "use nullptr");
         assert_eq!((found[2].rule.as_str(), found[2].message.as_str()), ("warning", "no rule given"));
     }
@@ -561,10 +619,21 @@ src/a.c:1:10: fatal error: 'riscv.h' file not found
     }
 
     #[test]
+    fn a_toolchains_own_folder_comes_first_on_its_path() {
+        let dir = std::env::temp_dir().join("toolchain-bin");
+        let path = own_dir_first(&dir.join("gcc.exe"));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs.first(), Some(&dir));
+        assert_eq!(dirs.iter().filter(|d| **d == dir).count(), 1);
+        assert_eq!(own_dir_first(Path::new("gcc")), std::env::var_os("PATH").unwrap_or_default(), "a bare name keeps the PATH");
+    }
+
+    #[test]
     fn nothing_to_lint_passes_with_nothing_run() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
-        let run = Run { timeout: Duration::from_secs(5), cancel: std::sync::Arc::new(|| false), conf_dir: d.path().join("conf") };
+        let run =
+            Run { timeout: Duration::from_secs(5), cancel: std::sync::Arc::new(|| false), conf_dir: d.path().join("conf"), clang_tidy: true, compiler: None };
         let r = lint(d.path(), &run);
         assert!(r.passed() && r.ran.is_empty() && r.unlinted.is_empty());
     }
@@ -577,7 +646,13 @@ src/a.c:1:10: fatal error: 'riscv.h' file not found
 fn live_lint() {
     let Some(dir) = std::env::var_os("CRAFT_ANYTHING_LINT_DIR") else { return };
     let conf = tempfile::tempdir().unwrap();
-    let run = Run { timeout: Duration::from_secs(1200), cancel: std::sync::Arc::new(|| false), conf_dir: conf.path().to_path_buf() };
+    let run = Run {
+        timeout: Duration::from_secs(1200),
+        cancel: std::sync::Arc::new(|| false),
+        conf_dir: conf.path().to_path_buf(),
+        clang_tidy: std::env::var_os("CRAFT_ANYTHING_LINT_COMPILER_ONLY").is_none(),
+        compiler: std::env::var_os("CRAFT_ANYTHING_LINT_CC").map(PathBuf::from),
+    };
     let r = lint(Path::new(&dir), &run);
     println!("ran {:?}\nunlinted {:?}\ntotal {}", r.ran, r.unlinted, r.total);
     let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
@@ -589,7 +664,7 @@ fn live_lint() {
 all: {}",
         r.summary()
     );
-    for f in r.findings.iter().take(15) {
+    for f in r.findings.iter().take(40) {
         println!("{}:{} [{}] {}", f.file, f.line, f.rule, f.message);
     }
 }

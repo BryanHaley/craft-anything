@@ -147,6 +147,72 @@ pub fn original_boot(target: &TargetRef) -> Option<Boot> {
     Some(Boot { kernel, disk: images.into_iter().next() })
 }
 
+/// The copy of the original's disk every boot starts from, in capture/os/, and its record.
+const KEPT_DISK: &str = "original-disk.img";
+const KEPT_DISK_RECORD: &str = "original-disk.json";
+
+/// What the kept disk was when it was kept (versioned, as everything we persist).
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct KeptDisk {
+    version: u32,
+    sha256: String,
+    /// The original's own disk at that moment, to notice when something writes to it later.
+    source_sha256: String,
+}
+
+/// The SHA-256 of a file, read in pieces.
+fn sha256_of(path: &Path) -> Option<String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(buf.get(..n)?);
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The disk every boot copies, kept in capture/os/ the first time one is needed. QEMU writes to
+/// the disk it boots, and the xv6 builder's own probe scripts booted the original's disk itself,
+/// so its `mkdir d` stayed on it and every later boot of the rebuild started from a disk the
+/// original's recorded session never saw. A kept copy that no longer matches its record, or a
+/// first keeping, takes the original's session again from the same disk, so both sides of the
+/// comparison always start from one disk.
+fn kept_disk(ws: &Workspace, original: &Path, say: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    let dir = ws.capture_dir().join(SESSION_DIR);
+    let (img, rec) = (dir.join(KEPT_DISK), dir.join(KEPT_DISK_RECORD));
+    let source = sha256_of(original).ok_or_else(|| format!("the original's disk ({}) couldn't be read.", original.display()))?;
+    let record = std::fs::read(&rec).ok().and_then(|b| serde_json::from_slice::<KeptDisk>(&b).ok());
+    if let Some(r) = &record
+        && sha256_of(&img).as_deref() == Some(r.sha256.as_str())
+    {
+        if r.source_sha256 != source {
+            say("The original's own disk has changed since Craft Anything kept a copy (something booted or wrote to it); boots use the kept copy.");
+        }
+        return Ok(img);
+    }
+    if record.is_some() {
+        say("The kept copy of the original's disk was changed, so it's taken again from the original's disk, with the original's session.");
+    } else {
+        say("Keeping a copy of the original's disk, so every boot starts from the same one…");
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("capture/os/ couldn't be made: {e}"))?;
+    std::fs::copy(original, &img).map_err(|e| format!("the original's disk couldn't be copied: {e}"))?;
+    let kept = KeptDisk { version: 1, sha256: source.clone(), source_sha256: source };
+    let json = serde_json::to_vec_pretty(&kept).map_err(|e| e.to_string())?;
+    craft_anything_engine::project::write_atomic(&rec, &json).map_err(|e| e.message)?;
+    // Recorded from another disk: taken again from this one.
+    for old in ["original-session.json", ORIGINAL_TESTS] {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+    Ok(img)
+}
+
 /// The rebuild's kernel: app/kernel's package, built for RISC-V (release first, then debug).
 pub fn rebuild_kernel(app: &Path) -> Option<PathBuf> {
     let crate_dir = app.join(KERNEL_DIR);
@@ -370,7 +436,7 @@ pub fn compare_sessions(original: &Transcript, rebuild: &Transcript) -> Vec<(Str
 }
 
 /// What a first brief says about an OS rebuild.
-pub const OS_BRIEF: &str = "The original is an operating system kernel. Craft Anything boots it in QEMU (RISC-V's virt machine: -machine virt -bios none -m 128M -smp 3, the kernel with -kernel, its disk image as a virtio block device) and types shell commands into its console; your kernel is booted the same way, with a copy of the original's own disk image, and must print the same for every command (the commands are in capture/os/commands.txt when it exists, else the shell's usual ones: ls, echo, cat, wc, grep, mkdir, rm, forktest). Rebuild the kernel only: the disk image and its programs stay the original's, so your kernel runs them unchanged: the same system calls and numbers, the same on-disk format, the same console behaviour. Lay the rebuild out as two cargo projects: app/kernel/ (the kernel: no_std, built with `cargo build --release` inside app/kernel for riscv64gc-unknown-none-elf, set in app/kernel/.cargo/config.toml with a linker script at 0x80000000) and app/host/ (an ordinary program on this computer for High accuracy mode's --interfaces and --routine-tests, including the kernel's pure modules with #[path]). The original's folder (original/) has notes on its architecture; its symbols name the functions, and native_function_pseudocode reads each with Ghidra (the built-in decoder doesn't read RISC-V). Read the original's assembly (its entry, trap vectors, trampoline and context switch) instruction by instruction with native_function_disassemble, which has Ghidra decode it, and reproduce it exactly; never write it from memory, as one register restored or a stack size misread breaks the kernel only now and then. QEMU isn't on your PATH: once the kernel builds, boot it yourself with rebuild_kernel_boot, which boots it as the check does, types the same commands and compares each with the original, and boot it again after each change to the boot, traps, processes, the file system or the console, rather than waiting for the check. Before you finish, boot it with thorough: true: it boots twice and runs the original disk's own test programs on both kernels, which reach the error paths the typed commands don't (a full table, a failed allocation, a truncated file).";
+pub const OS_BRIEF: &str = "The original is an operating system kernel. Craft Anything boots it in QEMU (RISC-V's virt machine: -machine virt -bios none -m 128M -smp 3, the kernel with -kernel, its disk image as a virtio block device) and types shell commands into its console; your kernel is booted the same way, with a copy of the original's own disk image (Craft Anything keeps its own copy in capture/os/; when your scripts boot either kernel, boot a fresh copy of that, never the original's own image, as QEMU writes to the disk it boots), and must print the same for every command (the commands are in capture/os/commands.txt when it exists, else the shell's usual ones: ls, echo, cat, wc, grep, mkdir, rm, forktest). Rebuild the kernel only: the disk image and its programs stay the original's, so your kernel runs them unchanged: the same system calls and numbers, the same on-disk format, the same console behaviour. Lay the rebuild out as two cargo projects: app/kernel/ (the kernel: no_std, built with `cargo build --release` inside app/kernel for riscv64gc-unknown-none-elf, set in app/kernel/.cargo/config.toml with a linker script at 0x80000000) and app/host/ (an ordinary program on this computer for High accuracy mode's --interfaces and --routine-tests, including the kernel's pure modules with #[path]). The original's folder (original/) has notes on its architecture; its symbols name the functions, and native_function_pseudocode reads each with Ghidra (the built-in decoder doesn't read RISC-V). Read the original's assembly (its entry, trap vectors, trampoline and context switch) instruction by instruction with native_function_disassemble, which has Ghidra decode it, and reproduce it exactly; never write it from memory, as one register restored or a stack size misread breaks the kernel only now and then. QEMU isn't on your PATH: once the kernel builds, boot it yourself with rebuild_kernel_boot, which boots it as the check does, types the same commands and compares each with the original, and boot it again after each change to the boot, traps, processes, the file system or the console, rather than waiting for the check. Before you finish, boot it with thorough: true: it boots twice and runs the original disk's own test programs on both kernels, which reach the error paths the typed commands don't (a full table, a failed allocation, a truncated file).";
 
 impl TargetKind for OsKind {
     fn id(&self) -> &'static str {
@@ -531,6 +597,14 @@ pub fn boot_and_compare(
         ))));
     };
     let commands = session_commands(ws);
+    // Both kernels boot copies of the kept disk, never the original's own (which may have changed).
+    let original = match &original.disk {
+        Some(d) => match kept_disk(ws, d, say) {
+            Ok(k) => Boot { kernel: original.kernel.clone(), disk: Some(k) },
+            Err(why) => return Ok(Err(BootBlocked::CouldntCheck(why))),
+        },
+        None => original,
+    };
     let kept = ws.capture_dir().join(SESSION_DIR).join("original-session.json");
     let original_session = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<(Vec<String>, Transcript)>(&b).ok()) {
         Some((cmds, s)) if cmds == commands && s.ended.is_none() => s,
@@ -761,6 +835,39 @@ name = \"xv6rs\"
         write("fs.img", &[0u8; 512]);
         let boot = original_boot(&TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
         assert!(boot.kernel.ends_with("kernel") && boot.disk.unwrap().ends_with("fs.img"));
+    }
+
+    /// Boots start from a kept copy of the original's disk: a later write to the original's own
+    /// disk changes nothing, and a changed kept copy is taken again with the original's session.
+    #[test]
+    fn every_boot_starts_from_a_kept_copy_of_the_originals_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("xv6");
+        std::fs::create_dir_all(&target).unwrap();
+        let disk = target.join("fs.img");
+        std::fs::write(&disk, b"pristine").unwrap();
+        let ws = Workspace::create(d.path(), "xv6", "Rebuild this kernel", TargetRef::Local { path: target.clone() }).unwrap();
+        let os = ws.capture_dir().join(SESSION_DIR);
+        std::fs::create_dir_all(&os).unwrap();
+        // A session recorded before any disk was kept may come from another disk.
+        std::fs::write(os.join("original-session.json"), b"[]").unwrap();
+        let mut said = Vec::new();
+        let kept = kept_disk(&ws, &disk, &mut |s: &str| said.push(s.to_string())).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"pristine");
+        assert!(!os.join("original-session.json").exists(), "taken again from the kept disk");
+        // The builder's probe boots the original's own disk: boots still use the kept copy.
+        std::fs::write(os.join("original-session.json"), b"[]").unwrap();
+        std::fs::write(&disk, b"has d/").unwrap();
+        said.clear();
+        assert_eq!(kept_disk(&ws, &disk, &mut |s: &str| said.push(s.to_string())).unwrap(), kept);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"pristine");
+        assert!(said[0].contains("has changed since") && os.join("original-session.json").exists(), "{said:?}");
+        // Something wrote to the kept copy: it's kept again, and the session with it.
+        std::fs::write(&kept, b"dirty").unwrap();
+        said.clear();
+        kept_disk(&ws, &disk, &mut |s: &str| said.push(s.to_string())).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"has d/");
+        assert!(said[0].contains("was changed") && !os.join("original-session.json").exists(), "{said:?}");
     }
 
     /// The console is cut into the boot and each command's output, with prompts, echoes and the

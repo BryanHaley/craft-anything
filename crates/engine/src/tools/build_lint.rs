@@ -64,7 +64,7 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     approve(ctx, "Bash", &json!({"command": "cargo clippy"}))?.map_err(|why| ToolError::new(ErrorCode::ConsentRequired, why))?;
     let cancel = ctx.cancel.clone();
     ctx.report(None, "Linting the app's code…");
-    let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws) };
+    let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws), clang_tidy: true, compiler: None };
     let report = lint::lint(&ws.app_dir(), &run);
     let chosen: Vec<&lint::Finding> = report.findings.iter().filter(|f| p.rule.as_deref().is_none_or(|r| f.rule == r)).collect();
     let offset = p.offset.unwrap_or(0);

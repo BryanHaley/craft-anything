@@ -294,6 +294,19 @@ Its symptom misled people too: Claude Code's MCP log says `Executable not found 
 for any command that won't start, so #64 went looking for a bad config. Reproduce with the real
 program before believing what a log's wording suggests.
 
+**A compiler that loaded another toolchain's DLLs.** MSYS2's gcc exited 1 with no output on a
+one-line file, and it looked broken: its cc1.exe was loading libgmp and libzstd from Git for
+Windows' MinGW folder, which came first on the PATH, and exited 127. Start a toolchain's program
+with its own folder first on the PATH (`lint::own_dir_first`), and when a program fails silently,
+list what it loads (`ldd`) before calling it broken.
+
+**A target changed by the builder's own probes.** The xv6 builder's scripts booted QEMU on the
+original's own disk image, which QEMU writes to, so its `mkdir d` stayed on the original; every
+later check copied that disk and failed against a session recorded from the clean one, and we
+first read the builder's "the checker's disk is dirty" as a wrong guess. A check copies its
+evidence once and works from the copy (the kept disk, with its hash); and when a builder blames
+the harness, check the file's hash and dates before saying it's wrong.
+
 **A Windows path with forward slashes read as nothing.** rtl_433 decoded a recording in the shell
 but found no messages, and exited 0, when the test passed `C:/…/x.cu8`; it only reads Windows
 paths with backslashes. Hand external programs native paths (`\` on Windows), and give each
