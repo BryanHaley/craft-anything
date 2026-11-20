@@ -17,6 +17,7 @@ pub mod feed;
 pub mod history;
 pub mod inbox;
 pub mod journal;
+pub mod lint;
 pub mod managed_run;
 pub mod mechanics;
 pub mod outputs;

@@ -994,3 +994,4 @@ Edit several places	複数の箇所を編集
 Note a hypothesis	仮説を記録
 Types from debug info	デバッグ情報の型
 Type layout	型のレイアウト
+Lint the app's code	アプリのコードをリントする

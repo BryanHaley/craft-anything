@@ -1521,3 +1521,4 @@ Edit several places	แก้ไขหลายจุด
 Note a hypothesis	บันทึกสมมติฐาน
 Types from debug info	ชนิดข้อมูลจากข้อมูลดีบัก
 Type layout	การจัดวางของชนิดข้อมูล
+Lint the app's code	ตรวจโค้ดของแอป

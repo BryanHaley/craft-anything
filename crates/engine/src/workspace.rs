@@ -305,6 +305,8 @@ impl CheckResult {
     pub const BUILD: &'static str = "build";
     /// The built site was served and its screenshots compared with the original's.
     pub const WEB_VISUAL: &'static str = "web-visual";
+    /// The app's own code passed the code standards' lint rulesets (`crate::lint`).
+    pub const LINT: &'static str = "lint";
 
     pub fn new(check: &str, round: u32, passed: bool, note: impl Into<String>) -> CheckResult {
         CheckResult {
@@ -618,6 +620,9 @@ pub const ACTIVITY_LOG_OLD: &str = "build-activity.old.log";
 
 /// Where [`ProjectUsage`] is kept in the project folder.
 pub const USAGE_FILE: &str = "usage.json";
+/// The code standards (and their lint rulesets) Craft Anything writes into a project for its
+/// builder, replaced at the start of each run: it's ours, so the builder never changes it.
+pub const CODE_STANDARDS: &str = "CODE-STANDARDS.md";
 pub const USAGE_VERSION: u32 = 1;
 /// A build's turn and a question can record their cost at the same time. The save is
 /// read-modify-write, so both go through one lock or one would overwrite the other.
@@ -1074,6 +1079,7 @@ pub const OWN_NAMES: &[&str] = &[
     crate::feed::FEED_FILE,
     crate::questions::QUESTIONS_FILE,
     USAGE_FILE,
+    CODE_STANDARDS,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,
     ASSETS,

@@ -90,6 +90,7 @@ pub const TOOLS: &[&str] = &[
     "build_file_restore",
     "build_files_edit",
     "build_hypothesis_note",
+    "build_lint_run",
     "build_program_run",
     // Settings, engines, plugins and this computer's setup.
     "settings_show",

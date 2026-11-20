@@ -1521,3 +1521,4 @@ Edit several places	編輯多處
 Note a hypothesis	記錄一個假設
 Types from debug info	除錯資訊中的型別
 Type layout	型別配置
+Lint the app's code	檢查應用程式碼（Lint）

@@ -19,6 +19,12 @@ Rules:
 - Never start dev servers, watchers or anything that doesn't exit (npm run dev, npm start, vite, cargo watch). Craft Anything serves and checks the build itself.
 - Finish with 3-5 plain sentences for the person: what you built, what differs from the original or is still unknown, and one idea for what to ask next. No code and no file paths in that summary.";
 
+/// Where the code standards are and what holds the build to them, in the first brief.
+pub(super) const STANDARDS_RULE: &str = "Code standards: CODE-STANDARDS.md in the project folder says how every line in app/ is written (it comes from reviews of earlier rebuilds; Craft Anything keeps it current, and it's read-only) and lists the lint rulesets. Read it before your first code. Before you call any step done, go through its checklist and run build_lint_run: the lint check after each build requires it to pass, so fix findings as you go rather than at the end.";
+
+/// The same, for a follow-up or a run carrying on: the file may be newer than the conversation.
+pub(super) const STANDARDS_REMINDER: &str = "Code standards: hold every change to CODE-STANDARDS.md in the project folder (read it again: Craft Anything keeps it current, and it may have changed since you last read it), and run build_lint_run before you finish: the lint check after the build requires it to pass.";
+
 /// How the builder works, for every kind: it leads, the tools answer with evidence, it tests its
 /// build against the original itself, and nothing unknown is passed off as known.
 /// How to work. The follow-up questions the tools may answer depend on the mode: in Clean room
@@ -144,6 +150,10 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
         stack_and_library_steps(m, cx.editor),
         steps(cx.deep),
     );
+    // A person's own project keeps its own conventions: no standards are written into it.
+    if !m.own_project() {
+        s.push_str(&format!("\n\n{STANDARDS_RULE}"));
+    }
     for section in kind.brief_sections(cx) {
         s.push_str(&format!("\n\n{section}"));
     }

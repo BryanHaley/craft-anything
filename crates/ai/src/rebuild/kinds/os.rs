@@ -419,7 +419,13 @@ impl TargetKind for OsKind {
     }
 
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
-        vec![Box::new(KernelBuildCheck), Box::new(BootCheck), Box::new(super::accuracy::AccuracyCheck), Box::new(super::audit::AccuracyAuditCheck)]
+        vec![
+            Box::new(KernelBuildCheck),
+            Box::new(BootCheck),
+            Box::new(super::accuracy::AccuracyCheck),
+            Box::new(super::audit::AccuracyAuditCheck),
+            Box::new(super::lint::LintCheck),
+        ]
     }
 }
 

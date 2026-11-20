@@ -53,6 +53,8 @@ pub const ALWAYS_OFFERED: &[&str] = &[
     // Several edits at once (instead of a patch script) and the record of what was ruled out.
     "build_files_edit",
     "build_hypothesis_note",
+    // The code standards' lint rulesets, which the lint check requires after each build.
+    "build_lint_run",
 ];
 
 /// The tools a Deep build of a program reads the original with: its brief sends it to these, so a

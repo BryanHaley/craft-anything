@@ -1521,3 +1521,4 @@ Edit several places	Изменить несколько мест
 Note a hypothesis	Записать гипотезу
 Types from debug info	Типы из отладочной информации
 Type layout	Раскладка типа
+Lint the app's code	Проверить код приложения (линтер)

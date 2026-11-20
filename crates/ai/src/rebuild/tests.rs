@@ -1360,7 +1360,7 @@ fn website_kind_compares_only_when_there_is_an_original() {
     let scratch = Workspace::create(d.path(), "Page", "A landing page", TargetRef::None).unwrap();
     let ids = |ws: &Workspace| kinds::WebsiteKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
     assert_eq!(ids(&site), [CheckResult::WEB_VISUAL]);
-    assert_eq!(ids(&scratch), [CheckResult::BUILD]);
+    assert_eq!(ids(&scratch), [CheckResult::BUILD, CheckResult::LINT]);
 }
 
 /// #494: the website check, run for real with no site to look at, fails with a note that names the
@@ -2943,7 +2943,8 @@ impl TargetKind for LaterChecks {
         self.0.goal()
     }
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
-        self.0.checks(ws).into_iter().skip(self.1).collect()
+        // The lint check that ends every list judges code, not what these tests look at.
+        self.0.checks(ws).into_iter().skip(self.1).filter(|c| c.id() != CheckResult::LINT).collect()
     }
 }
 
@@ -2955,7 +2956,7 @@ fn apps_keep_the_sheet_only_when_deep_mode_decompiles_a_program() {
     let d = tempfile::tempdir().unwrap();
     let prog = Workspace::create(d.path(), "Tool", "Rebuild this app", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
     let ids = AppKind.checks(&prog).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "accuracy", "accuracy-audit"]);
+    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "accuracy", "accuracy-audit", "lint"]);
     assert!(brief(&prog, "app", true, false, None, false, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
     assert!(!brief(&prog, "app", false, false, None, false, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
 
@@ -2976,13 +2977,13 @@ fn games_are_asked_for_the_sheet_checks_read() {
     let ids = |ws: &Workspace| GameKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
     assert_eq!(
         ids(&ws),
-        ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "accuracy", "accuracy-audit", "play"],
+        ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "accuracy", "accuracy-audit", "play", "lint"],
         "play runs only when the person turned it on"
     );
     let b = brief(&ws, "game", false, false, None, false, None);
     assert!(b.contains("app/mechanics.json") && b.contains(kinds::mechanics::MECHANICS_CONTRACT), "{b}");
     let web = Workspace::create(d.path(), "Web game", "A game of this site", TargetRef::Website { url: "https://example.com".into() }).unwrap();
-    assert_eq!(ids(&web), ["build", "app-screenshot", "game-self-test"], "a website's game has no sheet and no original's files");
+    assert_eq!(ids(&web), ["build", "app-screenshot", "game-self-test", "lint"], "a website's game has no sheet and no original's files");
     let web_brief = brief(&web, "game", true, true, None, false, None);
     assert!(web_brief.contains(kinds::self_test::SELF_TEST_CONTRACT) && !web_brief.contains("CREDITS.md"), "{web_brief}");
 }
@@ -3812,6 +3813,7 @@ fn a_project_in_a_picked_folder_tells_the_builder_what_its_files_are() {
     };
     let usual = project::new_project(&settings, "-", "A notes app", project::Place::In(d.path()), None, false, None).unwrap();
     assert!(!brief(&usual, "app", false, false, None, false, None).contains("folder of their own"), "a usual project says nothing about it");
+    assert!(brief(&usual, "app", false, false, None, false, None).contains(STANDARDS_RULE), "a project of ours is held to the code standards");
 
     let mine = folder("mine");
     let refused = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, None), None, false, None);
@@ -3819,6 +3821,7 @@ fn a_project_in_a_picked_folder_tells_the_builder_what_its_files_are() {
     let ws = project::new_project(&settings, "-", "Add a contact form", project::Place::At(&mine, Some(ExistingFiles::Edit)), None, false, None).unwrap();
     let b = brief(&ws, "website", false, false, None, false, None);
     assert!(b.contains("already has their files (index.html)") && b.contains("use the workspace folder itself (./)") && b.contains("craft.json"), "{b}");
+    assert!(!b.contains(STANDARDS_RULE), "the person's own project keeps its own conventions");
 
     let start = folder("start");
     let ws = project::new_project(&settings, "-", "A site like this", project::Place::At(&start, Some(ExistingFiles::StartFrom)), None, false, None).unwrap();
@@ -3885,6 +3888,18 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     assert_eq!(r.iter().map(|c| c.check.as_str()).collect::<Vec<_>>(), [CheckResult::BUILD, kinds::own::OwnTestsCheck::ID]);
     assert!(r.iter().all(|c| c.passed), "{r:?}");
     assert!(r[1].note.starts_with("No tests ran"), "says what wasn't run: {}", r[1].note);
+}
+
+/// Every build of ours ends with the lint check; code with nothing to lint passes and says so.
+#[test]
+fn a_build_of_ours_is_linted_after_it_builds() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Page", "A page about cats", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<p>cats</p>").unwrap();
+    let r = check_worker(&ws, false).run_checks(&ws, &WebsiteKind, 1).unwrap();
+    assert_eq!(r.iter().map(|c| c.check.as_str()).collect::<Vec<_>>(), [CheckResult::BUILD, CheckResult::LINT]);
+    assert!(r[1].passed && r[1].note.starts_with("No Rust, C or C++ code"), "{r:?}");
 }
 
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A
@@ -4938,7 +4953,7 @@ fn a_kernel_target_is_an_operating_system() {
     assert_eq!(k.id(), "app");
     let ws = Workspace::create(d.path(), "xv6", "Recreate it in Rust", TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
     let ids: Vec<&str> = kinds.get("os").unwrap().checks(&ws).iter().map(|c| c.id()).collect();
-    assert_eq!(ids, ["build", "boot", "accuracy", "accuracy-audit"]);
+    assert_eq!(ids, ["build", "boot", "accuracy", "accuracy-audit", "lint"]);
     let b = brief(&ws, "os", true, true, None, false, None);
     assert!(b.contains("app/kernel/") && b.contains("app/host/") && b.contains("riscv64gc-unknown-none-elf"), "{b}");
     assert!(b.contains("native_function_disassemble") && b.contains("never write it from memory") && b.contains("thorough: true"), "{b}");

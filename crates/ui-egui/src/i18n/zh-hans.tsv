@@ -1521,3 +1521,4 @@ Edit several places	编辑多处
 Note a hypothesis	记录一个假设
 Types from debug info	调试信息中的类型
 Type layout	类型布局
+Lint the app's code	检查应用代码（Lint）

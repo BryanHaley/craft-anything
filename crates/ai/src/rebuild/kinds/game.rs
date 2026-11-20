@@ -193,6 +193,7 @@ impl TargetKind for GameKind {
         if matches!(ws.manifest.target, TargetRef::Local { .. }) {
             v.push(Box::new(super::play::PlayCheck));
         }
+        v.push(Box::new(super::lint::LintCheck));
         v
     }
 }

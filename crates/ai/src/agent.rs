@@ -3157,7 +3157,8 @@ pub(crate) mod tests {
         size += tool_selection::search_description().len() + tool_selection::search_schema().to_string().len();
         size += tool_selection::call_description().len() + tool_selection::call_schema().to_string().len();
         size += crate::prompt::system_prompt(false, false, "{}", false).len();
-        assert!(size < 20_000, "{size} characters before any conversation");
+        // 20,000 until build_lint_run joined the kit: the lint check requires it after each build.
+        assert!(size < 20_500, "{size} characters before any conversation");
         assert!(lean * 100 < whole * 85, "lean schemas are {lean} of {whole} characters");
         // What a model needs stays.
         let mut s = json!({"$schema": "x", "title": "P", "type": "object", "additionalProperties": false, "required": ["function"],

@@ -1,0 +1,595 @@
+//! The lint rulesets a build's own code is held to, and the runner both the builder's
+//! `build_lint_run` tool and the rebuild's lint check use. Rust goes through Clippy with
+//! [`CLIPPY`] and [`RUSTC`] on top of its defaults, every warning an error; C and C++ through
+//! clang-tidy with [`CLANG_TIDY`], or, without it, the compiler's own warnings ([`C_WARNINGS`],
+//! [`CXX_WARNINGS`]) as errors. Each rule names the part of the code standards
+//! (CODE-STANDARDS.md, written into every project) it enforces. A language whose tools aren't
+//! installed is said to be unlinted, never failed.
+
+use craft_anything_platform::process::Process;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// One rule: a lint, check or warning flag, and why it's in the set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub name: &'static str,
+    pub why: &'static str,
+}
+
+const fn rule(name: &'static str, why: &'static str) -> Rule {
+    Rule { name, why }
+}
+
+/// Clippy lints added to its default groups (correctness, suspicious, style, complexity, perf).
+pub const CLIPPY: &[Rule] = &[
+    rule("clippy::unwrap_used", "errors are handled or passed on, never unwrapped (standards 4); tests may unwrap"),
+    rule("clippy::let_underscore_must_use", "a result is never thrown away with `let _` (standards 4)"),
+    rule("clippy::checked_conversions", "conversions that can fail are checked (standards 4)"),
+    rule("clippy::todo", "nothing unfinished is left in (standards 9)"),
+    rule("clippy::unimplemented", "nothing unfinished is left in (standards 9)"),
+    rule("clippy::dbg_macro", "debug output is taken out before a step is done (standards 9)"),
+    rule("clippy::allow_attributes_without_reason", "an exception to a lint says why, with its evidence (standards 9)"),
+    rule("clippy::wildcard_imports", "names are imported explicitly (standards 9)"),
+    rule("clippy::unreadable_literal", "long numbers are grouped and named (standards 2)"),
+    rule("clippy::undocumented_unsafe_blocks", "every unsafe block says why it's sound (standards 6)"),
+    rule("clippy::multiple_unsafe_ops_per_block", "unsafe blocks are kept small (standards 6)"),
+    rule("clippy::cast_ptr_alignment", "pointer casts keep their alignment (standards 6)"),
+    rule("clippy::mem_forget", "resources are released, not forgotten (standards 3)"),
+    rule("clippy::large_stack_arrays", "large arrays don't go on a fixed-size stack (standards 1)"),
+];
+
+/// rustc lints added to its defaults.
+pub const RUSTC: &[Rule] = &[
+    rule("unsafe_op_in_unsafe_fn", "unsafe operations sit in their own unsafe blocks, even in unsafe functions (standards 6)"),
+    rule("rust_2018_idioms", "current Rust idioms"),
+];
+
+/// Settings for Clippy (given through `CLIPPY_CONF_DIR`): tests may unwrap, expect and print.
+pub const CLIPPY_CONF: &str = "allow-unwrap-in-tests = true\nallow-expect-in-tests = true\nallow-dbg-in-tests = true\n";
+
+/// clang-tidy checks, in its own glob syntax: everything not named is off.
+pub const CLANG_TIDY: &[Rule] = &[
+    rule("-*", "only the checks below"),
+    rule("clang-analyzer-*", "null dereferences, leaks, use after free, uninitialized reads (standards 3)"),
+    rule("bugprone-*", "off-by-one, misplaced widening, suspicious memory and string calls (standards 3)"),
+    rule("-bugprone-easily-swappable-parameters", "too noisy to be required"),
+    rule("-bugprone-reserved-identifier", "kernels and runtimes name things the way the original does"),
+    rule("cert-*", "unchecked results and other CERT rules (standards 1, 4)"),
+    rule("-cert-dcl37-c", "kernels and runtimes name things the way the original does"),
+    rule("-cert-dcl51-cpp", "kernels and runtimes name things the way the original does"),
+    rule("misc-redundant-expression", "expressions that can't mean what they say"),
+    rule("misc-misplaced-const", "const on the pointer, not what it points to"),
+    rule("performance-*", "needless copies, and moves that can't throw (standards 3)"),
+    rule("portability-*", "code that only works on one compiler"),
+    rule("readability-misleading-indentation", "indentation that hides what an if covers"),
+    rule("readability-duplicate-include", "each header once"),
+    rule("cppcoreguidelines-pro-type-member-init", "every member is initialised"),
+    rule("cppcoreguidelines-special-member-functions", "a class that manages a resource defines all of its copy, move and destroy functions"),
+    rule("cppcoreguidelines-virtual-class-destructor", "a base class's destructor is virtual or protected"),
+    rule("cppcoreguidelines-use-enum-class", "scoped enums, not plain ones"),
+    rule("modernize-use-nullptr", "nullptr, not 0 or NULL"),
+    rule("modernize-use-override", "overriding functions say override"),
+    rule("modernize-use-using", "alias declarations, not typedefs"),
+    rule("modernize-make-unique", "std::make_unique, not new"),
+    rule("modernize-make-shared", "std::make_shared, not new"),
+    rule("modernize-avoid-bind", "lambdas, not std::bind"),
+];
+
+/// Warnings a C compiler gives as errors when clang-tidy isn't there.
+pub const C_WARNINGS: &[Rule] = &[
+    rule("-Wall", "the compiler's recommended warnings"),
+    rule("-Wextra", "more of them: signed/unsigned comparisons, unused parameters"),
+    rule("-Wshadow", "a name that hides another"),
+    rule("-Wformat=2", "format strings that don't match their arguments"),
+    rule("-Wimplicit-fallthrough", "a switch case that runs into the next without saying so"),
+    rule("-Wvla", "no variable-length arrays on a fixed-size stack"),
+    rule("-Wundef", "an undefined macro in #if"),
+    rule("-Wcast-align", "pointer casts that lose alignment"),
+    rule("-Wpointer-arith", "arithmetic on void pointers"),
+    rule("-Wwrite-strings", "string literals are const"),
+    rule("-Wstrict-prototypes", "functions declare their parameters"),
+    rule("-Werror=implicit-function-declaration", "every function is declared before it's called"),
+];
+
+/// Warnings a C++ compiler gives as errors when clang-tidy isn't there.
+pub const CXX_WARNINGS: &[Rule] = &[
+    rule("-Wall", "the compiler's recommended warnings"),
+    rule("-Wextra", "more of them: signed/unsigned comparisons, unused parameters"),
+    rule("-Wshadow", "a name that hides another"),
+    rule("-Wformat=2", "format strings that don't match their arguments"),
+    rule("-Wimplicit-fallthrough", "a switch case that runs into the next without saying so"),
+    rule("-Wcast-align", "pointer casts that lose alignment"),
+    rule("-Wnon-virtual-dtor", "a class with virtual functions has a virtual destructor"),
+    rule("-Woverloaded-virtual", "an overload that hides a virtual function"),
+    rule("-Wsuggest-override", "overriding functions say override"),
+    rule("-Wzero-as-null-pointer-constant", "nullptr, not 0 or NULL"),
+    rule("-Wpessimizing-move", "std::move that stops copy elision"),
+    rule("-Wredundant-move", "std::move that does nothing"),
+];
+
+/// Most findings kept (the count says how many there were).
+const MAX_KEPT: usize = 300;
+/// Most source files and Cargo projects looked at.
+const MAX_FILES: usize = 4_000;
+/// Folders that hold build output or dependencies, not the build's own code.
+const SKIP: &[&str] = &["target", "node_modules", "dist", "build", "out", "obj", "bin", "vendor", "third_party", "external", "deps"];
+const C_EXT: &[&str] = &["c"];
+const CXX_EXT: &[&str] = &["cc", "cpp", "cxx", "c++"];
+const HEADER_EXT: &[&str] = &["h", "hh", "hpp", "hxx"];
+
+/// One thing a linter found.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Finding {
+    /// Relative to the folder linted, with `/`.
+    pub file: String,
+    pub line: u32,
+    /// The lint, check or warning flag.
+    pub rule: String,
+    pub message: String,
+}
+
+/// What a lint run did and found.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct Report {
+    /// What ran, and where ("clippy in kernel/").
+    pub ran: Vec<String>,
+    /// Findings, cut to [`MAX_KEPT`]; `total` has the count.
+    pub findings: Vec<Finding>,
+    pub total: usize,
+    /// Code that couldn't be linted, and why (no linter installed, a header that can't be found).
+    pub unlinted: Vec<String>,
+    /// How many findings each rule has, all of them counted: the summary to read first.
+    pub by_rule: std::collections::BTreeMap<String, usize>,
+}
+
+impl Report {
+    /// No findings. Code that couldn't be linted doesn't fail it: `unlinted` says so.
+    pub fn passed(&self) -> bool {
+        self.total == 0
+    }
+
+    /// The rules with the most findings first, as "rule ×n".
+    pub fn summary(&self) -> String {
+        let mut rules: Vec<(&String, &usize)> = self.by_rule.iter().collect();
+        rules.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        rules.iter().map(|(r, n)| format!("{r} ×{n}")).collect::<Vec<_>>().join(", ")
+    }
+
+    fn add(&mut self, mut found: Vec<Finding>) {
+        found.sort();
+        found.dedup();
+        for f in &found {
+            *self.by_rule.entry(f.rule.clone()).or_default() += 1;
+        }
+        self.total += found.len();
+        let room = MAX_KEPT.saturating_sub(self.findings.len());
+        self.findings.extend(found.into_iter().take(room));
+    }
+}
+
+/// How each lint program is run: its limit and how it's stopped.
+pub struct Run {
+    pub timeout: Duration,
+    pub cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Where [`CLIPPY_CONF`] is written for Clippy (a folder of ours, never the app).
+    pub conf_dir: PathBuf,
+}
+
+/// Lint the code under `app`: every Cargo project, then the C and C++ files.
+pub fn lint(app: &Path, run: &Run) -> Report {
+    let mut report = Report::default();
+    let mut cargo = Vec::new();
+    let mut c = Vec::new();
+    let mut cxx = Vec::new();
+    let mut headers = BTreeSet::new();
+    walk(app, 0, &mut |p: &Path| {
+        let ext = p.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        if p.file_name().is_some_and(|n| n == "Cargo.toml") {
+            if let Some(d) = p.parent() {
+                cargo.push(d.to_path_buf());
+            }
+        } else if C_EXT.contains(&ext.as_str()) {
+            c.push(p.to_path_buf());
+        } else if CXX_EXT.contains(&ext.as_str()) {
+            cxx.push(p.to_path_buf());
+        } else if HEADER_EXT.contains(&ext.as_str())
+            && let Some(d) = p.parent()
+        {
+            headers.insert(d.to_path_buf());
+        }
+    });
+    let roots = cargo_roots(cargo);
+    for root in &roots {
+        clippy(app, root, &roots, run, &mut report);
+    }
+    if !c.is_empty() || !cxx.is_empty() {
+        let includes: Vec<PathBuf> = headers.into_iter().take(64).collect();
+        c_family(app, &c, &cxx, &includes, run, &mut report);
+    }
+    report
+}
+
+/// Every file under `dir`, build output and dependencies skipped.
+fn walk(dir: &Path, depth: usize, each: &mut dyn FnMut(&Path)) {
+    fn go(dir: &Path, depth: usize, seen: &mut usize, each: &mut dyn FnMut(&Path)) {
+        if depth > 10 || *seen >= MAX_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
+                    go(&p, depth + 1, seen, each);
+                }
+            } else if kind.is_file() {
+                *seen += 1;
+                each(&p);
+            }
+        }
+    }
+    let mut seen = 0;
+    go(dir, depth, &mut seen, each);
+}
+
+/// The Cargo projects to lint: each one not inside another's workspace (a workspace lints its
+/// members itself).
+fn cargo_roots(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.sort();
+    let workspaces: Vec<PathBuf> =
+        dirs.iter().filter(|d| std::fs::read_to_string(d.join("Cargo.toml")).is_ok_and(|t| t.lines().any(|l| l.trim() == "[workspace]"))).cloned().collect();
+    dirs.into_iter().filter(|d| !workspaces.iter().any(|w| w != d && d.starts_with(w))).collect()
+}
+
+fn rel(app: &Path, p: &Path) -> String {
+    let shown = p.strip_prefix(app).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    if shown.is_empty() { ".".into() } else { shown }
+}
+
+/// The arguments after `--` for clippy-driver.
+pub fn clippy_flags() -> Vec<String> {
+    let mut v = Vec::new();
+    for r in RUSTC.iter().chain(CLIPPY) {
+        v.push("-W".to_string());
+        v.push(r.name.to_string());
+    }
+    v.push("-D".into());
+    v.push("warnings".into());
+    v
+}
+
+fn clippy(app: &Path, root: &Path, roots: &[PathBuf], run: &Run, report: &mut Report) {
+    let place = format!("{}/", rel(app, root)).replace("./", "");
+    if let Err(e) = std::fs::create_dir_all(&run.conf_dir).and_then(|_| std::fs::write(run.conf_dir.join("clippy.toml"), CLIPPY_CONF)) {
+        report.unlinted.push(format!("Rust in {place}: couldn't write Clippy's settings ({e})"));
+        return;
+    }
+    let cancel = run.cancel.clone();
+    let mut args = vec!["clippy".to_string(), "--message-format=json".into(), "--quiet".into(), "--".into()];
+    args.extend(clippy_flags());
+    let out = Process::new("cargo")
+        .args(&args)
+        .cwd(root)
+        .env("CLIPPY_CONF_DIR", &run.conf_dir)
+        .timeout(run.timeout)
+        .stdout_cap(32 << 20)
+        .stderr_cap(4 << 20)
+        .cancel_when(move || cancel())
+        .label("Clippy")
+        .run();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            report.unlinted.push(format!("Rust in {place}: Clippy couldn't run: {}", e.message));
+            return;
+        }
+    };
+    let found = clippy_findings(&out.stdout_text(), root);
+    let stderr = out.stderr_text();
+    if !out.success && found.is_empty() {
+        let why = if stderr.contains("no such command") || stderr.contains("not installed") {
+            "Clippy isn't installed (rustup component add clippy)".to_string()
+        } else {
+            format!("Clippy stopped: {}", stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim())
+        };
+        report.unlinted.push(format!("Rust in {place}: {why}"));
+        return;
+    }
+    report.ran.push(format!("Clippy in {place}"));
+    let found = found
+        .into_iter()
+        .filter_map(|f| {
+            let at = normal(&root.join(&f.file));
+            // A file another project owns (a module the host includes with #[path]) is linted
+            // there, as that project uses it: here it would be all dead code.
+            let elsewhere = !at.starts_with(root) && roots.iter().any(|o| o != root && at.starts_with(o));
+            (!elsewhere).then(|| Finding { file: rel(app, &at), ..f })
+        })
+        .collect();
+    report.add(found);
+}
+
+/// `p` with `.` and `..` taken out, without asking the file system.
+fn normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Findings from `cargo clippy --message-format=json`, files relative to `root`.
+pub fn clippy_findings(json_lines: &str, root: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for line in json_lines.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["reason"] != "compiler-message" {
+            continue;
+        }
+        let m = &v["message"];
+        if !matches!(m["level"].as_str(), Some("warning" | "error")) {
+            continue;
+        }
+        let Some(span) = m["spans"].as_array().and_then(|s| s.iter().find(|s| s["is_primary"] == true)) else { continue };
+        let file = span["file_name"].as_str().unwrap_or_default();
+        // Only the project's own files: a path out of it is a dependency's or the toolchain's.
+        let path = Path::new(file);
+        let inside = if path.is_absolute() || path.has_root() { path.starts_with(root) } else { !file.starts_with("..") };
+        if !inside || file.is_empty() {
+            continue;
+        }
+        let rule = m["code"]["code"].as_str().unwrap_or(if m["level"] == "error" { "error" } else { "warning" }).to_string();
+        out.push(Finding {
+            file: file.replace('\\', "/"),
+            line: u32::try_from(span["line_start"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX),
+            rule,
+            message: m["message"].as_str().unwrap_or_default().chars().take(300).collect(),
+        });
+    }
+    out
+}
+
+/// The checks for clang-tidy's `-checks=`.
+pub fn clang_tidy_checks() -> String {
+    CLANG_TIDY.iter().map(|r| r.name).collect::<Vec<_>>().join(",")
+}
+
+/// A compilation database the project keeps (CMake's or Bear's), in app/ or a build folder.
+fn compile_db(app: &Path) -> Option<PathBuf> {
+    ["", "build", "out", "cmake-build-debug"].iter().map(|d| app.join(d)).find(|d| d.join("compile_commands.json").is_file())
+}
+
+fn c_family(app: &Path, c: &[PathBuf], cxx: &[PathBuf], includes: &[PathBuf], run: &Run, report: &mut Report) {
+    let inc: Vec<String> = includes.iter().map(|d| format!("-I{}", craft_anything_platform::process::native_path(d).to_string_lossy())).collect();
+    let tidy = craft_anything_platform::which::which("clang-tidy");
+    for (files, lang, std, compilers, warnings) in
+        [(c, "C", "-std=gnu17", ["clang", "gcc", "cc"], C_WARNINGS), (cxx, "C++", "-std=gnu++20", ["clang++", "g++", "c++"], CXX_WARNINGS)]
+    {
+        if files.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = files.iter().map(|f| craft_anything_platform::process::native_path(f).to_string_lossy().to_string()).collect();
+        let (program, args, what) = if let Some(t) = &tidy {
+            let mut a = vec![format!("-checks={}", clang_tidy_checks()), "-warnings-as-errors=*".into(), "--quiet".into()];
+            let db = compile_db(app);
+            if let Some(db) = &db {
+                a.push(format!("-p={}", craft_anything_platform::process::native_path(db).to_string_lossy()));
+            }
+            a.extend(names.iter().cloned());
+            if db.is_none() {
+                a.push("--".into());
+                a.push(std.into());
+                a.extend(inc.iter().cloned());
+            }
+            (t.clone(), a, "clang-tidy")
+        } else if let Some(cc) = compilers.iter().find_map(|c| craft_anything_platform::which::which(c)) {
+            let mut a = vec!["-fsyntax-only".to_string(), std.into()];
+            a.extend(warnings.iter().map(|w| w.name.to_string()));
+            a.extend(inc.iter().cloned());
+            a.extend(names.iter().cloned());
+            (cc, a, "the compiler's warnings")
+        } else {
+            report.unlinted.push(format!("{lang} ({} files): neither clang-tidy nor a {lang} compiler is installed", files.len()));
+            continue;
+        };
+        let cancel = run.cancel.clone();
+        let out = Process::new(&program)
+            .args(&args)
+            .cwd(app)
+            .timeout(run.timeout)
+            .stdout_cap(16 << 20)
+            .stderr_cap(16 << 20)
+            .cancel_when(move || cancel())
+            .label("the C/C++ lint")
+            .run();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                report.unlinted.push(format!("{lang}: {what} couldn't run: {}", e.message));
+                continue;
+            }
+        };
+        let text = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+        let (found, missing) = c_findings(&text, app);
+        if !missing.is_empty() {
+            // Our flags aren't the project's: a header we can't find says nothing about the code.
+            report.unlinted.push(format!(
+                "{lang}: {what} couldn't find {} (give the project a compile_commands.json: CMake's CMAKE_EXPORT_COMPILE_COMMANDS, or Bear)",
+                missing.into_iter().take(3).collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        }
+        if !out.success && found.is_empty() {
+            let last = text.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim).map(String::from);
+            report.unlinted.push(format!(
+                "{lang}: {what} exited {} with {}",
+                out.code.map_or("by a signal".into(), |c| c.to_string()),
+                last.unwrap_or_else(|| "no output (try it on a one-line file: the compiler may be broken)".into())
+            ));
+            continue;
+        }
+        report.ran.push(format!("{what} on {} {lang} files", files.len()));
+        report.add(found);
+    }
+}
+
+/// Findings from clang-tidy's or a compiler's `file:line:col: warning: text [rule]` lines, and
+/// the headers it couldn't find.
+pub fn c_findings(text: &str, app: &Path) -> (Vec<Finding>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for line in text.lines() {
+        let Some((at, level, rest)) = [": warning: ", ": error: ", ": fatal error: "].iter().find_map(|k| line.find(k).map(|i| (i, *k, i + k.len()))) else {
+            continue;
+        };
+        let place = line.get(..at).unwrap_or_default();
+        let message = line.get(rest..).unwrap_or_default().trim();
+        if message.contains("file not found") || message.contains("No such file or directory") {
+            missing.push(message.split('\'').nth(1).or_else(|| message.split(':').next()).unwrap_or(message).trim().to_string());
+            continue;
+        }
+        // file:line:col, where the file may hold a drive letter's colon.
+        let mut parts = place.rsplitn(3, ':');
+        let (Some(_col), Some(line_no), Some(file)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let Ok(line_no) = line_no.trim().parse::<u32>() else { continue };
+        let (message, rule) = match (message.rfind(" ["), message.ends_with(']')) {
+            (Some(i), true) => (message.get(..i).unwrap_or(message), message.get(i + 2..message.len() - 1).unwrap_or_default()),
+            _ => (message, if level.contains("error") { "error" } else { "warning" }),
+        };
+        found.push(Finding { file: rel(app, Path::new(file.trim())), line: line_no, rule: rule.to_string(), message: message.chars().take(300).collect() });
+    }
+    (found, missing)
+}
+
+/// The rulesets, for the standards file the builder reads.
+pub fn rules_markdown() -> String {
+    let list = |rules: &[Rule]| rules.iter().map(|r| format!("- `{}`: {}", r.name, r.why)).collect::<Vec<_>>().join("\n");
+    format!(
+        "## Lints\n\nThe lint check runs these on app/ after each build, and `build_lint_run` runs them whenever you ask; a build with findings doesn't pass. Fix what each finding points at. An exception the original forces on you is written `#[expect(lint, reason = \"…\")]` (or `// NOLINT(check): reason` in C and C++) with the evidence in the reason; dead code and unused items are never excepted.\n\n### Rust: Clippy\n\nEvery warning is an error (`-D warnings`): rustc's and Clippy's defaults, and these. Tests may unwrap.\n\n{}\n\n### C and C++: clang-tidy\n\nWith the project's compile_commands.json when it has one. Every finding is an error.\n\n{}\n\n### C and C++ without clang-tidy: the compiler's warnings, as errors\n\nC (`-std=gnu17`):\n\n{}\n\nC++ (`-std=gnu++20`):\n\n{}\n",
+        list(&[RUSTC, CLIPPY].concat()),
+        list(CLANG_TIDY),
+        list(C_WARNINGS),
+        list(CXX_WARNINGS)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clippy_json_keeps_the_projects_own_findings() {
+        let root = Path::new("/p/kernel");
+        let lines = [
+            r#"{"reason":"compiler-message","message":{"level":"warning","message":"used `unwrap()` on a `Result` value","code":{"code":"clippy::unwrap_used"},"spans":[{"is_primary":true,"file_name":"src/proc.rs","line_start":42}]}}"#,
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"unused variable: `x`","code":{"code":"unused_variables"},"spans":[{"is_primary":false,"file_name":"src/a.rs","line_start":1},{"is_primary":true,"file_name":"src/fs.rs","line_start":7}]}}"#,
+            r#"{"reason":"compiler-message","message":{"level":"warning","message":"3 warnings emitted","code":null,"spans":[]}}"#,
+            r#"{"reason":"compiler-message","message":{"level":"warning","message":"in a dependency","code":{"code":"x"},"spans":[{"is_primary":true,"file_name":"/home/u/.cargo/registry/x.rs","line_start":1}]}}"#,
+            r#"{"reason":"compiler-message","message":{"level":"note","message":"a note","code":null,"spans":[{"is_primary":true,"file_name":"src/a.rs","line_start":1}]}}"#,
+            r#"{"reason":"build-finished","success":false}"#,
+            "not json",
+        ]
+        .join("\n");
+        let found = clippy_findings(&lines, root);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!((found[0].file.as_str(), found[0].line, found[0].rule.as_str()), ("src/proc.rs", 42, "clippy::unwrap_used"));
+        assert_eq!((found[1].file.as_str(), found[1].line, found[1].rule.as_str()), ("src/fs.rs", 7, "unused_variables"));
+    }
+
+    #[test]
+    fn compiler_and_clang_tidy_lines_are_read_with_drive_letters_and_missing_headers() {
+        let app = Path::new("D:/p/app");
+        let text = "\
+D:/p/app/src/main.c:12:5: warning: unused variable 'n' [-Wunused-variable]
+D:/p/app/src/fs.cpp:30:9: error: use nullptr [modernize-use-nullptr,-warnings-as-errors]
+src/proc.c:7:1: warning: no rule given
+In file included from src/a.c:1:
+src/a.c:1:10: fatal error: 'riscv.h' file not found
+3 warnings generated.";
+        let (found, missing) = c_findings(text, app);
+        assert_eq!(missing, ["riscv.h"]);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!((found[0].file.as_str(), found[0].line, found[0].rule.as_str()), ("src/main.c", 12, "-Wunused-variable"));
+        assert_eq!(found[1].rule, "modernize-use-nullptr,-warnings-as-errors");
+        assert_eq!(found[1].message, "use nullptr");
+        assert_eq!((found[2].rule.as_str(), found[2].message.as_str()), ("warning", "no rule given"));
+    }
+
+    #[test]
+    fn a_workspaces_members_are_linted_through_it_and_build_output_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path().join("ws");
+        std::fs::create_dir_all(w.join("member")).unwrap();
+        std::fs::write(w.join("Cargo.toml"), "[workspace]\nmembers = [\"member\"]\n").unwrap();
+        std::fs::write(w.join("member").join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::create_dir_all(d.path().join("host")).unwrap();
+        std::fs::write(d.path().join("host").join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::create_dir_all(d.path().join("host").join("target").join("x")).unwrap();
+        std::fs::write(d.path().join("host").join("target").join("x").join("Cargo.toml"), "[package]\n").unwrap();
+        let mut cargo = Vec::new();
+        walk(d.path(), 0, &mut |p: &Path| {
+            if p.file_name().is_some_and(|n| n == "Cargo.toml") {
+                cargo.push(p.parent().unwrap().to_path_buf());
+            }
+        });
+        assert_eq!(cargo.len(), 3, "build output skipped");
+        assert_eq!(cargo_roots(cargo), [d.path().join("host"), w]);
+    }
+
+    #[test]
+    fn the_rules_are_written_out_with_their_reasons_and_every_rule_says_why() {
+        let md = rules_markdown();
+        for r in CLIPPY.iter().chain(RUSTC).chain(CLANG_TIDY).chain(C_WARNINGS).chain(CXX_WARNINGS) {
+            assert!(!r.why.is_empty() && md.contains(r.name), "{}", r.name);
+        }
+        assert!(clippy_flags().ends_with(&["-D".to_string(), "warnings".to_string()]));
+        assert!(clang_tidy_checks().starts_with("-*,"));
+    }
+
+    #[test]
+    fn nothing_to_lint_passes_with_nothing_run() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
+        let run = Run { timeout: Duration::from_secs(5), cancel: std::sync::Arc::new(|| false), conf_dir: d.path().join("conf") };
+        let r = lint(d.path(), &run);
+        assert!(r.passed() && r.ran.is_empty() && r.unlinted.is_empty());
+    }
+}
+
+/// A live run on a real folder: `CRAFT_ANYTHING_LINT_DIR=<folder> cargo test -p craft-anything-engine live_lint -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "runs Clippy and the C tools on a real folder"]
+fn live_lint() {
+    let Some(dir) = std::env::var_os("CRAFT_ANYTHING_LINT_DIR") else { return };
+    let conf = tempfile::tempdir().unwrap();
+    let run = Run { timeout: Duration::from_secs(1200), cancel: std::sync::Arc::new(|| false), conf_dir: conf.path().to_path_buf() };
+    let r = lint(Path::new(&dir), &run);
+    println!("ran {:?}\nunlinted {:?}\ntotal {}", r.ran, r.unlinted, r.total);
+    let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
+    for f in &r.findings {
+        *by_rule.entry(f.rule.as_str()).or_default() += 1;
+    }
+    println!(
+        "{by_rule:#?}
+all: {}",
+        r.summary()
+    );
+    for f in r.findings.iter().take(15) {
+        println!("{}:{} [{}] {}", f.file, f.line, f.rule, f.message);
+    }
+}

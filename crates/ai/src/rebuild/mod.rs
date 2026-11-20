@@ -772,6 +772,13 @@ impl Worker {
         s.open_project(project)?;
         s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         s.ext.insert(Arc::new(craft_anything_engine::tools::build_tools::AfterBuild(Arc::new(kinds::os::after_build))));
+        drop(s);
+        // The standards this version checks, for the builder to read; a run goes on without them.
+        if !ws.manifest.own_project()
+            && let Err(e) = kinds::lint::write_standards(ws)
+        {
+            log::warn!("Couldn't write the code standards into the project: {}", e.message);
+        }
         Ok(())
     }
 
@@ -1071,7 +1078,8 @@ impl Worker {
         }
         let cx = BriefCx { ws, deep, ghidra, editor: self.editor.as_deref(), assets: self.assets, image_model: image_model.as_ref(), sees_pictures };
         // The project's settings as they are now, for an agent that carries on its session.
-        let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
+        let standards = if ws.manifest.own_project() { String::new() } else { format!("\n\n{}", brief::STANDARDS_REMINDER) };
+        let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &standards + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
             // from the brief with the request added.

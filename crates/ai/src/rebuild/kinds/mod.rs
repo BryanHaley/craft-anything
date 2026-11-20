@@ -8,6 +8,7 @@ mod app;
 pub mod audit;
 mod game;
 pub mod hygiene;
+pub mod lint;
 pub mod mechanics;
 pub mod os;
 pub mod own;

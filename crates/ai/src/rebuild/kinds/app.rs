@@ -78,6 +78,7 @@ impl TargetKind for AppKind {
             Box::new(DeepOnly(MechanicsCheck)),
             Box::new(super::accuracy::AccuracyCheck),
             Box::new(super::audit::AccuracyAuditCheck),
+            Box::new(super::lint::LintCheck),
         ]
     }
 }

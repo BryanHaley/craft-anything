@@ -96,6 +96,7 @@ pub mod compare_tools;
 pub mod apple_runtime;
 // Byte-signature and text search over a file, with native addresses.
 pub mod build_edits;
+pub mod build_lint;
 pub mod build_tools;
 pub mod byte_search;
 // Rust programs: toolchain, crates, panic paths, symbols, cargo-auditable data.
@@ -135,6 +136,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());
     v.extend(build_edits::specs());
+    v.extend(build_lint::specs());
     v.extend(window_tools::specs());
     v.extend(asset_tools::specs());
     v.extend(image_edit_tools::specs());
