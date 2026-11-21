@@ -2092,18 +2092,52 @@ Owner: open · Status: in progress
 - [x] Preserve empty query pairs when matching older stand-in recordings, without treating raw
       query separators as pairs — claimed: Afloat16, branch `bugfix/r3.13-preserve-empty-query-pairs-20261103`
 
-### R3.14 RISC-V code in the built-in engine
+### R3.14 Our own instruction decoders: RISC-V, ARM, x86 and 68k
 Owner: open · Status: todo
 
-The built-in decoder doesn't read RISC-V, so for an xv6 kernel or its programs functions come only
-from symbols, and cross-references, callers and value flow are empty. Ghidra (Deep) fills in
-disassembly and pseudocode only. The xv6 builder needed "what references this string" in a test
-program from the original's disk, and spent an hour writing its own ELF reader and RISC-V
-decoder, each with a bug (a wrong header offset, a wrong opcode mask).
-- [ ] Decode RV64GC (base, M, A, F, D, C) in `disasm`, with functions, CFG and xrefs, so the native
-      tools work on RISC-V as they do on x86 and ARM; a test against the xv6 kernel's own listing
-- [ ] Until then, in Deep mode, take `native_xrefs_list` and `native_function_callers_list` from
-      Ghidra's references when the built-in decoder can't read the code
+The built-in engine decodes x86 and x86-64 through `iced-x86` and ARM and AArch64 through
+`yaxpeax-arm`, and nothing else: `formats::Arch` has no RISC-V or 68k, so for an xv6 kernel or its
+programs functions come only from symbols, and cross-references, callers and value flow are empty.
+Ghidra (Deep) fills in disassembly and pseudocode only. The xv6 builder needed "what references
+this string" in a test program from the original's disk, and spent hours writing its own ELF
+reader and RISC-V decoder, with three bugs (a wrong header offset, a wrong opcode mask, and
+compressed instructions it didn't recognise), so its first scans found nothing.
+
+Each decoder lives in `disasm` (L1, so it builds for wasm), is our own code, and gives what the
+engine already uses: length, text, flow (call, jump, conditional, return, with targets), the
+registers read and written, and memory operands. Each one is fed hostile bytes without panicking
+(a fuzz target and a test of every invalid encoding we know of) and is checked against a real
+binary's listing.
+- [ ] `Arch::RiscV32`/`RiscV64` and `Arch::M68k` in `formats` (ELF machines 243 and 4), so a target
+      says what it is instead of `other`
+- [ ] RISC-V: RV32/RV64 I, M, A, F, D and C (compressed instructions decoded to what they expand
+      to, shown as `c.` forms), Zicsr and Zifencei, and the privileged instructions (`sret`,
+      `mret`, `wfi`, `sfence.vma`). Addresses built from `auipc`/`lui` with `addi`/`ld` become
+      references, so `native_xrefs_list` finds what uses a string. Checked against the xv6 kernel
+      and its user programs
+- [ ] ARM and AArch64: A32, T32 (Thumb and Thumb-2) and A64, including the system instructions a
+      kernel uses, replacing `yaxpeax-arm`. Before switching, compare instruction for instruction
+      with the current decoder on real binaries (an Android library, a macOS arm64 program, a
+      32-bit ARM firmware image) and list every difference
+- [ ] x86, x86-64 and 16-bit x86: legacy, VEX and EVEX encodings, prefixes, and the system
+      instructions, replacing `iced-x86`, compared with it instruction for instruction on real
+      binaries (a Windows PE, a Linux ELF, a DOS program) before the switch
+- [ ] Motorola 68k: 68000 to 68040 with the 68881/68882 FPU, big-endian, every addressing mode, and
+      A-line traps (classic Mac OS calls) named as calls. With loaders for what 68k code ships in:
+      Amiga hunk executables, classic Mac `CODE` resources, Atari ST programs and raw ROMs
+      (Mega Drive / Genesis), each in `formats`
+- [ ] Value flow, pseudo-C and the call graph for RISC-V and 68k, as for x86 and ARM
+- [ ] Ghidra references fallback, for code the built-in decoder can't read yet (RISC-V and 68k
+      today): in Deep mode, `native_xrefs_list`, `native_name_xrefs_list` and
+      `native_function_callers_list` come from Ghidra's references, moved into our addresses
+      (`ghidra::Rebase`) and marked with the engine in the evidence. Needs a `references_to`
+      method in the bridge (`CraftAnythingBridge.java`, from the program's `ReferenceManager`)
+      and a `DeepDecompiler::references` with the same never-empty rule as `disassemble`: no
+      references found is said with what was searched, never shown as a clean result. First check
+      live that Ghidra's analysis turns RISC-V `auipc` + `addi` pairs into references to a string
+      (the bridge's quick analysis may not); if it doesn't, run the analyzer that does on demand,
+      or say the result is partial. A stand-in engine test, and a live run finding the code in
+      xv6's `usertests` that prints "lost some free pages"
 - [ ] A reader for xv6's file system in `formats::fsread`, so `firmware_image_extract` takes the
       programs off an xv6 disk (the builder wrote its own extractor) and each can be opened as a
       target
