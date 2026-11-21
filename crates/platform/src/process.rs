@@ -85,6 +85,8 @@ pub struct Process {
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
+    /// Put on the command line as written, after `args` (Windows); plain arguments elsewhere.
+    raw_args: Vec<OsString>,
 }
 
 impl std::fmt::Debug for Process {
@@ -136,11 +138,22 @@ impl Process {
             label: None,
             remediation: None,
             hands_off: false,
+            raw_args: Vec::new(),
         }
     }
 
     pub fn arg(mut self, a: impl AsRef<OsStr>) -> Self {
         self.args.push(a.as_ref().to_owned());
+        self
+    }
+
+    /// An argument put on the Windows command line exactly as written, with no quoting added,
+    /// after the other arguments; a plain argument elsewhere. For programs that read their own
+    /// command line rather than C's rules: cmd.exe doesn't take `\"` as a quote, so a command
+    /// handed to `cmd /C` as a normal argument reached its program with literal `"` characters.
+    /// Prefer [`shell`] for running a command line.
+    pub fn raw_arg(mut self, a: impl AsRef<OsStr>) -> Self {
+        self.raw_args.push(a.as_ref().to_owned());
         self
     }
 
@@ -277,6 +290,15 @@ impl Process {
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
             cmd.args(&lead).args(&self.args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                for a in &self.raw_args {
+                    cmd.raw_arg(a);
+                }
+            }
+            #[cfg(not(windows))]
+            cmd.args(&self.raw_args);
             if self.env_clear {
                 cmd.env_clear();
             } else {
@@ -492,6 +514,14 @@ const SHOWN_OUTPUT_LINE_CHARS: usize = 300;
 
 /// A command as a person could type it, for errors and logs. Values of secret-looking flags are
 /// masked and very long arguments left out (each says what it replaced), so it's safe to show.
+/// A command line run by the system's shell: `sh -c` elsewhere; on Windows `cmd /S /C "…"`,
+/// given raw, so cmd strips only the outer pair of quotes and runs the rest as written. Passed as
+/// a normal argument instead, each `"` inside reached cmd as `\"`, and a program given
+/// `"struct Cpu"` got the quote characters in its arguments.
+pub fn shell(command: &str) -> Process {
+    if cfg!(windows) { Process::new("cmd").args(["/S", "/C"]).raw_arg(format!("\"{command}\"")) } else { Process::new("sh").args(["-c", command]) }
+}
+
 pub fn printable_command<S: AsRef<OsStr>>(program: &OsStr, args: &[S]) -> String {
     let mut words = vec![shell_word(&program.to_string_lossy())];
     let mut mask_next = false;
@@ -1796,6 +1826,36 @@ mod error_tests {
         assert_eq!(started_from(OsStr::new("agent"), Some(dir)), Path::new("agent"));
         let abs = std::env::temp_dir().join("agent");
         assert_eq!(started_from(abs.as_os_str(), Some(dir)), abs);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    /// The xv6 builder ran `python x.py "struct Cpu"` through `build_command_run` and the script
+    /// got `"struct` and `Cpu"`: on Windows the command line reached cmd.exe with its quotes as
+    /// `\"`. A quoted argument, and a quoted program path with a space, reach the program as written.
+    #[test]
+    fn a_shell_command_passes_its_quotes_through_as_written() {
+        let dir = tempfile::Builder::new().prefix("a folder ").tempdir().unwrap();
+        let (script, body) = if cfg!(windows) {
+            ("show args.cmd", "@echo [%~1] [%~2] [%1]\r\n")
+        } else {
+            ("show args.sh", "printf '[%s] [%s] [\"%s\"]\\n' \"$1\" \"$2\" \"$1\"\n")
+        };
+        let path = dir.path().join(script);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = shell(&format!("\"{}\" \"struct Cpu\" plain && echo after", path.display())).timeout(Duration::from_secs(30)).run().unwrap();
+        let text = out.stdout_text();
+        assert!(out.success, "{text} {}", out.stderr_text());
+        assert!(text.contains("[struct Cpu] [plain] [\"struct Cpu\"]"), "{text}");
+        assert!(text.contains("after"), "the rest of the line ran too: {text}");
     }
 }
 

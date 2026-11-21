@@ -314,6 +314,13 @@ external tool a live test that checks it really produced output, not just that i
 It happened again with Explorer: project folders are kept as `D:/Projects/…\name`, and "Open
 folder" opened Documents. Paths for the system's programs go through `platform::native_path`.
 
+**A command line quoted for C, read by cmd.** `build_command_run` handed the builder's command
+to `cmd /C` as an ordinary argument, so Rust wrote each `"` inside as `\"`; cmd.exe has no such
+escape, and `python x.py "struct Cpu"` gave the script `"struct` and `Cpu"`. The xv6 builder
+found it hours in, after several searches had silently printed nothing. Run a command line with
+`process::shell` (`cmd /S /C "…"`, given raw), and test a quoted argument and a quoted program
+path with a space on Windows.
+
 **A message on the command line.** Claude Code was handed the whole task as `-p <message>`; a
 34,641-character brief passed Windows' 32,767-character command-line limit, so the build never
 started ("The filename or extension is too long", os error 206, #402). Give a program anything

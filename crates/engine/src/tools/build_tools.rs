@@ -973,11 +973,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let before_top = top_files(&app);
     // A command can change any file: keep the project as it is first (when anything changed).
     let snapshot = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before running: {}", p.command.chars().take(160).collect::<String>()));
-    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(shell)
-        .args([flag, p.command.as_str()])
+    let out = craft_anything_platform::process::shell(&p.command)
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
         .stdout_cap(4 * 1024 * 1024)
