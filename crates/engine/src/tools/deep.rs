@@ -661,6 +661,64 @@ mod tests {
         assert_eq!(r["result"]["entry"], format!("{:#x}", l.code_va + 0x7a00));
     }
 
+    /// A deep engine that disassembles at any address, as Ghidra makes a function on demand.
+    struct Lister {
+        asked: AtomicU64,
+    }
+
+    impl DeepDecompiler for Lister {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(tk::ELF_BASE)
+        }
+        fn decompile(&self, _entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            Ok(None)
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+        fn disassemble(&self, entry: u64) -> Result<Option<serde_json::Value>, ghidra::GhidraError> {
+            self.asked.store(entry, Ordering::SeqCst);
+            Ok(Some(
+                json!({"name": format!("FUN_{entry:08x}"), "instructions": [{"address": format!("0x{entry:x}"), "bytes": "7360", "text": "csrrw sp,sscratch,sp"}]}),
+            ))
+        }
+    }
+
+    /// xv6's kernelvec is hand-written assembly with no function symbol, in RISC-V code the
+    /// built-in engine doesn't decode: asked for it by address, the disassembler refused ("No
+    /// function named or at 0x80005550") before Ghidra, which makes a function there, was asked.
+    #[test]
+    fn an_address_with_no_function_is_disassembled_by_the_deep_engine() {
+        let (mut elf, l) = tk::elf64(tk::ElfArch::X86_64, true);
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        let e = engine_with("kernel", &elf);
+        let lister = Arc::new(Lister { asked: AtomicU64::new(0) });
+        let stub = l.code_va + 0x7000;
+        let at = format!("{stub:#x}");
+        // With no deep engine to ask, it says so (and how to get one), not that nothing is there.
+        let err = call_err(&e, "native_function_disassemble", json!({"function": at}));
+        assert!(err.message.contains("the deep engine couldn't list it"), "{}", err.message);
+        {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            let provider: Arc<dyn DeepDecompiler> = lister.clone();
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+        }
+        let r = call(&e, "native_function_disassemble", json!({"function": at}));
+        assert_eq!(lister.asked.load(Ordering::SeqCst), stub);
+        assert!(r["result"]["assembly"].as_str().unwrap().contains("csrrw sp,sscratch,sp"), "{r}");
+        assert_eq!(r["result"]["entry"], at);
+        // A name that isn't there is still refused with its suggestions, not sent on.
+        let err = call_err(&e, "native_function_disassemble", json!({"function": "kernelvec"}));
+        assert!(err.message.contains("No function named or at kernelvec"), "{}", err.message);
+    }
+
     /// A deep engine that loaded the program elsewhere and records what it's told about the program.
     struct Told {
         base: u64,

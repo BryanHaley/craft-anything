@@ -484,13 +484,23 @@ fn native_function_references_list(ctx: &mut Ctx<'_>, params: Value) -> Result<T
 fn disassemble_deep(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: DisasmParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
-    let (entry, our_base, arch) = {
+    // An address the built-in engine has no function for (it doesn't decode this code, so a
+    // hand-written stub with no symbol, like xv6's kernelvec, isn't one) goes to Ghidra as it is,
+    // as for pseudocode: Ghidra makes a function there. Before, the stub was refused unread.
+    let (at, entry, our_base, arch) = {
         let st = native(ctx)?;
         let t = ctx.session.active()?;
-        let f = resolve_function(t, &st.prog, &p.function)?;
-        (f.entry, st.img.bin.image_base, st.img.bin.arch_name.clone())
+        let (our_base, arch) = (st.img.bin.image_base, st.img.bin.arch_name.clone());
+        match resolve_function(t, &st.prog, &p.function) {
+            Ok(f) => (super::deep::At::Ours(f.entry), f.entry, our_base, arch),
+            Err(e) => match ghidra_address(&p.function).filter(|_| !ctx.session.clean_room()) {
+                Some(a) if is_ghidra_name(&p.function) => (super::deep::At::Engine(a), a, our_base, arch),
+                Some(a) => (super::deep::At::Ours(a), a, our_base, arch),
+                None => return Err(e),
+            },
+        }
     };
-    let (name, all, truncated) = match super::deep::disassembly(ctx, super::deep::At::Ours(entry), our_base) {
+    let (name, all, truncated) = match super::deep::disassembly(ctx, at, our_base) {
         Ok(Ok(found)) => found,
         Ok(Err(e)) => return Err(e),
         Err(why) => {
