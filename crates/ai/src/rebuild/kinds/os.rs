@@ -548,6 +548,9 @@ pub struct BootReport {
     /// The rebuild's console session.
     pub session: Transcript,
     pub commands: usize,
+    /// What a thorough boot compared beyond the commands (a second boot, the disk's test programs
+    /// and how far), for the note even when everything passed.
+    pub checked: Vec<String>,
 }
 
 impl BootReport {
@@ -561,10 +564,13 @@ impl BootReport {
         let mut note = if failed.is_empty() {
             format!("Your kernel boots and prints what the original's does for all {} commands.", self.commands)
         } else {
-            format!("{} of {} differ from the original: {}.", failed.len(), self.commands + 1, failed.iter().take(6).cloned().collect::<Vec<_>>().join("; "))
+            format!("{} of {} differ from the original: {}.", failed.len(), self.rows.len(), failed.iter().take(6).cloned().collect::<Vec<_>>().join("; "))
         };
         if let Some(why) = &self.session.ended {
             note.push_str(&format!(" The session stopped: {why}."));
+        }
+        if !self.checked.is_empty() {
+            note.push_str(&format!(" Also compared: {}.", self.checked.join("; ")));
         }
         note
     }
@@ -626,6 +632,8 @@ pub fn boot_and_compare(
     let mine = run_session(qemu, &rebuilt, &commands, &work.join("rebuild"), stop)?;
     let _ = std::fs::write(work.join("session.json"), serde_json::to_vec_pretty(&mine).unwrap_or_default());
     let mut rows = compare_sessions(&original_session, &mine);
+    // What else was compared, said in the note even when it all passed.
+    let mut checked: Vec<String> = Vec::new();
     // A second boot: a race (the xv6 rebuild's rare kerneltrap panic) shows up on some boots only.
     if thorough && mine.ended.is_none() && rows.iter().all(|r| r.1) {
         say("Booting your kernel a second time, as a race may show on one boot only…");
@@ -636,6 +644,9 @@ pub fn boot_and_compare(
             Some(why) => format!("the second boot stopped: {why}"),
             None => differs.join("; "),
         };
+        if fine {
+            checked.push("a second boot matched too".into());
+        }
         rows.push(("A second boot prints what the original's does too".to_string(), fine, detail));
     }
     // The original's own test programs, run on both: their verdicts must agree.
@@ -643,46 +654,76 @@ pub fn boot_and_compare(
     if thorough && !tests.is_empty() && mine.ended.is_none() {
         let kept = ws.capture_dir().join(SESSION_DIR).join(ORIGINAL_TESTS);
         let original_tests = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<(Vec<String>, Transcript)>(&b).ok()) {
-            Some((t, s)) if t == tests => Some(s),
+            Some((t, s)) if t == tests => s,
             _ => {
                 say(&format!("Running the original's own test programs ({}), which takes a while…", tests.join(", ")));
                 let s = run_session_within(qemu, &original, &tests, &work.join("original-tests"), stop, TEST_LIMIT)?;
-                if s.ended.is_none() {
-                    let _ = std::fs::write(&kept, serde_json::to_vec_pretty(&(&tests, &s)).unwrap_or_default());
-                    Some(s)
-                } else {
-                    // The original's own run didn't finish: these tests can't judge the rebuild.
-                    None
-                }
+                // Kept even when the time limit cut it: what it reached is what the rebuild is held to.
+                let _ = std::fs::write(&kept, serde_json::to_vec_pretty(&(&tests, &s)).unwrap_or_default());
+                s
             }
         };
-        if let Some(original_tests) = original_tests {
-            say(&format!("Running the same test programs on your kernel ({})…", tests.join(", ")));
-            let mine_tests = run_session_within(qemu, &rebuilt, &tests, &work.join("rebuild-tests"), stop, TEST_LIMIT)?;
-            let _ = std::fs::write(work.join("tests-session.json"), serde_json::to_vec_pretty(&mine_tests).unwrap_or_default());
-            for (i, (name, want)) in original_tests.commands.iter().enumerate() {
-                let got = mine_tests.commands.get(i).map(|(_, o)| verdicts(o)).unwrap_or_default();
-                let want = verdicts(want);
-                let same = got == want && (mine_tests.ended.is_none() || i + 1 < mine_tests.commands.len());
-                let detail = if same {
-                    String::new()
-                } else {
-                    let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
-                    let stopped = mine_tests.ended.as_deref().map(|w| format!("; it stopped: {w}")).unwrap_or_default();
-                    format!(
-                        "verdict {}: original {:?}, rebuild {:?} ({} verdicts against {}){stopped}",
-                        at + 1,
-                        want.get(at).map(String::as_str).unwrap_or("<end>"),
-                        got.get(at).map(String::as_str).unwrap_or("<end>"),
-                        want.len(),
-                        got.len()
-                    )
-                };
-                rows.push((format!("The original's own `{name}` gives the same results"), same, detail));
-            }
-        }
+        say(&format!("Running the same test programs on your kernel ({})…", tests.join(", ")));
+        let mine_tests = run_session_within(qemu, &rebuilt, &tests, &work.join("rebuild-tests"), stop, TEST_LIMIT)?;
+        let _ = std::fs::write(work.join("tests-session.json"), serde_json::to_vec_pretty(&mine_tests).unwrap_or_default());
+        let (test_rows, notes) = judge_tests(&original_tests, &mine_tests, TEST_LIMIT.as_secs() / 60);
+        rows.extend(test_rows);
+        checked.extend(notes);
+    } else if thorough && tests.is_empty() {
+        checked.push("the original's disk has no test programs to run (none named test or stress in its ls)".into());
     }
-    Ok(Ok(BootReport { rows, session: mine, commands: commands.len() }))
+    Ok(Ok(BootReport { rows, session: mine, commands: commands.len(), checked }))
+}
+
+/// The original's own test programs compared with the rebuild's run of them, by their verdict
+/// lines in order, and what was compared, for the note. A program the original didn't finish in
+/// the time limit (xv6's usertests runs longer than 20 minutes under QEMU) is compared as far as
+/// the original got: the rebuild must give the same verdicts that far, and one it gave that the
+/// original didn't (a panic, a FAILED) fails it, but one it hadn't reached when its own time ran
+/// out doesn't. Before, such a program was skipped without a word, and the check read as a pass.
+pub fn judge_tests(original: &Transcript, mine: &Transcript, limit_min: u64) -> (Vec<(String, bool, String)>, Vec<String>) {
+    let ran_to = |t: &Transcript| if t.ended.is_some() { t.commands.iter().rposition(|(_, o)| !o.is_empty()).map_or(0, |i| i + 1) } else { t.commands.len() };
+    let (ran, mine_ran) = (ran_to(original), ran_to(mine));
+    let mine_timed_out = mine.ended.as_deref().is_some_and(|w| w.contains("didn't come back"));
+    let (mut rows, mut notes) = (Vec::new(), Vec::new());
+    for (i, (name, out)) in original.commands.iter().enumerate().take(ran) {
+        let want = verdicts(out);
+        let got = mine.commands.get(i).map(|(_, o)| verdicts(o)).unwrap_or_default();
+        let original_cut = original.ended.is_some() && i + 1 == ran;
+        let mine_cut = mine.ended.is_some() && i + 1 >= mine_ran;
+        let title = format!("The original's own `{name}` gives the same results");
+        let (same, scope) = if original_cut {
+            if want.is_empty() {
+                notes.push(format!("`{name}`: the original's own run printed no results within {limit_min} min, so it couldn't judge"));
+                continue;
+            }
+            let n = want.len();
+            let shown = got.get(..n.min(got.len())).unwrap_or_default();
+            let prefix = want.get(..shown.len()).unwrap_or_default();
+            // Fewer results are fine only when the rebuild's own time ran out too.
+            let same = shown == prefix && (got.len() >= n || (mine_cut && mine_timed_out));
+            (same, format!("the first {n} results, as far as the original's own run got in {limit_min} min"))
+        } else {
+            (got == want && !mine_cut, format!("all {} results", want.len()))
+        };
+        notes.push(format!("`{name}`: {scope}{}", if same { " matched" } else { "" }));
+        let detail = if same {
+            String::new()
+        } else {
+            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+            let stopped = if mine_cut { mine.ended.as_deref().map(|w| format!("; it stopped: {w}")).unwrap_or_default() } else { String::new() };
+            format!(
+                "compared {scope}; result {}: original {:?}, rebuild {:?} ({} results against {}){stopped}",
+                at + 1,
+                want.get(at).map(String::as_str).unwrap_or("<end>"),
+                got.get(at).map(String::as_str).unwrap_or("<end>"),
+                want.len(),
+                got.len()
+            )
+        };
+        rows.push((title, same, detail));
+    }
+    (rows, notes)
 }
 
 /// After a build command that succeeded in an OS rebuild: boot the kernel it built (once per new
@@ -835,6 +876,41 @@ name = \"xv6rs\"
         write("fs.img", &[0u8; 512]);
         let boot = original_boot(&TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
         assert!(boot.kernel.ends_with("kernel") && boot.disk.unwrap().ends_with("fs.img"));
+    }
+
+    /// xv6's usertests runs past the 20-minute limit under QEMU: the rebuild is held to the
+    /// results the original reached, a panic it adds fails it, and what was compared is said.
+    #[test]
+    fn a_test_program_the_original_didnt_finish_is_compared_as_far_as_it_got() {
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = |cmds: Vec<(&str, Vec<String>)>, ended: Option<&str>| Transcript {
+            boot: Vec::new(),
+            commands: cmds.into_iter().map(|(c, o)| (c.to_string(), o)).collect(),
+            ended: ended.map(str::to_string),
+        };
+        let timed_out = Some("the shell didn't come back after \"usertests\" within 1200 s");
+        let original = t(vec![("usertests", lines(&["test copyin: OK", "test copyout: OK", "test sbrkfail: OK"])), ("stressfs", Vec::new())], timed_out);
+        // Mine reached two of the three in its own 20 minutes: no failure.
+        let mine = t(vec![("usertests", lines(&["test copyin: OK", "test copyout: OK"])), ("stressfs", Vec::new())], timed_out);
+        let (rows, notes) = judge_tests(&original, &mine, 20);
+        assert_eq!(rows.len(), 1, "stressfs never ran on the original");
+        assert!(rows[0].1, "{rows:?}");
+        assert!(notes[0].contains("first 3 results, as far as the original's own run got in 20 min"), "{notes:?}");
+        // Mine panicked where the original passed.
+        let mine = t(vec![("usertests", lines(&["test copyin: OK", "panic: kerneltrap"])), ("stressfs", Vec::new())], Some("QEMU exited during the boot"));
+        let (rows, _) = judge_tests(&original, &mine, 20);
+        assert!(!rows[0].1 && rows[0].2.contains("result 2") && rows[0].2.contains("panic: kerneltrap"), "{rows:?}");
+        // Mine stopped early for another reason: fewer results fail it.
+        let mine = t(vec![("usertests", lines(&["test copyin: OK"])), ("stressfs", Vec::new())], Some("QEMU exited during the boot"));
+        assert!(!judge_tests(&original, &mine, 20).0[0].1);
+        // A finished original: all of its results, and mine must finish too.
+        let done = t(vec![("forktest", lines(&["fork test OK"]))], None);
+        let (rows, notes) = judge_tests(&done, &done, 20);
+        assert!(rows[0].1 && notes[0] == "`forktest`: all 1 results matched", "{notes:?}");
+        // An original that printed nothing in time can't judge, and says so.
+        let silent = t(vec![("usertests", lines(&["usertests starting"]))], timed_out);
+        let (rows, notes) = judge_tests(&silent, &mine, 20);
+        assert!(rows.is_empty() && notes[0].contains("couldn't judge"), "{notes:?}");
     }
 
     /// Boots start from a kept copy of the original's disk: a later write to the original's own

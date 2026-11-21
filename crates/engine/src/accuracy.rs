@@ -250,6 +250,7 @@ pub fn defined_functions(source: &str) -> Vec<String> {
             after_test = true;
             continue;
         }
+        let Some(t) = code_of(t) else { continue };
         let words: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
         let at = words.iter().position(|w| matches!(*w, "fn" | "func" | "def" | "function"));
         if let Some(name) = at.and_then(|i| words.get(i + 1)) {
@@ -263,6 +264,16 @@ pub fn defined_functions(source: &str) -> Vec<String> {
     out
 }
 
+/// The code on a trimmed line, without a trailing `//` comment; None for a comment line (`//`,
+/// `/*`, a block comment's `*` line, Python's `#`). A comment saying "a function of the size"
+/// was read as a function named `of`, and failed the xv6 build's map check.
+fn code_of(t: &str) -> Option<&str> {
+    if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || (t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!")) {
+        return None;
+    }
+    Some(t.find("//").and_then(|i| t.get(..i)).unwrap_or(t))
+}
+
 /// The most lines of one function an audit is given.
 pub const MAX_FUNCTION_LINES: usize = 2000;
 
@@ -272,7 +283,8 @@ pub const MAX_FUNCTION_LINES: usize = 2000;
 pub fn function_source(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
     let start = lines.iter().position(|l| {
-        let words: Vec<&str> = l.trim_start().split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
+        let Some(code) = code_of(l.trim_start()) else { return false };
+        let words: Vec<&str> = code.split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
         words
             .iter()
             .position(|w| matches!(*w, "fn" | "func" | "def" | "function"))
@@ -419,6 +431,10 @@ mod tests {
         let defined: Vec<(String, String)> = defined_functions(source).into_iter().map(|n| (n, "src/main.rs".to_string())).collect();
         assert_eq!(defined.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["main", "compress_block", "xxh32", "guessed_helper"], "tests aren't routines");
         assert_eq!(defined_functions("def parse(x):\nfunc Hash(b []byte) uint32 {\nasync function load() {"), ["parse", "Hash", "load"]);
+        // Comments are words, not definitions (the xv6 map check failed on "a function of").
+        let commented = "/// Size as a function of the block count.\n// fn old_way() was here\n/* def nothing */\n * function inside a block\n# def python_comment\nfn real() {} // fn trailing\n#[inline]\nfn kept() {}";
+        assert_eq!(defined_functions(commented), ["real", "kept"]);
+        assert!(function_source(commented, "old_way").is_none() && function_source(commented, "real").is_some());
         let routines = symbol_routines(
             "# Symbols\n- fn FUN_1400295e0: compress_block (confirmed)\n- fn 0x140003d20: xxh32 (likely)\n- fn FUN_140009000: level_table (guess)\n- g_state at 0x14003a000: struct State\n",
         );
