@@ -215,34 +215,6 @@ fn notes_still_too_long_after_two_passes_are_refused() {
 }
 
 #[test]
-fn keeping_too_much_word_for_word_is_refused_with_what_to_change() {
-    let history = build(40);
-    // The last ten answers and their results are more than a quarter of a limit this small.
-    let limit = estimate_tokens(&history) / 2;
-    let mut asked = false;
-    let err = compact(
-        &history,
-        Compaction { chunk_tokens: 4_000, keep: 10, effort: None },
-        limit,
-        &mut |_| {
-            asked = true;
-            Ok(String::new())
-        },
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(matches!(err, CompactError::Preserved { keep: 10, .. }), "{err:?}");
-    assert!(!asked, "refused before any request");
-    let shown = err.to_tool_error("GMK", limit);
-    assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
-    assert!(shown.remediation.unwrap().contains("set it to 0"));
-    // With nothing kept, the same conversation compacts.
-    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 0, effort: None }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
-    assert_shape(&out.history);
-    assert_eq!(out.history.len(), 1, "everything became notes");
-}
-
-#[test]
 fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
     let history = build(40);
     let limit = estimate_tokens(&history);
@@ -433,4 +405,54 @@ fn a_resumed_conversation_gives_back_its_latest_checklist() {
     assert_eq!(checklist_of(&[Msg::user_text(notes), reply("ok")]), [("Run the commands".to_string(), "in_progress".to_string())]);
     assert!(checklist_of(&[prompt("build it"), reply("ok")]).is_empty());
     assert!(checklist_of(&[Msg::user_text(format!("{CHECKLIST_OPEN} not json {CHECKLIST_CLOSE}"))]).is_empty());
+}
+
+/// Too much kept word for word no longer stops a run: it keeps less, and the advice for when
+/// nothing fits still names the setting.
+#[test]
+fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
+    let history = build(40);
+    // The last ten answers and their results are more than a quarter of a limit this small.
+    let limit = estimate_tokens(&history) / 2;
+    let mut asked = 0;
+    let out = compact(
+        &history,
+        Compaction { chunk_tokens: 4_000, keep: 10, effort: None },
+        limit,
+        &mut |_| {
+            asked += 1;
+            Ok("Goal: notes app.".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(asked > 0);
+    assert_shape(&out.history);
+    assert!(out.after <= limit / 4, "{} of {}", out.after, limit / 4);
+    assert_eq!(out.before, estimate_tokens(&history), "measured on the conversation as it was");
+    let shown = CompactError::Preserved { kept: 9_000, target: 5_000, keep: 10 }.to_tool_error("GMK", 20_000);
+    assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
+    assert!(shown.remediation.unwrap().contains("set it to 0"));
+}
+
+/// The xv6 revision: the newest result (a 15 KB standards file, a page of lint findings) is in
+/// the tail kept word for word and alone fills the quarter; it's cut to its start, with how to
+/// get the rest, and the run goes on.
+#[test]
+fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
+    let mut history = build(10);
+    history.push(call("s1", "CODE-STANDARDS.md"));
+    history.push(result("s1", 60_000));
+    let limit = 40_000;
+    let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 2, effort: None }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    assert_shape(&out.history);
+    assert!(out.after <= limit / 4);
+    let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "s1" => Some(content.clone()),
+        _ => None,
+    });
+    let kept = kept.expect("the newest result stays in the conversation");
+    assert!(kept.starts_with(&"r".repeat(SHORT_RESULT_CHARS)) && kept.contains("cut from 60000 characters") && kept.contains("for the rest"), "{kept:.80}");
+    // Results under the cut are left as they were.
+    assert_eq!(shorten_results(&build(2), SHORT_RESULT_CHARS), build(2));
 }

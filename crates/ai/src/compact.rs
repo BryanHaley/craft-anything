@@ -182,7 +182,67 @@ pub fn compact(
 
 /// [`compact`], with `recall` (how to look up the replaced messages, when they are kept) told to
 /// the agent in the notes message.
+///
+/// When what's kept word for word doesn't fit (the brief, the newest results, the facts), it
+/// tries again with every long tool result cut to [`SHORT_RESULT_CHARS`], then keeping fewer
+/// messages word for word, before giving up: a revision of the xv6 build stopped at its second
+/// tool call, as the brief, the standards file it had just read and a page of lint findings came
+/// to more than a quarter of the limit, and an unattended run has nobody to change its settings.
 pub fn compact_with(
+    history: &[Msg],
+    cfg: Compaction,
+    limit: u64,
+    recall: Option<&str>,
+    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Compacted, CompactError> {
+    let too_large = |r: &Result<Compacted, CompactError>| matches!(r, Err(CompactError::Preserved { .. } | CompactError::StillTooLarge { .. }));
+    let first = compact_once(history, cfg, limit, recall, ask, progress);
+    if !too_large(&first) {
+        return first;
+    }
+    let shortened = shorten_results(history, SHORT_RESULT_CHARS);
+    let mut last = first;
+    for keep in [cfg.keep, 1, 0] {
+        if keep > cfg.keep || (keep == cfg.keep && shortened == history) {
+            continue;
+        }
+        last = compact_once(&shortened, Compaction { keep, ..cfg }, limit, recall, ask, progress);
+        if !too_large(&last) {
+            return last.map(|done| Compacted { before: estimate_tokens(history), ..done });
+        }
+    }
+    last
+}
+
+/// What a long tool result keeps when compaction must cut results to fit.
+pub const SHORT_RESULT_CHARS: usize = 2_000;
+
+/// `history` with every tool result longer than `max` characters cut to its start, saying how
+/// long it was and how to get the rest (the tool or file is still there).
+pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
+    history
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            for b in &mut m.blocks {
+                if let Block::ToolResult { content, .. } = b {
+                    let total = content.chars().count();
+                    if total > max {
+                        let kept: String = content.chars().take(max).collect();
+                        *content = format!(
+                            "{kept}\n… (cut from {total} characters when the conversation was compacted: run the tool again, or read the file, for the rest)"
+                        );
+                    }
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
+fn compact_once(
     history: &[Msg],
     cfg: Compaction,
     limit: u64,

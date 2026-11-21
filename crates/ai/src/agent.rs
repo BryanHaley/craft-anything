@@ -3187,16 +3187,21 @@ pub(crate) mod tests {
         assert_eq!(scale_from(100, 0), 2.0, "no estimate doesn't divide by zero");
     }
 
-    /// Keeping too much word for word can't reach a quarter: the turn ends with what to change,
-    /// and no request is sent.
+    /// Keeping too much word for word can't reach a quarter: compaction keeps less instead of
+    /// stopping the turn (an unattended build has nobody to change compact_keep), and when even
+    /// that can't fit, the turn ends with what to change.
     #[test]
-    fn auto_compaction_that_cannot_reach_a_quarter_says_to_lower_compact_keep() {
+    fn auto_compaction_that_keeps_too_much_keeps_less_and_says_so_only_when_nothing_fits() {
         let history = long_build(30);
         let budget = context::estimate_tokens(&history) - 100;
-        let (mut agent, _events, _host) = compacting_loop(history, budget, 20, vec![]);
+        let (mut agent, _events, _host) = compacting_loop(history.clone(), budget, 20, vec!["Goal: a notes app.", "Goal: a notes app."]);
+        assert!(agent.fit_context("A system prompt.", &[]).unwrap().is_some(), "compacted");
+        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        // Notes that never get short enough: the turn ends, naming the settings.
+        let long = "word ".repeat(40_000);
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 20, vec![long.as_str(); 12]);
         let err = agent.fit_context("A system prompt.", &[]).unwrap_err();
-        assert!(err.message.contains("compact_keep = 20"), "{}", err.message);
-        assert!(err.remediation.unwrap_or_default().contains("Lower compact_keep for GMK"));
+        assert!(err.remediation.unwrap_or_default().contains("GMK"), "{}", err.message);
     }
 
     /// Over the limit because of the system prompt and the tools, not the conversation: there's

@@ -363,7 +363,7 @@ pub fn clippy_findings(json_lines: &str, root: &Path) -> Vec<Finding> {
             file: file.replace('\\', "/"),
             line: u32::try_from(span["line_start"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX),
             rule,
-            message: m["message"].as_str().unwrap_or_default().chars().take(300).collect(),
+            message: m["message"].as_str().unwrap_or_default().chars().take(200).collect(),
         });
     }
     out
@@ -528,7 +528,7 @@ pub fn c_findings(text: &str, app: &Path) -> (Vec<Finding>, Vec<String>) {
         };
         // clang-tidy names why a warning failed beside the check: keep the check alone.
         let rule = rule.split(',').find(|r| !r.starts_with('-') || r.starts_with("-W")).unwrap_or(rule);
-        found.push(Finding { file: rel(app, Path::new(file.trim())), line: line_no, rule: rule.to_string(), message: message.chars().take(300).collect() });
+        found.push(Finding { file: rel(app, Path::new(file.trim())), line: line_no, rule: rule.to_string(), message: message.chars().take(200).collect() });
     }
     (found, missing)
 }

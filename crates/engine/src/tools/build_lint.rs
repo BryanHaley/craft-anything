@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The most findings one call lists (`offset` pages through the rest).
-const PAGE: usize = 60;
+const PAGE: usize = 30;
 /// How long the linters may take together.
 pub const LINT_LIMIT: Duration = Duration::from_secs(20 * 60);
 
