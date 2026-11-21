@@ -2092,6 +2092,22 @@ Owner: open · Status: in progress
 - [x] Preserve empty query pairs when matching older stand-in recordings, without treating raw
       query separators as pairs — claimed: Afloat16, branch `bugfix/r3.13-preserve-empty-query-pairs-20261103`
 
+### R3.14 RISC-V code in the built-in engine
+Owner: open · Status: todo
+
+The built-in decoder doesn't read RISC-V, so for an xv6 kernel or its programs functions come only
+from symbols, and cross-references, callers and value flow are empty. Ghidra (Deep) fills in
+disassembly and pseudocode only. The xv6 builder needed "what references this string" in a test
+program from the original's disk, and spent an hour writing its own ELF reader and RISC-V
+decoder, each with a bug (a wrong header offset, a wrong opcode mask).
+- [ ] Decode RV64GC (base, M, A, F, D, C) in `disasm`, with functions, CFG and xrefs, so the native
+      tools work on RISC-V as they do on x86 and ARM; a test against the xv6 kernel's own listing
+- [ ] Until then, in Deep mode, take `native_xrefs_list` and `native_function_callers_list` from
+      Ghidra's references when the built-in decoder can't read the code
+- [ ] A reader for xv6's file system in `formats::fsread`, so `firmware_image_extract` takes the
+      programs off an xv6 disk (the builder wrote its own extractor) and each can be opened as a
+      target
+
 ---
 
 ## M4 Release
