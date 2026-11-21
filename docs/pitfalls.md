@@ -523,7 +523,10 @@ handle), not only that it started.
 **A Windows switch read as a folder.** Auto mode's "deletes outside the project" check took every
 word starting with `/` as an absolute path, so `rmdir /s /q D:\…\app\Library` deleted "/s" and "/q",
 outside the project, and was refused; every Windows delete with a switch was, wherever it pointed.
-A builder then moved 600 files aside instead of deleting them. Read a command's words as that shell
+A builder then moved 600 files aside instead of deleting them.
+The same check matched `rm ` anywhere in the text (`flags2perm app`) and, once a line deleted
+anything, counted every absolute path on it, so `del out.txt && copy D:\original\fs.img …` was a
+delete outside the project. Judge each command in a line by its own program and paths. Read a command's words as that shell
 does: in `rmdir`, `rd`, `del` and `erase`, `/x` is a switch.
 
 **An engine recorded once and kept for good.** A game's stack was never updated once it was a game

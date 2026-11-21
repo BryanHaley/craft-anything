@@ -610,7 +610,7 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
         kinds.push(ActionKind::System);
     }
     // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
-    if DELETES.iter().any(|k| c.contains(k)) && deletes_outside(command, ws) {
+    if deletes_outside_in(command, ws, 0) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -789,7 +789,53 @@ const SYSTEM_COMMANDS: &[&str] = &[
     "set-mppreference",
     "disable-netadapter",
 ];
-const DELETES: &[&str] = &["rm ", "rmdir", "rd /s", "del ", "erase ", "remove-item", "ri ", "unlink "];
+/// Programs that delete, by name as typed (lower-cased, without folder or extension).
+const DELETES: &[&str] = &["rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "unlink"];
+
+/// Whether any one command in a command line deletes outside the project: each command the shell
+/// runs (split at `&`, `|`, `;` and line breaks, outside quotes) is read on its own, deletes when
+/// one of its words is a deleting program, and is judged by its own paths only. Quoted commands
+/// (`bash -c "rm …"`, `$(rm …)`) are read the same way. Before, `rm ` anywhere in the text made
+/// the whole line a delete and any absolute path in it counted, so `python a.py flags2perm app` and
+/// `del out.txt && copy D:\original\fs.img …` were refused as deleting outside the project.
+fn deletes_outside_in(command: &str, ws: Option<&Workspace>, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    split_commands(command).iter().any(|one| {
+        let words = shell_words(one);
+        let program = |w: &str| program_name(w.trim_start_matches(['$', '(', '`', '{'])).to_ascii_lowercase();
+        let deletes = words.iter().any(|w| DELETES.contains(&program(w).as_str()));
+        (deletes && deletes_outside(one, ws))
+            || words.iter().filter(|w| w.contains(char::is_whitespace)).any(|w| deletes_outside_in(w.trim_start_matches(['$', '(', '`']), ws, depth + 1))
+    })
+}
+
+/// A command line cut into the commands the shell runs, at `&`, `|`, `;` and line breaks that
+/// aren't inside quotes (`2>&1` leaves a harmless piece).
+fn split_commands(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut one = String::new();
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                one.push(c);
+            }
+            Some(_) => one.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                one.push(c);
+            }
+            None if matches!(c, '&' | '|' | ';' | '\n') => out.push(std::mem::take(&mut one)),
+            None => one.push(c),
+        }
+    }
+    out.push(one);
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
 
 /// Whether a deleting command reaches outside the project folder (and the temp folder): any
 /// absolute, home-relative or climbing path that isn't inside them.
@@ -1601,6 +1647,37 @@ mod tests {
         assert!(rm("rm -rf $HOME/stuff".into()).is_some());
         let elsewhere = if cfg!(windows) { "D:/Projects/Other" } else { "/Users/Me/Projects/Other" };
         assert!(rm(format!("rm -rf \"{elsewhere}\"")).is_some(), "a neighbouring folder is still outside");
+    }
+
+    #[test]
+    fn auto_mode_judges_each_command_in_a_line_by_its_own_paths() {
+        // Regression from the xv6 build: `rm ` inside `flags2perm app` made a python line a
+        // delete, and one `del` of a project file made every absolute path on the line count, so
+        // starting QEMU from its folder or copying the original's disk was refused as a delete.
+        let (_d, mut w) = ws();
+        w.root = PathBuf::from("D:/Projects/xv6-target-2");
+        let run = |cmd: &str| {
+            let cmd = if cfg!(windows) { cmd.to_string() } else { cmd.replace('\\', "/").replace("D:/", "/d/") };
+            kinds_of(Some(&w), "Bash", &json!({"command": cmd}))
+        };
+        let outside = |cmd: &str| run(cmd).contains(&ActionKind::DeleteOutside);
+        for fine in [
+            r"cd /d D:\Projects\xv6-target-2 && C:\msys64\mingw64\bin\python.exe scratch/gk2.py flags2perm app/accuracy/routines.json",
+            r#"cd /d D:\Projects\xv6-target-2\scratch && del boot.log & start /b "" "D:\Projects\qemu-mcp\dist\qemu\qemu-system-riscv64.exe" -kernel D:\Projects\xv6-target-2\app\kernel"#,
+            r"cd /d D:\Projects\xv6-target-2 && del app\kernel\scratch_out.txt && copy /y D:\Projects\xv6-target\fs.img scratch\disk.img",
+            r"python scratch\x.py > scratch\out.txt 2>&1 & python scratch\y.py",
+        ] {
+            assert!(!outside(fine), "{fine}: {:?}", run(fine));
+        }
+        for refused in [
+            r"del app\x.txt && del D:\Projects\Other\y.txt",
+            r"copy /y a b & rmdir /s /q D:\Projects\Other",
+            r#"bash -c "rm -rf /etc/x""#,
+            "echo $(rm -rf /etc/x)",
+            r"python a.py | xargs rm -rf C:\Windows\Temp\x",
+        ] {
+            assert!(outside(refused), "{refused}: {:?}", run(refused));
+        }
     }
 
     #[test]
