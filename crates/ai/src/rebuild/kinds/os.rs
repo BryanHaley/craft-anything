@@ -368,7 +368,7 @@ fn run_session_within(qemu: &Path, boot: &Boot, commands: &[String], work: &Path
         // Done when it goes quiet; then the marker proves the shell is back.
         let sent = Instant::now();
         std::thread::sleep(QUIET);
-        while sent.elapsed() < limit && !quiet(QUIET) {
+        while sent.elapsed() < limit && !quiet(QUIET) && panicked(&lines).is_none() {
             std::thread::sleep(Duration::from_millis(100));
         }
         let mark = marker(i);
@@ -378,12 +378,15 @@ fn run_session_within(qemu: &Path, boot: &Boot, commands: &[String], work: &Path
         }
         let waited = Instant::now();
         while waited.elapsed() < limit && !has(&lines, &mark) {
-            if child.is_finished() {
+            if child.is_finished() || panicked(&lines).is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if !has(&lines, &mark) {
+        // A kernel that panicked never brings the shell back: say so now, not after the time limit.
+        if let Some(line) = panicked(&lines).filter(|_| !has(&lines, &mark)) {
+            ended = Some(format!("the kernel panicked during {cmd:?}: {line}"));
+        } else if !has(&lines, &mark) {
             ended = Some(format!("the shell didn't come back after {cmd:?} within {} s", limit.as_secs()));
         }
     }
@@ -393,6 +396,18 @@ fn run_session_within(qemu: &Path, boot: &Boot, commands: &[String], work: &Path
     let mut session = split_session(&all, commands);
     session.ended = ended;
     Ok(session)
+}
+
+/// The first line on the console where the kernel says it panicked (xv6's `panic: …`, Linux's
+/// `Kernel panic - …`). A panicked kernel stops for good, so a session waiting for its shell ends
+/// there rather than at the time limit: a panic in usertests' first test held the check 20 minutes.
+fn panicked(lines: &SyncMutex<Vec<String>>) -> Option<String> {
+    lines.lock().ok()?.iter().map(|l| clean(l)).find(|l| is_panic(l))
+}
+
+fn is_panic(line: &str) -> bool {
+    let l = line.trim_start();
+    l.starts_with("panic:") || l.starts_with("Kernel panic")
 }
 
 /// The commands typed into both: capture/os/commands.txt when the person wrote one, else the defaults.
@@ -876,6 +891,30 @@ name = \"xv6rs\"
         write("fs.img", &[0u8; 512]);
         let boot = original_boot(&TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
         assert!(boot.kernel.ends_with("kernel") && boot.disk.unwrap().ends_with("fs.img"));
+    }
+
+    /// A panic line ends a session at once (usertests' first test panicked and the check waited
+    /// 20 minutes for a shell that couldn't come back), and a panic counts as a stop, not a timeout.
+    #[test]
+    fn a_kernel_panic_ends_the_session_and_fails_the_test_program() {
+        for l in ["panic: kerneltrap: not from supervisor mode", "  panic: init exiting", "Kernel panic - not syncing: Attempted to kill init!"] {
+            assert!(is_panic(l), "{l}");
+        }
+        for l in ["test copyin: OK", "usertrap(): unexpected scause 0xd pid=6485", "no panic: here", "dontpanic: x"] {
+            assert!(!is_panic(l), "{l}");
+        }
+        let lines = SyncMutex::new(vec!["usertests starting".to_string(), "panic: kerneltrap: not from supervisor mode".to_string()]);
+        assert_eq!(panicked(&lines).as_deref(), Some("panic: kerneltrap: not from supervisor mode"));
+        let t = |out: &[&str], ended: Option<&str>| Transcript {
+            boot: Vec::new(),
+            commands: vec![("usertests".to_string(), out.iter().map(|s| s.to_string()).collect())],
+            ended: ended.map(str::to_string),
+        };
+        let original = t(&["test copyin: OK", "test copyout: OK"], Some("the shell didn't come back after \"usertests\" within 1200 s"));
+        let mine =
+            t(&["panic: kerneltrap: not from supervisor mode"], Some("the kernel panicked during \"usertests\": panic: kerneltrap: not from supervisor mode"));
+        let (rows, _) = judge_tests(&original, &mine, 20);
+        assert!(!rows[0].1 && rows[0].2.contains("it stopped: the kernel panicked"), "{rows:?}");
     }
 
     /// xv6's usertests runs past the 20-minute limit under QEMU: the rebuild is held to the
