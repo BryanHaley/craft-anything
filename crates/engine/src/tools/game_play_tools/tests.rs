@@ -149,7 +149,9 @@ fn comparing_checks_both_games_before_starting_either() {
 
 /// A live game: set CRAFT_ANYTHING_LIVE_GAME (its program) and CRAFT_ANYTHING_LIVE_FRAMES (a
 /// folder), optionally CRAFT_ANYTHING_LIVE_REBUILD (a second program to compare with), then run
-/// with --ignored on a desktop you aren't using: it takes over the keyboard and mouse.
+/// with --ignored on a desktop you aren't using: it takes over the keyboard and mouse. It also
+/// pictures a held key halfway through (`look_while_held`) and waits for the picture to settle
+/// (`still_ms`).
 #[test]
 #[ignore = "live: starts a real game and plays it"]
 fn live_play_a_game() {
@@ -163,7 +165,7 @@ fn live_play_a_game() {
     std::thread::sleep(Duration::from_secs(5));
     let played = call(
         "runtime_game_input_send",
-        json!({"session": id, "steps": [{"key": "Enter"}, {"wait_ms": 1500, "look": true}, {"key": "Space"}, {"wait_ms": 1500}, {"key": "Right", "hold_ms": 600}]}),
+        json!({"session": id, "steps": [{"key": "Enter"}, {"wait_ms": 1500, "look": true}, {"key": "Space"}, {"wait_ms": 1500}, {"key": "Right", "hold_ms": 1200, "look_while_held": true}, {"still_ms": 3000}]}),
     );
     eprintln!("input: {played:?}");
     let watched = call("runtime_game_frames_capture", json!({"session": id, "count": 4, "interval_ms": 400})).unwrap();
