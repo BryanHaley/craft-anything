@@ -4968,6 +4968,9 @@ fn the_audit_compares_each_function_with_the_originals_routine() {
     let mut w = w;
     w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
     let run = |w: &Worker, round: u32| w.run_checks(&ws, &AuditKind, round).unwrap().remove(0);
+    // The builder's own audit notes, in its own shape, where the check once kept its verdicts.
+    let notes = "{\"version\": 1, \"method\": \"read line by line\", \"checked\": []}";
+    std::fs::write(app.join("accuracy/audit.json"), notes).unwrap();
     let first = run(&w, 1);
     assert!(!first.passed, "{}", first.note);
     assert!(first.note.contains("sum_to: stops before n where the original includes it"), "{}", first.note);
@@ -4985,8 +4988,9 @@ fn the_audit_compares_each_function_with_the_originals_routine() {
     assert!(fixed.passed, "{}", fixed.note);
     assert_eq!(seen.lock().unwrap().len(), 3);
     assert!(seen.lock().unwrap()[2][0].text().ends_with("Reply with the JSON object only."));
-    let kept: kinds::audit::AuditRecord = serde_json::from_slice(&std::fs::read(app.join("accuracy/audit.json")).unwrap()).unwrap();
+    let kept: kinds::audit::AuditRecord = serde_json::from_slice(&std::fs::read(ws.checks_dir().join("audit.json")).unwrap()).unwrap();
     assert!(kept.functions["sum_to"].matches);
+    assert_eq!(std::fs::read_to_string(app.join("accuracy/audit.json")).unwrap(), notes, "the builder's file is left as it was");
 }
 
 /// A kind with only the audit, for the test above.

@@ -653,6 +653,11 @@ And again inside one process: the engine had its own `write_atomic` whose temp f
 by process only, so two threads saving `craft.json` wrote the same temp file and one rename found
 it gone (#273). There is one atomic writer, `craft_anything_platform::fs::write_atomic`; don't
 write another.
+And between a check and the builder: the audit kept its verdicts in `app/accuracy/audit.json`
+and the brief said so, so the xv6 builder wrote its own audit notes there in another shape; serde
+would have read them as an empty record and the check's first save replaced them. A check's own
+record goes in the project's `checks/` folder, which no builder writes; a file in `app/` is the
+builder's.
 The UI settings worker also released the session guard after cloning settings, letting that stale
 snapshot overwrite a later model-selection save. Keep the guard through the worker's disk write
 so session-based writers cannot overtake each other between reading and saving.

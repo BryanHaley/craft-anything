@@ -2,9 +2,11 @@
 //! routines (`app/accuracy/map.json`) is audited line by line against that routine's pseudo-C by
 //! the builder's own model, one function to a request, so a small model sees one pair at a time.
 //! A local model costs nothing but time, and it catches what it got wrong while translating (the
-//! lz4 run's Qwen recalled XXH32's tail step instead of reading it). Verdicts are kept in
-//! `app/accuracy/audit.json` with a hash of the code they judged, so a later round audits only
-//! the functions that changed.
+//! lz4 run's Qwen recalled XXH32's tail step instead of reading it). Verdicts are kept in the
+//! project's `checks/audit.json` (the harness's own folder, which the builder doesn't write) with a
+//! hash of the code they judged, so a later round audits only the functions that changed. They
+//! were once in `app/accuracy/audit.json`, where the xv6 builder had written its own audit notes
+//! in another shape, which the first save would have replaced.
 
 use super::*;
 use craft_anything_engine::accuracy;
@@ -118,7 +120,7 @@ impl Check for AccuracyAuditCheck {
         let app = cx.ws.app_dir();
         let dir = app.join(accuracy::DIR);
         let map = accuracy::read::<accuracy::FunctionMap>(&dir.join(accuracy::MAP)).map_err(|e| ToolError::invalid(format!("High accuracy audit: {e}.")))?;
-        let path = dir.join(AUDIT);
+        let path = cx.ws.checks_dir().join(AUDIT);
         let mut record: AuditRecord = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut claims = Vec::new();
         let mut problems: Vec<String> = Vec::new();
@@ -242,6 +244,7 @@ impl Check for AccuracyAuditCheck {
         }
         record.version = accuracy::ACCURACY_VERSION;
         if let Ok(json) = serde_json::to_vec_pretty(&record) {
+            let _ = std::fs::create_dir_all(cx.ws.checks_dir());
             let _ = craft_anything_platform::fs::write_atomic(&path, &json);
         }
         // What a review would find that no behaviour check does.
@@ -258,7 +261,7 @@ impl Check for AccuracyAuditCheck {
             format!("All {audited} mapped functions do what the original's routines do ({asked} audited now, {kept} unchanged since their last audit).")
         } else {
             format!(
-                "The line-by-line audit found {} differences from the original: {}. Fix each to do what the original's pseudo-C does (read it again with native_function_pseudocode); the audit is kept in app/accuracy/audit.json.",
+                "The line-by-line audit found {} differences from the original: {}. Fix each to do what the original's pseudo-C does (read it again with native_function_pseudocode).",
                 problems.len(),
                 problems.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("; ")
             )
