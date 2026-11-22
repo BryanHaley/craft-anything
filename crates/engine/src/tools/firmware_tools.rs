@@ -21,7 +21,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_regions_list",
             "Firmware regions",
-            "Signature scan of a firmware image or disk dump with the built-in engine: compression streams (gzip, zlib, xz, LZMA, bzip2, Zstandard, LZ4), archives (ZIP, tar, cpio, 7z, RAR, CAB), filesystems (squashfs, cramfs, romfs, JFFS2, UBI/UBIFS, ext2/3/4, FAT, ISO 9660), boot images (legacy boot-loader images, Android boot), device trees/FIT, executables (ELF, PE, Mach-O) and PEM blocks, each checked against its header; plus an entropy map, coverage, gaps and unexplained high-entropy spans. Regions are paged (offset/limit); range limits the scan to part of the file.",
+            "Signature scan of a firmware image or disk dump with the built-in engine: compression streams (gzip, zlib, xz, LZMA, bzip2, Zstandard, LZ4), archives (ZIP, tar, cpio, 7z, RAR, CAB), filesystems (squashfs, cramfs, romfs, JFFS2, UBI/UBIFS, ext2/3/4, FAT12/16/32, exFAT, NTFS, classic Mac MFS/HFS/HFS+, xv6, ISO 9660), boot images (legacy boot-loader images, Android boot), device trees/FIT, executables (ELF, PE, Mach-O) and PEM blocks, each checked against its header; plus an entropy map, coverage, gaps and unexplained high-entropy spans. Regions are paged (offset/limit); range limits the scan to part of the file.",
             "Find out what is packed inside a firmware image: compressed parts, filesystems, archives and programs.",
             Toolset::Formats,
             Effects::EVIDENCE,
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_image_extract",
             "Extract firmware",
-            "Carve every recognised region of a firmware image into a new folder (output_directory must not exist yet), decompress gzip/zlib/xz/LZMA/bzip2/Zstandard streams, unpack ZIP, tar and cpio members and boot-image payloads, list and extract files from squashfs, cramfs, romfs, ext2/3/4 and (best-effort) JFFS2 filesystems, and repeat on what comes out up to max_depth levels. Bounded by max_output_bytes and max_output_files; never overwrites; members or filesystem paths that would escape the folder and links are refused. Writes manifest.json listing every output with its SHA-256 and how it was unpacked.",
+            "Carve every recognised region of a firmware image into a new folder (output_directory must not exist yet), decompress gzip/zlib/xz/LZMA/bzip2/Zstandard streams, unpack ZIP, tar and cpio members and boot-image payloads, list and extract files from squashfs, cramfs, romfs, ext2/3/4, FAT12/16/32, exFAT, NTFS, classic Mac MFS/HFS/HFS+ (a resource fork beside its file as <name>.rsrc), xv6 and (best-effort) JFFS2 filesystems, and repeat on what comes out up to max_depth levels. Bounded by max_output_bytes and max_output_files; never overwrites; members or filesystem paths that would escape the folder and links are refused. Writes manifest.json listing every output with its SHA-256 and how it was unpacked.",
             "Unpack a firmware image into a folder so you can look at the files inside.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM),

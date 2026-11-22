@@ -481,6 +481,37 @@ fn native_dos_image_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// The file systems in a file no other reader took (a disk image, a memory card, a firmware
+/// dump), from a short signature scan: a summary, and each one's kind, offset and length.
+fn disk_image(t: &Target) -> Option<(String, Vec<Value>)> {
+    use craft_anything_formats::firmware::{Family, ScanOptions, scan};
+    let opts = ScanOptions { max_regions: 64, max_probes_per_kind: 256, inflate_budget: 0 };
+    let found: Vec<_> = scan(&t.bytes, &opts, &|| false).regions.into_iter().filter(|r| r.family == Family::Filesystem).collect();
+    let first = found.first()?;
+    let name = |kind: &str| match kind {
+        "fat" | "fat12" | "fat16" | "fat32" | "ntfs" => kind.to_uppercase(),
+        "exfat" => "exFAT".into(),
+        "hfs" => "HFS (Mac OS Standard)".into(),
+        "hfsplus" => "HFS+ (Mac OS Extended)".into(),
+        "mfs" => "MFS (classic Mac)".into(),
+        "iso9660" => "ISO 9660 (CD/DVD)".into(),
+        other => other.to_string(),
+    };
+    let summary = if found.len() == 1 {
+        format!(
+            "{} is a disk image: one {} file system{}.",
+            t.name,
+            name(first.kind),
+            if first.offset == 0 { String::new() } else { format!(" at byte {}", first.offset) }
+        )
+    } else {
+        let kinds: Vec<String> = found.iter().map(|r| name(r.kind)).collect();
+        format!("{} is a disk image with {} file systems: {}.", t.name, found.len(), kinds.join(", "))
+    };
+    let list = found.iter().map(|r| json!({"kind": r.kind, "offset": r.offset, "length": r.length, "description": r.description})).collect();
+    Some((summary, list))
+}
+
 fn non_native_triage(t: &Target) -> (String, Vec<&'static str>, Vec<(&'static str, &'static str)>) {
     let n = &t.name;
     match t.kind {
@@ -584,6 +615,16 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 toolsets = vec!["core", "formats"];
                 tools = vec![("game_archives_list", "find the archives it packs its files in"), ("game_pak_list", "list what's in an Unreal pak")];
             }
+            // A disk or firmware image: the file systems a scan finds in it.
+            let disk = (t.kind == TargetKind::Unknown).then(|| disk_image(&t)).flatten();
+            if let Some((summary, _)) = &disk {
+                plain.clone_from(summary);
+                toolsets = vec!["core", "formats"];
+                tools = vec![
+                    ("firmware_image_extract", "extract each file system's files into a folder"),
+                    ("firmware_regions_list", "what's in the image, region by region"),
+                ];
+            }
             let mut result = json!({
                 "plain_english": plain,
                 "kind": t.kind,
@@ -594,6 +635,9 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             });
             if let Some((g, _)) = game {
                 result["game"] = json!(g);
+            }
+            if let Some((_, found)) = disk {
+                result["file_systems"] = json!(found);
             }
             builder
                 .result(result)
@@ -819,6 +863,24 @@ mod tests {
         assert_eq!(r["result"]["kind"], "unknown");
         assert!(r["summary"].as_str().unwrap().contains("isn't a format we recognise yet"));
         assert!(!r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "native_parse_failed"));
+    }
+
+    /// A disk image is named by its file systems and pointed at the extract tool, not left as an
+    /// unknown file (real NTFS and FAT16 images, the second behind nothing but its boot sector).
+    #[test]
+    fn triage_names_a_disk_image_by_its_file_systems() {
+        let gz = |b: &[u8]| craft_anything_formats::firmware::gunzip(b, 64 << 20).unwrap().0;
+        for (name, data, kind, words) in [
+            ("disk.img", gz(include_bytes!("../../../formats/src/fsread/fat_fixtures/ntfs.img.gz")), "ntfs", "one NTFS file system"),
+            ("card.img", gz(include_bytes!("../../../formats/src/fsread/fat_fixtures/exfat.img.gz")), "exfat", "one exFAT file system"),
+        ] {
+            let e = engine_with(name, &data);
+            let r = call(&e, "core_target_triage", json!({}));
+            assert_eq!(r["result"]["kind"], "unknown");
+            assert_eq!(r["summary"].as_str().unwrap(), format!("{name} is a disk image: {words}."));
+            assert_eq!(r["result"]["file_systems"][0]["kind"], kind);
+            assert_eq!(r["result"]["next_steps"][0]["tool"], "firmware_image_extract");
+        }
     }
 
     #[test]
