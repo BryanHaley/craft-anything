@@ -911,6 +911,9 @@ pub fn parse_core(data: &[u8]) -> Result<CoreDump, FormatError> {
         3 => Arch::X86,
         183 => Arch::Aarch64,
         40 => Arch::Arm,
+        243 if e.is64 => Arch::RiscV64,
+        243 => Arch::RiscV32,
+        4 => Arch::M68k,
         _ => Arch::Other,
     };
     let phdrs = program_headers(data)?;

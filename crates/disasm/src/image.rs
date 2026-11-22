@@ -27,7 +27,8 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
                 Some(Mode::A32)
             }
         }
-        Arch::Other => None,
+        // Decoders not built yet (R3.15): listed from symbols, read through Ghidra in Deep mode.
+        Arch::RiscV32 | Arch::RiscV64 | Arch::M68k | Arch::Other => None,
     }
 }
 

@@ -118,8 +118,8 @@ fn number(v: &Value, what: &str) -> Result<u64, ToolError> {
 }
 
 fn cpu_of(arch: Arch, bits: u8, format: Format, arch_name: &str) -> Option<Cpu> {
-    // RISC-V has no Arch of its own in formats yet: its name says.
-    if arch == Arch::Other && arch_name.eq_ignore_ascii_case("riscv64") {
+    // Older callers may still pass RISC-V as `other` with its name.
+    if arch == Arch::RiscV64 || arch == Arch::Other && arch_name.eq_ignore_ascii_case("riscv64") {
         return Some(Cpu::Riscv64);
     }
     Some(match (arch, bits) {

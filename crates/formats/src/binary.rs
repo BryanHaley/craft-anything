@@ -51,6 +51,12 @@ pub enum Arch {
     X86_64,
     Arm,
     Aarch64,
+    #[serde(rename = "riscv32")]
+    RiscV32,
+    #[serde(rename = "riscv64")]
+    RiscV64,
+    /// Motorola 68000 family (classic Mac OS, Amiga, Atari ST, Mega Drive): big-endian.
+    M68k,
     Other,
 }
 
@@ -62,6 +68,9 @@ impl Arch {
             Arch::X86_64 => "x86_64",
             Arch::Arm => "arm",
             Arch::Aarch64 => "arm64",
+            Arch::RiscV32 => "riscv32",
+            Arch::RiscV64 => "riscv64",
+            Arch::M68k => "m68k",
             Arch::Other => "other",
         }
     }
@@ -73,6 +82,9 @@ impl Arch {
             "x86_64" | "x86-64" | "amd64" | "x64" => Some(Arch::X86_64),
             "arm" | "armv7" | "arm32" | "thumb" => Some(Arch::Arm),
             "arm64" | "aarch64" | "arm64e" => Some(Arch::Aarch64),
+            "riscv32" | "rv32" | "risc-v32" => Some(Arch::RiscV32),
+            "riscv64" | "rv64" | "risc-v" | "riscv" | "risc-v64" => Some(Arch::RiscV64),
+            "m68k" | "68k" | "68000" | "mc68000" | "m68000" => Some(Arch::M68k),
             _ => None,
         }
     }
@@ -80,9 +92,14 @@ impl Arch {
     pub fn pointer_size(self) -> u64 {
         match self {
             Arch::X86_16 => 2,
-            Arch::X86 | Arch::Arm => 4,
-            Arch::X86_64 | Arch::Aarch64 | Arch::Other => 8,
+            Arch::X86 | Arch::Arm | Arch::RiscV32 | Arch::M68k => 4,
+            Arch::X86_64 | Arch::Aarch64 | Arch::RiscV64 | Arch::Other => 8,
         }
+    }
+
+    /// Whether multi-byte values are big-endian (68k); the others here are little-endian.
+    pub fn big_endian(self) -> bool {
+        matches!(self, Arch::M68k)
     }
 }
 
@@ -509,6 +526,9 @@ fn arch_of(a: object::Architecture) -> (Arch, String) {
         A::X86_64 | A::X86_64_X32 => Arch::X86_64,
         A::Arm => Arch::Arm,
         A::Aarch64 | A::Aarch64_Ilp32 => Arch::Aarch64,
+        A::Riscv32 => Arch::RiscV32,
+        A::Riscv64 => Arch::RiscV64,
+        A::M68k => Arch::M68k,
         _ => Arch::Other,
     };
     (arch, format!("{a:?}").to_ascii_lowercase())
@@ -811,6 +831,32 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
                 };
                 b.relocations.push(Relocation { addr: sec.address().saturating_add(off), kind: format!("{:?}", r.kind()), symbol, addend: r.addend() });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    /// RISC-V and 68k programs say what they are, instead of `other`: the xv6 kernel read as
+    /// `other`, so every tool could only say "the built-in decoder doesn't read it".
+    #[test]
+    fn riscv_and_68k_programs_are_named() {
+        use object::{Architecture as A, BinaryFormat, Endianness};
+        for (arch, end, want, ptr) in
+            [(A::Riscv64, Endianness::Little, Arch::RiscV64, 8), (A::Riscv32, Endianness::Little, Arch::RiscV32, 4), (A::M68k, Endianness::Big, Arch::M68k, 4)]
+        {
+            let mut obj = object::write::Object::new(BinaryFormat::Elf, arch, end);
+            let text = obj.section_id(object::write::StandardSection::Text);
+            obj.append_section_data(text, &[0u8; 8], 4);
+            let bytes = obj.write().unwrap();
+            let bin = crate::parse_binary(&bytes).unwrap();
+            assert_eq!(bin.arch, want, "{arch:?}");
+            assert_eq!(want.pointer_size(), ptr);
+            assert_eq!(Arch::from_name(want.name()), Some(want), "the name reads back");
+            assert_eq!(want.big_endian(), want == Arch::M68k);
+            assert_eq!(serde_json::to_value(want).unwrap(), want.name(), "serialized by its name");
         }
     }
 }
