@@ -1276,7 +1276,13 @@ fn pointer_scan(img: &Image, limits: &Limits, functions: &BTreeMap<u64, Function
                 return;
             }
             let Some(w) = bytes.get(i..i + ptr as usize) else { break };
-            let v = if ptr == 8 { w.try_into().ok().map(u64::from_le_bytes) } else { w.try_into().ok().map(|x| u64::from(u32::from_le_bytes(x))) };
+            let big = bin.arch.big_endian();
+            let v = match (ptr, big) {
+                (8, false) => w.try_into().ok().map(u64::from_le_bytes),
+                (8, true) => w.try_into().ok().map(u64::from_be_bytes),
+                (_, false) => w.try_into().ok().map(|x| u64::from(u32::from_le_bytes(x))),
+                (_, true) => w.try_into().ok().map(|x| u64::from(u32::from_be_bytes(x))),
+            };
             if let Some(v) = v
                 && v != 0
             {

@@ -29,7 +29,8 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         }
         Arch::RiscV32 => Some(Mode::Rv32),
         Arch::RiscV64 => Some(Mode::Rv64),
-        Arch::M68k | Arch::Other => None,
+        Arch::M68k => Some(Mode::M68k),
+        Arch::Other => None,
     }
 }
 

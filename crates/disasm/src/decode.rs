@@ -21,6 +21,8 @@ pub enum Mode {
     Rv32,
     /// RISC-V RV64 (with the compressed instructions).
     Rv64,
+    /// Motorola 68000 family (to the 68040 and its FPU), big-endian.
+    M68k,
 }
 
 impl Mode {
@@ -34,6 +36,7 @@ impl Mode {
             Mode::A64 => "arm64",
             Mode::Rv32 => "riscv32",
             Mode::Rv64 => "riscv64",
+            Mode::M68k => "m68k",
         }
     }
 
@@ -55,13 +58,18 @@ impl Mode {
     pub fn align(self) -> u64 {
         match self {
             Mode::A64 | Mode::A32 => 4,
-            Mode::T32 | Mode::Rv32 | Mode::Rv64 => 2,
+            Mode::T32 | Mode::Rv32 | Mode::Rv64 | Mode::M68k => 2,
             _ => 1,
         }
     }
 
     pub fn max_insn_len(self) -> usize {
-        if self.is_x86() { 15 } else { 4 }
+        match self {
+            Mode::X16 | Mode::X32 | Mode::X64 => 15,
+            // A 68020 instruction with full extension words on both operands.
+            Mode::M68k => 22,
+            _ => 4,
+        }
     }
 }
 
@@ -278,6 +286,7 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Mode::A32 | Mode::T32 => decode_a32(mode, bytes, addr, fmt),
         Mode::Rv32 => crate::riscv::decode(32, bytes, addr, fmt),
         Mode::Rv64 => crate::riscv::decode(64, bytes, addr, fmt),
+        Mode::M68k => crate::m68k::decode(bytes, addr, fmt),
     }
 }
 

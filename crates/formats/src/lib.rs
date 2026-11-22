@@ -38,6 +38,7 @@ pub mod java_class;
 pub mod java_ops;
 pub mod jsonc;
 pub mod keyed_archive;
+pub mod mac_resources;
 pub mod macho;
 pub mod macho_deps;
 pub mod nib;

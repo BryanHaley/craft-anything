@@ -1,0 +1,177 @@
+use super::*;
+
+fn d(words: &[u16]) -> Insn {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    decode(&bytes, 0x1000, true).unwrap_or_else(|| panic!("{words:04x?} didn't decode"))
+}
+
+/// One instruction of each kind with its length, text, flow and references: lengths are what
+/// matter most (a wrong one misreads everything after it).
+#[test]
+fn instructions_decode_with_their_lengths_and_operands() {
+    let cases: &[(&[u16], u8, &str)] = &[
+        (&[0x4e75], 2, "rts"),
+        (&[0x4e56, 0xfff8], 4, "link.w a6,#-$8"),
+        (&[0x2f00], 2, "move.l d0,-(sp)"),
+        (&[0x206f, 0x0004], 4, "movea.l $4(sp),a0"),
+        (&[0x41fa, 0x0010], 4, "lea $1012(pc),a0"),
+        (&[0x7001], 2, "moveq #$1,d0"),
+        (&[0x5280], 2, "addq.l #1,d0"),
+        (&[0x0c80, 0x0000, 0x0010], 6, "cmpi.l #$10,d0"),
+        (&[0x48e7, 0x1f30], 4, "movem.l d3-d7/a2-a3,-(sp)"),
+        (&[0x4cdf, 0x0cf8], 4, "movem.l (sp)+,d3-d7/a2-a3"),
+        (&[0x23c0, 0x0001, 0x0000], 6, "move.l d0,$10000.l"),
+        (&[0x3030, 0x1802], 4, "move.w $2(a0,d1.l),d0"),
+        (&[0x4a68, 0x0002], 4, "tst.w $2(a0)"),
+        (&[0xe548], 2, "lsl.w #2,d0"),
+        (&[0xa9f4], 2, "_ExitToShell"),
+        (&[0xa11e], 2, "_NewPtr"),
+        (&[0x4c01, 0x0800], 4, "muls.l d1,d0"),
+        (&[0xf200, 0x0422], 4, "fadd.x fp1,fp0"),
+    ];
+    for (words, len, text) in cases {
+        let i = d(words);
+        assert_eq!((i.len, i.text().as_str()), (*len, *text), "{words:04x?}");
+    }
+    // Branches, calls and returns.
+    assert_eq!(d(&[0x6000, 0x0010]).flow, Flow::Jump { target: 0x1012 });
+    assert_eq!(d(&[0x6106]).flow, Flow::Call { target: 0x1008 });
+    let beq = d(&[0x67fe]);
+    assert_eq!((beq.flow, beq.cond.clone()), (Flow::Cond { target: 0x1000 }, Some(Cond::Eq)));
+    assert_eq!(d(&[0x4eb9, 0x0000, 0x2000]).flow, Flow::Call { target: 0x2000 });
+    assert_eq!(d(&[0x4e90]).flow, Flow::IndirectCall { slot: None });
+    assert_eq!(d(&[0x51c8, 0xfffe]).flow, Flow::Cond { target: 0x1000 }, "dbra");
+    assert_eq!(d(&[0xa9f4]).flow, Flow::Stop, "ExitToShell doesn't return");
+    assert_eq!(d(&[0x41fa, 0x0010]).refs, [0x1012], "a pc-relative address is a reference");
+    // A 68020 full extension word: ([bd,a0],od).
+    assert_eq!(d(&[0x2030, 0x0162, 0x0010, 0x0004]).len, 8);
+}
+
+/// Hostile bytes: every first word, followed by noise, decodes or gives None without panicking,
+/// and never claims more than 22 bytes.
+#[test]
+fn every_first_word_decodes_or_is_refused_without_panicking() {
+    let mut v: u32 = 0x1234_5678;
+    for op in 0..=u16::MAX {
+        let mut b = op.to_be_bytes().to_vec();
+        for _ in 0..10 {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+            b.extend((v as u16).to_be_bytes());
+        }
+        if let Some(i) = decode(&b, u64::from(u32::MAX) - 1, true) {
+            assert!((2..=22).contains(&i.len) && i.len % 2 == 0, "{op:04x}: {}", i.len);
+        }
+        // Cut short, it's refused rather than read past the end.
+        for cut in [1, 2, 3] {
+            let _ = decode(&b[..cut], 0, true);
+        }
+    }
+}
+
+/// Write each `CODE` segment of a resource fork as raw code, for listing with GNU objdump:
+/// CRAFT_ANYTHING_M68K_FORK names the fork, CRAFT_ANYTHING_M68K_OUT the folder.
+#[test]
+#[ignore = "set CRAFT_ANYTHING_M68K_FORK and CRAFT_ANYTHING_M68K_OUT"]
+fn live_m68k_dump_code() {
+    let fork = std::fs::read(std::env::var("CRAFT_ANYTHING_M68K_FORK").expect("fork")).unwrap();
+    let out = std::path::PathBuf::from(std::env::var("CRAFT_ANYTHING_M68K_OUT").expect("out"));
+    std::fs::create_dir_all(&out).unwrap();
+    let rs = craft_anything_formats::mac_resources::parse(&fork).unwrap();
+    for s in craft_anything_formats::mac_resources::code_segments(&fork, &rs) {
+        std::fs::write(out.join(format!("CODE_{}.bin", s.id)), &fork[s.code_offset..s.code_offset + s.code_len]).unwrap();
+        println!("CODE {} {:?}: {} bytes", s.id, s.name, s.code_len);
+    }
+}
+
+/// Compare our decoding of each CODE_<id>.bin in CRAFT_ANYTHING_M68K_OUT with GNU objdump's
+/// listing of it (CODE_<id>.lst, from `objdump -b binary -m m68k:68040 -D`): the length and the
+/// mnemonic (GNU writes `movel` where we write `move.l`, and `bras` for `bra.s`).
+#[test]
+#[ignore = "set CRAFT_ANYTHING_M68K_OUT (with CODE_*.bin and CODE_*.lst)"]
+fn live_m68k_listing() {
+    let out = std::path::PathBuf::from(std::env::var("CRAFT_ANYTHING_M68K_OUT").expect("out"));
+    let (mut same, mut total) = (0usize, 0usize);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut by_mnemonic: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(&out).unwrap().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "bin") {
+            continue;
+        }
+        let code = std::fs::read(&p).unwrap();
+        let lst = std::fs::read_to_string(p.with_extension("lst")).unwrap();
+        let rows: Vec<(u64, String)> = lst
+            .lines()
+            .filter_map(|l| {
+                let (a, rest) = l.trim_start().split_once(':')?;
+                let a = u64::from_str_radix(a.trim(), 16).ok()?;
+                // "  4e75           rts" → the mnemonic after the hex words.
+                let m = rest.split('\t').nth(2).or_else(|| rest.split('\t').nth(1))?.split_whitespace().next()?.to_string();
+                Some((a, m))
+            })
+            .collect();
+        for (i, (a, m)) in rows.iter().enumerate() {
+            let Some(next) = rows.get(i + 1).map(|r| r.0) else { continue };
+            total += 1;
+            let at = usize::try_from(*a).unwrap();
+            let ours = decode(&code[at..], *a, true);
+            // GNU elides a run of zeros ("..."), so a longer gap of zeros after it is fine.
+            let len_ok = |x: &Insn| {
+                let l = u64::from(x.len);
+                l == next - a || l < next - a && code[at + usize::from(x.len)..usize::try_from(next).unwrap()].iter().all(|b| *b == 0)
+            };
+            let ok = ours.as_ref().is_some_and(|x| len_ok(x) && same_mnemonic(m, &x.mnemonic)) || ours.is_none() && m.starts_with(".short");
+            if ok {
+                same += 1;
+            } else {
+                *by_mnemonic.entry(m.clone()).or_default() += 1;
+                if wrong.len() < 60 {
+                    wrong.push(format!("{}:{a:#x}: GNU {m} ({} bytes), ours {:?}", p.display(), next - a, ours.map(|x| (x.text(), x.len))));
+                }
+            }
+        }
+    }
+    for w in &wrong {
+        println!("{w}");
+    }
+    println!("by GNU mnemonic: {by_mnemonic:?}");
+    println!("{same} of {total} instructions the same length and mnemonic as GNU objdump's");
+}
+
+/// GNU objdump's mnemonic and our own, compared: GNU writes the size without a dot (`movel`,
+/// `bras`), and lists A-line words as data (`.short`), which we name as traps.
+fn same_mnemonic(gnu: &str, ours: &str) -> bool {
+    let o = ours.replace('.', "");
+    // GNU calls the 32-bit `divu.l <ea>,dq` (Motorola's name) `divull`, as it does `divul.l`.
+    let same_division = matches!((gnu, o.as_str()), ("divull", "divul") | ("divsll", "divsl"));
+    gnu == o || gnu.starts_with(".short") && ours.starts_with('_') || same_division
+}
+
+/// Our own assembly of every instruction class (`m68k_fixtures/all.s`), assembled with GNU as
+/// (`-m68040 -m68881`) and listed with GNU objdump: every instruction the same length and
+/// mnemonic.
+#[test]
+fn every_class_decodes_as_gnu_objdump_lists_it() {
+    let code = include_bytes!("m68k_fixtures/all.bin");
+    let rows: Vec<(u64, String)> = include_str!("m68k_fixtures/all.lst")
+        .lines()
+        .filter_map(|l| {
+            let (a, rest) = l.trim_start().split_once(':')?;
+            let m = rest.split('\t').nth(2)?.split_whitespace().next()?.to_string();
+            Some((u64::from_str_radix(a.trim(), 16).ok()?, m))
+        })
+        .collect();
+    assert!(rows.len() > 200, "{} rows", rows.len());
+    let mut wrong = Vec::new();
+    for (i, (a, m)) in rows.iter().enumerate() {
+        let next = rows.get(i + 1).map_or(code.len() as u64, |r| r.0);
+        let at = usize::try_from(*a).unwrap();
+        match decode(&code[at..], *a, true) {
+            Some(x) if u64::from(x.len) == next - a && same_mnemonic(m, &x.mnemonic) => {}
+            got => wrong.push(format!("{a:#x}: GNU {m} ({} bytes), ours {:?}", next - a, got.map(|x| (x.text(), x.len)))),
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
