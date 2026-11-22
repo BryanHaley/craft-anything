@@ -410,6 +410,10 @@ impl<'a> Scanner<'a> {
             // (1024) or a DiskCopy 4.2 image (84 + 1024); an Apple partition map starts "ER".
             0xd2 | b'B' | b'H' if (i == 1024 || i == 1108) && i == self.mac_volume_at() => self.mac_volume(),
             b'E' if i == 0 && self.at(0, b"ER") && self.at(512, b"PM") => self.mac_volume(),
+            // An xv6 disk: its superblock (magic 0x10203040, little-endian) at block 1.
+            0x40 if i == 1024 && crate::fsread::xv6fs::is_xv6(self.data) && self.probe("xv6") => {
+                Some(reg(0, Some(self.data.len() as u64), "xv6", Family::Filesystem, "xv6 file system (fs.img)".into(), "high", Unpack::Filesystem, json!({})))
+            }
             _ => None,
         }
     }

@@ -15,6 +15,7 @@ pub mod hfs;
 pub mod jffs2;
 pub mod romfs;
 pub mod squashfs;
+pub mod xv6fs;
 
 /// What an entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,6 +123,7 @@ pub fn read(kind: &str, data: &[u8], limits: &Limits) -> Option<FsImage> {
         "ext2" | "ext3" | "ext4" => Some(extfs::read(data, limits)),
         "jffs2" => Some(jffs2::read(data, limits)),
         "hfs" | "hfsplus" | "mfs" => Some(hfs::read(data, limits)),
+        "xv6" => Some(xv6fs::read(data, limits)),
         _ => None,
     }
 }
