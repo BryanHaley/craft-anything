@@ -34,6 +34,9 @@ objc2-core-graphics = "0.3"
 nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+# The processes a run started that its Job Object doesn't hold (a Store app started through its
+# alias, as `python` is on many PCs): found by parent id and stopped too. A safe API.
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 # Only for the creation-flags type process-wrap takes (already in the tree through it).
 windows = { version = "0.62", default-features = false, features = ["Win32_System_Threading"] }
 

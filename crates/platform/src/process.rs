@@ -823,7 +823,8 @@ impl Supervisor {
         let stop = self.watch();
         // Stopped, or the leader exited: take any leftover group members with it so they can't
         // hold the pipes.
-        end(self.child.as_mut(), &self.name);
+        let since = std::time::SystemTime::now().checked_sub(self.start.elapsed());
+        end_tree(self.child.as_mut(), &self.name, since);
         self.drain();
         let duration = self.start.elapsed();
         let (stdout, stdout_truncated) = take(&self.out_buf);
@@ -894,6 +895,72 @@ impl Supervisor {
             } else {
                 log::warn!("{}: output pipe still held open after exit; not waiting for it", self.name);
             }
+        }
+    }
+}
+
+/// The processes descended from `root` by parent id, in a table of (pid, parent, start time in
+/// seconds since 1970): each started no earlier than `since`, so a pid the system gave again to
+/// something unrelated isn't taken for ours. Breadth first, each at most once.
+fn descendants_of(root: u32, since: u64, table: &[ProcRow]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([root]);
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(p) = queue.pop_front() {
+        for &(pid, parent, started) in table {
+            if parent == Some(p) && started >= since && seen.insert(pid) {
+                out.push(pid);
+                queue.push_back(pid);
+            }
+        }
+    }
+    out
+}
+
+/// One process: its pid, its parent's, and when it started (seconds since 1970).
+type ProcRow = (u32, Option<u32>, u64);
+
+/// Every process now, and the snapshot to stop them through.
+#[cfg(windows)]
+fn process_table() -> Option<(Vec<ProcRow>, sysinfo::System)> {
+    let mut sys = sysinfo::System::new().ok()?;
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+    let table = sys.processes().values().map(|p| (p.pid().as_u32(), p.parent().map(|q| q.as_u32()), p.start_time())).collect();
+    Some((table, sys))
+}
+
+/// [`end`], and on Windows then every process descended from the program that's still there. A
+/// Job Object holds what the program starts, except a packaged (Store) app started through its
+/// alias: the system starts that for it, outside the job, with the program as its parent. The xv6
+/// builder's `python` was the Store's, and three of its scripts ran on for hours after their
+/// commands were stopped, one holding 8 GB.
+fn end_tree(child: &mut dyn ChildWrapper, name: &str, since: Option<std::time::SystemTime>) {
+    #[cfg(windows)]
+    let tree = {
+        // Looked up before the stop, while the parents are still there to be read.
+        let since = since.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().saturating_sub(1));
+        let root = child.id();
+        process_table().map(|(table, sys)| (descendants_of(root, since, &table), sys))
+    };
+    #[cfg(not(windows))]
+    let _ = since;
+    end(child, name);
+    #[cfg(windows)]
+    {
+        let Some((pids, mut sys)) = tree else { return };
+        if pids.is_empty() {
+            return;
+        }
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+        let mut left = 0usize;
+        for pid in &pids {
+            if let Some(p) = sys.process(sysinfo::Pid::from_u32(*pid)) {
+                left += 1;
+                let _ = p.kill();
+            }
+        }
+        if left > 0 {
+            log::warn!("{name}: {left} of the processes it started were outside its job and still running; stopped them too");
         }
     }
 }
@@ -1716,6 +1783,47 @@ mod error_tests {
                 std::thread::sleep(Duration::from_secs(60));
             }
         }
+    }
+
+    /// The processes a run started, by parent id: the whole tree below it, not its neighbours, and
+    /// not a process that got a reused pid before the run began.
+    #[test]
+    fn the_processes_a_program_started_are_found_by_parent() {
+        let table = [
+            (10, Some(1), 100), // the program
+            (11, Some(10), 101),
+            (12, Some(11), 102), // a grandchild, outside its job
+            (13, Some(12), 102),
+            (20, Some(1), 100),  // a neighbour
+            (14, Some(10), 50),  // its parent pid was reused: started before the run
+            (12, Some(13), 103), // a loop in a bad table ends
+        ];
+        let mut found = descendants_of(10, 99, &table);
+        found.sort_unstable();
+        assert_eq!(found, [11, 12, 13]);
+        assert!(descendants_of(99, 0, &table).is_empty());
+    }
+
+    /// The case it fixes, on a PC whose `python` is the Store's alias (the system starts it
+    /// outside the run's job): a script that sleeps is stopped with its command, not left running.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the Microsoft Store's python on PATH; run by hand"]
+    fn a_store_python_started_by_a_command_is_stopped_with_it() {
+        // As the builder's was: through `shell`, a `cd` first, and a script stuck in a regex.
+        let script = r#"import re, time; t = time.time(); re.match('(a+)+$', 'a' * 40 + 'b') if time.time() - t < 120 else None"#;
+        let r = shell(&format!(r#"cd /d %TEMP% && python -c "{script}""#)).timeout(Duration::from_secs(5)).run();
+        assert!(r.is_err(), "the command is stopped at its time limit");
+        // Found by its script, as its parent (cmd) is gone: a survivor holds this test's output
+        // pipe, so it's stopped before failing rather than leaving the test runner waiting.
+        let mut sys = sysinfo::System::new().expect("the process list");
+        let kind = sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+        let left: Vec<&sysinfo::Process> = sys.processes().values().filter(|p| p.cmd().iter().any(|a| a.to_string_lossy().contains("(a+)+$"))).collect();
+        for p in &left {
+            p.kill();
+        }
+        assert!(left.is_empty(), "python was still running: {:?}", left.iter().map(|p| p.pid()).collect::<Vec<_>>());
     }
 
     /// #1438: a check sat for hours with Pause dead. Stopping a program waited for it with no

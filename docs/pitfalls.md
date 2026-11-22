@@ -508,6 +508,22 @@ PowerShell loop kept the computer awake (its time limit was a week). A helper th
 crash is a leak: have it watch the process it serves and end by itself (`caffeinate -w`, a loop
 that checks the PID), and test by killing the owner, not by dropping the guard.
 
+**A program the job didn't hold.** On a PC whose `python` is the Microsoft Store's, the alias
+has the system start Python for the command, outside the command's Job Object but with the command
+as its parent. Ending the job ended `cmd`; three of the xv6 builder's scripts, stuck in a regex,
+ran on for an hour and a half after "took longer than 600 s and was stopped", one holding 8 GB.
+A sleeping script was stopped as expected, so the first test passed without the fix. A stop
+also ends what the program started by parent id (`end_tree`), and the regression test uses the
+case that failed (a busy script through `shell`) and finds survivors by their command line,
+since their parent is gone by then.
+
+**A compiler installed for one tool broke another's build.** MSYS2's clang 23, installed for the
+C/C++ function reader, went on the PATH; bindgen asks the first `clang` it finds (beside its
+libclang, then `llvm-config`, then PATH) for system headers, so unicorn-engine-sys's next rebuild
+mixed clang 23's intrinsics headers with the older libclang the user's cargo config names, and
+failed in `mmintrin.h`. Build with MSYS2's `mingw64\bin` off the PATH, or give bindgen a `clang`
+of its libclang's version.
+
 **Stopping a long run leaves children behind** unless every program goes through
 `craft_anything_platform::process`. After stopping one, check that its child processes are gone.
 
