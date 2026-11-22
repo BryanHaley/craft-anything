@@ -357,14 +357,31 @@ mod tests {
     fn other_architectures_keep_their_word_result_registers() {
         let a64 = [0xd28000e0u32, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect();
         let x64 = vec![0xb8, 7, 0, 0, 0, 0xc3];
-        for (bytes, arch, ret_addr, register) in
-            [(a64, craft_anything_formats::Arch::Aarch64, 0x1004, "x0"), (x64, craft_anything_formats::Arch::X86_64, 0x1005, "rax")]
-        {
+        // addi a0, zero, 7 ; jalr zero, 0(ra)
+        let rv = [0x0070_0513u32, 0x0000_8067].into_iter().flat_map(u32::to_le_bytes).collect();
+        for (bytes, arch, ret_addr, register) in [
+            (a64, craft_anything_formats::Arch::Aarch64, 0x1004, "x0"),
+            (x64, craft_anything_formats::Arch::X86_64, 0x1005, "rax"),
+            (rv, craft_anything_formats::Arch::RiscV64, 0x1004, "a0"),
+        ] {
             let flow = raw_flow(bytes, arch, false);
             let value = flow.nodes.iter().find(|n| n.addr == Some(0x1000)).unwrap();
             let ret = flow.nodes.iter().find(|n| n.addr == Some(ret_addr)).unwrap();
             assert!(flow.edges.iter().any(|e| e.from == value.id && e.to == ret.id && e.register == register), "{flow:?}");
         }
+    }
+
+    /// RISC-V's arguments are a0..a7: a function that adds its first two reads them as parameters,
+    /// and the sum reaches the return in a0.
+    #[test]
+    fn riscv_arguments_are_parameters_and_the_result_returns_in_a0() {
+        // add a0, a0, a1 ; jalr zero, 0(ra)
+        let rv = [0x00b5_0533u32, 0x0000_8067].into_iter().flat_map(u32::to_le_bytes).collect();
+        let flow = raw_flow(rv, craft_anything_formats::Arch::RiscV64, false);
+        assert_eq!(flow.parameters, ["a0", "a1"], "{flow:?}");
+        let add = flow.nodes.iter().find(|n| n.addr == Some(0x1000)).unwrap();
+        let ret = flow.nodes.iter().find(|n| n.addr == Some(0x1004)).unwrap();
+        assert!(flow.edges.iter().any(|e| e.from == add.id && e.to == ret.id && e.register == "a0"), "{flow:?}");
     }
 
     #[test]

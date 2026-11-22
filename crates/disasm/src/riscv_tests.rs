@@ -158,3 +158,22 @@ fn live_riscv_lift() {
     println!("{}\n{}", p.signature, p.text);
     println!("calls: {:?}", p.calls);
 }
+
+/// The lifter on RISC-V (`riscv_fixtures/lift.s`): the prologue and epilogue are left out, a
+/// `lui` nothing completes is its constant, a branch compares its own registers, `sltu rd, zero,
+/// x` is `x != 0`, and a CSR read is one, with no `__asm` left over.
+#[test]
+fn riscv_lifts_to_readable_c() {
+    let data: std::sync::Arc<[u8]> = include_bytes!("riscv_fixtures/lift.bin").to_vec().into();
+    let img = crate::Image::raw(data, craft_anything_formats::Arch::RiscV64, 0x1000);
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    let f = prog.functions.get(&0x1000).expect("the function at the entry");
+    let p = crate::pseudo::lift(&img, &prog, f, &|_| None);
+    let text = &p.text;
+    for want in ["a1 = 0x1000;", "if (a0 != a1)", "a0 = a0 != 0;", "a2 = csr_read(sstatus);", "return a0;"] {
+        assert!(text.contains(want), "{want:?} in:\n{text}");
+    }
+    for unwanted in ["__asm", "stack_", "ra =", "s0 = sp", "/* page */", "flags"] {
+        assert!(!text.contains(unwanted), "{unwanted:?} in:\n{text}");
+    }
+}

@@ -257,8 +257,23 @@ impl Lifter<'_> {
                     defs.remove(r);
                 }
             }
-            // AArch64 page loads and import-slot loads are shown through what uses them.
-            if i.kind == Kind::Adrp || (i.kind == Kind::Load && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r))) {
+            // AArch64 page loads and import-slot loads are shown through what uses them. RISC-V's
+            // `lui`/`auipc` too, when the next instruction completes the address; one nothing
+            // completes is a value of its own (`lui s3, 0x1` is the page size, 0x1000).
+            let rv_completed = |i: &Insn| {
+                let r = i.writes.first();
+                insns.get(k + 1).is_some_and(|n| {
+                    r.is_some_and(|r| n.reads.contains(r)) && matches!(n.kind, Kind::Add | Kind::Load | Kind::Store | Kind::Call | Kind::Branch)
+                })
+            };
+            if (i.kind == Kind::Adrp && (!self.mode.is_riscv() || rv_completed(i)))
+                || (i.kind == Kind::Load && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r)))
+            {
+                continue;
+            }
+            // A RISC-V prologue saves the return address and callee-saved registers on the stack,
+            // and the epilogue restores them; like an AArch64 `stp x29, x30`, that isn't the code's.
+            if self.mode.is_riscv() && entry_or_exit && rv_frame_save(i) {
                 continue;
             }
             let d = i.ops.first().map(|o| self.op(o));
@@ -346,7 +361,8 @@ impl Lifter<'_> {
                 }
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {
                     if let Flow::Cond { target } = i.flow {
-                        cond = Some(self.condition(i.cond.as_ref(), flag_src));
+                        // A RISC-V branch compares its own two registers; there are no flags.
+                        cond = Some(if self.mode.is_riscv() { self.rv_condition(i) } else { self.condition(i.cond.as_ref(), flag_src) });
                         taken = Some(target);
                     }
                     if matches!(i.flow, Flow::Stop) {
@@ -400,6 +416,9 @@ impl Lifter<'_> {
                 (Kind::Adrp | Kind::Adr, _) => {
                     let e = match i.ops.get(1) {
                         Some(Op::Addr(a)) if i.kind == Kind::Adr => self.address_of(*a),
+                        // RISC-V: `lui` is a constant, `auipc` an address near the code.
+                        Some(Op::Addr(a)) if self.mode.is_riscv() && i.mnemonic.ends_with("lui") => format!("{a:#x}"),
+                        Some(Op::Addr(a)) if self.mode.is_riscv() => self.address_of(*a),
                         Some(Op::Addr(a)) => format!("{a:#x} /* page */"),
                         _ => s.clone().unwrap_or_default(),
                     };
@@ -424,7 +443,11 @@ impl Lifter<'_> {
                         // stack frame adjustment
                     } else if i.kind == Kind::Xor && i.ops.len() == 2 && i.ops.first() == i.ops.get(1) {
                         stmt = Some(format!("{dd} = 0;"));
-                    } else if self.mode == Mode::A64 && i.kind == Kind::Add && i.refs.first().is_some_and(|r| self.prog.string_at(*r).is_some()) {
+                    } else if self.mode.builds_addresses()
+                        && i.kind == Kind::Add
+                        && i.refs.first().is_some_and(|r| self.prog.string_at(*r).is_some() || self.mode.is_riscv())
+                    {
+                        // The address an `adrp`/`auipc` pair built: a string literal, or what's there.
                         let r = i.refs.first().copied().unwrap_or(0);
                         let lit = self.address_of(r);
                         stmt = Some(format!("{dd} = {lit};"));
@@ -477,8 +500,13 @@ impl Lifter<'_> {
                     if i.sets_flags {
                         flag_src = Some(i);
                     }
-                    self.asm_fallbacks += 1;
-                    stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                    match self.rv_statement(i, d.as_deref(), s.as_deref(), t.as_deref()) {
+                        Some(st) => stmt = Some(st),
+                        None => {
+                            self.asm_fallbacks += 1;
+                            stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                        }
+                    }
                 }
             }
             if let Some(st) = stmt {
@@ -533,6 +561,70 @@ impl Lifter<'_> {
         if self.ret_reg.is_empty() { self.ret_canon() } else { self.ret_reg.clone() }
     }
 
+    /// RISC-V instructions with no kind of their own, as statements: set-less-than, division and
+    /// remainder, CSR reads and writes, system calls, fences. `None` for anything else.
+    fn rv_statement(&self, i: &Insn, d: Option<&str>, s: Option<&str>, t: Option<&str>) -> Option<String> {
+        if !self.mode.is_riscv() {
+            return None;
+        }
+        let m = i.mnemonic.trim_start_matches("c.");
+        let base = m.split('.').next().unwrap_or(m);
+        let (d, s) = (d.unwrap_or_default(), s.unwrap_or_default());
+        let zero = |x: &str| if x == "zero" { "0".to_string() } else { x.to_string() };
+        Some(match base {
+            "slt" | "slti" => format!("{d} = {} < {};", zero(s), zero(t?)),
+            "sltu" | "sltiu" => {
+                let (a, b) = (zero(s), zero(t?));
+                // `sltu rd, zero, x` is x != 0; `sltiu rd, x, 1` is x == 0.
+                if a == "0" {
+                    format!("{d} = {b} != 0;")
+                } else if b == "0x1" {
+                    format!("{d} = {a} == 0;")
+                } else {
+                    format!("{d} = {a} < {b}; /* unsigned */")
+                }
+            }
+            "div" | "divw" => format!("{d} = {s} / {};", t?),
+            "divu" | "divuw" => format!("{d} = {s} / {}; /* unsigned */", t?),
+            "rem" | "remw" => format!("{d} = {s} % {};", t?),
+            "remu" | "remuw" => format!("{d} = {s} % {}; /* unsigned */", t?),
+            "mulh" | "mulhu" | "mulhsu" => format!("{d} = ({s} * {}) >> 64; /* high half */", t?),
+            "csrrs" | "csrrc" | "csrrw" | "csrrsi" | "csrrci" | "csrrwi" => {
+                // csrrs rd, csr, zero reads; csrrw zero, csr, x writes; the rest change bits.
+                let parts: Vec<&str> = i.operands.split(", ").collect();
+                let (rd, csr, val) = (parts.first().copied()?, parts.get(1).copied()?, parts.get(2).copied()?);
+                let val = zero(val);
+                let read = if rd == "zero" { String::new() } else { format!("{rd} = ") };
+                match base {
+                    "csrrs" | "csrrsi" if val == "0" || val == "0x0" => format!("{rd} = csr_read({csr});"),
+                    "csrrw" | "csrrwi" => format!("{read}csr_swap({csr}, {val});"),
+                    "csrrs" | "csrrsi" => format!("{read}csr_set({csr}, {val});"),
+                    _ => format!("{read}csr_clear({csr}, {val});"),
+                }
+            }
+            "ecall" => "a0 = ecall(a7, a0, a1, a2); /* system call */".into(),
+            "fence" | "sfence" => format!("__{}();", m.replace('.', "_")),
+            "wfi" => "__wfi(); /* wait for an interrupt */".into(),
+            "lr" | "sc" => format!("{d} = {m}({});", i.operands.split(", ").skip(1).collect::<Vec<_>>().join(", ")),
+            b if b.starts_with("amo") => format!("{d} = {m}({});", i.operands.split(", ").skip(1).collect::<Vec<_>>().join(", ")),
+            _ => return None,
+        })
+    }
+
+    /// A RISC-V branch's condition from its own operands: `beq a0, s2` is `a0 == s2`, `bltu` is
+    /// unsigned, and a compare with `zero` is a compare with 0.
+    fn rv_condition(&mut self, i: &Insn) -> String {
+        let Some(c) = i.cond.as_ref() else { return "/* condition */ flags".into() };
+        let (a, b) = (i.ops.first().map(|o| self.op(o)).unwrap_or_default(), i.ops.get(1).map(|o| self.op(o)).unwrap_or_default());
+        let b = if b == "zero" { "0".to_string() } else { b };
+        match (c, c.op()) {
+            (Cond::RegZero(r), _) => format!("{r} == 0"),
+            (Cond::RegNonZero(r), _) => format!("{r} != 0"),
+            (c, Some(op)) => format!("{a} {op} {b}{}", if c.unsigned() { " /* unsigned */" } else { "" }),
+            (c, None) => format!("/* {c:?} */ {a}, {b}"),
+        }
+    }
+
     fn condition(&mut self, c: Option<&Cond>, src: Option<&Insn>) -> String {
         let Some(c) = c else { return "/* condition */ flags".into() };
         match c {
@@ -574,6 +666,18 @@ impl Lifter<'_> {
             }
             _ => format!("{a} {op} 0{unsigned}"),
         }
+    }
+}
+
+/// Whether a RISC-V instruction is frame bookkeeping in a prologue or epilogue: saving or restoring
+/// `ra` or a callee-saved register (`s0`..`s11`) on the stack, or setting the frame pointer from
+/// `sp` (`addi s0, sp, 0x30`).
+fn rv_frame_save(i: &Insn) -> bool {
+    let saved = |r: &str| r == "ra" || r.strip_prefix('s').is_some_and(|n| n.parse::<u8>().is_ok_and(|n| n <= 11));
+    match (i.kind, i.ops.first(), i.ops.get(1)) {
+        (Kind::Store | Kind::Load, Some(Op::Reg(r)), Some(Op::Mem(m))) => saved(r) && m.base.as_deref() == Some("sp"),
+        (Kind::Add, Some(Op::Reg(d)), Some(Op::Reg(s))) => d == "s0" && s == "sp",
+        _ => false,
     }
 }
 
