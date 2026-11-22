@@ -291,7 +291,7 @@ impl Lifter<'_> {
                     if self.calls.len() < 512 {
                         self.calls.insert(name.trim_start_matches("(*").trim_end_matches(')').to_string());
                     }
-                    let args = if self.mode == Mode::X32 || self.mode == Mode::X16 {
+                    let args = if matches!(self.mode, Mode::X32 | Mode::X16 | Mode::M68k) {
                         let a = pushes.iter().rev().cloned().collect();
                         pushes.clear();
                         a
@@ -362,7 +362,19 @@ impl Lifter<'_> {
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {
                     if let Flow::Cond { target } = i.flow {
                         // A RISC-V branch compares its own two registers; there are no flags.
-                        cond = Some(if self.mode.is_riscv() { self.rv_condition(i) } else { self.condition(i.cond.as_ref(), flag_src) });
+                        cond = Some(if self.mode.is_riscv() {
+                            self.rv_condition(i)
+                        } else if self.mode == Mode::M68k && i.mnemonic.starts_with("db") {
+                            // dbcc counts a register down and loops until it passes -1 (or until
+                            // its condition holds; dbf/dbra has none).
+                            let r = d.clone().unwrap_or_default();
+                            match i.mnemonic.as_str() {
+                                "dbf" | "dbra" => format!("--{r} != -1"),
+                                m => format!("!{} && --{r} != -1", m.trim_start_matches("db")),
+                            }
+                        } else {
+                            self.condition(i.cond.as_ref(), flag_src)
+                        });
                         taken = Some(target);
                     }
                     if matches!(i.flow, Flow::Stop) {
@@ -500,11 +512,16 @@ impl Lifter<'_> {
                     if i.sets_flags {
                         flag_src = Some(i);
                     }
-                    match self.rv_statement(i, d.as_deref(), s.as_deref(), t.as_deref()) {
-                        Some(st) => stmt = Some(st),
-                        None => {
-                            self.asm_fallbacks += 1;
-                            stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                    // A 68k A-line word is a Mac OS trap: a call by name.
+                    if self.mode == Mode::M68k && i.mnemonic.starts_with('_') {
+                        stmt = Some(format!("{}();", i.mnemonic));
+                    } else {
+                        match self.rv_statement(i, d.as_deref(), s.as_deref(), t.as_deref()) {
+                            Some(st) => stmt = Some(st),
+                            None => {
+                                self.asm_fallbacks += 1;
+                                stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                            }
                         }
                     }
                 }
@@ -553,6 +570,7 @@ impl Lifter<'_> {
             Mode::A64 => "x0".into(),
             Mode::A32 | Mode::T32 => "r0".into(),
             Mode::Rv32 | Mode::Rv64 => "a0".into(),
+            Mode::M68k => "d0".into(),
             _ => "rax".into(),
         }
     }
@@ -1151,6 +1169,8 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "r0"
     } else if mode.is_riscv() {
         "a0"
+    } else if mode == Mode::M68k {
+        "d0"
     } else {
         "rax"
     };

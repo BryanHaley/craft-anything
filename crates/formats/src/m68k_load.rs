@@ -87,8 +87,12 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     }
     // The jump table: after a 16-byte header, 8-byte entries; an unloaded entry is the routine's
     // offset in its segment, `move.w #segment,-(sp)` (3F3C) and `_LoadSeg` (A9F0).
+    // Code reaches a routine in another segment with `jsr d16(a5)`: the jump table sits at A5 +
+    // its offset (CODE 0's fourth long, 32 as a rule), and a call lands on an entry's second word.
+    let mut a5_calls: Vec<serde_json::Value> = Vec::new();
     if let Some(jt) = resources.iter().find(|r| r.kind == "CODE" && r.id == 0 && !mac_resources::is_compressed(fork, r)) {
         let d = mac_resources::data(fork, jt);
+        let jt_offset = i64::from(be32(d, 12).unwrap_or(32));
         let mut at = 16;
         let mut n = 0usize;
         while let (Some(off), Some(push), Some(seg), Some(trap)) = (be16(d, at), be16(d, at + 2), be16(d, at + 4), be16(d, at + 6)) {
@@ -98,6 +102,7 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
                 if b.sections.iter().any(|s| addr >= s.addr && addr < s.addr + s.size) {
                     b.symbols.push(symbol(format!("jt_{n}"), addr, true));
                     b.function_starts.push(addr);
+                    a5_calls.push(serde_json::json!([jt_offset + (n as i64) * 8 + 2, addr]));
                     if b.entry.is_none() {
                         b.entry = Some(addr);
                     }
@@ -113,6 +118,8 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     if b.entry.is_none() {
         b.entry = b.sections.first().map(|s| s.addr);
     }
+    // `[displacement from A5, routine]` for each jump-table entry, so `jsr d16(a5)` is a call.
+    b.details = serde_json::json!({ "a5_jump_table": a5_calls });
     b.info.insert("segment_addresses".into(), format!("CODE n is laid out at n x {MAC_SEGMENT_STRIDE:#x} (segments have no fixed address)"));
     if compressed > 0 {
         b.warnings.push(format!("{compressed} CODE segment(s) are compressed and not read as code (they start with A89F6572)"));

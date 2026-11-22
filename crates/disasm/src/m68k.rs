@@ -455,6 +455,13 @@ fn one(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
             }
             allow(dmode, rx, DATA_ALT)?;
             let dst = ea(w, dmode, rx, Some(sz), addr, None)?;
+            // A move to -(sp) pushes an argument (or saves a register) for what comes next.
+            if dmode == 4 && rx == 7 {
+                let mut b = Built::new(format!("move{}", sz.suffix()), Kind::Push).src(src).word("-(sp)");
+                b.writes.push("sp");
+                b.reads.push("sp");
+                return Some(b);
+            }
             if dmode == 7 && rx > 1 {
                 return None;
             }
@@ -1496,6 +1503,9 @@ fn trap_name(op: u16) -> Option<&'static str> {
         (false, 0xa029) => "HLock",
         (false, 0xa02a) => "HUnlock",
         (false, 0xa02e) => "BlockMove",
+        (false, 0xa025) => "GetHandleSize",
+        (false, 0xa046) => "GetTrapAddress",
+        (false, 0xa047) => "SetTrapAddress",
         (false, 0xa01e) => "NewPtr",
         (false, 0xa022) => "NewHandle",
         (true, 0xa850) => "InitCursor",
@@ -1515,6 +1525,7 @@ fn trap_name(op: u16) -> Option<&'static str> {
         (true, 0xa97b) => "InitDialogs",
         (true, 0xa9a0) => "GetResource",
         (true, 0xa9a3) => "ReleaseResource",
+        (true, 0xa992) => "DetachResource",
         (true, 0xa9b4) => "SystemTask",
         (true, 0xa9c8) => "SysBeep",
         (true, 0xa9cc) => "TEInit",

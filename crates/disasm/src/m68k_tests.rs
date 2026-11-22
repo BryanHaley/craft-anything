@@ -199,4 +199,51 @@ fn live_m68k_application() {
         let first = img.decode(s.addr, true).map(|i| i.text());
         println!("{} {:#x}: {first:?}", s.name, s.addr);
     }
+    let calls: usize = prog.functions.values().map(|f| f.calls.len()).sum();
+    let to_jt = prog.functions.values().flat_map(|f| f.calls.iter()).filter(|c| c.target.is_some_and(|t| img.bin.symbols.iter().any(|s| s.addr == t))).count();
+    println!("{calls} calls, {to_jt} of them to a jump-table routine");
+    if let Some(name) = std::env::var_os("CRAFT_ANYTHING_M68K_LIFT") {
+        let name = name.to_string_lossy();
+        let f = prog.function_by_name(&name).expect("the function");
+        let p = crate::pseudo::lift(&img, &prog, f, &|_| None);
+        println!("{}\n{}", p.signature, p.text);
+    }
+}
+
+/// A 68k function through the lifter and value flow: its frame is left out, a compare and branch
+/// read as a comparison, a dbra loop as its count, a trap as a named call, and the result
+/// returns in d0.
+#[test]
+fn m68k_lifts_to_readable_c_with_its_result_in_d0() {
+    // link a6,#0; move.l 8(a6),d0; cmpi.l #10,d0; ble.s +2; moveq #1,d0;
+    // moveq #3,d1; loop: dbra d1,loop; _SysBeep; unlk a6; rts
+    let words: [u16; 13] = [0x4e56, 0x0000, 0x202e, 0x0008, 0x0c80, 0x0000, 0x000a, 0x6f02, 0x7001, 0x7203, 0x51c9, 0xfffe, 0xa9c8];
+    let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    bytes.extend([0x4e, 0x5e, 0x4e, 0x75]);
+    let img = crate::Image::raw(bytes.into(), craft_anything_formats::Arch::M68k, 0x1000);
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    let f = prog.functions.get(&0x1000).expect("the function");
+    let text = crate::pseudo::lift(&img, &prog, f, &|_| None).text;
+    for want in ["if (d0 > 10)", "--d1 == -1", "_SysBeep();", "return d0;"] {
+        assert!(text.contains(want), "{want:?} in:\n{text}");
+    }
+    assert!(!text.contains("__asm") && !text.contains("flags"), "{text}");
+    let du = crate::dataflow::def_use(&img, &prog, f, 5000, 10000);
+    let ret = du.nodes.iter().find(|n| n.text.starts_with("rts")).expect("the return");
+    assert!(du.edges.iter().any(|e| e.to == ret.id && e.register == "d0"), "{du:?}");
+}
+
+/// A Mac application calls a routine in another segment with `jsr d16(a5)`: with the loader's
+/// jump table, that's a direct call to the routine.
+#[test]
+fn a_jump_table_call_through_a5_is_a_call_to_the_routine() {
+    let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::M68k, 0x10000, 4, 0);
+    bin.details = serde_json::json!({ "a5_jump_table": [[34, 0x20000]] });
+    let img = crate::Image::from_binary(vec![0x4e, 0xad, 0x00, 0x22].into(), bin); // jsr $22(a5)
+    assert_eq!(img.decode(0x10000, true).unwrap().flow, Flow::Call { target: 0x20000 });
+    // Another displacement is still a call through the register.
+    let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::M68k, 0x10000, 4, 0);
+    bin.details = serde_json::json!({ "a5_jump_table": [[42, 0x20000]] });
+    let img = crate::Image::from_binary(vec![0x4e, 0xad, 0x00, 0x22].into(), bin);
+    assert_eq!(img.decode(0x10000, true).unwrap().flow, Flow::IndirectCall { slot: None });
 }

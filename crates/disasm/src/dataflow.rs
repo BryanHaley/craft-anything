@@ -75,11 +75,14 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3", "r12"],
         Mode::Rv32 | Mode::Rv64 => &RV_CLOBBERED,
+        // 68k code passes arguments on the stack; d0-d2, a0 and a1 are scratch.
+        Mode::M68k => &["d0", "d1", "d2", "a0", "a1"],
         _ => &["rax", "rcx", "rdx", "eax", "ecx", "edx"],
     };
     let ret = match mode {
         Mode::A64 => "x0",
         Mode::A32 | Mode::T32 => "r0",
+        Mode::M68k => "d0",
         Mode::Rv32 | Mode::Rv64 => "a0",
         _ => "rax",
     };

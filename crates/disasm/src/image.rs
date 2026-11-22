@@ -12,6 +12,9 @@ pub struct Image {
     pub data: Arc<[u8]>,
     /// Decoding mode; `None` when the architecture isn't supported by the built-in decoder.
     pub mode: Option<Mode>,
+    /// A classic Mac application's jump table: a `jsr d16(a5)` displacement and the routine it
+    /// reaches (from the loader's `a5_jump_table`).
+    pub a5_calls: Arc<std::collections::BTreeMap<i64, u64>>,
 }
 
 pub fn mode_for(bin: &Binary) -> Option<Mode> {
@@ -43,7 +46,12 @@ impl Image {
 
     pub fn from_binary(data: Arc<[u8]>, bin: Binary) -> Image {
         let mode = mode_for(&bin);
-        Image { bin, data, mode }
+        let a5_calls = bin
+            .details
+            .get("a5_jump_table")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Default::default, |entries| entries.iter().filter_map(|e| Some((e.get(0)?.as_i64()?, e.get(1)?.as_u64()?))).collect());
+        Image { bin, data, mode, a5_calls: Arc::new(a5_calls) }
     }
 
     /// A DOS .COM program (16-bit, loaded at 0x100).
@@ -79,7 +87,22 @@ impl Image {
     pub fn decode(&self, va: u64, fmt: bool) -> Option<Insn> {
         let mode = self.mode?;
         let bytes = self.read(va, mode.max_insn_len())?;
-        decode(mode, bytes, va, fmt)
+        let mut i = decode(mode, bytes, va, fmt)?;
+        // A Mac application calls between segments through its jump table, `jsr d16(a5)`.
+        if !self.a5_calls.is_empty()
+            && matches!(i.flow, crate::decode::Flow::IndirectCall { .. } | crate::decode::Flow::IndirectJump { .. })
+            && let Some(crate::decode::Op::Mem(m)) = i.ops.iter().find(|o| matches!(o, crate::decode::Op::Mem(_)))
+            && m.base.as_deref() == Some("a5")
+            && m.index.is_none()
+            && let Some(&target) = self.a5_calls.get(&m.disp)
+        {
+            i.flow = if matches!(i.flow, crate::decode::Flow::IndirectCall { .. }) {
+                crate::decode::Flow::Call { target }
+            } else {
+                crate::decode::Flow::Jump { target }
+            };
+        }
+        Some(i)
     }
 
     pub fn pointer_size(&self) -> u64 {
