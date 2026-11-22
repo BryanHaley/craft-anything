@@ -34,11 +34,47 @@ pub const CLIPPY: &[Rule] = &[
     rule("clippy::wildcard_imports", "names are imported explicitly (standards 9)"),
     rule("clippy::unreadable_literal", "long numbers are grouped and named (standards 2)"),
     rule("clippy::undocumented_unsafe_blocks", "every unsafe block says why it's sound (standards 6)"),
-    rule("clippy::multiple_unsafe_ops_per_block", "unsafe blocks are kept small (standards 6)"),
+    rule("clippy::multiple_unsafe_ops_per_block", "unsafe blocks are kept small (standards 6); not in `#![no_std]` code (a kernel, firmware)"),
     rule("clippy::cast_ptr_alignment", "pointer casts keep their alignment (standards 6)"),
     rule("clippy::mem_forget", "resources are released, not forgotten (standards 3)"),
     rule("clippy::large_stack_arrays", "large arrays don't go on a fixed-size stack (standards 1)"),
 ];
+
+/// Rules that don't apply to a `#![no_std]` package (a kernel, firmware, a bootloader): there
+/// nearly every line touches raw memory, page tables or device registers, and one operation per
+/// `unsafe` block turned an xv6 kernel translated from C into about 1,000 blocks; a builder spent
+/// five hours on scripts to split them and the code wasn't safer for it. Every block still needs
+/// its `SAFETY:` comment (`undocumented_unsafe_blocks`), as Rust for Linux asks.
+pub const NOT_FOR_NO_STD: &[&str] = &["clippy::multiple_unsafe_ops_per_block"];
+
+/// Whether the Cargo package at `dir` is `#![no_std]`: its library or binary root says so.
+pub fn is_no_std(dir: &Path) -> bool {
+    ["src/main.rs", "src/lib.rs"].iter().any(|f| {
+        std::fs::read_to_string(dir.join(f))
+            .is_ok_and(|t| t.lines().take(200).map(str::trim).any(|l| l.starts_with("#![") && l.contains("no_std") && !l.starts_with("#![cfg_attr(test")))
+    })
+}
+
+/// The nearest Cargo package above `file`, up to `root`.
+fn package_of(file: &Path, root: &Path) -> Option<PathBuf> {
+    let mut d = file.parent();
+    while let Some(dir) = d {
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == root {
+            return None;
+        }
+        d = dir.parent();
+    }
+    None
+}
+
+/// Whether a finding of `rule` in the file `at` doesn't count: the rule is one of
+/// [`NOT_FOR_NO_STD`] and the file's package is `#![no_std]` (`cache` keeps each package's answer).
+fn exempt(rule: &str, at: &Path, root: &Path, cache: &mut std::collections::HashMap<PathBuf, bool>) -> bool {
+    NOT_FOR_NO_STD.contains(&rule) && package_of(at, root).is_some_and(|pkg| *cache.entry(pkg.clone()).or_insert_with(|| is_no_std(&pkg)))
+}
 
 /// rustc lints added to its defaults.
 pub const RUSTC: &[Rule] = &[
@@ -308,10 +344,14 @@ fn clippy(app: &Path, root: &Path, roots: &[PathBuf], run: &Run, report: &mut Re
         return;
     }
     report.ran.push(format!("Clippy in {place}"));
+    let mut no_std: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     let found = found
         .into_iter()
         .filter_map(|f| {
             let at = normal(&root.join(&f.file));
+            if exempt(&f.rule, &at, root, &mut no_std) {
+                return None;
+            }
             // A file another project owns (a module the host includes with #[path]) is linted
             // there, as that project uses it: here it would be all dead code.
             let elsewhere = !at.starts_with(root) && roots.iter().any(|o| o != root && at.starts_with(o));
@@ -606,6 +646,52 @@ src/a.c:1:10: fatal error: 'riscv.h' file not found
         });
         assert_eq!(cargo.len(), 3, "build output skipped");
         assert_eq!(cargo_roots(cargo), [d.path().join("host"), w]);
+    }
+
+    /// A kernel's one-op-per-block findings don't count; the same rule in an ordinary program, and
+    /// the SAFETY-comment rule everywhere, still do. `no_std` only under test doesn't count.
+    #[test]
+    fn one_unsafe_op_per_block_is_not_asked_of_no_std_code() {
+        let d = tempfile::tempdir().unwrap();
+        let pkg = |name: &str, root: &str, file: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::create_dir_all(p.join("src")).unwrap();
+            std::fs::write(p.join("Cargo.toml"), "[package]\n").unwrap();
+            std::fs::write(p.join("src").join(root), text).unwrap();
+            p.join("src").join(file)
+        };
+        let kernel = pkg("kernel", "main.rs", "trap.rs", "//! The kernel.\n#![no_std]\n#![no_main]\n");
+        let lib = pkg("shared", "lib.rs", "lib.rs", "#![cfg_attr(not(test), no_std)]\n");
+        let host = pkg("host", "main.rs", "main.rs", "fn main() {}\n");
+        let test_only = pkg("odd", "lib.rs", "lib.rs", "#![cfg_attr(test, no_std)]\n");
+        let mut cache = std::collections::HashMap::new();
+        let ops = "clippy::multiple_unsafe_ops_per_block";
+        assert!(exempt(ops, &kernel, d.path(), &mut cache), "a kernel");
+        assert!(exempt(ops, &lib, d.path(), &mut cache), "a no_std library");
+        assert!(!exempt(ops, &host, d.path(), &mut cache), "an ordinary program");
+        assert!(!exempt(ops, &test_only, d.path(), &mut cache), "no_std only under test");
+        assert!(!exempt("clippy::undocumented_unsafe_blocks", &kernel, d.path(), &mut cache), "SAFETY comments are still asked for");
+    }
+
+    /// The real rules on a real app: set CRAFT_ANYTHING_LINT_APP to its folder.
+    #[test]
+    #[ignore = "set CRAFT_ANYTHING_LINT_APP"]
+    fn live_lint_an_app() {
+        let app = PathBuf::from(std::env::var("CRAFT_ANYTHING_LINT_APP").expect("an app folder"));
+        let conf = tempfile::tempdir().unwrap();
+        let run = Run {
+            conf_dir: conf.path().to_path_buf(),
+            timeout: Duration::from_secs(1800),
+            cancel: std::sync::Arc::new(|| false),
+            clang_tidy: false,
+            compiler: None,
+        };
+        let r = lint(&app, &run);
+        let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for f in &r.findings {
+            *by.entry(f.rule.clone()).or_default() += 1;
+        }
+        println!("{} findings; ran {:?}; unlinted {:?}\n{by:#?}", r.total, r.ran, r.unlinted);
     }
 
     #[test]

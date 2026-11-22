@@ -85,7 +85,8 @@ Read each function as a reviewer would, looking for:
 
 - **Keep `unsafe` small.** Wrap each unsafe operation in a small safe function whose callers can't
   misuse it, and write above each `unsafe` block a `// SAFETY:` comment that states what makes it
-  sound.
+  sound. In `#![no_std]` code (a kernel, firmware), where nearly every line touches raw memory, a
+  block may hold several operations, as long as its `SAFETY:` comment covers each of them.
 - **Read and write device registers with volatile accesses,** never ordinary loads and stores.
 - **Avoid `static mut`.** Put shared state behind a lock or an atomic, and never hold two `&mut`
   to the same data.
