@@ -69,6 +69,10 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
         },
         Format::DosMz | Format::DosCom => "DOS",
         Format::Coff => "Windows (object file)",
+        Format::MacResources => "classic Mac OS (68k)",
+        Format::AmigaHunk => "AmigaOS",
+        Format::AtariPrg => "Atari TOS",
+        Format::MegaDriveRom => "Sega Mega Drive / Genesis (no operating system)",
         Format::Raw => "no operating system (raw code)",
     };
     let what = match bin.kind {

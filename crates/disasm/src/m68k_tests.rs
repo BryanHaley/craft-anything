@@ -175,3 +175,27 @@ fn every_class_decodes_as_gnu_objdump_lists_it() {
     }
     assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
 }
+
+/// A Mac application through the whole engine: CRAFT_ANYTHING_M68K_FORK names its resource fork.
+/// Prints the format, the functions found and the first instruction at each jump-table entry.
+#[test]
+#[ignore = "set CRAFT_ANYTHING_M68K_FORK"]
+fn live_m68k_application() {
+    let data: std::sync::Arc<[u8]> = std::fs::read(std::env::var("CRAFT_ANYTHING_M68K_FORK").expect("fork")).unwrap().into();
+    let img = crate::Image::parse(data).unwrap();
+    println!(
+        "{:?} {:?} entry {:?}, {} sections, {} symbols; {:?}",
+        img.bin.format,
+        img.bin.arch,
+        img.bin.entry,
+        img.bin.sections.len(),
+        img.bin.symbols.len(),
+        img.bin.warnings
+    );
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    println!("{} functions", prog.functions.len());
+    for s in img.bin.symbols.iter().take(12) {
+        let first = img.decode(s.addr, true).map(|i| i.text());
+        println!("{} {:#x}: {first:?}", s.name, s.addr);
+    }
+}

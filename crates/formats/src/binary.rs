@@ -25,6 +25,11 @@ pub enum Format {
     Coff,
     DosMz,
     DosCom,
+    /// A classic Mac OS application's resource fork (its CODE segments).
+    MacResources,
+    AmigaHunk,
+    AtariPrg,
+    MegaDriveRom,
     Raw,
 }
 
@@ -37,6 +42,10 @@ impl Format {
             Format::Coff => "COFF object file",
             Format::DosMz => "DOS MZ executable",
             Format::DosCom => "DOS .COM program",
+            Format::MacResources => "classic Mac OS application (resource fork)",
+            Format::AmigaHunk => "Amiga program (hunk format)",
+            Format::AtariPrg => "Atari ST program (GEMDOS)",
+            Format::MegaDriveRom => "Sega Mega Drive / Genesis ROM",
             Format::Raw => "raw machine code",
         }
     }
@@ -289,7 +298,7 @@ impl Binary {
     pub fn raw(arch: Arch, base: u64, len: u64, file_offset: u64) -> Binary {
         let bits = match arch {
             Arch::X86_16 => 16,
-            Arch::X86 | Arch::Arm => 32,
+            Arch::X86 | Arch::Arm | Arch::RiscV32 | Arch::M68k => 32,
             _ => 64,
         };
         Binary {
@@ -297,7 +306,7 @@ impl Binary {
             arch,
             arch_name: arch.name().into(),
             bits,
-            little_endian: true,
+            little_endian: !arch.big_endian(),
             kind: "executable",
             entry: Some(base),
             image_base: base,
@@ -477,7 +486,20 @@ pub fn parse_binary(data: &[u8]) -> Result<Binary, FormatError> {
     if data.starts_with(b"MZ") && !crate::pe::has_pe_header(data) {
         return crate::dos::mz_binary(data);
     }
-    parse_object(data, 0)
+    // 68000-family containers, which `object` doesn't read.
+    if data.starts_with(&[0, 0, 3, 0xf3]) {
+        return crate::m68k_load::amiga_hunk(data);
+    }
+    if data.starts_with(&[0x60, 0x1a]) {
+        return crate::m68k_load::atari_prg(data);
+    }
+    if crate::m68k_load::is_mega_drive(data) {
+        return crate::m68k_load::mega_drive(data);
+    }
+    match parse_object(data, 0) {
+        Err(e) if crate::m68k_load::is_mac_application(data) => crate::m68k_load::mac_application(data).map_err(|_| e),
+        other => other,
+    }
 }
 
 fn sec_kind(k: object::SectionKind, exec: bool) -> &'static str {
