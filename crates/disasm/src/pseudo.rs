@@ -524,6 +524,7 @@ impl Lifter<'_> {
         match self.mode {
             Mode::A64 => "x0".into(),
             Mode::A32 | Mode::T32 => "r0".into(),
+            Mode::Rv32 | Mode::Rv64 => "a0".into(),
             _ => "rax".into(),
         }
     }
@@ -1015,6 +1016,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
+        Mode::Rv32 | Mode::Rv64 => &crate::dataflow::RV_ARGS,
         _ => &[],
     };
     let mut limitations: Vec<(String, String)> = vec![
@@ -1026,11 +1028,11 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     let mut per_block: Vec<Vec<Insn>> = Vec::new();
     for b in &f.blocks {
         let mut v = Vec::new();
-        let mut consts = ArmConsts::default();
+        let mut consts = ArmConsts::for_mode(mode);
         let mut a = b.start;
         while a < b.end && v.len() < 20_000 {
             let Some(mut i) = img.decode(a, true) else { break };
-            if mode == Mode::A64 {
+            if mode.builds_addresses() {
                 consts.apply(&mut i);
             }
             a = i.end();
@@ -1043,6 +1045,8 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "x0"
     } else if matches!(mode, Mode::A32 | Mode::T32) {
         "r0"
+    } else if mode.is_riscv() {
+        "a0"
     } else {
         "rax"
     };

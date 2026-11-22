@@ -168,7 +168,7 @@ pub struct OpenParams {
     /// Force a format: `raw-binary` or `dos-com`.
     #[serde(default)]
     pub format: Option<String>,
-    /// Required with raw-binary: x86, x86_64, arm, arm64.
+    /// Required with raw-binary: x86, x86_64, arm, arm64, riscv32, riscv64.
     #[serde(default)]
     pub architecture: Option<String>,
     /// Required with raw-binary: load/entry address (0x-hex).
@@ -195,7 +195,7 @@ fn core_target_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         None => {}
         Some("raw-binary") => {
             let architecture = p.architecture.ok_or_else(|| ToolError::invalid("raw-binary needs architecture"))?;
-            if !["x86", "x86_64", "arm", "arm64"].contains(&architecture.as_str()) {
+            if !["x86", "x86_64", "arm", "arm64", "riscv32", "riscv64"].contains(&architecture.as_str()) {
                 return Err(ToolError::invalid(format!("unsupported architecture {architecture}")));
             }
             let entry = p.entry_point.as_deref().ok_or_else(|| ToolError::invalid("raw-binary needs entry_point"))?;
@@ -656,6 +656,21 @@ mod tests {
         assert!(insn["result"].to_string().contains("ret"), "{insn}");
         assert_eq!(open("arm64", "0x8000")["result"]["raw"]["entry_point"], 0x8000, "the same settings reuse the target");
         assert_eq!(call("core_session_show", json!({}))["result"]["targets"].as_array().map(Vec::len), Some(1), "still one target");
+    }
+
+    /// Raw RISC-V code opens and decodes: a firmware blob or a kernel image without its ELF.
+    #[test]
+    fn raw_riscv_code_opens_and_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("boot.bin");
+        // auipc sp, 0x8 ; addi sp, sp, -0x770 ; c.jr ra
+        std::fs::write(&f, [0x17, 0x81, 0x00, 0x00, 0x13, 0x01, 0x01, 0x89, 0x82, 0x80]).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |id: &str, p: serde_json::Value| e.call(id, p, CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let open = call("core_target_open", json!({"path": f, "format": "raw-binary", "architecture": "riscv64", "entry_point": "0x80000000"}));
+        assert_eq!(open["result"]["raw"]["architecture"], "riscv64", "{open}");
+        let insn = call("native_instruction_show", json!({"address": "0x80000004"}));
+        assert!(insn["result"].to_string().contains("addi") && insn["result"].to_string().contains("-0x770"), "{insn}");
     }
 
     #[test]

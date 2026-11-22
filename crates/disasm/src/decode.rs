@@ -17,6 +17,10 @@ pub enum Mode {
     /// Thumb-2.
     T32,
     A64,
+    /// RISC-V RV32 (with the compressed instructions).
+    Rv32,
+    /// RISC-V RV64 (with the compressed instructions).
+    Rv64,
 }
 
 impl Mode {
@@ -28,6 +32,8 @@ impl Mode {
             Mode::A32 => "arm",
             Mode::T32 => "thumb",
             Mode::A64 => "arm64",
+            Mode::Rv32 => "riscv32",
+            Mode::Rv64 => "riscv64",
         }
     }
 
@@ -35,11 +41,21 @@ impl Mode {
         matches!(self, Mode::X16 | Mode::X32 | Mode::X64)
     }
 
+    pub fn is_riscv(self) -> bool {
+        matches!(self, Mode::Rv32 | Mode::Rv64)
+    }
+
+    /// Whether addresses are built in registers over several instructions (AArch64's
+    /// `adrp`/`add`, RISC-V's `auipc`/`addi`), so [`ArmConsts`] follows them.
+    pub fn builds_addresses(self) -> bool {
+        matches!(self, Mode::A64 | Mode::Rv32 | Mode::Rv64)
+    }
+
     /// Instruction alignment for prologue scans and pointer checks.
     pub fn align(self) -> u64 {
         match self {
             Mode::A64 | Mode::A32 => 4,
-            Mode::T32 => 2,
+            Mode::T32 | Mode::Rv32 | Mode::Rv64 => 2,
             _ => 1,
         }
     }
@@ -260,6 +276,8 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Mode::X64 => decode_x86(64, bytes, addr, fmt),
         Mode::A64 => decode_a64(bytes, addr, fmt),
         Mode::A32 | Mode::T32 => decode_a32(mode, bytes, addr, fmt),
+        Mode::Rv32 => crate::riscv::decode(32, bytes, addr, fmt),
+        Mode::Rv64 => crate::riscv::decode(64, bytes, addr, fmt),
     }
 }
 
@@ -1030,33 +1048,48 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
 // ---------------------------------------------------------------------------------------------
 // AArch64 constant tracking (adrp/add/ldr pairs), used by the analysis and the lifter.
 
-/// Tracks registers holding known addresses within a straight-line run of AArch64 code, so
-/// `adrp x0, page; add x0, x0, #off` resolves to an address and `ldr x16, [x16, #off]; br x16`
-/// resolves to the pointer slot it jumps through.
+/// Tracks registers holding known addresses within a straight-line run of AArch64 or RISC-V code,
+/// so `adrp x0, page; add x0, x0, #off` (or `auipc a0, hi; addi a0, a0, lo`) resolves to an
+/// address, `ldr x16, [x16, #off]; br x16` to the pointer slot it jumps through, and RISC-V's
+/// `auipc ra, hi; jalr ra, lo(ra)` to the function it calls.
 #[derive(Debug, Clone, Default)]
 pub struct ArmConsts {
     vals: [Option<u64>; 32],
     /// Registers loaded from a known memory slot (value unknown, slot known).
     slots: [Option<u64>; 32],
+    /// RISC-V register names and calling convention, rather than AArch64's.
+    riscv: bool,
 }
 
-fn xnum(r: &str) -> Option<usize> {
+fn arm_num(r: &str) -> Option<usize> {
     let n = r.strip_prefix('x').or_else(|| r.strip_prefix('w'))?;
     let v: usize = n.parse().ok()?;
     (v < 31).then_some(v)
 }
 
+/// A register's index for the tracker; RISC-V's `zero` is never one (it always reads 0).
+fn reg_index(riscv: bool, r: &str) -> Option<usize> {
+    if riscv { crate::riscv::reg_number(r).filter(|n| *n != 0) } else { arm_num(r) }
+}
+
 impl ArmConsts {
+    /// A tracker for `mode`'s registers (AArch64's unless it's RISC-V).
+    pub fn for_mode(mode: Mode) -> ArmConsts {
+        ArmConsts { riscv: mode.is_riscv(), ..ArmConsts::default() }
+    }
+
     pub fn reset(&mut self) {
-        *self = ArmConsts::default();
+        *self = ArmConsts { riscv: self.riscv, ..ArmConsts::default() };
     }
 
     pub fn value(&self, reg: &str) -> Option<u64> {
-        self.vals.get(xnum(reg)?).copied().flatten()
+        self.vals.get(reg_index(self.riscv, reg)?).copied().flatten()
     }
 
     /// Update state with `insn`, adding resolved references and slots to it.
     pub fn apply(&mut self, insn: &mut Insn) {
+        let riscv = self.riscv;
+        let xnum = move |r: &str| reg_index(riscv, r);
         let dst = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
         match insn.kind {
             Kind::Adrp | Kind::Adr => {
@@ -1110,6 +1143,20 @@ impl ArmConsts {
             _ => {}
         }
         match insn.flow {
+            // RISC-V jumps through `disp(base)`: a known base is a direct call or jump
+            // (`auipc ra, hi; jalr ra, lo(ra)`), one loaded from a slot goes through it.
+            Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None } if riscv => {
+                let mem = insn.ops.iter().find_map(|o| if let Op::Mem(m) = o { Some((m.base.as_deref().and_then(xnum), m.disp)) } else { None });
+                if let Some((Some(b), disp)) = mem {
+                    let call = matches!(insn.flow, Flow::IndirectCall { .. });
+                    if let Some(base) = self.vals.get(b).copied().flatten() {
+                        let target = base.wrapping_add(disp as u64);
+                        insn.flow = if call { Flow::Call { target } } else { Flow::Jump { target } };
+                    } else if let Some(s) = self.slots.get(b).copied().flatten().filter(|_| disp == 0) {
+                        insn.flow = if call { Flow::IndirectCall { slot: Some(s) } } else { Flow::IndirectJump { slot: Some(s) } };
+                    }
+                }
+            }
             Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None } => {
                 let r = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
                 if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
@@ -1123,6 +1170,17 @@ impl ArmConsts {
         }
         if matches!(insn.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
             // Calls clobber the argument and temporary registers.
+            if riscv {
+                for i in crate::riscv::CALLER_SAVED {
+                    if let Some(v) = self.vals.get_mut(i) {
+                        *v = None;
+                    }
+                    if let Some(v) = self.slots.get_mut(i) {
+                        *v = None;
+                    }
+                }
+                return;
+            }
             for i in 0..19 {
                 if let Some(v) = self.vals.get_mut(i) {
                     *v = None;

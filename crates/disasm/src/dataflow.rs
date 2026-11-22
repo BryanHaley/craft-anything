@@ -53,6 +53,11 @@ fn ignored(r: &str) -> bool {
     matches!(r, "rsp" | "esp" | "sp" | "rip" | "rflags" | "eflags" | "flags" | "x30" | "x29" | "rbp")
 }
 
+/// RISC-V's argument registers, in order (the standard calling convention).
+pub const RV_ARGS: [&str; 8] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
+/// What a RISC-V call may change: the return address, temporaries and arguments.
+pub const RV_CLOBBERED: [&str; 16] = ["ra", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
+
 /// Build the def-use graph of `f`.
 pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_edges: usize) -> DefUse {
     let mode = prog.mode;
@@ -61,6 +66,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
+        Mode::Rv32 | Mode::Rv64 => &RV_ARGS,
         _ => &[],
     };
     let clobbered: &[&str] = match mode {
@@ -68,11 +74,13 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::X64 => &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3", "r12"],
+        Mode::Rv32 | Mode::Rv64 => &RV_CLOBBERED,
         _ => &["rax", "rcx", "rdx", "eax", "ecx", "edx"],
     };
     let ret = match mode {
         Mode::A64 => "x0",
         Mode::A32 | Mode::T32 => "r0",
+        Mode::Rv32 | Mode::Rv64 => "a0",
         _ => "rax",
     };
     let mut out = DefUse::default();
@@ -80,11 +88,11 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     for b in &f.blocks {
         let mut v = Vec::new();
-        let mut consts = ArmConsts::default();
+        let mut consts = ArmConsts::for_mode(mode);
         let mut a = b.start;
         while a < b.end && v.len() < 20_000 {
             let Some(mut i) = img.decode(a, true) else { break };
-            if mode == Mode::A64 {
+            if mode.builds_addresses() {
                 consts.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.

@@ -1,0 +1,172 @@
+       0:      	lui	a0, 0x80000
+       4:      	lui	t6, 0xfffff
+       8:      	auipc	a1, 0x12
+       c:      	auipc	ra, 0x0
+      10:      	jal	ra, 0x0 <start>
+      14:      	jal	zero, 0x0 <start>
+      18:      	jalr	zero, 0x0(ra)
+      1c:      	jalr	ra, 0x10(a5)
+      20:      	jalr	zero, -0x8(t0)
+      24:      	beq	a0, a1, 0x0 <start>
+      28:      	bne	a0, zero, 0x0 <start>
+      2c:      	blt	a2, a3, 0x0 <start>
+      30:      	bge	a4, a5, 0x0 <start>
+      34:      	bltu	a6, a7, 0x0 <start>
+      38:      	bgeu	s2, s3, 0x0 <start>
+      3c:      	lb	a0, -0x1(sp)
+      40:      	lh	a0, 0x2(sp)
+      44:      	lw	a0, 0x4(s0)
+      48:      	ld	ra, 0x7f8(sp)
+      4c:      	lbu	t0, 0x0(t1)
+      50:      	lhu	t2, -0x800(t3)
+      54:      	lwu	t4, 0xc(t5)
+      58:      	sb	a0, 0x0(sp)
+      5c:      	sh	a1, -0x2(sp)
+      60:      	sw	a2, 0x4(gp)
+      64:      	sd	s11, 0x8(tp)
+      68:      	addi	a0, zero, 0x1
+      6c:      	addi	a0, a1, 0x0
+      70:      	addi	sp, sp, -0x800
+      74:      	slti	a0, a1, -0x5
+      78:      	sltiu	a0, a1, 0x7
+      7c:      	xori	a0, a1, -0x1
+      80:      	ori	a0, a1, 0xff
+      84:      	andi	a0, a1, 0xf
+      88:      	slli	a0, a1, 0x3f
+      8c:      	srli	a0, a1, 0x1
+      90:      	srai	a0, a1, 0x20
+      94:      	addiw	a0, a1, -0x1
+      98:      	slliw	a0, a1, 0x1f
+      9c:      	srliw	a0, a1, 0x3
+      a0:      	sraiw	a0, a1, 0x4
+      a4:      	add	a0, a1, a2
+      a8:      	sub	a0, zero, a2
+      ac:      	sll	a0, a1, a2
+      b0:      	slt	a0, a1, a2
+      b4:      	sltu	a0, a1, a2
+      b8:      	xor	a0, a1, a2
+      bc:      	srl	a0, a1, a2
+      c0:      	sra	a0, a1, a2
+      c4:      	or	a0, a1, a2
+      c8:      	and	a0, a1, a2
+      cc:      	addw	a0, a1, a2
+      d0:      	subw	a0, a1, a2
+      d4:      	sllw	a0, a1, a2
+      d8:      	srlw	a0, a1, a2
+      dc:      	sraw	a0, a1, a2
+      e0:      	mul	a0, a1, a2
+      e4:      	mulh	a0, a1, a2
+      e8:      	mulhsu	a0, a1, a2
+      ec:      	mulhu	a0, a1, a2
+      f0:      	div	a0, a1, a2
+      f4:      	divu	a0, a1, a2
+      f8:      	rem	a0, a1, a2
+      fc:      	remu	a0, a1, a2
+     100:      	mulw	a0, a1, a2
+     104:      	divw	a0, a1, a2
+     108:      	divuw	a0, a1, a2
+     10c:      	remw	a0, a1, a2
+     110:      	remuw	a0, a1, a2
+     114:      	fence	rw, rw
+     118:      	fence	iorw, ow
+     11c:      	fence.tso
+     120:      	fence.i
+     124:      	ecall
+     128:      	ebreak
+     12c:      	sret
+     130:      	mret
+     134:      	wfi
+     138:      	sfence.vma	zero, zero
+     13c:      	sfence.vma	a0, a1
+     140:      	csrrw	zero, satp, a0
+     144:      	csrrs	a0, sstatus, zero
+     148:      	csrrc	zero, sie, a1
+     14c:      	csrrs	a0, mhartid, zero
+     150:      	csrrwi	zero, stvec, 0x5
+     154:      	csrrsi	a0, sip, 0x2
+     158:      	csrrci	zero, mstatus, 0x8
+     15c:      	csrrs	a0, 0x7c0, zero
+     160:      	lr.w	a0, (a1)
+     164:      	sc.w	a0, a2, (a1)
+     168:      	lr.d.aq	a0, (a1)
+     16c:      	sc.d.rl	a0, a2, (a1)
+     170:      	amoswap.w.aqrl	a0, a2, (a1)
+     174:      	amoadd.d	a0, a2, (a1)
+     178:      	amoxor.w	a0, a2, (a1)
+     17c:      	amoand.d	a0, a2, (a1)
+     180:      	amoor.w	a0, a2, (a1)
+     184:      	amomin.d	a0, a2, (a1)
+     188:      	amomax.w	a0, a2, (a1)
+     18c:      	amominu.d	a0, a2, (a1)
+     190:      	amomaxu.w	a0, a2, (a1)
+     194:      	flw	fa0, 0x4(sp)
+     198:      	fld	fs0, -0x8(s0)
+     19c:      	fsw	fa1, 0x0(a0)
+     1a0:      	fsd	ft0, 0x10(sp)
+     1a4:      	fadd.s	fa0, fa1, fa2, dyn
+     1a8:      	fsub.d	fa0, fa1, fa2, rtz
+     1ac:      	fmul.s	ft0, ft1, ft2, dyn
+     1b0:      	fdiv.d	fs1, fs2, fs3, dyn
+     1b4:      	fsqrt.d	fa0, fa1, dyn
+     1b8:      	fsgnj.s	fa0, fa1, fa2
+     1bc:      	fsgnjn.d	fa0, fa1, fa2
+     1c0:      	fsgnjx.s	fa0, fa1, fa1
+     1c4:      	fmin.d	fa0, fa1, fa2
+     1c8:      	fmax.s	fa0, fa1, fa2
+     1cc:      	fcvt.s.d	fa0, fa1, dyn
+     1d0:      	fcvt.d.s	fa0, fa1
+     1d4:      	feq.d	a0, fa1, fa2
+     1d8:      	flt.s	a0, fa1, fa2
+     1dc:      	fle.d	a0, fa1, fa2
+     1e0:      	fcvt.w.d	a0, fa0, rtz
+     1e4:      	fcvt.lu.s	a0, fa0, dyn
+     1e8:      	fcvt.d.w	fa0, a0
+     1ec:      	fcvt.s.lu	fa0, a1, dyn
+     1f0:      	fmv.x.w	a0, fa0
+     1f4:      	fmv.x.d	a0, fa0
+     1f8:      	fmv.w.x	fa0, a0
+     1fc:      	fmv.d.x	fa0, a0
+     200:      	fclass.d	a0, fa0
+     204:      	fmadd.s	fa0, fa1, fa2, fa3, dyn
+     208:      	fmsub.d	fa0, fa1, fa2, fa3, dyn
+     20c:      	fnmsub.s	fa0, fa1, fa2, fa3, dyn
+     210:      	fnmadd.d	fa0, fa1, fa2, fa3, dyn
+     214:      	c.addi4spn	a0, sp, 0x10
+     216:      	c.fld	fa0, 0x8(a1)
+     218:      	c.lw	a2, 0x4(a3)
+     21a:      	c.ld	a4, 0xf8(a5)
+     21c:      	c.fsd	fs1, 0x0(s0)
+     21e:      	c.sw	s1, 0x7c(a0)
+     220:      	c.sd	a1, 0x10(a2)
+     222:      	c.nop
+     224:      	c.addi	a0, -0x1
+     226:      	c.addiw	a1, 0x1f
+     228:      	c.li	a2, -0x20
+     22a:      	c.addi16sp	sp, -0x200
+     22c:      	c.lui	a3, 0x1
+     22e:      	c.lui	a4, 0xfffe0
+     230:      	c.srli	a5, 0x3f
+     232:      	c.srai	s0, 0x1
+     234:      	c.andi	s1, -0x10
+     236:      	c.sub	a0, a1
+     238:      	c.xor	a2, a3
+     23a:      	c.or	a4, a5
+     23c:      	c.and	s0, s1
+     23e:      	c.subw	a0, a1
+     240:      	c.addw	a2, a3
+     242:      	c.j	0x214 <cstart>
+     244:      	c.beqz	a0, 0x214 <cstart>
+     246:      	c.bnez	s1, 0x214 <cstart>
+     248:      	c.slli	ra, 0x3
+     24a:      	c.fldsp	fa0, 0x1f8(sp)
+     24c:      	c.lwsp	ra, 0xfc(sp)
+     24e:      	c.ldsp	ra, 0x8(sp)
+     250:      	c.jr	ra
+     252:      	c.jr	a5
+     254:      	c.mv	a0, a1
+     256:      	c.ebreak
+     258:      	c.jalr	t0
+     25a:      	c.add	a0, a1
+     25c:      	c.fsdsp	fs0, 0x8(sp)
+     25e:      	c.swsp	ra, 0x4(sp)
+     260:      	c.sdsp	s0, 0x0(sp)

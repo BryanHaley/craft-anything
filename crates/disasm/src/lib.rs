@@ -14,6 +14,7 @@ pub mod decode;
 pub mod image;
 pub mod program;
 pub mod pseudo;
+pub mod riscv;
 /// eBPF / Solana sBPF decoding and static analysis (clean room, self-contained).
 pub mod sbpf;
 

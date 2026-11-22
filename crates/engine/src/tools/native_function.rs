@@ -907,10 +907,10 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let t = ctx.session.active()?;
     let f = st.prog.function_containing(a);
     let (result, summary, conf) = if st.img.is_exec(a) {
-        // Decode with the AArch64 constant tracker primed from the block start.
+        // Decode with the address tracker (AArch64, RISC-V) primed from the block start.
         let insn = match f.and_then(|f| f.block_at(a)) {
-            Some(b) if st.prog.mode == craft_anything_disasm::Mode::A64 => {
-                let mut consts = craft_anything_disasm::ArmConsts::default();
+            Some(b) if st.prog.mode.builds_addresses() => {
+                let mut consts = craft_anything_disasm::ArmConsts::for_mode(st.prog.mode);
                 let mut cur = b.start;
                 let mut found = None;
                 while cur <= a {
@@ -1104,24 +1104,24 @@ mod tests {
     use craft_anything_testkit as tk;
     use serde_json::json;
 
-    /// Code the built-in decoder can't read (RISC-V: here the fixture with its machine set to 243)
+    /// Code the built-in decoder can't read (here the fixture with a machine number no architecture uses)
     /// is listed from its symbols; disassembling it is refused, and the batch decompiler says per
     /// function why it couldn't, never four empty bodies (the xv6 run took those for Ghidra gone).
     #[test]
     fn undecoded_code_is_listed_from_symbols_and_never_read_as_empty() {
         let (mut elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
-        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&0x7fffu16.to_le_bytes());
         let e = engine_with("kernel", &elf);
         let listed = call(&e, "native_functions_list", json!({}));
         let names: Vec<String> = listed["result"]["functions"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str().map(String::from)).collect();
         assert!(names.contains(&"helper".to_string()) && names.contains(&"main".to_string()), "{names:?}");
         let err = call_err(&e, "native_function_disassemble", json!({"function": "helper"}));
-        assert!(err.message.contains("doesn't read riscv64"), "{}", err.message);
+        assert!(err.message.contains("doesn't read"), "{}", err.message);
         // Clean room has no deep engine: each function fails and says why.
         let r = call(&e, "native_functions_decompile", json!({"addresses": ["helper", "main"]}));
         assert_eq!(r["result"]["succeeded"], 0, "{r}");
         let item = &r["result"]["items"][0];
-        assert!(item["ok"] == false && item["error"].as_str().unwrap().contains("doesn't read riscv64"), "{item}");
+        assert!(item["ok"] == false && item["error"].as_str().unwrap().contains("doesn't read"), "{item}");
     }
 
     /// The xv6 build asked for `fork` in a kernel that names it `kfork`, twice: a miss names the

@@ -240,7 +240,7 @@ fn print_function(img: &Image, prog: &Program, f: &Function) -> Print {
         if !can_mask {
             continue;
         }
-        let mut consts = ArmConsts::default();
+        let mut consts = ArmConsts::for_mode(prog.mode);
         let mut a = b.start;
         while a < b.end {
             let Some(mut insn) = img.decode(a, false) else {
@@ -251,7 +251,7 @@ fn print_function(img: &Image, prog: &Program, f: &Function) -> Print {
                 whole = false;
                 break;
             }
-            if prog.mode == Mode::A64 {
+            if prog.mode.builds_addresses() {
                 consts.apply(&mut insn);
             }
             let Some(ib) = img.read(a, usize::from(insn.len)) else {

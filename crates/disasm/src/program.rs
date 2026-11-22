@@ -710,11 +710,11 @@ impl Program {
             return out;
         }
         for b in &f.blocks {
-            let mut consts = ArmConsts::default();
+            let mut consts = ArmConsts::for_mode(self.mode);
             let mut a = b.start;
             while a < b.end && out.len() < 200_000 {
                 let Some(mut i) = img.decode(a, fmt) else { break };
-                if self.mode == Mode::A64 {
+                if self.mode.builds_addresses() {
                     consts.apply(&mut i);
                 }
                 a = i.end();
@@ -837,7 +837,7 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
     for s in img.bin.sections.iter().filter(|s| s.exec && (s.name.starts_with(".plt") || s.name == "__stubs" || s.name == "__auth_stubs")) {
         let mut a = s.addr;
         let end = s.addr.saturating_add(s.size.min(4 << 20));
-        let mut consts = ArmConsts::default();
+        let mut consts = ArmConsts::for_mode(mode);
         let mut stub_start = a;
         while a < end {
             let Some(mut i) = img.decode(a, false) else {
@@ -847,7 +847,7 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
                 stub_start = a;
                 continue;
             };
-            if mode == Mode::A64 {
+            if mode.builds_addresses() {
                 consts.apply(&mut i);
             }
             if let Flow::IndirectJump { slot: Some(slot) } = i.flow {
@@ -883,7 +883,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     };
     sc.leaders.insert(entry);
     let mut work = vec![entry];
-    let mut consts = ArmConsts::default();
+    let mut consts = ArmConsts::for_mode(ctx.mode);
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let first = first_real(img, entry);
     while let Some(start) = work.pop() {
@@ -907,7 +907,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 break;
             }
             let Some(mut ins) = img.decode(a, false) else { break };
-            if ctx.mode == Mode::A64 {
+            if ctx.mode.builds_addresses() {
                 consts.apply(&mut ins);
             }
             sc.insns.insert(a, (ins.len, ins.flow));
@@ -1303,15 +1303,16 @@ fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slot
     let arg = match mode {
         Mode::X64 => "rdi",
         Mode::A64 => "x0",
+        Mode::Rv32 | Mode::Rv64 => "a0",
         _ => return None,
     };
     let _ = slots;
-    let mut consts = ArmConsts::default();
+    let mut consts = ArmConsts::for_mode(mode);
     let mut found = None;
     let mut a = entry;
     while a < call.site {
         let mut i = img.decode(a, false)?;
-        if mode == Mode::A64 {
+        if mode.builds_addresses() {
             consts.apply(&mut i);
         }
         if i.writes.iter().any(|w| w == arg) {

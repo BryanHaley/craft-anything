@@ -690,13 +690,13 @@ mod tests {
         }
     }
 
-    /// xv6's kernelvec is hand-written assembly with no function symbol, in RISC-V code the
-    /// built-in engine doesn't decode: asked for it by address, the disassembler refused ("No
+    /// xv6's kernelvec is hand-written assembly with no function symbol, in code the built-in
+    /// engine didn't decode then (RISC-V): asked for it by address, the disassembler refused ("No
     /// function named or at 0x80005550") before Ghidra, which makes a function there, was asked.
     #[test]
     fn an_address_with_no_function_is_disassembled_by_the_deep_engine() {
         let (mut elf, l) = tk::elf64(tk::ElfArch::X86_64, true);
-        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&0x7fffu16.to_le_bytes());
         let e = engine_with("kernel", &elf);
         let lister = Arc::new(Lister { asked: AtomicU64::new(0) });
         let stub = l.code_va + 0x7000;
