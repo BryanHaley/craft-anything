@@ -975,6 +975,14 @@ base (`Rebase::with_unit`, from the bridge's `unit_size`), make the bridge write
 (`getAddressableWordOffset`), and check a live answer against another tool's addresses, not only
 its count.
 
+**An engine's answer about code it never decoded.** Ghidra's references to a RAM global on an
+AVR firmware were missing: its analysis follows calls and branches, so an interrupt handler
+(reached only from the vector table), a static initializer and a switch's cases (reached through a
+computed jump) were never disassembled, and code that isn't decoded makes no references. Before
+asking an engine what refers to something, give it what we know of the code (the symbol table's
+functions and their ranges), and compare with a linear disassembler on real code, not only a
+count.
+
 **An id that only means something on one computer, kept in a folder that travels.** The project
 saved Claude Code's session id, but the session itself lives in `~/.claude/projects/` on the
 computer (and under the folder) that started it; a project synced to another computer stopped at

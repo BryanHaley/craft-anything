@@ -734,13 +734,23 @@ pub(super) fn deep_references(
         b = b.confidence(Confidence::Inferred).limitation(Limitation::new(
             "no_references_found",
             format!(
-                "Ghidra found none, searching the references of its {} instructions in {} functions{}; code reached through computed pointers isn't seen",
+                "Ghidra found none, searching the references of its {} instructions in {} functions{}{}; code reached through computed pointers isn't seen",
                 found.instructions,
                 found.functions,
+                if found.operand_scan { " and their operands" } else { "" },
                 if found.cut_short { ", and its analysis was cut short by its time limit" } else { "" }
             ),
         ));
-    } else if found.cut_short {
+    } else if found.from_operands > 0 {
+        b = b.limitation(Limitation::new(
+            "read_from_operands",
+            format!(
+                "{} of these Ghidra's analysis made no reference for: they're the instructions whose operands name the address (a number operand counts for an address outside the code space, as AVR's RAM is)",
+                found.from_operands
+            ),
+        ));
+    }
+    if !rows.is_empty() && found.cut_short {
         b = b.limitation(Limitation::new("analysis_cut_short", "Ghidra's reference analysis hit its time limit: some references may be missing"));
     }
     if found.truncated {

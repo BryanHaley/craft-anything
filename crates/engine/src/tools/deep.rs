@@ -336,6 +336,10 @@ pub struct DeepRefs {
     pub truncated: bool,
     /// The address the engine looked at, in its own words (with its space: `mem:0649`).
     pub engine_address: Option<String>,
+    /// The engine's instructions' operands were read too (no references, or an address outside
+    /// its code space), and how many of these came only from them.
+    pub operand_scan: bool,
+    pub from_operands: u64,
     /// The engine that answered, for the evidence.
     pub environment: Environment,
 }
@@ -345,13 +349,21 @@ fn engine_hex(v: &serde_json::Value) -> Option<u64> {
     u64::from_str_radix(s.rsplit(':').next().unwrap_or(s), 16).ok()
 }
 
+/// The most function entries sent with a references request.
+const MAX_ENTRIES_SENT: usize = 50_000;
+
 /// Who refers to `at` (ours), from the deep engine's references, moved into our addresses: for
 /// code the built-in decoder doesn't read. `Err(why)` when there's no deep engine or it couldn't;
 /// `Ok(Err(e))` for a stop.
 pub fn references(ctx: &mut Ctx<'_>, at: u64, name: Option<&str>, our_base: u64) -> Result<Result<DeepRefs, ToolError>, String> {
     let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
     let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
-    match provider.references(rebase.to_engine(at), name) {
+    // Our functions, from the symbols: Ghidra makes none where nothing it follows calls (an
+    // interrupt handler), and its references from there were missing.
+    let entries: Vec<(u64, u64)> = super::native_common::native(ctx)
+        .map(|st| st.prog.functions.values().take(MAX_ENTRIES_SENT).map(|f| (rebase.to_engine(f.entry), rebase.to_engine(f.end))).collect())
+        .unwrap_or_default();
+    match provider.references(rebase.to_engine(at), name, &entries) {
         Ok(Some(v)) => {
             let listed = v["references"].as_array().map_or(0, Vec::len);
             let refs: Vec<DeepRef> = v["references"]
@@ -392,6 +404,8 @@ pub fn references(ctx: &mut Ctx<'_>, at: u64, name: Option<&str>, our_base: u64)
                 cut_short: b("analysis_cut_short"),
                 truncated: b("truncated"),
                 engine_address: v.get("engine_address").and_then(serde_json::Value::as_str).map(str::to_string),
+                operand_scan: b("operand_scan"),
+                from_operands: n("from_operands"),
                 environment,
             }))
         }
@@ -1126,8 +1140,10 @@ mod reference_tests {
         fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
             Ok(Vec::new())
         }
-        fn references(&self, address: u64, name: Option<&str>) -> Result<Option<serde_json::Value>, ghidra::GhidraError> {
+        fn references(&self, address: u64, name: Option<&str>, entries: &[(u64, u64)]) -> Result<Option<serde_json::Value>, ghidra::GhidraError> {
             self.asked.store(address, Ordering::SeqCst);
+            // Our functions go with the ask, as ranges in the engine's addresses.
+            assert!(entries.iter().any(|(a, b)| *a == self.helper + SHIFT && *b > *a), "{entries:x?}");
             if let Some(n) = name {
                 self.named.lock().unwrap().push(n.to_string());
             }
@@ -1141,7 +1157,7 @@ mod reference_tests {
                 ])
             };
             Ok(Some(
-                json!({"address": format!("0x{address:x}"), "references": refs, "truncated": false, "instructions": 1234, "functions": 56, "analysis_cut_short": false}),
+                json!({"address": format!("0x{address:x}"), "references": refs, "truncated": false, "instructions": 1234, "functions": 56, "analysis_cut_short": false, "operand_scan": true, "from_operands": if self.none { 0 } else { 1 }}),
             ))
         }
     }
@@ -1174,6 +1190,7 @@ mod reference_tests {
         assert_eq!((rows[0]["kind"].as_str(), rows[0]["function"].as_str()), (Some("call"), Some("helper")), "our name for the caller");
         assert_eq!((rows[1]["from"].as_str(), rows[1]["access"].as_str()), (Some(format!("{:#x}", helper + 0x400).as_str()), Some("read")));
         assert!(r["summary"].as_str().unwrap().contains("by Ghidra's references"), "{r}");
+        assert!(r["limitations"].as_array().unwrap().iter().any(|x| x["code"] == "read_from_operands"), "says they came from operands: {r}");
         let reads = call(&e, "native_xrefs_list", json!({"address": format!("{helper:#x}"), "access": "write"}));
         assert_eq!(reads["result"]["total"], 0);
         // Callers: only the call.

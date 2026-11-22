@@ -251,14 +251,19 @@ public class CraftAnythingBridge extends GhidraScript {
             }
             if (a == null) a = addressOf(jsonString(line, "address"));
             if (a == null) return null;
-            ensureReferences();
+            ensureReferences(line);
             StringBuilder sb = new StringBuilder("{\"address\":\"0x" + Long.toHexString(a.getAddressableWordOffset())
                 + "\",\"engine_address\":\"" + jsonEscape(a.toString(true)) + "\",\"references\":[");
             ghidra.program.model.symbol.ReferenceIterator it = currentProgram.getReferenceManager().getReferencesTo(a);
             int count = 0;
+            java.util.Set<Address> seen = new java.util.HashSet<>();
             while (it.hasNext() && count < 5000) {
                 ghidra.program.model.symbol.Reference r = it.next();
                 Address from = r.getFromAddress();
+                // An external-symbol entry isn't a use of the address (a real firmware's `card`
+                // had one "from" 0).
+                if (r.getReferenceType() == ghidra.program.model.symbol.RefType.EXTERNAL_REF) continue;
+                if (!seen.add(from)) continue;
                 if (count > 0) sb.append(",");
                 sb.append("{\"from\":\"0x").append(Long.toHexString(from.getAddressableWordOffset()))
                   .append("\",\"type\":\"").append(jsonEscape(r.getReferenceType().getName()))
@@ -272,7 +277,50 @@ public class CraftAnythingBridge extends GhidraScript {
                 sb.append("}");
                 count++;
             }
-            sb.append("],\"truncated\":").append(it.hasNext())
+            boolean more = it.hasNext();
+            // Ghidra's analysis doesn't make every reference: AVR keeps RAM in its own address
+            // space, and on a real firmware one of three sts to a RAM global had none. With no
+            // references, or for an address outside the code space, read the instructions'
+            // operands too: an address operand that is this address, or, outside the code space, a
+            // number operand equal to its offset. Each instruction counts once.
+            boolean dataSpace = !a.getAddressSpace().equals(currentProgram.getAddressFactory().getDefaultAddressSpace());
+            boolean scanned = false;
+            int found = count;
+            if (count == 0 || dataSpace) {
+                scanned = true;
+                ghidra.program.model.listing.InstructionIterator ins = currentProgram.getListing().getInstructions(true);
+                while (ins.hasNext() && count < 5000) {
+                    ghidra.program.model.listing.Instruction insn = ins.next();
+                    for (int op = 0; op < insn.getNumOperands(); op++) {
+                        boolean hit = false;
+                        for (Object o : insn.getOpObjects(op)) {
+                            if (o instanceof Address && a.equals(o)) hit = true;
+                            if (dataSpace && o instanceof ghidra.program.model.scalar.Scalar
+                                && ((ghidra.program.model.scalar.Scalar) o).getUnsignedValue() == a.getOffset()) hit = true;
+                        }
+                        if (!hit) continue;
+                        ghidra.program.model.symbol.RefType rt = insn.getOperandRefType(op);
+                        Address from = insn.getAddress();
+                        if (!seen.add(from)) break;
+                        if (count > 0) sb.append(",");
+                        sb.append("{\"from\":\"0x").append(Long.toHexString(from.getAddressableWordOffset()))
+                          .append("\",\"type\":\"").append(jsonEscape(rt == null ? "DATA" : rt.getName()))
+                          .append("\",\"call\":false,\"data\":true,\"operand\":true");
+                        Function f = currentProgram.getFunctionManager().getFunctionContaining(from);
+                        if (f != null) {
+                            sb.append(",\"function\":\"").append(jsonEscape(f.getName()))
+                              .append("\",\"function_address\":\"0x").append(Long.toHexString(f.getEntryPoint().getAddressableWordOffset())).append("\"");
+                        }
+                        sb.append("}");
+                        count++;
+                        break;
+                    }
+                }
+                more = ins.hasNext() && count >= 5000;
+            }
+            sb.append("],\"truncated\":").append(more)
+              .append(",\"operand_scan\":").append(scanned)
+              .append(",\"from_operands\":").append(count - found)
               .append(",\"instructions\":").append(currentProgram.getListing().getNumInstructions())
               .append(",\"functions\":").append(currentProgram.getFunctionManager().getFunctionCount())
               .append(",\"analysis_cut_short\":").append(referencesCutShort).append("}");
@@ -507,7 +555,11 @@ public class CraftAnythingBridge extends GhidraScript {
 
     // Disassemble every function and run the analyzers on what that changed, once per run, in
     // memory (the saved analysis is read-only). A time limit cuts it short, which is reported.
-    private void ensureReferences() {
+    // `entries`: the functions Craft Anything knows from the program's symbols, in Ghidra's
+    // addresses. Ghidra makes no function where nothing it follows calls (an AVR interrupt
+    // handler, reached from the vector table; a static initializer), so the code there, and every
+    // reference it makes, was missing; these are disassembled and made functions first.
+    private void ensureReferences(String line) {
         if (referencesReady) return;
         referencesReady = true;
         TimeoutTaskMonitor limit = TimeoutTaskMonitor.timeoutIn(REFERENCE_SECONDS, TimeUnit.SECONDS, monitor);
@@ -517,7 +569,54 @@ public class CraftAnythingBridge extends GhidraScript {
             for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
                 if (!currentProgram.getListing().getInstructions(f.getBody(), true).hasNext()) entries.add(f.getEntryPoint());
             }
+            java.util.List<Address> known = new ArrayList<>();
+            java.util.List<Address[]> ranges = new ArrayList<>();
+            try {
+                JsonObject params = JsonParser.parseString(line).getAsJsonObject().getAsJsonObject("params");
+                JsonArray list = params == null ? null : params.getAsJsonArray("entries");
+                if (list != null) {
+                    for (JsonElement e : list) {
+                        // [start, end] from the symbol table, or a bare start.
+                        JsonArray pair = e.isJsonArray() ? e.getAsJsonArray() : null;
+                        Address a = addressOf(pair != null ? pair.get(0).getAsString() : e.getAsString());
+                        Address end = pair != null && pair.size() > 1 ? addressOf(pair.get(1).getAsString()) : null;
+                        if (a != null && end != null && a.compareTo(end) < 0) ranges.add(new Address[] {a, end});
+                        MemoryBlock block = a == null ? null : currentProgram.getMemory().getBlock(a);
+                        if (block == null || !block.isExecute() || !block.isInitialized()) continue;
+                        if (currentProgram.getListing().getInstructionAt(a) == null) entries.add(a);
+                        if (currentProgram.getFunctionManager().getFunctionAt(a) == null) known.add(a);
+                    }
+                }
+            } catch (Exception e) {
+                // Without the list, only Ghidra's own functions are filled in.
+            }
             if (!entries.isEmpty()) new DisassembleCommand(entries, null, true).applyTo(currentProgram, limit);
+            // Inside each symbol's range, code reached only through a computed jump (an AVR
+            // interrupt handler's switch) is still undecoded: decode each gap, as a linear
+            // disassembler does, so the references made there are seen.
+            ghidra.program.model.listing.Listing listing = currentProgram.getListing();
+            for (Address[] r : ranges) {
+                Address at = r[0];
+                int tries = 0;
+                while (at != null && at.compareTo(r[1]) < 0 && !limit.isCancelled() && tries < 100000) {
+                    tries++;
+                    ghidra.program.model.listing.CodeUnit cu = listing.getCodeUnitAt(at);
+                    boolean undecoded = cu == null || (cu instanceof Data && !((Data) cu).isDefined());
+                    if (undecoded) {
+                        new DisassembleCommand(at, null, true).applyTo(currentProgram, limit);
+                        cu = listing.getCodeUnitAt(at);
+                        if (cu == null || (cu instanceof Data && !((Data) cu).isDefined())) {
+                            at = at.next();
+                            continue;
+                        }
+                    }
+                    at = cu.getMaxAddress().next();
+                }
+            }
+            for (Address a : known) {
+                if (limit.isCancelled()) break;
+                if (currentProgram.getListing().getInstructionAt(a) != null) new CreateFunctionCmd(a).applyTo(currentProgram, limit);
+            }
             ghidra.app.plugin.core.analysis.AutoAnalysisManager mgr = ghidra.app.plugin.core.analysis.AutoAnalysisManager.getAnalysisManager(currentProgram);
             mgr.reAnalyzeAll(null);
             mgr.startAnalysis(limit);

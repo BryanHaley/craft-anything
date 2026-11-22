@@ -93,7 +93,9 @@ pub trait DeepDecompiler: Send + Sync {
     /// has one (found in any of its address spaces), from the engine's references:
     /// `{address, references: [{from, type, call, data, function?, function_address?}], truncated,
     /// instructions, functions, analysis_cut_short}`. For code the built-in decoder doesn't read.
-    fn references(&self, _address: u64, _name: Option<&str>) -> Result<Option<Value>, GhidraError> {
+    /// `entries`: the functions we know from the program's symbols, as (start, end) in the
+    /// engine's addresses, for the engine to decode first where its own analysis didn't.
+    fn references(&self, _address: u64, _name: Option<&str>, _entries: &[(u64, u64)]) -> Result<Option<Value>, GhidraError> {
         Err(GhidraError::Protocol("this engine can't list references".into()))
     }
     /// Tell the engine's own analysis what has been worked out, so what uses it decompiles with it:
@@ -967,11 +969,12 @@ impl DeepDecompiler for Session {
         Ok(v.get("instructions").is_some_and(Value::is_array).then_some(v))
     }
 
-    fn references(&self, address: u64, name: Option<&str>) -> Result<Option<Value>, GhidraError> {
+    fn references(&self, address: u64, name: Option<&str>, entries: &[(u64, u64)]) -> Result<Option<Value>, GhidraError> {
         let never_cancel = || false;
+        let entries: Vec<[String; 2]> = entries.iter().map(|(a, b)| [format!("{a:#x}"), format!("{b:#x}")]).collect();
         let v = self.lock().request(
             "native_references_to",
-            serde_json::json!({"address": format!("{address:#x}"), "name": name}),
+            serde_json::json!({"address": format!("{address:#x}"), "name": name, "entries": entries}),
             &never_cancel,
             Self::request_deadline(),
         )?;
