@@ -73,6 +73,11 @@ pub trait DeepDecompiler: Send + Sync {
     fn image_base(&self) -> Option<u64> {
         None
     }
+    /// Bytes per address in the engine's code space: 1, or 2 where it counts code in 16-bit words
+    /// (Ghidra's AVR). See [`Rebase`].
+    fn unit_size(&self) -> u64 {
+        1
+    }
     /// Decompile the function at `entry` (an address in the engine's own space). `Ok(None)` means
     /// the engine has no better answer.
     fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError>;
@@ -83,6 +88,13 @@ pub trait DeepDecompiler: Send + Sync {
     /// code the built-in decoder doesn't read (RISC-V). `Ok(None)`: the engine has no function there.
     fn disassemble(&self, _entry: u64) -> Result<Option<Value>, GhidraError> {
         Err(GhidraError::Protocol("this engine can't list instructions".into()))
+    }
+    /// Who refers to `address` (the engine's own space), or to the symbol `name` when the engine
+    /// has one (found in any of its address spaces), from the engine's references:
+    /// `{address, references: [{from, type, call, data, function?, function_address?}], truncated,
+    /// instructions, functions, analysis_cut_short}`. For code the built-in decoder doesn't read.
+    fn references(&self, _address: u64, _name: Option<&str>) -> Result<Option<Value>, GhidraError> {
+        Err(GhidraError::Protocol("this engine can't list references".into()))
     }
     /// Tell the engine's own analysis what has been worked out, so what uses it decompiles with it:
     /// `symbols` is `{"names": [{address, name}], "structs": [{name, size, fields: [{name, offset,
@@ -98,16 +110,29 @@ pub trait DeepDecompiler: Send + Sync {
 /// may have loaded it somewhere else: Ghidra puts a position-independent ELF (lowest segment at 0)
 /// at 0x100000. Both sides keep the same offsets from their image base, so moving an address is
 /// one subtraction and one addition. An address below the base it's moved from stays as it is.
+/// Where the engine counts code in units bigger than a byte (Ghidra counts AVR code in 16-bit
+/// words, so our byte address 0xe2f2 is its 0x7179), the offset is scaled by the unit too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rebase {
     ours: u64,
     theirs: u64,
+    unit: u64,
 }
 
 impl Rebase {
     /// `ours`: our image base; `theirs`: the engine's, `None` when it didn't say (then no move).
     pub fn new(ours: u64, theirs: Option<u64>) -> Rebase {
-        Rebase { ours, theirs: theirs.unwrap_or(ours) }
+        Rebase { ours, theirs: theirs.unwrap_or(ours), unit: 1 }
+    }
+
+    /// The same, for an engine whose code addresses count `unit` bytes each (1 for most).
+    pub fn with_unit(self, unit: u64) -> Rebase {
+        Rebase { unit: unit.max(1), ..self }
+    }
+
+    /// The rebase between our view and `engine`'s: its image base and its address unit.
+    pub fn for_engine(ours: u64, engine: &dyn DeepDecompiler) -> Rebase {
+        Rebase::new(ours, engine.image_base()).with_unit(engine.unit_size())
     }
 
     /// Our image base.
@@ -120,19 +145,24 @@ impl Rebase {
         self.theirs
     }
 
+    /// Bytes per engine address (1 unless the engine counts in words).
+    pub fn unit(&self) -> u64 {
+        self.unit
+    }
+
     /// Whether both sides use the same addresses.
     pub fn is_identity(&self) -> bool {
-        self.ours == self.theirs
+        self.ours == self.theirs && self.unit == 1
     }
 
     /// Our address as the engine knows it.
     pub fn to_engine(&self, a: u64) -> u64 {
-        a.checked_sub(self.ours).and_then(|o| o.checked_add(self.theirs)).unwrap_or(a)
+        a.checked_sub(self.ours).and_then(|o| (o / self.unit).checked_add(self.theirs)).unwrap_or(a)
     }
 
     /// The engine's address as we know it.
     pub fn from_engine(&self, a: u64) -> u64 {
-        a.checked_sub(self.theirs).and_then(|o| o.checked_add(self.ours)).unwrap_or(a)
+        a.checked_sub(self.theirs).and_then(|o| o.checked_mul(self.unit)).and_then(|o| o.checked_add(self.ours)).unwrap_or(a)
     }
 }
 
@@ -310,6 +340,8 @@ pub struct Session {
     language_id: Option<String>,
     /// Where Ghidra loaded the program, from the bridge's handshake.
     image_base: Option<u64>,
+    /// Bytes per address in its default (code) space, from the handshake.
+    unit_size: u64,
 }
 
 impl std::fmt::Debug for Session {
@@ -860,6 +892,7 @@ impl Session {
         let info = client.ping(cancel, deadline)?;
         let version = info.get("provider").and_then(|p| p.get("version")).and_then(Value::as_str).map(String::from);
         let image_base = image_base_of(&info);
+        let unit_size = info.get("target").and_then(|t| t.get("unit_size")).and_then(Value::as_u64).filter(|u| (1..=8).contains(u)).unwrap_or(1);
         if info.get("analysis_cut_short").and_then(Value::as_bool) == Some(true) {
             return Err(GhidraError::Timeout("Ghidra reported that analysis timed out".into()));
         }
@@ -872,6 +905,7 @@ impl Session {
             version,
             language_id: cfg.language_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             image_base,
+            unit_size,
         })
     }
 
@@ -902,6 +936,10 @@ impl DeepDecompiler for Session {
         self.image_base
     }
 
+    fn unit_size(&self) -> u64 {
+        self.unit_size
+    }
+
     fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError> {
         let never_cancel = || false;
         let v = self.lock().request(
@@ -927,6 +965,17 @@ impl DeepDecompiler for Session {
             Self::request_deadline(),
         )?;
         Ok(v.get("instructions").is_some_and(Value::is_array).then_some(v))
+    }
+
+    fn references(&self, address: u64, name: Option<&str>) -> Result<Option<Value>, GhidraError> {
+        let never_cancel = || false;
+        let v = self.lock().request(
+            "native_references_to",
+            serde_json::json!({"address": format!("{address:#x}"), "name": name}),
+            &never_cancel,
+            Self::request_deadline(),
+        )?;
+        Ok(v.get("references").is_some_and(Value::is_array).then_some(v))
     }
 
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError> {

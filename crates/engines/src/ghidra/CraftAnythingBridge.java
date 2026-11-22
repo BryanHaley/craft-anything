@@ -160,7 +160,8 @@ public class CraftAnythingBridge extends GhidraScript {
                 + jsonEscape(ghidra.framework.Application.getApplicationVersion())
                 + "\"},\"read_only\":true,\"analysed\":true,\"analysis_cut_short\":false,\"target\":{\"name\":\""
                 + jsonEscape(currentProgram.getName()) + "\",\"image_base\":\"0x"
-                + Long.toHexString(currentProgram.getImageBase().getOffset()) + "\"}}";
+                + Long.toHexString(currentProgram.getImageBase().getAddressableWordOffset()) + "\",\"unit_size\":"
+                + currentProgram.getAddressFactory().getDefaultAddressSpace().getAddressableUnitSize() + "}}";
         }
         if ("native_functions_list".equals(method)) {
             StringBuilder sb = new StringBuilder("{\"functions\":[");
@@ -221,7 +222,7 @@ public class CraftAnythingBridge extends GhidraScript {
                     // Bytes that can't be read are left out; the instruction text is still there.
                 }
                 Symbol label = currentProgram.getSymbolTable().getPrimarySymbol(insn.getAddress());
-                sb.append("{\"address\":\"0x").append(Long.toHexString(insn.getAddress().getOffset()))
+                sb.append("{\"address\":\"0x").append(Long.toHexString(insn.getAddress().getAddressableWordOffset()))
                   .append("\",\"bytes\":\"").append(bytes)
                   .append("\",\"text\":\"").append(jsonEscape(insn.toString())).append("\"");
                 if (label != null && !insn.getAddress().equals(f.getEntryPoint())) {
@@ -231,6 +232,50 @@ public class CraftAnythingBridge extends GhidraScript {
                 count++;
             }
             sb.append("],\"truncated\":").append(it.hasNext()).append("}");
+            return sb.toString();
+        }
+        if ("native_references_to".equals(method)) {
+            // Who refers to an address, from Ghidra's references: for code the built-in decoder
+            // doesn't read. The fast analysis leaves much code undecoded, so the first ask
+            // disassembles every function and lets the analyzers act on what changed (operand and
+            // constant references, such as an auipc + addi pair to a string), within a time limit.
+            // A name finds its symbol in any address space (AVR keeps RAM apart from code, where
+            // an ELF address like 0x800649 means nothing); the address is the fallback.
+            Address a = null;
+            String name = jsonString(line, "name");
+            if (name != null && !name.isEmpty()) {
+                for (Symbol s : currentProgram.getSymbolTable().getGlobalSymbols(name)) {
+                    a = s.getAddress();
+                    break;
+                }
+            }
+            if (a == null) a = addressOf(jsonString(line, "address"));
+            if (a == null) return null;
+            ensureReferences();
+            StringBuilder sb = new StringBuilder("{\"address\":\"0x" + Long.toHexString(a.getAddressableWordOffset())
+                + "\",\"engine_address\":\"" + jsonEscape(a.toString(true)) + "\",\"references\":[");
+            ghidra.program.model.symbol.ReferenceIterator it = currentProgram.getReferenceManager().getReferencesTo(a);
+            int count = 0;
+            while (it.hasNext() && count < 5000) {
+                ghidra.program.model.symbol.Reference r = it.next();
+                Address from = r.getFromAddress();
+                if (count > 0) sb.append(",");
+                sb.append("{\"from\":\"0x").append(Long.toHexString(from.getAddressableWordOffset()))
+                  .append("\",\"type\":\"").append(jsonEscape(r.getReferenceType().getName()))
+                  .append("\",\"call\":").append(r.getReferenceType().isCall())
+                  .append(",\"data\":").append(r.getReferenceType().isData());
+                Function f = currentProgram.getFunctionManager().getFunctionContaining(from);
+                if (f != null) {
+                    sb.append(",\"function\":\"").append(jsonEscape(f.getName()))
+                      .append("\",\"function_address\":\"0x").append(Long.toHexString(f.getEntryPoint().getAddressableWordOffset())).append("\"");
+                }
+                sb.append("}");
+                count++;
+            }
+            sb.append("],\"truncated\":").append(it.hasNext())
+              .append(",\"instructions\":").append(currentProgram.getListing().getNumInstructions())
+              .append(",\"functions\":").append(currentProgram.getFunctionManager().getFunctionCount())
+              .append(",\"analysis_cut_short\":").append(referencesCutShort).append("}");
             return sb.toString();
         }
         if ("native_function_pseudocode".equals(method)) {
@@ -454,6 +499,34 @@ public class CraftAnythingBridge extends GhidraScript {
                 if (d == null) throw new IllegalArgumentException("unknown type " + name);
                 return d;
         }
+    }
+
+    private boolean referencesReady = false;
+    private boolean referencesCutShort = false;
+    private static final int REFERENCE_SECONDS = 600;
+
+    // Disassemble every function and run the analyzers on what that changed, once per run, in
+    // memory (the saved analysis is read-only). A time limit cuts it short, which is reported.
+    private void ensureReferences() {
+        if (referencesReady) return;
+        referencesReady = true;
+        TimeoutTaskMonitor limit = TimeoutTaskMonitor.timeoutIn(REFERENCE_SECONDS, TimeUnit.SECONDS, monitor);
+        int tx = currentProgram.startTransaction("Craft Anything: references");
+        try {
+            ghidra.program.model.address.AddressSet entries = new ghidra.program.model.address.AddressSet();
+            for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+                if (!currentProgram.getListing().getInstructions(f.getBody(), true).hasNext()) entries.add(f.getEntryPoint());
+            }
+            if (!entries.isEmpty()) new DisassembleCommand(entries, null, true).applyTo(currentProgram, limit);
+            ghidra.app.plugin.core.analysis.AutoAnalysisManager mgr = ghidra.app.plugin.core.analysis.AutoAnalysisManager.getAnalysisManager(currentProgram);
+            mgr.reAnalyzeAll(null);
+            mgr.startAnalysis(limit);
+        } catch (Exception e) {
+            referencesCutShort = true;
+        } finally {
+            currentProgram.endTransaction(tx, true);
+        }
+        if (limit.didTimeout()) referencesCutShort = true;
     }
 
     private Function resolveFunction(String line) {

@@ -946,6 +946,14 @@ PIE program and shared library. Whenever an address crosses between engines, mov
 image bases (`ghidra::Rebase`, from the base the bridge reports) and say in the evidence which
 space each address is in.
 
+**Two engines, two address units.** Ghidra counts AVR code in 16-bit words, so our byte address
+0xe2f2 is its 0x7179; the references fallback asked for 0xe2f2 and Ghidra found nothing there.
+The bridge then read addresses as words (`getAddress("…")`) but wrote them as bytes
+(`getOffset()`), so each caller came back at twice its address. Move addresses by unit as well as
+base (`Rebase::with_unit`, from the bridge's `unit_size`), make the bridge write what it reads
+(`getAddressableWordOffset`), and check a live answer against another tool's addresses, not only
+its count.
+
 **An id that only means something on one computer, kept in a folder that travels.** The project
 saved Claude Code's session id, but the session itself lives in `~/.claude/projects/` on the
 computer (and under the folder) that started it; a project synced to another computer stopped at

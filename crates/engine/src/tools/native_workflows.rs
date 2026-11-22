@@ -598,6 +598,14 @@ fn native_name_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let st = native(ctx)?;
     let t = ctx.session.active()?;
     let user = user_names(t);
+    // Code the built-in decoder doesn't read: the name's address from the symbols, its
+    // references from Ghidra's.
+    if !st.prog.decoded
+        && let Some(a) = an::resolve_name(&st.prog, &user, p.name.trim())
+    {
+        let (tool, ask) = ("native_name_xrefs_list", super::native_listing::DeepAsk::References);
+        return super::native_listing::deep_references(ctx, tool, params_json(&p), a, Some(p.name.trim().to_string()), ask, (0, 5000, None));
+    }
     let names = |a: u64| user.get(&a).cloned();
     let r = an::xrefs_to_name(&st.prog, &user, p.name.trim(), &names);
     from_report(ctx, "native_name_xrefs_list", params_json(&p), r)

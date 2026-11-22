@@ -411,6 +411,21 @@ fn native_function_callees_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
 }
 
 fn native_function_callers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    // Code the built-in decoder doesn't read: its callers come from Ghidra's references.
+    let p: ProcParams = parse_params(params.clone())?;
+    select_document(ctx, &p.document)?;
+    if !native(ctx)?.prog.decoded {
+        let entry = {
+            let st = native(ctx)?;
+            let t = ctx.session.active()?;
+            match resolve_function(t, &st.prog, &p.function) {
+                Ok(f) => f.entry,
+                Err(e) => ghidra_address(&p.function).filter(|_| !is_ghidra_name(&p.function) && !ctx.session.clean_room()).ok_or(e)?,
+            }
+        };
+        let (tool, ask) = ("native_function_callers_list", super::native_listing::DeepAsk::Callers);
+        return super::native_listing::deep_references(ctx, tool, params_json(&p), entry, None, ask, (0, 5000, None));
+    }
     with_proc!(ctx, params, ProcParams, |p, st, t, f| {
         let user = user_names(t);
         let names = |a: u64| user.get(&a).cloned();

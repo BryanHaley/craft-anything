@@ -628,11 +628,135 @@ fn native_address_offset_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     Ok(ToolOutput::evidence(e))
 }
 
+/// What a deep-engine reference list is for: everything at an address, or a function's callers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeepAsk {
+    References,
+    Callers,
+}
+
+/// A page of a deep-engine reference list: (offset, limit, only reads or only writes).
+pub(super) type DeepPage = (usize, usize, Option<Access>);
+
+/// [`native_xrefs_list`], `native_function_callers_list` and the name variant for code the
+/// built-in decoder doesn't read: Ghidra's references, moved into our addresses. An empty list
+/// says what Ghidra searched, never reads as a clean result.
+pub(super) fn deep_references(
+    ctx: &mut Ctx<'_>,
+    tool: &'static str,
+    params: Value,
+    a: u64,
+    label: Option<String>,
+    ask: DeepAsk,
+    (offset, limit, access): DeepPage,
+) -> Result<ToolOutput, ToolError> {
+    let (our_base, arch) = {
+        let st = native(ctx)?;
+        (st.img.bin.image_base, st.img.bin.arch_name.clone())
+    };
+    // The name goes too: the engine finds a symbol in any of its address spaces (AVR's RAM isn't
+    // where its ELF address says), while an address is only moved by base and unit.
+    let name = label.clone().or_else(|| native(ctx).ok().and_then(|st| ctx.session.active().ok().and_then(|t| name_of(t, &st.prog, a))));
+    let found = match super::deep::references(ctx, a, name.as_deref(), our_base) {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return Err(e),
+        Err(why) => {
+            return Err(ToolError::unsupported(format!(
+                "The built-in decoder doesn't read {arch} code, and the deep engine couldn't list its references: {why}"
+            ))
+            .with_remediation("Turn on Deep mode with Ghidra installed: Ghidra finds the references."));
+        }
+    };
+    let st = native(ctx)?;
+    let t = ctx.session.active()?;
+    let rows: Vec<Value> = found
+        .refs
+        .iter()
+        .filter(|r| ask == DeepAsk::References || r.call)
+        .filter_map(|r| {
+            let acc = match r.kind.as_str() {
+                "READ" | "INDIRECTION" => Some(Access::Read),
+                "WRITE" => Some(Access::Write),
+                _ => None,
+            };
+            if access.is_some_and(|want| acc != Some(want)) {
+                return None;
+            }
+            let kind = if r.call {
+                "call"
+            } else if r.data {
+                "data"
+            } else {
+                "flow"
+            };
+            let mut row = json!({"from": hex(r.from), "kind": kind, "engine_kind": r.kind});
+            if let Some((name, entry)) = &r.function {
+                row["function"] = json!(name_of(t, &st.prog, *entry).unwrap_or_else(|| name.clone()));
+                row["function_entry"] = json!(hex(*entry));
+            }
+            if let Some(acc) = acc {
+                row["access"] = json!(acc);
+            }
+            Some(row)
+        })
+        .collect();
+    let (items, cov) = page(&rows, offset, limit);
+    let label = label.or_else(|| name_of(t, &st.prog, a));
+    let what = label.as_deref().map_or_else(|| format!("{a:#x}"), |n| format!("{n} ({a:#x})"));
+    let summary = match ask {
+        DeepAsk::References => format!("{what} is referenced from {} places, by Ghidra's references.", rows.len()),
+        DeepAsk::Callers => format!("{what} is called from {} places, by Ghidra's references.", rows.len()),
+    };
+    let key = if ask == DeepAsk::Callers { "callers" } else { "references_to" };
+    let mut result = json!({
+        "address": hex(a), "name": label, key: items, "total": rows.len(), "engine": "ghidra",
+        "searched": {"instructions": found.instructions, "functions": found.functions, "analysis_cut_short": found.cut_short},
+    });
+    if ask == DeepAsk::References {
+        result["references_from"] = json!([]);
+    }
+    if let Some(theirs) = &found.engine_address {
+        result["engine_address"] = json!(theirs);
+    }
+    let subject = t.target.subject();
+    let mut b = craft_anything_evidence::EvidenceBuilder::new(tool, subject, found.environment)
+        .params(params)
+        .result(result)
+        .summary(summary)
+        .confidence(Confidence::Derived)
+        .coverage(cov)
+        .location(Location::address(a))
+        .limitation(Limitation::new(
+            "deep_engine",
+            format!("The built-in decoder doesn't read {arch} code: these are Ghidra's references, moved into our addresses."),
+        ));
+    if rows.is_empty() {
+        b = b.confidence(Confidence::Inferred).limitation(Limitation::new(
+            "no_references_found",
+            format!(
+                "Ghidra found none, searching the references of its {} instructions in {} functions{}; code reached through computed pointers isn't seen",
+                found.instructions,
+                found.functions,
+                if found.cut_short { ", and its analysis was cut short by its time limit" } else { "" }
+            ),
+        ));
+    } else if found.cut_short {
+        b = b.limitation(Limitation::new("analysis_cut_short", "Ghidra's reference analysis hit its time limit: some references may be missing"));
+    }
+    if found.truncated {
+        b = b.limitation(Limitation::new("references_capped", "Ghidra listed the first 5,000 references"));
+    }
+    Ok(ToolOutput::evidence(b.build()?))
+}
+
 fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: XrefParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
     let a = address_or_cursor(ctx.session, &p.address)?;
     let st = native(ctx)?;
+    if !st.prog.decoded {
+        return deep_references(ctx, "native_xrefs_list", params_json(&p), a, None, DeepAsk::References, (p.offset, p.limit, p.access));
+    }
     let t = ctx.session.active()?;
     // A data reference reads or writes the address, from the instruction that makes it (finding
     // who writes a global took a script over the raw bytes). Other kinds have no access.

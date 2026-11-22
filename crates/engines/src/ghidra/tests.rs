@@ -651,6 +651,11 @@ fn addresses_move_between_our_image_base_and_the_engines() {
         assert!(same.is_identity());
         assert_eq!((same.to_engine(0x40_1000), same.from_engine(0x40_1000)), (0x40_1000, 0x40_1000));
     }
+    // Ghidra counts AVR code in 16-bit words: our byte 0xe2f2 is its word 0x7179, and back.
+    let avr = Rebase::new(0, Some(0)).with_unit(2);
+    assert!(!avr.is_identity());
+    assert_eq!((avr.to_engine(0xe2f2), avr.from_engine(0x7179)), (0x7179, 0xe2f2));
+    assert_eq!(Rebase::new(0, None).with_unit(0).unit(), 1, "a unit of 0 is read as bytes");
 }
 
 /// Real Ghidra (as above): a position-independent ELF is loaded away from 0, the handshake says

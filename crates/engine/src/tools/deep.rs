@@ -177,7 +177,7 @@ pub fn push_symbols(ctx: &mut Ctx<'_>) -> Option<serde_json::Value> {
 
 fn send_symbols(ctx: &mut Ctx<'_>, provider: &dyn DeepDecompiler, even_empty: bool) -> Option<serde_json::Value> {
     let our_base = super::native_common::native(ctx).ok()?.img.bin.image_base;
-    let symbols = symbols_for(ctx, ghidra::Rebase::new(our_base, provider.image_base()), even_empty)?;
+    let symbols = symbols_for(ctx, ghidra::Rebase::for_engine(our_base, provider), even_empty)?;
     Some(match provider.apply_symbols(&symbols) {
         Ok(v) => v,
         Err(e) => serde_json::json!({"error": e.to_string()}),
@@ -215,7 +215,7 @@ pub fn pseudo_code(
     extra: serde_json::Map<String, serde_json::Value>,
 ) -> Result<Result<ToolOutput, ToolError>, Option<String>> {
     let provider = provider_for_active(ctx)?;
-    let rebase = ghidra::Rebase::new(our_base, provider.image_base());
+    let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
     let entry = match at {
         At::Ours(a) => rebase.to_engine(a),
         At::Engine(a) => a,
@@ -265,7 +265,7 @@ pub type DeepListing = (String, Vec<DeepInsn>, bool);
 /// no deep engine or it couldn't; `Ok(Err(e))` for a stop.
 pub fn disassembly(ctx: &mut Ctx<'_>, at: At, our_base: u64) -> Result<Result<DeepListing, ToolError>, String> {
     let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
-    let rebase = ghidra::Rebase::new(our_base, provider.image_base());
+    let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
     let entry = match at {
         At::Ours(a) => rebase.to_engine(a),
         At::Engine(a) => a,
@@ -312,6 +312,98 @@ pub fn disassembly(ctx: &mut Ctx<'_>, at: At, our_base: u64) -> Result<Result<De
                 t.ext.remove::<DeepSlot>();
             }
             Err(format!("Ghidra couldn't list its instructions ({e})."))
+        }
+    }
+}
+
+/// One reference the deep engine knows, at our addresses.
+pub struct DeepRef {
+    pub from: u64,
+    /// The engine's own kind (`UNCONDITIONAL_CALL`, `DATA`, `READ`, `PARAM`…).
+    pub kind: String,
+    pub call: bool,
+    pub data: bool,
+    pub function: Option<(String, u64)>,
+}
+
+/// What the deep engine said about the references to an address: each one, and what it searched
+/// (its instruction and function counts, whether its analysis was cut short, whether the list was).
+pub struct DeepRefs {
+    pub refs: Vec<DeepRef>,
+    pub instructions: u64,
+    pub functions: u64,
+    pub cut_short: bool,
+    pub truncated: bool,
+    /// The address the engine looked at, in its own words (with its space: `mem:0649`).
+    pub engine_address: Option<String>,
+    /// The engine that answered, for the evidence.
+    pub environment: Environment,
+}
+
+fn engine_hex(v: &serde_json::Value) -> Option<u64> {
+    let s = v.as_str()?.trim_start_matches("0x");
+    u64::from_str_radix(s.rsplit(':').next().unwrap_or(s), 16).ok()
+}
+
+/// Who refers to `at` (ours), from the deep engine's references, moved into our addresses: for
+/// code the built-in decoder doesn't read. `Err(why)` when there's no deep engine or it couldn't;
+/// `Ok(Err(e))` for a stop.
+pub fn references(ctx: &mut Ctx<'_>, at: u64, name: Option<&str>, our_base: u64) -> Result<Result<DeepRefs, ToolError>, String> {
+    let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
+    let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
+    match provider.references(rebase.to_engine(at), name) {
+        Ok(Some(v)) => {
+            let listed = v["references"].as_array().map_or(0, Vec::len);
+            let refs: Vec<DeepRef> = v["references"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let function = r.get("function").and_then(serde_json::Value::as_str).zip(r.get("function_address").and_then(engine_hex));
+                    Some(DeepRef {
+                        from: rebase.from_engine(engine_hex(r.get("from")?)?),
+                        kind: r.get("type").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        call: r.get("call").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                        data: r.get("data").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                        function: function.map(|(n, a)| (n.to_string(), rebase.from_engine(a))),
+                    })
+                })
+                .collect();
+            if refs.len() < listed {
+                let first = v["references"].get(0).map(|r| r.to_string()).unwrap_or_default();
+                return Err(format!(
+                    "Ghidra listed {listed} references, but {} of their addresses couldn't be read (the first: {first}).",
+                    listed - refs.len()
+                ));
+            }
+            let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let b = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let environment = Environment {
+                clean_room: false,
+                engine: provider.engine().to_string(),
+                engine_version: provider.engine_version(),
+                host: host_triple(),
+                language_id: provider.language_id(),
+            };
+            Ok(Ok(DeepRefs {
+                refs,
+                instructions: n("instructions"),
+                functions: n("functions"),
+                cut_short: b("analysis_cut_short"),
+                truncated: b("truncated"),
+                engine_address: v.get("engine_address").and_then(serde_json::Value::as_str).map(str::to_string),
+                environment,
+            }))
+        }
+        Ok(None) => Err("Ghidra had nothing at that address.".into()),
+        Err(ghidra::GhidraError::Cancelled) => Ok(Err(ToolError::cancelled())),
+        Err(e) => {
+            if matches!(e, ghidra::GhidraError::Connection(_) | ghidra::GhidraError::Protocol(_))
+                && let Ok(t) = ctx.session.active_mut()
+            {
+                t.ext.remove::<DeepSlot>();
+            }
+            Err(format!("Ghidra couldn't list its references ({e})."))
         }
     }
 }
@@ -996,5 +1088,108 @@ mod tests {
         assert_eq!(r["result"]["entry"], format!("{:#x}", l.code_va));
         assert!(r["result"].get("engine_entry").is_none(), "{r}");
         assert!(!r["limitations"].as_array().unwrap().iter().any(|x| x["code"] == "engine_rebased"));
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::super::native_common::test_support::*;
+    use super::*;
+    use craft_anything_testkit as tk;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SHIFT: u64 = 0x10_0000;
+
+    /// A deep engine that loaded the program 1 MiB higher and knows two references to any address:
+    /// a call from inside `helper`'s body and a read from outside any function, or none at all.
+    struct Referrer {
+        helper: u64,
+        asked: AtomicU64,
+        named: craft_anything_platform::sync::Mutex<Vec<String>>,
+        none: bool,
+    }
+
+    impl DeepDecompiler for Referrer {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(tk::ELF_BASE + SHIFT)
+        }
+        fn decompile(&self, _entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            Ok(None)
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+        fn references(&self, address: u64, name: Option<&str>) -> Result<Option<serde_json::Value>, ghidra::GhidraError> {
+            self.asked.store(address, Ordering::SeqCst);
+            if let Some(n) = name {
+                self.named.lock().unwrap().push(n.to_string());
+            }
+            let theirs = self.helper + SHIFT;
+            let refs = if self.none {
+                json!([])
+            } else {
+                json!([
+                    {"from": format!("0x{:x}", theirs + 8), "type": "UNCONDITIONAL_CALL", "call": true, "data": false, "function": "FUN_helper", "function_address": format!("0x{theirs:x}")},
+                    {"from": format!("ram:{:08x}", theirs + 0x400), "type": "READ", "call": false, "data": true},
+                ])
+            };
+            Ok(Some(
+                json!({"address": format!("0x{address:x}"), "references": refs, "truncated": false, "instructions": 1234, "functions": 56, "analysis_cut_short": false}),
+            ))
+        }
+    }
+
+    /// Code the built-in decoder doesn't read (an unknown machine): references, callers and a
+    /// name's references come from the deep engine, moved into our addresses, and an empty answer
+    /// says what was searched.
+    #[test]
+    fn references_to_code_we_dont_decode_come_from_the_deep_engine() {
+        let (mut elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        elf[18..20].copy_from_slice(&0x7fffu16.to_le_bytes());
+        let e = engine_with("prog", &elf);
+        let helper = call(&e, "native_function_address_show", json!({"function": "helper"}));
+        let helper = u64::from_str_radix(helper["result"]["address"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+        // Without a deep engine it says so, not that nothing refers to it.
+        let err = call_err(&e, "native_xrefs_list", json!({"address": format!("{helper:#x}")}));
+        assert!(err.message.contains("couldn't list its references"), "{}", err.message);
+        let referrer = Arc::new(Referrer { helper, asked: AtomicU64::new(0), named: Default::default(), none: false });
+        let install = |p: Arc<dyn DeepDecompiler>| {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(p) }));
+        };
+        install(referrer.clone());
+        let r = call(&e, "native_xrefs_list", json!({"address": format!("{helper:#x}")}));
+        assert_eq!(referrer.asked.load(Ordering::SeqCst), helper + SHIFT, "asked in Ghidra's addresses");
+        let rows = r["result"]["references_to"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{r}");
+        assert_eq!(rows[0]["from"], format!("{:#x}", helper + 8));
+        assert_eq!((rows[0]["kind"].as_str(), rows[0]["function"].as_str()), (Some("call"), Some("helper")), "our name for the caller");
+        assert_eq!((rows[1]["from"].as_str(), rows[1]["access"].as_str()), (Some(format!("{:#x}", helper + 0x400).as_str()), Some("read")));
+        assert!(r["summary"].as_str().unwrap().contains("by Ghidra's references"), "{r}");
+        let reads = call(&e, "native_xrefs_list", json!({"address": format!("{helper:#x}"), "access": "write"}));
+        assert_eq!(reads["result"]["total"], 0);
+        // Callers: only the call.
+        let c = call(&e, "native_function_callers_list", json!({"function": "helper"}));
+        assert_eq!(c["result"]["callers"].as_array().unwrap().len(), 1, "{c}");
+        // By name.
+        let n = call(&e, "native_name_xrefs_list", json!({"name": "helper"}));
+        assert_eq!(n["result"]["total"], 2, "{n}");
+        // Nothing found: said with what was searched, and not as a sure answer.
+        // The symbol's name went with each ask, so the engine finds it in any address space.
+        assert_eq!(*referrer.named.lock().unwrap(), ["helper", "helper", "helper", "helper"]);
+        install(Arc::new(Referrer { helper, asked: AtomicU64::new(0), named: Default::default(), none: true }));
+        let r = call(&e, "native_xrefs_list", json!({"address": format!("{helper:#x}")}));
+        let why = r["limitations"].as_array().unwrap().iter().find(|x| x["code"] == "no_references_found").expect("an empty answer says so");
+        assert!(why["message"].as_str().unwrap().contains("1234 instructions in 56 functions"), "{why}");
+        assert_eq!(r["confidence"], "inferred");
+        assert_eq!(r["environment"]["engine"], "ghidra", "the evidence names the engine");
     }
 }
