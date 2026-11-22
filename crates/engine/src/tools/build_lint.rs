@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "build_lint_run",
         title: "Lint the app's code",
-        summary: "Lint the app's code with the code standards' rulesets, as the check after each build does. Clippy (every warning an error) for each Cargo project; clang-tidy, or else the compiler's warnings as errors, for C and C++ (CODE-STANDARDS.md lists the rules). The same check runs after each build and a build with findings doesn't pass. Returns the count for each rule first, then the findings (file, line, rule, message), paged with offset; rule narrows them to one rule. Code that couldn't be linted (no linter installed) is listed, not failed.",
+        summary: "Lint the app's code with the code standards' rulesets, as the check after each build does. Clippy (every warning an error) for each Cargo project; clang-tidy, or else the compiler's warnings as errors, for C and C++ (CODE-STANDARDS.md lists the rules). The same check runs after each build and a build with findings doesn't pass. Returns the count for each rule and for each file first, then the findings (file, line, rule, message), paged with offset; rule narrows them to one rule, file to one file or folder (`kernel/src/bio.rs`, `kernel/`). Code that couldn't be linted (no linter installed) is listed, not failed.",
         beginner: "Checks the code against the project's code standards.",
         toolset: Toolset::Build,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
@@ -38,6 +38,10 @@ pub struct LintParams {
     /// Only this rule's findings, as `by_rule` names it.
     #[serde(default)]
     pub rule: Option<String>,
+    /// Only the findings in this file, or under this folder, as `by_file` names them
+    /// (`kernel/src/bio.rs`, `kernel/`).
+    #[serde(default)]
+    pub file: Option<String>,
     /// Findings to skip (the next page).
     #[serde(default)]
     pub offset: Option<usize>,
@@ -58,6 +62,29 @@ pub fn advice(report: &Report) -> &'static str {
     }
 }
 
+/// The findings of one rule, in one file or folder, or all. A folder matches what's under it, with
+/// or without a trailing `/`; `\` is read as `/`.
+fn select<'a>(findings: &'a [lint::Finding], rule: Option<&str>, file: Option<&str>) -> Vec<&'a lint::Finding> {
+    let file = file.map(|f| f.trim().replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string());
+    findings
+        .iter()
+        .filter(|f| rule.is_none_or(|r| f.rule == r))
+        .filter(|f| file.as_deref().is_none_or(|want| f.file == want || f.file.starts_with(&format!("{want}/"))))
+        .collect()
+}
+
+/// How many findings each file has, most first. A builder wrote its own lint script for this,
+/// and with it the old rules, so its count went on including a rule the check no longer applies.
+fn by_file(findings: &[lint::Finding]) -> Vec<Value> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for f in findings {
+        *counts.entry(f.file.as_str()).or_default() += 1;
+    }
+    let mut rows: Vec<(&str, usize)> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    rows.into_iter().map(|(file, n)| json!({"file": file, "findings": n})).collect()
+}
+
 fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: LintParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -66,13 +93,14 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     ctx.report(None, "Linting the app's code…");
     let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws), clang_tidy: true, compiler: None };
     let report = lint::lint(&ws.app_dir(), &run);
-    let chosen: Vec<&lint::Finding> = report.findings.iter().filter(|f| p.rule.as_deref().is_none_or(|r| f.rule == r)).collect();
+    let chosen = select(&report.findings, p.rule.as_deref(), p.file.as_deref());
     let offset = p.offset.unwrap_or(0);
     let page: Vec<&&lint::Finding> = chosen.iter().skip(offset).take(PAGE).collect();
     let mut v = json!({
         "passed": report.passed(),
         "total": report.total,
         "by_rule": report.by_rule,
+        "by_file": by_file(&report.findings),
         "findings": page,
         "ran": report.ran,
     });
@@ -94,6 +122,32 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
 #[cfg(test)]
 mod tests {
     use crate::inbox::InboxDir;
+
+    fn finding(file: &str, rule: &str) -> crate::lint::Finding {
+        crate::lint::Finding { file: file.into(), line: 1, rule: rule.into(), message: String::new() }
+    }
+
+    /// Findings by file, most first, and narrowed to a file or a folder (not a name that only
+    /// starts the same), alone or with a rule.
+    #[test]
+    fn findings_are_counted_by_file_and_narrowed_to_one() {
+        let all = [
+            finding("kernel/src/bio.rs", "clippy::a"),
+            finding("kernel/src/bio.rs", "clippy::b"),
+            finding("kernel/src/bio_extra.rs", "clippy::a"),
+            finding("host/src/main.rs", "clippy::a"),
+        ];
+        let rows = super::by_file(&all);
+        assert_eq!(rows[0], json!({"file": "kernel/src/bio.rs", "findings": 2}));
+        assert_eq!(rows.len(), 3);
+        let files = |v: Vec<&crate::lint::Finding>| v.iter().map(|f| f.file.clone()).collect::<Vec<_>>();
+        assert_eq!(files(super::select(&all, None, Some("kernel/src/bio.rs"))), ["kernel/src/bio.rs", "kernel/src/bio.rs"]);
+        assert_eq!(super::select(&all, None, Some("kernel\\")).len(), 3, "a folder, written either way");
+        assert_eq!(super::select(&all, None, Some("./kernel/src/")).len(), 3);
+        assert_eq!(files(super::select(&all, Some("clippy::a"), Some("kernel/src/bio.rs"))), ["kernel/src/bio.rs"]);
+        assert_eq!(super::select(&all, None, None).len(), 4);
+        assert!(super::select(&all, None, Some("kernel/src/bio")).is_empty(), "a name that only starts the same isn't a folder");
+    }
     use crate::workspace::{TargetRef, Workspace};
     use crate::{CallOptions, Caller, Consent, Engine};
     use serde_json::json;
