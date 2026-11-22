@@ -1202,12 +1202,21 @@ impl<'a> Scanner<'a> {
         if self.r.u16_le(i + 510)? != 0xaa55 {
             return None;
         }
+        if self.at(i + 3, b"EXFAT   ") || self.at(i + 3, b"NTFS    ") {
+            return self.exfat_or_ntfs(i);
+        }
         let bps = self.r.u16_le(i + 11)?;
         let spc = self.r.u8(i + 13)?;
         let reserved = self.r.u16_le(i + 14)?;
         let fats = self.r.u8(i + 16)?;
         let media = self.r.u8(i + 21)?;
         if !matches!(bps, 512 | 1024 | 2048 | 4096) || !spc.is_power_of_two() || reserved == 0 || !matches!(fats, 1 | 2) || (media < 0xf8 && media != 0xf0) {
+            return None;
+        }
+        // FAT32 keeps a copy of its boot sector at sector 6: that's the volume already found, not
+        // another one.
+        let back = usize::from(bps) * 6;
+        if i >= back && self.data.get(i - back..i - back + 90) == self.data.get(i..i + 90) {
             return None;
         }
         if !self.probe("fat") {
@@ -1237,8 +1246,45 @@ impl<'a> Scanner<'a> {
             Family::Filesystem,
             format!("{} filesystem {label:?}", kind.to_uppercase()),
             "medium",
-            Unpack::Carve,
+            Unpack::Filesystem,
             json!({"label": label, "bytes_per_sector": bps, "sectors": sectors, "truncated": cut}),
+        ))
+    }
+
+    /// exFAT and NTFS boot sectors: both name themselves at byte 3 and give a 64-bit sector count.
+    fn exfat_or_ntfs(&mut self, i: usize) -> Option<Region> {
+        let exfat = self.at(i + 3, b"EXFAT   ");
+        let kind = if exfat { "exfat" } else { "ntfs" };
+        if !self.probe(kind) {
+            return None;
+        }
+        let (bps, sectors) = if exfat {
+            let shift = self.r.u8(i + 108)?;
+            if !(9..=12).contains(&shift) {
+                return None;
+            }
+            (1u64 << shift, self.r.u64_le(i + 72)?)
+        } else {
+            let bps = self.r.u16_le(i + 11)?;
+            if !matches!(bps, 512 | 1024 | 2048 | 4096) {
+                return None;
+            }
+            // NTFS's count leaves out the backup boot sector at the end.
+            (u64::from(bps), self.r.u64_le(i + 40)?.checked_add(1)?)
+        };
+        if sectors == 0 {
+            return None;
+        }
+        let (len, cut) = clamp(sectors.checked_mul(bps)?, i, self.data.len());
+        Some(reg(
+            i,
+            Some(len),
+            kind,
+            Family::Filesystem,
+            format!("{} filesystem, {sectors} sectors of {bps} bytes", if exfat { "exFAT" } else { "NTFS" }),
+            "high",
+            Unpack::Filesystem,
+            json!({"bytes_per_sector": bps, "sectors": sectors, "truncated": cut}),
         ))
     }
 

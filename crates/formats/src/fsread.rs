@@ -10,9 +10,12 @@
 use serde::Serialize;
 
 pub mod cramfs;
+pub mod exfat;
 pub mod extfs;
+pub mod fat;
 pub mod hfs;
 pub mod jffs2;
+pub mod ntfs;
 pub mod romfs;
 pub mod squashfs;
 pub mod xv6fs;
@@ -124,6 +127,9 @@ pub fn read(kind: &str, data: &[u8], limits: &Limits) -> Option<FsImage> {
         "jffs2" => Some(jffs2::read(data, limits)),
         "hfs" | "hfsplus" | "mfs" => Some(hfs::read(data, limits)),
         "xv6" => Some(xv6fs::read(data, limits)),
+        "fat" | "fat12" | "fat16" | "fat32" => Some(fat::read(data, limits)),
+        "exfat" => Some(exfat::read(data, limits)),
+        "ntfs" => Some(ntfs::read(data, limits)),
         _ => None,
     }
 }
