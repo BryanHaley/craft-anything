@@ -91,7 +91,7 @@ pub fn same(expected: &Value, got: &Value) -> bool {
 }
 
 /// The newest .NET SDK's target framework (`net10.0`), from `dotnet --list-sdks`.
-fn framework() -> Result<String, ToolError> {
+pub(crate) fn framework() -> Result<String, ToolError> {
     let out = Process::new("dotnet")
         .args(["--list-sdks"])
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")

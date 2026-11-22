@@ -1,0 +1,218 @@
+TranslationUnitDecl 0x27559407928 <<invalid sloc>> <invalid sloc>
+|-TypedefDecl 0x27559408300 <<invalid sloc>> <invalid sloc> implicit __int128_t '__int128'
+| `-BuiltinType 0x27559407ef0 '__int128'
+|-TypedefDecl 0x27559408378 <<invalid sloc>> <invalid sloc> implicit __uint128_t 'unsigned __int128'
+| `-BuiltinType 0x27559407f10 'unsigned __int128'
+|-TypedefDecl 0x27559408750 <<invalid sloc>> <invalid sloc> implicit __NSConstantString '__NSConstantString_tag'
+| `-RecordType 0x27559408710 '__NSConstantString_tag' canonical
+|   `-CXXRecord 0x275594083d8 '__NSConstantString_tag'
+|-TypedefDecl 0x27559408210 <<invalid sloc>> <invalid sloc> implicit __builtin_ms_va_list 'char *'
+| `-PointerType 0x275594081c0 'char *'
+|   `-BuiltinType 0x275594079d0 'char'
+|-TypedefDecl 0x27559408288 <<invalid sloc>> <invalid sloc> implicit __builtin_va_list 'char *'
+| `-PointerType 0x275594081c0 'char *'
+|   `-BuiltinType 0x275594079d0 'char'
+|-NamespaceDecl 0x275594087b0 <fixture.cpp:1:1, line:18:1> line:1:11 referenced game external-linkage
+| |-CXXRecordDecl 0x27559408840 <line:2:1, col:127> col:8 struct Vec definition external-linkage
+| | |-DefinitionData pass_in_registers standard_layout trivially_copyable has_user_declared_ctor can_const_default_init
+| | | |-DefaultConstructor defaulted_is_constexpr
+| | | |-CopyConstructor simple trivial has_const_param needs_implicit implicit_has_const_param
+| | | |-MoveConstructor exists simple trivial needs_implicit
+| | | |-CopyAssignment simple trivial has_const_param needs_implicit implicit_has_const_param
+| | | |-MoveAssignment exists simple trivial needs_implicit
+| | | `-Destructor simple irrelevant trivial constexpr needs_implicit
+| | |-CXXRecordDecl 0x2755acdd9a0 <col:1, col:8> col:8 implicit referenced struct Vec
+| | |-FieldDecl 0x2755acdda68 <col:14, col:18> col:18 referenced x 'int'
+| | |-FieldDecl 0x2755acddad8 <col:14, col:21> col:21 referenced y 'int'
+| | |-CXXConstructorDecl 0x2755acddd88 <col:24, col:56> col:24 Vec 'void (int, int)' implicit-inline external-linkage
+| | | |-ParmVarDecl 0x2755acddba0 <col:28, col:32> col:32 used a 'int'
+| | | |-ParmVarDecl 0x2755acddc28 <col:35, col:39> col:39 used b 'int'
+| | | |-CXXCtorInitializer Field 0x2755acdda68 'x' 'int'
+| | | | `-ImplicitCastExpr 0x2755acde168 <col:46> 'int' <LValueToRValue>
+| | | |   `-DeclRefExpr 0x2755acde128 <col:46> 'int' lvalue ParmVar 0x2755acddba0 'a' 'int'
+| | | |-CXXCtorInitializer Field 0x2755acddad8 'y' 'int'
+| | | | `-ImplicitCastExpr 0x2755acde1e0 <col:52> 'int' <LValueToRValue>
+| | | |   `-DeclRefExpr 0x2755acde1a0 <col:52> 'int' lvalue ParmVar 0x2755acddc28 'b' 'int'
+| | | `-CompoundStmt 0x2755acde228 <col:55, col:56>
+| | `-CXXMethodDecl 0x2755acde048 <col:58, col:125> col:63 operator== 'bool (const Vec &) const' implicit-inline external-linkage
+| |   |-ParmVarDecl 0x2755acddee8 <col:74, col:85> col:85 used o 'const Vec &'
+| |   `-CompoundStmt 0x2755acde428 <col:94, col:125>
+| |     `-ReturnStmt 0x2755acde418 <col:96, col:122>
+| |       `-BinaryOperator 0x2755acde3f8 <col:103, col:122> 'bool' '&&'
+| |         |-BinaryOperator 0x2755acde2f8 <col:103, col:110> 'bool' '=='
+| |         | |-ImplicitCastExpr 0x2755acde2c8 <col:103> 'int' <LValueToRValue>
+| |         | | `-MemberExpr 0x2755acde248 <col:103> 'const int' lvalue ->x 0x2755acdda68
+| |         | |   `-CXXThisExpr 0x2755acde238 <col:103> 'const game::Vec *' implicit this
+| |         | `-ImplicitCastExpr 0x2755acde2e0 <col:108, col:110> 'int' <LValueToRValue>
+| |         |   `-MemberExpr 0x2755acde298 <col:108, col:110> 'const int' lvalue .x 0x2755acdda68
+| |         |     `-DeclRefExpr 0x2755acde278 <col:108> 'const Vec' lvalue ParmVar 0x2755acddee8 'o' 'const Vec &'
+| |         `-BinaryOperator 0x2755acde3d8 <col:115, col:122> 'bool' '=='
+| |           |-ImplicitCastExpr 0x2755acde3a8 <col:115> 'int' <LValueToRValue>
+| |           | `-MemberExpr 0x2755acde328 <col:115> 'const int' lvalue ->y 0x2755acddad8
+| |           |   `-CXXThisExpr 0x2755acde318 <col:115> 'const game::Vec *' implicit this
+| |           `-ImplicitCastExpr 0x2755acde3c0 <col:120, col:122> 'int' <LValueToRValue>
+| |             `-MemberExpr 0x2755acde378 <col:120, col:122> 'const int' lvalue .y 0x2755acddad8
+| |               `-DeclRefExpr 0x2755acde358 <col:120> 'const Vec' lvalue ParmVar 0x2755acddee8 'o' 'const Vec &'
+| |-CXXRecordDecl 0x2755acde448 <line:3:1, line:12:1> line:3:7 referenced class Player definition external-linkage
+| | |-DefinitionData standard_layout has_user_declared_ctor can_const_default_init
+| | | |-DefaultConstructor exists non_trivial user_provided defaulted_is_constexpr
+| | | |-CopyConstructor simple trivial has_const_param implicit_has_const_param
+| | | |-MoveConstructor
+| | | |-CopyAssignment simple trivial has_const_param needs_implicit implicit_has_const_param
+| | | |-MoveAssignment
+| | | `-Destructor non_trivial user_declared
+| | |-CXXRecordDecl 0x2755acde560 <col:1, col:7> col:7 implicit referenced class Player
+| | |-AccessSpecDecl 0x2755acde610 <line:4:1, col:7> col:1 public
+| | |-CXXConstructorDecl 0x2755acde728 <line:5:3, col:10> col:3 used Player 'void ()' external-linkage
+| | |-CXXDestructorDecl 0x2755acde848 <line:6:3, col:14> col:3 used ~Player 'void () noexcept' implicit-inline external-linkage
+| | | `-CompoundStmt 0x2755acdc040 <col:13, col:14>
+| | |-CXXMethodDecl 0x2755acdb7c8 <line:7:3, col:15> col:7 used score 'int () noexcept' external-linkage
+| | |-FunctionTemplateDecl 0x2755acdbcb8 <line:8:3, col:90> col:27 clamp external-linkage
+| | | |-TemplateTypeParmDecl 0x2755acdb890 <col:13, col:22> col:22 referenced typename depth 0 index 0 T
+| | | |-CXXMethodDecl 0x2755acdbc08 <col:25, col:90> col:27 clamp 'T (T, T, T)' implicit-inline
+| | | | |-ParmVarDecl 0x2755acdb978 <col:33, col:35> col:35 referenced v 'T'
+| | | | |-ParmVarDecl 0x2755acdb9f8 <col:38, col:40> col:40 referenced lo 'T'
+| | | | |-ParmVarDecl 0x2755acdba78 <col:44, col:46> col:46 referenced hi 'T'
+| | | | `-CompoundStmt 0x2755acdc1e0 <col:50, col:90>
+| | | |   `-ReturnStmt 0x2755acdc1d0 <col:52, col:87>
+| | | |     `-ConditionalOperator 0x2755acdc1a0 <col:59, col:87> '<dependent type>'
+| | | |       |-BinaryOperator 0x2755acdc090 <col:59, col:63> '<dependent type>' '<'
+| | | |       | |-DeclRefExpr 0x2755acdc050 <col:59> 'T' lvalue ParmVar 0x2755acdb978 'v' 'T'
+| | | |       | `-DeclRefExpr 0x2755acdc070 <col:63> 'T' lvalue ParmVar 0x2755acdb9f8 'lo' 'T'
+| | | |       |-DeclRefExpr 0x2755acdc0b0 <col:68> 'T' lvalue ParmVar 0x2755acdb9f8 'lo' 'T'
+| | | |       `-ConditionalOperator 0x2755acdc170 <col:73, col:87> '<dependent type>'
+| | | |         |-BinaryOperator 0x2755acdc110 <col:73, col:77> '<dependent type>' '>'
+| | | |         | |-DeclRefExpr 0x2755acdc0d0 <col:73> 'T' lvalue ParmVar 0x2755acdb978 'v' 'T'
+| | | |         | `-DeclRefExpr 0x2755acdc0f0 <col:77> 'T' lvalue ParmVar 0x2755acdba78 'hi' 'T'
+| | | |         |-DeclRefExpr 0x2755acdc130 <col:82> 'T' lvalue ParmVar 0x2755acdba78 'hi' 'T'
+| | | |         `-DeclRefExpr 0x2755acdc150 <col:87> 'T' lvalue ParmVar 0x2755acdb978 'v' 'T'
+| | | |-CXXMethodDecl 0x2755acdcc28 <col:25, col:90> col:27 used clamp 'int (int, int, int)' implicit_instantiation implicit-inline instantiated_from 0x2755acdbc08 external-linkage
+| | | | |-TemplateArgument type 'int'
+| | | | | `-BuiltinType 0x27559407a30 'int'
+| | | | |-ParmVarDecl 0x2755acdc9e8 <col:33, col:35> col:35 used v 'int'
+| | | | |-ParmVarDecl 0x2755acdca68 <col:38, col:40> col:40 used lo 'int'
+| | | | |-ParmVarDecl 0x2755acdcae8 <col:44, col:46> col:46 used hi 'int'
+| | | | `-CompoundStmt 0x2755ace11b0 <col:50, col:90>
+| | | |   `-ReturnStmt 0x2755ace11a0 <col:52, col:87>
+| | | |     `-ImplicitCastExpr 0x2755ace1188 <col:59, col:87> 'int' <LValueToRValue>
+| | | |       `-ConditionalOperator 0x2755ace1158 <col:59, col:87> 'int' lvalue
+| | | |         |-BinaryOperator 0x2755ace1000 <col:59, col:63> 'bool' '<'
+| | | |         | |-ImplicitCastExpr 0x2755ace0fd0 <col:59> 'int' <LValueToRValue>
+| | | |         | | `-DeclRefExpr 0x2755ace0f60 <col:59> 'int' lvalue ParmVar 0x2755acdc9e8 'v' 'int'
+| | | |         | `-ImplicitCastExpr 0x2755ace0fe8 <col:63> 'int' <LValueToRValue>
+| | | |         |   `-DeclRefExpr 0x2755ace0f98 <col:63> 'int' lvalue ParmVar 0x2755acdca68 'lo' 'int'
+| | | |         |-DeclRefExpr 0x2755ace1020 <col:68> 'int' lvalue ParmVar 0x2755acdca68 'lo' 'int'
+| | | |         `-ConditionalOperator 0x2755ace1128 <col:73, col:87> 'int' lvalue
+| | | |           |-BinaryOperator 0x2755ace10c8 <col:73, col:77> 'bool' '>'
+| | | |           | |-ImplicitCastExpr 0x2755ace1098 <col:73> 'int' <LValueToRValue>
+| | | |           | | `-DeclRefExpr 0x2755ace1040 <col:73> 'int' lvalue ParmVar 0x2755acdc9e8 'v' 'int'
+| | | |           | `-ImplicitCastExpr 0x2755ace10b0 <col:77> 'int' <LValueToRValue>
+| | | |           |   `-DeclRefExpr 0x2755ace1060 <col:77> 'int' lvalue ParmVar 0x2755acdcae8 'hi' 'int'
+| | | |           |-DeclRefExpr 0x2755ace10e8 <col:82> 'int' lvalue ParmVar 0x2755acdcae8 'hi' 'int'
+| | | |           `-DeclRefExpr 0x2755ace1108 <col:87> 'int' lvalue ParmVar 0x2755acdc9e8 'v' 'int'
+| | | `-CXXMethodDecl 0x2755acdd268 <col:25, col:90> col:27 used clamp 'double (double, double, double)' implicit_instantiation implicit-inline instantiated_from 0x2755acdbc08 external-linkage
+| | |   |-TemplateArgument type 'double'
+| | |   | `-BuiltinType 0x27559407b50 'double'
+| | |   |-ParmVarDecl 0x2755acdd028 <col:33, col:35> col:35 used v 'double'
+| | |   |-ParmVarDecl 0x2755acdd0a8 <col:38, col:40> col:40 used lo 'double'
+| | |   |-ParmVarDecl 0x2755acdd128 <col:44, col:46> col:46 used hi 'double'
+| | |   `-CompoundStmt 0x2755ace1418 <col:50, col:90>
+| | |     `-ReturnStmt 0x2755ace1408 <col:52, col:87>
+| | |       `-ImplicitCastExpr 0x2755ace13f0 <col:59, col:87> 'double' <LValueToRValue>
+| | |         `-ConditionalOperator 0x2755ace13c0 <col:59, col:87> 'double' lvalue
+| | |           |-BinaryOperator 0x2755ace1268 <col:59, col:63> 'bool' '<'
+| | |           | |-ImplicitCastExpr 0x2755ace1238 <col:59> 'double' <LValueToRValue>
+| | |           | | `-DeclRefExpr 0x2755ace11c8 <col:59> 'double' lvalue ParmVar 0x2755acdd028 'v' 'double'
+| | |           | `-ImplicitCastExpr 0x2755ace1250 <col:63> 'double' <LValueToRValue>
+| | |           |   `-DeclRefExpr 0x2755ace1200 <col:63> 'double' lvalue ParmVar 0x2755acdd0a8 'lo' 'double'
+| | |           |-DeclRefExpr 0x2755ace1288 <col:68> 'double' lvalue ParmVar 0x2755acdd0a8 'lo' 'double'
+| | |           `-ConditionalOperator 0x2755ace1390 <col:73, col:87> 'double' lvalue
+| | |             |-BinaryOperator 0x2755ace1330 <col:73, col:77> 'bool' '>'
+| | |             | |-ImplicitCastExpr 0x2755ace1300 <col:73> 'double' <LValueToRValue>
+| | |             | | `-DeclRefExpr 0x2755ace12a8 <col:73> 'double' lvalue ParmVar 0x2755acdd028 'v' 'double'
+| | |             | `-ImplicitCastExpr 0x2755ace1318 <col:77> 'double' <LValueToRValue>
+| | |             |   `-DeclRefExpr 0x2755ace12c8 <col:77> 'double' lvalue ParmVar 0x2755acdd128 'hi' 'double'
+| | |             |-DeclRefExpr 0x2755ace1350 <col:82> 'double' lvalue ParmVar 0x2755acdd128 'hi' 'double'
+| | |             `-DeclRefExpr 0x2755ace1370 <col:87> 'double' lvalue ParmVar 0x2755acdd028 'v' 'double'
+| | |-CXXConversionDecl 0x2755acdbdf8 <line:9:3, col:40> col:3 operator bool 'bool () const' implicit-inline external-linkage
+| | | `-CompoundStmt 0x2755acdc218 <col:25, col:40>
+| | |   `-ReturnStmt 0x2755acdc208 <col:27, col:34>
+| | |     `-CXXBoolLiteralExpr 0x2755acdc1f8 <col:34> 'bool' true
+| | |-AccessSpecDecl 0x2755acdbed0 <line:10:1, col:8> col:1 private
+| | |-FieldDecl 0x2755acdbfc0 <line:11:3, col:13> col:7 path 'int[4]'
+| | `-CXXConstructorDecl 0x2755acdc368 <line:3:7> col:7 implicit constexpr Player 'void (const Player &)' inline default trivial noexcept-unevaluated 0x2755acdc368 external-linkage
+| |   `-ParmVarDecl 0x2755acdc4a8 <col:7> col:7 'const Player &'
+| |-CXXConstructorDecl 0x2755acdc530 parent 0x2755acde448 prev 0x2755acde728 <line:13:1, col:28> col:9 used Player 'void ()' external-linkage
+| | |-CXXCtorInitializer Field 0x2755acdbfc0 'path' 'int[4]'
+| | | `-ImplicitValueInitExpr 0x2755acdc678 <<invalid sloc>> 'int[4]'
+| | `-CompoundStmt 0x2755acdc6b0 <col:27, col:28>
+| `-CXXMethodDecl 0x2755acdea48 parent 0x2755acde448 prev 0x2755acdb7c8 <line:14:1, line:17:1> line:14:13 used score 'int () noexcept' external-linkage
+|   `-CompoundStmt 0x2755acdd478 <col:30, line:17:1>
+|     |-DeclStmt 0x2755acdf7c0 <line:15:3, col:39>
+|     | `-VarDecl 0x2755acdeba0 <col:3, col:38> col:8 used f '(lambda at fixture.cpp:15:12)' cinit
+|     |   `-LambdaExpr 0x2755acdf598 <col:12, col:38> '(lambda at fixture.cpp:15:12)'
+|     |     |-CXXRecordDecl 0x2755acdec10 <col:12> col:12 implicit class definition
+|     |     | |-DefinitionData lambda pass_in_registers empty standard_layout trivially_copyable trivial literal has_constexpr_non_copy_move_ctor can_const_default_init
+|     |     | | |-DefaultConstructor exists trivial constexpr needs_implicit defaulted_is_constexpr
+|     |     | | |-CopyConstructor simple trivial has_const_param needs_implicit implicit_has_const_param
+|     |     | | |-MoveConstructor exists simple trivial needs_implicit
+|     |     | | |-CopyAssignment simple trivial has_const_param needs_implicit implicit_has_const_param
+|     |     | | |-MoveAssignment exists simple trivial needs_implicit
+|     |     | | `-Destructor simple irrelevant trivial constexpr
+|     |     | |-CXXMethodDecl 0x2755acded50 <col:20, col:38> col:12 used constexpr operator() 'int (int) const' inline internal-linkage
+|     |     | | |-ParmVarDecl 0x2755acdee28 <col:15, col:19> col:19 used a 'int'
+|     |     | | `-CompoundStmt 0x2755acdf148 <col:22, col:38>
+|     |     | |   `-ReturnStmt 0x2755acdf138 <col:24, col:35>
+|     |     | |     `-BinaryOperator 0x2755acdef90 <col:31, col:35> 'int' '*'
+|     |     | |       |-ImplicitCastExpr 0x2755acdef78 <col:31> 'int' <LValueToRValue>
+|     |     | |       | `-DeclRefExpr 0x2755acdef38 <col:31> 'int' lvalue ParmVar 0x2755acdee28 'a' 'int'
+|     |     | |       `-IntegerLiteral 0x2755acdef58 <col:35> 'int' 2
+|     |     | |-CXXConversionDecl 0x2755acdf3b8 <col:12, col:38> col:12 implicit constexpr operator int (*)(int) 'int (*() const noexcept)(int)' inline internal-linkage
+|     |     | |-CXXMethodDecl 0x2755acdf478 <col:12, col:38> col:12 implicit __invoke 'int (int)' static inline internal-linkage
+|     |     | | `-ParmVarDecl 0x2755acdf348 <col:15, col:19> col:19 a 'int'
+|     |     | `-CXXDestructorDecl 0x2755acdf5c8 <col:12> col:12 implicit referenced constexpr ~(lambda at fixture.cpp:15:12) 'void () noexcept' inline default trivial internal-linkage
+|     |     `-CompoundStmt 0x2755acdf148 <col:22, col:38>
+|     |       `-ReturnStmt 0x2755acdf138 <col:24, col:35>
+|     |         `-BinaryOperator 0x2755acdef90 <col:31, col:35> 'int' '*'
+|     |           |-ImplicitCastExpr 0x2755acdef78 <col:31> 'int' <LValueToRValue>
+|     |           | `-DeclRefExpr 0x2755acdef38 <col:31> 'int' lvalue ParmVar 0x2755acdee28 'a' 'int'
+|     |           `-IntegerLiteral 0x2755acdef58 <col:35> 'int' 2
+|     `-ReturnStmt 0x2755acdd468 <line:16:3, col:53>
+|       `-ImplicitCastExpr 0x2755acdd450 <col:10, col:53> 'int' <FloatingToIntegral>
+|         `-BinaryOperator 0x2755acdd430 <col:10, col:53> 'double' '+'
+|           |-ImplicitCastExpr 0x2755acdd418 <col:10, col:30> 'double' <IntegralToFloating>
+|           | `-BinaryOperator 0x2755acdcea0 <col:10, col:30> 'int' '+'
+|           |   |-CXXOperatorCallExpr 0x2755acdf908 <col:10, col:13> 'int' '()'
+|           |   | |-ImplicitCastExpr 0x2755acdf8a0 <col:11, col:13> 'int (*)(int) const' <FunctionToPointerDecay>
+|           |   | | `-DeclRefExpr 0x2755acdf818 <col:11, col:13> 'int (int) const' lvalue CXXMethod 0x2755acded50 'operator()' 'int (int) const'
+|           |   | |-ImplicitCastExpr 0x2755acdf8f0 <col:10> 'const (lambda at fixture.cpp:15:12)' lvalue <NoOp>
+|           |   | | `-DeclRefExpr 0x2755acdf7d8 <col:10> '(lambda at fixture.cpp:15:12)' lvalue Var 0x2755acdeba0 'f' '(lambda at fixture.cpp:15:12)'
+|           |   | `-IntegerLiteral 0x2755acdf7f8 <col:12> 'int' 3
+|           |   `-CXXMemberCallExpr 0x2755acdcd98 <col:17, col:30> 'int'
+|           |     |-MemberExpr 0x2755acdcd48 <col:17> '<bound member function type>' ->clamp 0x2755acdcc28
+|           |     | `-CXXThisExpr 0x2755acdcd38 <col:17> 'game::Player *' implicit this
+|           |     |-IntegerLiteral 0x2755acdc878 <col:23> 'int' 1
+|           |     |-IntegerLiteral 0x2755acdc898 <col:26> 'int' 0
+|           |     `-IntegerLiteral 0x2755acdc8b8 <col:29> 'int' 2
+|           `-CXXMemberCallExpr 0x2755acdd3d8 <col:34, col:53> 'double'
+|             |-MemberExpr 0x2755acdd388 <col:34> '<bound member function type>' ->clamp 0x2755acdd268
+|             | `-CXXThisExpr 0x2755acdd378 <col:34> 'game::Player *' implicit this
+|             |-FloatingLiteral 0x2755acdcf28 <col:40> 'double' 1.000000e+00
+|             |-FloatingLiteral 0x2755acdcf48 <col:45> 'double' 0.000000e+00
+|             `-FloatingLiteral 0x2755acdcf68 <col:50> 'double' 2.000000e+00
+|-FunctionDecl 0x2755acdd570 <line:19:1, col:15> col:5 used helper 'int (int)' external-linkage
+| `-ParmVarDecl 0x2755acdd4b8 <col:12> col:15 'int'
+`-FunctionDecl 0x2755acdd6f0 <line:20:1, col:60> col:5 main 'int ()' external-linkage
+  `-CompoundStmt 0x2755ace0f40 <col:12, col:60>
+    |-DeclStmt 0x2755ace0db0 <col:14, col:28>
+    | `-VarDecl 0x2755ace0cd8 <col:14, col:27> col:27 used p 'game::Player' callinit destroyed
+    |   `-CXXConstructExpr 0x2755ace0d70 <col:27> 'game::Player' 'void ()'
+    `-ReturnStmt 0x2755ace0f30 <col:30, col:57>
+      `-BinaryOperator 0x2755ace0f10 <col:37, col:57> 'int' '+'
+        |-CXXMemberCallExpr 0x2755ace0e18 <col:37, col:45> 'int'
+        | `-MemberExpr 0x2755ace0de8 <col:37, col:39> '<bound member function type>' .score 0x2755acdea48
+        |   `-DeclRefExpr 0x2755ace0dc8 <col:37> 'game::Player' lvalue Var 0x2755ace0cd8 'p' 'game::Player'
+        `-CallExpr 0x2755ace0ee0 <col:49, col:57> 'int'
+          |-ImplicitCastExpr 0x2755ace0ec8 <col:49> 'int (*)(int)' <FunctionToPointerDecay>
+          | `-DeclRefExpr 0x2755ace0ea8 <col:49> 'int (int)' lvalue Function 0x2755acdd570 'helper' 'int (int)'
+          `-IntegerLiteral 0x2755ace0e88 <col:56> 'int' 1

@@ -29,6 +29,7 @@ pub mod registry;
 pub mod self_test;
 pub mod session;
 pub mod settings;
+pub mod source_fns;
 pub mod target;
 #[doc(hidden)]
 pub mod testing;

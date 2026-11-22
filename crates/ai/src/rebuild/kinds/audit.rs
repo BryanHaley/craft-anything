@@ -128,11 +128,48 @@ impl Check for AccuracyAuditCheck {
         if let Err(e) = cx.open_original() {
             return Ok(CheckResult::couldnt_check(self.id(), round, format!("the original couldn't be opened to audit against: {}", e.message)));
         }
+        // C, C++ and C# functions are found through clang's and Roslyn's syntax trees, once for
+        // every file the map names, and each body is cut from its file by its lines.
+        let compiled: Vec<std::path::PathBuf> = {
+            let mut files: Vec<std::path::PathBuf> = map
+                .functions
+                .iter()
+                .filter(|m| m.original.as_deref().is_some_and(|o| !o.trim().is_empty()))
+                .map(|m| app.join(&m.file))
+                .filter(|p| craft_anything_engine::source_fns::reads(p) && p.is_file())
+                .collect();
+            files.sort();
+            files.dedup();
+            files
+        };
+        let read = if compiled.is_empty() {
+            craft_anything_engine::source_fns::SourceRead::default()
+        } else {
+            let s = cx.stop();
+            craft_anything_engine::source_fns::read(
+                &app,
+                &compiled,
+                &cx.store_dir(),
+                std::time::Duration::from_secs(600),
+                std::sync::Arc::new(move || s.paused()),
+            )
+        };
         for m in &map.functions {
             let Some(original) = m.original.as_deref().map(str::trim).filter(|o| !o.is_empty()) else { continue };
             let cx_stop = cx.stop();
             cx_stop.check()?;
-            let code = std::fs::read_to_string(app.join(&m.file)).ok().and_then(|text| accuracy::function_source(&text, &m.name));
+            if let Some((_, why)) = read.unread.iter().find(|(f, _)| *f == m.file) {
+                couldnt.push(format!("{} (app/{} couldn't be read for its functions: {why})", m.name, m.file));
+                continue;
+            }
+            let code = std::fs::read_to_string(app.join(&m.file)).ok().and_then(|text| {
+                if craft_anything_engine::source_fns::reads(&app.join(&m.file)) {
+                    let f = read.functions.iter().find(|f| f.file == m.file && f.name == m.name)?;
+                    craft_anything_engine::source_fns::lines_of(&text, f.first_line, f.last_line)
+                } else {
+                    accuracy::function_source(&text, &m.name)
+                }
+            });
             let Some(code) = code else {
                 // A map entry for a function that isn't there is a wrong map, not an unknown: the
                 // xv6 build mapped one that didn't exist.

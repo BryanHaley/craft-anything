@@ -375,7 +375,7 @@ pub fn clang_tidy_checks() -> String {
 }
 
 /// A compilation database the project keeps (CMake's or Bear's), in app/ or a build folder.
-fn compile_db(app: &Path) -> Option<PathBuf> {
+pub(crate) fn compile_db(app: &Path) -> Option<PathBuf> {
     ["", "build", "out", "cmake-build-debug"].iter().map(|d| app.join(d)).find(|d| d.join("compile_commands.json").is_file())
 }
 
@@ -496,7 +496,7 @@ fn is_clang(program: &Path) -> bool {
 /// them on Windows only if nothing earlier on the PATH has one of the same name: Git for Windows
 /// puts its own, older MinGW folder first, and MSYS2's gcc then started cc1.exe with Git's
 /// libgmp and libzstd, which exited 127 with no output on every file.
-fn own_dir_first(program: &Path) -> std::ffi::OsString {
+pub(crate) fn own_dir_first(program: &Path) -> std::ffi::OsString {
     let rest = std::env::var_os("PATH").unwrap_or_default();
     let Some(dir) = program.parent().filter(|d| !d.as_os_str().is_empty()) else { return rest };
     let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest).filter(|p| p != dir));

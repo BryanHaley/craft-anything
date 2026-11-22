@@ -81,9 +81,12 @@ impl Check for AccuracyCheck {
         // Nothing invented: each function the build wrote maps to one of the original's routines
         // (or is glue, with a reason), and each routine symbols.md lists has a translation.
         let app = cx.ws.app_dir();
-        let defined = source_functions(&app);
+        let (defined, unread) = source_functions(&app, &cx.store_dir(), &cx.stop());
         match accuracy::read::<accuracy::FunctionMap>(&dir.join(accuracy::MAP)) {
-            Ok(map) => {
+            Ok(mut map) => {
+                // A file nobody could read (no clang, a missing header) says nothing about its
+                // functions: its map entries aren't "not in the source".
+                map.functions.retain(|m| !unread.iter().any(|(f, _)| *f == m.file));
                 let gaps = accuracy::compare_map(&defined, &map, &accuracy::symbol_routines(&symbols));
                 claims.push(Claim::new(
                     "Every function translates one of the original's routines (or is glue)",
@@ -176,14 +179,75 @@ impl Check for AccuracyCheck {
         } else {
             format!("{} {}", problems.join(" "), ACCURACY_CONTRACT)
         };
+        let note = if unread.is_empty() { note } else { format!("{note} {}", unread_note(&unread)) };
         Ok(CheckResult { claims, ..CheckResult::new(self.id(), round, passed, note) })
     }
 }
 
-/// The functions the build's source defines, with their files relative to app/: Rust, Go, Python,
-/// JavaScript and TypeScript files, outside build output, dependencies, tests and app/accuracy/.
-fn source_functions(app: &std::path::Path) -> Vec<(String, String)> {
-    const SKIP: &[&str] = &["target", "node_modules", "dist", "build", ".git", "tests", "test", "accuracy", "vendor", "Original"];
+/// What the check says about files it couldn't read for their functions: their functions weren't
+/// compared, which isn't a failure of the build.
+fn unread_note(unread: &[(String, String)]) -> String {
+    let shown: Vec<String> = unread.iter().take(5).map(|(f, why)| format!("{f} ({why})")).collect();
+    let more = unread.len().saturating_sub(shown.len());
+    format!(
+        "Couldn't read {} file(s) for their functions, so their functions weren't compared with map.json: {}{}.",
+        unread.len(),
+        shown.join("; "),
+        if more > 0 { format!(" and {more} more") } else { String::new() }
+    )
+}
+
+/// The functions the build's source defines, with their files relative to app/, and the files that
+/// couldn't be read with why: Rust, Go, Python, JavaScript and TypeScript by their keywords; C, C++
+/// and C# through clang's and Roslyn's syntax trees ([`craft_anything_engine::source_fns`]). Build
+/// output, dependencies, tests and app/accuracy/ are left out.
+fn source_functions(app: &std::path::Path, store: &std::path::Path, stop: &CheckStop) -> (Vec<NamedInFile>, Vec<NamedInFile>) {
+    let mut out = keyword_functions(app);
+    let compiled = compiled_sources(app);
+    if compiled.is_empty() {
+        return (out, Vec::new());
+    }
+    let s = stop.clone();
+    let limit = stop.time_left().map_or(SOURCE_READ_LIMIT, |left| SOURCE_READ_LIMIT.min(left));
+    let read = craft_anything_engine::source_fns::read(app, &compiled, store, limit, std::sync::Arc::new(move || s.paused()));
+    out.extend(read.functions.into_iter().map(|f| (f.name, f.file)));
+    (out, read.unread)
+}
+
+/// A function's name and its file (relative to app/); for an unread file, the file and why.
+type NamedInFile = (String, String);
+
+/// How long reading the C, C++ and C# files may take in one check.
+const SOURCE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The C, C++ and C# files under app/, outside the folders the keyword reader skips too.
+fn compiled_sources(app: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if depth < 8 && !SOURCE_SKIP.contains(&name.as_str()) && !name.starts_with('.') {
+                    stack.push((path, depth + 1));
+                }
+            } else if craft_anything_engine::source_fns::reads(&path) && out.len() < 2000 {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Folders no function reader looks in: build output, dependencies, tests, the accuracy files.
+const SOURCE_SKIP: &[&str] = &["target", "node_modules", "dist", "build", ".git", "tests", "test", "accuracy", "vendor", "Original", "obj", "bin"];
+
+/// The functions of the files read by their keywords (Rust, Go, Python, JavaScript, TypeScript).
+fn keyword_functions(app: &std::path::Path) -> Vec<(String, String)> {
+    const SKIP: &[&str] = SOURCE_SKIP;
     const SOURCE: &[&str] = &["rs", "go", "py", "js", "ts", "mjs"];
     let mut out = Vec::new();
     let mut stack = vec![(app.to_path_buf(), 0u8)];

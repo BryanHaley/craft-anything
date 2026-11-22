@@ -4647,6 +4647,38 @@ const GRAB_DAMAGE: &str = r#"{"version": 1, "routines": [{"name": "grab damage",
     {"input": {"rnd": 0.55}, "output": 15, "how": "emulated"},
     {"input": {"rnd": 0.99}, "output": 19, "how": "ran"}]}]}"#;
 
+/// A C file's functions are read through clang's syntax tree: one the map names isn't "not in the
+/// source", and one it leaves out is named. Without clang the file is said to be unread and its
+/// map entries aren't failed (a function nobody could see isn't a missing one). Before, C files
+/// weren't read at all, so every mapped C function failed as "not in the source".
+#[test]
+fn a_c_file_is_read_through_clang_or_said_to_be_unread() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    accuracy_files(&ws, GRAB_DAMAGE);
+    accuracy_rebuild(&ws, false);
+    std::fs::write(
+        ws.app_dir().join("src/engine.c"),
+        "static int clamp_hp(int hp);\n/* invented() isn't a call here */\nint\nclamp_hp(int hp)\n{\n  return hp < 0 ? 0 : hp;\n}\nint invented(void) { return 4; }\n",
+    )
+    .unwrap();
+    let map = ws.app_dir().join("accuracy/map.json");
+    let with_c = std::fs::read_to_string(&map)
+        .unwrap()
+        .replace(r#"{"name": "main""#, r#"{"name": "clamp_hp", "file": "src/engine.c", "glue": "keeps health at zero or more"}, {"name": "main""#);
+    std::fs::write(&map, with_c).unwrap();
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    assert!(!r.note.contains("clamp_hp is in map.json but not in the source"), "{}", r.note);
+    if craft_anything_platform::which::which("clang").or_else(|| craft_anything_platform::which::which("clang++")).is_some() {
+        assert!(!r.passed && r.note.contains("invented (src/engine.c) isn't in map.json"), "{}", r.note);
+        assert!(!r.note.contains("clamp_hp (src/engine.c) isn't in map.json"), "{}", r.note);
+    } else {
+        assert!(r.passed && r.note.contains("Couldn't read 1 file(s)") && r.note.contains("src/engine.c (clang isn't installed"), "{}", r.note);
+    }
+}
+
 /// A whole high accuracy check against a real built program: its interfaces match, every case of
 /// the original's routine passes through the program's own --routine-tests, and a routine that
 /// rounds where the original truncates fails on exactly the cases it gets wrong.
@@ -4833,6 +4865,57 @@ fn a_build_with_stack_that_doesnt_fit_is_refused() {
     let request = "Recreate this command-line program in Rust";
     assert!(new_project(&settings, &tool.display().to_string(), request, Place::In(&projects), Some("rust"), false, None).is_err());
     assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 0, "nothing left behind");
+}
+
+/// The audit takes a C function's body from the lines clang's tree gives (its return type on the
+/// line before its name, as xv6 writes them), and only that function; without clang the function
+/// can't be audited and says why, rather than "isn't in" its file.
+#[test]
+fn the_audit_reads_a_c_functions_body_through_clang() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let (elf, _) = craft_anything_testkit::elf64(craft_anything_testkit::ElfArch::X86_64, true);
+    let original = d.path().join("prog");
+    std::fs::write(&original, &elf).unwrap();
+    let ws = Workspace::create(d.path(), "Prog", "The same program", TargetRef::Local { path: original.clone() }).unwrap();
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("accuracy")).unwrap();
+    std::fs::write(
+        app.join("src/sum.c"),
+        "int other(void) { return 1; }\n\n// sum_to(n) isn't called here\nunsigned long\nsum_to(unsigned long n)\n{\n  unsigned long s = 0;\n  for (unsigned long i = 1; i <= n; i++)\n    s += i;\n  return s;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("accuracy/map.json"), r#"{"version": 1, "functions": [{"name": "sum_to", "file": "src/sum.c", "original": "helper"}]}"#).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([turn(vec![Block::Text { text: r#"{"matches": true, "differences": []}"#.into() }], StopReason::EndTurn)]),
+        seen: seen.clone(),
+    };
+    let mut w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let slot = crate::agent::ModelSlot {
+        name: "GMK".into(),
+        model: Box::new(script),
+        local: true,
+        effort: None,
+        max_turns: 1,
+        context_tokens: 0,
+        compact: None,
+        stall: None,
+    };
+    w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
+    let r = w.run_checks(&ws, &AuditKind, 1).unwrap().remove(0);
+    assert!(!r.note.contains("isn't in app/src/sum.c"), "{}", r.note);
+    if craft_anything_platform::which::which("clang").or_else(|| craft_anything_platform::which::which("clang++")).is_some() {
+        assert!(r.passed, "{} {:?}", r.note, r.claims);
+        let asked = seen.lock().unwrap()[0][0].text();
+        assert!(asked.contains("unsigned long\nsum_to(unsigned long n)\n{") && asked.contains("return s;\n}"), "{asked}");
+        assert!(!asked.contains("int other"), "only that function: {asked}");
+    } else {
+        assert!(r.note.contains("couldn't be read for its functions"), "{}", r.note);
+    }
 }
 
 /// High accuracy mode's last pass: each mapped function is audited line by line against the
