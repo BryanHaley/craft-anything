@@ -86,7 +86,7 @@ fn walk(data: &[u8], dir_off: usize, dir_size: usize, parent: &str, limits: &Lim
                     let target = file_data(data, &ino, limits, img).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                     img.entries.push(FsEntry::symlink(path, target));
                 }
-                _ => img.entries.push(FsEntry { path, kind: FsKind::Other, size: ino.size as u64, symlink_target: None, data: None }),
+                _ => img.entries.push(FsEntry { path, kind: FsKind::Other, size: ino.size as u64, symlink_target: None, data: None, mac: None }),
             }
         }
         pos = match pos.checked_add(advance) {

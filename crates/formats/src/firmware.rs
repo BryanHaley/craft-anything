@@ -406,8 +406,53 @@ impl<'a> Scanner<'a> {
             b'u' if self.at(i, b"ustar") => self.tar(i.checked_sub(257)?),
             0x53 if self.at(i, &[0x53, 0xef]) => self.ext(i.checked_sub(0x438)?),
             b'C' if self.at(i, b"CD001") => self.iso(i.checked_sub(0x8001)?),
+            // A classic Mac disk: MFS, HFS or HFS+ volume information at 1024, in a raw image
+            // (1024) or a DiskCopy 4.2 image (84 + 1024); an Apple partition map starts "ER".
+            0xd2 | b'B' | b'H' if (i == 1024 || i == 1108) && i == self.mac_volume_at() => self.mac_volume(),
+            b'E' if i == 0 && self.at(0, b"ER") && self.at(512, b"PM") => self.mac_volume(),
             _ => None,
         }
+    }
+
+    /// Where a Mac volume's signature would be if the whole file is a Mac disk image.
+    fn mac_volume_at(&self) -> usize {
+        if crate::fsread::hfs::volume(self.data).len() + 84 == self.data.len() { 1108 } else { 1024 }
+    }
+
+    /// The whole file as a classic Mac disk, when its volume information is plausible: a known
+    /// signature and a sane allocation block size and count.
+    fn mac_volume(&mut self) -> Option<Region> {
+        let kind = crate::fsread::hfs::kind_of(self.data)?;
+        let v = crate::fsread::hfs::volume(self.data);
+        let be16 = |at: usize| v.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+        let be32 = |at: usize| v.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let (block, blocks) = match kind {
+            "hfsplus" if be16(1024) != Some(0x4244) => (u64::from(be32(1064)?), u64::from(be32(1068)?)),
+            _ => (u64::from(be32(1044)?), u64::from(be16(1042)?)),
+        };
+        if block == 0 || block % 512 != 0 || block > 1 << 20 || blocks == 0 || !self.probe("mac_volume") {
+            return None;
+        }
+        let name_at = if kind == "hfsplus" && be16(1024) != Some(0x4244) { None } else { Some(1024 + 36) };
+        let name = name_at.and_then(|at| {
+            let n = usize::from(*v.get(at)?).min(27);
+            Some(v.get(at + 1..at + 1 + n)?.iter().map(|&c| if c.is_ascii_graphic() || c == b' ' { c as char } else { '?' }).collect::<String>())
+        });
+        let plain = match kind {
+            "mfs" => "MFS (classic Mac floppy)",
+            "hfs" => "HFS (Mac OS Standard)",
+            _ => "HFS+ (Mac OS Extended)",
+        };
+        Some(reg(
+            0,
+            Some(self.data.len() as u64),
+            kind,
+            Family::Filesystem,
+            format!("{plain} volume {:?}, {blocks} blocks of {block} bytes", name.clone().unwrap_or_default()),
+            "high",
+            Unpack::Filesystem,
+            json!({"volume_name": name, "block_size": block, "blocks": blocks}),
+        ))
     }
 
     fn gzip(&mut self, i: usize) -> Option<Region> {

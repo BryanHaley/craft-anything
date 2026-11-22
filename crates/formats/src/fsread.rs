@@ -11,6 +11,7 @@ use serde::Serialize;
 
 pub mod cramfs;
 pub mod extfs;
+pub mod hfs;
 pub mod jffs2;
 pub mod romfs;
 pub mod squashfs;
@@ -39,17 +40,31 @@ pub struct FsEntry {
     /// a file skipped for size/corruption (see `warnings`).
     #[serde(skip)]
     pub data: Option<Vec<u8>>,
+    /// A classic Mac file's resource fork, type and creator (MFS, HFS, HFS+).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<MacFile>,
+}
+
+/// What a classic Mac file has besides its data: its resource fork (where a 68k application's
+/// code is) and its four-character type and creator (`APPL`, `ttxt`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MacFile {
+    pub file_type: Option<String>,
+    pub creator: Option<String>,
+    /// The resource fork's bytes, when recovered (empty for a file without one).
+    #[serde(skip)]
+    pub resource_fork: Option<Vec<u8>>,
 }
 
 impl FsEntry {
     fn dir(path: String) -> Self {
-        FsEntry { path, kind: FsKind::Dir, size: 0, symlink_target: None, data: None }
+        FsEntry { path, kind: FsKind::Dir, size: 0, symlink_target: None, data: None, mac: None }
     }
     fn symlink(path: String, target: String) -> Self {
-        FsEntry { path, kind: FsKind::Symlink, size: target.len() as u64, symlink_target: Some(target), data: None }
+        FsEntry { path, kind: FsKind::Symlink, size: target.len() as u64, symlink_target: Some(target), data: None, mac: None }
     }
     fn file(path: String, size: u64, data: Option<Vec<u8>>) -> Self {
-        FsEntry { path, kind: FsKind::File, size, symlink_target: None, data }
+        FsEntry { path, kind: FsKind::File, size, symlink_target: None, data, mac: None }
     }
 }
 
@@ -106,6 +121,7 @@ pub fn read(kind: &str, data: &[u8], limits: &Limits) -> Option<FsImage> {
         "romfs" => Some(romfs::read(data, limits)),
         "ext2" | "ext3" | "ext4" => Some(extfs::read(data, limits)),
         "jffs2" => Some(jffs2::read(data, limits)),
+        "hfs" | "hfsplus" | "mfs" => Some(hfs::read(data, limits)),
         _ => None,
     }
 }

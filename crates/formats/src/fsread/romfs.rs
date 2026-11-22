@@ -128,10 +128,10 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
                         img.entries.push(FsEntry::file(path, size as u64, payload.map(<[u8]>::to_vec)));
                     } else {
                         let symlink_target = payload.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                        img.entries.push(FsEntry { path, kind: super::FsKind::Symlink, size: size as u64, symlink_target, data: None });
+                        img.entries.push(FsEntry { path, kind: super::FsKind::Symlink, size: size as u64, symlink_target, data: None, mac: None });
                     }
                 }
-                _ => img.entries.push(FsEntry { path, kind: super::FsKind::Other, size: size as u64, symlink_target: None, data: None }),
+                _ => img.entries.push(FsEntry { path, kind: super::FsKind::Other, size: size as u64, symlink_target: None, data: None, mac: None }),
             }
         }
         off = next;

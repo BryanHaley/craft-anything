@@ -147,11 +147,12 @@ fn indexed(w: &mut Words<'_>, base: Option<&'static str>, pc: u64, size: u8) -> 
     // Full extension word (68020+).
     let base_suppressed = ext & 0x0080 != 0;
     let index_suppressed = ext & 0x0040 != 0;
+    // A base displacement size of 00 is reserved; it reads as none (as GNU's disassembler and
+    // the 68000, which ignores the full format, both take it), so the length is the same.
     let bd = match (ext >> 4) & 3 {
-        1 => 0,
         2 => w.i16()?,
         3 => w.i32()?,
-        _ => return None,
+        _ => 0,
     };
     let iis = ext & 7;
     let od = match iis & 3 {
@@ -172,6 +173,54 @@ fn indexed(w: &mut Words<'_>, base: Option<&'static str>, pc: u64, size: u8) -> 
     }
     let pc_addr = (base.is_none() && !base_suppressed && index_suppressed && iis == 0).then(|| pc.wrapping_add(bd as u64));
     Some(Ea::mem(text, mem_op(base.filter(|_| !base_suppressed), (!index_suppressed).then_some(xr), scale, bd, size, pc_addr), reads, Vec::new()))
+}
+
+// The addressing modes, as bits, and the classes the 68000 manuals give each instruction's
+// operands: data (not An), memory (not Dn or An), control (an address with no side effect),
+// alterable (not PC-relative or immediate).
+const M_DN: u16 = 1;
+const M_AN: u16 = 2;
+const M_IND: u16 = 4;
+const M_POST: u16 = 8;
+const M_PRE: u16 = 16;
+const M_DISP: u16 = 32;
+const M_IDX: u16 = 64;
+const M_ABSW: u16 = 128;
+const M_ABSL: u16 = 256;
+const M_PCD: u16 = 512;
+const M_PCX: u16 = 1024;
+const M_IMM: u16 = 2048;
+const ALL: u16 = 0x0fff;
+const DATA: u16 = ALL & !M_AN;
+const MEMORY: u16 = ALL & !(M_DN | M_AN);
+const CONTROL: u16 = M_IND | M_DISP | M_IDX | M_ABSW | M_ABSL | M_PCD | M_PCX;
+const ALTERABLE: u16 = ALL & !(M_PCD | M_PCX | M_IMM);
+const DATA_ALT: u16 = DATA & ALTERABLE;
+const MEM_ALT: u16 = MEMORY & ALTERABLE;
+const CONTROL_ALT: u16 = CONTROL & ALTERABLE;
+
+/// The mode bit of `mode`/`reg`; 0 for an encoding that's no mode.
+fn mode_bit(mode: u16, reg: u16) -> u16 {
+    match (mode & 7, reg & 7) {
+        (0, _) => M_DN,
+        (1, _) => M_AN,
+        (2, _) => M_IND,
+        (3, _) => M_POST,
+        (4, _) => M_PRE,
+        (5, _) => M_DISP,
+        (6, _) => M_IDX,
+        (7, 0) => M_ABSW,
+        (7, 1) => M_ABSL,
+        (7, 2) => M_PCD,
+        (7, 3) => M_PCX,
+        (7, 4) => M_IMM,
+        _ => 0,
+    }
+}
+
+/// `Some(())` when the instruction allows the mode (`allowed` is a class above).
+fn allow(mode: u16, reg: u16, allowed: u16) -> Option<()> {
+    (mode_bit(mode, reg) & allowed != 0).then_some(())
 }
 
 /// The effective address in `mode`/`reg` (bits 5-3 and 2-0 of most instructions), reading its
@@ -391,6 +440,10 @@ fn one(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                 3 => Sz::W,
                 _ => Sz::L,
             };
+            // A byte can't come from an address register.
+            if sz == Sz::B && mode == 1 {
+                return None;
+            }
             let src = ea(w, mode, reg, Some(sz), addr, None)?;
             let dmode = (op >> 6) & 7;
             if dmode == 1 {
@@ -400,6 +453,7 @@ fn one(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                 let d = Ea::reg(areg(rx));
                 return Some(Built::new(format!("movea{}", sz.suffix()), Kind::Mov).src(src).dst(d, false).no_flags());
             }
+            allow(dmode, rx, DATA_ALT)?;
             let dst = ea(w, dmode, rx, Some(sz), addr, None)?;
             if dmode == 7 && rx > 1 {
                 return None;
@@ -470,6 +524,7 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
             return Some(if op & 0x80 != 0 { b.src(Ea::reg(dn)).dst(mem, false) } else { b.src(mem).dst(Ea::reg(dn), false) });
         }
         let m = ["btst", "bchg", "bclr", "bset"].get(usize::from((op >> 6) & 3)).copied()?;
+        allow(mode, reg, if m == "btst" { DATA } else { DATA_ALT })?;
         let sz = if mode == 0 { Sz::L } else { Sz::B };
         let target = ea(w, mode, reg, Some(sz), addr, None)?;
         return Some(Built::new(m, Kind::Test).src(Ea::reg(dn)).dst(target, m != "btst"));
@@ -478,6 +533,7 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     // Static bit operations: bit number in an extension word.
     if r9 == 4 {
         let m = ["btst", "bchg", "bclr", "bset"].get(usize::from((op >> 6) & 3)).copied()?;
+        allow(mode, reg, if m == "btst" { DATA & !M_IMM } else { DATA_ALT })?;
         let n = w.u16()? & 0xff;
         let sz = if mode == 0 { Sz::L } else { Sz::B };
         let target = ea(w, mode, reg, Some(sz), addr, None)?;
@@ -514,6 +570,10 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                     1 => Sz::W,
                     _ => Sz::L,
                 };
+                allow(mode, reg, CONTROL)?;
+                if ext & 0x07ff != 0 {
+                    return None;
+                }
                 let target = ea(w, mode, reg, Some(sz), addr, None)?;
                 let r = if ext & 0x8000 != 0 { areg(ext >> 12) } else { dreg(ext >> 12) };
                 let m = if ext & 0x0800 != 0 { "chk2" } else { "cmp2" };
@@ -539,6 +599,10 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                         r(ext2)
                     )));
                 }
+                if ext & 0xfe38 != 0 {
+                    return None;
+                }
+                allow(mode, reg, MEM_ALT)?;
                 let target = ea(w, mode, reg, Some(sz), addr, None)?;
                 Some(Built::new(format!("cas{}", sz.suffix()), Kind::Other).src(Ea::reg(dreg(ext))).src(Ea::reg(dreg(ext >> 6))).dst(target, true))
             }
@@ -549,7 +613,11 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if r9 == 7 {
         // moves (68010+): an extension word naming the register and direction.
         let ext = w.u16()?;
+        if ext & 0x07ff != 0 {
+            return None;
+        }
         let r = if ext & 0x8000 != 0 { areg(ext >> 12) } else { dreg(ext >> 12) };
+        allow(mode, reg, MEM_ALT)?;
         let target = ea(w, mode, reg, Some(sz), addr, None)?;
         let b = Built::new(format!("moves{}", sz.suffix()), Kind::Other).no_flags();
         return Some(if ext & 0x0800 != 0 { b.src(Ea::reg(r)).dst(target, false) } else { b.src(target).dst(Ea::reg(r), false) });
@@ -563,11 +631,10 @@ fn line0(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         6 => ("cmpi", Kind::Cmp),
         _ => return None,
     };
+    // cmpi reads its operand (and the 68020 lets it be PC-relative); the rest write it.
+    allow(mode, reg, if m == "cmpi" { DATA & !M_IMM } else { DATA_ALT })?;
     let imm = ea(w, 7, 4, Some(sz), addr, None)?;
     let target = ea(w, mode, reg, Some(sz), addr, None)?;
-    if mode == 1 || (mode == 7 && reg > 1 && m != "cmpi") {
-        return None;
-    }
     Some(Built::new(format!("{m}{}", sz.suffix()), kind).src(imm).dst(target, true))
 }
 
@@ -648,6 +715,7 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         0x4ec0 | 0x4e80 => {
             // jmp / jsr: a fixed address is a direct jump or call.
             let call = op & 0xffc0 == 0x4e80;
+            allow(mode, reg, CONTROL)?;
             let target = ea(w, mode, reg, None, addr, None)?;
             if !target.is_mem() {
                 return None;
@@ -667,11 +735,14 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
             return Some(b);
         }
         0x4840 => {
+            allow(mode, reg, CONTROL)?;
             let target = ea(w, mode, reg, None, addr, None)?;
             let mut b = Built::new("pea", Kind::Push).src(target).no_flags();
             b.writes.push("sp");
             return Some(b);
         }
+        0x40c0 | 0x42c0 | 0x4800 | 0x4ac0 if allow(mode, reg, DATA_ALT).is_none() => return None,
+        0x44c0 | 0x46c0 if allow(mode, reg, DATA).is_none() => return None,
         0x40c0 => return Some(Built::new("move.w", Kind::Mov).word("sr").dst(ea(w, mode, reg, Some(Sz::W), addr, None)?, false)),
         0x42c0 => return Some(Built::new("move.w", Kind::Mov).word("ccr").dst(ea(w, mode, reg, Some(Sz::W), addr, None)?, false)),
         0x44c0 => return Some(Built::new("move.w", Kind::Mov).src(ea(w, mode, reg, Some(Sz::W), addr, None)?).word("ccr")),
@@ -680,7 +751,12 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         0x4ac0 => return Some(Built::new("tas", Kind::Test).dst(ea(w, mode, reg, Some(Sz::B), addr, None)?, true)),
         0x4c00 | 0x4c40 => {
             // mul.l / div.l (68020).
+            allow(mode, reg, DATA)?;
             let ext = w.u16()?;
+            // Reserved bits (15, and 9 to 3) are zero in a real one.
+            if ext & 0x83f8 != 0 {
+                return None;
+            }
             let src = ea(w, mode, reg, Some(Sz::L), addr, None)?;
             let signed = ext & 0x0800 != 0;
             let (dl, dh) = (dreg(ext >> 12), dreg(ext));
@@ -710,6 +786,7 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         let sz = if op & 0x40 != 0 { Sz::L } else { Sz::W };
         let mask = w.u16()?;
         let to_regs = op & 0x400 != 0;
+        allow(mode, reg, if to_regs { CONTROL | M_POST } else { CONTROL_ALT | M_PRE })?;
         let target = ea(w, mode, reg, Some(sz), addr, None)?;
         // In predecrement mode the mask is written backwards (bit 0 is a7).
         let mask = if mode == 4 { mask.reverse_bits() } else { mask };
@@ -726,6 +803,7 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         return Some(b);
     }
     if op & 0xf1c0 == 0x41c0 {
+        allow(mode, reg, CONTROL)?;
         let target = ea(w, mode, reg, None, addr, None)?;
         if !target.is_mem() {
             return None;
@@ -736,6 +814,7 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if op & 0xf040 == 0x4000 && op & 0x0100 != 0 {
         // chk.w / chk.l
         let sz = if op & 0x80 != 0 { Sz::W } else { Sz::L };
+        allow(mode, reg, DATA)?;
         let src = ea(w, mode, reg, Some(sz), addr, None)?;
         return Some(Built::new(format!("chk{}", sz.suffix()), Kind::Cmp).src(src).src(Ea::reg(dreg(rx))));
     }
@@ -748,10 +827,10 @@ fn line4(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         0xa => ("tst", Kind::Test),
         _ => return None,
     };
+    // tst reads any operand but an address register on the 68000 (the 68020 allows one, and
+    // PC-relative and immediate ones); the others write theirs.
+    allow(mode, reg, if m == "tst" { if sz == Sz::B { ALL & !M_AN } else { ALL } } else { DATA_ALT })?;
     let target = ea(w, mode, reg, Some(sz), addr, None)?;
-    if mode == 1 && m != "tst" {
-        return None;
-    }
     if m == "tst" {
         return Some(Built::new(format!("tst{}", sz.suffix()), kind).src(target));
     }
@@ -836,6 +915,7 @@ fn line5(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                 _ => None,
             };
         }
+        allow(mode, reg, DATA_ALT)?;
         let target = ea(w, mode, reg, Some(Sz::B), addr, None)?;
         return Some(Built::new(format!("s{}", cc_name(c)), Kind::Other).dst(target, false).no_flags());
     }
@@ -845,10 +925,9 @@ fn line5(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         n => i64::from(n),
     };
     let sub = op & 0x100 != 0;
+    // An address register takes a word or long, never a byte.
+    allow(mode, reg, if sz == Sz::B { DATA_ALT } else { ALTERABLE })?;
     let target = ea(w, mode, reg, Some(sz), addr, None)?;
-    if mode == 1 && sz == Sz::B {
-        return None;
-    }
     let mut b = Built::new(format!("{}q{}", if sub { "sub" } else { "add" }, sz.suffix()), if sub { Kind::Sub } else { Kind::Add }).word(format!("#{n}"));
     b.ops.push(Op::Imm(n));
     let b = b.dst(target, true);
@@ -877,6 +956,7 @@ fn line8c(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
             (true, false) => "mulu.w",
             (true, true) => "muls.w",
         };
+        allow(mode, reg, DATA)?;
         let src = ea(w, mode, reg, Some(Sz::W), addr, None)?;
         return Some(Built::new(m, if and { Kind::Mul } else { Kind::Div }).src(src).dst(Ea::reg(dreg(rx)), true));
     }
@@ -908,10 +988,8 @@ fn line8c(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     let sz = Sz::from_76(op)?;
     let (m, kind) = if and { ("and", Kind::And) } else { ("or", Kind::Or) };
     let to_mem = op & 0x100 != 0;
+    allow(mode, reg, if to_mem { MEM_ALT } else { DATA })?;
     let other = ea(w, mode, reg, Some(sz), addr, None)?;
-    if mode == 1 {
-        return None;
-    }
     let dn = Ea::reg(dreg(rx));
     let b = Built::new(format!("{m}{}", sz.suffix()), kind);
     Some(if to_mem { b.src(dn).dst(other, true) } else { b.src(other).dst(dn, true) })
@@ -943,10 +1021,18 @@ fn line9d(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         });
     }
     let to_mem = op & 0x100 != 0;
+    allow(
+        mode,
+        reg,
+        if to_mem {
+            MEM_ALT
+        } else if sz == Sz::B {
+            DATA
+        } else {
+            ALL
+        },
+    )?;
     let other = ea(w, mode, reg, Some(sz), addr, None)?;
-    if mode == 1 && sz == Sz::B {
-        return None;
-    }
     let dn = Ea::reg(dreg(rx));
     let b = Built::new(format!("{m}{}", sz.suffix()), kind);
     let b = if to_mem { b.src(dn).dst(other, true) } else { b.src(other).dst(dn, true) };
@@ -970,6 +1056,10 @@ fn lineb(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     }
     let sz = Sz::from_76(op)?;
     if op & 0x100 == 0 {
+        // A byte can't be compared from an address register.
+        if sz == Sz::B && mode == 1 {
+            return None;
+        }
         let src = ea(w, mode, reg, Some(sz), addr, None)?;
         let b = Built::new(format!("cmp{}", sz.suffix()), Kind::Cmp).src(src).src(Ea::reg(dreg(rx)));
         return Some(Built { ops: b.ops.into_iter().rev().collect(), ..b });
@@ -977,6 +1067,7 @@ fn lineb(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if mode == 1 {
         return Some(Built::new(format!("cmpm{}", sz.suffix()), Kind::Cmp).word(format!("({})+,({})+", areg(reg), areg(rx))));
     }
+    allow(mode, reg, DATA_ALT)?;
     let target = ea(w, mode, reg, Some(sz), addr, None)?;
     Some(Built::new(format!("eor{}", sz.suffix()), Kind::Xor).src(Ea::reg(dreg(rx))).dst(target, true))
 }
@@ -987,6 +1078,11 @@ fn linee(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if op & 0xf8c0 == 0xe8c0 {
         let ext = w.u16()?;
         let m = ["bftst", "bfextu", "bfchg", "bfexts", "bfclr", "bfffo", "bfset", "bfins"].get(usize::from((op >> 8) & 7)).copied()?;
+        // The register field is used only by bfextu, bfexts, bfffo and bfins; elsewhere it and bit 15 are zero.
+        if ext & 0x8000 != 0 || matches!(m, "bftst" | "bfchg" | "bfclr" | "bfset") && ext & 0xf000 != 0 {
+            return None;
+        }
+        allow(mode, reg, if matches!(m, "bftst" | "bfextu" | "bfexts" | "bfffo") { CONTROL | M_DN } else { CONTROL_ALT | M_DN })?;
         let target = ea(w, mode, reg, None, addr, None)?;
         let off = if ext & 0x0800 != 0 { dreg(ext >> 6).to_string() } else { ((ext >> 6) & 31).to_string() };
         let width = if ext & 0x0020 != 0 {
@@ -1010,6 +1106,7 @@ fn linee(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if (op >> 6) & 3 == 3 {
         // Memory: shift a word by one.
         let ty = names.get(usize::from((op >> 9) & 3)).copied()?;
+        allow(mode, reg, MEM_ALT)?;
         let target = ea(w, mode, reg, Some(Sz::W), addr, None)?;
         if !target.is_mem() {
             return None;
@@ -1054,6 +1151,9 @@ fn linef(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     if op & 0xfff8 == 0xf620 {
         // move16 (68040) between two post-incremented registers: the second in an extension word.
         let ext = w.u16()?;
+        if ext & 0x8fff != 0x8000 {
+            return None;
+        }
         return Some(Built::new("move16", Kind::Other).word(format!("({})+,({})+", areg(reg), areg(ext >> 12))));
     }
     if op & 0xffe0 == 0xf600 {
@@ -1086,16 +1186,29 @@ fn linef(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         let b = Built::new(format!("{m}{scope}"), Kind::Other).word(caches).no_flags();
         return Some(if scope == "a" { b } else { b.word(format!("({})", areg(reg))) });
     }
+    if cp == 0 && matches!(ty, 4 | 5) {
+        // psave and prestore (68851): the MMU's state to or from memory.
+        allow(mode, reg, if ty == 4 { CONTROL_ALT | M_PRE } else { CONTROL | M_POST })?;
+        let e = ea(w, mode, reg, None, addr, None)?;
+        let b = Built::new(if ty == 4 { "psave" } else { "prestore" }, Kind::Other).no_flags();
+        return Some(if ty == 4 { b.dst(e, false) } else { b.src(e) });
+    }
     if cp == 0 {
-        // PMMU (68030): pmove, pflush, ptest. The extension word decides; operands are an EA.
+        // The 68030's MMU: pmove to or from TC, SRP, CRP, TT0, TT1 or MMUSR, pflush and ptest,
+        // in the shapes the 68030 manual gives (anything else is data).
         let ext = w.u16()?;
-        let target = ea(w, mode, reg, Some(Sz::L), addr, None)?;
+        let preg = (ext >> 10) & 7;
         let m = match ext >> 13 {
-            0 | 2 | 3 => "pmove",
-            1 => "pflush",
+            2 if matches!(preg, 0 | 2 | 3) && ext & 0x00ff == 0 => "pmove",
+            0 if matches!(preg, 2 | 3) && ext & 0x00ff == 0 => "pmove",
+            3 if preg == 0 && ext & 0x01ff == 0 => "pmove",
+            1 if ext == 0x2400 => return Some(Built::new("pflusha", Kind::Other).no_flags()),
+            1 if matches!(preg, 4 | 6) && ext & 0x0300 == 0 => "pflush",
             4 => "ptest",
-            _ => "pmmu",
+            _ => return None,
         };
+        allow(mode, reg, CONTROL)?;
+        let target = ea(w, mode, reg, Some(Sz::L), addr, None)?;
         return Some(Built::new(m, Kind::Other).src(target).no_flags());
     }
     if cp != 1 {
@@ -1104,8 +1217,12 @@ fn linef(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
     match ty {
         0 => fpu_general(w, op, addr),
         1 => {
-            // FScc, FDBcc, FTRAPcc.
-            let c = w.u16()? & 0x3f;
+            // FScc, FDBcc, FTRAPcc: a condition word whose upper ten bits are zero.
+            let cw = w.u16()?;
+            if cw & 0xffc0 != 0 {
+                return None;
+            }
+            let c = cw & 0x3f;
             let name = fcc_name(c);
             if mode == 1 {
                 let base = addr.wrapping_add(4);
@@ -1129,6 +1246,7 @@ fn linef(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                     _ => None,
                 };
             }
+            allow(mode, reg, DATA_ALT)?;
             let target = ea(w, mode, reg, Some(Sz::B), addr, None)?;
             Some(Built::new(format!("fs{name}"), Kind::Other).dst(target, false))
         }
@@ -1143,8 +1261,14 @@ fn linef(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
             b.ops.push(Op::Addr(t));
             Some(b)
         }
-        4 => Some(Built::new("fsave", Kind::Other).dst(ea(w, mode, reg, None, addr, None)?, false).no_flags()),
-        5 => Some(Built::new("frestore", Kind::Other).src(ea(w, mode, reg, None, addr, None)?).no_flags()),
+        4 => {
+            allow(mode, reg, CONTROL_ALT | M_PRE)?;
+            Some(Built::new("fsave", Kind::Other).dst(ea(w, mode, reg, None, addr, None)?, false).no_flags())
+        }
+        5 => {
+            allow(mode, reg, CONTROL | M_POST)?;
+            Some(Built::new("frestore", Kind::Other).src(ea(w, mode, reg, None, addr, None)?).no_flags())
+        }
         _ => None,
     }
 }
@@ -1199,6 +1323,10 @@ fn fpu_general(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
                 (fpreg(rx).to_string(), None)
             } else {
                 let (suffix, bytes) = fformat(rx);
+                // Never an address register; a data register only for a byte, word, long or single.
+                if mode == 1 || mode == 0 && bytes > 4 {
+                    return None;
+                }
                 let sz = match bytes {
                     1 => Some(Sz::B),
                     2 => Some(Sz::W),
@@ -1230,6 +1358,10 @@ fn fpu_general(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         // fmove from a register to memory.
         3 => {
             let (suffix, bytes) = fformat(rx);
+            if mode == 0 && bytes > 4 {
+                return None;
+            }
+            allow(mode, reg, DATA_ALT)?;
             let sz = match bytes {
                 1 => Some(Sz::B),
                 2 => Some(Sz::W),
@@ -1246,6 +1378,11 @@ fn fpu_general(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         // fmove/fmovem of the control registers.
         4 | 5 => {
             let regs: Vec<&str> = [(0x1000u16, "fpcr"), (0x0800, "fpsr"), (0x0400, "fpiar")].iter().filter(|(b, _)| cmd & b != 0).map(|(_, n)| *n).collect();
+            // At least one register, an address register only for FPIAR alone, a data register
+            // only for one, and the rest of the word zero.
+            if regs.is_empty() || cmd & 0x03ff != 0 || mode == 1 && regs != ["fpiar"] || mode == 0 && regs.len() > 1 {
+                return None;
+            }
             let e = ea(w, mode, reg, Some(Sz::L), addr, if mode == 7 && reg == 4 { Some(4 * u8::try_from(regs.len().max(1)).unwrap_or(1)) } else { None })?;
             let m = if regs.len() > 1 { "fmovem.l" } else { "fmove.l" };
             let list = regs.join("/");
@@ -1253,6 +1390,11 @@ fn fpu_general(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         }
         // fmovem of the data registers.
         6 | 7 => {
+            // Bits 10-8 are zero; the list goes to memory (or a predecrement) or comes from it.
+            if cmd & 0x0700 != 0 {
+                return None;
+            }
+            allow(mode, reg, if class == 6 { CONTROL | M_POST } else { CONTROL_ALT | M_PRE })?;
             let e = ea(w, mode, reg, None, addr, None)?;
             let dynamic = cmd & 0x0800 != 0;
             let list = if dynamic { dreg(cmd >> 4).to_string() } else { format!("#{}", hex(i64::from(cmd & 0xff))) };

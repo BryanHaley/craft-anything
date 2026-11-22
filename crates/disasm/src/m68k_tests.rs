@@ -107,8 +107,9 @@ fn live_m68k_listing() {
             .filter_map(|l| {
                 let (a, rest) = l.trim_start().split_once(':')?;
                 let a = u64::from_str_radix(a.trim(), 16).ok()?;
-                // "  4e75           rts" → the mnemonic after the hex words.
-                let m = rest.split('\t').nth(2).or_else(|| rest.split('\t').nth(1))?.split_whitespace().next()?.to_string();
+                // "  4e75           rts" → the mnemonic after the hex words. A line with hex
+                // and no mnemonic continues the instruction above it (GNU wraps after 6 bytes).
+                let m = rest.split('\t').nth(2)?.split_whitespace().next()?.to_string();
                 Some((a, m))
             })
             .collect();

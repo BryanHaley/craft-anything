@@ -187,7 +187,7 @@ fn build(
                 let target = inodes.get(&d.ino).and_then(|i| reassemble(i, limits, img)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 img.entries.push(FsEntry::symlink(path, target));
             }
-            _ => img.entries.push(FsEntry { path, kind: FsKind::Other, size: 0, symlink_target: None, data: None }),
+            _ => img.entries.push(FsEntry { path, kind: FsKind::Other, size: 0, symlink_target: None, data: None, mac: None }),
         }
     }
 }

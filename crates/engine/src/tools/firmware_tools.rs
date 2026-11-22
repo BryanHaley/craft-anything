@@ -463,6 +463,15 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                                     Ok(c) => {
                                         let mut rel = sub.clone();
                                         rel.extend(c.iter().cloned());
+                                        // A classic Mac file's resource fork (a 68k application's
+                                        // code) goes beside it as <name>.rsrc.
+                                        if let Some(fork) = e.mac.as_ref().and_then(|m| m.resource_fork.as_ref()).filter(|f| !f.is_empty()) {
+                                            let mut rsrc = rel.clone();
+                                            if let Some(last) = rsrc.last_mut() {
+                                                last.push_str(".rsrc");
+                                            }
+                                            produced.push((rsrc, fork.clone(), "filesystem-file", member_dir(&sub, &c)));
+                                        }
                                         produced.push((rel, d.clone(), "filesystem-file", member_dir(&sub, &c)));
                                         wrote_any = true;
                                     }
