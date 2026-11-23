@@ -82,6 +82,15 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// A 68k `(An)+` or `-(An)` operand's register and how far it moves An (the stack pointer's
+/// moves are pushes and pops, shown as those).
+fn post_step(o: &Op) -> Option<(&str, i8)> {
+    match o {
+        Op::Mem(m) if m.step != 0 => m.base.as_deref().filter(|b| *b != "sp").map(|b| (b, m.step)),
+        _ => None,
+    }
+}
+
 fn ty(size: u8) -> &'static str {
     match size {
         1 => "uint8_t",
@@ -240,6 +249,31 @@ impl Lifter<'_> {
 
     /// Statements for one block plus its branch condition.
     fn block(&mut self, insns: &[Insn], entry_or_exit: bool) -> BlockCode {
+        // A 68k compare through `(An)+` moves An before the branch reads the condition, so the
+        // condition reads what was compared from where An was (`*(a0 - 1)`).
+        let compared: Vec<Insn>;
+        let insns = if self.mode == Mode::M68k && insns.iter().any(|i| matches!(i.kind, Kind::Cmp | Kind::Test) && i.ops.iter().any(|o| post_step(o).is_some()))
+        {
+            compared = insns
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    if matches!(i.kind, Kind::Cmp | Kind::Test) {
+                        for o in &mut i.ops {
+                            if let Op::Mem(m) = o
+                                && m.step > 0
+                            {
+                                m.disp -= i64::from(m.step);
+                            }
+                        }
+                    }
+                    i
+                })
+                .collect();
+            &compared[..]
+        } else {
+            insns
+        };
         let mut stmts: Vec<String> = Vec::new();
         // canonical reg → (statement index, expression) of its latest assignment in this block
         let mut defs: BTreeMap<String, (usize, String)> = BTreeMap::new();
@@ -526,6 +560,11 @@ impl Lifter<'_> {
                     }
                 }
             }
+            // The 68k's `-(An)` moves An down before the access, `(An)+` up after it.
+            let steps: Vec<(&str, i8)> = if self.mode == Mode::M68k { i.ops.iter().filter_map(post_step).collect() } else { Vec::new() };
+            for (r, n) in steps.iter().filter(|(_, n)| *n < 0) {
+                stmts.push(format!("{r} -= {};", n.unsigned_abs()));
+            }
             if let Some(st) = stmt {
                 stmts.push(st);
                 if self.win64
@@ -550,6 +589,9 @@ impl Lifter<'_> {
                         }
                     }
                 }
+            }
+            for (r, n) in steps.iter().filter(|(_, n)| *n > 0) {
+                stmts.push(format!("{r} += {n};"));
             }
             for w in &i.writes {
                 if dest_reg.as_ref() != Some(w) {

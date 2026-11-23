@@ -259,6 +259,29 @@ fn m68k_lifts_to_readable_c_with_its_result_in_d0() {
     assert!(du.edges.iter().any(|e| e.to == ret.id && e.register == "d0"), "{du:?}");
 }
 
+/// A store goes from its source to its destination, and `(An)+` / `-(An)` move the register: a
+/// copy loop once read `*(a3) = *(a4)` for `move.b (a3)+,(a4)+`, with neither pointer moving.
+#[test]
+fn m68k_stores_copy_forward_and_move_their_pointers() {
+    // loop: move.b (a3)+,(a4)+; dbf d0,loop; move.l d4,(a3)+; move.l d0,-(a1);
+    // cmpm.b (a1)+,(a0)+; bne loop; tst.b (a0)+; bne loop; rts
+    let bytes: Vec<u8> = vec![0x18, 0xdb, 0x51, 0xc8, 0xff, 0xfc, 0x26, 0xc4, 0x23, 0x00, 0xb1, 0x09, 0x66, 0xf2, 0x4a, 0x18, 0x66, 0xee, 0x4e, 0x75];
+    let img = crate::Image::raw(bytes.into(), craft_anything_formats::Arch::M68k, 0x1000);
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    let f = prog.functions.get(&0x1000).expect("the function");
+    let text = crate::pseudo::lift(&img, &prog, f, &|_| None).text;
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = |want: &str| lines.iter().position(|l| *l == want).unwrap_or_else(|| panic!("{want:?} in:\n{text}"));
+    // The copy, then both pointers move.
+    assert!(at("*(uint8_t*)(a4) = *(uint8_t*)(a3);") < at("a3 += 1;") && at("a3 += 1;") < at("a4 += 1;"), "{text}");
+    assert!(at("*(uint32_t*)(a3) = d4;") < at("a3 += 4;"), "{text}");
+    // -(a1) moves a1 first, then stores there.
+    assert!(at("a1 -= 4;") < at("*(uint32_t*)(a1) = d0;"), "{text}");
+    // A compare through (An)+ reads where the register was.
+    assert!(text.contains("*(uint8_t*)(a0 - 1) != *(uint8_t*)(a1 - 1)"), "{text}");
+    assert!(text.contains("*(uint8_t*)(a0 - 1) == 0") || text.contains("*(uint8_t*)(a0 - 1) != 0"), "{text}");
+}
+
 /// A Mac application calls a routine in another segment with `jsr d16(a5)`: with the loader's
 /// jump table, that's a direct call to the routine.
 #[test]

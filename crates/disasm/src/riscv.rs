@@ -125,6 +125,7 @@ impl Built {
             size,
             addr: (base == 0).then_some(disp as u64),
             seg: None,
+            step: 0,
         }));
         if base != 0 {
             self.reads.push(x(base));
@@ -135,7 +136,7 @@ impl Built {
     /// `(base)` for atomics.
     fn amem(mut self, base: u32, size: u8) -> Built {
         self.text.push(format!("({})", x(base)));
-        self.ops.push(Op::Mem(MemOp { base: Some(x(base).to_string()), index: None, scale: 1, disp: 0, size, addr: None, seg: None }));
+        self.ops.push(Op::Mem(MemOp { base: Some(x(base).to_string()), index: None, scale: 1, disp: 0, size, addr: None, seg: None, step: 0 }));
         if base != 0 {
             self.reads.push(x(base));
         }
@@ -790,8 +791,10 @@ fn compressed(xlen: u8, w: u32, addr: u64) -> Option<Built> {
             (0, r, 0) => {
                 let b = Built::new("c.jr", if r == 1 { Kind::Ret } else { Kind::Branch }).rs(r);
                 let mut b = b.flow(if r == 1 { Flow::Return } else { Flow::IndirectJump { slot: None } });
-                b.ops =
-                    vec![Op::Reg("zero".into()), Op::Mem(MemOp { base: Some(x(r).into()), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None })];
+                b.ops = vec![
+                    Op::Reg("zero".into()),
+                    Op::Mem(MemOp { base: Some(x(r).into()), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None, step: 0 }),
+                ];
                 b
             }
             (0, r, s) => {
@@ -805,7 +808,10 @@ fn compressed(xlen: u8, w: u32, addr: u64) -> Option<Built> {
             (1, 0, 0) => Built::new("c.ebreak", Kind::Other).flow(Flow::Stop),
             (1, r, 0) => {
                 let mut b = Built::new("c.jalr", Kind::Call).rs(r).flow(Flow::IndirectCall { slot: None });
-                b.ops = vec![Op::Reg("ra".into()), Op::Mem(MemOp { base: Some(x(r).into()), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None })];
+                b.ops = vec![
+                    Op::Reg("ra".into()),
+                    Op::Mem(MemOp { base: Some(x(r).into()), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None, step: 0 }),
+                ];
                 b.writes.push("ra");
                 b
             }

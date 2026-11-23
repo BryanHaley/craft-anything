@@ -192,6 +192,14 @@ pub struct MemOp {
     /// `fs`/`gs` for thread-local accesses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seg: Option<String>,
+    /// How the base register moves with the access, in bytes: the 68k's `(a0)+` adds the size
+    /// after it (positive), `-(a0)` subtracts it before (negative); 0 for every other operand.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub step: i8,
+}
+
+fn is_zero(v: &i8) -> bool {
+    *v == 0
 }
 
 /// One operand.
@@ -410,6 +418,7 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
                     size: u8::try_from(ins.memory_size().size()).unwrap_or(0),
                     addr: abs,
                     seg,
+                    step: 0,
                 }));
             }
             OpKind::Immediate8
@@ -695,7 +704,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
             Operand::Imm16(v) => ops.push(Op::Imm(i64::from(v))),
             Operand::ImmShift(v, s) => ops.push(Op::Imm(i64::from(v).checked_shl(u32::from(s)).unwrap_or(0))),
             Operand::RegPreIndex(n, off, wb) => {
-                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: i64::from(off), size: 0, addr: None, seg: None }));
+                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: i64::from(off), size: 0, addr: None, seg: None, step: 0 }));
                 if let Some(c) = a64_canon(n, true) {
                     push_unique(&mut reads, c.clone());
                     if wb {
@@ -704,7 +713,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                 }
             }
             Operand::RegPostIndex(n, off) => {
-                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None }));
+                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None, step: 0 }));
                 let _ = off;
                 if let Some(c) = a64_canon(n, true) {
                     push_unique(&mut reads, c.clone());
@@ -720,13 +729,14 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                     size: 0,
                     addr: None,
                     seg: None,
+                    step: 0,
                 }));
                 for c in [a64_canon(n, true), a64_canon(m, false)].into_iter().flatten() {
                     push_unique(&mut reads, c);
                 }
             }
             Operand::RegPostIndexReg(n, m) => {
-                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None }));
+                ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, scale: 1, disp: 0, size: 0, addr: None, seg: None, step: 0 }));
                 for c in [a64_canon(n, true), a64_canon(m, false)].into_iter().flatten() {
                     push_unique(&mut reads, c);
                 }
@@ -895,7 +905,7 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         // A literal load reads from the word-aligned PC.
         let pc = (base == 15).then(|| (addr.wrapping_add(pc_bias) & !3).wrapping_add(disp as u64));
         let (base, disp) = if pc.is_some() { (None, 0) } else { (Some(format!("r{base}")), disp) };
-        Op::Mem(MemOp { base, index: index.map(|i| format!("r{i}")), scale: 1, disp, size, addr: pc, seg: None })
+        Op::Mem(MemOp { base, index: index.map(|i| format!("r{i}")), scale: 1, disp, size, addr: pc, seg: None, step: 0 })
     };
     for o in inst.operands.iter() {
         match *o {

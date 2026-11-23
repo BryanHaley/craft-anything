@@ -113,7 +113,14 @@ impl Ea {
 }
 
 fn mem_op(base: Option<&str>, index: Option<&str>, scale: u8, disp: i64, size: u8, addr: Option<u64>) -> MemOp {
-    MemOp { base: base.map(str::to_string), index: index.map(str::to_string), scale, disp, size, addr, seg: None }
+    MemOp { base: base.map(str::to_string), index: index.map(str::to_string), scale, disp, size, addr, seg: None, step: 0 }
+}
+
+/// How far `(An)+` and `-(An)` move An for an access of `bytes`: a byte access through the
+/// stack pointer still moves it by 2, to keep it even.
+fn step(reg: u16, bytes: u8) -> i8 {
+    let b = i8::try_from(bytes).unwrap_or(0);
+    if reg == 7 && b == 1 { 2 } else { b }
 }
 
 /// An index register from an extension word: `d0.w*2`.
@@ -233,8 +240,18 @@ fn ea(w: &mut Words<'_>, mode: u16, reg: u16, size: Option<Sz>, addr: u64, fpu: 
         0 => Ea::reg(dreg(reg)),
         1 => Ea::reg(areg(reg)),
         2 => Ea::mem(format!("({})", areg(reg)), mem_op(Some(areg(reg)), None, 1, 0, bytes, None), vec![areg(reg)], Vec::new()),
-        3 => Ea::mem(format!("({})+", areg(reg)), mem_op(Some(areg(reg)), None, 1, 0, bytes, None), vec![areg(reg)], vec![areg(reg)]),
-        4 => Ea::mem(format!("-({})", areg(reg)), mem_op(Some(areg(reg)), None, 1, 0, bytes, None), vec![areg(reg)], vec![areg(reg)]),
+        3 => Ea::mem(
+            format!("({})+", areg(reg)),
+            MemOp { step: step(reg, bytes), ..mem_op(Some(areg(reg)), None, 1, 0, bytes, None) },
+            vec![areg(reg)],
+            vec![areg(reg)],
+        ),
+        4 => Ea::mem(
+            format!("-({})", areg(reg)),
+            MemOp { step: -step(reg, bytes), ..mem_op(Some(areg(reg)), None, 1, 0, bytes, None) },
+            vec![areg(reg)],
+            vec![areg(reg)],
+        ),
         5 => {
             let d = w.i16()?;
             Ea::mem(format!("{}({})", hex(d), areg(reg)), mem_op(Some(areg(reg)), None, 1, d, bytes, None), vec![areg(reg)], Vec::new())
@@ -364,7 +381,11 @@ impl Built {
         self
     }
 
-    fn finish(self, addr: u64, len: usize, fmt: bool) -> Insn {
+    fn finish(mut self, addr: u64, len: usize, fmt: bool) -> Insn {
+        // Everywhere else in the engine a store's operands are the value, then where it goes.
+        if self.kind == Kind::Store && self.ops.len() == 2 {
+            self.ops.swap(0, 1);
+        }
         let mut reads: Vec<String> = Vec::new();
         for r in self.reads {
             if !reads.iter().any(|x| x == r) {
@@ -1072,7 +1093,10 @@ fn lineb(w: &mut Words<'_>, op: u16, addr: u64) -> Option<Built> {
         return Some(Built { ops: b.ops.into_iter().rev().collect(), ..b });
     }
     if mode == 1 {
-        return Some(Built::new(format!("cmpm{}", sz.suffix()), Kind::Cmp).word(format!("({})+,({})+", areg(reg), areg(rx))));
+        // cmpm (Ay)+,(Ax)+: both through post-increment, so both registers move.
+        let (ay, ax) = (ea(w, 3, reg, Some(sz), addr, None)?, ea(w, 3, rx, Some(sz), addr, None)?);
+        let b = Built::new(format!("cmpm{}", sz.suffix()), Kind::Cmp).src(ay).src(ax);
+        return Some(Built { ops: b.ops.into_iter().rev().collect(), ..b });
     }
     allow(mode, reg, DATA_ALT)?;
     let target = ea(w, mode, reg, Some(sz), addr, None)?;
