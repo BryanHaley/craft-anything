@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub const MAC_LANGUAGE: &str = "68000:BE:32:CraftAnythingMac";
 /// Changes whenever how we lay a program out changes; the language's own text is part of the key
 /// too, so a longer trap table makes a new analysis rather than reusing one made without it.
-const INPUT_VERSION: &str = "mac68k-v1";
+const INPUT_VERSION: &str = "mac68k-v2";
 
 /// What Ghidra is given instead of the file itself.
 pub struct DeepInput {
@@ -49,9 +49,14 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
         bytes: image,
         language: MAC_LANGUAGE.into(),
         addons: vec![language],
-        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog) },
+        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img) },
         version: format!("{INPUT_VERSION}-{}", digest.get(..12).unwrap_or(&digest)),
     })
+}
+
+/// The loader's names for data (a Mac program's low-memory globals), for Ghidra to label.
+fn data_labels(img: &Image) -> Vec<(u64, String, u64)> {
+    img.bin.symbols.iter().filter(|s| s.kind == craft_anything_formats::SymbolKind::Data && s.defined).map(|s| (s.addr, s.name.clone(), s.size)).collect()
 }
 
 /// The sections at their addresses in one image from 0, as our engine reads them.
@@ -151,6 +156,7 @@ mod tests {
         }
         assert!(!input.raw.functions.is_empty());
         assert!(!input.raw.calls.is_empty(), "the jump-table call is seeded: {:?}", input.raw);
+        assert!(input.raw.labels.iter().any(|l| *l == (0x904, "CurrentA5".to_string(), 4)), "low-memory globals are labelled");
         assert!(deep_input(b"\x7fELF not a Mac application").is_none());
         // Compressed code is expanded first: Ghidra gets the same image and seeds.
         let packed = deep_input(&craft_anything_testkit::mac::compressed_mac_application()).expect("a compressed Mac application");

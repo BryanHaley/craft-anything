@@ -118,6 +118,10 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     if b.entry.is_none() {
         b.entry = b.sections.first().map(|s| s.addr);
     }
+    // The system's low-memory globals, which code reads at their fixed addresses (`$910.w`).
+    for g in crate::mac_globals::MAC_GLOBALS {
+        b.symbols.push(Symbol { size: u64::from(g.size), ..symbol(g.name.into(), u64::from(g.addr), false) });
+    }
     // `[displacement from A5, routine]` for each jump-table entry, so `jsr d16(a5)` is a call.
     b.details = serde_json::json!({ "a5_jump_table": a5_calls });
     b.info.insert("segment_addresses".into(), format!("CODE n is laid out at n x {MAC_SEGMENT_STRIDE:#x} (segments have no fixed address)"));

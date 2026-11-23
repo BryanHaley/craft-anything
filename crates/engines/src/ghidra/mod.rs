@@ -214,6 +214,9 @@ pub struct RawImport {
     /// program calls across segments with `jsr d16(a5)` through its jump table, which Ghidra reads
     /// as a call through a pointer stored there.
     pub calls: Vec<(u64, u64)>,
+    /// Data our engine has names for (address, name, size in bytes; 0 when unknown): a Mac
+    /// program's low-memory globals.
+    pub labels: Vec<(u64, String, u64)>,
 }
 
 impl RawImport {
@@ -223,6 +226,7 @@ impl RawImport {
         serde_json::json!({
             "functions": self.functions.iter().map(|(a, n)| serde_json::json!({"address": hex(*a), "name": n})).collect::<Vec<_>>(),
             "calls": self.calls.iter().map(|(f, t)| serde_json::json!({"from": hex(*f), "to": hex(*t)})).collect::<Vec<_>>(),
+            "labels": self.labels.iter().map(|(a, n, s)| serde_json::json!({"address": hex(*a), "name": n, "size": s})).collect::<Vec<_>>(),
         })
         .to_string()
     }

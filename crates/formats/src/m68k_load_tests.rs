@@ -113,3 +113,25 @@ fn damaged_68k_containers_are_errors_never_panics() {
     let _ = mega_drive(&[0; 0x200]);
     let _ = mac_application(&[0; 300]);
 }
+
+/// The low-memory globals table: sorted for lookup, one name per address and one address per
+/// name, all below $2000, and the rows Inside Macintosh gives as it gives them.
+#[test]
+fn mac_low_memory_globals_are_a_sorted_table_of_published_names() {
+    use crate::mac_globals::{MAC_GLOBALS, global_at};
+    assert!(MAC_GLOBALS.windows(2).all(|w| w[0].addr < w[1].addr), "sorted, one per address");
+    let mut names: Vec<&str> = MAC_GLOBALS.iter().map(|g| g.name).collect();
+    names.sort_unstable();
+    assert!(names.windows(2).all(|w| w[0] != w[1]), "one address per name");
+    assert!(MAC_GLOBALS.iter().all(|g| g.addr < 0x2000 && g.name.chars().all(|c| c.is_ascii_alphanumeric())));
+    for (addr, size, name) in
+        [(0x910, 32, "CurApName"), (0x2aa, 4, "ApplZone"), (0x904, 4, "CurrentA5"), (0x192, 32, "Lvl1DT"), (0xab0, 4, "TEScrpLength"), (0x960, 4, "ScrapSize")]
+    {
+        let g = global_at(addr).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!((g.name, g.size, g.published), (name, size, true));
+    }
+    assert!(global_at(0x911).is_none() && global_at(0x1_0910).is_none());
+    // A Mac application names them as data.
+    let b = mac_application(&craft_anything_testkit::mac::mac_application()).unwrap();
+    assert!(b.symbols.iter().any(|s| s.name == "CurApName" && s.addr == 0x910 && s.size == 32 && s.kind == crate::SymbolKind::Data));
+}

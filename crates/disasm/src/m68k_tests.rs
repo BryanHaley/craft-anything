@@ -282,6 +282,23 @@ fn m68k_stores_copy_forward_and_move_their_pointers() {
     assert!(text.contains("*(uint8_t*)(a0 - 1) == 0") || text.contains("*(uint8_t*)(a0 - 1) != 0"), "{text}");
 }
 
+/// A Mac application reads and writes the system's low-memory globals at fixed addresses: they
+/// read by name (`$904.w` is CurrentA5).
+#[test]
+fn mac_low_memory_globals_read_by_name() {
+    use std::sync::Arc;
+    // move.l $904.w,d0; move.w d0,$a5e.w; move.l $a50.w,$14(a0); rts
+    let code: &[u8] = &[0, 0, 0, 1, 0x20, 0x38, 0x09, 0x04, 0x31, 0xc0, 0x0a, 0x5e, 0x21, 0x78, 0x0a, 0x50, 0x00, 0x14, 0x4e, 0x75];
+    let fork = craft_anything_testkit::mac::resource_fork(&[(b"CODE", 1, code)]);
+    let img = crate::Image::parse(Arc::from(fork)).unwrap();
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    let f = prog.functions.get(&0x10000).expect("the function");
+    let text = crate::pseudo::lift(&img, &prog, f, &|_| None).text;
+    assert!(text.contains("d0 = CurrentA5;") && text.contains("ResLoad = d0;"), "{text}");
+    // A copy from a global goes to where the instruction stores, not back to the global.
+    assert!(text.contains("*(uint32_t*)(a0 + 0x14) = TopMapHndl;"), "{text}");
+}
+
 /// A Mac application calls a routine in another segment with `jsr d16(a5)`: with the loader's
 /// jump table, that's a direct call to the routine.
 #[test]

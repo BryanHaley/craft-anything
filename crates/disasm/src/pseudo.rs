@@ -528,9 +528,12 @@ impl Lifter<'_> {
                     stmt = Some(format!("{} = {};", d.clone().unwrap_or_default(), e.trim_start_matches("&")));
                 }
                 (Kind::Store, _) if i.ops.len() >= 2 => {
+                    // The address an instruction refers to is where it stores, unless the value
+                    // itself comes from a fixed address (the 68k's `move.l $a50.w,$14(a0)`).
+                    let value_from_memory = matches!(i.ops.first(), Some(Op::Mem(m)) if m.addr.is_some());
                     let target = match i.refs.first() {
-                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*(uint64_t*){r:#x}")),
-                        None => s.clone().unwrap_or_default(),
+                        Some(&r) if !value_from_memory => self.addr_name(r).unwrap_or_else(|| format!("*(uint64_t*){r:#x}")),
+                        _ => s.clone().unwrap_or_default(),
                     };
                     stmt = Some(format!("{} = {};", target.trim_start_matches('&'), d.clone().unwrap_or_default()));
                 }

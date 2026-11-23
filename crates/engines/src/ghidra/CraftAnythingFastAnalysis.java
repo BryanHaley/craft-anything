@@ -93,6 +93,27 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
                 calls++;
             }
         }
-        println("Craft Anything: seeded " + made + " functions and " + calls + " jump-table calls");
+        int labels = 0;
+        JsonArray data = seeds.getAsJsonArray("labels");
+        if (data != null) {
+            for (JsonElement e : data) {
+                if (monitor.isCancelled()) break;
+                JsonObject d = e.getAsJsonObject();
+                Address a = at(d, "address");
+                if (a == null || currentProgram.getMemory().getBlock(a) == null || !d.has("name")) continue;
+                createLabel(a, d.get("name").getAsString(), true, SourceType.IMPORTED);
+                // A byte, word or long gets that type, so its reads and writes show its name.
+                long size = d.has("size") ? d.get("size").getAsLong() : 0;
+                try {
+                    if (size == 1) createByte(a);
+                    else if (size == 2) createWord(a);
+                    else if (size == 4) createDWord(a);
+                } catch (Exception ignored) {
+                    // Something is already defined there: the label is enough.
+                }
+                labels++;
+            }
+        }
+        println("Craft Anything: seeded " + made + " functions, " + calls + " jump-table calls and " + labels + " labels");
     }
 }
