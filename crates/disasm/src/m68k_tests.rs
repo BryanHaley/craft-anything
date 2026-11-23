@@ -282,6 +282,25 @@ fn m68k_stores_copy_forward_and_move_their_pointers() {
     assert!(text.contains("*(uint8_t*)(a0 - 1) == 0") || text.contains("*(uint8_t*)(a0 - 1) != 0"), "{text}");
 }
 
+/// A load or store at a fixed address nothing names is typed by its size: the SE ROM's start-up
+/// once read `*(uint64_t*)0x12f = d7;` for a byte store.
+#[test]
+fn fixed_address_accesses_are_typed_by_their_size() {
+    // move.b d7,$12f.w; move.w d0,$cf0.w; move.l a6,$cfc.w; move.l $cfc.w,d1; rts
+    let bytes: Vec<u8> = vec![0x11, 0xc7, 0x01, 0x2f, 0x31, 0xc0, 0x0c, 0xf0, 0x21, 0xce, 0x0c, 0xfc, 0x22, 0x38, 0x0c, 0xfc, 0x4e, 0x75];
+    let img = crate::Image::raw(bytes.into(), craft_anything_formats::Arch::M68k, 0x1000);
+    let prog = crate::Program::analyze(&img, &crate::Limits::default(), &crate::NoControl).unwrap();
+    let f = prog.functions.get(&0x1000).expect("the function");
+    let text = crate::pseudo::lift(&img, &prog, f, &|_| None).text;
+    for want in ["*(uint8_t*)0x12f = d7;", "*(uint16_t*)0xcf0 = d0;", "*(uint32_t*)0xcfc = a6;", "d1 = *(uint32_t*)0xcfc;"] {
+        assert!(
+            text.contains(want),
+            "{want:?} in:
+{text}"
+        );
+    }
+}
+
 /// A Mac application reads and writes the system's low-memory globals at fixed addresses: they
 /// read by name (`$904.w` is CurrentA5).
 #[test]

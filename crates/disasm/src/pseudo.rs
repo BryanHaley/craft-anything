@@ -91,6 +91,15 @@ fn post_step(o: &Op) -> Option<(&str, i8)> {
     }
 }
 
+/// The type of what a load or store at a fixed address moves: its memory operand's size, or 64
+/// bits when the decoder didn't give one.
+fn access_type(i: &Insn) -> &'static str {
+    match i.ops.get(1) {
+        Some(Op::Mem(m)) if matches!(m.size, 1 | 2 | 4 | 8 | 16) => ty(m.size),
+        _ => "uint64_t",
+    }
+}
+
 fn ty(size: u8) -> &'static str {
     match size {
         1 => "uint8_t",
@@ -521,7 +530,7 @@ impl Lifter<'_> {
                 (Kind::Neg, _) => stmt = Some(format!("{0} = -{0};", d.clone().unwrap_or_default())),
                 (Kind::Load, _) if i.ops.len() >= 2 => {
                     let e = match i.refs.first() {
-                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*(uint64_t*){r:#x}")),
+                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*({}*){r:#x}", access_type(i))),
                         None => s.clone().unwrap_or_default(),
                     };
                     let e = if e.starts_with("&") && i.refs.is_empty() { e.trim_start_matches('&').to_string() } else { e };
@@ -532,7 +541,7 @@ impl Lifter<'_> {
                     // itself comes from a fixed address (the 68k's `move.l $a50.w,$14(a0)`).
                     let value_from_memory = matches!(i.ops.first(), Some(Op::Mem(m)) if m.addr.is_some());
                     let target = match i.refs.first() {
-                        Some(&r) if !value_from_memory => self.addr_name(r).unwrap_or_else(|| format!("*(uint64_t*){r:#x}")),
+                        Some(&r) if !value_from_memory => self.addr_name(r).unwrap_or_else(|| format!("*({}*){r:#x}", access_type(i))),
                         _ => s.clone().unwrap_or_default(),
                     };
                     stmt = Some(format!("{} = {};", target.trim_start_matches('&'), d.clone().unwrap_or_default()));
