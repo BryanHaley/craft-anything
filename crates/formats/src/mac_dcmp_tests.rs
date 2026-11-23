@@ -250,12 +250,73 @@ fn what_is_compressed_expands_to_the_same_bytes() {
 #[test]
 fn other_decompressors_and_headers_are_named_not_guessed() {
     let mut data = compress(b"hello hello hello");
-    data[13] = 2;
-    assert!(matches!(decompress(&data), Err(FormatError::Unsupported(m)) if m.contains("dcmp 2")));
-    data[6] = 8;
+    data[13] = 7;
+    assert!(matches!(decompress(&data), Err(FormatError::Unsupported(m)) if m.contains("dcmp 7")));
+    data[6] = 7;
     assert_eq!(header(&data).unwrap().decompressor, None);
-    assert!(matches!(decompress(&data), Err(FormatError::Unsupported(m)) if m.contains("version 8")));
+    assert!(matches!(decompress(&data), Err(FormatError::Unsupported(m)) if m.contains("version 7")));
     assert_eq!(header(b"\0\0\0\0rest"), None);
+}
+
+/// A version 8 header (System 7.0 and 7.1): the decompressor's id at 14, after two buffer sizes.
+fn v8(id: u8, expanded: usize, stream: &[u8]) -> Vec<u8> {
+    let mut d = TAG.to_vec();
+    d.extend_from_slice(&[0, 18, 8, 1]);
+    d.extend_from_slice(&(expanded as u32).to_be_bytes());
+    d.extend_from_slice(&[0x28, 3, 0, id, 0, 0]);
+    d.extend_from_slice(stream);
+    d
+}
+
+/// `dcmp` 0: a literal run, one remembered and copied back, a constant word, a filled word and a
+/// rebuilt jump table.
+#[test]
+fn dcmp0_runs_copies_constants_and_jump_tables() {
+    let stream = [
+        0x02, b'A', b'B', b'C', b'D', // 4 literal bytes
+        0x11, b'E', b'F', // 2 bytes, remembered as run 0
+        0x23, // run 0 again
+        0x4e, // constant word 3: 4E75
+        0xfe, 0x03, 0x05, 0x01, // the word 5, twice
+        0xfe, 0x00, 0x01, 0x01, 0x0a, // jump table for segment 1, one entry, next offset 10
+        0xff,
+    ];
+    let want: Vec<u8> = [&b"ABCDEFEF"[..], &[0x4e, 0x75, 0, 5, 0, 5], &[0x3f, 0x3c, 0, 1, 0xa9, 0xf0, 0, 10, 0x3f, 0x3c, 0, 1, 0xa9, 0xf0]].concat();
+    let data = v8(0, want.len(), &stream);
+    assert_eq!(header(&data).unwrap().decompressor, Some(0));
+    assert_eq!(decompress(&data).unwrap(), want);
+    // A copy of a run never remembered is an error, as is writing past the header's size.
+    assert!(decompress(&v8(0, 4, &[0x24, 0xff])).is_err());
+    assert!(decompress(&v8(0, 2, &[0xfe, 0x02, 0x00, 0x7f, 0xff])).is_err());
+}
+
+/// `dcmp` 1: byte-sized runs and copies, and a constant byte pair.
+#[test]
+fn dcmp1_runs_copies_and_pairs() {
+    let stream = [0x01, b'x', b'y', 0x10, b'z', 0x20, 0xd8, 0xd0, 0x03, b'a', b'b', b'c', 0xff];
+    let data = v8(1, 9, &stream);
+    assert_eq!(decompress(&data).unwrap(), b"xyzz\x00\x03abc");
+}
+
+/// `dcmp` 2: bytes for words from Apple's table, from the data's own table, with tag bytes saying
+/// which are literal, and an odd last byte.
+#[test]
+fn dcmp2_maps_bytes_to_words() {
+    let v9 = |expanded: usize, table_size: u8, flags: u8, stream: &[u8]| {
+        let mut d = TAG.to_vec();
+        d.extend_from_slice(&[0, 18, 9, 1]);
+        d.extend_from_slice(&(expanded as u32).to_be_bytes());
+        d.extend_from_slice(&[0, 2, 0, 0, table_size, flags]);
+        d.extend_from_slice(stream);
+        d
+    };
+    let builtin = |b: u8| DCMP2_TABLE[usize::from(b)].to_be_bytes();
+    assert_eq!(decompress(&v9(4, 0, 0, &[0, 1])).unwrap(), [builtin(0), builtin(1)].concat());
+    // Its own two-word table, tagged: mapped, literal, mapped, then an odd byte.
+    let stream = [0x12, 0x34, 0xab, 0xcd, 0b1010_0000, 1, 0xee, 0xff, 0, 0x99];
+    assert_eq!(decompress(&v9(7, 1, 3, &stream)).unwrap(), [0xab, 0xcd, 0xee, 0xff, 0x12, 0x34, 0x99]);
+    // A byte past its own table is an error.
+    assert!(decompress(&v9(2, 0, 1, &[0, 1, 5])).is_err());
 }
 
 #[test]

@@ -78,7 +78,7 @@ fn a_compressed_mac_application_reads_as_its_plain_code() {
     let plain = crate::Image::parse(Arc::from(craft_anything_testkit::mac::mac_application())).unwrap();
     let packed_fork = craft_anything_testkit::mac::compressed_mac_application();
     let raw = craft_anything_formats::parse_binary(&packed_fork).unwrap();
-    assert!(raw.sections.is_empty() && raw.warnings.iter().any(|w| w.contains("2 CODE segment(s) are compressed with dcmp 3")), "{:?}", raw.warnings);
+    assert!(raw.sections.is_empty() && raw.warnings.iter().any(|w| w.contains("2 CODE segment(s) are compressed (dcmp 0 to 3)")), "{:?}", raw.warnings);
     let packed = crate::Image::parse(Arc::from(packed_fork)).unwrap();
     assert!(packed.bin.info.get("expanded").is_some_and(|i| i.starts_with("3 compressed resource(s)")), "{:?}", packed.bin.info);
     assert!(packed.bin.warnings.is_empty(), "{:?}", packed.bin.warnings);
@@ -364,4 +364,43 @@ fn every_listed_mac_trap_is_named() {
     }
     assert!(overlap > 30, "the hand-checked names were compared: {overlap}");
     assert_eq!(trap_name(0xa860), Some("WaitNextEvent"), "a later trap, from the hand-checked names");
+}
+
+/// A straight listing of part of a file of 68k code, one instruction after another (a table of
+/// handlers, which no flow reaches one by one): CRAFT_ANYTHING_M68K_FILE names the file,
+/// CRAFT_ANYTHING_M68K_RANGE the range (`0x200-0xa00`); with CRAFT_ANYTHING_M68K_STRIDE (`8`), each
+/// stride-sized entry is listed from its own start, on one line.
+#[test]
+#[ignore = "set CRAFT_ANYTHING_M68K_FILE and CRAFT_ANYTHING_M68K_RANGE"]
+fn live_m68k_linear_listing() {
+    let bytes = std::fs::read(std::env::var("CRAFT_ANYTHING_M68K_FILE").expect("file")).unwrap();
+    let range = std::env::var("CRAFT_ANYTHING_M68K_RANGE").expect("range");
+    let (from, to) = range.split_once('-').unwrap();
+    let hex = |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    let (mut at, end) = (hex(from), hex(to).min(bytes.len()));
+    if let Ok(stride) = std::env::var("CRAFT_ANYTHING_M68K_STRIDE").map(|s| s.parse::<usize>().unwrap()) {
+        while at < end {
+            let (mut p, mut line) = (at, String::new());
+            while p < at + stride {
+                let Some(i) = crate::m68k::decode(&bytes[p..], p as u64, true) else { break };
+                line += &format!("{}; ", i.text());
+                p += usize::from(i.len.max(2));
+            }
+            println!("{:6x} {:02x}  {line}", at, (at - hex(from)) / stride);
+            at += stride;
+        }
+        return;
+    }
+    while at < end {
+        match crate::m68k::decode(&bytes[at..], at as u64, true) {
+            Some(i) => {
+                println!("{at:6x}  {}", i.text());
+                at += usize::from(i.len.max(2));
+            }
+            None => {
+                println!("{at:6x}  dc.w ${:04x}", u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+                at += 2;
+            }
+        }
+    }
 }

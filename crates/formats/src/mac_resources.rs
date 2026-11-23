@@ -304,10 +304,10 @@ mod tests {
         assert_eq!(expand(&fork()).unwrap(), None);
         // A decompressor we don't read leaves that resource as it was, and says why.
         let mut other = packed.clone();
-        other[13] = 2;
+        other[13] = 7;
         let x = expand(&fork_of([&other, &[0xff, 0xff, 0, 0], b"hello"])).unwrap().unwrap();
         assert_eq!(x.expanded, 0);
-        assert!(x.left[0].2.contains("dcmp 2"), "{:?}", x.left);
+        assert!(x.left[0].2.contains("dcmp 7"), "{:?}", x.left);
         assert_eq!(data(&x.fork, &parse(&x.fork).unwrap()[0]), other.as_slice());
     }
 
@@ -335,6 +335,28 @@ mod tests {
             }
         }
         println!("{checked} compressed resources expanded of {}", rs.len());
+    }
+
+    /// Every compressed resource of a fork expands to exactly the same resource in an uncompressed
+    /// copy of it: `CRAFT_ANYTHING_MAC_FORK_PAIRS` lists `compressed=uncompressed` forks, `;`-separated.
+    #[test]
+    #[ignore = "needs compressed and uncompressed copies of a real fork"]
+    fn live_expand_matches_an_uncompressed_copy() {
+        let pairs = std::env::var("CRAFT_ANYTHING_MAC_FORK_PAIRS").expect("CRAFT_ANYTHING_MAC_FORK_PAIRS");
+        let mut by_id = std::collections::BTreeMap::new();
+        for pair in pairs.split(';') {
+            let (c, u) = pair.split_once('=').unwrap();
+            let (c, u) = (std::fs::read(c).unwrap(), std::fs::read(u).unwrap());
+            let (rc, ru) = (parse(&c).unwrap(), parse(&u).unwrap());
+            for r in &rc {
+                let Some(h) = crate::mac_dcmp::header(data(&c, r)) else { continue };
+                let plain = ru.iter().find(|p| p.kind == r.kind && p.id == r.id).expect("the same resource uncompressed");
+                let got = crate::mac_dcmp::decompress(data(&c, r)).unwrap_or_else(|e| panic!("{} {}: {e}", r.kind, r.id));
+                assert!(got == data(&u, plain), "{} {} (dcmp {:?}) differs", r.kind, r.id, h.decompressor);
+                *by_id.entry(h.decompressor).or_insert(0) += 1;
+            }
+        }
+        println!("matched, by decompressor: {by_id:?}");
     }
 
     #[test]

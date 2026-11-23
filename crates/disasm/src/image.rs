@@ -50,7 +50,7 @@ impl Image {
         if let Some(n) = expanded {
             bin.info.insert(
                 "expanded".into(),
-                format!("{n} compressed resource(s) were expanded (dcmp 3) before reading; file offsets are in the expanded fork, not the original file"),
+                format!("{n} compressed resource(s) were expanded before reading; file offsets are in the expanded fork, not the original file"),
             );
         }
         Ok(Image::from_binary(data, bin))

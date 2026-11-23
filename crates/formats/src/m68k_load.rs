@@ -132,14 +132,14 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
             .filter_map(|r| crate::mac_dcmp::header(mac_resources::data(fork, r)))
             .map(|h| h.decompressor)
             .collect();
-        let readable = ids.iter().filter(|d| **d == Some(3)).count();
+        let readable = ids.iter().filter(|d| matches!(d, Some(0..=3))).count();
         if readable > 0 {
             b.warnings.push(format!(
-                "{readable} CODE segment(s) are compressed with dcmp 3: the disassembler and decompiler expand them first, so their file offsets are in the expanded fork"
+                "{readable} CODE segment(s) are compressed (dcmp 0 to 3): the disassembler and decompiler expand them first, so their file offsets are in the expanded fork"
             ));
         }
         let mut others: Vec<String> =
-            ids.iter().filter(|d| **d != Some(3)).map(|d| d.map_or_else(|| "an older header".into(), |n| format!("dcmp {n}"))).collect();
+            ids.iter().filter(|d| !matches!(d, Some(0..=3))).map(|d| d.map_or_else(|| "an older header".into(), |n| format!("dcmp {n}"))).collect();
         others.dedup();
         if compressed > readable {
             b.warnings.push(format!("{} CODE segment(s) are compressed with {} and aren't read as code", compressed - readable, others.join(", ")));
