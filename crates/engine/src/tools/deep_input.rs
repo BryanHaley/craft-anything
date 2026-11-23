@@ -1,9 +1,11 @@
-//! What Ghidra is given for a target it has no loader for: a classic Mac application is a resource
+//! What Ghidra is given for a target it has no loader for. A classic Mac application is a resource
 //! fork, and Ghidra finds "no load spec" for it, so Deep mode never reached Ghidra for one. Our own
 //! loader already lays its `CODE` segments out (segment n at n × 0x10000) and resolves its jump
 //! table, so Ghidra gets that image as raw bytes at the same addresses, a 68k language of ours that
 //! reads each Toolbox trap as a named operation (stock Ghidra stops at every A-line word), and our
-//! functions and cross-segment calls as seeds for its analysis.
+//! functions and cross-segment calls as seeds for its analysis. Amiga hunk executables, Atari ST
+//! programs and Mega Drive ROMs, which stock Ghidra has no loaders for either, go the same way in
+//! Ghidra's own 68000 language: laid out as our loader reads them, with our functions and names.
 
 use craft_anything_disasm::Image;
 use craft_anything_disasm::program::{Limits, Program};
@@ -17,6 +19,10 @@ pub const MAC_LANGUAGE: &str = "68000:BE:32:CraftAnythingMac";
 /// Changes whenever how we lay a program out changes; the language's own text is part of the key
 /// too, so a longer trap table makes a new analysis rather than reusing one made without it.
 const INPUT_VERSION: &str = "mac68k-v2";
+/// Ghidra's own 68k language (68040, which reads all the earlier chips' code).
+pub const STOCK_68K: &str = "68000:BE:32:default";
+/// The layout's version for the other 68k containers.
+const OTHER_VERSION: &str = "m68k-v1";
 
 /// What Ghidra is given instead of the file itself.
 pub struct DeepInput {
@@ -28,16 +34,35 @@ pub struct DeepInput {
     pub version: String,
 }
 
-/// For a classic Mac application, what Ghidra needs to read it; `None` for anything Ghidra loads
-/// by itself.
+/// For a 68k program Ghidra has no loader for (a classic Mac application, an Amiga hunk
+/// executable, an Atari ST program, a Mega Drive ROM), what Ghidra needs to read it; `None` for
+/// anything Ghidra loads by itself.
 pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
-    if !craft_anything_formats::m68k_load::is_mac_application(bytes) {
+    use craft_anything_formats::m68k_load as m;
+    let other = bytes.starts_with(&[0, 0, 3, 0xf3]) || bytes.starts_with(&[0x60, 0x1a]) || m::is_mega_drive(bytes);
+    if !other && !m::is_mac_application(bytes) {
         return None;
     }
     let img = Image::parse(Arc::from(bytes)).ok()?;
-    if img.bin.format != Format::MacResources {
-        return None;
+    match img.bin.format {
+        Format::MacResources => mac_input(img),
+        Format::AmigaHunk | Format::AtariPrg | Format::MegaDriveRom => {
+            let image = laid_out(&img, &img.data)?;
+            let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
+            let functions = prog.functions.values().map(|f| (f.entry, f.name.clone())).collect();
+            Some(DeepInput {
+                bytes: image,
+                language: STOCK_68K.into(),
+                addons: Vec::new(),
+                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img) },
+                version: OTHER_VERSION.into(),
+            })
+        }
+        _ => None,
     }
+}
+
+fn mac_input(img: Image) -> Option<DeepInput> {
     // The image's own bytes: a fork with compressed code is expanded when it's parsed.
     let image = laid_out(&img, &img.data)?;
     let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
@@ -59,10 +84,11 @@ fn data_labels(img: &Image) -> Vec<(u64, String, u64)> {
     img.bin.symbols.iter().filter(|s| s.kind == craft_anything_formats::SymbolKind::Data && s.defined).map(|s| (s.addr, s.name.clone(), s.size)).collect()
 }
 
-/// The sections at their addresses in one image from 0, as our engine reads them.
+/// The sections at their addresses in one image from 0, as our engine reads them; a section with
+/// nothing in the file (an Amiga BSS hunk) is zeros, so references into it land in the image.
 fn laid_out(img: &Image, bytes: &[u8]) -> Option<Vec<u8>> {
-    let end = img.bin.sections.iter().filter(|s| s.file_offset.is_some()).map(|s| s.addr.saturating_add(s.size)).max()?;
-    // Segments are 64 KB apart: a few MB at most for a real application.
+    let end = img.bin.sections.iter().map(|s| s.addr.saturating_add(s.size)).max()?;
+    // Mac segments are 64 KB apart: a few MB at most for a real application, as for a ROM.
     let mut out = vec![0u8; usize::try_from(end).ok().filter(|n| *n <= 64 << 20)?];
     for s in &img.bin.sections {
         let (Some(off), Ok(at), Ok(len)) = (s.file_offset, usize::try_from(s.addr), usize::try_from(s.size)) else { continue };
@@ -161,5 +187,46 @@ mod tests {
         // Compressed code is expanded first: Ghidra gets the same image and seeds.
         let packed = deep_input(&craft_anything_testkit::mac::compressed_mac_application()).expect("a compressed Mac application");
         assert_eq!((packed.bytes, packed.raw), (input.bytes, input.raw));
+    }
+
+    /// `link a6,#0; moveq #1,d0; bsr.s +2; unlk a6; rts; rts`: a function that calls another.
+    const CODE: [u8; 14] = [0x4e, 0x56, 0x00, 0x00, 0x70, 0x01, 0x61, 0x04, 0x4e, 0x5e, 0x4e, 0x75, 0x4e, 0x75];
+
+    /// A Mega Drive ROM: entered at its reset vector, "SEGA" in its header.
+    fn mega_drive() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x400];
+        rom[4..8].copy_from_slice(&0x200u32.to_be_bytes());
+        rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        rom[0x200..0x200 + CODE.len()].copy_from_slice(&CODE);
+        rom
+    }
+
+    /// An Atari ST program: the 0x601A header, then its text and a BSS.
+    fn atari() -> Vec<u8> {
+        let mut prg = vec![0x60, 0x1a];
+        for v in [CODE.len() as u32, 0, 0x100, 0] {
+            prg.extend_from_slice(&v.to_be_bytes());
+        }
+        prg.resize(0x1c, 0);
+        prg.extend_from_slice(&CODE);
+        prg
+    }
+
+    /// Ghidra has no loader for these either: each is laid out as our loader reads it, in Ghidra's
+    /// own 68000 language with no language of ours, and seeded with our functions.
+    #[test]
+    fn amiga_atari_and_mega_drive_programs_are_laid_out_in_the_stock_language() {
+        let rom = mega_drive();
+        let md = deep_input(&rom).expect("a Mega Drive ROM");
+        assert_eq!((md.language.as_str(), md.addons.len(), md.version.as_str()), (STOCK_68K, 0, OTHER_VERSION));
+        assert_eq!(md.bytes, rom, "a ROM is already laid out at its addresses");
+        assert!(md.raw.functions.iter().any(|(a, n)| *a == 0x200 && n == "reset"), "{:?}", md.raw.functions);
+        assert!(md.raw.functions.iter().any(|(a, _)| *a == 0x20c), "the routine reset calls: {:?}", md.raw.functions);
+        let prg = deep_input(&atari()).expect("an Atari program");
+        assert_eq!(prg.language, STOCK_68K);
+        assert_eq!(&prg.bytes[..CODE.len()], &CODE, "text at 0");
+        assert_eq!(prg.bytes.len(), CODE.len() + 0x100, "the BSS is zeros after it");
+        // An ordinary program still goes to Ghidra as it is.
+        assert!(deep_input(&[0x60, 0x1a, 0, 0]).is_none(), "a damaged header isn't laid out");
     }
 }
