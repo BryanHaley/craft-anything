@@ -712,6 +712,7 @@ Name (optional)	ชื่อ (ไม่บังคับ)
 Name an address	ตั้งชื่อที่อยู่
 Name at address	ชื่อที่ที่อยู่
 Name many addresses	ตั้งชื่อหลายที่อยู่
+Import names	นำเข้าชื่อ
 Names the program's author gave to functions or variables that survived in the file.	ชื่อที่ผู้เขียนโปรแกรมตั้งให้ฟังก์ชันหรือตัวแปร และยังอยู่ในไฟล์
 Needs a fal.ai key. Until then the game is built without them.	ต้องมีคีย์ fal.ai ก่อนหน้านั้นเกมจะสร้างโดยไม่มีสิ่งเหล่านี้
 Needs you	ต้องการคุณ

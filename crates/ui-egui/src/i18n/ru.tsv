@@ -702,6 +702,7 @@ Name (optional)	Имя (необязательно)
 Name an address	Назвать адрес
 Name at address	Имя по адресу
 Name many addresses	Назвать много адресов
+Import names	Импортировать имена
 Names the program's author gave to functions or variables that survived in the file.	Имена, которые автор программы дал функциям или переменным и которые сохранились в файле.
 Needs a fal.ai key. Until then the game is built without them.	Нужен ключ fal.ai. До этого игра собирается без них.
 Needs you	Требует вас

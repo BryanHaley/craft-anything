@@ -712,6 +712,7 @@ Name (optional)	이름 (선택)
 Name an address	주소에 이름 붙이기
 Name at address	주소의 이름
 Name many addresses	여러 주소에 이름 붙이기
+Import names	이름 가져오기
 Names the program's author gave to functions or variables that survived in the file.	프로그램 작성자가 함수나 변수에 붙인 이름 중 파일에 남아 있는 것입니다.
 Needs a fal.ai key. Until then the game is built without them.	fal.ai 키가 필요합니다. 그전까지는 게임을 이것 없이 만듭니다.
 Needs you	확인 필요

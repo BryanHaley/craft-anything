@@ -712,6 +712,7 @@ Name (optional)	Name (optional)
 Name an address	Eine Adresse benennen
 Name at address	Name an Adresse
 Name many addresses	Viele Adressen benennen
+Import names	Namen importieren
 Names the program's author gave to functions or variables that survived in the file.	Namen, die der Autor des Programms Funktionen oder Variablen gegeben hat und die in der Datei erhalten blieben.
 Needs a fal.ai key. Until then the game is built without them.	Braucht einen fal.ai-Schlüssel. Bis dahin wird das Spiel ohne sie gebaut.
 Needs you	Braucht dich

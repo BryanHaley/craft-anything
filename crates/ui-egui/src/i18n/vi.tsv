@@ -712,6 +712,7 @@ Name (optional)	Tên (không bắt buộc)
 Name an address	Đặt tên cho một địa chỉ
 Name at address	Tên tại địa chỉ
 Name many addresses	Đặt tên cho nhiều địa chỉ
+Import names	Nhập tên
 Names the program's author gave to functions or variables that survived in the file.	Những tên mà tác giả chương trình đặt cho hàm hoặc biến và còn sót lại trong tệp.
 Needs a fal.ai key. Until then the game is built without them.	Cần khóa fal.ai. Cho đến lúc đó, trò chơi được dựng mà không có chúng.
 Needs you	Cần bạn

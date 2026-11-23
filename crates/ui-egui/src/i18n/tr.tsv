@@ -712,6 +712,7 @@ Name (optional)	Ad (isteğe bağlı)
 Name an address	Bir adrese ad ver
 Name at address	Adresteki ad
 Name many addresses	Birçok adrese ad ver
+Import names	Adları içe aktar
 Names the program's author gave to functions or variables that survived in the file.	Programın yazarının dosyada kalmış fonksiyonlara veya değişkenlere verdiği adlar.
 Needs a fal.ai key. Until then the game is built without them.	fal.ai anahtarı gerekir. O zamana kadar oyun bunlar olmadan derlenir.
 Needs you	Sizi bekliyor

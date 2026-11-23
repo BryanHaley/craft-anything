@@ -712,6 +712,7 @@ Name (optional)	Nimi (valikuline)
 Name an address	Nimeta aadress
 Name at address	Nimi aadressil
 Name many addresses	Nimeta palju aadresse
+Import names	Impordi nimed
 Names the program's author gave to functions or variables that survived in the file.	Nimed, mille programmi autor andis funktsioonidele või muutujatele ja mis on failis alles.
 Needs a fal.ai key. Until then the game is built without them.	Vajab fal.ai võtit. Seni ehitatakse mäng ilma nendeta.
 Needs you	Vajab sind

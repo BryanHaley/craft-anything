@@ -77,6 +77,17 @@ pub fn specs() -> Vec<ToolSpec> {
             native_names_set,
         ),
         spec(
+            "native_names_import",
+            "Import names",
+            "Name addresses from a symbol map you have: Apple's MPW ROM maps (`ROM.List`), `name 0xADDRESS` or `ADDRESS name` lists, `nm` output or CSV. A map whose addresses don't fall in the target (a ROM map that says its ROM sat at $400000, or gives offsets from its start) is moved to where the target is, unless you give an offset. Names you set yourself are kept. Saved with the project and given to Ghidra.",
+            "Bring in names for a program from a map file.",
+            Native,
+            edit,
+            t,
+            schema_of::<ImportNamesParams>,
+            native_names_import,
+        ),
+        spec(
             "native_comment_write",
             "Write comment",
             "Set the comment at an address (empty clears it) and read it back.",
@@ -305,6 +316,24 @@ pub struct SetNamesParams {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ImportNamesParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// The symbol map (an absolute path).
+    pub path: String,
+    /// Added to every address in the map (0x-hex; `-0x400000` moves it down). Leave out to place
+    /// the map where most of its names land in the target.
+    #[serde(default)]
+    pub offset: Option<String>,
+    /// How sure the names are: confirmed (the default: a map from the program's makers), likely
+    /// or guess.
+    #[serde(default)]
+    pub confidence: Option<crate::session::NameConfidence>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetCommentParams {
     /// Open target (document) to use; the active one when omitted.
     #[serde(default)]
@@ -487,6 +516,87 @@ fn native_variable_rename(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     ctx.session.save_annotations()?;
     let ghidra = super::deep::push_symbols(ctx);
     Ok(ToolOutput::Value(json!({"function": hex(entry), "from": from, "to": (!to.is_empty()).then_some(to), "ghidra": ghidra})))
+}
+
+/// The largest symbol map read (Apple's biggest ROM map is under 300 KB).
+const MAX_MAP_BYTES: u64 = 64 << 20;
+
+/// A signed hex offset: `0x1000` or `-0x400000`.
+fn signed_offset(s: &str) -> Result<i64, ToolError> {
+    let t = s.trim();
+    let (neg, digits) = t.strip_prefix('-').map_or((false, t), |d| (true, d));
+    let v = super::parse_address(digits)?;
+    let v = i64::try_from(v).map_err(|_| ToolError::invalid(format!("offset {s} is too large")))?;
+    Ok(if neg { -v } else { v })
+}
+
+fn native_names_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ImportNamesParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let path = super::artifact_tools::abs_path(&p.path, "path")?;
+    let bytes = super::artifact_tools::read_capped(&path, MAX_MAP_BYTES)?;
+    let map = craft_anything_formats::symbol_map::parse(&String::from_utf8_lossy(&bytes));
+    if map.entries.is_empty() {
+        return Err(ToolError::invalid(format!("no names with addresses in {}", path.display()))
+            .with_remediation("A map has a name and an address on each line (`name 0x1234`, `1234 name`, `0x1234,name`), or is an MPW ROM map."));
+    }
+    let img = image(ctx)?;
+    let moved = |off: i64| move |a: u64| a.checked_add_signed(off);
+    let landing = |off: i64| map.entries.iter().filter(|e| moved(off)(e.addr).is_some_and(|a| img.0.is_mapped(a))).count();
+    let offset = match &p.offset {
+        Some(o) => signed_offset(o)?,
+        None => {
+            // Where the target starts, against where the map says its code is (or 0: offsets).
+            let start = img.0.bin.sections.iter().filter(|s| s.file_offset.is_some()).map(|s| s.addr).min().unwrap_or(0);
+            let mut candidates = vec![0i64];
+            for from in [map.base.unwrap_or(0), 0] {
+                if let (Ok(s), Ok(f)) = (i64::try_from(start), i64::try_from(from)) {
+                    candidates.push(s - f);
+                }
+            }
+            candidates.into_iter().max_by_key(|&o| (landing(o), o == 0)).unwrap_or(0)
+        }
+    };
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let confidence = p.confidence.unwrap_or(crate::session::NameConfidence::Confirmed);
+    let (mut imported, mut outside, mut kept, mut refused) = (0usize, 0usize, 0usize, 0usize);
+    let t = ctx.session.active_mut()?;
+    for e in &map.entries {
+        let Some(a) = moved(offset)(e.addr).filter(|a| img.0.is_mapped(*a)) else {
+            outside += 1;
+            continue;
+        };
+        if check_name(&e.name).is_err() {
+            refused += 1;
+            continue;
+        }
+        // A name the person gave themselves stays.
+        if t.annotations.names.get(&a).is_some_and(|n| n != &e.name)
+            && !t.annotations.name_notes.get(&a).is_some_and(|n| n.evidence.starts_with("imported from "))
+        {
+            kept += 1;
+            continue;
+        }
+        put(&mut t.annotations.names, a, &e.name);
+        t.annotations.name_notes.insert(a, crate::session::NameNote { confidence, evidence: format!("imported from {file}") });
+        imported += 1;
+    }
+    ctx.session.save_annotations()?;
+    let ghidra = super::deep::push_symbols(ctx);
+    Ok(ToolOutput::Value(json!({
+        "format": map.format,
+        "names": map.entries.len(),
+        "imported": imported,
+        "outside_target": outside,
+        "kept_yours": kept,
+        "refused": refused,
+        "offset": if offset < 0 { format!("-{:#x}", offset.unsigned_abs()) } else { format!("{offset:#x}") },
+        "map_base": map.base.map(hex),
+        "lines_not_read": map.skipped,
+        "lines_not_read_examples": map.skipped_examples,
+        "persisted": ctx.session.project.is_some(),
+        "ghidra": ghidra,
+    })))
 }
 
 fn native_names_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -678,6 +788,54 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// A ROM image opened raw at 0 takes names from Apple's map of it, which says the ROM sat at
+    /// $400000: the map moves to the target, a name past its end is counted, and a name the
+    /// person gave stays theirs.
+    #[test]
+    fn a_rom_map_names_a_rom_opened_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = dir.path().join("rom.bin");
+        std::fs::write(&rom, [0x4e, 0x71].repeat(0x100)).unwrap(); // 512 bytes of nop
+        let map = dir.path().join("Plus.lst");
+        std::fs::write(&map, " seg Main 75\r loc 400000\rStartBoot\tMain\t$75,$10\tE\rInitSCC\tMain\t$75,$100\r__Beyond\tMain\t$75,$4000\t#\r").unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        call(&e, "core_target_open", json!({"path": rom, "format": "raw-binary", "architecture": "m68k", "entry_point": "0x0"}));
+        call(&e, "native_name_set", json!({"address": "0x100", "name": "mine"}));
+        let r = call(&e, "native_names_import", json!({"path": map}));
+        let got = &r["result"];
+        assert_eq!(
+            (got["format"].as_str(), got["offset"].as_str(), got["map_base"].as_str()),
+            (Some("MPW ROM map"), Some("-0x400000"), Some("0x400000")),
+            "{r}"
+        );
+        assert_eq!((got["imported"].as_u64(), got["outside_target"].as_u64(), got["kept_yours"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
+        assert_eq!(call(&e, "native_name_show", json!({"address": "0x10"}))["result"]["name"], "StartBoot");
+        assert_eq!(call(&e, "native_name_show", json!({"address": "0x100"}))["result"]["name"], "mine");
+        // An offset the person gives is used as it is: here nothing lands.
+        let r = call(&e, "native_names_import", json!({"path": map, "offset": "0x10"}));
+        assert_eq!((r["result"]["imported"].as_u64(), r["result"]["outside_target"].as_u64()), (Some(0), Some(3)), "{r}");
+        assert!(call_err(&e, "native_names_import", json!({"path": "Plus.lst"})).message.contains("absolute"));
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "just words\n").unwrap();
+        assert!(call_err(&e, "native_names_import", json!({"path": empty})).message.contains("no names"));
+    }
+
+    /// A real ROM and Apple's map of it: `CRAFT_ANYTHING_ROM` (opened raw at `CRAFT_ANYTHING_ROM_BASE`,
+    /// 0x400000 when unset) and `CRAFT_ANYTHING_ROM_MAP`; prints the start-up routine's pseudo-C.
+    #[test]
+    #[ignore = "needs a ROM image and its map"]
+    fn live_import_a_rom_map() {
+        let rom = std::env::var("CRAFT_ANYTHING_ROM").expect("CRAFT_ANYTHING_ROM");
+        let map = std::env::var("CRAFT_ANYTHING_ROM_MAP").expect("CRAFT_ANYTHING_ROM_MAP");
+        let base = std::env::var("CRAFT_ANYTHING_ROM_BASE").unwrap_or_else(|_| "0x400000".into());
+        let e = crate::Engine::new(crate::testing::session());
+        call(&e, "core_target_open", json!({"path": rom, "format": "raw-binary", "architecture": "m68k", "entry_point": base}));
+        let r = call(&e, "native_names_import", json!({"path": map}));
+        println!("{}", serde_json::to_string_pretty(&r["result"]).unwrap());
+        let start = call(&e, "native_function_pseudocode", json!({"function": "STARTINIT1"}));
+        println!("{}", start["result"]["pseudo_code"].as_str().unwrap_or_default());
+    }
 
     #[test]
     fn names_comments_bookmarks_and_navigation() {

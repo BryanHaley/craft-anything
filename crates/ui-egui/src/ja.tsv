@@ -995,3 +995,4 @@ Note a hypothesis	仮説を記録
 Types from debug info	デバッグ情報の型
 Type layout	型のレイアウト
 Lint the app's code	アプリのコードをリントする
+Import names	名前を読み込む

@@ -62,6 +62,7 @@ pub mod sqlite;
 pub mod strings;
 pub mod swift;
 pub mod swift_demangle;
+pub mod symbol_map;
 pub mod tarcpio;
 pub mod unity_bundle;
 pub mod unity_serialized;

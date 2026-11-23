@@ -712,6 +712,7 @@ Name (optional)	名称 (可选)
 Name an address	为地址命名
 Name at address	地址处的名称
 Name many addresses	为多个地址命名
+Import names	导入名称
 Names the program's author gave to functions or variables that survived in the file.	程序作者为函数或变量起的名称，仍保留在文件中。
 Needs a fal.ai key. Until then the game is built without them.	需要 fal.ai 密钥。添加之前，构建游戏时不会生成这些素材。
 Needs you	需要你处理

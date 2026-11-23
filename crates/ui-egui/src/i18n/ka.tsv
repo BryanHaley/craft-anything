@@ -731,6 +731,7 @@ Name (optional)	სახელი (არასავალდებულო)
 Name an address	მისამართისთვის სახელის დარქმევა
 Name at address	სახელი მისამართზე
 Name many addresses	მრავალი მისამართისთვის სახელის დარქმევა
+Import names	სახელების იმპორტი
 Names the program's author gave to functions or variables that survived in the file.	სახელები, რომლებიც პროგრამის ავტორმა ფუნქციებს ან ცვლადებს დაარქვა და ფაილში შემორჩა.
 Needs a fal.ai key. Until then the game is built without them.	საჭიროა fal.ai გასაღები. მანამდე თამაში მათ გარეშე აიწყობა.
 Needs you	თქვენ გელოდებათ

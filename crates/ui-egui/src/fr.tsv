@@ -1231,6 +1231,7 @@ Model: {model}	Modèle : {model}
 Name an address	Nommer une adresse
 Name at address	Nom à l'adresse
 Name many addresses	Nommer plusieurs adresses
+Import names	Importer des noms
 Names the program's author gave to functions or variables that survived in the file.	Noms que l'auteur du programme a donnés à des fonctions ou à des variables et qui ont été conservés dans le fichier.
 New	Nouveau
 Next address	Adresse suivante
