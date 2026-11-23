@@ -21,8 +21,11 @@ use std::time::Duration;
 
 /// The analysis settings hash for the default Deep profile. Part of the project cache key, so a
 /// different pinned language re-analyses rather than reusing the auto-detected project.
-fn settings_hash(language_id: Option<&str>) -> String {
-    let seed = format!("craft-anything-ghidra-fast-profile-v2|lang={}", language_id.unwrap_or(""));
+fn settings_hash(language_id: Option<&str>, input: Option<&str>) -> String {
+    let mut seed = format!("craft-anything-ghidra-fast-profile-v2|lang={}", language_id.unwrap_or(""));
+    if let Some(v) = input {
+        seed.push_str(&format!("|input={v}"));
+    }
     craft_anything_evidence::sha256_hex(seed.as_bytes())
 }
 
@@ -68,8 +71,14 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
 
     // A per-target language override (from core_target_open) wins over the global setting.
     let language = ctx.session.active().ok().and_then(|t| t.ext.get::<LanguageOverride>().map(|o| o.0.clone()));
+    // A file Ghidra has no loader for (a classic Mac application) is laid out by us first.
+    let input = super::deep_input::deep_input(&bytes);
+    let (bytes, sha256): (Arc<[u8]>, String) = match &input {
+        Some(i) => (Arc::from(i.bytes.as_slice()), craft_anything_evidence::sha256_hex(&i.bytes)),
+        None => (bytes, sha256),
+    };
     // Not remembered: once the person installs Ghidra, the next call uses it.
-    let Some((cfg, digest)) = config(&ctx.session.settings, language) else {
+    let Some((cfg, digest)) = config(&ctx.session.settings, language, input.as_ref()) else {
         return Err(Some(NOT_INSTALLED.into()));
     };
     let cancel = ctx.cancel.clone();
@@ -99,10 +108,12 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
 
 /// Ghidra's settings for a target (and its analysis settings hash), the same for the app and the
 /// builder's tool server so both find one shared analysis. `None`: Ghidra isn't installed.
-fn config(settings: &Settings, language_override: Option<String>) -> Option<(ghidra::Config, String)> {
+fn config(settings: &Settings, language_override: Option<String>, input: Option<&super::deep_input::DeepInput>) -> Option<(ghidra::Config, String)> {
     let g = &settings.engines.ghidra;
-    let language_id = language_override.or_else(|| g.language_id.clone());
-    let digest = settings_hash(language_id.as_deref());
+    // Our layout of a Mac application only reads right in our language, unless the person pinned
+    // another for this target.
+    let language_id = language_override.or_else(|| input.map(|i| i.language.clone())).or_else(|| g.language_id.clone());
+    let digest = settings_hash(language_id.as_deref(), input.map(|i| i.version));
     let cfg = ghidra::Config {
         analyze_headless: settings.ghidra_launcher()?,
         java_home: settings.ghidra_java(),
@@ -111,6 +122,8 @@ fn config(settings: &Settings, language_override: Option<String>) -> Option<(ghi
         language_id,
         compiler_spec: g.compiler_spec.clone(),
         memory_gb: g.memory_gb,
+        addons: input.map(|i| i.addons.clone()).unwrap_or_default(),
+        raw_import: input.map(|i| i.raw.clone()),
     };
     Some((cfg, digest))
 }
@@ -119,7 +132,14 @@ fn config(settings: &Settings, language_override: Option<String>) -> Option<(ghi
 /// a saved analysis instead of waiting hours for one. Shares the analysis with any other process
 /// doing the same. `progress` gets a line now and then.
 pub fn prepare(settings: &Settings, bytes: &[u8], sha256: &str, progress: &(dyn Fn(&str) + Send + Sync)) -> Result<(), String> {
-    let (cfg, digest) = config(settings, None).ok_or_else(|| NOT_INSTALLED.to_string())?;
+    // The same input the session will open, or the two would make different analyses.
+    let input = super::deep_input::deep_input(bytes);
+    let laid_out = input.as_ref().map(|i| craft_anything_evidence::sha256_hex(&i.bytes));
+    let (bytes, sha256) = match (&input, &laid_out) {
+        (Some(i), Some(s)) => (i.bytes.as_slice(), s.as_str()),
+        _ => (bytes, sha256),
+    };
+    let (cfg, digest) = config(settings, None, input.as_ref()).ok_or_else(|| NOT_INSTALLED.to_string())?;
     ANALYSING.fetch_add(1, Ordering::SeqCst);
     let closing = || CLOSING.load(Ordering::SeqCst);
     let result = ghidra::analyse(&cfg, bytes, sha256, &digest, &closing, &|_, m: &str| progress(m)).map(|_| ()).map_err(|e| e.to_string());

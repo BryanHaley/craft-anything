@@ -300,7 +300,7 @@ fn analysis_runs_once_with_the_language_pin_then_the_bridge_opens_it_read_only()
 
     // No pin: Ghidra auto-detects, so neither flag appears. The analysis is saved (not read-only,
     // not deleted) and runs no script.
-    let auto = strs(analyse_args(pd, snap, log, Path::new("/scripts"), None, None));
+    let auto = strs(analyse_args(pd, snap, log, Path::new("/scripts"), None, None, None));
     assert!(auto.iter().any(|a| a == "-import"));
     assert!(!auto.iter().any(|a| a == "-processor"), "no processor flag without a pin");
     assert!(!auto.iter().any(|a| a == "-cspec"));
@@ -310,16 +310,24 @@ fn analysis_runs_once_with_the_language_pin_then_the_bridge_opens_it_read_only()
     assert_eq!(auto.get(pre + 1).map(String::as_str), Some(FAST_SCRIPT_NAME));
 
     // A pinned language id and compiler spec are forwarded, in order, with their values.
-    let pinned = strs(analyse_args(pd, snap, log, Path::new("/scripts"), Some("RISCV:LE:64:RV64GC"), Some("gcc")));
+    let pinned = strs(analyse_args(pd, snap, log, Path::new("/scripts"), Some("RISCV:LE:64:RV64GC"), Some("gcc"), None));
     let pi = pinned.iter().position(|a| a == "-processor").expect("has -processor");
     assert_eq!(pinned.get(pi + 1).map(String::as_str), Some("RISCV:LE:64:RV64GC"));
     let ci = pinned.iter().position(|a| a == "-cspec").expect("has -cspec");
     assert_eq!(pinned.get(ci + 1).map(String::as_str), Some("gcc"));
 
     // A blank language id is ignored (treated as no pin); a cspec without a language is dropped.
-    let blank = strs(analyse_args(pd, snap, log, Path::new("/scripts"), Some("  "), Some("gcc")));
+    let blank = strs(analyse_args(pd, snap, log, Path::new("/scripts"), Some("  "), Some("gcc"), None));
     assert!(!blank.iter().any(|a| a == "-processor"));
     assert!(!blank.iter().any(|a| a == "-cspec"), "cspec needs a processor");
+
+    // A raw image (a Mac application we laid out): Ghidra's raw loader at the base, and the
+    // seeds file as the pre-script's argument, so the seeds are in before its analysis runs.
+    let raw = strs(analyse_args(pd, snap, log, Path::new("/scripts"), Some("68000:BE:32:CraftAnythingMac"), None, Some((0x1000, Path::new("/seeds.json")))));
+    let li = raw.iter().position(|a| a == "-loader").expect("a loader");
+    assert_eq!(raw[li + 1..li + 4], ["BinaryLoader", "-loader-baseAddr", "0x1000"]);
+    let pre = raw.iter().position(|a| a == "-preScript").expect("the pre-script");
+    assert_eq!(raw[pre + 1..pre + 3], [FAST_SCRIPT_NAME, "/seeds.json"]);
 
     // Later sessions open the saved program without analysing again, and run our bridge.
     let open = strs(bridge_args(pd, "target-abc", log, Path::new("/s.log"), Path::new("/scripts"), Path::new("/session.json")));
@@ -342,6 +350,8 @@ fn ghidra_memory_follows_the_setting_within_its_bounds() {
         store_dir: PathBuf::new(),
         language_id: None,
         compiler_spec: None,
+        addons: Vec::new(),
+        raw_import: None,
         memory_gb,
     };
     assert_eq!(ghidra_heap(&cfg(Some(12))), "12G");
@@ -421,6 +431,8 @@ fn a_second_analysis_waits_for_the_running_one_and_a_dead_ones_lock_is_taken_ove
         store_dir: d.path().to_path_buf(),
         language_id: None,
         compiler_spec: None,
+        addons: Vec::new(),
+        raw_import: None,
         memory_gb: None,
     };
     // The bytes and their real sha, so this reaches the launch instead of failing on a mismatch.
@@ -557,6 +569,8 @@ fn the_first_analysis_in_a_fresh_store_starts_instead_of_waiting_for_a_lock_it_c
         store_dir: d.path().join("fresh-store"),
         language_id: None,
         compiler_spec: None,
+        addons: Vec::new(),
+        raw_import: None,
         memory_gb: None,
     };
     let _link = LinkGuard(cfg.store_dir.clone());
@@ -617,6 +631,8 @@ fn live_ghidra_makes_and_decompiles_code_reached_only_through_a_pointer_table() 
         store_dir: temp.path().to_path_buf(),
         language_id: None,
         compiler_spec: None,
+        addons: Vec::new(),
+        raw_import: None,
         memory_gb: Some(4),
     };
     let (elf, triple, negate, table) = pointer_table_elf();
@@ -671,6 +687,8 @@ fn live_ghidra_reports_where_it_loaded_a_position_independent_elf() {
         store_dir: temp.path().to_path_buf(),
         language_id: None,
         compiler_spec: None,
+        addons: Vec::new(),
+        raw_import: None,
         memory_gb: Some(4),
     };
     let (elf, triple, _, _) = pointer_table_elf_at(0, 3);
@@ -729,4 +747,35 @@ fn an_empty_platform_folder_is_not_a_decompiler_and_an_unknown_layout_is_left_to
 
     let unknown = tempfile::tempdir().unwrap();
     assert!(has_decompiler_for(unknown.path(), "mac_"), "never refused on a guess");
+}
+
+/// A language of ours is written where a run's Ghidra looks for a user's extensions (its settings
+/// folder is named after the install), with Ghidra's own folder put in for `{ghidra}`; nothing is
+/// written into Ghidra's install.
+#[test]
+fn our_languages_are_installed_as_extensions_of_each_run() {
+    let d = tempfile::tempdir().unwrap();
+    let install = d.path().join("ghidra_12.1.4_PUBLIC");
+    let cfg = Config {
+        analyze_headless: install.join("support").join("analyzeHeadless"),
+        java_home: None,
+        startup_timeout: Duration::from_secs(1),
+        store_dir: d.path().join("store"),
+        language_id: None,
+        compiler_spec: None,
+        memory_gb: None,
+        addons: vec![Addon { name: "Ours".into(), files: vec![("data/languages/x.slaspec".into(), "@include \"{ghidra}/Ghidra/x.sinc\"".into())] }],
+        raw_import: None,
+    };
+    let run = d.path().join("run");
+    install_addons(&cfg, &run).unwrap();
+    let ext = run.join("home").join("ghidra").join("ghidra_12.1.4_PUBLIC").join("Extensions").join("Ours");
+    let spec = std::fs::read_to_string(ext.join("data/languages/x.slaspec")).unwrap();
+    assert_eq!(spec, format!("@include \"{}/Ghidra/x.sinc\"", install.to_string_lossy().replace('\\', "/")));
+    assert!(ext.join("extension.properties").is_file() && ext.join("Module.manifest").is_file());
+    assert!(!install.exists(), "Ghidra's install is left alone");
+    let seeds: serde_json::Value =
+        serde_json::from_str(&RawImport { base: 0, functions: vec![(0x10000, "main".into())], calls: vec![(0x10004, 0x20000)] }.seeds_json()).unwrap();
+    assert_eq!(seeds["functions"][0], serde_json::json!({"address": "0x10000", "name": "main"}));
+    assert_eq!(seeds["calls"][0], serde_json::json!({"from": "0x10004", "to": "0x20000"}));
 }

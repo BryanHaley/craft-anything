@@ -188,6 +188,44 @@ pub struct Config {
     pub compiler_spec: Option<String>,
     /// Java's memory for Ghidra in GB ([`HEAP_GB`] bounds it); `None`: half this computer's memory.
     pub memory_gb: Option<u64>,
+    /// Languages of our own, installed as Ghidra extensions for each run (see [`Addon`]).
+    pub addons: Vec<Addon>,
+    /// Import the bytes as a raw image instead of letting Ghidra pick a loader: for a container
+    /// Ghidra has no loader for (a classic Mac resource fork), which we lay out ourselves.
+    pub raw_import: Option<RawImport>,
+}
+
+/// A Ghidra extension of ours (a processor language): its folder name and its files, relative to
+/// the extension folder. `{ghidra}` in a file is replaced with Ghidra's install folder (forward
+/// slashes), so a language can build on Ghidra's own processor files without copying them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addon {
+    pub name: String,
+    pub files: Vec<(String, String)>,
+}
+
+/// A raw import: the image's load address, and what our engine already knows to seed Ghidra's
+/// analysis with (functions with their names, and calls it can't follow by itself).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawImport {
+    pub base: u64,
+    pub functions: Vec<(u64, String)>,
+    /// (call site, routine): Ghidra marks each call so it goes to the routine. A classic Mac
+    /// program calls across segments with `jsr d16(a5)` through its jump table, which Ghidra reads
+    /// as a call through a pointer stored there.
+    pub calls: Vec<(u64, u64)>,
+}
+
+impl RawImport {
+    /// The seeds as the analysis script reads them.
+    pub fn seeds_json(&self) -> String {
+        let hex = |a: u64| format!("0x{a:x}");
+        serde_json::json!({
+            "functions": self.functions.iter().map(|(a, n)| serde_json::json!({"address": hex(*a), "name": n})).collect::<Vec<_>>(),
+            "calls": self.calls.iter().map(|(f, t)| serde_json::json!({"from": hex(*f), "to": hex(*t)})).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
 }
 
 impl Config {
@@ -217,6 +255,7 @@ pub(crate) fn analyse_args(
     script_dir: &Path,
     language_id: Option<&str>,
     compiler_spec: Option<&str>,
+    raw: Option<(u64, &Path)>,
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> =
         vec![project_dir.as_os_str().to_owned(), OsString::from(PROJECT_NAME), OsString::from("-import"), snapshot.as_os_str().to_owned()];
@@ -228,11 +267,54 @@ pub(crate) fn analyse_args(
             a.push(OsString::from(cspec));
         }
     }
+    if let Some((base, _)) = raw {
+        for x in ["-loader".to_string(), "BinaryLoader".into(), "-loader-baseAddr".into(), format!("0x{base:x}")] {
+            a.push(OsString::from(x));
+        }
+    }
     for (flag, v) in [("-log", log.as_os_str()), ("-scriptPath", script_dir.as_os_str()), ("-preScript", std::ffi::OsStr::new(FAST_SCRIPT_NAME))] {
         a.push(OsString::from(flag));
         a.push(v.to_owned());
     }
+    // The pre-script's argument: the seeds file, read before the analysis runs.
+    if let Some((_, seeds)) = raw {
+        a.push(seeds.as_os_str().to_owned());
+    }
     a
+}
+
+/// Where Ghidra looks for a user's extensions in a run whose home is `runtime_root/home`: its
+/// settings folder is named after the install folder (`ghidra_12.1.4_PUBLIC`).
+fn extensions_dir(cfg: &Config, runtime_root: &Path) -> Option<PathBuf> {
+    let install = cfg.analyze_headless.parent()?.parent()?;
+    Some(runtime_root.join("home").join("ghidra").join(install.file_name()?).join("Extensions"))
+}
+
+/// Write our add-ons into the run's extensions folder, before Ghidra starts.
+fn install_addons(cfg: &Config, runtime_root: &Path) -> Result<(), GhidraError> {
+    if cfg.addons.is_empty() {
+        return Ok(());
+    }
+    let (Some(dir), Some(install)) = (extensions_dir(cfg, runtime_root), cfg.analyze_headless.parent().and_then(Path::parent)) else {
+        return Err(GhidraError::Launch("Ghidra's install folder couldn't be worked out from analyzeHeadless".into()));
+    };
+    let ghidra = install.to_string_lossy().replace('\\', "/");
+    let fail = |e: std::io::Error| GhidraError::Launch(format!("installing a Ghidra language of ours: {e}"));
+    for addon in &cfg.addons {
+        let root = dir.join(&addon.name);
+        std::fs::create_dir_all(&root).map_err(fail)?;
+        let props = format!("name={}\ndescription=Craft Anything language\nauthor=Craft Anything\ncreatedOn=\nversion=\n", addon.name);
+        std::fs::write(root.join("extension.properties"), props).map_err(fail)?;
+        std::fs::write(root.join("Module.manifest"), "").map_err(fail)?;
+        for (rel, text) in &addon.files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(fail)?;
+            }
+            std::fs::write(&path, text.replace("{ghidra}", &ghidra)).map_err(fail)?;
+        }
+    }
+    Ok(())
 }
 
 /// The memory Java may give Ghidra, in GB: at least 4 (Ghidra's own default of 2 GB crawls or runs
@@ -507,6 +589,7 @@ fn remove_soon(dir: &Path) {
 
 /// Start `analyzeHeadless` with its home and temp folders inside `runtime_root`.
 fn headless(cfg: &Config, runtime_root: &Path, args: Vec<OsString>, lifetime: Duration) -> Result<RunningProcess, GhidraError> {
+    install_addons(cfg, runtime_root)?;
     let mut proc = Process::new(&cfg.analyze_headless)
         .args(&args)
         .env("HOME", runtime_root.join("home"))
@@ -746,12 +829,17 @@ pub fn analyse(
     if craft_anything_evidence::sha256_hex(target_bytes) != target_sha256 {
         return Err(GhidraError::Launch("target bytes do not match the expected sha256".into()));
     }
+    let seeds = scratch.0.join("seeds.json");
+    if let Some(raw) = &cfg.raw_import {
+        write_atomic_private(&seeds, raw.seeds_json().as_bytes()).map_err(|e| GhidraError::Launch(format!("writing the analysis seeds: {e}")))?;
+    }
     progress(0.02, "Ghidra is analysing the program (once per program; a big one can take hours)");
     let remaining = deadline.saturating_duration_since(Instant::now());
+    let raw = cfg.raw_import.as_ref().map(|r| (r.base, seeds.as_path()));
     let mut running = headless(
         cfg,
         &scratch.0,
-        analyse_args(&project_dir, &snapshot, &log, &script_dir, cfg.language_id.as_deref(), cfg.compiler_spec.as_deref()),
+        analyse_args(&project_dir, &snapshot, &log, &script_dir, cfg.language_id.as_deref(), cfg.compiler_spec.as_deref(), raw),
         remaining,
     )?;
     let mut last_progress = Instant::now();

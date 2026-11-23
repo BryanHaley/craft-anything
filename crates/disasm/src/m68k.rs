@@ -1485,6 +1485,12 @@ fn a_line(op: u16) -> Built {
     b
 }
 
+/// The classic Mac OS name of A-line word `op` (without its leading `_`), when it's known: the
+/// same names Deep mode's Ghidra language gives the traps.
+pub fn mac_trap_name(op: u16) -> Option<&'static str> {
+    trap_name(op)
+}
+
 /// Names of common traps, by their number with the flag bits taken off: a Toolbox trap is
 /// numbered by its low ten bits (0x0400 is auto-pop), an OS trap by its low eight (bits 8-10 are
 /// flags: `_NewPtr` is A11E with the clear flag). Only ones whose numbers are certain are listed.

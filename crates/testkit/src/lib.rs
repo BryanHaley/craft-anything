@@ -20,6 +20,7 @@ pub mod flutter;
 pub mod formats;
 pub mod games;
 pub mod java;
+pub mod mac;
 pub mod managed;
 pub mod packed;
 pub mod pcap;

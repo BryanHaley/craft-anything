@@ -88,6 +88,7 @@ pub mod electron_runtime_tools;
 pub mod web_runtime_tools;
 // The Deep-mode (Ghidra) hook the native decompile path consults.
 pub mod deep;
+pub mod deep_input;
 // Running programs: process capture under a PTY, and capture comparison.
 pub mod process_tools;
 // Comparison and verification session tools (pure, in-process).
