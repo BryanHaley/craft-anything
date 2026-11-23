@@ -168,7 +168,7 @@ pub struct OpenParams {
     /// Force a format: `raw-binary` or `dos-com`.
     #[serde(default)]
     pub format: Option<String>,
-    /// Required with raw-binary: x86, x86_64, arm, arm64, riscv32, riscv64.
+    /// Required with raw-binary: x86, x86_64, arm, arm64, riscv32, riscv64, m68k.
     #[serde(default)]
     pub architecture: Option<String>,
     /// Required with raw-binary: load/entry address (0x-hex).
@@ -195,7 +195,8 @@ fn core_target_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         None => {}
         Some("raw-binary") => {
             let architecture = p.architecture.ok_or_else(|| ToolError::invalid("raw-binary needs architecture"))?;
-            if !["x86", "x86_64", "arm", "arm64", "riscv32", "riscv64"].contains(&architecture.as_str()) {
+            // Any architecture the engine reads: a 68k `dcmp` resource or ROM has no container.
+            if craft_anything_formats::Arch::from_name(&architecture).is_none_or(|a| a == craft_anything_formats::Arch::Other) {
                 return Err(ToolError::invalid(format!("unsupported architecture {architecture}")));
             }
             let entry = p.entry_point.as_deref().ok_or_else(|| ToolError::invalid("raw-binary needs entry_point"))?;
@@ -671,6 +672,23 @@ mod tests {
         assert_eq!(open["result"]["raw"]["architecture"], "riscv64", "{open}");
         let insn = call("native_instruction_show", json!({"address": "0x80000004"}));
         assert!(insn["result"].to_string().contains("addi") && insn["result"].to_string().contains("-0x770"), "{insn}");
+    }
+
+    /// Raw 68k code opens too (a ROM, or a Mac resource that is only code), and an architecture
+    /// the engine doesn't read is refused.
+    #[test]
+    fn raw_68k_code_opens_and_an_unknown_architecture_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("rom.bin");
+        std::fs::write(&f, [0x70, 0x01, 0x4e, 0x75]).unwrap(); // moveq #1,d0 ; rts
+        let e = Engine::new(crate::testing::session());
+        let call = |p: serde_json::Value| e.call("core_target_open", p, CallOptions::new(Caller::Mcp));
+        let open = call(json!({"path": f, "format": "raw-binary", "architecture": "m68k", "entry_point": "0x1000"})).unwrap().to_json();
+        assert_eq!(open["result"]["raw"]["architecture"], "m68k", "{open}");
+        let insn = e.call("native_instruction_show", json!({"address": "0x1002"}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        assert!(insn["result"].to_string().contains("rts"), "{insn}");
+        let z80 = call(json!({"path": f, "format": "raw-binary", "architecture": "z80", "entry_point": "0x0"}));
+        assert!(z80.is_err_and(|e| e.to_string().contains("unsupported architecture z80")));
     }
 
     #[test]

@@ -293,7 +293,7 @@ pub fn help(spec: &ToolSpec, schema: &Value) -> String {
     }
     if spec.requires == Requires::Target {
         s.push_str("\nTarget options (how <target-path> is opened):\n");
-        s.push_str("  --architecture                 x86, x86_64, arm, arm64, riscv32 or riscv64 for a raw binary (implies --format raw-binary)\n");
+        s.push_str("  --architecture                 x86, x86_64, arm, arm64, riscv32, riscv64 or m68k for a raw binary (implies --format raw-binary)\n");
         s.push_str("  --entry-point                  Load/entry address (0x-hex) for a raw binary\n");
         s.push_str("  --format                       raw-binary or dos-com to force how the file is read\n");
         s.push_str("  --language-id                  Deep mode only: pin a Ghidra processor language\n");
