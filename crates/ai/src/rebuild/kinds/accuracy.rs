@@ -94,9 +94,16 @@ impl Check for AccuracyCheck {
                     gaps.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
                 ));
                 if !gaps.is_empty() {
+                    // All of them, where the builder can read them: the note shows 8, and the xv6
+                    // builder spent an hour working out the other 169 from its own scripts.
+                    let listed = format!("checks/round-{round}/map-gaps.txt");
+                    let written = std::fs::create_dir_all(cx.ws.checks_dir().join(format!("round-{round}")))
+                        .and_then(|()| std::fs::write(cx.ws.root.join(&listed), gaps.join("\n") + "\n"))
+                        .is_ok();
                     problems.push(format!(
-                        "{} gaps between the build's functions and the original's: {}.",
+                        "{} gaps between the build's functions and the original's{}: {}.",
                         gaps.len(),
+                        if written && gaps.len() > 8 { format!(" (all of them in {listed})") } else { String::new() },
                         gaps.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
                     ));
                 }

@@ -229,11 +229,10 @@ pub fn symbol_routines(symbols: &str) -> Vec<(String, Vec<String>)> {
         .filter_map(|l| {
             let l = l.trim().trim_start_matches(['-', '*', ' ']);
             let rest = l.strip_prefix("fn ")?;
-            let words: Vec<String> = rest
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .filter(|w| w.len() >= 2 && w.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit()))
-                .map(str::to_lowercase)
-                .collect();
+            // What names the routine: its address and name, before a note on it ("(confirmed…",
+            // "— what it does"). Words from the note could match an unrelated translation.
+            let head = [" (", " —", " –", " - "].iter().filter_map(|cut| rest.find(cut)).min().map_or(rest, |at| rest.get(..at).unwrap_or(rest));
+            let words = idents(head);
             (!words.is_empty()).then(|| (rest.trim().to_string(), words))
         })
         .collect()
@@ -250,7 +249,19 @@ pub fn defined_functions(source: &str) -> Vec<String> {
             after_test = true;
             continue;
         }
+        // An assembly routine a kernel or runtime defines (in `global_asm!`, or a `.S` file).
+        if let Some(label) = asm_global(t) {
+            out.push(label.to_string());
+            continue;
+        }
+        // An attribute never defines a function: `reason = "each unsafe fn carries…"` was read
+        // as one named `carries`.
+        if t.starts_with("#[") || t.starts_with("#![") {
+            continue;
+        }
         let Some(t) = code_of(t) else { continue };
+        let unquoted = without_strings(t);
+        let t = unquoted.as_str();
         let words: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
         let at = words.iter().position(|w| matches!(*w, "fn" | "func" | "def" | "function"));
         if let Some(name) = at.and_then(|i| words.get(i + 1)) {
@@ -274,6 +285,74 @@ fn code_of(t: &str) -> Option<&str> {
     Some(t.find("//").and_then(|i| t.get(..i)).unwrap_or(t))
 }
 
+/// The symbol a `.globl`/`.global` line exports, in assembly or in an assembly string.
+fn asm_global(t: &str) -> Option<&str> {
+    let t = t.trim().trim_start_matches(['"', '\'']).trim_start();
+    let rest = t.strip_prefix(".globl").or_else(|| t.strip_prefix(".global"))?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let name = rest.trim_start();
+    let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$')).unwrap_or(name.len());
+    name.get(..end).filter(|n| !n.is_empty())
+}
+
+/// `line` with what's inside its string literals taken out (the quotes stay).
+fn without_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        match (in_str, c) {
+            (true, '\\') => {
+                chars.next();
+            }
+            (true, '"') => {
+                in_str = false;
+                out.push(c);
+            }
+            (true, _) => {}
+            (false, '"') => {
+                in_str = true;
+                out.push(c);
+            }
+            (false, _) => out.push(c),
+        }
+    }
+    out
+}
+
+/// A map name's own name: `new` for `Proc::new`. A file can define many methods called `new`, so
+/// a map tells them apart as `Type::method`; the source has the bare name.
+pub fn plain_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// The names and addresses in a piece of text, lower case, without `0x` or `fun_`: `start
+/// (0x80000058)` gives `start` and `80000058`.
+fn idents(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| w.len() >= 2 && w.chars().any(|c| c.is_alphanumeric()))
+        .map(|w| {
+            let w = w.to_lowercase();
+            let w = w.strip_prefix("0x").map(str::to_string).unwrap_or(w);
+            w.strip_prefix("fun_").map(str::to_string).unwrap_or(w)
+        })
+        .collect()
+}
+
+/// What to ask the decompiler for, from a map's `original`: its address when it gives one
+/// (`start (0x80000058)` gives `0x80000058`), else its first name, else the text as it is.
+pub fn original_ref(original: &str) -> String {
+    let words: Vec<&str> = original.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    if let Some(a) = words.iter().find(|w| {
+        w.len() > 2 && w.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x")) && w.get(2..).is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
+    }) {
+        return (*a).to_string();
+    }
+    words.first().map_or_else(|| original.trim().to_string(), |w| (*w).to_string())
+}
+
 /// The most lines of one function an audit is given.
 pub const MAX_FUNCTION_LINES: usize = 2000;
 
@@ -282,6 +361,61 @@ pub const MAX_FUNCTION_LINES: usize = 2000;
 /// comments; or, for Python, to where the indentation goes back. None when it isn't there.
 pub fn function_source(source: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
+    // `Type::method`: the method in that type's `impl` block.
+    if let Some((ty, method)) = name.rsplit_once("::") {
+        let ty = plain_name(ty);
+        for (i, l) in lines.iter().enumerate() {
+            if impl_type(l).is_some_and(|t| t == ty)
+                && let Some(block) = body_from(&lines, i)
+                && let Some(found) = function_source(&block, method)
+            {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(found) = fn_source(&lines, name) {
+        return Some(found);
+    }
+    asm_source(&lines, name)
+}
+
+/// The type an `impl` line is for: `Proc` for `impl Proc {`, `impl<T> Default for Proc {` and
+/// `unsafe impl Sync for Proc {}`.
+fn impl_type(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let t = t.strip_prefix("unsafe ").unwrap_or(t);
+    let rest = t.strip_prefix("impl")?;
+    if !rest.starts_with([' ', '<']) {
+        return None;
+    }
+    let rest = rest.split_once(" for ").map_or(rest, |(_, after)| after);
+    // Skip `<…>` generics right after `impl`.
+    let rest = if rest.starts_with('<') { rest.find('>').and_then(|at| rest.get(at + 1..)).unwrap_or(rest) } else { rest };
+    let rest = rest.trim_start();
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(rest.len());
+    rest.get(..end).map(plain_name).filter(|n| !n.is_empty())
+}
+
+/// An assembly routine's text: from its label to the next exported symbol or the end of the
+/// assembly block.
+fn asm_source(lines: &[&str], name: &str) -> Option<String> {
+    let label = format!("{name}:");
+    let start = lines.iter().position(|l| l.trim().trim_start_matches(['"', '\'']).trim_start().starts_with(&label))?;
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, l)| {
+            let t = l.trim();
+            asm_global(t).is_some() || t == "}" || t.starts_with("\"#") || t.starts_with(");")
+        })
+        .map_or(lines.len(), |(i, _)| i);
+    Some(lines.get(start..end.min(start + MAX_FUNCTION_LINES))?.join("\n"))
+}
+
+/// The function `name` defined with a keyword (`fn`, `def`…): its whole source.
+fn fn_source(lines: &[&str], name: &str) -> Option<String> {
     let start = lines.iter().position(|l| {
         let Some(code) = code_of(l.trim_start()) else { return false };
         let words: Vec<&str> = code.split(|c: char| c.is_whitespace() || c == '(' || c == '<').filter(|w| !w.is_empty()).collect();
@@ -303,7 +437,12 @@ pub fn function_source(source: &str, name: &str) -> Option<String> {
             .map_or(lines.len(), |(i, _)| i);
         return Some(lines.get(start..end.min(start + MAX_FUNCTION_LINES))?.join("\n"));
     }
-    // Brace languages: count braces outside strings, characters and comments.
+    body_from(lines, start)
+}
+
+/// From line `start` to the brace that closes what it opens, braces counted outside strings,
+/// characters and comments.
+fn body_from(lines: &[&str], start: usize) -> Option<String> {
     let mut depth = 0i64;
     let mut opened = false;
     let mut block_comment = false;
@@ -358,7 +497,7 @@ pub fn function_source(source: &str, name: &str) -> Option<String> {
 pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[(String, Vec<String>)]) -> Vec<String> {
     let mut out = Vec::new();
     for (name, file) in defined {
-        match map.functions.iter().find(|m| &m.name == name) {
+        match map.functions.iter().find(|m| &m.name == name || plain_name(&m.name) == name) {
             None => out.push(format!("{name} ({file}) isn't in map.json: say which of the original's routines it translates, or why it's glue")),
             Some(m) if m.original.as_deref().is_none_or(|o| o.trim().is_empty()) && m.glue.as_deref().is_none_or(|g| g.trim().is_empty()) => {
                 out.push(format!("{name} ({file}) has no counterpart in the original and no glue reason"))
@@ -367,16 +506,17 @@ pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[
         }
     }
     for m in &map.functions {
-        if !defined.iter().any(|(n, _)| n == &m.name) {
-            out.push(format!("{} is in map.json but not in the source", m.name));
+        if !defined.iter().any(|(n, _)| n == &m.name || n == plain_name(&m.name)) {
+            out.push(format!(
+                "{} is in map.json but isn't a function in the source (the check reads `fn` definitions, a method as Type::method, and assembly routines by their .globl)",
+                m.name
+            ));
         }
     }
+    // An original may be written with its address ("start (0x80000058)"): its name or its address
+    // names the routine. The whole text was compared with one word, so none of 119 matched.
     for (line, words) in routines {
-        let translated = map.functions.iter().filter_map(|m| m.original.as_deref()).any(|o| {
-            let o = o.trim().to_lowercase();
-            let o = o.trim_start_matches("0x").trim_start_matches("fun_");
-            words.iter().any(|w| w == o || w.trim_start_matches("0x").trim_start_matches("fun_") == o)
-        });
+        let translated = map.functions.iter().filter_map(|m| m.original.as_deref()).any(|o| idents(o).iter().any(|i| words.contains(i)));
         if !translated {
             out.push(format!("the original's routine {line} has no translation in map.json"));
         }
@@ -449,7 +589,7 @@ mod tests {
         let gaps = compare_map(&defined, &map, &routines);
         assert_eq!(gaps.len(), 3, "{gaps:#?}");
         assert!(gaps.iter().any(|g| g.starts_with("guessed_helper") && g.contains("isn't in map.json")));
-        assert!(gaps.iter().any(|g| g.starts_with("gone is in map.json but not in the source")));
+        assert!(gaps.iter().any(|g| g.starts_with("gone is in map.json but isn't a function in the source")));
         assert!(gaps.iter().any(|g| g.contains("routine FUN_140009000: level_table (guess) has no translation")), "{gaps:?}");
         let full: FunctionMap = serde_json::from_value(json!({"functions": [
             {"name": "main", "glue": "entry point"}, {"name": "compress_block", "original": "fun_1400295e0"},
@@ -504,5 +644,99 @@ mod tests {
         assert!(read::<Routines>(&p).unwrap_err().contains("newer"));
         std::fs::write(&p, "{").unwrap();
         assert!(read::<Routines>(&p).unwrap_err().contains("valid JSON"));
+    }
+}
+
+/// The xv6 kernel's map failed 177 times on three shapes the check didn't read: methods named
+/// `Type::method` (fifteen types had a `new`), assembly routines in `global_asm!`, and originals
+/// written with their address; an attribute's `reason = "… fn carries …"` was read as a function.
+#[cfg(test)]
+mod kernel_map {
+    use super::*;
+    use serde_json::json;
+
+    const SOURCE: &str = concat!(
+        "#![allow(clippy::missing_safety_doc, reason = \"each unsafe fn carries its own section\")]\n",
+        "pub struct Proc { pid: i32 }\n",
+        "impl Proc {\n    pub const fn new() -> Proc {\n        Proc { pid: 0 }\n    }\n}\n",
+        "pub struct Buf { n: u32 }\n",
+        "impl Default for Buf {\n    fn default() -> Buf {\n        Buf { n: 1 }\n    }\n}\n",
+        "impl Buf {\n    pub fn new() -> Buf {\n        Buf { n: 2 }\n    }\n}\n",
+        "global_asm! {\n    r#\"\n    .globl uservec\nuservec:\n    csrw sscratch, a0\n    sret\n    .globl kernelvec\nkernelvec:\n    addi sp, sp, -256\n\"#\n}\n",
+        "pub fn walk(pt: u64) -> u64 {\n    pt\n}\n",
+    );
+
+    #[test]
+    fn methods_assembly_and_addresses_in_a_kernel_map_are_read() {
+        let defined: Vec<(String, String)> = defined_functions(SOURCE).into_iter().map(|n| (n, "kernel/src/proc.rs".into())).collect();
+        let names: Vec<&str> = defined.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["new", "default", "new", "uservec", "kernelvec", "walk"], "no `carries`, and the assembly routines");
+        let map: FunctionMap = serde_json::from_value(json!({"functions": [
+            {"name": "Proc::new", "file": "kernel/src/proc.rs", "original": "procinit (0x80001a3e)"},
+            {"name": "Buf::new", "file": "kernel/src/proc.rs", "glue": "an empty buffer"},
+            {"name": "Buf::default", "file": "kernel/src/proc.rs", "glue": "the same"},
+            {"name": "uservec", "file": "kernel/src/proc.rs", "original": "uservec (0x80006000)"},
+            {"name": "kernelvec", "file": "kernel/src/proc.rs", "original": "0x80005550"},
+            {"name": "walk", "file": "kernel/src/proc.rs", "original": "walk"},
+            {"name": "bcache", "file": "kernel/src/proc.rs", "glue": "a static, not a function"}
+        ]}))
+        .unwrap();
+        let routines = symbol_routines(concat!(
+            "- fn 0x80001a3e: procinit (confirmed, ev_1) \u{2014} sets up the process table, walk its locks\n",
+            "- fn 0x80006000: uservec (confirmed) \u{2014} saves the user registers\n",
+            "- fn kernelvec at 0x80005550 (likely)\n",
+            "- fn 0x80000f9a: walk (confirmed)\n",
+            "- fn 0x80000c00: freerange (guess) \u{2014} calls kfree on each page, like walk\n",
+        ));
+        let gaps = compare_map(&defined, &map, &routines);
+        assert_eq!(gaps.len(), 2, "{gaps:#?}");
+        assert!(gaps.iter().any(|g| g.starts_with("bcache is in map.json but isn't a function in the source")), "{gaps:?}");
+        assert!(gaps.iter().any(|g| g.contains("freerange") && g.contains("has no translation")), "a word in a routine's note isn't its name: {gaps:?}");
+        // The audit takes each body from the right place.
+        assert!(function_source(SOURCE, "Proc::new").is_some_and(|b| b.contains("pid: 0")));
+        assert!(function_source(SOURCE, "Buf::new").is_some_and(|b| b.contains("n: 2") && !b.contains("pid")));
+        assert!(function_source(SOURCE, "Buf::default").is_some_and(|b| b.contains("n: 1")));
+        let vec = function_source(SOURCE, "uservec").unwrap_or_default();
+        assert!(vec.contains("sscratch") && vec.contains("sret") && !vec.contains("addi sp"), "{vec}");
+        assert!(function_source(SOURCE, "Nope::new").is_none());
+        assert_eq!(original_ref("start (0x80000058)"), "0x80000058");
+        assert_eq!(original_ref("swtch"), "swtch");
+        assert_eq!(original_ref("FUN_80001000"), "FUN_80001000");
+    }
+}
+
+#[cfg(test)]
+mod live_map {
+    use super::*;
+
+    /// Every map gap of a real app, grouped: set CRAFT_ANYTHING_MAP_APP to its app/ folder.
+    #[test]
+    #[ignore = "set CRAFT_ANYTHING_MAP_APP"]
+    fn live_map_gaps() {
+        let app = std::path::PathBuf::from(std::env::var("CRAFT_ANYTHING_MAP_APP").expect("an app folder"));
+        let mut defined = Vec::new();
+        let mut stack = vec![app.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n != "target" && n != "accuracy") {
+                        stack.push(p);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let rel = p.strip_prefix(&app).unwrap().to_string_lossy().replace('\\', "/");
+                    for n in defined_functions(&std::fs::read_to_string(&p).unwrap()) {
+                        defined.push((n, rel.clone()));
+                    }
+                }
+            }
+        }
+        let map: FunctionMap = read(&app.join(DIR).join(MAP)).unwrap();
+        let symbols = std::fs::read_to_string(app.join(DIR).join(SYMBOLS)).unwrap_or_default();
+        let gaps = compare_map(&defined, &map, &symbol_routines(&symbols));
+        println!("{} defined, {} mapped, {} gaps", defined.len(), map.functions.len(), gaps.len());
+        for g in &gaps {
+            println!("{g}");
+        }
     }
 }

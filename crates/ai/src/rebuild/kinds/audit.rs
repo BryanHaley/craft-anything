@@ -180,8 +180,11 @@ impl Check for AccuracyAuditCheck {
                 continue;
             };
             let pseudo = match cx
-                .call("native_function_pseudocode", json!({"function": original, "limit": craft_anything_engine::tools::native_function::PSEUDO_MAX_PAGE}))
-            {
+                // "start (0x80000058)" is asked for by its address.
+                .call(
+                    "native_function_pseudocode",
+                    json!({"function": accuracy::original_ref(original), "limit": craft_anything_engine::tools::native_function::PSEUDO_MAX_PAGE}),
+                ) {
                 Ok(out) => out.to_json().pointer("/result/pseudo_code").and_then(Value::as_str).unwrap_or_default().to_string(),
                 Err(e) => {
                     couldnt.push(format!("{} (the original's {original} couldn't be decompiled: {})", m.name, e.message));

@@ -4647,6 +4647,25 @@ const GRAB_DAMAGE: &str = r#"{"version": 1, "routines": [{"name": "grab damage",
     {"input": {"rnd": 0.55}, "output": 15, "how": "emulated"},
     {"input": {"rnd": 0.99}, "output": 19, "how": "ran"}]}]}"#;
 
+/// More gaps than the note shows are all written to a file the note names: the xv6 builder saw 8 of
+/// 177 and spent an hour working out the rest.
+#[test]
+fn every_map_gap_is_written_where_the_builder_can_read_it() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    accuracy_files(&ws, GRAB_DAMAGE);
+    accuracy_rebuild(&ws, false);
+    let extra: String = (0..12).map(|i| format!("fn unmapped_{i}() {{}}\n")).collect();
+    std::fs::write(ws.app_dir().join("src/extra.rs"), extra).unwrap();
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    assert!(!r.passed && r.note.contains("12 gaps") && r.note.contains("(all of them in checks/round-1/map-gaps.txt)"), "{}", r.note);
+    let listed = std::fs::read_to_string(ws.checks_dir().join("round-1").join("map-gaps.txt")).unwrap();
+    assert_eq!(listed.lines().count(), 12, "{listed}");
+    assert!(listed.contains("unmapped_11 (src/extra.rs) isn't in map.json"), "{listed}");
+}
+
 /// A C file's functions are read through clang's syntax tree: one the map names isn't "not in the
 /// source", and one it leaves out is named. Without clang the file is said to be unread and its
 /// map entries aren't failed (a function nobody could see isn't a missing one). Before, C files
@@ -4670,7 +4689,7 @@ fn a_c_file_is_read_through_clang_or_said_to_be_unread() {
     let w = check_worker(&ws, true);
     w.engine.session().settings.accurate_mode = true;
     let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
-    assert!(!r.note.contains("clamp_hp is in map.json but not in the source"), "{}", r.note);
+    assert!(!r.note.contains("clamp_hp is in map.json but isn't a function in the source"), "{}", r.note);
     if craft_anything_platform::which::which("clang").or_else(|| craft_anything_platform::which::which("clang++")).is_some() {
         assert!(!r.passed && r.note.contains("invented (src/engine.c) isn't in map.json"), "{}", r.note);
         assert!(!r.note.contains("clamp_hp (src/engine.c) isn't in map.json"), "{}", r.note);
