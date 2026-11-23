@@ -247,3 +247,36 @@ fn a_jump_table_call_through_a5_is_a_call_to_the_routine() {
     let img = crate::Image::from_binary(vec![0x4e, 0xad, 0x00, 0x22].into(), bin);
     assert_eq!(img.decode(0x10000, true).unwrap().flow, Flow::IndirectCall { slot: None });
 }
+
+/// Every trap Inside Macintosh III and V list is named, keyed without its flag bits; the table is
+/// sorted with one name a number, and where the hand-checked names cover a trap too they agree.
+#[test]
+fn every_listed_mac_trap_is_named() {
+    use super::{MAC_TRAPS, later_trap_name, trap_key, trap_name};
+    assert!(MAC_TRAPS.len() >= 600, "{}", MAC_TRAPS.len());
+    assert!(MAC_TRAPS.windows(2).all(|w| w[0].0 < w[1].0), "sorted, one entry a number");
+    assert!(MAC_TRAPS.iter().all(|(k, n)| trap_key(*k) == *k && n.chars().next().is_some_and(|c| c.is_ascii_uppercase())));
+    for (word, name) in [
+        (0xa86e, "InitGraf"),
+        (0xac6e, "InitGraf"),
+        (0xa9f0, "LoadSeg"),
+        (0xa11e, "NewPtr"),
+        (0xa51e, "NewPtr"),
+        (0xa122, "NewHandle"),
+        (0xa9a0, "GetResource"),
+        (0xa9f4, "ExitToShell"),
+        (0xaa00, "OpenCPort"),
+        (0xa947, "SetItem"),
+    ] {
+        assert_eq!(trap_name(word), Some(name), "{word:#06x}");
+    }
+    let mut overlap = 0;
+    for word in 0xa000u16..=0xafff {
+        if let (Ok(at), Some(hand)) = (MAC_TRAPS.binary_search_by_key(&trap_key(word), |(k, _)| *k), later_trap_name(word)) {
+            overlap += 1;
+            assert_eq!(MAC_TRAPS[at].1, hand, "{word:#06x}");
+        }
+    }
+    assert!(overlap > 30, "the hand-checked names were compared: {overlap}");
+    assert_eq!(trap_name(0xa860), Some("WaitNextEvent"), "a later trap, from the hand-checked names");
+}

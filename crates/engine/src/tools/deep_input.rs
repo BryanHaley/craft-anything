@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 /// The language ours is registered as.
 pub const MAC_LANGUAGE: &str = "68000:BE:32:CraftAnythingMac";
-/// Changes whenever what we hand Ghidra changes, so an older saved analysis isn't reused.
+/// Changes whenever how we lay a program out changes; the language's own text is part of the key
+/// too, so a longer trap table makes a new analysis rather than reusing one made without it.
 const INPUT_VERSION: &str = "mac68k-v1";
 
 /// What Ghidra is given instead of the file itself.
@@ -23,8 +24,8 @@ pub struct DeepInput {
     pub language: String,
     pub addons: Vec<Addon>,
     pub raw: RawImport,
-    /// Part of the saved analysis's key.
-    pub version: &'static str,
+    /// Part of the saved analysis's key: the layout's version and a digest of our language.
+    pub version: String,
 }
 
 /// For a classic Mac application, what Ghidra needs to read it; `None` for anything Ghidra loads
@@ -40,12 +41,15 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
     let image = laid_out(&img, bytes)?;
     let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
     let functions = prog.functions.values().map(|f| (f.entry, f.name.clone())).collect();
+    let language = mac_language();
+    let text: String = language.files.iter().map(|(_, t)| t.as_str()).collect();
+    let digest = craft_anything_evidence::sha256_hex(text.as_bytes());
     Some(DeepInput {
         bytes: image,
         language: MAC_LANGUAGE.into(),
-        addons: vec![mac_language()],
+        addons: vec![language],
         raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog) },
-        version: INPUT_VERSION,
+        version: format!("{INPUT_VERSION}-{}", digest.get(..12).unwrap_or(&digest)),
     })
 }
 

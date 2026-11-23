@@ -1495,6 +1495,22 @@ pub fn mac_trap_name(op: u16) -> Option<&'static str> {
 /// numbered by its low ten bits (0x0400 is auto-pop), an OS trap by its low eight (bits 8-10 are
 /// flags: `_NewPtr` is A11E with the clear flag). Only ones whose numbers are certain are listed.
 fn trap_name(op: u16) -> Option<&'static str> {
+    let key = trap_key(op);
+    match MAC_TRAPS.binary_search_by_key(&key, |(k, _)| *k) {
+        Ok(at) => MAC_TRAPS.get(at).map(|(_, n)| *n),
+        Err(_) => later_trap_name(op),
+    }
+}
+
+/// A trap word with its flag bits taken off: a Toolbox trap by its low ten bits, an OS trap by its
+/// low eight.
+fn trap_key(op: u16) -> u16 {
+    if op & 0x0800 != 0 { 0xa800 | (op & 0x03ff) } else { 0xa000 | (op & 0x00ff) }
+}
+
+/// Traps checked by hand, for those Inside Macintosh III and V don't list (`WaitNextEvent` came
+/// with MultiFinder). Where the two overlap they agree (a test checks).
+fn later_trap_name(op: u16) -> Option<&'static str> {
     let toolbox = op & 0x0800 != 0;
     let n = if toolbox { 0x0800 | (op & 0x03ff) } else { op & 0x00ff };
     Some(match (toolbox, 0xa000 | n) {
@@ -1544,3 +1560,7 @@ fn trap_name(op: u16) -> Option<&'static str> {
 #[cfg(test)]
 #[path = "m68k_tests.rs"]
 mod tests;
+
+#[path = "m68k_traps.rs"]
+mod traps;
+use traps::MAC_TRAPS;

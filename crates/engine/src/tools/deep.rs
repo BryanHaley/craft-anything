@@ -113,7 +113,7 @@ fn config(settings: &Settings, language_override: Option<String>, input: Option<
     // Our layout of a Mac application only reads right in our language, unless the person pinned
     // another for this target.
     let language_id = language_override.or_else(|| input.map(|i| i.language.clone())).or_else(|| g.language_id.clone());
-    let digest = settings_hash(language_id.as_deref(), input.map(|i| i.version));
+    let digest = settings_hash(language_id.as_deref(), input.map(|i| i.version.as_str()));
     let cfg = ghidra::Config {
         analyze_headless: settings.ghidra_launcher()?,
         java_home: settings.ghidra_java(),
