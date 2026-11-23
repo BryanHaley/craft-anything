@@ -122,9 +122,36 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     b.details = serde_json::json!({ "a5_jump_table": a5_calls });
     b.info.insert("segment_addresses".into(), format!("CODE n is laid out at n x {MAC_SEGMENT_STRIDE:#x} (segments have no fixed address)"));
     if compressed > 0 {
-        b.warnings.push(format!("{compressed} CODE segment(s) are compressed and not read as code (they start with A89F6572)"));
+        let ids: Vec<Option<i16>> = resources
+            .iter()
+            .filter(|r| r.kind == "CODE" && r.id > 0)
+            .filter_map(|r| crate::mac_dcmp::header(mac_resources::data(fork, r)))
+            .map(|h| h.decompressor)
+            .collect();
+        let readable = ids.iter().filter(|d| **d == Some(3)).count();
+        if readable > 0 {
+            b.warnings.push(format!(
+                "{readable} CODE segment(s) are compressed with dcmp 3: the disassembler and decompiler expand them first, so their file offsets are in the expanded fork"
+            ));
+        }
+        let mut others: Vec<String> =
+            ids.iter().filter(|d| **d != Some(3)).map(|d| d.map_or_else(|| "an older header".into(), |n| format!("dcmp {n}"))).collect();
+        others.dedup();
+        if compressed > readable {
+            b.warnings.push(format!("{} CODE segment(s) are compressed with {} and aren't read as code", compressed - readable, others.join(", ")));
+        }
     }
     Ok(b)
+}
+
+/// A Mac application's resource fork with its compressed resources expanded (System 7.5's Finder
+/// keeps nearly all its code compressed), for readers that work by file offset; `None` when
+/// `data` isn't one or nothing in it could be expanded.
+pub fn expanded_fork(data: &[u8]) -> Option<mac_resources::Expanded> {
+    if !is_mac_application(data) {
+        return None;
+    }
+    mac_resources::expand(data).ok().flatten().filter(|x| x.expanded > 0)
 }
 
 /// Whether `data` looks like a resource fork holding code: a header whose data and map fit, a map

@@ -38,7 +38,8 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
     if img.bin.format != Format::MacResources {
         return None;
     }
-    let image = laid_out(&img, bytes)?;
+    // The image's own bytes: a fork with compressed code is expanded when it's parsed.
+    let image = laid_out(&img, &img.data)?;
     let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
     let functions = prog.functions.values().map(|f| (f.entry, f.name.clone())).collect();
     let language = mac_language();
@@ -151,5 +152,8 @@ mod tests {
         assert!(!input.raw.functions.is_empty());
         assert!(!input.raw.calls.is_empty(), "the jump-table call is seeded: {:?}", input.raw);
         assert!(deep_input(b"\x7fELF not a Mac application").is_none());
+        // Compressed code is expanded first: Ghidra gets the same image and seeds.
+        let packed = deep_input(&craft_anything_testkit::mac::compressed_mac_application()).expect("a compressed Mac application");
+        assert_eq!((packed.bytes, packed.raw), (input.bytes, input.raw));
     }
 }

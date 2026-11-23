@@ -70,6 +70,32 @@ fn every_first_word_decodes_or_is_refused_without_panicking() {
     }
 }
 
+/// System 7.5 keeps the Finder's code compressed: an application whose CODE resources are all
+/// compressed reads the same as the plain one once it's parsed.
+#[test]
+fn a_compressed_mac_application_reads_as_its_plain_code() {
+    use std::sync::Arc;
+    let plain = crate::Image::parse(Arc::from(craft_anything_testkit::mac::mac_application())).unwrap();
+    let packed_fork = craft_anything_testkit::mac::compressed_mac_application();
+    let raw = craft_anything_formats::parse_binary(&packed_fork).unwrap();
+    assert!(raw.sections.is_empty() && raw.warnings.iter().any(|w| w.contains("2 CODE segment(s) are compressed with dcmp 3")), "{:?}", raw.warnings);
+    let packed = crate::Image::parse(Arc::from(packed_fork)).unwrap();
+    assert!(packed.bin.info.get("expanded").is_some_and(|i| i.starts_with("3 compressed resource(s)")), "{:?}", packed.bin.info);
+    assert!(packed.bin.warnings.is_empty(), "{:?}", packed.bin.warnings);
+    let code = |img: &crate::Image| -> Vec<(String, u64, Vec<u8>)> {
+        img.bin
+            .sections
+            .iter()
+            .map(|s| {
+                let off = s.file_offset.unwrap() as usize;
+                (s.name.clone(), s.addr, img.data[off..off + s.size as usize].to_vec())
+            })
+            .collect()
+    };
+    assert_eq!(code(&packed), code(&plain));
+    assert_eq!((packed.bin.entry, &packed.a5_calls), (plain.bin.entry, &plain.a5_calls));
+}
+
 /// Write each `CODE` segment of a resource fork as raw code, for listing with GNU objdump:
 /// CRAFT_ANYTHING_M68K_FORK names the fork, CRAFT_ANYTHING_M68K_OUT the folder.
 #[test]

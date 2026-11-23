@@ -39,8 +39,20 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
 
 impl Image {
     /// Parse any supported container.
+    /// A classic Mac application's compressed resources are expanded first, so its code reads
+    /// as code; the image then holds the expanded fork, and its file offsets are into that.
     pub fn parse(data: Arc<[u8]>) -> Result<Image, DisasmError> {
-        let bin = craft_anything_formats::parse_binary(&data).map_err(DisasmError::Format)?;
+        let (data, expanded) = match craft_anything_formats::m68k_load::expanded_fork(&data) {
+            Some(x) => (Arc::from(x.fork), Some(x.expanded)),
+            None => (data, None),
+        };
+        let mut bin = craft_anything_formats::parse_binary(&data).map_err(DisasmError::Format)?;
+        if let Some(n) = expanded {
+            bin.info.insert(
+                "expanded".into(),
+                format!("{n} compressed resource(s) were expanded (dcmp 3) before reading; file offsets are in the expanded fork, not the original file"),
+            );
+        }
         Ok(Image::from_binary(data, bin))
     }
 

@@ -50,10 +50,49 @@ pub fn resource_fork(resources: &[(&[u8; 4], i16, &[u8])]) -> Vec<u8> {
     f
 }
 
+/// `data` as a compressed resource (System 7.5's `dcmp` 3), written as runs of literal bytes only:
+/// valid for the decompressor, though it doesn't make anything smaller.
+pub fn compressed(data: &[u8]) -> Vec<u8> {
+    let mut bits: Vec<bool> = Vec::new();
+    let mut put = |v: u32, n: u32| (0..n).rev().for_each(|i| bits.push(v >> i & 1 == 1));
+    for chunk in data.chunks(63) {
+        put(0, 2); // a copy length of 0: a run of literals follows
+        let n = chunk.len() as u32;
+        match n {
+            1 => put(0, 1),
+            2 | 3 => put(0b100 | (n - 2), 3),
+            4..=7 => put((0b110 << 2) | (n - 4), 5),
+            8..=15 => put((0b111 << 4) | (n - 8), 7),
+            16..=31 => put((((0b111 << 4) | (8 + (n - 16) / 4)) << 2) | ((n - 16) % 4), 9),
+            _ => put((((0b111 << 4) | (12 + (n - 32) / 8)) << 3) | ((n - 32) % 8), 10),
+        }
+        chunk.iter().for_each(|&c| put(u32::from(c), 8));
+    }
+    let mut out = vec![0xa8, 0x9f, 0x65, 0x72, 0, 18, 9, 1];
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&[0, 3, 0, 0, 0, 0]);
+    out.extend(bits.chunks(8).map(|b| b.iter().enumerate().fold(0u8, |a, (i, &x)| a | (u8::from(x) << (7 - i)))));
+    out
+}
+
+/// [`mac_application`] with every CODE resource compressed, as System 7.5 keeps the Finder's.
+pub fn compressed_mac_application() -> Vec<u8> {
+    let parts: Vec<(i16, Vec<u8>)> = mac_code().into_iter().map(|(id, d)| (id, compressed(&d))).collect();
+    let refs: Vec<(&[u8; 4], i16, &[u8])> = parts.iter().map(|(id, d)| (b"CODE", *id, d.as_slice())).collect();
+    resource_fork(&refs)
+}
+
 /// A small classic Mac application: `CODE 0` is a jump table whose entry 0 is the program's start
 /// (segment 1, offset 0) and entry 1 a routine (segment 2, offset 0); `CODE 1` calls entry 1 with
 /// `jsr 42(a5)`, makes the `_InitGraf` trap and returns; `CODE 2` sets d0 and returns.
 pub fn mac_application() -> Vec<u8> {
+    let parts = mac_code();
+    let refs: Vec<(&[u8; 4], i16, &[u8])> = parts.iter().map(|(id, d)| (b"CODE", *id, d.as_slice())).collect();
+    resource_fork(&refs)
+}
+
+/// [`mac_application`]'s CODE resources, by id.
+fn mac_code() -> Vec<(i16, Vec<u8>)> {
     // Jump table: above-A5 size, below-A5 size, table size, table offset (32), then the entries:
     // offset, `move.w #segment,-(sp)`, `_LoadSeg`.
     let mut jt = Vec::new();
@@ -64,5 +103,5 @@ pub fn mac_application() -> Vec<u8> {
     jt.extend_from_slice(&[0x00, 0x00, 0x3f, 0x3c, 0x00, 0x02, 0xa9, 0xf0]);
     let main: &[u8] = &[0x00, 0x00, 0x00, 0x02, 0x4e, 0xad, 0x00, 0x2a, 0xa8, 0x6e, 0x4e, 0x75];
     let routine: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x70, 0x01, 0x4e, 0x75];
-    resource_fork(&[(b"CODE", 0, &jt), (b"CODE", 1, main), (b"CODE", 2, routine)])
+    vec![(0, jt), (1, main.to_vec()), (2, routine.to_vec())]
 }
