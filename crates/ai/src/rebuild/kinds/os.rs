@@ -269,10 +269,41 @@ fn marker(i: usize) -> String {
     format!("__cmd_end_{i}__")
 }
 
+/// The console's lines with each marker typed in the middle of a program's output taken back out.
+/// The marker is typed once the console is quiet, and a test program can be quiet mid-line:
+/// usertests printed `test copyin: `, went quiet while the test ran, and the console echoed the
+/// typed `echo __cmd_end_1__` onto that line, the verdict's `OK` going to the next. That line was
+/// dropped as a marker's, so the rebuild seemed to lose a verdict the original kept. The echo (and
+/// the newline typed with it) is removed and the two halves joined.
+fn without_typed_markers(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut carry: Option<String> = None;
+    for line in lines {
+        let line = match carry.take() {
+            Some(before) => format!("{before}{line}"),
+            None => line.clone(),
+        };
+        let typed = line.rfind("echo __cmd_end_").filter(|&at| {
+            let echo = line.get(at..).unwrap_or_default().trim_end_matches(['\r', ' ']);
+            let n = echo.strip_prefix("echo __cmd_end_").and_then(|r| r.strip_suffix("__"));
+            let before = clean(line.get(..at).unwrap_or_default());
+            n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) && !before.is_empty()
+        });
+        match typed {
+            Some(at) => carry = Some(line.get(..at).unwrap_or_default().to_string()),
+            None => out.push(line),
+        }
+    }
+    if let Some(rest) = carry {
+        out.push(rest);
+    }
+    out
+}
+
 /// Split console `lines` into a session: lines before the first command are the boot; each command's
 /// output runs from after its echoed line to the marker that follows it, the echoes left out.
 pub fn split_session(lines: &[String], commands: &[String]) -> Transcript {
-    let cleaned: Vec<String> = lines.iter().map(|l| clean(l)).collect();
+    let cleaned: Vec<String> = without_typed_markers(lines).iter().map(|l| clean(l)).collect();
     let mut s = Transcript::default();
     let mut at = 0usize;
     for (i, cmd) in commands.iter().enumerate() {
@@ -1014,6 +1045,36 @@ name = \"xv6rs\"
             .collect();
         assert_eq!(verdicts(&out), ["test copyin: OK", "pid 12 badarg: ok", "test sbrkfail: FAILED", "ALL TESTS PASSED"]);
         assert!(verdicts(&["looking at the token".to_string(), "okay".to_string()]).is_empty(), "whole words only");
+    }
+
+    /// The end marker, typed while usertests sat quiet after `test copyin: `, was echoed onto that
+    /// line; the line was dropped as a marker's and the verdict lost on the rebuild's side only.
+    #[test]
+    fn a_marker_typed_into_a_programs_output_is_taken_back_out() {
+        let commands = vec!["usertests".to_string()];
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let merged = split_session(
+            &lines(&[
+                "$ usertests",
+                "usertests starting",
+                "test copyin: echo __cmd_end_0__\r",
+                "OK",
+                "test copyout: OK",
+                "ALL TESTS PASSED",
+                "$ __cmd_end_0__",
+            ]),
+            &commands,
+        );
+        let plain = split_session(
+            &lines(&["$ usertests", "usertests starting", "test copyin: OK", "test copyout: OK", "ALL TESTS PASSED", "$ echo __cmd_end_0__", "__cmd_end_0__"]),
+            &commands,
+        );
+        assert_eq!(merged.commands[0].1, ["usertests starting", "test copyin: OK", "test copyout: OK", "ALL TESTS PASSED"]);
+        assert_eq!(merged.commands, plain.commands);
+        assert_eq!(verdicts(&merged.commands[0].1), ["test copyin: OK", "test copyout: OK", "ALL TESTS PASSED"]);
+        // A program that itself prints the words is left alone, and so is a typed marker after a prompt.
+        let said = without_typed_markers(&lines(&["it said echo __cmd_end_x__", "$ echo __cmd_end_3__"]));
+        assert_eq!(said, ["it said echo __cmd_end_x__", "$ echo __cmd_end_3__"]);
     }
 
     #[test]
