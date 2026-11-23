@@ -181,6 +181,10 @@ pub struct OpenParams {
     /// target. Ignored in Clean room.
     #[serde(default)]
     pub language_id: Option<String>,
+    /// With raw-binary: the system the code was made for. `mac` (a classic Mac ROM, or a resource
+    /// that is only code) names the Mac OS low-memory globals it reads (`$910` is CurApName).
+    #[serde(default)]
+    pub os: Option<String>,
 }
 
 fn core_target_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -201,7 +205,12 @@ fn core_target_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             }
             let entry = p.entry_point.as_deref().ok_or_else(|| ToolError::invalid("raw-binary needs entry_point"))?;
             target.kind = TargetKind::RawBinary;
-            target.raw = Some(RawSpec { architecture, entry_point: super::parse_address(entry)? });
+            let os = match p.os.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some("mac") => Some("mac".to_string()),
+                Some(other) => return Err(ToolError::invalid(format!("unknown os {other}; the one known is mac"))),
+            };
+            target.raw = Some(RawSpec { architecture, entry_point: super::parse_address(entry)?, os });
         }
         Some("dos-com") => target.kind = TargetKind::DosCom,
         Some(other) => return Err(ToolError::invalid(format!("unknown format {other}; use raw-binary or dos-com"))),
@@ -672,6 +681,37 @@ mod tests {
         assert_eq!(open["result"]["raw"]["architecture"], "riscv64", "{open}");
         let insn = call("native_instruction_show", json!({"address": "0x80000004"}));
         assert!(insn["result"].to_string().contains("addi") && insn["result"].to_string().contains("-0x770"), "{insn}");
+    }
+
+    /// Raw 68k code the person says is for the classic Mac OS names the low-memory globals it
+    /// reads; without that, the same code reads them as addresses (an Amiga's or Atari's low
+    /// memory means something else).
+    #[test]
+    fn raw_mac_code_names_its_low_memory_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("rom.bin");
+        std::fs::write(&f, [0x11, 0xc7, 0x01, 0x2f, 0x4e, 0x75]).unwrap(); // move.b d7,$12f.w ; rts
+        let pseudo = |os: Option<&str>| {
+            let e = Engine::new(crate::testing::session());
+            let mut p = json!({"path": f, "format": "raw-binary", "architecture": "m68k", "entry_point": "0x400000"});
+            if let Some(os) = os {
+                p["os"] = json!(os);
+            }
+            e.call("core_target_open", p, CallOptions::new(Caller::Mcp)).unwrap();
+            e.call("native_function_pseudocode", json!({"function": "0x400000"}), CallOptions::new(Caller::Mcp)).unwrap().to_json()["result"]["pseudo_code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(pseudo(Some("mac")).contains("CPUFlag = d7;"), "{}", pseudo(Some("mac")));
+        assert!(pseudo(None).contains("*(uint8_t*)0x12f = d7;"), "{}", pseudo(None));
+        let e = Engine::new(crate::testing::session());
+        let bad = e.call(
+            "core_target_open",
+            json!({"path": f, "format": "raw-binary", "architecture": "m68k", "entry_point": "0x0", "os": "amiga"}),
+            CallOptions::new(Caller::Mcp),
+        );
+        assert!(bad.is_err_and(|e| e.to_string().contains("unknown os amiga")));
     }
 
     /// Raw 68k code opens too (a ROM, or a Mac resource that is only code), and an architecture

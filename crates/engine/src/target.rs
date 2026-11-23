@@ -192,6 +192,10 @@ pub struct RawSpec {
     pub architecture: String,
     /// Load and entry address.
     pub entry_point: u64,
+    /// The system the code was made for, when the person says: `mac` (a classic Mac ROM or
+    /// resource) names the Mac OS low-memory globals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
 }
 
 impl Target {

@@ -67,7 +67,22 @@ pub fn image_for(t: &Target) -> Result<Image, ToolError> {
         TargetKind::RawBinary => {
             let raw = t.raw.as_ref().ok_or_else(|| ToolError::invalid("raw binary without an architecture"))?;
             let arch = Arch::from_name(&raw.architecture).ok_or_else(|| ToolError::invalid(format!("unknown architecture {}", raw.architecture)))?;
-            Ok(Image::raw(t.bytes.clone(), arch, raw.entry_point))
+            let mut img = Image::raw(t.bytes.clone(), arch, raw.entry_point);
+            // Code made for the classic Mac OS reads its low-memory globals at fixed addresses.
+            if raw.os.as_deref() == Some("mac") {
+                img.bin.symbols.extend(craft_anything_formats::mac_globals::MAC_GLOBALS.iter().map(|g| craft_anything_formats::Symbol {
+                    name: g.name.into(),
+                    demangled: None,
+                    addr: u64::from(g.addr),
+                    size: u64::from(g.size),
+                    kind: craft_anything_formats::SymbolKind::Data,
+                    global: true,
+                    weak: false,
+                    defined: true,
+                    dynamic: false,
+                }));
+            }
+            Ok(img)
         }
         other => Err(ToolError::unsupported(format!("{} is not native machine code.", other.plain()))
             .with_remediation("Run triage to see which tools fit this kind of file.")),

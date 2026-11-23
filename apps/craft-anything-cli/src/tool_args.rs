@@ -19,7 +19,7 @@ pub struct ToolInvocation {
 }
 
 /// `core_target_open` options a target tool accepts for its `<target-path>` (raw binaries, Deep pins).
-const OPEN_OPTIONS: [&str; 3] = ["architecture", "entry_point", "language_id"];
+const OPEN_OPTIONS: [&str; 4] = ["architecture", "entry_point", "language_id", "os"];
 /// `--format` values that pick how the target is opened rather than how output is printed.
 const OPEN_FORMATS: [&str; 2] = ["raw-binary", "dos-com"];
 
@@ -297,6 +297,7 @@ pub fn help(spec: &ToolSpec, schema: &Value) -> String {
         s.push_str("  --entry-point                  Load/entry address (0x-hex) for a raw binary\n");
         s.push_str("  --format                       raw-binary or dos-com to force how the file is read\n");
         s.push_str("  --language-id                  Deep mode only: pin a Ghidra processor language\n");
+        s.push_str("  --os                           mac: a raw binary made for the classic Mac OS (names its low-memory globals)\n");
     }
     let own_format = props.contains_key("format");
     s.push_str(&format!(
