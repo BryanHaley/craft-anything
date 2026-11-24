@@ -71,8 +71,13 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
 
     // A per-target language override (from core_target_open) wins over the global setting.
     let language = ctx.session.active().ok().and_then(|t| t.ext.get::<LanguageOverride>().map(|o| o.0.clone()));
-    // A file Ghidra has no loader for (a classic Mac application) is laid out by us first.
-    let input = super::deep_input::deep_input(&bytes);
+    // A file Ghidra has no loader for (a classic Mac application) is laid out by us first; raw 68k
+    // code (a ROM) goes in at its address with our functions.
+    let raw = ctx.session.active().ok().and_then(|t| t.target.raw.clone());
+    let input = match raw {
+        Some(raw) => super::native_common::native(ctx).ok().and_then(|n| super::deep_input::raw_input(&bytes, &raw, &n.img, &n.prog)),
+        None => super::deep_input::deep_input(&bytes),
+    };
     let (bytes, sha256): (Arc<[u8]>, String) = match &input {
         Some(i) => (Arc::from(i.bytes.as_slice()), craft_anything_evidence::sha256_hex(&i.bytes)),
         None => (bytes, sha256),

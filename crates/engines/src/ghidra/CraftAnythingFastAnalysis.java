@@ -93,6 +93,26 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
                 calls++;
             }
         }
+        // Memory the image doesn't cover but the code uses (a Mac ROM's low memory), uninitialised,
+        // made before the labels that go in it.
+        JsonArray blocks = seeds.getAsJsonArray("blocks");
+        if (blocks != null) {
+            for (JsonElement e : blocks) {
+                JsonObject b = e.getAsJsonObject();
+                Address a = at(b, "address");
+                long size = b.has("size") ? b.get("size").getAsLong() : 0;
+                if (a == null || size <= 0 || currentProgram.getMemory().getBlock(a) != null) continue;
+                try {
+                    ghidra.program.model.mem.MemoryBlock block =
+                        currentProgram.getMemory().createUninitializedBlock(b.get("name").getAsString(), a, size, false);
+                    block.setRead(true);
+                    block.setWrite(true);
+                    block.setVolatile(true);
+                } catch (Exception ex) {
+                    println("Craft Anything: couldn't make block " + b + ": " + ex.getMessage());
+                }
+            }
+        }
         int labels = 0;
         JsonArray data = seeds.getAsJsonArray("labels");
         if (data != null) {

@@ -57,6 +57,26 @@ pub fn disasm_err(e: DisasmError) -> ToolError {
     }
 }
 
+/// Raw code at its load address; code made for the classic Mac OS (`os: "mac"`) reads its
+/// low-memory globals at fixed addresses, so they're named.
+pub fn raw_image(bytes: Arc<[u8]>, arch: Arch, raw: &crate::target::RawSpec) -> Image {
+    let mut img = Image::raw(bytes, arch, raw.entry_point);
+    if raw.os.as_deref() == Some("mac") {
+        img.bin.symbols.extend(craft_anything_formats::mac_globals::MAC_GLOBALS.iter().map(|g| craft_anything_formats::Symbol {
+            name: g.name.into(),
+            demangled: None,
+            addr: u64::from(g.addr),
+            size: u64::from(g.size),
+            kind: craft_anything_formats::SymbolKind::Data,
+            global: true,
+            weak: false,
+            defined: true,
+            dynamic: false,
+        }));
+    }
+    img
+}
+
 /// Build an image for a target of any native kind.
 pub fn image_for(t: &Target) -> Result<Image, ToolError> {
     match t.kind {
@@ -67,22 +87,7 @@ pub fn image_for(t: &Target) -> Result<Image, ToolError> {
         TargetKind::RawBinary => {
             let raw = t.raw.as_ref().ok_or_else(|| ToolError::invalid("raw binary without an architecture"))?;
             let arch = Arch::from_name(&raw.architecture).ok_or_else(|| ToolError::invalid(format!("unknown architecture {}", raw.architecture)))?;
-            let mut img = Image::raw(t.bytes.clone(), arch, raw.entry_point);
-            // Code made for the classic Mac OS reads its low-memory globals at fixed addresses.
-            if raw.os.as_deref() == Some("mac") {
-                img.bin.symbols.extend(craft_anything_formats::mac_globals::MAC_GLOBALS.iter().map(|g| craft_anything_formats::Symbol {
-                    name: g.name.into(),
-                    demangled: None,
-                    addr: u64::from(g.addr),
-                    size: u64::from(g.size),
-                    kind: craft_anything_formats::SymbolKind::Data,
-                    global: true,
-                    weak: false,
-                    defined: true,
-                    dynamic: false,
-                }));
-            }
-            Ok(img)
+            Ok(raw_image(t.bytes.clone(), arch, raw))
         }
         other => Err(ToolError::unsupported(format!("{} is not native machine code.", other.plain()))
             .with_remediation("Run triage to see which tools fit this kind of file.")),

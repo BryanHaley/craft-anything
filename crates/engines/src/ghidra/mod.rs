@@ -217,6 +217,9 @@ pub struct RawImport {
     /// Data our engine has names for (address, name, size in bytes; 0 when unknown): a Mac
     /// program's low-memory globals.
     pub labels: Vec<(u64, String, u64)>,
+    /// Memory the image doesn't cover but the code uses (name, start, size): made uninitialised
+    /// before the labels, so a raw Mac ROM's low-memory globals have somewhere to be.
+    pub blocks: Vec<(String, u64, u64)>,
 }
 
 impl RawImport {
@@ -227,6 +230,7 @@ impl RawImport {
             "functions": self.functions.iter().map(|(a, n)| serde_json::json!({"address": hex(*a), "name": n})).collect::<Vec<_>>(),
             "calls": self.calls.iter().map(|(f, t)| serde_json::json!({"from": hex(*f), "to": hex(*t)})).collect::<Vec<_>>(),
             "labels": self.labels.iter().map(|(a, n, s)| serde_json::json!({"address": hex(*a), "name": n, "size": s})).collect::<Vec<_>>(),
+            "blocks": self.blocks.iter().map(|(n, a, s)| serde_json::json!({"name": n, "address": hex(*a), "size": s})).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -985,7 +989,9 @@ impl Session {
         // First ping proves the token and that analysis finished.
         let info = client.ping(cancel, deadline)?;
         let version = info.get("provider").and_then(|p| p.get("version")).and_then(Value::as_str).map(String::from);
-        let image_base = image_base_of(&info);
+        // A raw import is at the address we gave it, which is ours; Ghidra's binary loader places
+        // the bytes there but leaves the program's image base at 0.
+        let image_base = cfg.raw_import.as_ref().map(|r| r.base).or_else(|| image_base_of(&info));
         let unit_size = info.get("target").and_then(|t| t.get("unit_size")).and_then(Value::as_u64).filter(|u| (1..=8).contains(u)).unwrap_or(1);
         if info.get("analysis_cut_short").and_then(Value::as_bool) == Some(true) {
             return Err(GhidraError::Timeout("Ghidra reported that analysis timed out".into()));

@@ -775,11 +775,18 @@ fn our_languages_are_installed_as_extensions_of_each_run() {
     assert!(ext.join("extension.properties").is_file() && ext.join("Module.manifest").is_file());
     assert!(!install.exists(), "Ghidra's install is left alone");
     let seeds: serde_json::Value = serde_json::from_str(
-        &RawImport { base: 0, functions: vec![(0x10000, "main".into())], calls: vec![(0x10004, 0x20000)], labels: vec![(0x910, "CurApName".into(), 32)] }
-            .seeds_json(),
+        &RawImport {
+            base: 0,
+            functions: vec![(0x10000, "main".into())],
+            calls: vec![(0x10004, 0x20000)],
+            labels: vec![(0x910, "CurApName".into(), 32)],
+            blocks: vec![("lowmem".into(), 0, 0x2000)],
+        }
+        .seeds_json(),
     )
     .unwrap();
     assert_eq!(seeds["functions"][0], serde_json::json!({"address": "0x10000", "name": "main"}));
     assert_eq!(seeds["calls"][0], serde_json::json!({"from": "0x10004", "to": "0x20000"}));
     assert_eq!(seeds["labels"][0], serde_json::json!({"address": "0x910", "name": "CurApName", "size": 32}));
+    assert_eq!(seeds["blocks"][0], serde_json::json!({"name": "lowmem", "address": "0x0", "size": 0x2000}));
 }

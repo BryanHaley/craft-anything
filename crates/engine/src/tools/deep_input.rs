@@ -54,7 +54,7 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
                 bytes: image,
                 language: STOCK_68K.into(),
                 addons: Vec::new(),
-                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img) },
+                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img), blocks: Vec::new() },
                 version: OTHER_VERSION.into(),
             })
         }
@@ -74,9 +74,39 @@ fn mac_input(img: Image) -> Option<DeepInput> {
         bytes: image,
         language: MAC_LANGUAGE.into(),
         addons: vec![language],
-        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img) },
+        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img), blocks: Vec::new() },
         version: format!("{INPUT_VERSION}-{}", digest.get(..12).unwrap_or(&digest)),
     })
+}
+
+/// Where a raw Mac ROM's low memory is: the system's globals below $2000.
+const MAC_LOW_MEMORY: u64 = 0x2000;
+
+/// Raw 68k code (a ROM), which Ghidra can't open without a loader and language: its bytes at the
+/// address it was opened at, in our Mac language when the person said it's for the classic Mac
+/// OS (`os: "mac"`, with an uninitialised low-memory block for the globals' labels, when the code
+/// sits above it) or Ghidra's own 68000 otherwise, seeded with our functions. `None` for other
+/// architectures, which Ghidra opens with the language the person pins.
+pub fn raw_input(bytes: &[u8], raw: &crate::target::RawSpec, img: &Image, prog: &Program) -> Option<DeepInput> {
+    if craft_anything_formats::Arch::from_name(&raw.architecture) != Some(craft_anything_formats::Arch::M68k) {
+        return None;
+    }
+    let mac = raw.os.as_deref() == Some("mac");
+    let base = raw.entry_point;
+    let end = base.saturating_add(bytes.len() as u64);
+    let functions = prog.functions.values().map(|f| (f.entry, f.name.clone())).collect();
+    let (language, addons, version) = if mac {
+        let language = mac_language();
+        let text: String = language.files.iter().map(|(_, t)| t.as_str()).collect();
+        let digest = craft_anything_evidence::sha256_hex(text.as_bytes());
+        (MAC_LANGUAGE.to_string(), vec![language], format!("raw-mac-v1-{}", digest.get(..12).unwrap_or(&digest)))
+    } else {
+        (STOCK_68K.to_string(), Vec::new(), "raw-m68k-v1".to_string())
+    };
+    // Labels only where the ROM isn't: a ROM mapped at 0 has its own bytes there.
+    let labels: Vec<_> = data_labels(img).into_iter().filter(|(a, _, _)| *a < base || *a >= end).collect();
+    let blocks = if mac && base >= MAC_LOW_MEMORY { vec![("lowmem".to_string(), 0, MAC_LOW_MEMORY)] } else { Vec::new() };
+    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks }, version })
 }
 
 /// The loader's names for data (a Mac program's low-memory globals), for Ghidra to label.
@@ -187,6 +217,35 @@ mod tests {
         // Compressed code is expanded first: Ghidra gets the same image and seeds.
         let packed = deep_input(&craft_anything_testkit::mac::compressed_mac_application()).expect("a compressed Mac application");
         assert_eq!((packed.bytes, packed.raw), (input.bytes, input.raw));
+    }
+
+    /// A raw ROM goes to Ghidra at its own address. Said to be for the Mac OS, it's in our trap
+    /// language with an uninitialised low-memory block holding the globals' labels; a ROM at 0
+    /// has its own bytes there, so it gets no block and no labels over its code; anything else
+    /// is in Ghidra's own 68000 language with neither.
+    #[test]
+    fn a_raw_rom_is_imported_at_its_address_with_low_memory_for_the_mac() {
+        let rom: Vec<u8> = [&CODE[..], &[0u8; 0x2000][..]].concat();
+        let input = |base: u64, os: Option<&str>| {
+            let raw = crate::target::RawSpec { architecture: "m68k".into(), entry_point: base, os: os.map(String::from) };
+            let img = super::super::native_common::raw_image(Arc::from(rom.as_slice()), craft_anything_formats::Arch::M68k, &raw);
+            let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
+            raw_input(&rom, &raw, &img, &prog)
+        };
+        let mac = input(0x400000, Some("mac")).expect("raw 68k");
+        assert_eq!((mac.language.as_str(), mac.addons.len(), mac.raw.base), (MAC_LANGUAGE, 1, 0x400000));
+        assert_eq!(mac.raw.blocks, [("lowmem".to_string(), 0, 0x2000)]);
+        assert!(mac.raw.labels.iter().any(|l| *l == (0x910, "CurApName".to_string(), 32)));
+        assert!(mac.raw.functions.iter().any(|(a, _)| *a == 0x400000), "{:?}", mac.raw.functions);
+        assert_eq!(mac.bytes, rom, "the ROM as it is");
+        let at0 = input(0, Some("mac")).unwrap();
+        assert!(at0.raw.blocks.is_empty() && at0.raw.labels.iter().all(|(a, _, _)| *a >= rom.len() as u64), "{:?}", at0.raw.labels.first());
+        let plain = input(0x400000, None).unwrap();
+        assert_eq!((plain.language.as_str(), plain.raw.blocks.len(), plain.raw.labels.len()), (STOCK_68K, 0, 0));
+        let raw = crate::target::RawSpec { architecture: "arm".into(), entry_point: 0, os: None };
+        let img = Image::raw(Arc::from(rom.as_slice()), craft_anything_formats::Arch::Arm, 0);
+        let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
+        assert!(raw_input(&rom, &raw, &img, &prog).is_none(), "other architectures go to Ghidra as before");
     }
 
     /// `link a6,#0; moveq #1,d0; bsr.s +2; unlk a6; rts; rts`: a function that calls another.
