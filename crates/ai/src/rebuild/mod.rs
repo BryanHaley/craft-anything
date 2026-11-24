@@ -743,7 +743,10 @@ impl Worker {
         let call_id = format!("run-{tool}");
         self.emit(RunEvent::Agent(AgentEvent::ToolStarted { call_id: call_id.clone(), tool: tool.to_string(), input: Value::Null }));
         let result = self.engine.call(tool, params, opts);
-        self.emit(RunEvent::Agent(AgentEvent::ToolFinished { call_id, tool: tool.to_string(), ok: result.is_ok(), summary: String::new(), evidence_id: None }));
+        // A failure says why, so the activity log names more than "FAIL" (an audit's retried
+        // pseudo-C call once left no trace of what went wrong).
+        let summary = result.as_ref().err().map(|e| e.message.clone()).unwrap_or_default();
+        self.emit(RunEvent::Agent(AgentEvent::ToolFinished { call_id, tool: tool.to_string(), ok: result.is_ok(), summary, evidence_id: None }));
         result
     }
 

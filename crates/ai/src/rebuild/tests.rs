@@ -2731,6 +2731,22 @@ fn a_saved_asset_key_gets_an_api_builders_tool_past_the_key_check() {
     assert!(worker.assets, "the brief and the tools go by the same read");
 }
 
+/// A tool call the run makes itself (an audit's pseudo-C) that fails says why in its event, so the
+/// activity log's FAIL line names the reason.
+#[test]
+fn a_failed_run_call_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "x", "Make a game", TargetRef::None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker { tx, ..check_worker(&ws, true) };
+    let err = worker.call("native_function_pseudocode", json!({"function": "main"})).expect_err("no target is open");
+    let finished = rx.try_iter().find_map(|e| match e {
+        RunEvent::Agent(AgentEvent::ToolFinished { ok, summary, .. }) => Some((ok, summary)),
+        _ => None,
+    });
+    assert_eq!(finished, Some((false, err.message)));
+}
+
 fn check_worker(ws: &Workspace, deep: bool) -> Worker {
     let mut s = craft_anything_engine::testing::session();
     s.settings.deep_mode = deep;
