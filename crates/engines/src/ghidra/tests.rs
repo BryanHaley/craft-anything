@@ -839,5 +839,17 @@ fn the_bridge_puts_risc_v_csr_names_at_the_spec_numbers() {
         ("menvcfg", 0x30a),
     ];
     assert_eq!(pairs, spec);
-    assert!(BRIDGE_SCRIPT.contains("fixRiscvCsrNames();"), "applied when a session opens");
+    assert!(BRIDGE_SCRIPT.lines().any(|l| l.trim() == "fixRiscvCsrNames();"), "applied when a session opens");
+}
+
+/// Stores to device registers (addresses no part of the file covers) stay in the pseudo-C: the
+/// bridge makes each such page a volatile block when it opens a program, never over the file's
+/// own memory. xv6's uartinit read as four of its seven stores without it.
+#[test]
+fn the_bridge_keeps_device_stores_volatile() {
+    let body = BRIDGE_SCRIPT.split("private void markDeviceMemoryVolatile()").nth(1).expect("the method");
+    for want in ["!memory.contains(a)", "memory.intersects(from", "createUninitializedBlock", "setVolatile(true)", "MAX_DEVICE_BLOCKS"] {
+        assert!(body.contains(want), "{want}");
+    }
+    assert!(BRIDGE_SCRIPT.lines().any(|l| l.trim() == "markDeviceMemoryVolatile();"), "applied when a session opens");
 }

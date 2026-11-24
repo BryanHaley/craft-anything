@@ -990,6 +990,13 @@ builder found it by decoding the original's bytes. An engine's names for registe
 can be wrong: check a name against the instruction's own encoding before an audit trusts it, and
 correct a known-bad name where the engine opens the program.
 
+**Device stores folded away as dead code.** xv6's uartinit makes seven stores to the UART at
+0x10000000; Ghidra's pseudo-C showed four, the divisor-latch write among the lost, because no
+memory block covers those addresses and the decompiler treats them as plain memory, where a store
+a later one overwrites does nothing. The audit then called the rebuild's matching stores extra.
+Memory that code reaches but the file doesn't cover is a device's: make it volatile before
+decompiling, and compare an engine's pseudo-C with the instructions before calling code wrong.
+
 **An engine's answer about code it never decoded.** Ghidra's references to a RAM global on an
 AVR firmware were missing: its analysis follows calls and branches, so an interrupt handler
 (reached only from the vector table), a static initializer and a switch's cases (reached through a

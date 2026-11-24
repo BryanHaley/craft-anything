@@ -125,6 +125,75 @@ public class CraftAnythingBridge extends GhidraScript {
         println("Craft Anything: moved " + moved + " RISC-V CSR names to their numbers");
     }
 
+    // The most device-memory blocks made for one program, and the size each is rounded to.
+    private static final int MAX_DEVICE_BLOCKS = 64;
+    private static final long DEVICE_PAGE = 0x1000;
+
+    // Code that stores to fixed addresses no part of the file covers is talking to devices (xv6's
+    // UART at 0x10000000). With no memory block there, the decompiler treats them as plain memory
+    // and drops a store that a later one overwrites: uartinit's seven stores read as four, the
+    // divisor-latch write among the lost. Each referenced page outside every block becomes an
+    // uninitialised volatile block, for this session, so every access stays in the pseudo-C.
+    private void markDeviceMemoryVolatile() {
+        ghidra.program.model.mem.Memory memory = currentProgram.getMemory();
+        ghidra.program.model.address.AddressSpace ram = currentProgram.getAddressFactory().getDefaultAddressSpace();
+        java.util.TreeSet<Long> pages = new java.util.TreeSet<>();
+        ghidra.program.model.address.AddressIterator targets =
+            currentProgram.getReferenceManager().getReferenceDestinationIterator(new ghidra.program.model.address.AddressSet(ram.getMinAddress(), ram.getMaxAddress()), true);
+        while (targets.hasNext() && pages.size() <= MAX_DEVICE_BLOCKS * 4) {
+            Address a = targets.next();
+            if (!memory.contains(a)) {
+                pages.add(a.getOffset() & ~(DEVICE_PAGE - 1));
+            }
+        }
+        if (pages.isEmpty()) {
+            return;
+        }
+        int tx = currentProgram.startTransaction("Craft Anything: device memory");
+        int made = 0;
+        try {
+            // Runs of neighbouring pages make one block each.
+            Long start = null;
+            long end = 0;
+            java.util.List<long[]> runs = new java.util.ArrayList<>();
+            for (long p : pages) {
+                if (start != null && p == end) {
+                    end = p + DEVICE_PAGE;
+                    continue;
+                }
+                if (start != null) {
+                    runs.add(new long[] {start, end});
+                }
+                start = p;
+                end = p + DEVICE_PAGE;
+            }
+            runs.add(new long[] {start, end});
+            for (long[] run : runs) {
+                if (made >= MAX_DEVICE_BLOCKS) {
+                    break;
+                }
+                Address from = ram.getAddress(run[0]);
+                long size = run[1] - run[0];
+                // Never over memory the file has (a run that touches it is left out).
+                if (memory.intersects(from, from.add(size - 1))) {
+                    continue;
+                }
+                try {
+                    MemoryBlock block = memory.createUninitializedBlock("device_" + Long.toHexString(run[0]), from, size, false);
+                    block.setRead(true);
+                    block.setWrite(true);
+                    block.setVolatile(true);
+                    made++;
+                } catch (Exception e) {
+                    println("Craft Anything: couldn't mark " + from + " as device memory: " + e.getMessage());
+                }
+            }
+        } finally {
+            currentProgram.endTransaction(tx, true);
+        }
+        println("Craft Anything: marked " + made + " device memory range(s) volatile");
+    }
+
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
@@ -137,6 +206,7 @@ public class CraftAnythingBridge extends GhidraScript {
         String endpointPath = jsonString(descriptorText, "endpoint_path");
 
         fixRiscvCsrNames();
+        markDeviceMemoryVolatile();
         decompiler = new DecompInterface();
         decompiler.openProgram(currentProgram);
 
