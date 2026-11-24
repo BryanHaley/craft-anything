@@ -790,3 +790,24 @@ fn our_languages_are_installed_as_extensions_of_each_run() {
     assert_eq!(seeds["labels"][0], serde_json::json!({"address": "0x910", "name": "CurApName", "size": 32}));
     assert_eq!(seeds["blocks"][0], serde_json::json!({"name": "lowmem", "address": "0x0", "size": 0x2000}));
 }
+
+/// Ghidra stopping because another session holds the project's lock leaves the analysis marked as
+/// done; any other early stop drops the mark so it's analysed again.
+#[test]
+fn a_project_open_elsewhere_keeps_its_analysis() {
+    let d = tempfile::tempdir().unwrap();
+    let project = d.path().join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    let mark = || std::fs::write(project.join(ANALYSED_MARKER), "target-x").unwrap();
+    let log = d.path().join("p.bridge.log");
+    mark();
+    std::fs::write(&log, "ERROR (HeadlessAnalyzer) Abort due to Headless analyzer error: ghidra.framework.store.LockException: Unable to lock project!")
+        .unwrap();
+    let (e, damaged) = bridge_stopped(&project, &log);
+    assert!(!damaged && is_analysed(&project), "the analysis stays");
+    assert!(e.to_string().contains("another Ghidra session"), "{e}");
+    std::fs::write(&log, "ERROR (HeadlessAnalyzer) Abort due to Headless analyzer error: Requested project program file(s) not found").unwrap();
+    let (e, damaged) = bridge_stopped(&project, &log);
+    assert!(damaged && !is_analysed(&project), "analysed again next time");
+    assert!(e.to_string().contains("stopped before the bridge started"), "{e}");
+}

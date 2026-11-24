@@ -391,6 +391,26 @@ pub(crate) fn bridge_args(project_dir: &Path, program: &str, log: &Path, script_
 }
 
 /// Whether the target in this cache directory was already analysed and saved.
+/// Ghidra stopped before its bridge started: why, and whether the saved analysis is damaged. When
+/// another Ghidra session has the project open (Ghidra's `LockException`), the analysis is fine and
+/// stays marked as done; dropping the mark sent the next start to re-analyse a program a live
+/// session was using, and wait on it for hours. Anything else means it didn't open (moved,
+/// damaged), so it's analysed again next time.
+fn bridge_stopped(project_dir: &Path, kept_log: &Path) -> (GhidraError, bool) {
+    let text = std::fs::read_to_string(kept_log).unwrap_or_default();
+    if text.contains("LockException") {
+        return (
+            GhidraError::Launch(format!(
+                "another Ghidra session has this program's analysis open (another Craft Anything process, such as a running build), so it can't be opened twice; see {}",
+                kept_log.display()
+            )),
+            false,
+        );
+    }
+    let _ = std::fs::remove_file(project_dir.join(ANALYSED_MARKER));
+    (GhidraError::Launch(format!("Ghidra stopped before the bridge started; see {}", kept_log.display())), true)
+}
+
 pub fn is_analysed(project_dir: &Path) -> bool {
     project_dir.join(ANALYSED_MARKER).is_file()
 }
@@ -969,11 +989,10 @@ impl Session {
                 break a;
             }
             if running.is_finished() {
-                // The saved analysis didn't open (moved, damaged): analyse again next time.
-                let _ = std::fs::remove_file(project_dir.join(ANALYSED_MARKER));
                 let kept = keep_log(&[&log, &script_log], &project_dir.with_extension("bridge.log"));
-                *wont_open = true;
-                return Err(GhidraError::Launch(format!("Ghidra stopped before the bridge started; see {}", kept.display())));
+                let (error, damaged) = bridge_stopped(&project_dir, &kept);
+                *wont_open = damaged;
+                return Err(error);
             }
             if Instant::now() >= deadline {
                 return Err(GhidraError::Timeout(format!("Ghidra did not become ready within {} s", cfg.startup_timeout.as_secs())));

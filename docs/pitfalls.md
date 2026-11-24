@@ -482,6 +482,13 @@ it either. Send its task on stdin, with no task argument. A literal `-` is a std
 Harness versions but is the task itself in older ones; omitting the task makes those older versions
 fail before a model runs. They need an update to a headless profile that supports stdin.
 
+**A project in use read as a damaged one.** A second process asked Ghidra for a program a
+running build's session had open; Ghidra stopped with `LockException`, and the session took any
+early stop to mean the saved analysis was damaged and deleted its "analysed" mark. The next start
+then tried to analyse again, couldn't move the folder the live session held, and waited for hours;
+the build's own analysis would have been redone the next time it started. Tell "in use elsewhere"
+apart from "damaged" before throwing away anything another process may be using.
+
 **A first analysis that waited for a lock it could never take.** Ghidra's analysis lock is created
 with `create_new` in `ghidra-cache/`, which only existed on machines that had used it before; on a
 fresh store the create failed and the loop read that as "someone else holds it" until the
