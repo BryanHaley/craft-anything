@@ -81,6 +81,50 @@ public class CraftAnythingBridge extends GhidraScript {
     private final Set<Address> made = new HashSet<>();
     private DecompInterface decompiler;
 
+    // RISC-V CSRs Ghidra 12.1's processor files label at the wrong number, with the number the
+    // RISC-V privileged spec gives each. Its RV32 and RV64 .pspec files start the supervisor group at
+    // sstatus (0x100) and give each next name the next number, but leave out the unused 0x101, so
+    // `sie` (0x104) read as `stvec`; mcycle and minstret sit at 0xa00/0xa02 for 0xb00/0xb02. The
+    // last three have no label at all (xv6's timer set-up read `DAT_csreg_030a` for menvcfg).
+    private static final String[][] RISCV_CSRS = {
+        {"sedeleg", "0x102"}, {"sideleg", "0x103"}, {"sie", "0x104"}, {"stvec", "0x105"},
+        {"scounteren", "0x106"}, {"mcycle", "0xb00"}, {"minstret", "0xb02"},
+        {"senvcfg", "0x10a"}, {"stimecmp", "0x14d"}, {"menvcfg", "0x30a"},
+    };
+
+    // Put the misplaced CSR labels where the spec has them, for this session (the saved analysis
+    // is read-only, so an analysis made before this fix gets it too).
+    private void fixRiscvCsrNames() {
+        if (!currentProgram.getLanguage().getProcessor().toString().equalsIgnoreCase("RISCV")) {
+            return;
+        }
+        int tx = currentProgram.startTransaction("Craft Anything: RISC-V CSR names");
+        int moved = 0;
+        try {
+            ghidra.program.model.symbol.SymbolTable table = currentProgram.getSymbolTable();
+            for (String[] csr : RISCV_CSRS) {
+                Address right = currentProgram.getAddressFactory().getAddress("csreg:" + csr[1]);
+                if (right == null) {
+                    continue;
+                }
+                for (Symbol old : table.getGlobalSymbols(csr[0])) {
+                    if (old.getAddress().getAddressSpace().getName().equals("csreg") && !old.getAddress().equals(right)) {
+                        old.delete();
+                    }
+                }
+                if (table.getGlobalSymbols(csr[0]).isEmpty()) {
+                    table.createLabel(right, csr[0], SourceType.IMPORTED).setPrimary();
+                    moved++;
+                }
+            }
+        } catch (Exception e) {
+            println("Craft Anything: couldn't correct the RISC-V CSR names: " + e.getMessage());
+        } finally {
+            currentProgram.endTransaction(tx, true);
+        }
+        println("Craft Anything: moved " + moved + " RISC-V CSR names to their numbers");
+    }
+
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
@@ -92,6 +136,7 @@ public class CraftAnythingBridge extends GhidraScript {
         this.token = jsonString(descriptorText, "token");
         String endpointPath = jsonString(descriptorText, "endpoint_path");
 
+        fixRiscvCsrNames();
         decompiler = new DecompInterface();
         decompiler.openProgram(currentProgram);
 

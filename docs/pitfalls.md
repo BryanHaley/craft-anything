@@ -982,6 +982,14 @@ base (`Rebase::with_unit`, from the bridge's `unit_size`), make the bridge write
 (`getAddressableWordOffset`), and check a live answer against another tool's addresses, not only
 its count.
 
+**A register name an engine got wrong, read as a difference.** Ghidra 12.1's RISC-V processor
+files label `sie` (CSR 0x104) as `stvec`: they number the supervisor group from `sstatus` but skip
+the unused 0x101, so five names sit one low (and mcycle/minstret at 0xa00/0xa02). The xv6 audit
+compared a rebuild against that pseudo-C and reported `_start` as writing the wrong register; the
+builder found it by decoding the original's bytes. An engine's names for registers are data that
+can be wrong: check a name against the instruction's own encoding before an audit trusts it, and
+correct a known-bad name where the engine opens the program.
+
 **An engine's answer about code it never decoded.** Ghidra's references to a RAM global on an
 AVR firmware were missing: its analysis follows calls and branches, so an interrupt handler
 (reached only from the vector table), a static initializer and a switch's cases (reached through a

@@ -811,3 +811,33 @@ fn a_project_open_elsewhere_keeps_its_analysis() {
     assert!(damaged && !is_analysed(&project), "analysed again next time");
     assert!(e.to_string().contains("stopped before the bridge started"), "{e}");
 }
+
+/// Ghidra 12.1 labels five supervisor CSRs one number low (`sie`, 0x104, read as `stvec`) and puts
+/// mcycle/minstret at 0xa00/0xa02; the bridge moves each to the number the RISC-V privileged spec
+/// gives it, and names three Ghidra leaves unnamed.
+#[test]
+fn the_bridge_puts_risc_v_csr_names_at_the_spec_numbers() {
+    let table = BRIDGE_SCRIPT.split("RISCV_CSRS = {").nth(1).and_then(|t| t.split("};").next()).expect("the CSR table");
+    let pairs: Vec<(&str, u32)> = table
+        .split('{')
+        .skip(1)
+        .filter_map(|e| {
+            let mut parts = e.split('"').filter(|p| !p.trim().is_empty() && !p.contains(','));
+            Some((parts.next()?, u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?))
+        })
+        .collect();
+    let spec = [
+        ("sedeleg", 0x102),
+        ("sideleg", 0x103),
+        ("sie", 0x104),
+        ("stvec", 0x105),
+        ("scounteren", 0x106),
+        ("mcycle", 0xb00),
+        ("minstret", 0xb02),
+        ("senvcfg", 0x10a),
+        ("stimecmp", 0x14d),
+        ("menvcfg", 0x30a),
+    ];
+    assert_eq!(pairs, spec);
+    assert!(BRIDGE_SCRIPT.contains("fixRiscvCsrNames();"), "applied when a session opens");
+}
