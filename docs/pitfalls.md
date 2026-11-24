@@ -990,6 +990,14 @@ builder found it by decoding the original's bytes. An engine's names for registe
 can be wrong: check a name against the instruction's own encoding before an audit trusts it, and
 correct a known-bad name where the engine opens the program.
 
+**Error paths removed by an engine's wrong calling convention.** Ghidra 12.1's RISC-V compiler
+spec says integer results in a0 are zero-extended, but RV64 sign-extends a 32-bit int, so to the
+decompiler an `int` result could never be negative and `if (copyinstr(...) < 0) return -1;` was
+"Removing unreachable block". The xv6 audit then reported the original as having no error checks
+(fetchstr, sys_pipe), and the builder showed from the bytes that it did. When an engine says it
+removed code as unreachable, check what it assumes about the value (its calling convention's
+extension rules), not only the types.
+
 **Device stores folded away as dead code.** xv6's uartinit makes seven stores to the UART at
 0x10000000; Ghidra's pseudo-C showed four, the divisor-latch write among the lost, because no
 memory block covers those addresses and the decompiler treats them as plain memory, where a store

@@ -853,3 +853,23 @@ fn the_bridge_keeps_device_stores_volatile() {
     }
     assert!(BRIDGE_SCRIPT.lines().any(|l| l.trim() == "markDeviceMemoryVolatile();"), "applied when a session opens");
 }
+
+/// Ghidra's RISC-V compiler spec zero-extends integer results in a0-a7, so an `int` result could
+/// never be negative and every `if (r < 0)` after a call was removed as unreachable (xv6's
+/// fetchstr and sys_pipe). The bridge gives a 64-bit RISC-V program a copy of the spec's default
+/// convention with integers extended by type, and takes the copy's name out of the text it returns.
+#[test]
+fn the_bridge_sign_extends_rv64_integer_results() {
+    let body = BRIDGE_SCRIPT.split("private void signExtendRv64Integers()").nth(1).and_then(|b| b.split("\n    }\n").next()).expect("the method");
+    for want in [
+        "getDefaultPointerSize() != 8",
+        "\"RISCV\"",
+        ".replace(\"extension=\\\"zero\\\"\", \"extension=\\\"inttype\\\"\")",
+        "addReplaceCompilerSpecExtension",
+        "setCallingConvention(RV64_CONVENTION)",
+    ] {
+        assert!(body.contains(want), "{want}");
+    }
+    assert!(BRIDGE_SCRIPT.lines().any(|l| l.trim() == "signExtendRv64Integers();"), "applied when a session opens");
+    assert!(BRIDGE_SCRIPT.contains("c = c.replace(\" \" + RV64_CONVENTION + \" \", \" \");"), "its name kept out of the pseudo-C");
+}

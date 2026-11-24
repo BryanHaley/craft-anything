@@ -125,6 +125,61 @@ public class CraftAnythingBridge extends GhidraScript {
         println("Craft Anything: moved " + moved + " RISC-V CSR names to their numbers");
     }
 
+    // The calling convention we add to a 64-bit RISC-V program.
+    private static final String RV64_CONVENTION = "craft_rv64";
+
+    // Ghidra 12.1's RISC-V compiler spec says integer arguments and results in a0-a7 are
+    // zero-extended to 64 bits; RV64's calling convention sign-extends a 32-bit int. So an `int`
+    // a function returns could never be negative to the decompiler, and every `if (r < 0)` after a
+    // call went as unreachable: xv6's fetchstr lost `blt a0, zero` after copyinstr, sys_pipe its
+    // cleanup when pipealloc fails. The program gets a copy of the spec's default convention with
+    // those registers extended by type (`inttype`: an int is sign-extended, an unsigned one zero-
+    // extended), and every function on the default convention moves to it, for this session.
+    private void signExtendRv64Integers() {
+        if (!currentProgram.getLanguage().getProcessor().toString().equalsIgnoreCase("RISCV")
+            || currentProgram.getDefaultPointerSize() != 8) {
+            return;
+        }
+        ghidra.program.model.lang.PrototypeModel standard = currentProgram.getCompilerSpec().getDefaultCallingConvention();
+        if (standard == null) {
+            return;
+        }
+        String spec;
+        try {
+            spec = new String(Files.readAllBytes(Paths.get(currentProgram.getCompilerSpec().getCompilerSpecDescription().getSource())), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            println("Craft Anything: couldn't read the RISC-V compiler spec: " + e.getMessage());
+            return;
+        }
+        int start = spec.indexOf("<prototype name=\"" + standard.getName() + "\"");
+        int end = start < 0 ? -1 : spec.indexOf("</prototype>", start);
+        if (end < 0) {
+            println("Craft Anything: no " + standard.getName() + " prototype in the RISC-V compiler spec");
+            return;
+        }
+        String proto = spec.substring(start, end + "</prototype>".length())
+            .replace("name=\"" + standard.getName() + "\"", "name=\"" + RV64_CONVENTION + "\"")
+            .replace("extension=\"zero\"", "extension=\"inttype\"");
+        int tx = currentProgram.startTransaction("Craft Anything: RV64 integer extension");
+        int moved = 0;
+        try {
+            new ghidra.program.database.SpecExtension(currentProgram).addReplaceCompilerSpecExtension(proto, monitor);
+            for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+                String now = f.getCallingConventionName();
+                if (standard.getName().equals(now) || Function.UNKNOWN_CALLING_CONVENTION_STRING.equals(now)
+                    || Function.DEFAULT_CALLING_CONVENTION_STRING.equals(now)) {
+                    f.setCallingConvention(RV64_CONVENTION);
+                    moved++;
+                }
+            }
+        } catch (Exception e) {
+            println("Craft Anything: couldn't sign-extend RV64 integer results: " + e.getMessage());
+        } finally {
+            currentProgram.endTransaction(tx, true);
+        }
+        println("Craft Anything: " + moved + " function(s) now sign-extend 32-bit integers in a0-a7");
+    }
+
     // The most device-memory blocks made for one program, and the size each is rounded to.
     private static final int MAX_DEVICE_BLOCKS = 64;
     private static final long DEVICE_PAGE = 0x1000;
@@ -207,6 +262,7 @@ public class CraftAnythingBridge extends GhidraScript {
 
         fixRiscvCsrNames();
         markDeviceMemoryVolatile();
+        signExtendRv64Integers();
         decompiler = new DecompInterface();
         decompiler.openProgram(currentProgram);
 
@@ -456,6 +512,9 @@ public class CraftAnythingBridge extends GhidraScript {
                 throw new IllegalStateException("the decompiler gave no result: " + safe(results == null ? null : results.getErrorMessage()));
             }
             String sig = results.getDecompiledFunction().getSignature();
+            // Our RV64 convention is the spec's own with one fix; its name says nothing to a reader.
+            c = c.replace(" " + RV64_CONVENTION + " ", " ");
+            sig = sig == null ? null : sig.replace(" " + RV64_CONVENTION + " ", " ");
             return "{\"name\":\"" + jsonEscape(f.getName()) + "\",\"address\":\"0x" + f.getEntryPoint().toString()
                 + "\",\"signature\":\"" + jsonEscape(sig == null ? "" : sig) + "\",\"pseudocode\":\"" + jsonEscape(c)
                 + "\",\"created\":" + made.contains(f.getEntryPoint()) + "}";
