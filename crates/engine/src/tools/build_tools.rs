@@ -251,8 +251,10 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let before_top = top_files(&ws.app_dir());
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", shown.chars().take(120).collect::<String>()));
+    // Python in isolated mode reads UTF-8 mode only from its command line.
+    let args = python_utf8_args(&program, &p.args).unwrap_or_else(|| p.args.clone());
     let mut run = utf8_output(Process::new(&program))
-        .args(&p.args)
+        .args(&args)
         .cwd(&cwd)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(60).clamp(1, 1800)))
         .stdout_cap(4 * 1024 * 1024)
@@ -1013,6 +1015,29 @@ pub fn utf8_output(p: Process) -> Process {
     p.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
 }
 
+/// `python -I` ignores every `PYTHON*` variable, [`utf8_output`]'s too (the System 6 builder ran
+/// it that way 26 times); `-X utf8` on its command line is read even then. `cmd` with `-X utf8`
+/// put before each Python's `-I`, or `None` when nothing needed it.
+pub fn python_utf8_command(cmd: &str) -> Option<String> {
+    static PY: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)(^|[\s"&|;(])((?:[^\s"&|;()]*[\\/])?(?:python[0-9.]*|py)(?:\.exe)?"?)(\s+)-I\b"#).ok());
+    let re = PY.as_ref()?;
+    if cmd.contains("-X utf8") || !re.is_match(cmd) {
+        return None;
+    }
+    Some(re.replace_all(cmd, "${1}${2}${3}-X utf8 -I").into_owned())
+}
+
+/// [`python_utf8_command`] for a program run with its arguments: `-X utf8` first when it's Python
+/// in isolated mode.
+pub fn python_utf8_args(program: &Path, args: &[String]) -> Option<Vec<String>> {
+    let stem = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    let python = stem == "py" || (stem.starts_with("python") && stem.trim_start_matches("python").chars().all(|c| c.is_ascii_digit() || c == '.'));
+    let isolated = args.iter().take_while(|a| a.starts_with('-')).any(|a| a == "-I");
+    let already = args.windows(2).any(|w| w[0] == "-X" && w[1] == "utf8");
+    (python && isolated && !already).then(|| ["-X".to_string(), "utf8".to_string()].into_iter().chain(args.iter().cloned()).collect())
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -1026,7 +1051,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let snapshot = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before running: {}", p.command.chars().take(160).collect::<String>()));
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = utf8_output(craft_anything_platform::process::shell(&p.command))
+    // Python in isolated mode reads UTF-8 mode only from its command line: said in the result.
+    let utf8_command = python_utf8_command(&p.command);
+    let out = utf8_output(craft_anything_platform::process::shell(utf8_command.as_deref().unwrap_or(&p.command)))
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
         .stdout_cap(4 * 1024 * 1024)
@@ -1058,6 +1085,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     });
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
+    }
+    if let Some(ran) = &utf8_command {
+        v["ran"] = json!(ran);
     }
     if let Ok(Some(s)) = snapshot {
         v["snapshot_before"] = json!(s.id);
@@ -1648,6 +1678,28 @@ mod tests {
         let other = call(&e, "build_command_run", json!({"command": "echo hi"})).unwrap();
         assert!(other.get("after_build").is_none(), "only after a build: {other}");
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// `python -I` ignores the UTF-8 variables, so it gets `-X utf8` on its command line; other
+    /// commands, other `-I`s and a Python already in UTF-8 mode are left as they are.
+    #[test]
+    fn isolated_python_gets_utf8_mode_on_its_command_line() {
+        use super::{python_utf8_args, python_utf8_command};
+        assert_eq!(python_utf8_command("python -I scratch\\x.py").as_deref(), Some("python -X utf8 -I scratch\\x.py"));
+        assert_eq!(
+            python_utf8_command("cd /d D:\\p && python3.13 -I a.py & \"C:\\Py\\python.exe\" -I b.py").as_deref(),
+            Some("cd /d D:\\p && python3.13 -X utf8 -I a.py & \"C:\\Py\\python.exe\" -X utf8 -I b.py")
+        );
+        assert_eq!(python_utf8_command("py -I x.py").as_deref(), Some("py -X utf8 -I x.py"));
+        for same in ["python x.py", "gcc -I include x.c", "python -X utf8 -I x.py", "mypython -I x"] {
+            assert_eq!(python_utf8_command(same), None, "{same}");
+        }
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(python_utf8_args(Path::new("python.exe"), &a(&["-I", "x.py"])), Some(a(&["-X", "utf8", "-I", "x.py"])));
+        assert_eq!(python_utf8_args(Path::new("/usr/bin/python3"), &a(&["-I", "x.py"])), Some(a(&["-X", "utf8", "-I", "x.py"])));
+        assert_eq!(python_utf8_args(Path::new("python"), &a(&["x.py", "-I"])), None, "an -I for the script");
+        assert_eq!(python_utf8_args(Path::new("clang"), &a(&["-I", "inc"])), None);
+        assert_eq!(python_utf8_args(Path::new("python"), &a(&["-X", "utf8", "-I", "x.py"])), None);
     }
 
     /// Commands and programs are told to write UTF-8 (Python's output to a pipe was cp1252 on Windows,

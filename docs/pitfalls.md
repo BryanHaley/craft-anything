@@ -312,6 +312,9 @@ Windows writes to a pipe in the ANSI code page, so a script printing ✓ died wi
 `UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start
 the builder's programs with `build_tools::utf8_output` (`PYTHONUTF8`, `PYTHONIOENCODING`), and read
 a builder's own notes of what went wrong for harness gaps it has learned to live with.
+That fix missed most of its runs: `python -I`, which it used 26 times, ignores every `PYTHON*`
+variable. Only `-X utf8` on the command line reaches it (`python_utf8_command`). Before relying on
+an environment variable, check what the builder's own command lines turn off.
 
 **A Windows path with forward slashes read as nothing.** rtl_433 decoded a recording in the shell
 but found no messages, and exited 0, when the test passed `C:/…/x.cu8`; it only reads Windows
