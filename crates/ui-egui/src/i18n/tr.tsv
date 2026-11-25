@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Örneğin: python scratch/check.py
 Check command	Denetim komutu
 Up to	En fazla
 Change the project's check	Projenin denetimini değiştir
-the operating system's own folder: the project is made there	işletim sisteminin kendi klasörü: proje orada oluşturulur
+the operating system's own folder: the project is made there, and its code goes in rebuild	işletim sisteminin kendi klasörü: proje orada oluşturulur, kodu da rebuild klasörüne gider
 Make the box taller	Kutuyu büyüt
 Make the box smaller	Kutuyu küçült
 Add a check of your own…	Kendi denetimini ekle…

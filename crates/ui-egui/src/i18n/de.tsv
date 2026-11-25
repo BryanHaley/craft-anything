@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Zum Beispiel: python scratch/check.py
 Check command	Prüfbefehl
 Up to	Bis zu
 Change the project's check	Die Prüfung des Projekts ändern
-the operating system's own folder: the project is made there	der eigene Ordner des Betriebssystems: dort wird das Projekt angelegt
+the operating system's own folder: the project is made there, and its code goes in rebuild	der eigene Ordner des Betriebssystems: dort wird das Projekt angelegt, und sein Code kommt in rebuild
 Make the box taller	Feld größer machen
 Make the box smaller	Feld kleiner machen
 Add a check of your own…	Eine eigene Prüfung hinzufügen…

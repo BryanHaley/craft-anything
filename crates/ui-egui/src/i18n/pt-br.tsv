@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Por exemplo: python scratch/check.py
 Check command	Comando de verificação
 Up to	Até
 Change the project's check	Mudar a verificação do projeto
-the operating system's own folder: the project is made there	a própria pasta do sistema operacional: o projeto é criado ali
+the operating system's own folder: the project is made there, and its code goes in rebuild	a própria pasta do sistema operacional: o projeto é criado ali, e o código dele fica em rebuild
 Make the box taller	Deixar a caixa mais alta
 Make the box smaller	Deixar a caixa mais baixa
 Add a check of your own…	Adicionar uma verificação sua…

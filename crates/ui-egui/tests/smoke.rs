@@ -3387,7 +3387,7 @@ fn an_os_folder_is_where_make_says_the_project_goes() {
         a
     });
     h.run_steps(3);
-    h.get_by_label("the operating system's own folder: the project is made there");
+    h.get_by_label("the operating system's own folder: the project is made there, and its code goes in rebuild");
     assert!(h.query_by_label("Pick another folder…").is_none() && h.query_by_label("Choose a folder…").is_none());
 }
 

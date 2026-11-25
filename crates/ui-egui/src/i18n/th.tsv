@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	ตัวอย่าง: python scratch/ch
 Check command	คำสั่งตรวจ
 Up to	สูงสุด
 Change the project's check	เปลี่ยนการตรวจของโปรเจกต์
-the operating system's own folder: the project is made there	โฟลเดอร์ของระบบปฏิบัติการเอง: โปรเจกต์จะถูกสร้างที่นั่น
+the operating system's own folder: the project is made there, and its code goes in rebuild	โฟลเดอร์ของระบบปฏิบัติการเอง: โปรเจกต์จะถูกสร้างที่นั่น และโค้ดของมันอยู่ใน rebuild
 Make the box taller	ขยายกล่องให้สูงขึ้น
 Make the box smaller	ย่อกล่องให้เตี้ยลง
 Add a check of your own…	เพิ่มการตรวจของคุณเอง…

@@ -1022,7 +1022,7 @@ For example: python scratch/check.py	例: python scratch/check.py
 Check command	チェックのコマンド
 Up to	最大
 Change the project's check	プロジェクトのチェックを変更
-the operating system's own folder: the project is made there	オペレーティングシステム自身のフォルダー: プロジェクトはそこに作られます
+the operating system's own folder: the project is made there, and its code goes in rebuild	オペレーティングシステム自身のフォルダー: プロジェクトはそこに作られ、コードは rebuild に入ります
 Make the box taller	入力欄を高くする
 Make the box smaller	入力欄を低くする
 Add a check of your own…	自分のチェックを追加…

@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Näiteks: python scratch/check.py
 Check command	Kontrollkäsk
 Up to	Kuni
 Change the project's check	Muuda projekti kontrolli
-the operating system's own folder: the project is made there	operatsioonisüsteemi enda kaust: projekt luuakse sinna
+the operating system's own folder: the project is made there, and its code goes in rebuild	operatsioonisüsteemi enda kaust: projekt luuakse sinna ja selle kood läheb kausta rebuild
 Make the box taller	Tee kast kõrgemaks
 Make the box smaller	Tee kast madalamaks
 Add a check of your own…	Lisa oma kontroll…

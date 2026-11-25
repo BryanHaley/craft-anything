@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Ví dụ: python scratch/check.py
 Check command	Lệnh kiểm tra
 Up to	Tối đa
 Change the project's check	Đổi kiểm tra của dự án
-the operating system's own folder: the project is made there	thư mục riêng của hệ điều hành: dự án được tạo ở đó
+the operating system's own folder: the project is made there, and its code goes in rebuild	thư mục riêng của hệ điều hành: dự án được tạo ở đó, và mã của nó nằm trong rebuild
 Make the box taller	Làm ô cao hơn
 Make the box smaller	Làm ô thấp hơn
 Add a check of your own…	Thêm kiểm tra của riêng bạn…

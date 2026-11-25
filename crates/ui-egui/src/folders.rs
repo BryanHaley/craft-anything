@@ -25,7 +25,11 @@ pub fn make_line(app: &mut CraftApp, ui: &mut Ui) {
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_space(22.0);
-            ui.label(RichText::new(tr("the operating system's own folder: the project is made there")).size(theme::SMALL).color(t.text_dim));
+            ui.label(
+                RichText::new(tr("the operating system's own folder: the project is made there, and its code goes in rebuild"))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+            );
         });
         return;
     }

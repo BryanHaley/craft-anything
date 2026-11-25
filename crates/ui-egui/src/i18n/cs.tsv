@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Například: python scratch/check.py
 Check command	Kontrolní příkaz
 Up to	Nejvýš
 Change the project's check	Změnit kontrolu projektu
-the operating system's own folder: the project is made there	vlastní složka operačního systému: projekt se vytvoří tam
+the operating system's own folder: the project is made there, and its code goes in rebuild	vlastní složka operačního systému: projekt se vytvoří tam a jeho kód patří do rebuild
 Make the box taller	Zvětšit pole
 Make the box smaller	Zmenšit pole
 Add a check of your own…	Přidat vlastní kontrolu…

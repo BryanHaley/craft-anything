@@ -1549,7 +1549,7 @@ For example: python scratch/check.py	Por ejemplo: python scratch/check.py
 Check command	Orden de comprobación
 Up to	Hasta
 Change the project's check	Cambiar la comprobación del proyecto
-the operating system's own folder: the project is made there	la carpeta propia del sistema operativo: el proyecto se crea allí
+the operating system's own folder: the project is made there, and its code goes in rebuild	la carpeta propia del sistema operativo: el proyecto se crea allí, y su código va en rebuild
 Make the box taller	Hacer el cuadro más alto
 Make the box smaller	Hacer el cuadro más bajo
 Add a check of your own…	Añadir una comprobación propia…
