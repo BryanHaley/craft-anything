@@ -15,7 +15,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "native_bytes_find",
         "Search for bytes",
-        "Find every place a byte signature or a piece of text occurs in a file (an absolute path, or the active target). `pattern` is hex byte pairs with `??` for any byte (spaces optional, e.g. `48 8B ?? 24`); `text` is searched as UTF-8 and/or UTF-16LE. Matches are ordered by file offset and paged (offset/limit); for ELF, PE and Mach-O programs each match also carries its virtual address and containing section when the bytes are mapped. Overlapping matches are all reported. Counting stops at 100000 matches.",
+        "Find every place a byte signature or a piece of text occurs in a file (an absolute path, or the active target). `pattern` is hex byte pairs with `??` for any byte and `?` for any half byte (spaces optional, e.g. `48 8B ?? 24`, or `2?7C` for a 68k `movea.l #` to any register); `text` is searched as UTF-8 and/or UTF-16LE. Matches are ordered by file offset and paged (offset/limit); for ELF, PE and Mach-O programs each match also carries its virtual address and containing section when the bytes are mapped. Overlapping matches are all reported. Counting stops at 100000 matches.",
         "Find where a byte pattern or a word appears inside a file.",
         Toolset::Native,
         Effects::EVIDENCE,
@@ -55,7 +55,7 @@ pub struct SearchBytesParams {
     /// Open document (id or name) to search instead of the active one; ignored with path.
     #[serde(default)]
     pub document: Option<String>,
-    /// Hex byte pairs with `??` wildcards, e.g. "48 8B ?? 24 ?? 00".
+    /// Hex byte pairs with `??` wildcards (`?` for a half byte), e.g. "48 8B ?? 24 ?? 00" or "2?7C".
     #[serde(default)]
     pub pattern: Option<String>,
     /// Text to find (exact, case-sensitive).
@@ -72,30 +72,32 @@ pub struct SearchBytesParams {
     pub limit: usize,
 }
 
-/// One byte of a signature: `None` matches anything.
-type Pat = Vec<Option<u8>>;
+/// One byte of a signature: the bits it must have, and which bits are checked (`0` matches anything).
+type Pat = Vec<(u8, u8)>;
 
-/// Parse hex byte pairs and `??` wildcards (whitespace ignored).
+/// Parse hex byte pairs with `?` wildcards, a whole byte (`??`) or half of one (`4?`, `?F`): an
+/// opcode with a register in its low bits is written that way (whitespace ignored). The System 6
+/// builder searched the ROM for `2?7C` and was refused.
 fn parse_pattern(s: &str) -> Result<Pat, ToolError> {
     let compact: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
-    let bad = || ToolError::invalid(format!("pattern {s:?} is not hex byte pairs with ?? wildcards")).with_remediation("Write it like \"48 8B ?? 24\".");
+    let bad = || {
+        ToolError::invalid(format!("pattern {s:?} is not hex byte pairs with ? wildcards"))
+            .with_remediation("Write it like \"48 8B ?? 24\", or \"2?7C\" for any digit in one place.")
+    };
     if compact.is_empty() || !compact.len().is_multiple_of(2) {
         return Err(bad());
     }
+    let nibble = |c: char| if c == '?' { Some((0u8, 0u8)) } else { c.to_digit(16).map(|d| (d as u8, 0xf)) };
     let mut out = Vec::with_capacity(compact.len() / 2);
     for pair in compact.chunks(2) {
         let (a, b) = match pair {
             [a, b] => (*a, *b),
             _ => return Err(bad()),
         };
-        if a == '?' && b == '?' {
-            out.push(None);
-        } else {
-            let (Some(h), Some(l)) = (a.to_digit(16), b.to_digit(16)) else { return Err(bad()) };
-            out.push(Some((h * 16 + l) as u8));
-        }
+        let (Some((hv, hm)), Some((lv, lm))) = (nibble(a), nibble(b)) else { return Err(bad()) };
+        out.push((hv << 4 | lv, hm << 4 | lm));
     }
-    if out.iter().all(Option::is_none) {
+    if out.iter().all(|(_, m)| *m == 0) {
         return Err(ToolError::invalid("the pattern needs at least one concrete byte, not only ?? wildcards"));
     }
     if out.len() > MAX_PATTERN {
@@ -104,11 +106,28 @@ fn parse_pattern(s: &str) -> Result<Pat, ToolError> {
     Ok(out)
 }
 
+/// Whether `window` matches `pat` byte for byte.
+fn matches(window: &[u8], pat: &Pat) -> bool {
+    window.len() == pat.len() && window.iter().zip(pat).all(|(b, (v, m))| b & m == *v)
+}
+
 /// Start offsets of every (overlapping) match of `pat` in `data`, up to `cap`. `None` when the
-/// cap stopped the scan. Anchors on the first concrete byte so the inner loop is a byte search.
+/// cap stopped the scan. Anchors on the first whole concrete byte so the inner loop is a byte
+/// search; a pattern with none (only half bytes) is tried at every offset.
 fn find_all(data: &[u8], pat: &Pat, cap: usize, cancelled: &dyn Fn() -> bool) -> (Vec<usize>, bool) {
     let mut hits = Vec::new();
-    let Some((anchor, Some(first))) = pat.iter().enumerate().find(|(_, b)| b.is_some()).map(|(i, b)| (i, *b)) else {
+    let Some((anchor, first)) = pat.iter().position(|(_, m)| *m == 0xff).and_then(|i| pat.get(i).map(|(v, _)| (i, *v))) else {
+        for start in 0..data.len().saturating_sub(pat.len().saturating_sub(1)) {
+            if start % (8 << 20) == 0 && cancelled() {
+                return (hits, true);
+            }
+            if data.get(start..start + pat.len()).is_some_and(|w| matches(w, pat)) {
+                if hits.len() >= cap {
+                    return (hits, true);
+                }
+                hits.push(start);
+            }
+        }
         return (hits, false);
     };
     let mut i = anchor;
@@ -123,7 +142,7 @@ fn find_all(data: &[u8], pat: &Pat, cap: usize, cancelled: &dyn Fn() -> bool) ->
         }
         let at = i + p;
         let start = at - anchor;
-        let ok = data.get(start..start + pat.len()).is_some_and(|w| w.iter().zip(pat).all(|(b, m)| m.is_none_or(|m| m == *b)));
+        let ok = data.get(start..start + pat.len()).is_some_and(|w| matches(w, pat));
         if ok {
             if hits.len() >= cap {
                 return (hits, true);
@@ -160,10 +179,10 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             return Err(ToolError::invalid(format!("text is {} bytes; the limit is {MAX_PATTERN}", t.len())));
         }
         if p.encoding != TextEncoding::Utf16le {
-            needles.push(("utf8", t.bytes().map(Some).collect()));
+            needles.push(("utf8", t.bytes().map(|b| (b, 0xff)).collect()));
         }
         if p.encoding != TextEncoding::Utf8 {
-            needles.push(("utf16le", t.encode_utf16().flat_map(u16::to_le_bytes).map(Some).collect()));
+            needles.push(("utf16le", t.encode_utf16().flat_map(u16::to_le_bytes).map(|b| (b, 0xff)).collect()));
         }
     }
     if needles.is_empty() {
@@ -269,7 +288,10 @@ mod tests {
 
     #[test]
     fn pattern_parsing() {
-        assert_eq!(parse_pattern("48 8b ?? 24").unwrap(), vec![Some(0x48), Some(0x8b), None, Some(0x24)]);
+        assert_eq!(parse_pattern("48 8b ?? 24").unwrap(), vec![(0x48, 0xff), (0x8b, 0xff), (0, 0), (0x24, 0xff)]);
+        // Half bytes, as the System 6 builder wrote them for 68k opcodes.
+        assert_eq!(parse_pattern("2?7C ?F").unwrap(), vec![(0x20, 0xf0), (0x7c, 0xff), (0x0f, 0x0f)]);
+        assert!(parse_pattern("?? ?").is_err());
         assert_eq!(parse_pattern("488B??").unwrap().len(), 3);
         assert!(parse_pattern("?? ??").is_err());
         assert!(parse_pattern("4").is_err());
@@ -291,6 +313,12 @@ mod tests {
         // A pattern longer than the data, or hanging off the end, never matches.
         let (h, _) = find_all(b"\xaa", &parse_pattern("aa bb").unwrap(), 10, &|| false);
         assert!(h.is_empty());
+        // `movea.l #$e00,a0` and `,a1` (207C, 227C), not `move.l #` (203C): with and without a whole byte.
+        let code = b"\x20\x7c\x00\x00\x0e\x00\x22\x7c\x00\x00\x0e\x00\x20\x3c\x00\x00\x0e\x00";
+        let (h, _) = find_all(code, &parse_pattern("2?7C 0000 0E00").unwrap(), 10, &|| false);
+        assert_eq!(h, vec![0, 6]);
+        let (h, _) = find_all(code, &parse_pattern("2? ?C").unwrap(), 10, &|| false);
+        assert_eq!(h, vec![0, 6, 12]);
     }
 
     #[test]
