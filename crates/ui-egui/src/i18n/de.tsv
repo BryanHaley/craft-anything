@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Sekunden, die auf eine Antwort gewartet wird
 Most steps for a message	Höchstens so viele Schritte pro Nachricht
 Leave a number at 0 for the usual value.	Lass eine Zahl auf 0 für den üblichen Wert.
 Change an AI's options for long builds	Optionen einer KI für lange Builds ändern
+Project check	Projektprüfung
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Ein Befehl, den jeder Build bestehen muss, ausgeführt im Ordner des Projekts. Er besteht, wenn er mit 0 endet.
+For example: python scratch/check.py	Zum Beispiel: python scratch/check.py
+Check command	Prüfbefehl
+Up to	Bis zu
+Change the project's check	Die Prüfung des Projekts ändern
+the operating system's own folder: the project is made there	der eigene Ordner des Betriebssystems: dort wird das Projekt angelegt

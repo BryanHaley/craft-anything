@@ -873,11 +873,23 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>) -> bool {
         if tok.contains("..") || tok.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:") {
             return true;
         }
-        // Git Bash writes C:\x as /c/x.
-        let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
+        // Git Bash writes C:\x as /c/x, and WSL as /mnt/c/x.
+        let tok = drive_path(tok).unwrap_or_else(|| tok.to_string());
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
         absolute && (!roots.iter().any(|r| inside(r, Path::new(&tok))) || kept.iter().any(|k| inside(k, Path::new(&tok))))
     })
+}
+
+/// A Windows drive path the way Git Bash (`/d/x`) or WSL (`/mnt/d/x`) writes it, as `d:/x`. Only
+/// on Windows, where those are the drives (elsewhere `/d/x` is a folder of its own), except Git
+/// Bash's `/c/`, which was always read so.
+fn drive_path(tok: &str) -> Option<String> {
+    let rest = tok.strip_prefix("/mnt/").filter(|_| cfg!(windows)).or_else(|| tok.strip_prefix('/'))?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?.to_ascii_lowercase();
+    let after = chars.as_str();
+    let drive = after.is_empty() || after.starts_with('/');
+    (drive && (cfg!(windows) || letter == 'c')).then(|| format!("{letter}:/{}", after.trim_start_matches('/')))
 }
 
 /// A command's arguments the way a shell reads them: quoted text (`"a b"`, `'a b'`) and an escaped
@@ -1038,6 +1050,7 @@ mod tests {
 
     #[test]
     fn auto_mode_writes_only_an_os_projects_own_folders() {
+        // (the WSL and Git Bash spellings of these folders are tested below, on Windows)
         let dir = tempfile::tempdir().unwrap();
         let w = Workspace::create_os(dir.path(), "os", "Rebuild this OS", None).unwrap();
         let write = |rel: &str| decide(Some(&w), "Write", &json!({"file_path": dir.path().join(rel).display().to_string()}));
@@ -1051,6 +1064,23 @@ mod tests {
         assert!(deletes_outside(&format!("rm -rf {tools}/x"), Some(&w)), "never deleted from");
         let bin = dir.path().join("bin").display().to_string().replace('\\', "/");
         assert!(!deletes_outside(&format!("rm -rf {bin}/x"), Some(&w)));
+    }
+
+    /// On Windows a build in WSL or Git Bash writes the project's drive as /mnt/d/ or /d/: a
+    /// delete there is inside the project (or in its read-only folders) just as D:/ would be.
+    #[cfg(windows)]
+    #[test]
+    fn wsl_and_git_bash_drive_paths_are_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Workspace::create_os(dir.path(), "os", "Rebuild this OS", None).unwrap();
+        let root = dir.path().display().to_string().replace('\\', "/");
+        let (letter, rest) = (root[..1].to_lowercase(), &root[3..]);
+        assert!(!deletes_outside(&format!("rm -rf /mnt/{letter}/{rest}/rebuild/target"), Some(&w)), "the rebuild");
+        assert!(!deletes_outside(&format!("rm -rf /{letter}/{rest}/bin/old.rom"), Some(&w)), "Git Bash's spelling");
+        assert!(deletes_outside(&format!("rm -rf /mnt/{letter}/{rest}/tools/x"), Some(&w)), "the toolchain is never deleted from");
+        assert!(deletes_outside("rm -rf /mnt/z/elsewhere", Some(&w)));
+        assert!(deletes_outside("rm -rf /mnt/z", Some(&w)), "a whole drive");
+        assert_eq!(drive_path("/tmp/x"), None, "a folder, not a drive");
     }
 
     #[test]

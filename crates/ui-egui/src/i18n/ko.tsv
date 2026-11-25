@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	응답을 기다리는 초
 Most steps for a message	메시지당 최대 단계 수
 Leave a number at 0 for the usual value.	평소 값을 쓰려면 숫자를 0으로 두세요.
 Change an AI's options for long builds	긴 빌드를 위한 AI 옵션 변경
+Project check	프로젝트 검사
+A command every build must pass, run in the project's folder. It passes when it exits 0.	모든 빌드가 통과해야 하는 명령으로, 프로젝트 폴더에서 실행됩니다. 0으로 끝나면 통과입니다.
+For example: python scratch/check.py	예: python scratch/check.py
+Check command	검사 명령
+Up to	최대
+Change the project's check	프로젝트 검사 변경
+the operating system's own folder: the project is made there	운영 체제 자체의 폴더: 프로젝트가 그곳에 만들어집니다

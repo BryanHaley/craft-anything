@@ -247,6 +247,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             decompiled: false,
             built_with_model: None,
             always_tools: Vec::new(),
+            check: None,
         },
     }
 }

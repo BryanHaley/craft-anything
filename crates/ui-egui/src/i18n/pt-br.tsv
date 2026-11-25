@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Segundos de espera por uma resposta
 Most steps for a message	Máximo de passos por mensagem
 Leave a number at 0 for the usual value.	Deixe um número em 0 para o valor de sempre.
 Change an AI's options for long builds	Mudar as opções de uma IA para builds longos
+Project check	Verificação do projeto
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Um comando que todo build precisa passar, rodado na pasta do projeto. Passa quando termina com 0.
+For example: python scratch/check.py	Por exemplo: python scratch/check.py
+Check command	Comando de verificação
+Up to	Até
+Change the project's check	Mudar a verificação do projeto
+the operating system's own folder: the project is made there	a própria pasta do sistema operacional: o projeto é criado ali

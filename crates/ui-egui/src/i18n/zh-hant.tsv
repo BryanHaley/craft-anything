@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	等待回覆的秒數
 Most steps for a message	每則訊息的最多步驟
 Leave a number at 0 for the usual value.	數字保持為 0 即使用預設值。
 Change an AI's options for long builds	變更 AI 的長時間建置選項
+Project check	專案檢查
+A command every build must pass, run in the project's folder. It passes when it exits 0.	每次建置都必須通過的指令，在專案資料夾中執行。以 0 結束即為通過。
+For example: python scratch/check.py	例如：python scratch/check.py
+Check command	檢查指令
+Up to	最多
+Change the project's check	變更專案的檢查
+the operating system's own folder: the project is made there	作業系統自己的資料夾：專案就建在那裡

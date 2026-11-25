@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Sekundy čekání na odpověď
 Most steps for a message	Nejvíc kroků na zprávu
 Leave a number at 0 for the usual value.	Nech číslo na 0 pro obvyklou hodnotu.
 Change an AI's options for long builds	Změnit volby AI pro dlouhá sestavení
+Project check	Kontrola projektu
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Příkaz, kterým musí projít každé sestavení, spuštěný ve složce projektu. Projde, když skončí s 0.
+For example: python scratch/check.py	Například: python scratch/check.py
+Check command	Kontrolní příkaz
+Up to	Nejvýš
+Change the project's check	Změnit kontrolu projektu
+the operating system's own folder: the project is made there	vlastní složka operačního systému: projekt se vytvoří tam

@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// The builder's own boot of its kernel (`rebuild_kernel_boot`).
 pub const KERNEL_BOOT_TOOL: &str = "rebuild_kernel_boot";
 pub const KERNEL_STACK: &str = "Rust (bare-metal kernel)";
+/// Any other operating system's stack: Rust with no standard library, for whatever machine the
+/// original runs on (a 68k Mac's ROM and System, say), with nothing RISC-V or QEMU about it.
+pub const BARE_METAL_STACK: &str = "Rust (bare-metal)";
 /// The kernel crate's folder in app/.
 pub const KERNEL_DIR: &str = "kernel";
 /// The host program's folder in app/ (High accuracy mode's tests).
@@ -484,6 +487,23 @@ pub fn compare_sessions(original: &Transcript, rebuild: &Transcript) -> Vec<(Str
 /// What a first brief says about an OS rebuild.
 pub const OS_BRIEF: &str = "The original is an operating system kernel. Craft Anything boots it in QEMU (RISC-V's virt machine: -machine virt -bios none -m 128M -smp 3, the kernel with -kernel, its disk image as a virtio block device) and types shell commands into its console; your kernel is booted the same way, with a copy of the original's own disk image (Craft Anything keeps its own copy in capture/os/; when your scripts boot either kernel, boot a fresh copy of that, never the original's own image, as QEMU writes to the disk it boots), and must print the same for every command (the commands are in capture/os/commands.txt when it exists, else the shell's usual ones: ls, echo, cat, wc, grep, mkdir, rm, forktest). Rebuild the kernel only: the disk image and its programs stay the original's, so your kernel runs them unchanged: the same system calls and numbers, the same on-disk format, the same console behaviour. Lay the rebuild out as two cargo projects: app/kernel/ (the kernel: no_std, built with `cargo build --release` inside app/kernel for riscv64gc-unknown-none-elf, set in app/kernel/.cargo/config.toml with a linker script at 0x80000000) and app/host/ (an ordinary program on this computer for High accuracy mode's --interfaces and --routine-tests, including the kernel's pure modules with #[path]). The original's folder (original/) has notes on its architecture; its symbols name the functions, and native_function_pseudocode reads each with Ghidra (the built-in decoder doesn't read RISC-V). Read the original's assembly (its entry, trap vectors, trampoline and context switch) instruction by instruction with native_function_disassemble, which has Ghidra decode it, and reproduce it exactly; never write it from memory, as one register restored or a stack size misread breaks the kernel only now and then. QEMU isn't on your PATH: once the kernel builds, boot it yourself with rebuild_kernel_boot, which boots it as the check does, types the same commands and compares each with the original, and boot it again after each change to the boot, traps, processes, the file system or the console, rather than waiting for the check. Before you finish, boot it with thorough: true: it boots twice and runs the original disk's own test programs on both kernels, which reach the error paths the typed commands don't (a full table, a failed allocation, a truncated file).";
 
+/// An operating system that isn't a RISC-V kernel (a 68k Mac's ROM and System, say): nothing here
+/// boots it, so the person's own check (`Manifest::check`) is what says it works.
+pub const GENERIC_OS_BRIEF: &str = "The original is an operating system. Before you plan, read how it starts, what it provides and how its programs call it, from its own files and the project's notes. Rebuild it for the machine it runs on, with the toolchain the project provides when it has one (read the toolchain's own notes first, and build the way they say). Craft Anything doesn't boot this kind of system itself: the person's own check, when they've set one, says whether your build works, so make it pass and keep it passing, and run its command yourself with build_command_run before you ask for a check. Boot the original and your rebuild the same way, each from a fresh copy of any disk image it boots from (an emulator writes to the disk it boots), and when they behave differently, read what the original does in the emulator (breakpoints, memory and register dumps) rather than guessing.";
+
+/// Whether the project's original is a RISC-V kernel, the one kind of system Craft Anything boots
+/// and compares itself (QEMU's virt machine).
+fn boots_riscv(target: &TargetRef) -> bool {
+    original_boot(target).is_some()
+}
+
+/// The original is an OS project's source/ ([`craft_anything_engine::workspace::Layout::Os`]).
+fn in_os_project(target: &TargetRef) -> bool {
+    let TargetRef::Local { path } = target else { return false };
+    path.file_name().is_some_and(|n| n == craft_anything_engine::workspace::OS_SOURCE)
+        && path.parent().is_some_and(craft_anything_engine::workspace::is_os_layout)
+}
+
 impl TargetKind for OsKind {
     fn id(&self) -> &'static str {
         Self::ID
@@ -498,14 +518,14 @@ impl TargetKind for OsKind {
         if stacks::get(cx.stack).is_some_and(|s| s.kernel) {
             return Some(300);
         }
-        if original_boot(cx.target).is_some() {
+        if original_boot(cx.target).is_some() || in_os_project(cx.target) {
             return Some(150);
         }
         cx.says(&["operating system", " kernel ", "firmware", "bootloader", " os "]).then_some(120)
     }
 
-    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
-        KERNEL_STACK
+    fn default_stack(&self, cx: &DetectCx) -> &'static str {
+        if boots_riscv(cx.target) { KERNEL_STACK } else { BARE_METAL_STACK }
     }
 
     /// The xv6 builder wasn't offered the boot tool in its pick of 30, and debugged a boot that
@@ -519,18 +539,23 @@ impl TargetKind for OsKind {
     }
 
     fn goal(&self) -> &'static str {
-        "an operating system kernel that boots in QEMU and behaves like the original"
+        "an operating system that boots and behaves like the original"
     }
 
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
-        let mut s = vec![OS_BRIEF.to_string()];
+        let riscv = boots_riscv(&cx.ws.manifest.target);
+        let mut s = vec![if riscv { OS_BRIEF } else { GENERIC_OS_BRIEF }.to_string()];
         if cx.deep {
             s.push(super::super::brief::decompile_note(false, cx.ghidra).trim_start().to_string());
         }
         s
     }
 
-    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+    fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+        // Any other system is booted by the person's own check, which every project runs.
+        if !boots_riscv(&ws.manifest.target) {
+            return vec![Box::new(super::accuracy::AccuracyCheck), Box::new(super::audit::AccuracyAuditCheck), Box::new(super::lint::LintCheck)];
+        }
         vec![
             Box::new(KernelBuildCheck),
             Box::new(BootCheck),

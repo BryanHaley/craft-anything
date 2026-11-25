@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	วินาทีที่รอคำตอบ
 Most steps for a message	จำนวนขั้นตอนสูงสุดต่อข้อความ
 Leave a number at 0 for the usual value.	ปล่อยตัวเลขไว้ที่ 0 เพื่อใช้ค่าปกติ
 Change an AI's options for long builds	เปลี่ยนตัวเลือกของ AI สำหรับการสร้างที่ใช้เวลานาน
+Project check	การตรวจของโปรเจกต์
+A command every build must pass, run in the project's folder. It passes when it exits 0.	คำสั่งที่การสร้างทุกครั้งต้องผ่าน รันในโฟลเดอร์ของโปรเจกต์ ผ่านเมื่อจบด้วย 0
+For example: python scratch/check.py	ตัวอย่าง: python scratch/check.py
+Check command	คำสั่งตรวจ
+Up to	สูงสุด
+Change the project's check	เปลี่ยนการตรวจของโปรเจกต์
+the operating system's own folder: the project is made there	โฟลเดอร์ของระบบปฏิบัติการเอง: โปรเจกต์จะถูกสร้างที่นั่น

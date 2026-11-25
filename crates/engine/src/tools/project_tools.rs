@@ -186,6 +186,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_tools_always,
         },
         ToolSpec {
+            id: "project_check_set",
+            title: "Project check",
+            summary: "The person's own check for a project: a command line run in the project's folder in every check round (and when the builder checks its own work), which passes when it exits 0 and whose output the builder is shown. Set `command` (and `minutes`, how long it may run, 60 unless set), clear it with `clear`, or read it with neither. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            beginner: "Sets a test of your own that every build must pass.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<CheckParams>,
+            run: project_check_set,
+        },
+        ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
@@ -293,6 +304,55 @@ fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 
 /// The most tools a project may always offer.
 pub const MAX_ALWAYS_TOOLS: usize = 40;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The command line to run (in the project's folder, with the system's shell).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// How long it may run, in minutes (1 to 1440).
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    /// Remove the project's check.
+    #[serde(default)]
+    pub clear: bool,
+}
+
+fn project_check_set(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: CheckParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    let shown = |ws: &Workspace| json!({"check": ws.manifest.check});
+    if p.clear {
+        ws.set_person(|m| m.check = None)?;
+        return Ok(ToolOutput::Value(shown(&ws)));
+    }
+    if p.command.is_none() && p.minutes.is_none() {
+        return Ok(ToolOutput::Value(shown(&ws)));
+    }
+    if let Some(m) = p.minutes
+        && !(1..=1440).contains(&m)
+    {
+        return Err(ToolError::invalid(format!("minutes is {m}: a check may run from 1 to 1440 minutes.")));
+    }
+    let command = match p.command.as_deref().map(str::trim) {
+        Some("") => return Err(ToolError::invalid("The check's command is empty.").with_remediation("Give a command line, or pass clear to remove the check.")),
+        Some(c) => c.to_string(),
+        None => match &ws.manifest.check {
+            Some(c) => c.command.clone(),
+            None => return Err(ToolError::invalid("This project has no check yet.").with_remediation("Give its command line too.")),
+        },
+    };
+    // A line break would end the command early in cmd and run the rest as another command.
+    if command.contains(['\n', '\r']) {
+        return Err(ToolError::invalid("The check's command is one line.").with_remediation("Put several steps in a script and run that."));
+    }
+    let minutes = p.minutes.or(ws.manifest.check.as_ref().map(|c| c.minutes)).unwrap_or(crate::workspace::CHECK_MINUTES);
+    ws.set_person(|m| m.check = Some(crate::workspace::ProjectCheck { command, minutes }))?;
+    Ok(ToolOutput::Value(shown(&ws)))
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -763,6 +823,38 @@ mod tests {
     use crate::inbox::RequestKind;
     use crate::workspace::TargetRef;
     use crate::{CallOptions, Caller, Engine};
+
+    /// The person's own check: set, read, changed in part and cleared; refused when it's empty,
+    /// on more than one line or given an impossible limit; and kept when a run saves the project
+    /// from an older copy, as it's theirs. It's in the Projects toolset, which builders aren't
+    /// offered, and it works in Clean room, where the test session starts.
+    #[test]
+    fn the_persons_own_check_is_set_read_and_cleared() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "p", "r", TargetRef::None).unwrap();
+        let mut s = crate::testing::session();
+        s.deep_for_run = Some(false);
+        let e = Engine::new(s);
+        assert!(e.session().clean_room());
+        let call = |p: Value| e.call("project_check_set", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+        let root = ws.root.display().to_string();
+        assert_eq!(call(json!({"project": root})).unwrap()["check"], Value::Null);
+        let r = call(json!({"project": root, "command": " python scratch/check.py ", "minutes": 90})).unwrap();
+        assert_eq!(r["check"], json!({"command": "python scratch/check.py", "minutes": 90}));
+        // A run holding a copy from before it was set doesn't undo it.
+        let mut older = ws.clone();
+        older.manifest.check = None;
+        older.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.check.map(|c| c.minutes), Some(90));
+        assert_eq!(call(json!({"project": root, "minutes": 30})).unwrap()["check"], json!({"command": "python scratch/check.py", "minutes": 30}));
+        assert!(call(json!({"project": root, "minutes": 0})).is_err());
+        assert!(call(json!({"project": root, "command": "build.bat\npython check.py"})).is_err(), "one line");
+        assert!(call(json!({"project": root, "command": "   "})).is_err());
+        assert_eq!(call(json!({"project": root, "clear": true})).unwrap()["check"], Value::Null);
+        assert!(call(json!({"project": root, "minutes": 5})).is_err(), "a limit alone needs a command");
+        let spec = crate::tools::all().into_iter().find(|s| s.id == "project_check_set").unwrap();
+        assert_eq!(spec.toolset, Toolset::Projects);
+    }
 
     /// #210: "enough now". A paused build becomes Ready, says so in its conversation, and keeps
     /// everything it had.

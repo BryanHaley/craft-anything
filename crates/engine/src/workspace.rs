@@ -94,10 +94,11 @@ fn copy_tree(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool, depth: usize)
 }
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 5;
+pub const MANIFEST_VERSION: u32 = 6;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
-const MANIFEST_STEPS: &[versioned::Step<Value>] = &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5];
+const MANIFEST_STEPS: &[versioned::Step<Value>] =
+    &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5, manifest_v5_to_v6];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -134,6 +135,11 @@ fn manifest_v3_to_v4(doc: &mut Value) -> Result<(), String> {
 /// Version 5 adds how the folders are laid out (`layout`), the usual one by default. The number is
 /// new so an older build, which would look for an OS project's rebuild in app/, opens it read-only.
 fn manifest_v4_to_v5(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 6 adds the person's own check (`check`), absent until they set one.
+fn manifest_v5_to_v6(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
@@ -507,6 +513,30 @@ pub struct Manifest {
     /// local model that takes only some): the person's, like the budget. Ids as the tools have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_tools: Vec<String>,
+    /// The person's own check ([`ProjectCheck`]): a command every check round runs, which passes
+    /// when it exits 0. The person's, like the budget: a build never changes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<ProjectCheck>,
+}
+
+/// A check the person sets for their project: a command line, run in the project's folder each
+/// check round (and when the builder checks its own work), that passes when it exits 0. Its output
+/// is what the builder is shown. For what Craft Anything can't judge itself, such as a test program
+/// booted in an emulator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectCheck {
+    /// The command line, as the system's shell runs it (cmd on Windows, sh elsewhere).
+    pub command: String,
+    /// The longest it may run, in minutes; it's stopped and fails after that.
+    #[serde(default = "default_check_minutes")]
+    pub minutes: u32,
+}
+
+/// How long a project's own check may run unless the person says otherwise.
+pub const CHECK_MINUTES: u32 = 60;
+
+fn default_check_minutes() -> u32 {
+    CHECK_MINUTES
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -551,6 +581,7 @@ impl Manifest {
             decompiled: false,
             built_with_model: None,
             always_tools: Vec::new(),
+            check: None,
         }
     }
 
@@ -576,6 +607,7 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.always_tools.clone_from(&other.always_tools);
+        self.check.clone_from(&other.check);
     }
 }
 

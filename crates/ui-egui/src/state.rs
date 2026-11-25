@@ -81,6 +81,10 @@ pub struct MakeDraft {
     /// out in rebuild/, bin/, scratch/, source/, supporting/ and tools/.
     #[serde(default)]
     pub os: bool,
+    /// The operating system's folder is the project itself (it's laid out for one, or empty), as
+    /// `project::create_workspace` decides; read once when it's picked, never while drawing.
+    #[serde(default)]
+    pub os_here: bool,
 }
 
 impl Default for MakeDraft {
@@ -105,6 +109,7 @@ impl Default for MakeDraft {
             ai: None,
             game: false,
             os: false,
+            os_here: false,
         }
     }
 }
@@ -445,6 +450,10 @@ pub struct UiState {
     /// A tool id being typed for the open project's always-offered tools.
     #[serde(default)]
     pub always_tool_draft: String,
+    /// The open project's own check being edited: its command, its minutes, and the project
+    /// they're for (a different project starts again from what it has saved).
+    #[serde(default)]
+    pub check_draft: Option<(std::path::PathBuf, String, u32)>,
     /// The open project's activity.
     pub feed: Vec<FeedItem>,
     /// The follow-up box on the project screen.
@@ -574,6 +583,7 @@ impl Default for UiState {
             toasts: Vec::new(),
             make: MakeDraft::default(),
             always_tool_draft: String::new(),
+            check_draft: None,
             feed: Vec::new(),
             project_input: String::new(),
             project_attachments: Vec::new(),

@@ -5242,3 +5242,48 @@ fn an_os_picked_in_the_app_gets_its_folders_whatever_the_words() {
     let plain = project::create_workspace(&projects, "a", request, target, project::Place::Projects, false).unwrap();
     assert_eq!(plain.manifest.layout, Layout::App);
 }
+
+/// The person's own check runs first in every round, from the project's folder: it passes on
+/// exit 0, and a failure shows the builder its status and what it printed. A project without one
+/// runs no such check.
+#[test]
+fn the_persons_own_check_runs_first_and_decides() {
+    use craft_anything_engine::workspace::ProjectCheck;
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(&d.path().join("p"), "Site", "Clone it", TargetRef::Website { url: "https://example.com".into() }).unwrap();
+    let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
+    assert!(r.iter().all(|c| c.check != kinds::project_check::ProjectCommandCheck::ID), "none set");
+    std::fs::write(ws.root.join("marker.txt"), "here").unwrap();
+    // Run in the project's folder: the marker is found there.
+    let seen = if cfg!(windows) { "type marker.txt && exit 0" } else { "cat marker.txt && exit 0" };
+    ws.manifest.check = Some(ProjectCheck { command: seen.into(), minutes: 5 });
+    let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
+    assert_eq!(r[0].check, kinds::project_check::ProjectCommandCheck::ID);
+    assert!(r[0].passed && r[0].note.contains("here"), "{:?}", r[0]);
+    assert!(r.len() > 1, "the kind's own checks follow it");
+    ws.manifest.check = Some(ProjectCheck { command: "echo 3 tests failed && exit 3".into(), minutes: 5 });
+    let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
+    assert_eq!(r.len(), 1, "a failed check stops the round");
+    assert!(!r[0].passed && r[0].note.contains("exit status 3") && r[0].note.contains("3 tests failed"), "{}", r[0].note);
+    // The builder is told about it, and how to run it from the app's folder.
+    let b = brief(&ws, "website", false, false, None, false, None);
+    assert!(b.contains("echo 3 tests failed && exit 3") && b.contains("`cd .. && echo 3 tests failed && exit 3`"), "{b}");
+}
+
+/// An operating system that isn't a RISC-V kernel (a 68k Mac's ROM and System) gets nothing of
+/// xv6's: no RISC-V brief, stack or QEMU boot check, but a general brief and the bare-metal stack,
+/// and an OS project's source/ is an operating system whatever the request's words say.
+#[test]
+fn an_os_that_isnt_riscv_gets_no_xv6_brief_or_boot_check() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("source").join("rom")).unwrap();
+    std::fs::write(d.path().join("source").join("rom").join("97221136.rom"), [0x42u8; 64]).unwrap();
+    let ws = Workspace::create_os(d.path(), "s6", "Make my own version of this", None).unwrap();
+    let (kind, stack) = KindRegistry::built_in().choose(&ws.manifest.request, &ws.manifest.target, true).unwrap();
+    assert_eq!((kind.id(), stack), ("os", kinds::os::BARE_METAL_STACK));
+    let b = brief(&ws, "os", true, false, None, false, None);
+    assert!(b.contains("Craft Anything doesn't boot this kind of system itself"), "{b}");
+    assert!(!b.contains("riscv64gc") && !b.contains("QEMU (RISC-V"), "{b}");
+    let ids: Vec<&str> = kind.checks(&ws).iter().map(|c| c.id()).collect();
+    assert!(!ids.contains(&"boot") && !ids.contains(&CheckResult::BUILD), "{ids:?}");
+}

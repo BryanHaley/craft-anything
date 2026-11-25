@@ -87,6 +87,17 @@
         "null"
       ]
     },
+    "check": {
+      "description": "The person's own check ([`ProjectCheck`]): a command every check round runs, which passes\nwhen it exits 0. The person's, like the budget: a build never changes it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectCheck"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "checks": {
       "type": "array",
       "default": [],
@@ -348,6 +359,26 @@
         "name",
         "dir",
         "similarity"
+      ]
+    },
+    "ProjectCheck": {
+      "description": "A check the person sets for their project: a command line, run in the project's folder each\ncheck round (and when the builder checks its own work), that passes when it exits 0. Its output\nis what the builder is shown. For what Craft Anything can't judge itself, such as a test program\nbooted in an emulator.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The command line, as the system's shell runs it (cmd on Windows, sh elsewhere).",
+          "type": "string"
+        },
+        "minutes": {
+          "description": "The longest it may run, in minutes; it's stopped and fails after that.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "command"
       ]
     },
     "Questions": {

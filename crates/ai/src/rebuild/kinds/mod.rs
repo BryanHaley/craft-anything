@@ -14,6 +14,7 @@ pub mod os;
 pub mod own;
 pub mod play;
 pub mod plugin_check;
+pub mod project_check;
 pub mod runs;
 pub mod screenshot;
 pub mod self_test;
@@ -372,8 +373,11 @@ impl Worker {
             .filter(|c| c.kinds.is_empty() || c.kinds.iter().any(|k| k == kind.id()))
             .map(|check| Box::new(plugin_check::PluginJudge { check, kind: kind.id() }) as Box<dyn Check>);
         let all: Vec<Box<dyn Check>> = if ws.manifest.own_project() { own::checks() } else { kind.checks(ws) };
+        // The person's own check comes first: it's the bar they set, and its output is what the
+        // builder most needs when it fails.
+        let theirs = std::iter::once(Box::new(project_check::ProjectCommandCheck) as Box<dyn Check>);
         // A check that doesn't run in this run leaves no result, and isn't numbered or named.
-        let checks: Vec<Box<dyn Check>> = all.into_iter().chain(plugin_checks).filter(|c| c.applies(&cx)).collect();
+        let checks: Vec<Box<dyn Check>> = theirs.chain(all).chain(plugin_checks).filter(|c| c.applies(&cx)).collect();
         let mut out = Vec::new();
         for (i, c) in checks.iter().enumerate() {
             // Pause, or a round past its limit, stops before this check starts. A check that

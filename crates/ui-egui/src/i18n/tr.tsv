@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Yanıt için beklenen saniye
 Most steps for a message	Mesaj başına en fazla adım
 Leave a number at 0 for the usual value.	Her zamanki değer için sayıyı 0 bırak.
 Change an AI's options for long builds	Bir yapay zekânın uzun derleme seçeneklerini değiştir
+Project check	Proje denetimi
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Her derlemenin geçmesi gereken bir komut; projenin klasöründe çalışır. 0 ile biterse geçer.
+For example: python scratch/check.py	Örneğin: python scratch/check.py
+Check command	Denetim komutu
+Up to	En fazla
+Change the project's check	Projenin denetimini değiştir
+the operating system's own folder: the project is made there	işletim sisteminin kendi klasörü: proje orada oluşturulur

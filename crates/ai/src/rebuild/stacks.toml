@@ -78,6 +78,12 @@ uses = []
 steps = "Use Rust with no standard library for the kernel: a cargo project in app/kernel/ (app/kernel/Cargo.toml, #![no_std] and #![no_main]) with app/kernel/.cargo/config.toml setting the build target (riscv64gc-unknown-none-elf for RISC-V) and a linker script placing it where the original loads (0x80000000 on QEMU's virt machine), a panic handler, and the start-up in assembly through core::arch::global_asm!. Build it with `cargo build --release` inside app/kernel. Logic you want to test on this computer (layouts, allocators, path parsing, the routines' cases) lives in modules that the host program in app/host/ (an ordinary cargo project, built with `cargo build --release` inside app/host) includes with #[path]. Build both until they succeed."
 
 [[stack]]
+name = "Rust (bare-metal)"
+kernel = true
+uses = []
+steps = "Use Rust with no standard library (#![no_std], #![no_main]): cargo projects in app/, each with a .cargo/config.toml naming the build target the original's machine needs and a linker script placing the code where that machine expects it, a panic handler, and start-up code in assembly through core::arch::global_asm!. When the project provides a toolchain for that machine (a patched compiler, a target spec, linker scripts, examples), build with it as its notes say, never with a compiler that wasn't made for the machine. Logic you want to test on this computer (record layouts, allocators, parsing, the routines' cases) lives in modules that an ordinary host program in app/host/ includes with #[path]. Build until it succeeds."
+
+[[stack]]
 name = "Rust (console)"
 console = true
 uses = []

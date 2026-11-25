@@ -3332,3 +3332,61 @@ fn settings_ai_shows_an_api_backends_long_build_options() {
         h.get_by_label(row);
     }
 }
+
+/// A project's own check is set in its side panel, in every mode: typed, saved with Save, kept
+/// in craft.json, and removed again.
+#[test]
+fn a_projects_own_check_is_set_in_its_side_panel() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(&d.path().join("projects"), "S6", "Rebuild it", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    let shown = root.clone();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.workspace = Some(ws);
+        a.state.screen = Screen::Project;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Project check");
+    h.get_by_label("Check command");
+    h.state_mut().state.check_draft = Some((shown, "python run_bench.py --rom bin/rom.bin".into(), 45));
+    h.run_steps(2);
+    // It's last in the side panel, below the project's actions: scrolled to, as a person would.
+    let caption = h.get_by_label("Project check").rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(caption.center().x, 300.0)));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1200.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(20);
+    h.get_by_label("Save").click();
+    let saved = |a: &CraftApp| a.workspace.as_ref().and_then(|w| w.manifest.check.as_ref()).is_some_and(|c| c.minutes == 45);
+    assert!(wait(&mut h, saved), "{:?}", h.state().state.toasts);
+    assert!(std::fs::read_to_string(root.join("craft.json")).unwrap().contains("run_bench.py --rom bin/rom.bin"));
+    h.run_steps(2);
+    h.get_by_label("Remove").click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.check.is_none())));
+}
+
+/// An operating system's own folder is the project: Make says so instead of naming another folder
+/// picked before, and offers no folder to pick.
+#[test]
+fn an_os_folder_is_where_make_says_the_project_goes() {
+    use craft_anything_engine::workspace::TargetRef;
+    let os = tempfile::tempdir().unwrap();
+    let folder = os.path().to_path_buf();
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.make.target = TargetRef::Local { path: folder.clone() };
+        (a.state.make.os, a.state.make.os_here) = (true, true);
+        a.state.make.folder = Some(folder.join("rebuild"));
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("the operating system's own folder: the project is made there");
+    assert!(h.query_by_label("Pick another folder…").is_none() && h.query_by_label("Choose a folder…").is_none());
+}

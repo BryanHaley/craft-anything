@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	პასუხის მოლოდინის �
 Most steps for a message	ნაბიჯების მაქსიმუმი ერთ შეტყობინებაზე
 Leave a number at 0 for the usual value.	ჩვეულებრივი მნიშვნელობისთვის რიცხვი 0-ზე დატოვე.
 Change an AI's options for long builds	AI-ის პარამეტრების შეცვლა გრძელი აწყობებისთვის
+Project check	პროექტის შემოწმება
+A command every build must pass, run in the project's folder. It passes when it exits 0.	ბრძანება, რომელიც ყველა აწყობამ უნდა გაიაროს, გაეშვება პროექტის საქაღალდეში. გაიარა, თუ 0-ით დასრულდა.
+For example: python scratch/check.py	მაგალითად: python scratch/check.py
+Check command	შემოწმების ბრძანება
+Up to	მაქსიმუმ
+Change the project's check	პროექტის შემოწმების შეცვლა
+the operating system's own folder: the project is made there	ოპერაციული სისტემის საკუთარი საქაღალდე: პროექტი იქ შეიქმნება

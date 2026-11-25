@@ -354,7 +354,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         // A different kind of start: forget the last game's engine and the engine picked for it.
         m.found = None;
         m.builder = None;
-        m.os = false;
+        (m.os, m.os_here) = (false, false);
     }
     match pick {
         Some(0) => {

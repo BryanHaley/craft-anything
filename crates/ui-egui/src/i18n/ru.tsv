@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Секунды ожидания ответа
 Most steps for a message	Наибольшее число шагов на сообщение
 Leave a number at 0 for the usual value.	Оставь число 0 для обычного значения.
 Change an AI's options for long builds	Изменить параметры ИИ для долгих сборок
+Project check	Проверка проекта
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Команда, которую должна пройти каждая сборка; запускается в папке проекта. Пройдена, если завершилась с кодом 0.
+For example: python scratch/check.py	Например: python scratch/check.py
+Check command	Команда проверки
+Up to	До
+Change the project's check	Изменить проверку проекта
+the operating system's own folder: the project is made there	собственная папка операционной системы: проект создаётся в ней

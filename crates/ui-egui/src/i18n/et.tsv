@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Sekundid vastuse ootamiseks
 Most steps for a message	Kõige rohkem samme sõnumi kohta
 Leave a number at 0 for the usual value.	Jäta number 0 peale, et kasutada tavalist väärtust.
 Change an AI's options for long builds	Muuda tehisintellekti valikuid pikkade ehituste jaoks
+Project check	Projekti kontroll
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Käsk, mille iga ehitus peab läbima, käivitatakse projekti kaustas. See läbib, kui lõpeb koodiga 0.
+For example: python scratch/check.py	Näiteks: python scratch/check.py
+Check command	Kontrollkäsk
+Up to	Kuni
+Change the project's check	Muuda projekti kontrolli
+the operating system's own folder: the project is made there	operatsioonisüsteemi enda kaust: projekt luuakse sinna

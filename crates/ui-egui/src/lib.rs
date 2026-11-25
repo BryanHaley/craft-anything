@@ -1003,7 +1003,7 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow" | "project_tools_always", Ok(_)) => self.assets_changed(),
+            ("project_assets_budget" | "project_assets_allow" | "project_tools_always" | "project_check_set", Ok(_)) => self.assets_changed(),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
@@ -1658,13 +1658,16 @@ impl CraftApp {
                         Pick::TargetFile | Pick::TargetFolder => {
                             self.state.make.target = craft_anything_engine::workspace::TargetRef::Local { path: path.clone() };
                             self.state.make.game = pick == Pick::TargetFolder;
-                            self.state.make.os = false;
+                            (self.state.make.os, self.state.make.os_here) = (false, false);
                             self.state.make.editing_url = false;
                             self.state.make.builder = None;
                             self.detect_game_engine(path);
                         }
                         Pick::OsFolder => {
                             let m = &mut self.state.make;
+                            // Where the project will be, as project::create_workspace decides it.
+                            let empty = std::fs::read_dir(&path).map(|mut e| e.next().is_none()).unwrap_or(false);
+                            m.os_here = path.is_dir() && (craft_anything_engine::workspace::is_os_layout(&path) || empty);
                             m.target = craft_anything_engine::workspace::TargetRef::Local { path };
                             (m.os, m.game, m.editing_url, m.builder, m.found) = (true, false, false, None, None);
                         }

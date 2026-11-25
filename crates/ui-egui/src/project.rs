@@ -858,6 +858,60 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(12.0);
 }
 
+/// The person's own check for this project (project_check_set): a command every check round runs,
+/// which passes when it exits 0. Edited here and saved with Save; the builder can't change it.
+fn project_check_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let t = Tokens::get(ui.ctx());
+    widgets::caption(ui, "Project check");
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(tr("A command every build must pass, run in the project's folder. It passes when it exits 0.")).size(theme::SMALL).color(t.text_faint),
+    );
+    ui.add_space(4.0);
+    let saved = ws.manifest.check.clone();
+    let from_saved = || {
+        (
+            ws.root.clone(),
+            saved.as_ref().map(|c| c.command.clone()).unwrap_or_default(),
+            saved.as_ref().map_or(craft_anything_engine::workspace::CHECK_MINUTES, |c| c.minutes),
+        )
+    };
+    let draft = match app.state.check_draft.take() {
+        Some(d) if d.0 == ws.root => d,
+        _ => from_saved(),
+    };
+    let (root, mut command, mut minutes) = draft;
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut command)
+            .hint_text(tr("For example: python scratch/check.py"))
+            .desired_width(f32::INFINITY)
+            .font(theme::mono(12.5))
+            .frame(widgets::text_field_frame(&t)),
+    );
+    widgets::named(field, "Check command");
+    let (mut save, mut remove) = (false, false);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("Up to")).size(theme::SMALL).color(t.text_dim));
+        ui.add(egui::DragValue::new(&mut minutes).range(1..=1440).suffix(" min"));
+        let changed = saved.as_ref().is_none_or(|c| c.command != command.trim() || c.minutes != minutes);
+        if changed && !command.trim().is_empty() && widgets::link(ui, &tr("Save")).clicked() {
+            save = true;
+        }
+        if saved.is_some() && widgets::link(ui, &tr("Remove")).clicked() {
+            remove = true;
+        }
+    });
+    if save {
+        app.act("project_check_set", serde_json::json!({"project": root, "command": command.trim(), "minutes": minutes}), tr("Change the project's check"));
+    } else if remove {
+        app.act("project_check_set", serde_json::json!({"project": root, "clear": true}), tr("Change the project's check"));
+        command.clear();
+    }
+    // Kept while it differs from what's saved; once saved (or matching), the saved one shows.
+    app.state.check_draft = (!save).then_some((root, command, minutes));
+    ui.add_space(12.0);
+}
+
 /// The tools always offered to this project's builder when its tools are picked for each step (a
 /// local model that takes only some), with a way to add and remove them (project_tools_always).
 fn always_tools_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
@@ -1030,6 +1084,10 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             app.state.screen = Screen::Workbench;
         }
     });
+    // The person's own bar for the build, in every mode, as it's theirs to set. Last, below the
+    // project's actions, so they stay where they were.
+    ui.add_space(14.0);
+    project_check_line(app, ui, ws);
 }
 
 /// How to see what was made: open the built site, or start the built program.

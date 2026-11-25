@@ -1016,3 +1016,10 @@ Seconds to wait for a reply	返答を待つ秒数
 Most steps for a message	1 メッセージあたりのステップ上限
 Leave a number at 0 for the usual value.	いつもの値にするには 0 のままにしてください。
 Change an AI's options for long builds	長いビルド向けの AI のオプションを変更
+Project check	プロジェクトのチェック
+A command every build must pass, run in the project's folder. It passes when it exits 0.	すべてのビルドが通る必要があるコマンド。プロジェクトのフォルダーで実行し、終了コード 0 で合格です。
+For example: python scratch/check.py	例: python scratch/check.py
+Check command	チェックのコマンド
+Up to	最大
+Change the project's check	プロジェクトのチェックを変更
+the operating system's own folder: the project is made there	オペレーティングシステム自身のフォルダー: プロジェクトはそこに作られます

@@ -15,6 +15,20 @@ use std::path::PathBuf;
 pub fn make_line(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let d = &app.state.make;
+    // An operating system's own folder is the project, whatever folder was picked before.
+    if let (true, craft_anything_engine::workspace::TargetRef::Local { path }) = (d.os && d.os_here, &d.target) {
+        let place = path.display().to_string();
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "folder", 14.0, t.text_faint);
+            ui.label(RichText::new(tr("Saved in")).size(theme::SMALL).color(t.text_dim));
+            ui.add(egui::Label::new(RichText::new(&place).size(theme::SMALL).color(t.text)).truncate()).on_hover_text(&place);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(22.0);
+            ui.label(RichText::new(tr("the operating system's own folder: the project is made there")).size(theme::SMALL).color(t.text_dim));
+        });
+        return;
+    }
     let (place, how) = match &d.folder {
         Some(f) => (
             f.display().to_string(),

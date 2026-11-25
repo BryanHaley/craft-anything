@@ -1543,3 +1543,10 @@ Seconds to wait for a reply	Số giây chờ trả lời
 Most steps for a message	Số bước tối đa cho mỗi tin nhắn
 Leave a number at 0 for the usual value.	Để số là 0 để dùng giá trị thông thường.
 Change an AI's options for long builds	Đổi tùy chọn của một AI cho bản dựng dài
+Project check	Kiểm tra dự án
+A command every build must pass, run in the project's folder. It passes when it exits 0.	Một lệnh mà mọi bản dựng phải vượt qua, chạy trong thư mục của dự án. Đạt khi kết thúc với mã 0.
+For example: python scratch/check.py	Ví dụ: python scratch/check.py
+Check command	Lệnh kiểm tra
+Up to	Tối đa
+Change the project's check	Đổi kiểm tra của dự án
+the operating system's own folder: the project is made there	thư mục riêng của hệ điều hành: dự án được tạo ở đó
