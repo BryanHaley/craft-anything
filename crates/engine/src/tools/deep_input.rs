@@ -40,12 +40,18 @@ pub struct DeepInput {
 pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
     use craft_anything_formats::m68k_load as m;
     let other = bytes.starts_with(&[0, 0, 3, 0xf3]) || bytes.starts_with(&[0x60, 0x1a]) || m::is_mega_drive(bytes);
-    if !other && !m::is_mac_application(bytes) {
+    if !other && !m::is_mac_application(bytes) && m::mac_rom_base(bytes).is_none() {
         return None;
     }
     let img = Image::parse(Arc::from(bytes)).ok()?;
     match img.bin.format {
         Format::MacResources => mac_input(img),
+        // The same input as the ROM opened as raw Mac code at its address, so both share one analysis.
+        Format::MacRom => {
+            let raw = crate::target::RawSpec { architecture: "m68k".into(), entry_point: img.bin.image_base, os: Some("mac".into()) };
+            let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
+            raw_input(bytes, &raw, &img, &prog)
+        }
         Format::AmigaHunk | Format::AtariPrg | Format::MegaDriveRom => {
             let image = laid_out(&img, &img.data)?;
             let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).ok()?;
@@ -246,6 +252,24 @@ mod tests {
         let img = Image::raw(Arc::from(rom.as_slice()), craft_anything_formats::Arch::Arm, 0);
         let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
         assert!(raw_input(&rom, &raw, &img, &prog).is_none(), "other architectures go to Ghidra as before");
+    }
+
+    /// A Mac ROM opened as a file goes to Ghidra exactly as it does opened as raw Mac code at its
+    /// address, so the study's analysis is the one the builder's tools open either way.
+    #[test]
+    fn a_mac_rom_file_is_the_same_input_as_the_rom_opened_raw() {
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[4..8].copy_from_slice(&0x0040_002au32.to_be_bytes());
+        rom[8..10].copy_from_slice(&0x0075u16.to_be_bytes());
+        rom[0x2a..0x2a + CODE.len()].copy_from_slice(&CODE);
+        let from_file = deep_input(&rom).expect("a Mac ROM");
+        let raw = crate::target::RawSpec { architecture: "m68k".into(), entry_point: 0x40_0000, os: Some("mac".into()) };
+        let img = super::super::native_common::raw_image(Arc::from(rom.as_slice()), craft_anything_formats::Arch::M68k, &raw);
+        let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
+        let opened_raw = raw_input(&rom, &raw, &img, &prog).unwrap();
+        assert_eq!((&from_file.bytes, &from_file.language, &from_file.version), (&opened_raw.bytes, &opened_raw.language, &opened_raw.version));
+        assert_eq!((from_file.raw.base, &from_file.raw.blocks), (0x40_0000, &opened_raw.raw.blocks));
+        assert!(from_file.raw.functions.iter().any(|(a, n)| *a == 0x40_002a && n == "reset"), "{:?}", from_file.raw.functions);
     }
 
     /// `link a6,#0; moveq #1,d0; bsr.s +2; unlk a6; rts; rts`: a function that calls another.

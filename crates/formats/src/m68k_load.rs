@@ -65,15 +65,65 @@ fn symbol(name: String, addr: u64, function: bool) -> Symbol {
 /// (the Segment Loader puts each in a heap block), so each starts at `id` × 0x10000.
 pub const MAC_SEGMENT_STRIDE: u64 = 0x1_0000;
 
-/// A classic Mac application's resource fork: each uncompressed `CODE` segment is a section, the
-/// jump table (`CODE` 0) names each routine other segments reach (`jt_<n>`), and the entry point is
-/// the first jump-table entry (or the start of the first segment).
+/// Resource types that hold stand-alone 68k code, entered at their first byte (a driver through
+/// its header's offsets, boot blocks after their `LK` id): the System file's patches, drivers and
+/// packages, INITs, control panels, and the window, menu, control and list definitions.
+pub const MAC_CODE_TYPES: &[&str] = &[
+    "ADBS", "CDEF", "DRVR", "FKEY", "INIT", "LDEF", "MBDF", "MDEF", "PACK", "PDEF", "PTCH", "RDEV", "SERD", "WDEF", "XCMD", "XFCN", "boot", "cdev", "dcmp",
+    "lmgr", "ltlk", "proc", "ptch", "snth",
+];
+
+/// Where stand-alone code resources are laid out from when a fork has no `CODE`: above the
+/// system's low-memory globals.
+const MAC_RESOURCE_BASE: u64 = 0x1_0000;
+
+/// A name made of letters, digits and `_` only, from a resource's type, id and name.
+fn resource_symbol(kind: &str, id: i16, name: Option<&str>) -> String {
+    let mut s = format!("{kind}_{}", if id < 0 { format!("m{}", id.unsigned_abs()) } else { id.to_string() });
+    if let Some(n) = name {
+        let clean: String = n.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let clean = clean.trim_matches('_');
+        if !clean.is_empty() {
+            s.push('_');
+            s.push_str(clean);
+        }
+    }
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+/// The routines a code resource is entered at, as offsets into it with a name for each: a driver's
+/// open, prime, control, status and close (from its header), boot blocks' entry after their `LK`
+/// id, anything else its first byte.
+fn resource_entries(kind: &str, d: &[u8]) -> Vec<(u64, &'static str)> {
+    if kind == "DRVR" {
+        let names = ["open", "prime", "control", "status", "close"];
+        let found: Vec<(u64, &'static str)> = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| be16(d, 8 + 2 * i).map(|o| (u64::from(o), *n)))
+            .filter(|(o, _)| *o >= 18 && *o < d.len() as u64 && o.is_multiple_of(2))
+            .collect();
+        return found;
+    }
+    if kind == "boot" && d.starts_with(b"LK") && d.len() > 2 {
+        return vec![(2, "entry")];
+    }
+    vec![(0, "entry")]
+}
+
+/// A classic Mac resource fork holding code. Each uncompressed `CODE` segment is a section (an
+/// application's), with the jump table (`CODE` 0) naming each routine other segments reach
+/// (`jt_<n>`) and the first entry as the entry point. Each stand-alone code resource
+/// ([`MAC_CODE_TYPES`]: the System file's, an INIT's, a control panel's) is a section too, after
+/// the segments, named by its type and id, with the routines it's entered at as functions.
 pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     let resources = mac_resources::parse(fork)?;
     let segments = mac_resources::code_segments(fork, &resources);
     let compressed = mac_resources::compressed_code(fork, &resources);
-    if segments.is_empty() && compressed == 0 {
-        return Err(FormatError::Unsupported("a resource fork with no CODE resources".into()));
+    let mut others: Vec<&mac_resources::Resource> = resources.iter().filter(|r| MAC_CODE_TYPES.contains(&r.kind.as_str()) && r.len > 0).collect();
+    others.sort_by(|a, b| (a.kind.as_str(), a.id).cmp(&(b.kind.as_str(), b.id)));
+    if segments.is_empty() && compressed == 0 && others.is_empty() {
+        return Err(FormatError::Unsupported("a resource fork with no code resources".into()));
     }
     let mut b = m68k(Format::MacResources);
     b.kind = "executable";
@@ -115,8 +165,42 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
             }
         }
     }
+    // Stand-alone code resources, one after another above the segments (16-byte aligned).
+    let mut at =
+        b.sections.iter().map(|s| s.addr.saturating_add(s.size)).max().map_or(MAC_RESOURCE_BASE, |end| end.div_ceil(MAC_SEGMENT_STRIDE) * MAC_SEGMENT_STRIDE);
+    let mut packed = 0usize;
+    for r in others {
+        if mac_resources::is_compressed(fork, r) {
+            packed += 1;
+            continue;
+        }
+        let d = mac_resources::data(fork, r);
+        let name = match &r.name {
+            Some(n) => format!("{} {} ({n})", r.kind, r.id),
+            None => format!("{} {}", r.kind, r.id),
+        };
+        b.sections.push(section(name, at, r.len as u64, Some(r.offset as u64), true));
+        let base = resource_symbol(&r.kind, r.id, r.name.as_deref());
+        for (off, what) in resource_entries(&r.kind, d) {
+            let addr = at + off;
+            b.symbols.push(symbol(if what == "entry" { base.clone() } else { format!("{base}_{what}") }, addr, true));
+            b.function_starts.push(addr);
+        }
+        at = (at + r.len as u64).div_ceil(16) * 16;
+    }
+    if packed > 0 {
+        b.warnings.push(format!("{packed} code resource(s) other than CODE are compressed and aren't read as code"));
+    }
     if b.entry.is_none() {
-        b.entry = b.sections.first().map(|s| s.addr);
+        // A System file starts at its boot blocks; anything else at its first code.
+        let boot = b.symbols.iter().find(|s| s.kind == SymbolKind::Function && s.name.starts_with("boot_")).map(|s| s.addr);
+        b.entry = boot.or_else(|| b.function_starts.first().copied()).or_else(|| b.sections.first().map(|s| s.addr));
+    }
+    if segments.is_empty() {
+        b.info.insert(
+            "resource_addresses".into(),
+            "each code resource is laid out after the last, in type and id order, from 0x10000 (resources have no fixed address)".into(),
+        );
     }
     // The system's low-memory globals, which code reads at their fixed addresses (`$910.w`).
     for g in crate::mac_globals::MAC_GLOBALS {
@@ -124,7 +208,9 @@ pub fn mac_application(fork: &[u8]) -> Result<Binary, FormatError> {
     }
     // `[displacement from A5, routine]` for each jump-table entry, so `jsr d16(a5)` is a call.
     b.details = serde_json::json!({ "a5_jump_table": a5_calls });
-    b.info.insert("segment_addresses".into(), format!("CODE n is laid out at n x {MAC_SEGMENT_STRIDE:#x} (segments have no fixed address)"));
+    if !segments.is_empty() {
+        b.info.insert("segment_addresses".into(), format!("CODE n is laid out at n x {MAC_SEGMENT_STRIDE:#x} (segments have no fixed address)"));
+    }
     if compressed > 0 {
         let ids: Vec<Option<i16>> = resources
             .iter()
@@ -159,9 +245,63 @@ pub fn expanded_fork(data: &[u8]) -> Option<mac_resources::Expanded> {
 }
 
 /// Whether `data` looks like a resource fork holding code: a header whose data and map fit, a map
-/// that parses, and at least one CODE resource.
+/// that parses, and at least one CODE resource or stand-alone code resource ([`MAC_CODE_TYPES`]).
 pub fn is_mac_application(data: &[u8]) -> bool {
-    data.len() >= 256 && mac_resources::parse(data).is_ok_and(|rs| rs.iter().any(|r| r.kind == "CODE"))
+    data.len() >= 256
+        && mac_resources::parse(data).is_ok_and(|rs| rs.iter().any(|r| r.kind == "CODE" || (MAC_CODE_TYPES.contains(&r.kind.as_str()) && r.len > 0)))
+}
+
+/// Where a classic Mac's ROM sits in memory, from the reset vector in its header: the Mac 128K
+/// to the Classic at 0x400000, the Portable at 0x900000, the II family and the SE/30 at 0x40800000.
+const MAC_ROM_BASES: [u64; 3] = [0x40_0000, 0x90_0000, 0x4080_0000];
+
+/// A classic Mac ROM image: its size a power of two from 64 KB to 4 MB, a checksum, then a reset
+/// vector pointing into the ROM at one of the Macs' ROM addresses, then a nonzero version. The
+/// address it's mapped at, or `None`.
+pub fn mac_rom_base(data: &[u8]) -> Option<u64> {
+    let len = data.len() as u64;
+    if !len.is_power_of_two() || !(0x1_0000..=0x40_0000).contains(&len) {
+        return None;
+    }
+    let reset = u64::from(be32(data, 4)?);
+    let base = reset & !(len - 1);
+    let into = reset - base;
+    (MAC_ROM_BASES.contains(&base) && (8..len).contains(&into) && into.is_multiple_of(2) && be16(data, 8)? != 0).then_some(base)
+}
+
+/// A classic Mac ROM image, mapped at its own address ([`mac_rom_base`]): entered at its reset
+/// vector, with the routines its header's `jmp` table reaches named, and the system's low-memory
+/// globals labelled.
+pub fn mac_rom(data: &[u8]) -> Result<Binary, FormatError> {
+    let base = mac_rom_base(data).ok_or_else(|| FormatError::Malformed("not a classic Mac ROM (no reset vector into it)".into()))?;
+    let len = data.len() as u64;
+    let mut b = m68k(Format::MacRom);
+    b.kind = "firmware";
+    b.image_base = base;
+    b.sections.push(section("rom".into(), base, len, Some(0), true));
+    let reset = u64::from(be32(data, 4).unwrap_or(0));
+    b.symbols.push(symbol("reset".into(), reset, true));
+    b.function_starts.push(reset);
+    b.entry = Some(reset);
+    // The header's table of `jmp d16(pc)` (4EFA) after the version word, each to a routine.
+    let mut at = 10usize;
+    while at < 0x100 && be16(data, at) == Some(0x4efa) {
+        let Some(disp) = be16(data, at + 2) else { break };
+        let to = (at as i64 + 2 + i64::from(disp as i16)) as u64;
+        if to < len {
+            let addr = base + to;
+            b.symbols.push(symbol(format!("rom_vector_{:x}", at), addr, true));
+            b.function_starts.push(addr);
+        }
+        at += 4;
+    }
+    for g in crate::mac_globals::MAC_GLOBALS {
+        b.symbols.push(Symbol { size: u64::from(g.size), ..symbol(g.name.into(), u64::from(g.addr), false) });
+    }
+    b.info.insert("version".into(), format!("${:04X}", be16(data, 8).unwrap_or(0)));
+    b.info.insert("checksum".into(), format!("${:08X}", be32(data, 0).unwrap_or(0)));
+    b.info.insert("rom_address".into(), format!("{base:#x}"));
+    Ok(b)
 }
 
 const HUNK_HEADER: u32 = 0x3f3;

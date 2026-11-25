@@ -25,8 +25,11 @@ pub enum Format {
     Coff,
     DosMz,
     DosCom,
-    /// A classic Mac OS application's resource fork (its CODE segments).
+    /// A classic Mac OS resource fork holding code: an application's CODE segments, or the
+    /// stand-alone code resources of a System file, an INIT or a control panel.
     MacResources,
+    /// A classic Mac's ROM image, at its own address.
+    MacRom,
     AmigaHunk,
     AtariPrg,
     MegaDriveRom,
@@ -42,7 +45,8 @@ impl Format {
             Format::Coff => "COFF object file",
             Format::DosMz => "DOS MZ executable",
             Format::DosCom => "DOS .COM program",
-            Format::MacResources => "classic Mac OS application (resource fork)",
+            Format::MacResources => "classic Mac OS code (resource fork)",
+            Format::MacRom => "classic Mac ROM",
             Format::AmigaHunk => "Amiga program (hunk format)",
             Format::AtariPrg => "Atari ST program (GEMDOS)",
             Format::MegaDriveRom => "Sega Mega Drive / Genesis ROM",
@@ -498,6 +502,7 @@ pub fn parse_binary(data: &[u8]) -> Result<Binary, FormatError> {
     }
     match parse_object(data, 0) {
         Err(e) if crate::m68k_load::is_mac_application(data) => crate::m68k_load::mac_application(data).map_err(|_| e),
+        Err(e) if crate::m68k_load::mac_rom_base(data).is_some() => crate::m68k_load::mac_rom(data).map_err(|_| e),
         other => other,
     }
 }

@@ -793,7 +793,7 @@ fn split_at_references(strings: Vec<ProgString>, xrefs: &[Xref]) -> Vec<ProgStri
 fn collect_strings(img: &Image, limits: &Limits) -> Vec<ProgString> {
     let bin = &img.bin;
     let mut out = Vec::new();
-    let raw = matches!(bin.format, Format::Raw | Format::DosCom | Format::DosMz);
+    let raw = matches!(bin.format, Format::Raw | Format::DosCom | Format::DosMz | Format::MacRom);
     let mut budget = limits.max_data_scan;
     // (name, address, file offset, bytes in the file) of each region to read strings from.
     let regions: Vec<(&str, u64, Option<u64>, u64)> = if bin.sections.is_empty() {

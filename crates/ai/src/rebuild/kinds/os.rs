@@ -534,8 +534,17 @@ impl TargetKind for OsKind {
         &[KERNEL_BOOT_TOOL]
     }
 
+    /// The kernel QEMU boots, or else the largest file with code (a ROM, a System file).
     fn program_in(&self, folder: &Path) -> Option<PathBuf> {
-        original_boot(&TargetRef::Local { path: folder.to_path_buf() }).map(|b| b.kernel)
+        original_boot(&TargetRef::Local { path: folder.to_path_buf() })
+            .map(|b| b.kernel)
+            .or_else(|| super::super::locate::programs_in(folder).into_iter().next())
+    }
+
+    /// An operating system is many programs: its ROM, its System file, drivers, control panels and
+    /// applications are all studied and decompiled, not only the biggest.
+    fn studies_every_program(&self) -> bool {
+        true
     }
 
     fn goal(&self) -> &'static str {

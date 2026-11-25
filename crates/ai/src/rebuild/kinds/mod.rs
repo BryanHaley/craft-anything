@@ -128,6 +128,11 @@ pub trait TargetKind: Send + Sync {
     fn studies_folder(&self) -> bool {
         false
     }
+    /// For a folder target: study every file in it that holds code, not one program (an
+    /// operating system's ROM, System file, drivers and applications).
+    fn studies_every_program(&self) -> bool {
+        false
+    }
     /// "What to build" in the brief.
     fn goal(&self) -> &'static str;
     /// Extra brief sections after the shared steps and rules.

@@ -1594,6 +1594,10 @@ Owner: open · Status: in progress
 - [ ] A standalone `.pyz`
 - [ ] `native_source_folder_write` uses the built-in decompiler only: use Ghidra in Deep mode when
       it's there
+- [ ] A classic Mac ROM in the built-in engine reaches only what its reset path and header `jmp`
+      table reach (312 functions in the SE/30's 256 KB): read the ROM's own trap dispatch table
+      (where each ROM version keeps it, checked against a real ROM) so every trap's routine is a
+      function with its trap's name
 - [x] Keep stand-in response samples distinct when headers, content types or body-availability metadata differ.
       Compare header names without case and ignore ordering between different names, preserving each name's value order.
       At the sample cap, a usable answer can replace an unavailable 304 for the same path, query and request key;

@@ -76,6 +76,46 @@ pub(super) fn script_program(script: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && p.as_path() != script && is_program(p))
 }
 
+/// The most files [`programs_in`] reads, the largest it reads, and the most it returns.
+const SCAN_FILES: usize = 5_000;
+const SCAN_FILE_BYTES: u64 = 64 << 20;
+const MAX_PROGRAMS: usize = 200;
+
+/// Every file in a folder (4 levels deep) that our loaders read as machine code (a program, a
+/// library, a ROM, a classic Mac resource file with code), largest first.
+pub(crate) fn programs_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0)];
+    let mut seen = 0usize;
+    while seen < SCAN_FILES
+        && let Some((d, depth)) = stack.pop()
+    {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > SCAN_FILES {
+                break;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                if depth < 4 {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if !(4..=SCAN_FILE_BYTES).contains(&size) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            if craft_anything_formats::parse_binary(&bytes).is_ok_and(|b| b.format != craft_anything_formats::Format::Raw) {
+                found.push((size, p));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().take(MAX_PROGRAMS).map(|(_, p)| p).collect()
+}
+
 /// The biggest program in a folder (3 levels deep), skipping installers, servers and helpers.
 pub(super) fn main_program(dir: &Path) -> Option<PathBuf> {
     const SKIP: [&str; 8] = ["unins", "setup", "install", "crash", "redist", "server", "update", "helper"];
@@ -157,4 +197,33 @@ pub(super) fn inventory(folder: &Path) -> String {
         s.push_str("No maps, pictures, models or sounds were found here.\n");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every file with code is found, nested ones too, largest first: an OS's ROM, its System
+    /// file (stand-alone code resources) and an application; data forks, text and resource files
+    /// without code aren't.
+    #[test]
+    fn every_file_with_code_in_an_os_folder_is_found() {
+        let d = tempfile::tempdir().unwrap();
+        let func: &[u8] = &[0x4e, 0x56, 0x00, 0x00, 0x70, 0x01, 0x4e, 0x5e, 0x4e, 0x75];
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[4..8].copy_from_slice(&0x0040_002au32.to_be_bytes());
+        rom[8..10].copy_from_slice(&0x0075u16.to_be_bytes());
+        std::fs::create_dir_all(d.path().join("rom")).unwrap();
+        std::fs::create_dir_all(d.path().join("system")).unwrap();
+        std::fs::write(d.path().join("rom/mac.rom"), &rom).unwrap();
+        let system = craft_anything_testkit::mac::resource_fork(&[(b"PTCH", 0, func), (b"STR ", 0, b"\x01x")]);
+        std::fs::write(d.path().join("system/System.rsrc"), &system).unwrap();
+        std::fs::write(d.path().join("system/System"), b"").unwrap();
+        std::fs::write(d.path().join("system/Finder.rsrc"), craft_anything_testkit::mac::mac_application()).unwrap();
+        std::fs::write(d.path().join("system/Note.rsrc"), craft_anything_testkit::mac::resource_fork(&[(b"STR ", 0, b"\x01x")])).unwrap();
+        std::fs::write(d.path().join("README.txt"), b"An operating system's own files.").unwrap();
+        let found: Vec<String> = programs_in(d.path()).iter().map(|p| p.strip_prefix(d.path()).unwrap().display().to_string().replace('\\', "/")).collect();
+        assert_eq!(found, ["rom/mac.rom", "system/Finder.rsrc", "system/System.rsrc"], "largest first");
+        assert!(programs_in(&d.path().join("missing")).is_empty());
+    }
 }

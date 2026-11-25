@@ -85,6 +85,7 @@ impl Worker {
                 }
             }
             TargetRef::Local { path } if self.engine.session().clean_room() => self.study_from_outside(ws, &path)?,
+            TargetRef::Local { path } if path.is_dir() && kind.studies_every_program() => self.study_every_program(ws, &path)?,
             TargetRef::Local { path } => {
                 self.step(ws, Step::Study, Status::Inspecting, "Looking inside it (nothing is run)…")?;
                 let (program, folder) = find_program(&path, kind);
@@ -110,13 +111,7 @@ impl Worker {
                     let started = std::time::Instant::now();
                     // One line: the app's progress card shows how long it has been going.
                     self.step(ws, Step::Study, Status::Inspecting, "Ghidra is analysing the program (only the first time; a big game takes a while)…")?;
-                    let result = loop {
-                        match done.recv_timeout(Duration::from_secs(30)) {
-                            Ok(r) => break r,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.stop.check()?,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err("the analysis stopped unexpectedly".into()),
-                        }
-                    };
+                    let result = self.wait_for_ghidra(&done)?;
                     notes.push_str(&match result {
                         Ok(()) => format!(
                             "\n## Ghidra\n\nDeep mode: Ghidra has analysed {} ({} min), so decompiling it is quick.\n",
@@ -172,6 +167,73 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Ghidra's analysis started by [`Self::prepare_ghidra`], waited for; a pause or stop ends the
+    /// wait (the analysis carries on, so nothing is lost).
+    fn wait_for_ghidra(&mut self, done: &Receiver<Result<(), String>>) -> Result<Result<(), String>, ToolError> {
+        loop {
+            match done.recv_timeout(Duration::from_secs(30)) {
+                Ok(r) => return Ok(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.stop.check()?,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(Err("the analysis stopped unexpectedly".into())),
+            }
+        }
+    }
+
+    /// A folder that is many programs (an operating system's source/: its ROM, System file,
+    /// drivers, control panels and applications): every file in it that holds code is triaged and,
+    /// in Deep mode with Ghidra, analysed one after another, so each decompiles at once later. The
+    /// notes list them all, with how to open each.
+    fn study_every_program(&mut self, ws: &mut Workspace, folder: &Path) -> Result<(), ToolError> {
+        self.step(ws, Step::Study, Status::Inspecting, "Looking inside it (nothing is run)…")?;
+        let programs = super::locate::programs_in(folder);
+        let name = |p: &Path| p.strip_prefix(folder).unwrap_or(p).display().to_string();
+        let mut notes = format!("# What we found in {}\n\n", folder.display());
+        if programs.is_empty() {
+            self.step(ws, Step::Study, Status::Inspecting, "Found nothing in it with code to decompile, so Ghidra can't be used.")?;
+            notes.push_str("Nothing in it is a program, ROM or resource file with code that our tools read.\n");
+        } else {
+            let shown: Vec<String> = programs.iter().take(6).map(|p| name(p)).collect();
+            let more = if programs.len() > shown.len() { format!(" and {} more", programs.len() - shown.len()) } else { String::new() };
+            self.step(ws, Step::Study, Status::Inspecting, &format!("Found {} file(s) with code to decompile: {}{more}.", programs.len(), shown.join(", ")))?;
+            notes.push_str(&format!(
+                "{} file(s) in it hold code, largest first. Open each with core_target_open (its path below) and read it with the native_* tools: native_function_pseudocode decompiles a routine, native_function_disassemble shows its instructions.\n",
+                programs.len()
+            ));
+        }
+        for p in &programs {
+            self.stop.check()?;
+            notes.push_str(&format!("\n## {}\n\nPath: {}\n\n", name(p), p.display()));
+            match self.call("core_target_triage", json!({"path": p.display().to_string()})) {
+                Ok(ToolOutput::Evidence(e)) => notes.push_str(&format!("{}\n", e.summary)),
+                Ok(other) => notes.push_str(&describe(&other)),
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(e) => notes.push_str(&format!("A first look failed: {}\n", e.message)),
+            }
+        }
+        // Ghidra one file at a time: several analyses at once would each want its memory.
+        let mut analysed = Vec::new();
+        for (i, p) in programs.iter().enumerate() {
+            let Some(done) = self.prepare_ghidra(p) else { continue };
+            let started = std::time::Instant::now();
+            self.step(
+                ws,
+                Step::Study,
+                Status::Inspecting,
+                &format!("Ghidra is analysing {} ({} of {}; only the first time)…", name(p), i + 1, programs.len()),
+            )?;
+            analysed.push(match self.wait_for_ghidra(&done)? {
+                Ok(()) => format!("- {}: analysed ({} min), so decompiling it is quick.", name(p), started.elapsed().as_secs() / 60),
+                Err(e) => format!("- {}: Ghidra couldn't analyse it ({e}), so decompiling it uses the built-in decompiler.", name(p)),
+            });
+        }
+        if !analysed.is_empty() {
+            notes.push_str(&format!("\n## Ghidra\n\nDeep mode:\n\n{}\n", analysed.join("\n")));
+        }
+        let capture = ws.capture_dir();
+        std::fs::create_dir_all(&capture).map_err(|e| ToolError::io(capture.display(), e))?;
+        craft_anything_engine::project::write_atomic(&capture.join("README.md"), notes.as_bytes())
     }
 
     /// Deep mode: how the site works, not only how it looks, into capture/how-it-works.md: what its
