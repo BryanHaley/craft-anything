@@ -163,10 +163,34 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
     }
+    if let Some(note) = layout_note(ws, cx.deep) {
+        s.push_str(&format!("\n\n{note}"));
+    }
     if let Some(e) = extra.filter(|e| e.trim() != m.request.trim()) {
         s.push_str(&format!("\n\nThe person also said: \"{e}\""));
     }
     s
+}
+
+/// An operating system's folders ([`Layout::Os`](craft_anything_engine::workspace::Layout)): what
+/// each holds and what the builder may do with it.
+pub(super) fn layout_note(ws: &Workspace, deep: bool) -> Option<String> {
+    let supporting = ws.supporting_dir()?;
+    let supporting = supporting.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let source = if deep {
+        "source/ holds the original (its binaries, debug symbols and anything else that came with it): read and study it, never change it"
+    } else {
+        "source/ holds the original: Clean room never opens, lists or reads it"
+    };
+    Some(format!(
+        "This project is laid out for an operating system, in six folders beside Craft Anything's own records. Wherever these instructions say app/, use rebuild/.\n\
+         - rebuild/ is the rebuilt OS's own git repository: its source and build files. Read, write and run there, and commit your work to it as you go.\n\
+         - bin/ is for what the rebuild builds (kernels, disk and ROM images): read, write and run.\n\
+         - scratch/ is for what the build needs but isn't part of the rebuild (scripts, notes, FACTS.md): read, write and run.\n\
+         - {source}.\n\
+         - {supporting}/ holds supporting material (related projects, documentation, debug symbols for similar systems): read it, never change it.\n\
+         - tools/ holds the toolchain for building the rebuild: read and run it (build_program_run with tools/<path>), never change it; when a tool you need is missing, ask the person with core_person_ask rather than installing one into tools/."
+    ))
 }
 
 /// The person's own files, when the project started in a folder that had them: the app to edit

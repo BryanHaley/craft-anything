@@ -3,7 +3,7 @@
 
 use super::*;
 use craft_anything_engine::Settings;
-use craft_anything_engine::workspace::{ExistingFiles, suggest_name};
+use craft_anything_engine::workspace::{ExistingFiles, is_os_layout, suggest_name};
 
 /// Where a new project goes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -87,16 +87,45 @@ pub fn new_project(
         stack_fits(s, &target_ref, request)?;
     }
     let name = suggest_name(request, &target_ref);
-    let mut ws = match place {
-        Place::Projects => Workspace::create(&settings.projects_dir(), &name, request, target_ref)?,
-        Place::In(dir) => Workspace::create(dir, &name, request, target_ref)?,
-        Place::At(folder, existing) => {
-            if folder.join(craft_anything_engine::workspace::MANIFEST).is_file() {
-                Workspace::open(folder)?
-            } else {
-                Workspace::create_at(folder, &name, request, target_ref, existing)?
-            }
+    // An operating system is laid out in rebuild/, bin/, scratch/, source/, supporting/ and tools/
+    // (workspace::Layout::Os): a target folder laid out that way is the project itself, and a new
+    // OS project gets the folders, with the original in source/.
+    let os_folder = match &target_ref {
+        TargetRef::Local { path } if path.is_dir() && is_os_layout(path) => Some(path.clone()),
+        _ => None,
+    };
+    let os_kind = || kinds::KindRegistry::built_in().detect(request, &target_ref, "").is_some_and(|k| k.id() == kinds::os::OsKind::ID);
+    let original = match &target_ref {
+        TargetRef::Local { path } => Some(path.clone()),
+        _ => None,
+    };
+    let opened = |folder: &Path| folder.join(craft_anything_engine::workspace::MANIFEST).is_file();
+    let os_in = |dir: &Path| original.as_deref().filter(|_| os_kind()).map(|o| Workspace::create_os_in(dir, &name, request, o));
+    // A folder with files of its own that isn't laid out that way is edited in place as it is.
+    let empty = |folder: &Path| std::fs::read_dir(folder).map(|mut e| e.next().is_none()).unwrap_or(true);
+    let os = match (place, os_folder.as_deref()) {
+        (_, Some(folder)) if opened(folder) => Some(Workspace::open(folder)),
+        (_, Some(folder)) => Some(Workspace::create_os(folder, &name, request, None)),
+        (Place::At(folder, _), None) if !opened(folder) && (is_os_layout(folder) || (empty(folder) && os_kind())) => {
+            Some(Workspace::create_os(folder, &name, request, original.as_deref()))
         }
+        (Place::Projects, None) => os_in(&settings.projects_dir()),
+        (Place::In(dir), None) => os_in(dir),
+        (Place::At(..), None) => None,
+    };
+    let mut ws = match os {
+        Some(ws) => ws?,
+        None => match place {
+            Place::Projects => Workspace::create(&settings.projects_dir(), &name, request, target_ref)?,
+            Place::In(dir) => Workspace::create(dir, &name, request, target_ref)?,
+            Place::At(folder, existing) => {
+                if folder.join(craft_anything_engine::workspace::MANIFEST).is_file() {
+                    Workspace::open(folder)?
+                } else {
+                    Workspace::create_at(folder, &name, request, target_ref, existing)?
+                }
+            }
+        },
     };
     if let Some(s) = stack {
         ws.manifest.stack = s.name.clone();

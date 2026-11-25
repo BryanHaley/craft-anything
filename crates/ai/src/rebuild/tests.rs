@@ -5169,3 +5169,47 @@ fn a_kernel_target_is_an_operating_system() {
     assert_eq!(locate(d.path(), "os"), (d.path().join("kernel"), None));
     assert_eq!(locate(&d.path().join("kernel"), "os"), (d.path().join("kernel"), None));
 }
+
+/// A target folder laid out for an OS (rebuild/, bin/, scratch/, source/, supporting/, tools/) is
+/// the project itself, whatever place was picked; the brief says what each folder is for, and app/
+/// means rebuild/. A new OS project elsewhere gets the folders, with the original in source/.
+#[test]
+fn an_os_folder_is_its_own_project_with_its_folders_in_the_brief() {
+    let d = tempfile::tempdir().unwrap();
+    let settings = craft_anything_engine::Settings::default();
+    let os = d.path().join("system6");
+    for f in ["rebuild", "source", "support", "tools"] {
+        std::fs::create_dir_all(os.join(f)).unwrap();
+    }
+    std::fs::write(os.join("source").join("rom"), b"rom").unwrap();
+    let target = os.display().to_string();
+    let ws = project::new_project(&settings, &target, "Rebuild this OS in Rust", project::Place::In(&d.path().join("projects")), None, false, None).unwrap();
+    assert_eq!(ws.root, os);
+    assert_eq!(ws.manifest.layout, craft_anything_engine::workspace::Layout::Os);
+    for f in ["bin", "scratch"] {
+        assert!(os.join(f).is_dir(), "{f}/ is made");
+    }
+    assert!(!d.path().join("projects").exists(), "no second folder");
+    let b = brief(&ws, "os", true, false, None, false, None);
+    assert!(b.contains("say app/, use rebuild/") && b.contains("- support/ holds supporting material") && b.contains("- tools/ holds the toolchain"), "{b}");
+    assert!(b.contains("source/ holds the original (its binaries"), "{b}");
+    assert!(brief(&ws, "os", false, false, None, false, None).contains("Clean room never opens, lists or reads it"));
+    // Starting it again opens the same project.
+    let again = project::new_project(&settings, &target, "Carry on", project::Place::Projects, None, false, None).unwrap();
+    assert_eq!((again.root, again.manifest.request), (os.clone(), "Rebuild this OS in Rust".to_string()));
+    // An ordinary project's brief says nothing of it.
+    let usual = project::new_project(&settings, "-", "A notes app", project::Place::In(d.path()), None, false, None).unwrap();
+    assert!(!brief(&usual, "app", false, false, None, false, None).contains("use rebuild/"));
+
+    // A new OS project from a kernel: its own folder, with the kernel copied into source/.
+    let kernel = d.path().join("kernel");
+    std::fs::write(&kernel, b"\x7fELF").unwrap();
+    let request = "Rebuild this operating system kernel";
+    let target = TargetRef::Local { path: kernel.clone() };
+    assert_eq!(kind_of(request, &target, ""), "os");
+    {
+        let ws = project::new_project(&settings, &kernel.display().to_string(), request, project::Place::In(&d.path().join("new")), None, false, None).unwrap();
+        assert_eq!(ws.manifest.layout, craft_anything_engine::workspace::Layout::Os);
+        assert!(ws.root.join("source").join("kernel").is_file() && ws.root.join("tools").is_dir());
+    }
+}

@@ -383,11 +383,23 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
             let scratch = ws.map(Workspace::scratch_dir);
             // Followed through links, so a link in app/ can't lead a write out of it; and wherever
             // the agent opens a relative path from, so `craft.json` isn't taken for app/craft.json.
+            // An OS project's bin/ is where its builds go.
+            let bin = ws.and_then(Workspace::bin_dir);
             let ours = |p: &Path| {
                 app.as_ref().is_some_and(|app| {
-                    really_inside(app, p) || checks.as_ref().is_some_and(|c| really_inside(c, p)) || scratch.as_ref().is_some_and(|s| really_inside(s, p))
+                    really_inside(app, p)
+                        || checks.as_ref().is_some_and(|c| really_inside(c, p))
+                        || scratch.as_ref().is_some_and(|s| really_inside(s, p))
+                        || bin.as_ref().is_some_and(|b| really_inside(b, p))
                 }) && !ws.is_some_and(|w| w.is_own_record(p))
             };
+            // An OS project's source/, supporting/ and tools/ are never written, whoever asks.
+            let read_only = ws.map(Workspace::read_only_dirs).unwrap_or_default();
+            if let Some((_, what)) = read_only.iter().find(|(d, _)| opened_at(ws, &target).iter().any(|p| p.as_deref().is_some_and(|p| really_inside(d, p)))) {
+                return Decision::Deny(format!(
+                    "{target} is in {what}, which is read-only: write the rebuild in rebuild/, its builds in bin/ and your own files in scratch/."
+                ));
+            }
             if opened_at(ws, &target).iter().all(|p| p.as_deref().is_some_and(ours)) {
                 Decision::Allow
             } else {
@@ -842,6 +854,8 @@ fn split_commands(command: &str) -> Vec<String> {
 fn deletes_outside(command: &str, ws: Option<&Workspace>) -> bool {
     let temp = std::env::temp_dir();
     let roots: Vec<PathBuf> = ws.map(|w| w.root.clone()).into_iter().chain([temp, PathBuf::from("/tmp"), PathBuf::from("c:/tmp")]).collect();
+    // An OS project's source/, supporting/ and tools/ are in the project but never deleted from.
+    let kept: Vec<PathBuf> = ws.map(|w| w.read_only_dirs().into_iter().map(|(d, _)| d).collect()).unwrap_or_default();
     // Windows' own delete commands take switches like paths (`rmdir /s /q`, `del /f /q /a:h`): in
     // them a slash, one letter and an optional `:value` is a switch, not the folder `/s`.
     let lower = command.to_ascii_lowercase();
@@ -862,7 +876,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>) -> bool {
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
-        absolute && !roots.iter().any(|r| inside(r, Path::new(&tok)))
+        absolute && (!roots.iter().any(|r| inside(r, Path::new(&tok))) || kept.iter().any(|k| inside(k, Path::new(&tok))))
     })
 }
 
@@ -1020,6 +1034,23 @@ mod tests {
         assert!(off_limits(Some(&site), "Bash", &json!({"command": "curl -s https://example.com/robots.txt"})).is_some());
         assert!(off_limits(Some(&site), "Bash", &json!({"command": "npm run build"})).is_none());
         assert_eq!((host_of("https://user@Shop.Test:8443/a"), host_of("not a url")), (Some("shop.test".into()), None));
+    }
+
+    #[test]
+    fn auto_mode_writes_only_an_os_projects_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Workspace::create_os(dir.path(), "os", "Rebuild this OS", None).unwrap();
+        let write = |rel: &str| decide(Some(&w), "Write", &json!({"file_path": dir.path().join(rel).display().to_string()}));
+        assert_eq!(write("bin/kernel"), Decision::Allow);
+        assert_eq!(write("rebuild/main.c"), Decision::Allow);
+        assert_eq!(write("scratch/x.py"), Decision::Allow);
+        for rel in ["tools/cc", "source/rom", "supporting/a.md"] {
+            assert!(matches!(write(rel), Decision::Deny(ref why) if why.contains("read-only")), "{rel}: {:?}", write(rel));
+        }
+        let tools = dir.path().join("tools").display().to_string().replace('\\', "/");
+        assert!(deletes_outside(&format!("rm -rf {tools}/x"), Some(&w)), "never deleted from");
+        let bin = dir.path().join("bin").display().to_string().replace('\\', "/");
+        assert!(!deletes_outside(&format!("rm -rf {bin}/x"), Some(&w)));
     }
 
     #[test]

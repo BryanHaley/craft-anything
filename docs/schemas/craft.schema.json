@@ -113,6 +113,10 @@
       "type": "string",
       "default": ""
     },
+    "layout": {
+      "description": "How the project's folders are laid out ([`Layout`]): the usual app/ when left out.",
+      "$ref": "#/$defs/Layout"
+    },
     "name": {
       "type": "string"
     },
@@ -305,6 +309,21 @@
       "required": [
         "title",
         "passed"
+      ]
+    },
+    "Layout": {
+      "description": "How a project's folders are laid out.",
+      "oneOf": [
+        {
+          "description": "The usual: the build in app/ (or the project folder itself, `app_in_root`).",
+          "type": "string",
+          "const": "app"
+        },
+        {
+          "description": "An operating system's: rebuild/, bin/, scratch/, source/, supporting/ and tools/ (see the\nmodule's notes for what each holds and what the builder may do in it).",
+          "type": "string",
+          "const": "os"
+        }
       ]
     },
     "PageLikeness": {

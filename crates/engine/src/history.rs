@@ -106,6 +106,11 @@ fn run(root: &Path, args: &[&str]) -> Result<String, ToolError> {
     Ok(out.stdout_text())
 }
 
+/// Make `dir` a git repository (an OS project's rebuild/).
+pub(crate) fn init_repo(dir: &Path) -> Result<(), ToolError> {
+    run(dir, &["init", "-q"]).map(|_| ())
+}
+
 /// The project's history repository, made the first time it's needed.
 fn ready(ws: &Workspace, enabled: bool) -> Result<PathBuf, Off> {
     if !enabled {
@@ -131,11 +136,14 @@ fn ready(ws: &Workspace, enabled: bool) -> Result<PathBuf, Off> {
 /// What's kept: app/ and scratch/, without build output or big files. Written each snapshot, as
 /// the big files change.
 fn write_excludes(ws: &Workspace, root: &Path) {
-    let mut lines = vec!["# Written by Craft Anything: the history keeps app/ and scratch/.".to_string(), "/*".into(), "!/app/".into(), "!/scratch/".into()];
+    // The app's folder as the repository names it (app/, or an OS project's rebuild/).
+    let app = ws.app_dir().strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| "app".into());
+    let mut lines = vec![format!("# Written by Craft Anything: the history keeps {app}/ and scratch/."), "/*".into(), format!("!/{app}/"), "!/scratch/".into()];
     lines.extend(BUILD_DIRS.iter().map(|d| (*d).to_string()));
-    // An app with its own repository (started from the person's) is theirs: keep only scratch/.
+    // An app with its own repository (started from the person's, or an OS project's rebuild/) is
+    // theirs: keep only scratch/.
     if ws.app_dir().join(".git").exists() {
-        lines.push("/app/".into());
+        lines.push(format!("/{app}/"));
     }
     let mut seen = 0usize;
     for dir in [ws.app_dir(), ws.scratch_dir()] {

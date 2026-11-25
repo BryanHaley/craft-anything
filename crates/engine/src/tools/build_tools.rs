@@ -129,7 +129,8 @@ pub struct ProgramParams {
     /// A file (a project path) given to it on stdin, instead of `stdin`.
     #[serde(default)]
     pub stdin_file: Option<String>,
-    /// Where it runs: "app" (default) or "scratch".
+    /// Where it runs: "app" (default) or "scratch"; in an OS project also "bin" (and "rebuild",
+    /// the same as "app").
     #[serde(default)]
     pub cwd: Option<String>,
     /// Show stdout as hex too (it's shown as hex anyway when it isn't text).
@@ -183,8 +184,26 @@ fn program_path(ctx: &Ctx<'_>, ws: &Workspace, program: &str) -> Result<PathBuf,
         return Ok(p.to_path_buf());
     }
     let given = program.replace('\\', "/");
-    if given.starts_with("scratch/") || given.starts_with("app/") {
+    if given.starts_with("scratch/") || (given.starts_with("app/") && ws.manifest.layout != crate::workspace::Layout::Os) {
         return Ok(ws.root.join(&given));
+    }
+    // An OS project's own folders by name: rebuild/ (or app/), bin/ and tools/; source/ holds the
+    // original, which only Deep mode runs.
+    if ws.manifest.layout == crate::workspace::Layout::Os {
+        let first = given.split('/').next().unwrap_or_default();
+        if first == "app" {
+            return in_project(ws, &given);
+        }
+        if [crate::workspace::OS_REBUILD, crate::workspace::OS_BIN, crate::workspace::OS_TOOLS].contains(&first) {
+            return Ok(ws.root.join(&given));
+        }
+        if first == crate::workspace::OS_SOURCE {
+            if ctx.session.clean_room() {
+                return Err(ToolError::new(ErrorCode::FeatureMissing, "Clean room never runs the original's code this way.")
+                    .with_remediation("Turn on Deep mode to probe the original program."));
+            }
+            return Ok(ws.root.join(&given));
+        }
     }
     // A bare name (cargo, python) is looked up on PATH by the runner.
     if !given.contains('/') {
@@ -204,10 +223,12 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let p: ProgramParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let program = program_path(ctx, &ws, &p.program)?;
-    let cwd = match p.cwd.as_deref().unwrap_or("app") {
-        "app" => ws.app_dir(),
-        "scratch" => ws.scratch_dir(),
-        other => return Err(ToolError::invalid(format!("cwd is \"app\" or \"scratch\", not {other:?}"))),
+    let cwd = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
+        ("app" | "rebuild", _) => ws.app_dir(),
+        ("scratch", _) => ws.scratch_dir(),
+        ("bin", Some(bin)) => bin,
+        (other, None) => return Err(ToolError::invalid(format!("cwd is \"app\" or \"scratch\", not {other:?}"))),
+        (other, Some(_)) => return Err(ToolError::invalid(format!("cwd is \"rebuild\", \"bin\" or \"scratch\", not {other:?}"))),
     };
     std::fs::create_dir_all(&cwd).map_err(|e| ToolError::io(cwd.display(), e))?;
     let stdin = match (&p.stdin, &p.stdin_file) {
@@ -447,6 +468,16 @@ pub(super) fn workspace(ctx: &Ctx<'_>) -> Result<Workspace, ToolError> {
 /// Models often write the project's folders from the root (`/app/src/main.rs`): a path like that
 /// whose first folder the project has is read inside the project, where it was meant (#24).
 fn in_project(ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
+    // An OS project's build is rebuild/: `app/...`, as briefs and checks name the app, means it.
+    let aliased;
+    let rel = match ws.manifest.layout {
+        crate::workspace::Layout::Os if rel.replace('\\', "/").trim_end_matches('/') == "app" => crate::workspace::OS_REBUILD,
+        crate::workspace::Layout::Os if rel.replace('\\', "/").starts_with("app/") => {
+            aliased = format!("{}/{}", crate::workspace::OS_REBUILD, rel.get(4..).unwrap_or_default());
+            aliased.as_str()
+        }
+        _ => rel,
+    };
     let from_root = rel.trim_start_matches(['/', '\\']);
     let names_a_folder = from_root != rel
         && from_root.split(['/', '\\']).next().is_some_and(|first| !first.is_empty() && (ws.root.join(first).is_dir() || ws.root.join(first) == ws.app_dir()));
@@ -483,6 +514,11 @@ fn readable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<(PathBuf, bool),
         // Deep mode: original/ names the original's folder, whatever the project holds.
         (Some(_), Some(_)) => ToolError::invalid(format!("{rel} is outside the original's folder.")),
         _ => match in_project(ws, rel) {
+            // An OS project's source/ is the original: Clean room never looks inside it.
+            Ok(p) if ctx.session.clean_room() && ws.source_dir().is_some_and(|s| really_inside(&s, &p)) => {
+                return Err(ToolError::new(ErrorCode::FeatureMissing, format!("{rel} is in source/, the original, which Clean room never looks inside."))
+                    .with_remediation("Work from what the person and the studies say about it; Deep mode reads the original."));
+            }
             Ok(p) => return Ok((p, false)),
             Err(e) => e,
         },
@@ -508,7 +544,13 @@ pub(super) fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathB
         return Err(ToolError::invalid(format!("{rel} is in the original's folder, which is read-only."))
             .with_remediation("Write the app's files in app/, and your own scripts and notes in scratch/."));
     }
-    in_project(ws, rel)
+    let path = in_project(ws, rel)?;
+    // An OS project's source/, supporting/ and tools/ are read (and the tools run), never written.
+    if let Some((_, what)) = ws.read_only_dirs().iter().find(|(d, _)| really_inside(d, &path)) {
+        return Err(ToolError::invalid(format!("{rel} is in {what}, which is read-only."))
+            .with_remediation("Write the rebuild in rebuild/, what it builds in bin/, and your own scripts and notes in scratch/."));
+    }
+    Ok(path)
 }
 
 /// A path in the original's folder as the builder names it (`original/<path>`).
@@ -741,8 +783,9 @@ fn place_note(ws: &Workspace, path: &Path) -> Option<&'static str> {
             "Only scratch/FACTS.md is kept word for word when the conversation is compacted: add these facts to it rather than keeping a second file.",
         );
     }
-    // Scratch is where the brief sends notes and helper scripts.
-    if inside(&scratch, path) {
+    // Scratch is where the brief sends notes and helper scripts; an OS project's bin/ is where its
+    // builds go.
+    if inside(&scratch, path) || ws.bin_dir().is_some_and(|b| inside(&b, path)) {
         return None;
     }
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
@@ -1066,6 +1109,50 @@ mod tests {
         let ws = Workspace::create(&dir, "SCZ", "The same game", TargetRef::Local { path: game.path().join("SCZ.exe") }).unwrap();
         s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         (game, ws, Engine::new(s))
+    }
+
+    /// An OS project ([`crate::workspace::Layout::Os`]) in Deep mode or Clean room.
+    fn os_project(deep: bool) -> (tempfile::TempDir, Workspace, Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["source", "tools/bin", "supporting"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        std::fs::write(dir.path().join("source").join("rom.txt"), "the original\n").unwrap();
+        std::fs::write(dir.path().join("tools").join("bin").join("cc.txt"), "a tool\n").unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = deep;
+        let ws = Workspace::create_os(dir.path(), "os", "Rebuild this OS", None).unwrap();
+        s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        (dir, ws, Engine::new(s))
+    }
+
+    #[test]
+    fn an_os_project_writes_only_its_own_three_folders() {
+        let (dir, _ws, e) = os_project(true);
+        for p in ["rebuild/src/main.rs", "bin/kernel", "scratch/notes.md"] {
+            call(&e, "build_file_write", json!({"path": p, "content": "x"})).unwrap();
+        }
+        // app/ means rebuild/ there.
+        call(&e, "build_file_write", json!({"path": "app/Cargo.toml", "content": "[package]"})).unwrap();
+        assert!(dir.path().join("rebuild").join("Cargo.toml").is_file());
+        assert!(!dir.path().join("app").exists());
+        for p in ["source/new", "tools/bin/cc.txt", "supporting/notes.md"] {
+            let err = call(&e, "build_file_write", json!({"path": p, "content": "x"})).unwrap_err();
+            assert!(err.message.contains("read-only"), "{p}: {}", err.message);
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("tools").join("bin").join("cc.txt")).unwrap(), "a tool\n");
+        // Deep mode reads the original and the tools.
+        assert!(call(&e, "build_file_read", json!({"path": "source/rom.txt"})).unwrap()["text"].as_str().unwrap().contains("original"));
+        assert!(call(&e, "build_file_read", json!({"path": "tools/bin/cc.txt"})).is_ok());
+    }
+
+    #[test]
+    fn clean_room_never_reads_an_os_projects_source() {
+        let (_dir, _ws, e) = os_project(false);
+        let err = call(&e, "build_file_read", json!({"path": "source/rom.txt"})).unwrap_err();
+        assert!(err.message.contains("Clean room"), "{}", err.message);
+        assert!(call(&e, "build_files_list", json!({"path": "source"})).is_err());
+        assert!(call(&e, "build_file_read", json!({"path": "tools/bin/cc.txt"})).is_ok(), "the toolchain is still read");
     }
 
     #[test]
