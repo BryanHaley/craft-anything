@@ -1022,6 +1022,9 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     Ok(ToolOutput::evidence(e))
 }
 
+/// The most entries of a pointer table [`native_data_show`] lists.
+const MAX_TABLE_ENTRIES: usize = 64;
+
 fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: DataTypeParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -1090,8 +1093,20 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                 {
                     n += 1;
                 }
+                // A symbol's own size bounds the table (the next object may start with pointers too).
+                if let Some(size) = img.bin.symbols.iter().find(|s| s.addr == a && s.size > 0).map(|s| s.size as usize) {
+                    n = n.min((size / ptr).max(1));
+                }
+                // Each entry with what it points to, so a table of strings reads as its strings.
+                let entries: Vec<Value> = (0..n.min(MAX_TABLE_ENTRIES))
+                    .filter_map(|i| {
+                        let at = a + (i * ptr) as u64;
+                        let v = img.bin.read_ptr(&img.data, at)?;
+                        Some(json!({"at": hex(at), "value": hex(v), "target": describe(v)}))
+                    })
+                    .collect();
                 let ty = if n > 1 { format!("pointer[{n}]") } else { "pointer".into() };
-                (ty, json!({"value": hex(v), "target": describe(v), "table_length": n}), Confidence::Inferred)
+                (ty, json!({"value": hex(v), "target": describe(v), "table_length": n, "entries": entries}), Confidence::Inferred)
             } else if let Some(v) = rd(4) {
                 (
                     "u32".into(),
@@ -1118,6 +1133,28 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// A table of pointers reads as every entry with what it points to (a table of names reads as
+    /// its names), so an audit can compare a lookup function with the table it stands in for.
+    #[test]
+    fn a_pointer_table_lists_each_entry() {
+        let mut b = vec![0u8; 0x40];
+        b[0..8].copy_from_slice(&0x1020u64.to_le_bytes());
+        b[8..16].copy_from_slice(&0x1028u64.to_le_bytes());
+        b[0x20..0x26].copy_from_slice(b"alpha\0");
+        b[0x28..0x2e].copy_from_slice(b"bravo\0");
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("table.bin");
+        std::fs::write(&f, &b).unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        call(&e, "core_target_open", json!({"path": f, "format": "raw-binary", "architecture": "x86_64", "entry_point": "0x1000"}));
+        let r = call(&e, "native_data_show", json!({"address": "0x1000"}));
+        assert_eq!(r["result"]["type"], "pointer[2]", "{r}");
+        let entries = r["result"]["value"]["entries"].as_array().expect("entries");
+        let texts: Vec<&str> = entries.iter().filter_map(|e| e["target"]["text"].as_str()).collect();
+        assert_eq!(texts, ["alpha", "bravo"], "{r}");
+        assert_eq!(entries[1]["at"], "0x1008");
+    }
 
     /// Code the built-in decoder can't read (here the fixture with a machine number no architecture uses)
     /// is listed from its symbols; disassembling it is refused, and the batch decompiler says per

@@ -95,6 +95,23 @@ pub fn question(name: &str, file: &str, code: &str, original: &str, pseudo: &str
     format!("The rebuild's function {name} (app/{file}):\n```\n{code}\n```\n\nThe original's routine {original}, decompiled:\n```\n{pseudo}\n```")
 }
 
+/// The question when the original is data, not a routine (a table of strings a function of the
+/// rebuild looks things up in): its contents as read from the file, instead of pseudo-C.
+pub fn data_question(name: &str, file: &str, code: &str, original: &str, contents: &str) -> String {
+    format!(
+        "The rebuild's function {name} (app/{file}):\n```\n{code}\n```\n\nThe original's {original} is data, not a routine: the rebuild's function stands in for it (looks things up in it, or makes it). Its contents, as read from the original's file:\n```\n{contents}\n```\nCompare what the function gives for each entry with the data: every entry, in order, with its exact value (a string's spaces and padding count). In each difference, `original` is the data's entry."
+    )
+}
+
+/// The original's `original` read as data, when there is data there to read: what it looks like
+/// (a pointer table with each entry and what it points to, a string, a number), as text.
+fn data_contents(cx: &CheckCx, original: &str) -> Option<String> {
+    let out = cx.call("native_data_show", json!({"address": accuracy::original_ref(original)})).ok()?.to_json();
+    let r = out.get("result")?;
+    let shown = json!({"name": r.get("name"), "section": r.get("section"), "type": r.get("type"), "value": r.get("value")});
+    serde_json::to_string_pretty(&shown).ok()
+}
+
 pub struct AccuracyAuditCheck;
 
 impl AccuracyAuditCheck {
@@ -179,17 +196,22 @@ impl Check for AccuracyAuditCheck {
                 claims.push(Claim::new(format!("{} is in app/{} as map.json says", m.name, m.file), false, "not found"));
                 continue;
             };
-            let pseudo = match cx
+            let (pseudo, data) = match cx
                 // "start (0x80000058)" is asked for by its address.
                 .call(
                     "native_function_pseudocode",
                     json!({"function": accuracy::original_ref(original), "limit": craft_anything_engine::tools::native_function::PSEUDO_MAX_PAGE}),
                 ) {
-                Ok(out) => out.to_json().pointer("/result/pseudo_code").and_then(Value::as_str).unwrap_or_default().to_string(),
-                Err(e) => {
-                    couldnt.push(format!("{} (the original's {original} couldn't be decompiled: {})", m.name, e.message));
-                    continue;
-                }
+                Ok(out) => (out.to_json().pointer("/result/pseudo_code").and_then(Value::as_str).unwrap_or_default().to_string(), false),
+                // Not a routine: data the function stands in for (xv6's `states.0`, the table of
+                // process-state names `state_name` looks up) is audited against its contents.
+                Err(e) => match data_contents(cx, original) {
+                    Some(contents) => (contents, true),
+                    None => {
+                        couldnt.push(format!("{} (the original's {original} couldn't be decompiled: {})", m.name, e.message));
+                        continue;
+                    }
+                },
             };
             let hash = hash_of(&code, &pseudo);
             let verdict = match record.functions.get(&m.name).filter(|a| a.hash == hash) {
@@ -200,7 +222,9 @@ impl Check for AccuracyAuditCheck {
                 None => {
                     cx.say(&format!("Auditing {} against the original's {original}, line by line…", m.name));
                     let ask = |extra: &str| {
-                        let text = format!("{}{extra}", question(&m.name, &m.file, &code, original, &pseudo));
+                        let asked =
+                            if data { data_question(&m.name, &m.file, &code, original, &pseudo) } else { question(&m.name, &m.file, &code, original, &pseudo) };
+                        let text = format!("{asked}{extra}");
                         cx.ask_builder_model(AUDIT_SYSTEM, vec![crate::model::Block::Text { text }])
                     };
                     // A reply not in the asked shape is asked for once more.

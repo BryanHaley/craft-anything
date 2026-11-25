@@ -5028,6 +5028,49 @@ fn the_audit_compares_each_function_with_the_originals_routine() {
     assert_eq!(std::fs::read_to_string(app.join("accuracy/audit.json")).unwrap(), notes, "the builder's file is left as it was");
 }
 
+/// A function that stands in for the original's data (xv6's `state_name` for its table of state
+/// names) is audited against the data's contents, which can't be decompiled: before, it was
+/// listed as not audited every round.
+#[test]
+fn the_audit_compares_a_function_with_the_originals_data() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let (elf, l) = craft_anything_testkit::elf64(craft_anything_testkit::ElfArch::X86_64, true);
+    let original = d.path().join("prog");
+    std::fs::write(&original, &elf).unwrap();
+    let ws = Workspace::create(d.path(), "Prog", "The same program", TargetRef::Local { path: original.clone() }).unwrap();
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("accuracy")).unwrap();
+    std::fs::write(app.join("src/main.rs"), "fn main() {}\n\nfn greeting() -> &'static str {\n    \"Hello, Craft!\"\n}\n").unwrap();
+    let map = format!(r#"{{"version": 1, "functions": [{{"name": "greeting", "file": "src/main.rs", "original": "msg ({:#x})"}}]}}"#, l.rodata_va);
+    std::fs::write(app.join("accuracy/map.json"), map).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([turn(vec![Block::Text { text: r#"{"matches": true, "differences": []}"#.into() }], StopReason::EndTurn)]),
+        seen: seen.clone(),
+    };
+    let mut w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let slot = crate::agent::ModelSlot {
+        name: "GMK".into(),
+        model: Box::new(script),
+        local: true,
+        effort: None,
+        max_turns: 1,
+        context_tokens: 0,
+        compact: None,
+        stall: None,
+    };
+    w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
+    let result = w.run_checks(&ws, &AuditKind, 1).unwrap().remove(0);
+    assert!(result.passed && !result.note.contains("Not audited"), "{}", result.note);
+    let asked = seen.lock().unwrap()[0][0].text();
+    assert!(asked.contains("is data, not a routine") && asked.contains(craft_anything_testkit::HELLO), "{asked}");
+    assert!(asked.contains("fn greeting() -> &'static str"), "{asked}");
+}
+
 /// A kind with only the audit, for the test above.
 struct AuditKind;
 
