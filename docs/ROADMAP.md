@@ -1096,6 +1096,25 @@ Owner: open · Status: in progress
 - [x] Codex's and Grok Build's `config.toml` keep their Windows line endings when setup adds or
       removes our entry.
       — claimed: Plastic-time, branch bugfix/r2.2-toml-config-crlf
+- [ ] Bring main into branch feature/r2.2-tool-picker before its PR: the branch left main on
+      2026-11-10, and a trial merge conflicts in 77 files. Of main's work since, these matter most
+      to long Deep-mode builds and should be checked after the merge (b8440671, a missing check
+      tool not blamed on the build, is already ported):
+      - f1ee073d: a Claude Code turn's prompt-cache writes counted as input tokens
+      - 55ff4a1e, 21affde5: the builder's read and edit tools refuse a project file over 16 MB
+        (an OS rebuild keeps disk and ROM images in its folders)
+      - c9e21e82: a new Claude Code conversation when the saved one has grown too long
+      - 00138122, 6f02634b, 256f3c39, e8f7b7df, 7994cfc2, 35afb55c: stopping Ghidra's analysis
+        from the project
+      - cc9d50fc, 0a4720ea, f9f08662, 70ea7885: the built-in pseudo-C's argument, pair and
+        cross-reference fixes
+      - a6f2a491, 51813bea: a Claude API builder drops stale thinking blocks after a summary,
+        and reads its conversation from the prompt cache on each step
+      - ecf65040, 22529d8d, 5538adbc: notes handed to an API builder between tool calls, the
+        investigation refreshed when a stopped check ends a turn, and a consent refusal that
+        says why
+      - The two tests of b8440671 left out of the port, which need the Go toolchain catalogue
+        and `workspace::absolute` from main
 
 ### R2.4 Runtime study for apps and games (with consent)
 Owner: maintainers · Status: in progress

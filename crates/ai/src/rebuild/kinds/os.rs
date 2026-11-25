@@ -571,7 +571,7 @@ impl Check for KernelBuildCheck {
                 }
                 Err(e) => {
                     passed = false;
-                    notes.push(format!("Couldn't build {what}: {e}"));
+                    notes.push(format!("Couldn't build {what}: {}", e.message));
                 }
             }
         }
