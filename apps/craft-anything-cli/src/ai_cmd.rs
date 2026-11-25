@@ -88,6 +88,63 @@ pub enum AiCommand {
     /// Choose the backend that takes a game's own files out after the study, in Deep mode (an API
     /// backend such as Kimi K3 through OpenRouter; leave the name out to turn it off).
     Extractor { name: Option<String> },
+    /// See or change what a long build on an API backend depends on (leave every option out to see
+    /// them). Each takes a value or `default`; on/off options take `on` or `off`.
+    Options {
+        name: String,
+        /// The model can look at pictures (on for Claude unless set).
+        #[arg(long)]
+        vision: Option<String>,
+        /// A second session picks the tools each message is offered, up to --tool-limit.
+        #[arg(long)]
+        pick_tools: Option<String>,
+        /// The most tools offered when tools are picked (128 unless set).
+        #[arg(long)]
+        tool_limit: Option<String>,
+        /// The most tokens the picked tools' descriptions may take.
+        #[arg(long)]
+        tool_budget_tokens: Option<String>,
+        /// Summarise the oldest part of a long conversation into notes instead of cutting it.
+        #[arg(long)]
+        auto_compact: Option<String>,
+        /// Messages kept word for word at each end of the conversation when it's summarised.
+        #[arg(long)]
+        compact_keep: Option<String>,
+        /// Tokens of conversation before it's trimmed and summarised.
+        #[arg(long)]
+        context_tokens: Option<String>,
+        /// The most requests sent in a minute.
+        #[arg(long)]
+        requests_per_minute: Option<String>,
+        /// Seconds a request may go with nothing from the model before it's sent again.
+        #[arg(long)]
+        stall_secs: Option<String>,
+        /// The most model steps for each message.
+        #[arg(long)]
+        max_turns: Option<String>,
+    },
+}
+
+/// `on`, `off` or `default` for an on/off option of `ai options`.
+fn on_off(flag: &str, v: Option<&String>) -> Result<Option<Option<bool>>, ToolError> {
+    match v.map(|s| s.trim().to_lowercase()) {
+        None => Ok(None),
+        Some(s) if s == "default" => Ok(Some(None)),
+        Some(s) if s == "on" || s == "true" => Ok(Some(Some(true))),
+        Some(s) if s == "off" || s == "false" => Ok(Some(Some(false))),
+        Some(s) => Err(ToolError::invalid(format!("--{flag} {s:?} isn't on, off or default."))),
+    }
+}
+
+/// A count or `default` for a number option of `ai options`.
+fn count<T: std::str::FromStr>(flag: &str, v: Option<&String>) -> Result<Option<Option<T>>, ToolError> {
+    match v.map(|s| s.trim().to_lowercase()) {
+        None => Ok(None),
+        Some(s) if s == "default" => Ok(Some(None)),
+        Some(s) => {
+            s.replace('_', "").parse().map(|n| Some(Some(n))).map_err(|_| ToolError::invalid(format!("--{flag} {s:?} isn't a whole number or default.")))
+        }
+    }
 }
 
 fn hub(cli: &Cli) -> Result<AiHub, ToolError> {
@@ -368,6 +425,64 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 }
                 Err(e) => fail(&e, f),
             }
+        }
+        AiCommand::Options {
+            name,
+            vision,
+            pick_tools,
+            tool_limit,
+            tool_budget_tokens,
+            auto_compact,
+            compact_keep,
+            context_tokens,
+            requests_per_minute,
+            stall_secs,
+            max_turns,
+        } => {
+            let parsed = (|| -> Result<craft_anything_ai::LongBuildOptions, ToolError> {
+                Ok(craft_anything_ai::LongBuildOptions {
+                    vision: on_off("vision", vision.as_ref())?,
+                    pick_tools: on_off("pick-tools", pick_tools.as_ref())?,
+                    tool_limit: count("tool-limit", tool_limit.as_ref())?,
+                    tool_budget_tokens: count("tool-budget-tokens", tool_budget_tokens.as_ref())?,
+                    auto_compact: on_off("auto-compact", auto_compact.as_ref())?,
+                    compact_keep: count("compact-keep", compact_keep.as_ref())?,
+                    context_tokens: count("context-tokens", context_tokens.as_ref())?,
+                    requests_per_minute: count("requests-per-minute", requests_per_minute.as_ref())?,
+                    stall_secs: count("stall-secs", stall_secs.as_ref())?,
+                    max_turns: count("max-turns", max_turns.as_ref())?,
+                })
+            })();
+            let change = match parsed {
+                Ok(c) => c,
+                Err(e) => return fail(&e, f),
+            };
+            if change != craft_anything_ai::LongBuildOptions::default()
+                && let Err(e) = hub.set_long_build_options(name, &change)
+            {
+                return fail(&e, f);
+            }
+            let Some(o) = hub.options().remove(name.as_str()) else {
+                return fail(&ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`."), f);
+            };
+            // Unset shows as null: the option's default.
+            emit(
+                &json!({
+                    "name": name,
+                    "vision": o.vision,
+                    "pick_tools": o.pick_tools,
+                    "tool_limit": o.tool_limit,
+                    "tool_budget_tokens": o.tool_budget_tokens,
+                    "auto_compact": o.auto_compact,
+                    "compact_keep": o.compact_keep,
+                    "context_tokens": o.context_tokens,
+                    "requests_per_minute": o.requests_per_minute,
+                    "stall_secs": o.stall_secs,
+                    "max_turns": o.max_turns,
+                }),
+                f,
+            );
+            0
         }
         AiCommand::Program { name, path } => match hub.set_command(name, path.as_deref()) {
             Ok(found) => {

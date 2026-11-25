@@ -1523,3 +1523,23 @@ Note a hypothesis	가설 기록
 Types from debug info	디버그 정보의 타입
 Type layout	타입 레이아웃
 Lint the app's code	앱 코드 린트
+An OS	운영 체제
+Pick the operating system's folder	운영 체제 폴더 선택
+For example: the same system, written in Rust	예: 같은 시스템을 Rust로 작성
+Rebuild this operating system	이 운영 체제 다시 만들기
+Rebuild just its kernel	커널만 다시 만들기
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	프로젝트는 rebuild, bin, scratch, source, supporting, tools로 나뉘며, 이미 있는 폴더는 그대로 둡니다.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	딥 모드에 더해, 다시 만든 것이 원본과 일치함을 증명합니다: 이름, 인터페이스, 중요한 루틴.
+Long builds	긴 빌드
+Sees pictures	이미지를 볼 수 있음
+Picks its tools	도구를 직접 고름
+Most tools	최대 도구 수
+Tokens for tool descriptions	도구 설명용 토큰
+Summarises long conversations	긴 대화를 요약함
+Messages kept at each end	양 끝에 남길 메시지 수
+Context (tokens)	컨텍스트 (토큰)
+Requests a minute	분당 요청 수
+Seconds to wait for a reply	응답을 기다리는 초
+Most steps for a message	메시지당 최대 단계 수
+Leave a number at 0 for the usual value.	평소 값을 쓰려면 숫자를 0으로 두세요.
+Change an AI's options for long builds	긴 빌드를 위한 AI 옵션 변경

@@ -5213,3 +5213,32 @@ fn an_os_folder_is_its_own_project_with_its_folders_in_the_brief() {
         assert!(ws.root.join("source").join("kernel").is_file() && ws.root.join("tools").is_dir());
     }
 }
+
+/// The app's "An operating system" (`os`): an empty folder picked for one becomes the project
+/// with all six folders, and a folder of the original's files is copied into a new project's
+/// source/, whatever the request's words say.
+#[test]
+fn an_os_picked_in_the_app_gets_its_folders_whatever_the_words() {
+    use craft_anything_engine::workspace::Layout;
+    let d = tempfile::tempdir().unwrap();
+    let projects = d.path().join("projects");
+    let empty = d.path().join("system6");
+    std::fs::create_dir_all(&empty).unwrap();
+    let request = "Make my own version of this";
+    let target = TargetRef::Local { path: empty.clone() };
+    let ws = project::create_workspace(&projects, "s", request, target.clone(), project::Place::Projects, true).unwrap();
+    assert_eq!((ws.root.clone(), ws.manifest.layout), (empty.clone(), Layout::Os));
+    assert!(empty.join("tools").is_dir() && empty.join("source").is_dir());
+    assert!(!projects.exists(), "no second folder");
+
+    let files = d.path().join("disk");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("System"), b"sys").unwrap();
+    let target = TargetRef::Local { path: files.clone() };
+    let ws = project::create_workspace(&projects, "s", request, target.clone(), project::Place::Projects, true).unwrap();
+    assert_eq!(ws.manifest.layout, Layout::Os);
+    assert!(ws.root.starts_with(&projects) && ws.root.join("source").join("System").is_file(), "{}", ws.root.display());
+    // Without the choice, the same words make an ordinary project.
+    let plain = project::create_workspace(&projects, "a", request, target, project::Place::Projects, false).unwrap();
+    assert_eq!(plain.manifest.layout, Layout::App);
+}

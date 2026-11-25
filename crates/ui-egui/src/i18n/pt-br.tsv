@@ -1523,3 +1523,23 @@ Note a hypothesis	Anotar uma hipótese
 Types from debug info	Tipos das informações de depuração
 Type layout	Layout de um tipo
 Lint the app's code	Analisar o código do app (lint)
+An OS	Um sistema operacional
+Pick the operating system's folder	Escolha a pasta do sistema operacional
+For example: the same system, written in Rust	Por exemplo: o mesmo sistema, escrito em Rust
+Rebuild this operating system	Reconstruir este sistema operacional
+Rebuild just its kernel	Reconstruir só o kernel dele
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	O projeto dele é organizado em rebuild, bin, scratch, source, supporting e tools; as pastas que ele já tem são mantidas.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Profundo, e a reconstrução prova que corresponde ao original: seus nomes, interfaces e rotinas importantes.
+Long builds	Builds longos
+Sees pictures	Vê imagens
+Picks its tools	Escolhe suas ferramentas
+Most tools	Máximo de ferramentas
+Tokens for tool descriptions	Tokens para descrições de ferramentas
+Summarises long conversations	Resume conversas longas
+Messages kept at each end	Mensagens mantidas em cada ponta
+Context (tokens)	Contexto (tokens)
+Requests a minute	Pedidos por minuto
+Seconds to wait for a reply	Segundos de espera por uma resposta
+Most steps for a message	Máximo de passos por mensagem
+Leave a number at 0 for the usual value.	Deixe um número em 0 para o valor de sempre.
+Change an AI's options for long builds	Mudar as opções de uma IA para builds longos

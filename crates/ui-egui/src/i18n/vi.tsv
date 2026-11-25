@@ -1523,3 +1523,23 @@ Note a hypothesis	Ghi lại một giả thuyết
 Types from debug info	Các kiểu từ thông tin gỡ lỗi
 Type layout	Bố cục của kiểu
 Lint the app's code	Kiểm tra mã của ứng dụng
+An OS	Một hệ điều hành
+Pick the operating system's folder	Chọn thư mục của hệ điều hành
+For example: the same system, written in Rust	Ví dụ: cùng hệ thống đó, viết bằng Rust
+Rebuild this operating system	Làm lại hệ điều hành này
+Rebuild just its kernel	Chỉ làm lại nhân của nó
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Dự án của nó được chia thành rebuild, bin, scratch, source, supporting và tools; các thư mục đã có được giữ nguyên.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Sâu, và bản dựng chứng minh nó khớp với bản gốc: tên, giao diện và các thủ tục quan trọng.
+Long builds	Bản dựng dài
+Sees pictures	Xem được hình ảnh
+Picks its tools	Tự chọn công cụ
+Most tools	Số công cụ tối đa
+Tokens for tool descriptions	Token cho mô tả công cụ
+Summarises long conversations	Tóm tắt các cuộc trò chuyện dài
+Messages kept at each end	Tin nhắn giữ lại ở mỗi đầu
+Context (tokens)	Ngữ cảnh (token)
+Requests a minute	Yêu cầu mỗi phút
+Seconds to wait for a reply	Số giây chờ trả lời
+Most steps for a message	Số bước tối đa cho mỗi tin nhắn
+Leave a number at 0 for the usual value.	Để số là 0 để dùng giá trị thông thường.
+Change an AI's options for long builds	Đổi tùy chọn của một AI cho bản dựng dài

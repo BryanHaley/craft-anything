@@ -1523,3 +1523,23 @@ Note a hypothesis	Märgi hüpotees üles
 Types from debug info	Tüübid silumisteabest
 Type layout	Tüübi paigutus
 Lint the app's code	Kontrolli rakenduse koodi
+An OS	Operatsioonisüsteem
+Pick the operating system's folder	Vali operatsioonisüsteemi kaust
+For example: the same system, written in Rust	Näiteks: sama süsteem, Rustis kirjutatud
+Rebuild this operating system	Ehita see operatsioonisüsteem uuesti
+Rebuild just its kernel	Ehita uuesti ainult selle tuum
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Selle projekt on jaotatud kaustadesse rebuild, bin, scratch, source, supporting ja tools; kaustad, mis tal juba on, jäävad alles.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Põhjalik, ja ehitus tõestab, et see vastab originaalile: selle nimed, liidesed ja olulised rutiinid.
+Long builds	Pikad ehitused
+Sees pictures	Näeb pilte
+Picks its tools	Valib oma tööriistad
+Most tools	Kõige rohkem tööriistu
+Tokens for tool descriptions	Märgid tööriistade kirjelduste jaoks
+Summarises long conversations	Teeb pikkadest vestlustest kokkuvõtte
+Messages kept at each end	Mõlemast otsast alles jäetud sõnumid
+Context (tokens)	Kontekst (märgid)
+Requests a minute	Päringuid minutis
+Seconds to wait for a reply	Sekundid vastuse ootamiseks
+Most steps for a message	Kõige rohkem samme sõnumi kohta
+Leave a number at 0 for the usual value.	Jäta number 0 peale, et kasutada tavalist väärtust.
+Change an AI's options for long builds	Muuda tehisintellekti valikuid pikkade ehituste jaoks

@@ -1523,3 +1523,23 @@ Note a hypothesis	Записать гипотезу
 Types from debug info	Типы из отладочной информации
 Type layout	Раскладка типа
 Lint the app's code	Проверить код приложения (линтер)
+An OS	Операционная система
+Pick the operating system's folder	Выбери папку операционной системы
+For example: the same system, written in Rust	Например: та же система, написанная на Rust
+Rebuild this operating system	Пересобрать эту операционную систему
+Rebuild just its kernel	Пересобрать только её ядро
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Её проект разложен по папкам rebuild, bin, scratch, source, supporting и tools; уже имеющиеся папки сохраняются.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Глубоко, и сборка доказывает, что совпадает с оригиналом: имена, интерфейсы и важные процедуры.
+Long builds	Долгие сборки
+Sees pictures	Видит изображения
+Picks its tools	Сам выбирает инструменты
+Most tools	Наибольшее число инструментов
+Tokens for tool descriptions	Токены на описания инструментов
+Summarises long conversations	Сжимает длинные разговоры в заметки
+Messages kept at each end	Сообщения, сохраняемые с каждого конца
+Context (tokens)	Контекст (токены)
+Requests a minute	Запросов в минуту
+Seconds to wait for a reply	Секунды ожидания ответа
+Most steps for a message	Наибольшее число шагов на сообщение
+Leave a number at 0 for the usual value.	Оставь число 0 для обычного значения.
+Change an AI's options for long builds	Изменить параметры ИИ для долгих сборок

@@ -349,6 +349,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     let mut folder_drafts = std::mem::take(&mut app.folder_inputs);
     let (mut pick_model, mut chosen_model, mut close_picker) = (None, None, false);
     let mut chosen_effort = None;
+    let mut long_change = None;
     let (mut pick_agent_model, mut chosen_agent_model, mut remote_program) = (None, None, None);
     let (mut tune_models, mut save_tuning) = (Vec::new(), None);
     // The AI whose Remove was pressed once: asked again before its key is deleted.
@@ -536,6 +537,13 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             }
                         });
                     }
+                    // What a long build on it depends on: for the built-in loop, not an agent app.
+                    if b.kind != BackendKind::AgentCli {
+                        let o = app.backend_options.get(&b.name).cloned().unwrap_or_default();
+                        if let Some(change) = long_build_options(ui, &b.name, &o) {
+                            long_change = Some((b.name.clone(), change));
+                        }
+                    }
                     if craft_anything_ai::model_options::supported(b) {
                         if let Some(draft) = app.model_tuning.get_mut(&b.name) {
                             if let Some(choices) = &draft.choices {
@@ -685,6 +693,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     }
     if let Some((name, effort)) = chosen_effort {
         app.set_effort(&name, effort);
+    }
+    if let Some((name, change)) = long_change {
+        app.set_long_build_options(&name, change);
     }
     if close_picker {
         app.model_picker = None;
@@ -1670,4 +1681,68 @@ mod model_options_tests {
         assert_eq!(app.model_tuning["Copilot test"].cli_model.as_deref(), Some("new-model"));
         assert_eq!(app.model_tuning["Copilot test"].error, None);
     }
+}
+
+/// Settings → AI: what a long build on an API backend depends on (the CLI's `ai options`). A
+/// change is returned once it's made: a picked choice, or a number when it's let go of.
+fn long_build_options(ui: &mut Ui, name: &str, o: &craft_anything_ai::BackendOptions) -> Option<craft_anything_ai::LongBuildOptions> {
+    let t = Tokens::get(ui.ctx());
+    let mut c = craft_anything_ai::LongBuildOptions::default();
+    let small = |n: Option<u32>| n.map(u64::from);
+    let back = |n: Option<u64>| n.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    egui::CollapsingHeader::new(tr("Long builds")).id_salt(("long-builds", name)).show(ui, |ui| {
+        egui::Grid::new(("long-builds-grid", name)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            c.vision = on_off(ui, "Sees pictures", ("vision", name), o.vision);
+            c.pick_tools = on_off(ui, "Picks its tools", ("pick_tools", name), o.pick_tools);
+            c.tool_limit = long_number(ui, "Most tools", ("tool_limit", name), small(o.tool_limit)).map(back);
+            c.tool_budget_tokens = long_number(ui, "Tokens for tool descriptions", ("tool_budget", name), small(o.tool_budget_tokens)).map(back);
+            c.auto_compact = on_off(ui, "Summarises long conversations", ("auto_compact", name), o.auto_compact);
+            c.compact_keep = long_number(ui, "Messages kept at each end", ("compact_keep", name), small(o.compact_keep)).map(back);
+            c.context_tokens = long_number(ui, "Context (tokens)", ("context", name), o.context_tokens);
+            c.requests_per_minute = long_number(ui, "Requests a minute", ("rpm", name), small(o.requests_per_minute)).map(back);
+            c.stall_secs = long_number(ui, "Seconds to wait for a reply", ("stall", name), o.stall_secs);
+            c.max_turns = long_number(ui, "Most steps for a message", ("max_turns", name), small(o.max_turns)).map(back);
+        });
+        ui.label(RichText::new(tr("Leave a number at 0 for the usual value.")).size(theme::CAPTION).color(t.text_faint));
+    });
+    (c != craft_anything_ai::LongBuildOptions::default()).then_some(c)
+}
+
+/// A row with Default, On and Off; the new choice when one is picked.
+fn on_off(ui: &mut Ui, label: &str, id: (&str, &str), current: Option<bool>) -> Option<Option<bool>> {
+    ui.label(tr(label));
+    let shown = |v: Option<bool>| {
+        tr(match v {
+            None => "Default",
+            Some(true) => "On",
+            Some(false) => "Off",
+        })
+    };
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id).icon(widgets::combo_icon).selected_text(shown(current)).show_ui(ui, |ui| {
+        for v in [None, Some(true), Some(false)] {
+            if ui.selectable_label(v == current, shown(v)).clicked() && v != current {
+                picked = Some(v);
+            }
+        }
+    });
+    ui.end_row();
+    picked
+}
+
+/// A row with a number (0: the usual value); the new value once it's let go of or typed in.
+fn long_number(ui: &mut Ui, label: &str, id: (&str, &str), current: Option<u64>) -> Option<Option<u64>> {
+    ui.label(tr(label));
+    let key = egui::Id::new(("long-number", id));
+    let mut v: u64 = ui.data(|d| d.get_temp(key)).unwrap_or(current.unwrap_or(0));
+    let r = ui.add(egui::DragValue::new(&mut v).speed(1.0).range(0..=u64::from(u32::MAX)));
+    ui.end_row();
+    if r.changed() {
+        ui.data_mut(|d| d.insert_temp(key, v));
+    }
+    let done = r.drag_stopped() || r.lost_focus();
+    if done {
+        ui.data_mut(|d| d.remove::<u64>(key));
+    }
+    (done && v != current.unwrap_or(0)).then_some((v != 0).then_some(v))
 }

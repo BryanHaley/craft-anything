@@ -99,11 +99,10 @@ impl CraftApp {
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
-            let created = match &draft.folder {
-                Some(folder) if folder.join(craft_anything_engine::workspace::MANIFEST).is_file() => Workspace::open(folder),
-                Some(folder) => Workspace::create_at(folder, &name, &request, target, draft.existing),
-                None => Workspace::create(&projects_dir, &name, &request, target),
-            };
+            // The same folders the CLI makes (an operating system's six included).
+            use craft_anything_ai::rebuild::project::{Place, create_workspace};
+            let place = draft.folder.as_deref().map_or(Place::Projects, |f| Place::At(f, draft.existing));
+            let created = create_workspace(&projects_dir, &name, &request, target, place, draft.os);
             let mut ws = created.map_err(|e| e.for_people())?;
             // A new project starts with the asset budget from Settings and the person's choice of
             // generated assets.

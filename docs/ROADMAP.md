@@ -1504,6 +1504,10 @@ Gaps found while using the app for real projects.
       — claimed: NeuTroNBZh, branch bugfix/r2.9-rebuild-check-mark-race
 - [ ] Find why a builder's own check stayed on "game-self-test" for over 20 minutes on Windows,
       past the run's 90 s limit on the game's run (seen three times with a Unity 6000.6 build)
+- [ ] `workbench_lists_fall_back_gracefully` (ui-egui smoke) fails on branch
+      feature/r2.2-tool-picker on Windows: the workbench's lists never finish loading within its
+      wait ("the lists finished loading"); it fails the same way on the branch before the OS
+      layout work, so it came with an earlier change, and may already be fixed on main
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress

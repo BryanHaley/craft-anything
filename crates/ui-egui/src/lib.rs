@@ -305,6 +305,8 @@ pub enum Pick {
     /// The app, game or file to rebuild.
     TargetFile,
     TargetFolder,
+    /// An operating system's folder: one laid out for it, its files, or an empty one to start in.
+    OsFolder,
     ProjectsDir,
     /// The folder a new project starts in (it may already have the person's files).
     ProjectFolder,
@@ -1148,6 +1150,7 @@ impl CraftApp {
                 Pick::GhidraDir => pollster::block_on(d.set_title(tr("Where is Ghidra installed?")).pick_folder()),
                 Pick::TargetFile => pollster::block_on(d.set_title(tr("Pick the app, game or file to rebuild")).pick_file()),
                 Pick::TargetFolder => pollster::block_on(d.set_title(tr("Pick the app or game folder")).pick_folder()),
+                Pick::OsFolder => pollster::block_on(d.set_title(tr("Pick the operating system's folder")).pick_folder()),
                 Pick::ProjectsDir => pollster::block_on(d.set_title(tr("Where should new projects go?")).pick_folder()),
                 Pick::ProjectFolder => pollster::block_on(d.set_title(tr("Pick the folder for this project")).pick_folder()),
                 Pick::OwnProject => pollster::block_on(d.set_title(tr("Pick your project's folder")).pick_folder()),
@@ -1655,9 +1658,15 @@ impl CraftApp {
                         Pick::TargetFile | Pick::TargetFolder => {
                             self.state.make.target = craft_anything_engine::workspace::TargetRef::Local { path: path.clone() };
                             self.state.make.game = pick == Pick::TargetFolder;
+                            self.state.make.os = false;
                             self.state.make.editing_url = false;
                             self.state.make.builder = None;
                             self.detect_game_engine(path);
+                        }
+                        Pick::OsFolder => {
+                            let m = &mut self.state.make;
+                            m.target = craft_anything_engine::workspace::TargetRef::Local { path };
+                            (m.os, m.game, m.editing_url, m.builder, m.found) = (true, false, false, None, None);
                         }
                         Pick::ProjectsDir => {
                             self.settings.projects_dir = Some(path);

@@ -1660,3 +1660,38 @@ fn a_claude_models_window_comes_from_the_models_api() {
     assert_eq!(crate::anthropic::window_of(&serde_json::json!({"max_input_tokens": 5})), None, "a nonsense size isn't used");
     assert_eq!(crate::anthropic::window_of(&serde_json::json!({"id": "x"})), None);
 }
+
+/// What a long build on an API backend depends on is changed one option at a time, back to its
+/// default with `Some(None)` (a zero count too), and never for an agent app, which has its own.
+#[test]
+fn an_api_ais_long_build_options_are_changed() {
+    let (h, _d) = hub();
+    let b = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+    h.add_backend(b("GMK", BackendKind::OpenaiCompatible, "qwen3.8-flash-next"), None).unwrap();
+    h.add_backend(b("Claude Code", BackendKind::AgentCli, "claude-code"), None).unwrap();
+    let change = crate::LongBuildOptions {
+        pick_tools: Some(Some(true)),
+        tool_limit: Some(Some(64)),
+        auto_compact: Some(Some(true)),
+        compact_keep: Some(Some(0)),
+        context_tokens: Some(Some(200_000)),
+        vision: Some(Some(false)),
+        ..Default::default()
+    };
+    assert!(h.set_long_build_options("GMK", &change).unwrap());
+    let o = h.options().remove("GMK").unwrap();
+    assert_eq!(
+        (o.pick_tools, o.tool_limit, o.auto_compact, o.compact_keep, o.context_tokens, o.vision),
+        (Some(true), Some(64), Some(true), Some(0), Some(200_000), Some(false))
+    );
+    assert_eq!(crate::LongBuildOptions::of(&o).tool_limit, Some(Some(64)));
+    // Only what's given changes; a zero count and `Some(None)` are the default again.
+    let back = crate::LongBuildOptions { tool_limit: Some(Some(0)), vision: Some(None), ..Default::default() };
+    assert!(h.set_long_build_options("GMK", &back).unwrap());
+    let o = h.options().remove("GMK").unwrap();
+    assert_eq!((o.tool_limit, o.vision, o.pick_tools, o.context_tokens), (None, None, Some(true), Some(200_000)));
+    let err = h.set_long_build_options("Claude Code", &change).unwrap_err();
+    assert!(err.message.contains("agent app"), "{}", err.message);
+    assert_eq!(h.options().remove("Claude Code").unwrap().pick_tools, None, "nothing saved for it");
+    assert!(!h.set_long_build_options("Nobody", &change).unwrap());
+}

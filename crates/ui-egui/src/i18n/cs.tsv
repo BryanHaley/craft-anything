@@ -1523,3 +1523,23 @@ Note a hypothesis	Zapsat hypotézu
 Types from debug info	Typy z ladicích informací
 Type layout	Rozložení typu
 Lint the app's code	Zkontrolovat kód aplikace
+An OS	Operační systém
+Pick the operating system's folder	Vyber složku operačního systému
+For example: the same system, written in Rust	Například: stejný systém, napsaný v Rustu
+Rebuild this operating system	Znovu sestavit tento operační systém
+Rebuild just its kernel	Znovu sestavit jen jeho jádro
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Jeho projekt je rozdělen do rebuild, bin, scratch, source, supporting a tools; složky, které už má, zůstanou.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Hloubkově, a sestavení dokazuje, že odpovídá originálu: jeho názvy, rozhraní a důležité rutiny.
+Long builds	Dlouhá sestavení
+Sees pictures	Vidí obrázky
+Picks its tools	Vybírá si nástroje
+Most tools	Nejvíc nástrojů
+Tokens for tool descriptions	Tokeny pro popisy nástrojů
+Summarises long conversations	Shrnuje dlouhé konverzace
+Messages kept at each end	Zprávy ponechané na každém konci
+Context (tokens)	Kontext (tokeny)
+Requests a minute	Požadavky za minutu
+Seconds to wait for a reply	Sekundy čekání na odpověď
+Most steps for a message	Nejvíc kroků na zprávu
+Leave a number at 0 for the usual value.	Nech číslo na 0 pro obvyklou hodnotu.
+Change an AI's options for long builds	Změnit volby AI pro dlouhá sestavení

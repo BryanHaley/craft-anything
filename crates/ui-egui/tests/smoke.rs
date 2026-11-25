@@ -1396,6 +1396,17 @@ fn an_ai_server_is_added_by_its_address() {
     h.get_by_label("Add an AI by its address");
     h.state_mut().server_form = craft_anything_ui_egui::ServerForm { name: "Studio box".into(), address: url.clone(), ..Default::default() };
     h.run_steps(1);
+    // Below the AIs already listed (each API one with its Long builds row), past the fold of
+    // Settings' scroll area: scrolled to, as a person would.
+    let form = h.get_by_label("Add an AI by its address").rect();
+    h.event(egui::Event::PointerMoved(form.center()));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -600.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(20);
     h.get_by_label("Add").click();
     assert!(wait(&mut h, |a| a.backends.iter().any(|b| b.name == "Studio box" && b.model == "qwen3:8b")), "added with a model that can chat");
     assert!(h.state().server_form.name.is_empty(), "the form empties once it's added");
@@ -3252,4 +3263,72 @@ fn a_projects_always_offered_tools_are_added_and_removed_in_its_side_panel() {
     h.state_mut().set_mode(Mode::Beginner);
     h.run_steps(3);
     assert!(h.query_by_label("Tools always offered").is_none());
+}
+
+/// Make offers an operating system beside an app and a game: picked, it says how the project is
+/// laid out, and High accuracy is a choice beside Clean room and Deep (it brings Deep with it).
+#[test]
+fn make_offers_an_operating_system_and_high_accuracy() {
+    use craft_anything_engine::workspace::TargetRef;
+    let os = tempfile::tempdir().unwrap();
+    let folder = os.path().to_path_buf();
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = false;
+        a.settings.accurate_mode = false;
+        a.state.make.target = TargetRef::Local { path: folder };
+        a.state.make.os = true;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("An OS");
+    h.get_by_label("Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.");
+    h.get_by_label("Rebuild this operating system");
+    // High accuracy is offered once Deep is picked (it's Deep and more).
+    assert!(h.query_by_label("High accuracy").is_none(), "not in Clean room");
+    h.get_all_by_label("Deep").max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y)).unwrap().click();
+    h.run_steps(3);
+    h.state_mut().state.modal = None;
+    h.run_steps(2);
+    h.get_by_label("High accuracy").click();
+    h.run_steps(3);
+    assert!(h.state().settings.accurate_mode && h.state().settings.deep_mode, "High accuracy with Deep");
+    // The title bar has a Clean room switch too: the tile is the one on the Make screen, below it.
+    h.get_all_by_label("Clean room").max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y)).unwrap().click();
+    h.run_steps(3);
+    assert!(!h.state().settings.accurate_mode && !h.state().settings.deep_mode, "Clean room turns both off");
+    // Starting fresh forgets the operating system.
+    h.get_by_label("Nothing — start fresh").click();
+    h.run_steps(3);
+    assert!(!h.state().state.make.os);
+    assert!(h.query_by_label("Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.").is_none());
+}
+
+/// Settings → AI shows an API backend's options for long builds (tool picking, compaction,
+/// pictures and its limits), and an agent app's row doesn't.
+#[test]
+fn settings_ai_shows_an_api_backends_long_build_options() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        a.backends.push(BackendConfig {
+            name: "Claude Code".into(),
+            kind: BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        });
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+        a
+    });
+    h.run_steps(3);
+    assert_eq!(h.get_all_by_label("Long builds").count(), 1, "the Claude API backend's, not the agent app's");
+    h.get_by_label("Long builds").click();
+    h.run_steps(3);
+    for row in
+        ["Sees pictures", "Picks its tools", "Most tools", "Summarises long conversations", "Context (tokens)", "Requests a minute", "Most steps for a message"]
+    {
+        h.get_by_label(row);
+    }
 }

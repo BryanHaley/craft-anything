@@ -1523,3 +1523,23 @@ Note a hypothesis	Bir hipotezi not et
 Types from debug info	Hata ayıklama bilgisindeki türler
 Type layout	Tür yerleşimi
 Lint the app's code	Uygulama kodunu denetle
+An OS	Bir işletim sistemi
+Pick the operating system's folder	İşletim sisteminin klasörünü seç
+For example: the same system, written in Rust	Örneğin: aynı sistem, Rust ile yazılmış
+Rebuild this operating system	Bu işletim sistemini yeniden yap
+Rebuild just its kernel	Yalnızca çekirdeğini yeniden yap
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Projesi rebuild, bin, scratch, source, supporting ve tools klasörlerine ayrılır; zaten olan klasörler korunur.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Derin, ve yapılan sürüm aslıyla eşleştiğini kanıtlar: adları, arayüzleri ve önemli rutinleri.
+Long builds	Uzun derlemeler
+Sees pictures	Resimleri görür
+Picks its tools	Araçlarını kendisi seçer
+Most tools	En fazla araç
+Tokens for tool descriptions	Araç açıklamaları için token
+Summarises long conversations	Uzun konuşmaları özetler
+Messages kept at each end	Her uçta tutulan mesajlar
+Context (tokens)	Bağlam (token)
+Requests a minute	Dakikadaki istek
+Seconds to wait for a reply	Yanıt için beklenen saniye
+Most steps for a message	Mesaj başına en fazla adım
+Leave a number at 0 for the usual value.	Her zamanki değer için sayıyı 0 bırak.
+Change an AI's options for long builds	Bir yapay zekânın uzun derleme seçeneklerini değiştir

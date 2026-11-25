@@ -438,6 +438,61 @@ pub fn tools() -> Vec<craft_anything_engine::ToolSpec> {
     v
 }
 
+/// The options a long build on an API backend depends on, as [`AiHub::set_long_build_options`]
+/// changes them: `None` leaves an option as it is, `Some(None)` sets it back to its default.
+/// Each is [`config::BackendOptions`]'s field of the same name. A zero number means its default.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LongBuildOptions {
+    pub vision: Option<Option<bool>>,
+    pub pick_tools: Option<Option<bool>>,
+    pub tool_limit: Option<Option<u32>>,
+    pub tool_budget_tokens: Option<Option<u32>>,
+    pub auto_compact: Option<Option<bool>>,
+    pub compact_keep: Option<Option<u32>>,
+    pub context_tokens: Option<Option<u64>>,
+    pub requests_per_minute: Option<Option<u32>>,
+    pub stall_secs: Option<Option<u64>>,
+    pub max_turns: Option<Option<u32>>,
+}
+
+impl LongBuildOptions {
+    /// Write the given fields into `o`; a zero count is the default.
+    pub fn apply(&self, o: &mut config::BackendOptions) {
+        fn set<T: Copy + PartialEq + Default>(field: &mut Option<T>, change: Option<Option<T>>, zero_is_default: bool) {
+            if let Some(v) = change {
+                *field = v.filter(|v| !zero_is_default || *v != T::default());
+            }
+        }
+        set(&mut o.vision, self.vision, false);
+        set(&mut o.pick_tools, self.pick_tools, false);
+        set(&mut o.tool_limit, self.tool_limit, true);
+        set(&mut o.tool_budget_tokens, self.tool_budget_tokens, true);
+        set(&mut o.auto_compact, self.auto_compact, false);
+        // Zero keeps none word for word: a real choice, not the default.
+        set(&mut o.compact_keep, self.compact_keep, false);
+        set(&mut o.context_tokens, self.context_tokens, true);
+        set(&mut o.requests_per_minute, self.requests_per_minute, true);
+        set(&mut o.stall_secs, self.stall_secs, true);
+        set(&mut o.max_turns, self.max_turns, true);
+    }
+
+    /// Every option as `o` has it, for showing (`Some(None)`: the default).
+    pub fn of(o: &config::BackendOptions) -> LongBuildOptions {
+        LongBuildOptions {
+            vision: Some(o.vision),
+            pick_tools: Some(o.pick_tools),
+            tool_limit: Some(o.tool_limit),
+            tool_budget_tokens: Some(o.tool_budget_tokens),
+            auto_compact: Some(o.auto_compact),
+            compact_keep: Some(o.compact_keep),
+            context_tokens: Some(o.context_tokens),
+            requests_per_minute: Some(o.requests_per_minute),
+            stall_secs: Some(o.stall_secs),
+            max_turns: Some(o.max_turns),
+        }
+    }
+}
+
 /// Entry point for the UI and CLI.
 pub struct AiHub {
     pub engine: Arc<Engine>,
@@ -768,6 +823,21 @@ impl AiHub {
             }
         }
         b.options.effort = effort;
+        self.save_config(&cfg)?;
+        Ok(true)
+    }
+
+    /// Change the options a long build on an API backend depends on ([`LongBuildOptions`]): only
+    /// the fields given change. An agent app keeps its own (they're for the built-in loop).
+    /// Returns false when there was no such backend.
+    pub fn set_long_build_options(&self, name: &str, change: &LongBuildOptions) -> Result<bool, ToolError> {
+        let mut cfg = self.config_to_change()?;
+        let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
+        if b.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid(format!("{name} is an agent app, which manages its own conversation and tools."))
+                .with_remediation("These options are for AIs Craft Anything talks to directly: the Claude API, OpenAI-style APIs and local servers."));
+        }
+        change.apply(&mut b.options);
         self.save_config(&cfg)?;
         Ok(true)
     }

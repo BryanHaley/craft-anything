@@ -77,6 +77,10 @@ pub struct MakeDraft {
     /// whether the path is a folder (an app can be a folder too).
     #[serde(default)]
     pub game: bool,
+    /// The original picked is an operating system ("An OS"): its project is laid
+    /// out in rebuild/, bin/, scratch/, source/, supporting/ and tools/.
+    #[serde(default)]
+    pub os: bool,
 }
 
 impl Default for MakeDraft {
@@ -100,6 +104,7 @@ impl Default for MakeDraft {
             remember_existing: false,
             ai: None,
             game: false,
+            os: false,
         }
     }
 }

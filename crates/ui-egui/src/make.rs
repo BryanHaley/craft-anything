@@ -13,6 +13,7 @@ const SUGGESTIONS_WEB: &[&str] = &["Recreate this website", "Recreate it with da
 const SUGGESTIONS_APP: &[&str] = &["Make my own version of this app", "Recreate just its main feature"];
 const SUGGESTIONS_GAME: &[&str] = &["Make a game that plays like this", "Make a simpler version of this game"];
 const SUGGESTIONS_NONE: &[&str] = &["A website for my bakery", "A simple snake game"];
+const SUGGESTIONS_OS: &[&str] = &["Rebuild this operating system", "Rebuild just its kernel"];
 
 /// The first http(s) address in some text.
 pub fn find_url(text: &str) -> Option<String> {
@@ -126,6 +127,7 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         // "Nothing — start fresh" contradicts the choice).
         let d = &app.state.make;
         let hint = match &d.target {
+            TargetRef::Local { .. } if d.os => "For example: the same system, written in Rust",
             TargetRef::Local { .. } if d.game => "For example: the same game, with a high-score table",
             TargetRef::Local { .. } => "For example: the same app, but simpler",
             TargetRef::Website { .. } => "For example: recreate this website",
@@ -315,10 +317,18 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let d = &app.state.make;
     let local = matches!(d.target, TargetRef::Local { .. }).then_some(d.game);
+    let os = local.is_some() && d.os;
     let website = local.is_none() && (d.editing_url || !d.url.is_empty());
     let scratch = local.is_none() && !website;
     let gap = 10.0;
-    let cols = if ui.available_width() > 760.0 { 4 } else { 2 };
+    // One row of five wherever there's room, so Start stays in view.
+    let cols = if ui.available_width() > 700.0 {
+        5
+    } else if ui.available_width() > 480.0 {
+        3
+    } else {
+        2
+    };
     let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     let size = Vec2::new(tile_w, 60.0);
     let mut pick = None;
@@ -326,8 +336,9 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
         for (i, (icon, label, on)) in [
             ("globe", "A website", website),
-            ("app-window", "An app", local == Some(false)),
+            ("app-window", "An app", local == Some(false) && !os),
             ("puzzle", "A game", local == Some(true)),
+            ("hard-drive", "An OS", os),
             ("sparkles", "Nothing — start fresh", scratch),
         ]
         .into_iter()
@@ -339,10 +350,11 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         }
     });
     let m = &mut app.state.make;
-    if matches!(pick, Some(0) | Some(3)) {
+    if matches!(pick, Some(0) | Some(4)) {
         // A different kind of start: forget the last game's engine and the engine picked for it.
         m.found = None;
         m.builder = None;
+        m.os = false;
     }
     match pick {
         Some(0) => {
@@ -351,6 +363,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         }
         Some(1) => app.pick(Pick::TargetFile),
         Some(2) => app.pick(Pick::TargetFolder),
+        Some(3) => app.pick(Pick::OsFolder),
         Some(_) => {
             m.target = TargetRef::None;
             m.url.clear();
@@ -370,6 +383,14 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             ui.add(egui::Label::new(RichText::new(name.clone()).font(theme::semibold(theme::BODY))).truncate()).on_hover_text(name);
             ui.add(egui::Label::new(RichText::new(crate::short_path(&path)).color(t.text_faint).size(theme::SMALL)).truncate());
         });
+        if m.os {
+            // What the project will hold (workspace::Layout::Os); a folder already laid out so is used as it is.
+            ui.label(
+                RichText::new(tr("Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept."))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+            );
+        }
     } else if website {
         ui.add_space(16.0);
         ui.label(RichText::new(tr("Type the website's address:")).size(theme::BODY).color(t.text_dim));
@@ -399,10 +420,25 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
 fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     // The app's one setting (the title bar's switch), not this project's: said where it's chosen.
-    ui.horizontal_wrapped(|ui| {
+    let mut accurate = None;
+    ui.horizontal(|ui| {
         ui.label(RichText::new(tr("How closely may Craft Anything look at it?")).size(theme::BODY).color(t.text_dim));
         ui.label(RichText::new(tr("For everything you make, like the switch in the title bar.")).size(theme::SMALL).color(t.text_faint));
+        // High accuracy is Deep and more, so it's offered once Deep is picked; on this line, so
+        // the choice takes no more room above Start.
+        if app.settings.deep_mode {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut on = app.settings.accurate_mode;
+                let blurb = tr("Deep, and the build proves it matches the original: its names, interfaces and important routines.");
+                if widgets::toggle(ui, &mut on, "High accuracy").on_hover_text(blurb).changed() {
+                    accurate = Some(on);
+                }
+            });
+        }
     });
+    if let Some(on) = accurate {
+        app.set_accurate(on);
+    }
     ui.add_space(6.0);
     let deep = app.settings.deep_mode;
     let gap = 10.0;
@@ -419,8 +455,14 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
             }
         }
     });
-    if let Some(on) = pick {
-        app.set_deep(on);
+    match pick {
+        // Clean room here is a plain choice: High accuracy (which needs Deep) goes off with it.
+        Some(false) => {
+            app.set_accurate(false);
+            app.set_deep(false);
+        }
+        Some(true) => app.set_deep(true),
+        None => {}
     }
     // Ghidra reads programs, not websites.
     if !matches!(app.state.make.target, TargetRef::Local { .. }) {
@@ -454,6 +496,7 @@ fn suggestions(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let list = match resolve_target(&app.state.make) {
         TargetRef::Website { .. } => SUGGESTIONS_WEB,
+        TargetRef::Local { .. } if app.state.make.os => SUGGESTIONS_OS,
         TargetRef::Local { .. } if app.state.make.game => SUGGESTIONS_GAME,
         TargetRef::Local { .. } => SUGGESTIONS_APP,
         TargetRef::None => SUGGESTIONS_NONE,
@@ -512,6 +555,9 @@ pub fn status_colors(t: &Tokens, s: Status) -> (egui::Color32, egui::Color32) {
 pub fn project_icon(m: &craft_anything_engine::workspace::Manifest) -> &'static str {
     if craft_anything_engines::game::Builder::from_stack(&m.stack).is_some() {
         return "puzzle";
+    }
+    if !m.layout.is_app() {
+        return "hard-drive";
     }
     match m.target {
         TargetRef::Website { .. } => "globe",

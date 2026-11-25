@@ -1523,3 +1523,23 @@ Note a hypothesis	记录一个假设
 Types from debug info	调试信息中的类型
 Type layout	类型布局
 Lint the app's code	检查应用代码（Lint）
+An OS	操作系统
+Pick the operating system's folder	选择操作系统的文件夹
+For example: the same system, written in Rust	例如：同样的系统，用 Rust 编写
+Rebuild this operating system	重建这个操作系统
+Rebuild just its kernel	只重建它的内核
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	它的项目分为 rebuild、bin、scratch、source、supporting 和 tools；已有的文件夹会保留。
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	深入模式，并且构建会证明它与原版一致：名称、接口和重要例程。
+Long builds	长时间构建
+Sees pictures	能看图片
+Picks its tools	自己挑选工具
+Most tools	最多工具数
+Tokens for tool descriptions	工具说明的 token 数
+Summarises long conversations	总结长对话
+Messages kept at each end	两端各保留的消息数
+Context (tokens)	上下文（token）
+Requests a minute	每分钟请求数
+Seconds to wait for a reply	等待回复的秒数
+Most steps for a message	每条消息的最多步骤
+Leave a number at 0 for the usual value.	数字保持为 0 即使用默认值。
+Change an AI's options for long builds	更改 AI 的长时间构建选项

@@ -996,3 +996,23 @@ Types from debug info	デバッグ情報の型
 Type layout	型のレイアウト
 Lint the app's code	アプリのコードをリントする
 Import names	名前を読み込む
+An OS	オペレーティングシステム
+Pick the operating system's folder	オペレーティングシステムのフォルダーを選ぶ
+For example: the same system, written in Rust	例: 同じシステムを Rust で書く
+Rebuild this operating system	このオペレーティングシステムを作り直す
+Rebuild just its kernel	カーネルだけを作り直す
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	プロジェクトは rebuild、bin、scratch、source、supporting、tools に分かれます。すでにあるフォルダーはそのまま使います。
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	ディープに加えて、作り直したものが元と一致することを証明します: 名前、インターフェイス、重要なルーチン。
+Long builds	長いビルド
+Sees pictures	画像を見られる
+Picks its tools	使うツールを選ぶ
+Most tools	ツールの上限
+Tokens for tool descriptions	ツール説明のトークン数
+Summarises long conversations	長い会話を要約する
+Messages kept at each end	両端で残すメッセージ数
+Context (tokens)	コンテキスト (トークン)
+Requests a minute	1 分あたりのリクエスト数
+Seconds to wait for a reply	返答を待つ秒数
+Most steps for a message	1 メッセージあたりのステップ上限
+Leave a number at 0 for the usual value.	いつもの値にするには 0 のままにしてください。
+Change an AI's options for long builds	長いビルド向けの AI のオプションを変更

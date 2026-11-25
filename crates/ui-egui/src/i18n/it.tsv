@@ -1525,3 +1525,23 @@ Note a hypothesis	Annota un'ipotesi
 Types from debug info	Tipi dalle informazioni di debug
 Type layout	Layout di un tipo
 Lint the app's code	Analizza il codice dell'app
+An OS	Un sistema operativo
+Pick the operating system's folder	Scegli la cartella del sistema operativo
+For example: the same system, written in Rust	Per esempio: lo stesso sistema, scritto in Rust
+Rebuild this operating system	Ricostruisci questo sistema operativo
+Rebuild just its kernel	Ricostruisci solo il suo kernel
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	Il suo progetto è organizzato in rebuild, bin, scratch, source, supporting e tools; le cartelle che ha già vengono mantenute.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	Approfondito, e la ricostruzione dimostra di corrispondere all'originale: nomi, interfacce e routine importanti.
+Long builds	Build lunghe
+Sees pictures	Vede le immagini
+Picks its tools	Sceglie i suoi strumenti
+Most tools	Numero massimo di strumenti
+Tokens for tool descriptions	Token per le descrizioni degli strumenti
+Summarises long conversations	Riassume le conversazioni lunghe
+Messages kept at each end	Messaggi tenuti a ogni estremità
+Context (tokens)	Contesto (token)
+Requests a minute	Richieste al minuto
+Seconds to wait for a reply	Secondi di attesa di una risposta
+Most steps for a message	Numero massimo di passi per messaggio
+Leave a number at 0 for the usual value.	Lascia un numero a 0 per il valore abituale.
+Change an AI's options for long builds	Cambia le opzioni di un'IA per le build lunghe

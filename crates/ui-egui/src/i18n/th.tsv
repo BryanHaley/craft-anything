@@ -1523,3 +1523,23 @@ Note a hypothesis	บันทึกสมมติฐาน
 Types from debug info	ชนิดข้อมูลจากข้อมูลดีบัก
 Type layout	การจัดวางของชนิดข้อมูล
 Lint the app's code	ตรวจโค้ดของแอป
+An OS	ระบบปฏิบัติการ
+Pick the operating system's folder	เลือกโฟลเดอร์ของระบบปฏิบัติการ
+For example: the same system, written in Rust	ตัวอย่าง: ระบบเดิม เขียนด้วย Rust
+Rebuild this operating system	สร้างระบบปฏิบัติการนี้ใหม่
+Rebuild just its kernel	สร้างใหม่เฉพาะเคอร์เนล
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	โปรเจกต์ของมันแบ่งเป็น rebuild, bin, scratch, source, supporting และ tools โฟลเดอร์ที่มีอยู่แล้วจะถูกเก็บไว้
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	แบบลึก และงานที่สร้างจะพิสูจน์ว่าตรงกับต้นฉบับ: ชื่อ อินเทอร์เฟซ และรูทีนสำคัญ
+Long builds	การสร้างที่ใช้เวลานาน
+Sees pictures	มองเห็นรูปภาพ
+Picks its tools	เลือกเครื่องมือเอง
+Most tools	จำนวนเครื่องมือสูงสุด
+Tokens for tool descriptions	โทเค็นสำหรับคำอธิบายเครื่องมือ
+Summarises long conversations	สรุปบทสนทนายาว
+Messages kept at each end	ข้อความที่เก็บไว้ที่แต่ละปลาย
+Context (tokens)	บริบท (โทเค็น)
+Requests a minute	คำขอต่อนาที
+Seconds to wait for a reply	วินาทีที่รอคำตอบ
+Most steps for a message	จำนวนขั้นตอนสูงสุดต่อข้อความ
+Leave a number at 0 for the usual value.	ปล่อยตัวเลขไว้ที่ 0 เพื่อใช้ค่าปกติ
+Change an AI's options for long builds	เปลี่ยนตัวเลือกของ AI สำหรับการสร้างที่ใช้เวลานาน

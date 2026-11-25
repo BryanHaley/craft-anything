@@ -1523,3 +1523,23 @@ Note a hypothesis	ჰიპოთეზის ჩაწერა
 Types from debug info	ტიპები გამართვის ინფორმაციიდან
 Type layout	ტიპის განლაგება
 Lint the app's code	აპის კოდის შემოწმება
+An OS	ოპერაციული სისტემა
+Pick the operating system's folder	აირჩიე ოპერაციული სისტემის საქაღალდე
+For example: the same system, written in Rust	მაგალითად: იგივე სისტემა, Rust-ზე დაწერილი
+Rebuild this operating system	ამ ოპერაციული სისტემის თავიდან აწყობა
+Rebuild just its kernel	მხოლოდ მისი ბირთვის თავიდან აწყობა
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	მისი პროექტი დაყოფილია rebuild, bin, scratch, source, supporting და tools საქაღალდეებად; არსებული საქაღალდეები რჩება.
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	ღრმა, და აწყობა ამტკიცებს, რომ ორიგინალს ემთხვევა: მის სახელებს, ინტერფეისებს და მნიშვნელოვან რუტინებს.
+Long builds	გრძელი აწყობები
+Sees pictures	ხედავს სურათებს
+Picks its tools	თავად ირჩევს ხელსაწყოებს
+Most tools	ხელსაწყოების მაქსიმუმი
+Tokens for tool descriptions	ტოკენები ხელსაწყოების აღწერისთვის
+Summarises long conversations	აჯამებს გრძელ საუბრებს
+Messages kept at each end	თითოეულ ბოლოში შენახული შეტყობინებები
+Context (tokens)	კონტექსტი (ტოკენები)
+Requests a minute	მოთხოვნები წუთში
+Seconds to wait for a reply	პასუხის მოლოდინის წამები
+Most steps for a message	ნაბიჯების მაქსიმუმი ერთ შეტყობინებაზე
+Leave a number at 0 for the usual value.	ჩვეულებრივი მნიშვნელობისთვის რიცხვი 0-ზე დატოვე.
+Change an AI's options for long builds	AI-ის პარამეტრების შეცვლა გრძელი აწყობებისთვის

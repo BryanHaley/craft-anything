@@ -1523,3 +1523,23 @@ Note a hypothesis	記錄一個假設
 Types from debug info	除錯資訊中的型別
 Type layout	型別配置
 Lint the app's code	檢查應用程式碼（Lint）
+An OS	作業系統
+Pick the operating system's folder	選擇作業系統的資料夾
+For example: the same system, written in Rust	例如：同樣的系統，用 Rust 撰寫
+Rebuild this operating system	重建這個作業系統
+Rebuild just its kernel	只重建它的核心
+Its project is laid out in rebuild, bin, scratch, source, supporting and tools; folders it already has are kept.	它的專案分為 rebuild、bin、scratch、source、supporting 和 tools；已有的資料夾會保留。
+Deep, and the build proves it matches the original: its names, interfaces and important routines.	深入模式，並且建置會證明它與原版一致：名稱、介面和重要常式。
+Long builds	長時間建置
+Sees pictures	能看圖片
+Picks its tools	自己挑選工具
+Most tools	最多工具數
+Tokens for tool descriptions	工具說明的 token 數
+Summarises long conversations	摘要長對話
+Messages kept at each end	兩端各保留的訊息數
+Context (tokens)	上下文（token）
+Requests a minute	每分鐘請求數
+Seconds to wait for a reply	等待回覆的秒數
+Most steps for a message	每則訊息的最多步驟
+Leave a number at 0 for the usual value.	數字保持為 0 即使用預設值。
+Change an AI's options for long builds	變更 AI 的長時間建置選項
