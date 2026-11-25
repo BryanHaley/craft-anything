@@ -237,6 +237,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             asset_budget_usd: craft_anything_engine::workspace::ASSET_BUDGET_USD,
             generate_assets: false,
             app_in_root: false,
+            layout: Default::default(),
             start_files: Vec::new(),
             builder: None,
             questions: None,
