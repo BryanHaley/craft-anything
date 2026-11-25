@@ -204,8 +204,9 @@ pub struct HypothesisParams {
     /// What to do: open, rule_out, confirm or reopen.
     pub action: HypothesisAction,
     /// The idea, in one line: for a new one (rule_out or confirm without id records it and its
-    /// result at once).
-    #[serde(default)]
+    /// result at once). `content` and `text` are read as this too: the System 6 builder wrote
+    /// `content`, and the note was refused.
+    #[serde(default, alias = "content", alias = "text")]
     pub hypothesis: Option<String>,
     /// Its number in the record (H3 is 3), to rule out, confirm or reopen an idea already there.
     #[serde(default)]
@@ -529,7 +530,8 @@ mod tests {
         let (ws, e) = building();
         let first = call(&e, "build_hypothesis_note", json!({"action": "rule_out", "hypothesis": "exec hands init a wrong stack pointer", "evidence": "probe in exec printed sp=0x3fe0, as kexec computes"})).unwrap();
         assert_eq!(first["noted"], "H1");
-        call(&e, "build_hypothesis_note", json!({"action": "open", "hypothesis": "user page-table entries lack PTE_U"})).unwrap();
+        // `content`, as the System 6 builder named it, is the hypothesis.
+        call(&e, "build_hypothesis_note", json!({"action": "open", "content": "user page-table entries lack PTE_U"})).unwrap();
         let record = call(&e, "build_hypothesis_note", json!({"action": "rule_out", "id": 2, "evidence": "walk() dump: PTE flags 0x1f at 0x3000"})).unwrap();
         let text = record["record"].as_str().unwrap();
         assert!(text.contains("H1 [ruled out] exec hands init a wrong stack pointer") && text.contains("sp=0x3fe0"), "{text}");
