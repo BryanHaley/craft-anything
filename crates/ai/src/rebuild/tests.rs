@@ -5071,6 +5071,48 @@ fn the_audit_compares_a_function_with_the_originals_data() {
     assert!(asked.contains("fn greeting() -> &'static str"), "{asked}");
 }
 
+/// Each verdict is kept as it's made: an audit cut off part way (here the model gives out after
+/// its first answer; in the xv6 run, a pause 88 functions in) keeps what it had audited.
+#[test]
+fn an_audit_cut_off_keeps_the_verdicts_it_made() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let (elf, _) = craft_anything_testkit::elf64(craft_anything_testkit::ElfArch::X86_64, true);
+    let original = d.path().join("prog");
+    std::fs::write(&original, &elf).unwrap();
+    let ws = Workspace::create(d.path(), "Prog", "The same program", TargetRef::Local { path: original.clone() }).unwrap();
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("accuracy")).unwrap();
+    std::fs::write(app.join("src/main.rs"), "fn main() {\n    let _ = sum_to(3);\n}\n\nfn sum_to(n: u64) -> u64 {\n    (1..=n).sum()\n}\n").unwrap();
+    std::fs::write(
+        app.join("accuracy/map.json"),
+        r#"{"version": 1, "functions": [{"name": "sum_to", "file": "src/main.rs", "original": "helper"}, {"name": "main", "file": "src/main.rs", "original": "main"}]}"#,
+    )
+    .unwrap();
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([turn(vec![Block::Text { text: r#"{"matches": true, "differences": []}"#.into() }], StopReason::EndTurn)]),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let slot = crate::agent::ModelSlot {
+        name: "GMK".into(),
+        model: Box::new(script),
+        local: true,
+        effort: None,
+        max_turns: 1,
+        context_tokens: 0,
+        compact: None,
+        stall: None,
+    };
+    w.judge = Some(Mutex::new(kinds::play::Judge { slot, prices: Default::default(), sees_pictures: false }));
+    let _ = w.run_checks(&ws, &AuditKind, 1);
+    let kept: kinds::audit::AuditRecord = serde_json::from_slice(&std::fs::read(ws.checks_dir().join("audit.json")).expect("the record")).unwrap();
+    assert!(kept.functions.get("sum_to").is_some_and(|a| a.matches), "{:?}", kept.functions.keys().collect::<Vec<_>>());
+}
+
 /// A kind with only the audit, for the test above.
 struct AuditKind;
 

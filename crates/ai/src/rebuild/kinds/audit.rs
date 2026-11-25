@@ -112,6 +112,15 @@ fn data_contents(cx: &CheckCx, original: &str) -> Option<String> {
     serde_json::to_string_pretty(&shown).ok()
 }
 
+/// Write the audit's record (verdicts by function) to `path`, in the project's checks folder.
+fn save_record(cx: &CheckCx, path: &std::path::Path, record: &mut AuditRecord) {
+    record.version = accuracy::ACCURACY_VERSION;
+    if let Ok(json) = serde_json::to_vec_pretty(record) {
+        let _ = std::fs::create_dir_all(cx.ws.checks_dir());
+        let _ = craft_anything_platform::fs::write_atomic(path, &json);
+    }
+}
+
 pub struct AccuracyAuditCheck;
 
 impl AccuracyAuditCheck {
@@ -246,6 +255,9 @@ impl Check for AccuracyAuditCheck {
                     asked += 1;
                     let a = Audited { hash, original: original.to_string(), matches, differences };
                     record.functions.insert(m.name.clone(), a.clone());
+                    // Kept as it's made: an audit of every function takes many hours, and a pause
+                    // or a stop part way once lost them all (the xv6 run's second audit, 88 in).
+                    save_record(cx, &path, &mut record);
                     a
                 }
             };
@@ -269,11 +281,7 @@ impl Check for AccuracyAuditCheck {
                 ));
             }
         }
-        record.version = accuracy::ACCURACY_VERSION;
-        if let Ok(json) = serde_json::to_vec_pretty(&record) {
-            let _ = std::fs::create_dir_all(cx.ws.checks_dir());
-            let _ = craft_anything_platform::fs::write_atomic(&path, &json);
-        }
+        save_record(cx, &path, &mut record);
         // What a review would find that no behaviour check does.
         for f in super::hygiene::scan(&app) {
             claims.push(Claim::new(f.title, false, f.shown()));
