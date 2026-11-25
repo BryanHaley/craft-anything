@@ -250,7 +250,7 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let before_top = top_files(&ws.app_dir());
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", shown.chars().take(120).collect::<String>()));
-    let mut run = Process::new(&program)
+    let mut run = utf8_output(Process::new(&program))
         .args(&p.args)
         .cwd(&cwd)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(60).clamp(1, 1800)))
@@ -1005,6 +1005,13 @@ pub fn command_warnings(command: &str, stdout: &str, stderr: &str, success: bool
     out
 }
 
+/// The builder's programs write their output as UTF-8, which is how it's read back. Python on
+/// Windows writes to a pipe in the ANSI code page (cp1252), so the System 6 builder's scripts failed
+/// with `UnicodeEncodeError` on a ✓ and it learned to print ASCII only.
+pub fn utf8_output(p: Process) -> Process {
+    p.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -1018,7 +1025,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let snapshot = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before running: {}", p.command.chars().take(160).collect::<String>()));
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = craft_anything_platform::process::shell(&p.command)
+    let out = utf8_output(craft_anything_platform::process::shell(&p.command))
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
         .stdout_cap(4 * 1024 * 1024)
@@ -1637,6 +1644,19 @@ mod tests {
         let other = call(&e, "build_command_run", json!({"command": "echo hi"})).unwrap();
         assert!(other.get("after_build").is_none(), "only after a build: {other}");
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Commands and programs are told to write UTF-8 (Python's output to a pipe was cp1252 on Windows,
+    /// and a ✓ failed the System 6 builder's scripts).
+    #[test]
+    fn commands_and_programs_write_utf8() {
+        let (_d, _ws, e) = building();
+        let show = if cfg!(windows) { "echo %PYTHONUTF8% %PYTHONIOENCODING%" } else { "echo $PYTHONUTF8 $PYTHONIOENCODING" };
+        let ran = call(&e, "build_command_run", json!({"command": show})).unwrap();
+        assert_eq!(ran["stdout"].as_str().map(str::trim), Some("1 utf-8"), "{ran}");
+        let (program, args) = if cfg!(windows) { ("cmd", vec!["/C", "echo %PYTHONIOENCODING%"]) } else { ("sh", vec!["-c", "echo $PYTHONIOENCODING"]) };
+        let ran = call(&e, "build_program_run", json!({"program": program, "args": args})).unwrap();
+        assert_eq!(ran["stdout"].as_str().map(str::trim), Some("utf-8"), "{ran}");
     }
 
     #[test]

@@ -307,6 +307,12 @@ first read the builder's "the checker's disk is dirty" as a wrong guess. A check
 evidence once and works from the copy (the kept disk, with its hash); and when a builder blames
 the harness, check the file's hash and dates before saying it's wrong.
 
+**A ✓ that broke a builder's scripts.** We read every program's output as UTF-8, but Python on
+Windows writes to a pipe in the ANSI code page, so a script printing ✓ died with
+`UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start
+the builder's programs with `build_tools::utf8_output` (`PYTHONUTF8`, `PYTHONIOENCODING`), and read
+a builder's own notes of what went wrong for harness gaps it has learned to live with.
+
 **A Windows path with forward slashes read as nothing.** rtl_433 decoded a recording in the shell
 but found no messages, and exited 0, when the test passed `C:/…/x.cu8`; it only reads Windows
 paths with backslashes. Hand external programs native paths (`\` on Windows), and give each
