@@ -85,7 +85,8 @@ tool_paths!(
     vineflower,
     imagemagick,
     ffmpeg,
-    qemu
+    qemu,
+    qvm
 );
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +98,9 @@ pub struct EngineSettings {
     pub store_dir: Option<PathBuf>,
     /// URL of a user-run JEB MCP server, e.g. `http://127.0.0.1:8425/mcp` (loopback, plain HTTP only).
     pub jeb_url: Option<String>,
+    /// The folder of MAME ROM sets qvm boots its Macs with (`QVM_ROMPATH`); unset, qvm's own setting
+    /// (that variable) applies.
+    pub mame_roms: Option<PathBuf>,
     /// Find engines only where these settings and the managed store say, never on PATH or in the
     /// usual install folders. Never saved: test sessions set it so they don't find what this
     /// computer has installed ([`crate::testing::session`]).

@@ -917,6 +917,26 @@ fn descendants_of(root: u32, since: u64, table: &[ProcRow]) -> Vec<u32> {
     out
 }
 
+/// Whether a process with this id is running now, to tell a leftover of a process that ended (an
+/// emulator a crashed run left behind) from one a live process still uses.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        process_table().is_some_and(|(rows, _)| rows.iter().any(|r| r.0 == pid))
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pid) else { return false };
+        // Signal 0 checks the process exists; EPERM means it does, but isn't ours.
+        matches!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None), Ok(()) | Err(nix::errno::Errno::EPERM))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// One process: its pid, its parent's, and when it started (seconds since 1970).
 type ProcRow = (u32, Option<u32>, u64);
 
@@ -1754,6 +1774,13 @@ mod launch_tests {
 #[cfg(test)]
 mod error_tests {
     use super::*;
+
+    /// This process is running; a process id that no system hands out isn't.
+    #[test]
+    fn a_running_process_is_alive_and_a_made_up_one_isnt() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(u32::MAX - 7));
+    }
 
     /// A program that is still there after it was stopped, and whose `wait` never returns.
     #[derive(Debug)]

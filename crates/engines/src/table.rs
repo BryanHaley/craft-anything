@@ -528,6 +528,8 @@ pub const ENGINES: &[ExternalEngine] = &[
     // tool under a longer name: set its path in Settings → Engines then.
     manual("ffmpeg", "FFmpeg", "Looking at videos frame by frame", &["ffmpeg"], &["ffmpeg.exe"]),
     manual("qemu", "QEMU (RISC-V)", "Booting operating systems and firmware", &["qemu-system-riscv64"], &["qemu-system-riscv64.exe"]),
+    // A qvm checkout runs as `python -m qvm` in its folder: set the folder, or a `qvm` program.
+    manual("qvm", "qvm (MAME Macs)", "Running classic Mac (68k) routines in an emulated Macintosh", &["qvm"], &["qvm.exe", "qvm.cmd"]),
 ];
 
 /// Windows installs ImageMagick in a versioned folder (`ImageMagick-7.1.1-Q16-HDRI`) under Program Files.
