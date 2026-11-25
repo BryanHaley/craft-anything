@@ -120,8 +120,9 @@ pub fn specs() -> Vec<ToolSpec> {
 pub struct ProgramParams {
     /// "original" (the program being rebuilt), or a path: in app/ or scratch/, or absolute.
     pub program: String,
-    /// The arguments, each passed exactly as written (no quoting, no splitting).
-    #[serde(default)]
+    /// The arguments, each passed exactly as written (no quoting, no splitting). `arguments` is
+    /// read as this too: the System 6 builder called it that, and the call was refused.
+    #[serde(default, alias = "arguments")]
     pub args: Vec<String>,
     /// Text given to it on stdin.
     #[serde(default)]
@@ -1564,6 +1565,9 @@ mod tests {
         assert!(one["stdout"].as_str().unwrap().contains(name), "{one}");
         let spaced = call(&e, "build_program_run", json!({"program": me, "args": ["--list", "a_program_runs_with its_arguments"]})).unwrap();
         assert!(!spaced["stdout"].as_str().unwrap().contains(name), "an argument with a space stayed one argument: {spaced}");
+        // `arguments`, as the System 6 builder called them, is read as `args`.
+        let named = call(&e, "build_program_run", json!({"program": me, "arguments": ["--list", name]})).unwrap();
+        assert!(named["stdout"].as_str().unwrap().contains(name), "{named}");
         assert_eq!(one["ran_in"], "app/");
         assert!(one["files"].as_array().unwrap().is_empty());
         let err = call(&e, "build_program_run", json!({"program": "original"})).unwrap_err();
