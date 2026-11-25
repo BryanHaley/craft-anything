@@ -85,6 +85,10 @@ pub struct MakeDraft {
     /// `project::create_workspace` decides; read once when it's picked, never while drawing.
     #[serde(default)]
     pub os_here: bool,
+    /// The person's own check for the project (its command, and how many minutes it may run),
+    /// saved with the project when it starts; an empty command is none.
+    #[serde(default)]
+    pub check: Option<(String, u32)>,
 }
 
 impl Default for MakeDraft {
@@ -110,6 +114,7 @@ impl Default for MakeDraft {
             game: false,
             os: false,
             os_here: false,
+            check: None,
         }
     }
 }

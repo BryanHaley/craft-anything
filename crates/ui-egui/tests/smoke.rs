@@ -3390,3 +3390,91 @@ fn an_os_folder_is_where_make_says_the_project_goes() {
     h.get_by_label("the operating system's own folder: the project is made there");
     assert!(h.query_by_label("Pick another folder…").is_none() && h.query_by_label("Choose a folder…").is_none());
 }
+
+/// A check given on Make goes with the project when Start is pressed: it's the project's own
+/// check from its first round, kept in craft.json.
+#[test]
+fn a_check_given_on_make_is_the_new_projects_own() {
+    use craft_anything_ai::rebuild::StandIns;
+    let d = tempfile::tempdir().unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || stand_in_app(dir, &r));
+    h.run_steps(2);
+    h.state_mut().state.make.request = "A notes app".into();
+    h.run_steps(2);
+    assert!(h.query_by_label("Check command").is_none(), "folded until asked for");
+    h.get_by_label("Add a check of your own…").click();
+    h.run_steps(2);
+    h.get_by_label("Check command");
+    h.state_mut().state.make.check = Some(("python scratch/check.py".into(), 30));
+    h.run_steps(2);
+    h.get_by_label("Start").click();
+    let made = |a: &CraftApp| {
+        a.workspace.as_ref().is_some_and(|w| w.manifest.check.as_ref().is_some_and(|c| c.command == "python scratch/check.py" && c.minutes == 30))
+    };
+    assert!(wait(&mut h, made), "{:?}", h.state().state.toasts);
+}
+
+/// "An OS" with a folder already laid out for one: Start makes that folder the project, with the
+/// OS layout, as the CLI does (one function makes projects for both).
+#[test]
+fn start_makes_an_os_folder_its_own_project() {
+    use craft_anything_ai::rebuild::StandIns;
+    use craft_anything_engine::workspace::{Layout, TargetRef};
+    let (d, os) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for f in ["source", "rebuild", "support", "tools"] {
+        std::fs::create_dir_all(os.path().join(f)).unwrap();
+    }
+    std::fs::write(os.path().join("source").join("rom"), b"rom").unwrap();
+    let folder = os.path().to_path_buf();
+    let runs = StandIns::new();
+    let (dir, r, f) = (d.path().to_path_buf(), runs.clone(), folder.clone());
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
+        let mut a = stand_in_app(dir, &r);
+        a.state.make.target = TargetRef::Local { path: f };
+        (a.state.make.os, a.state.make.os_here) = (true, true);
+        a.state.make.skip_ghidra = true;
+        a.state.make.request = "Rebuild this OS in Rust".into();
+        a
+    });
+    h.run_steps(2);
+    h.get_by_label("Start").click();
+    let made = |a: &CraftApp| a.workspace.as_ref().is_some_and(|w| w.manifest.layout == Layout::Os);
+    assert!(
+        wait(&mut h, made),
+        "{:?} modal {:?} creating {:?} ws {:?}",
+        h.state().state.toasts,
+        h.state().state.modal,
+        h.state().creating.is_some(),
+        h.state().workspace.as_ref().map(|w| (w.root.clone(), w.manifest.layout))
+    );
+    assert_eq!(h.state().workspace.as_ref().unwrap().root, folder);
+    assert!(folder.join("bin").is_dir() && folder.join("scratch").is_dir() && !folder.join("supporting").exists(), "support/ is used as it is");
+}
+
+/// A long request grows the box (it once stayed at three lines with a scroll bar), and "Make the
+/// box taller" gives it most of the window, and back.
+#[test]
+fn the_request_box_grows_and_can_be_made_taller() {
+    let mut h = harness_sized(egui::vec2(1000.0, 905.0), || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.make.request = "Reimplement two things in Rust, as clean reference implementations. ".repeat(40);
+        a
+    });
+    h.run_steps(6);
+    let height = |h: &Harness<'static, CraftApp>| {
+        let top = h.get_all_by_label("Say what you want").next().unwrap().rect().bottom();
+        h.get_by_label("Enter to send · Shift+Enter for a new line").rect().top() - top
+    };
+    let grown = height(&h);
+    assert!(grown > 300.0, "it grows with the text: {grown}");
+    h.get_by_label("Make the box taller").click();
+    h.run_steps(4);
+    let taller = height(&h);
+    assert!(taller > grown + 150.0, "{grown} -> {taller}");
+    h.get_by_label("Make the box smaller").click();
+    h.run_steps(4);
+    let back = height(&h);
+    assert!(back < taller - 150.0, "back to its size: {grown} -> {taller} -> {back}");
+}

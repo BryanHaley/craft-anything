@@ -144,7 +144,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
         .shadow(egui::Shadow { offset: [0, 2], blur: 12, spread: 0, color: t.shadow })
         .inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 10 });
     // Stacked top to bottom whatever the caller's layout (it's often placed in a row).
-    frame.show(ui, |ui| {
+    let shown = frame.show(ui, |ui| {
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(ui.available_width());
             if !attachments.is_empty() {
@@ -221,14 +221,33 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
             // No "more below" fade: the frame after each keystroke the scroll area briefly
             // measures a few points of overflow, and the fade blinked over the line being typed.
             ui.spacing_mut().scroll.fade.strength = 0.0;
-            let tallest = tallest_text(line, b.rows.1, ui.ctx().content_rect().height());
-            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(tallest + 4.0).stick_to_bottom(true).show(ui, |ui| {
+            // The person can make the box taller for a long request (and back), each box on its own.
+            let taller_key = id.with("taller");
+            let taller = ui.data(|d| d.get_temp::<bool>(taller_key)).unwrap_or(false);
+            let window = ui.ctx().content_rect().height();
+            let usual = tallest_text(line, b.rows.1, window);
+            // Taller fills the window down to its bottom, leaving the box's own row (and this
+            // button) in view: a share of the window would push them off it below a heading.
+            let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - FOOTER;
+            let tallest = if taller { room.max(usual) } else { usual };
+            let rows = if taller { ((tallest / line).floor() as usize).max(b.rows.0) } else { b.rows.0 };
+            // egui keeps a scroll area with more to show at 64 points unless told otherwise, so a
+            // long request sat in three lines with a scroll bar however much room there was. Only
+            // a text longer than the box's first lines asks for more: the setting adds a few
+            // points even to a box with room to spare.
+            let long = !text.is_empty() && {
+                let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+                let font = egui::FontId::proportional(b.font_size);
+                ui.fonts_mut(|f| f.layout(text.clone(), font, t.text, width).size().y) > line * rows as f32
+            };
+            let least = if long || taller { tallest + 4.0 } else { 64.0 };
+            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(tallest + 4.0).min_scrolled_height(least).stick_to_bottom(true).show(ui, |ui| {
                 let r = ui.add(
                     egui::TextEdit::multiline(text)
                         .id(id)
                         .hint_text(&b.hint)
                         .frame(egui::Frame::NONE)
-                        .desired_rows(b.rows.0)
+                        .desired_rows(rows)
                         .desired_width(f32::INFINITY)
                         .font(egui::FontId::proportional(b.font_size))
                         // Enter sends; Shift+Enter starts a new line.
@@ -277,12 +296,30 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                             out.stop = true;
                         }
                     }
+                    let (icon, tip) = if taller { ("chevron-down", "Make the box smaller") } else { ("chevron-up", "Make the box taller") };
+                    if icons::button(ui, icon, 22.0, taller, tip).clicked() {
+                        ui.data_mut(|d| {
+                            d.insert_temp(taller_key, !taller);
+                            if !taller {
+                                d.insert_temp(id.with("taller-scroll"), true);
+                            }
+                        });
+                    }
                 });
             });
         })
     });
+    // Made taller: the page scrolls the box to the top of the view, so it can fill the window
+    // below it (on the next frame) with its own row still in view.
+    if ui.data_mut(|d| d.remove_temp::<bool>(id.with("taller-scroll"))).is_some() {
+        ui.scroll_to_rect(shown.response.rect, Some(egui::Align::Min));
+        ui.ctx().request_repaint();
+    }
     out
 }
+
+/// The box's row under the text (hint, buttons) and its margin, kept in view when it's made taller.
+const FOOTER: f32 = 64.0;
 
 /// An attachment's tile (points, square), and the box its whole picture fits in on hover.
 const TILE: f32 = 96.0;

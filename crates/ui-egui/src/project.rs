@@ -109,11 +109,16 @@ impl CraftApp {
             if let Some(b) = engine {
                 ws.manifest.stack = b.stack().to_string();
             }
+            // The person's own check, when they gave one on Make (one line, as the tool takes it).
+            let check = draft.check.as_ref().map(|(c, m)| (c.trim().replace(['\n', '\r'], " "), *m)).filter(|(c, _)| !c.is_empty());
             ws.set_person(|m| {
                 m.asset_budget_usd = budget;
                 m.generate_assets = generate;
                 // Picked on Make: its later changes are built by it too.
                 m.builder = draft.ai;
+                if let Some((command, minutes)) = check {
+                    m.check = Some(craft_anything_engine::workspace::ProjectCheck { command, minutes: minutes.clamp(1, 1440) });
+                }
             })
             .map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);

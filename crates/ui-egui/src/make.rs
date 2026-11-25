@@ -157,7 +157,47 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         // Where it's saved: secondary to Start, so under it.
         ui.add_space(10.0);
         crate::folders::make_line(app, ui);
+        // The person's own check, under Start too, so Start stays where it is.
+        ui.add_space(6.0);
+        check_line(app, ui);
     });
+}
+
+/// "Add a check of your own…", and once it's opened, the command every build must pass and how
+/// long it may run (the project panel's Project check, set before the project starts).
+fn check_line(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let Some((command, minutes)) = app.state.make.check.as_mut() else {
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            if widgets::link(ui, "Add a check of your own…").clicked() {
+                app.state.make.check = Some((String::new(), craft_anything_engine::workspace::CHECK_MINUTES));
+            }
+        });
+        return;
+    };
+    widgets::caption(ui, "Project check");
+    ui.label(
+        RichText::new(tr("A command every build must pass, run in the project's folder. It passes when it exits 0.")).size(theme::SMALL).color(t.text_faint),
+    );
+    ui.add_space(4.0);
+    let field = ui.add(
+        egui::TextEdit::singleline(command)
+            .hint_text(tr("For example: python scratch/check.py"))
+            .desired_width(f32::INFINITY)
+            .font(theme::mono(12.5))
+            .frame(widgets::text_field_frame(&t)),
+    );
+    widgets::named(field, "Check command");
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("Up to")).size(theme::SMALL).color(t.text_dim));
+        ui.add(egui::DragValue::new(minutes).range(1..=1440).suffix(" min"));
+        remove = widgets::link(ui, "Remove").clicked();
+    });
+    if remove {
+        app.state.make.check = None;
+    }
 }
 
 /// "Work on my project": the folder of a project the person already has, whose files the builder
