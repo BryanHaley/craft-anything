@@ -158,7 +158,11 @@ fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolE
             }
         };
         let (machine, load) = match bin.format {
-            Format::MacRom if bin.image_base == 0x4080_0000 => {
+            // An SE/30 ROM, opened as one or as raw Mac code at its own address (the System 6
+            // builder opened it raw and was refused).
+            Format::MacRom | Format::Raw
+                if bin.image_base == 0x4080_0000 && craft_anything_formats::m68k_load::mac_rom_base(&t.target.bytes) == Some(0x4080_0000) =>
+            {
                 let rom = qvm::rom_file(&home, &t.target.path, &t.target.bytes, &t.target.sha256)
                     .map_err(|e| ToolError::internal(format!("The ROM couldn't be kept for qvm: {e}")))?;
                 (qvm::Machine::Se30WithRom(rom), None)
@@ -169,7 +173,9 @@ fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolE
                     bin.image_base
                 )));
             }
-            Format::MacResources => {
+            // Any other raw 68k code (a code resource saved on its own, a routine cut out of a
+            // program) is copied into RAM and run there, as a resource's is.
+            Format::MacResources | Format::Raw => {
                 let s = bin
                     .sections
                     .iter()
@@ -179,7 +185,10 @@ fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolE
                 (qvm::Machine::Se30, Some((s.addr, code)))
             }
             other => {
-                return Err(ToolError::unsupported(format!("Running 68k code works for classic Mac ROMs and resource files; this is {}.", other.plain())));
+                return Err(ToolError::unsupported(format!(
+                    "Running 68k code works for classic Mac ROMs, resource files and raw code; this is {}.",
+                    other.plain()
+                )));
             }
         };
         let long = |v: &Value, what: &str| number(v, what).map(|n| n as u32);
@@ -406,6 +415,25 @@ mod tests {
         e.session().settings.deep_mode = true;
         let err = call_err(&e, "native_function_emulate", json!({"function": "jt_0"}));
         assert!(err.message.contains("needs qvm") && err.remediation.unwrap_or_default().contains("mame_roms"), "{}", err.message);
+        // Raw 68k code (as the System 6 builder opened the ROM) goes to qvm too, not refused as raw.
+        let raw = crate::Engine::new(crate::testing::session());
+        raw.session().settings.deep_mode = true;
+        let blob = craft_anything_testkit::temp_file("add.bin", &[0x20, 0x2f, 0, 4, 0xd0, 0xaf, 0, 8, 0x4e, 0x75]);
+        raw.call(
+            "core_target_open",
+            json!({"path": blob.to_string_lossy(), "format": "raw-binary", "architecture": "m68k", "entry_point": "0x1000"}),
+            crate::CallOptions::new(crate::Caller::Cli),
+        )
+        .unwrap();
+        let err = call_err(&raw, "native_function_emulate", json!({"function": "0x1000"}));
+        assert!(err.message.contains("needs qvm"), "{}", err.message);
+        // With qvm set (a file that isn't a program, so nothing starts), it gets as far as qvm.
+        let d = tempfile::tempdir().unwrap();
+        let stand_in = d.path().join("qvm.exe");
+        std::fs::write(&stand_in, b"not run").unwrap();
+        raw.session().settings.engines.tools.qvm = Some(stand_in);
+        let err = call_err(&raw, "native_function_emulate", json!({"function": "0x1000"}));
+        assert!(!err.message.contains("raw machine code") && err.message.contains("emulated Macintosh"), "{}", err.message);
         let d = tempfile::tempdir().unwrap();
         let stand_in = d.path().join("qvm.exe");
         std::fs::write(&stand_in, b"not run").unwrap();
