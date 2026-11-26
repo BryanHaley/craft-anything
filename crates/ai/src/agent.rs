@@ -39,6 +39,18 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 /// Replies in a row cut off at the output limit with no tool call that the loop asks to carry on,
 /// before it ends the step as it did before.
 pub const MAX_CUT_OFFS: u32 = 2;
+/// Replies in a row that end announcing a next step but call no tool (see [`announces_a_step`])
+/// that the loop asks to make the call, before it takes the step as done.
+pub const MAX_ANNOUNCED: u32 = 2;
+/// What a model is told when its reply announced a step and made no call.
+pub const ANNOUNCED_NOTE: &str = "Your reply ended announcing a next step but made no tool call, so nothing ran. Make the call now. If you're done, say so in a sentence that doesn't end with a colon.";
+
+/// Whether a reply's text ends announcing what comes next ("…and re-running:"), the way a model
+/// writes just before a tool call it then didn't make.
+pub fn announces_a_step(text: &str) -> bool {
+    text.trim_end().trim_end_matches(['*', '_']).ends_with(':')
+}
+
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
@@ -671,6 +683,8 @@ impl AgentLoop {
         let mut turns = 0u32;
         // Replies in a row cut off at the output limit (see [`MAX_CUT_OFFS`]).
         let mut cut_offs = 0u32;
+        // Replies in a row that announced a step and made no call (see [`MAX_ANNOUNCED`]).
+        let mut announced = 0u32;
         self.failed_builds = 0;
         loop {
             if self.stop.is_stopped() {
@@ -724,6 +738,9 @@ impl AgentLoop {
             let uses = result.message.tool_uses();
             if result.stop != StopReason::MaxTokens {
                 cut_offs = 0;
+            }
+            if !uses.is_empty() {
+                announced = 0;
             }
             match result.stop {
                 StopReason::Refusal => {
@@ -810,6 +827,17 @@ impl AgentLoop {
                     self.history.push(result.message);
                     self.emit(AgentEvent::Status { text: "The answer hit the length limit and was cut off.".into() });
                     break;
+                }
+                // A reply that says what it'll do next and stops ("Fixing it and re-running:") isn't
+                // done: taking it as done sent the System 6 builder to a check round in the middle of
+                // a probe. It's asked to make the call, a few times in a row at most.
+                StopReason::EndTurn if uses.is_empty() && announced < MAX_ANNOUNCED && announces_a_step(&result.message.text()) => {
+                    announced += 1;
+                    self.history.push(result.message);
+                    self.emit(AgentEvent::Status { text: "It said what it would do next but didn't do it; asking it to carry on…".into() });
+                    self.host.journal("announced_without_call", json!({"in_a_row": announced}));
+                    self.history.push(Msg::user_text(ANNOUNCED_NOTE.to_string()));
+                    self.save_transcript();
                 }
                 _ => {
                     self.history.push(result.message);
@@ -2588,6 +2616,46 @@ pub(crate) mod tests {
         let events = run(turns);
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
+    }
+
+    /// A reply that ends announcing a step ("…and re-running:") with no call is asked to make it,
+    /// not taken as done; one that ends otherwise is done, and after [`MAX_ANNOUNCED`] in a row the
+    /// step ends as before.
+    #[test]
+    fn a_reply_announcing_a_step_without_a_call_is_asked_to_make_it() {
+        assert!(announces_a_step("Fixing an ambiguity and re-running:\n"));
+        assert!(announces_a_step("Now the **trap entry**:"));
+        assert!(!announces_a_step("All done: SysBench matches."));
+        assert!(!announces_a_step("Done."));
+        let said = |t: &str| turn(vec![Block::Text { text: t.into() }], StopReason::EndTurn);
+        let run = |turns: Vec<Result<TurnResult, ToolError>>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+            let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 50,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+            c.send("build it");
+            drain_until_done(&mut c, |_, _| {});
+            let n = seen.lock().unwrap().len();
+            (n, seen)
+        };
+        let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let (asked, seen) = run(vec![said("Re-running the probe:"), look, said("It matches.")]);
+        assert_eq!(asked, 3, "asked again, made the call, then finished");
+        assert!(seen.lock().unwrap()[1].last().is_some_and(|m| m.text().contains("made no tool call")));
+        let (asked, _) = run(vec![said("Done.")]);
+        assert_eq!(asked, 1, "an ordinary ending ends the step");
+        let (asked, _) = run((0..10).map(|i| said(&format!("Step {i}:"))).collect());
+        assert_eq!(asked as u32, MAX_ANNOUNCED + 1, "not forever");
     }
 
     /// A reply cut off at the output limit with no tool call is asked to carry on, not taken as the

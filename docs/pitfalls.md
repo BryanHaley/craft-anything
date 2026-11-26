@@ -378,6 +378,9 @@ tools that keep state (`build_tools::tool_homes`); an environment the person set
 tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6
 build went to a check round while it was still planning its first manager. A cut-off reply is asked
 to carry on (`MAX_CUT_OFFS` in a row); only a reply that ends on its own ends the step.
+A reply can also end on its own and still not be done: "Fixing it and re-running:" with no call
+sent the same build to another early check. A reply that ends announcing a step is asked to make
+the call (`MAX_ANNOUNCED` in a row).
 
 **A loop that only ends at its step cap.** A builder on an API backend may take 400 steps in one
 step of the run, and each step sends the whole conversation again: one stage spent 9.4M tokens on
