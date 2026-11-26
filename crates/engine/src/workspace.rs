@@ -1400,7 +1400,7 @@ pub const ACTION_KINDS: &[KindRow] = &[
     KindRow {
         kind: ActionKind::System,
         name: "system",
-        what: "changing the system, its settings or users, system files, or Craft Anything's own records",
+        what: "changing the system, its settings or users, system files, or Craft Anything's own records, or stopping programs by name (that stops every one of that name on the computer, the person's too: stop the ones you started by their process id, or a VM with `qvm vm stop`)",
         auto: Approval::Refuse,
         manual: Approval::Ask,
     },

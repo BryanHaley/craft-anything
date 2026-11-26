@@ -385,6 +385,11 @@ MAME running, holding the disk image the builder's next boot needed. A build com
 run that ends at its limit or is stopped now stops the qvm machines that started during it
 (`qvm::kill_started_since`), and leaves ones that were already running.
 
+**Stopping a program by name.** To free a disk image, the System 6 builder ran
+`taskkill /IM qvmmame.exe /F`, which stops every MAME on the computer, the person's own included.
+Auto mode treats stopping programs by name (`taskkill /IM`, `pkill`, `killall`,
+`Stop-Process -Name`) as a system change and refuses it; by process id is allowed.
+
 **Emulated machines a build left behind.** The same builder made a new qvm VM for each probe and
 left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
 have been idle for 30 minutes (`IDLE_VM`): only ones made since the project and named in its own

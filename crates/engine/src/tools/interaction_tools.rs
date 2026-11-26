@@ -618,7 +618,7 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
     if publishes(&c) {
         kinds.push(ActionKind::Publish);
     }
-    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) {
+    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) || stops_by_name(&c) {
         kinds.push(ActionKind::System);
     }
     // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
@@ -766,6 +766,26 @@ fn gh_publishes(rest: &[&str]) -> bool {
         [_, verbs @ ..] => verbs.iter().find(|v| !v.starts_with('-')).is_some_and(|v| !GH_READS.contains(v)),
         [] => false,
     }
+}
+
+/// Whether a lower-cased command stops programs by their name rather than their process id:
+/// every program of that name on the computer goes, the person's own too. The System 6 builder ran
+/// `taskkill /IM qvmmame.exe /F` to free its disk image, which would also have stopped the person's
+/// own emulators.
+fn stops_by_name(c: &str) -> bool {
+    let words: Vec<&str> = c.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '"' | '\'')).filter(|w| !w.is_empty()).collect();
+    let has = |w: &str| words.contains(&w);
+    let program = |w: &str| {
+        words.iter().any(|x| {
+            let name = x.rsplit(['/', '\\']).next().unwrap_or(x);
+            name == w || name == format!("{w}.exe")
+        })
+    };
+    (program("taskkill") && (has("/im") || has("-im")))
+        || program("pkill")
+        || program("killall")
+        || (has("stop-process") && (has("-name") || has("-processname") || (has("get-process") && !has("-id"))))
+        || (program("wmic") && has("process") && (has("delete") || has("terminate")))
 }
 
 const SYSTEM_DIRS: &[&str] =
@@ -1679,10 +1699,21 @@ mod tests {
             "reg add HKCU\\x",
             "shutdown /s",
             "npm publish",
+            // Stopping programs by name stops the person's own too (the System 6 builder's emulators).
+            "taskkill /IM qvmmame.exe /F >nul 2>&1 & cd app",
+            "taskkill /F /IM python.exe",
+            "pkill -f mame",
+            "killall MAME",
+            "Stop-Process -Name qvmmame -Force",
+            "Get-Process qvmmame | Stop-Process",
         ] {
             let v = call("Bash", json!({"command": cmd}));
             assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
             assert!(v["result"]["message"].as_str().unwrap().contains("Auto mode never"), "{cmd}");
+        }
+        // By process id, it's the build's own program: allowed.
+        for cmd in ["taskkill /PID 41176 /F", "Stop-Process -Id 42", "kill 1234", "python -m qvm vm stop s6-h9"] {
+            assert_eq!(call("Bash", json!({"command": cmd}))["result"]["behavior"], "allow", "{cmd}");
         }
         let system_file = if cfg!(windows) { "C:/Windows/System32/x.dll" } else { "/etc/x.conf" };
         assert_eq!(call("Write", json!({"file_path": system_file, "content": ""}))["result"]["behavior"], "deny");
