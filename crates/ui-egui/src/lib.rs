@@ -551,6 +551,9 @@ pub struct CraftApp {
     pub asking: std::collections::HashSet<PathBuf>,
     /// Projects whose Pause was pressed and whose build hasn't stopped yet (#551).
     pub pausing: std::collections::HashSet<PathBuf>,
+    /// Pauses and resumes asked from outside the app, read off the disk by a thread of their own
+    /// ([`CraftApp::watch_run_requests`]).
+    pub run_requests: Option<std::sync::mpsc::Receiver<Vec<craft_anything_engine::run_requests::RunRequest>>>,
     /// A build asked something since the last frame: the taskbar flashes if the window is behind.
     attention: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
@@ -636,6 +639,7 @@ impl CraftApp {
             chat_jobs: Vec::new(),
             asking: Default::default(),
             pausing: Default::default(),
+            run_requests: None,
             pending_consent: Default::default(),
             next_consent: 1,
             attention: false,
@@ -1772,6 +1776,38 @@ impl CraftApp {
 
     // ---- frame ------------------------------------------------------------------------------
 
+    /// Look for pauses and resumes asked from outside the app every couple of seconds, on a thread
+    /// of its own (the screen never reads the disk), and wake the window when there are some.
+    fn watch_run_requests(&mut self, ctx: &egui::Context) {
+        let dir = self.engine.session().config_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("run-requests".into()).spawn(move || {
+            loop {
+                let found = craft_anything_engine::run_requests::take(&dir);
+                if !found.is_empty() {
+                    // The app has closed: nothing to tell.
+                    if tx.send(found).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        if spawned.is_ok() {
+            self.run_requests = Some(rx);
+        }
+    }
+
+    /// Act on the pauses and resumes the watcher found.
+    pub fn take_run_requests(&mut self) {
+        let found: Vec<_> = self.run_requests.as_ref().map(|rx| rx.try_iter().flatten().collect()).unwrap_or_default();
+        for request in found {
+            self.act_on_run_request(request);
+        }
+    }
+
     /// Per-frame housekeeping: results, events, snapshot, theme. Never blocks.
     pub fn tick(&mut self, ctx: &egui::Context) {
         if !self.started {
@@ -1782,6 +1818,7 @@ impl CraftApp {
             }
             self.jobs.set_repaint(ctx);
             if !self.headless {
+                self.watch_run_requests(ctx);
                 self.refresh_backends();
                 self.refresh_projects();
                 self.refresh_game_engines();
@@ -1802,6 +1839,7 @@ impl CraftApp {
         }
         guard("conversation", || self.poll_conversation());
         guard("rebuild", || self.poll_run());
+        guard("run requests", || self.take_run_requests());
         guard("pins", || self.poll_pins(ctx));
         // Back from another window: projects may have been added, moved or removed meanwhile.
         if !self.headless && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {

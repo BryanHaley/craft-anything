@@ -58,6 +58,7 @@ pub const TOOLS: &[&str] = &[
     "project_assets_allow",
     "project_tools_always",
     "project_check_set",
+    "project_run_control",
     "project_rename",
     "project_duplicate",
     "project_delete",

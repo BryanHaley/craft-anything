@@ -26,6 +26,7 @@ pub mod plugins;
 pub mod project;
 pub mod questions;
 pub mod registry;
+pub mod run_requests;
 pub mod self_test;
 pub mod session;
 pub mod settings;

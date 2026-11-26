@@ -13,6 +13,7 @@ use craft_anything_ai::rebuild::activity::{Action, ActivityNow, LineKind};
 use craft_anything_ai::rebuild::feed::{self, apply};
 use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, RebuildRun, RunEvent, RunOptions, Started, Step, Stopped, TargetKind};
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
+use craft_anything_engine::run_requests::{RunAction, RunRequest};
 use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, Margin, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
@@ -251,12 +252,43 @@ impl CraftApp {
 
     pub fn pause(&mut self) {
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
-        match self.runs.stop(&root) {
-            Stopped::Unqueued => apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true }),
+        self.pause_project(&root);
+    }
+
+    /// Pause a project's run, open or not, as the Pause button does.
+    fn pause_project(&mut self, root: &Path) {
+        match self.runs.stop(root) {
+            Stopped::Unqueued => {
+                if self.workspace.as_ref().is_some_and(|w| w.root == root) {
+                    apply(&mut self.state.feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
+                }
+            }
             Stopped::Stopping => {
-                self.pausing.insert(root);
+                self.pausing.insert(root.to_path_buf());
             }
             Stopped::Nothing => {}
+        }
+    }
+
+    /// A pause or resume asked from outside the app (`project_run_control`), done as the Pause and
+    /// Continue buttons do it. A resume opens the project, so its build shows.
+    pub fn act_on_run_request(&mut self, request: RunRequest) {
+        match request.action {
+            RunAction::Pause => self.pause_project(&request.project),
+            RunAction::Resume => {
+                if self.runs.is_busy(&request.project) {
+                    return;
+                }
+                let ws = match Workspace::open(&request.project) {
+                    Ok(ws) => ws,
+                    Err(e) => return self.toast(e.message, true),
+                };
+                self.open_workspace(ws);
+                match request.message {
+                    Some(text) => self.follow_up(Some(text)),
+                    None => self.continue_build(),
+                }
+            }
         }
     }
 

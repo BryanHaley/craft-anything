@@ -3478,3 +3478,51 @@ fn the_request_box_grows_and_can_be_made_taller() {
     let back = height(&h);
     assert!(back < taller - 150.0, "back to its size: {grown} -> {taller} -> {back}");
 }
+
+/// A resume asked from outside (`project_run_control`) opens the project and carries on its build,
+/// as Continue does, or sends a message, as the prompt box does; a pause asked from outside pauses
+/// a build that isn't the one on screen, as Pause does. A resume for a running build does nothing.
+#[test]
+fn a_build_is_paused_and_resumed_from_outside_the_app() {
+    use craft_anything_ai::rebuild::StandIns;
+    use craft_anything_engine::run_requests::{RunAction, RunRequest};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let a = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+    let b = Workspace::create(d.path(), "Beta", "A todo app", TargetRef::None).unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness(move || stand_in_app(dir, &r));
+    h.run_steps(2);
+    let req = |action, project: &Workspace, message: Option<&str>| RunRequest {
+        version: 1,
+        action,
+        project: project.root.clone(),
+        message: message.map(String::from),
+        at_ms: 1,
+    };
+    h.state_mut().act_on_run_request(req(RunAction::Resume, &a, None));
+    h.run_steps(2);
+    assert_eq!(runs.continued(), vec![a.root.clone()], "carried on where it stopped");
+    assert_eq!(h.state().workspace.as_ref().map(|w| w.root.clone()), Some(a.root.clone()), "and shown");
+    h.state_mut().act_on_run_request(req(RunAction::Resume, &a, None));
+    assert_eq!(runs.started().len(), 1, "a running build isn't started again");
+    // Another project open on screen: the pause still reaches Alpha's build.
+    h.state_mut().open_workspace(b.clone());
+    h.run_steps(2);
+    h.state_mut().act_on_run_request(req(RunAction::Pause, &a, None));
+    assert!(h.state().pausing.contains(&a.root), "Alpha is pausing");
+    assert!(runs.send(&a.root, craft_anything_ai::rebuild::RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true }));
+    h.run_steps(2);
+    // A resume with a message sends it, as typed.
+    h.state_mut().act_on_run_request(req(RunAction::Resume, &a, Some("Carry on with Dequeue.")));
+    h.run_steps(2);
+    assert_eq!(runs.started().len(), 2);
+    assert!(h.query_by_label_contains("Carry on with Dequeue.").is_some());
+    assert!(runs.finish(&a.root));
+    h.run_steps(2);
+    // A project that's gone says so and starts nothing.
+    let gone = RunRequest { version: 1, action: RunAction::Resume, project: d.path().join("missing"), message: None, at_ms: 2 };
+    h.state_mut().act_on_run_request(gone);
+    assert_eq!(runs.started().len(), 2);
+}

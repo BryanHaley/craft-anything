@@ -197,6 +197,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_check_set,
         },
         ToolSpec {
+            id: "project_run_control",
+            title: "Pause or resume a build",
+            summary: "Pause a project's build, or resume it (where it left off, or with a message for the builder), from outside the app: the desktop app acts on it within a few seconds, as its own Pause and Continue do, and a request made while the app is closed waits until it next starts. Returns where the request was left.",
+            beginner: "Pauses or continues a build without opening the app.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<RunControlParams>,
+            run: project_run_control,
+        },
+        ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
@@ -300,6 +311,37 @@ fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         ws.set_person(|m| m.asset_budget_usd = b)?;
     }
     Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunControlParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// pause or resume.
+    pub action: crate::run_requests::RunAction,
+    /// For resume: a message for the builder, sent as yours (leave it out to carry on where it
+    /// stopped).
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+fn project_run_control(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    use crate::run_requests::{self, RunAction};
+    let p: RunControlParams = parse_params(params)?;
+    // Only a project: a request for anything else would wait for nothing.
+    let ws = open(&p.project)?;
+    let message = p.message.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if message.is_some() && p.action == RunAction::Pause {
+        return Err(ToolError::invalid("A message goes with resume, not pause."));
+    }
+    let file = run_requests::ask(&ctx.session.config_dir(), p.action, &ws.root, message)?;
+    Ok(ToolOutput::Value(json!({
+        "requested": p.action,
+        "project": ws.root.display().to_string(),
+        "request": file.display().to_string(),
+        "note": "The desktop app acts on it within a few seconds; if it isn't open, when it next starts.",
+    })))
 }
 
 /// The most tools a project may always offer.
@@ -828,6 +870,35 @@ mod tests {
     /// on more than one line or given an impossible limit; and kept when a run saves the project
     /// from an older copy, as it's theirs. It's in the Projects toolset, which builders aren't
     /// offered, and it works in Clean room, where the test session starts.
+    /// A pause or resume asked from outside is left for the app in the config folder, for a real
+    /// project only, a message only with resume; it works in Clean room and isn't a builder's tool.
+    #[test]
+    fn a_build_is_paused_and_resumed_from_outside_through_requests() {
+        use crate::run_requests::{self, RunAction};
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "p", "r", TargetRef::None).unwrap();
+        let mut s = crate::testing::session();
+        s.deep_for_run = Some(false);
+        let config = s.config_dir();
+        let e = Engine::new(s);
+        let call = |p: Value| e.call("project_run_control", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+        let r = call(json!({"project": ws.root, "action": "pause"})).unwrap();
+        assert_eq!(r["requested"], "pause", "{r}");
+        call(json!({"project": ws.root, "action": "resume", "message": "  Carry on with Dequeue.  "})).unwrap();
+        let got = run_requests::take(&config);
+        assert_eq!(
+            got.iter().map(|r| (r.action, r.message.clone())).collect::<Vec<_>>(),
+            [(RunAction::Pause, None), (RunAction::Resume, Some("Carry on with Dequeue.".into()))]
+        );
+        assert!(got.iter().all(|r| r.project == ws.root));
+        assert!(call(json!({"project": d.path().join("nothing"), "action": "pause"})).is_err(), "not a project");
+        assert!(call(json!({"project": ws.root, "action": "pause", "message": "x"})).unwrap_err().message.contains("resume"));
+        assert!(call(json!({"project": ws.root, "action": "stop"})).is_err());
+        assert!(run_requests::take(&config).is_empty(), "refused ones left nothing");
+        let spec = crate::tools::all().into_iter().find(|s| s.id == "project_run_control").unwrap();
+        assert_eq!(spec.toolset, Toolset::Projects, "never offered to a builder");
+    }
+
     #[test]
     fn the_persons_own_check_is_set_read_and_cleared() {
         let d = tempfile::tempdir().unwrap();
