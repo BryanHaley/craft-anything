@@ -264,7 +264,12 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     if let Some(bytes) = stdin {
         run = run.stdin_bytes(bytes);
     }
-    let out = match run.run() {
+    let began = std::time::SystemTime::now();
+    let result = run.run();
+    if let Err(e) = &result {
+        stop_machines_left_by(ctx, &ws, &shown, began, e);
+    }
+    let out = match result {
         Ok(out) => out,
         // A program that keeps running (an emulator, a server, a game) is stopped at the limit:
         // what it printed until then is the answer, not a failure (the xv6 builder ran QEMU this way
@@ -1008,6 +1013,34 @@ pub fn command_warnings(command: &str, stdout: &str, stderr: &str, success: bool
     out
 }
 
+/// When a run ended at its time limit or was stopped, stop the emulated machines it started that
+/// are still running (qvm's supervisor isn't the command's child, so ending the command left them):
+/// in Craft Anything's qvm home and the homes the command or the build's activity log named.
+fn stop_machines_left_by(ctx: &mut Ctx<'_>, ws: &Workspace, command: &str, began: std::time::SystemTime, e: &ToolError) {
+    use craft_anything_engines::qvm;
+    if !matches!(e.code, ErrorCode::TimedOut | ErrorCode::Cancelled) {
+        return;
+    }
+    let settings = &ctx.session.settings;
+    let Some(program) = settings.engine_path(qvm::ID) else { return };
+    let log = std::fs::read_to_string(ws.root.join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
+    let mut homes = qvm::homes_named(command);
+    for h in qvm::homes_named(&log).into_iter().chain([settings.qvm_home()]) {
+        if !homes.contains(&h) {
+            homes.push(h);
+        }
+    }
+    let never: qvm::Cancel = std::sync::Arc::new(|| false);
+    for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
+        let q = qvm::Qvm { program: program.clone(), home, rompath: settings.engines.mame_roms.clone() };
+        let stopped = qvm::kill_started_since(&q, began, &never);
+        if !stopped.is_empty() {
+            log::info!("stopped the emulated machines a stopped command left running: {}", stopped.join(", "));
+            ctx.report(None, format!("Stopped the emulated machines it left running: {}", stopped.join(", ")));
+        }
+    }
+}
+
 /// The builder's programs write their output as UTF-8, which is how it's read back. Python on
 /// Windows writes to a pipe in the ANSI code page (cp1252), so the System 6 builder's scripts failed
 /// with `UnicodeEncodeError` on a ✓ and it learned to print ASCII only.
@@ -1081,6 +1114,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
     // Python in isolated mode reads UTF-8 mode only from its command line: said in the result.
     let utf8_command = python_utf8_command(&p.command);
+    let began = std::time::SystemTime::now();
     let out = builder_env(craft_anything_platform::process::shell(utf8_command.as_deref().unwrap_or(&p.command)), &ctx.session.settings)
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
@@ -1088,7 +1122,8 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .stderr_cap(4 * 1024 * 1024)
         .cancel_when(move || cancel.is_cancelled())
         .label("the build command")
-        .run()?;
+        .run()
+        .inspect_err(|e| stop_machines_left_by(ctx, &ws, &p.command, began, e))?;
     let tail = |s: String| -> String {
         let skip = s.len().saturating_sub(OUTPUT_TAIL);
         let mut start = skip;

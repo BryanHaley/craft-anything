@@ -381,6 +381,39 @@ pub fn remove_idle_stopped(q: &Qvm, owned: &dyn Fn(&str) -> bool, since: std::ti
     removed
 }
 
+/// Stop (`vm kill`) the machines in `q`'s home still running that started at or after `since`:
+/// the ones a command stopped at its time limit left behind. qvm runs each machine under a
+/// supervisor detached from the command, so stopping the command doesn't reach it, and the
+/// System 6 builder's next boot found its disk held by one. Returns the names stopped.
+pub fn kill_started_since(q: &Qvm, since: std::time::SystemTime, cancel: &Cancel) -> Vec<String> {
+    let Ok(list) = q.call(&["vm".into(), "list".into()], Duration::ZERO, cancel) else { return Vec::new() };
+    let running: Vec<String> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["state"].as_str() != Some("stopped"))
+        .filter_map(|v| v["name"].as_str().map(str::to_string))
+        .collect();
+    let mut stopped = Vec::new();
+    for name in running {
+        let Ok(status) = q.call(&["vm".into(), "status".into(), name.clone()], Duration::ZERO, cancel) else { continue };
+        let started_then = status["uptime_s"].as_f64().is_some_and(|u| started_since(u, since, std::time::SystemTime::now()));
+        if started_then && q.call(&["vm".into(), "kill".into(), name.clone()], Duration::ZERO, cancel).is_ok() {
+            stopped.push(name);
+        }
+    }
+    stopped
+}
+
+/// Whether a machine up for `uptime_s` seconds at `now` started at or after `since` (with two
+/// seconds' slack for the clocks the two sides read).
+pub fn started_since(uptime_s: f64, since: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    if !uptime_s.is_finite() || uptime_s < 0.0 {
+        return false;
+    }
+    now.checked_sub(Duration::from_secs_f64(uptime_s)).is_some_and(|started| started + Duration::from_secs(2) >= since)
+}
+
 /// The qvm homes a build's own commands named (`QVM_HOME=C:\…`, as `set` or an environment
 /// prefix writes it), in the order first named.
 pub fn homes_named(text: &str) -> Vec<PathBuf> {
@@ -480,6 +513,61 @@ mod tests {
         // As the activity log's JSON keeps it: the same home, once.
         let json = r#"{"command":"set QVM_HOME=D:\\Projects\\q\\qvm-verify&& qvm"} set QVM_HOME=D:\Projects\q\qvm-verify&& qvm"#;
         assert_eq!(homes_named(json), vec![PathBuf::from(r"D:\Projects\q\qvm-verify")]);
+    }
+
+    /// Live (qvm and MAME's SE/30 ROMs, named by CA_QVM and CA_QVM_ROMS): a machine started after
+    /// a time is stopped, one started before it is left running.
+    #[test]
+    #[ignore = "starts an emulator: run by hand with CA_QVM and CA_QVM_ROMS set"]
+    fn live_machines_a_stopped_command_left_are_stopped() {
+        let (Some(program), Some(roms)) = (std::env::var_os("CA_QVM"), std::env::var_os("CA_QVM_ROMS")) else { return };
+        let home = tempfile::Builder::new().prefix("qvm-live").tempdir().unwrap();
+        let q = Qvm { program: program.into(), home: home.path().to_path_buf(), rompath: Some(roms.into()) };
+        let never: Cancel = Arc::new(|| false);
+        let make = |name: &str| {
+            q.call(
+                &[
+                    "vm".into(),
+                    "create".into(),
+                    name.into(),
+                    "--backend".into(),
+                    "mame".into(),
+                    "--arch".into(),
+                    "m68k".into(),
+                    "--machine".into(),
+                    "macse30".into(),
+                    "--no-throttle".into(),
+                    "--no-sound".into(),
+                ],
+                Duration::ZERO,
+                &never,
+            )
+            .unwrap();
+            q.call(&["vm".into(), "start".into(), name.into()], Duration::ZERO, &never).unwrap();
+        };
+        make("older");
+        std::thread::sleep(Duration::from_secs(5));
+        let began = std::time::SystemTime::now();
+        make("newer");
+        let stopped = kill_started_since(&q, began, &never);
+        let older_up = q.call(&["vm".into(), "status".into(), "older".into()], Duration::ZERO, &never).unwrap()["running"] == true;
+        q.remove("older");
+        q.remove("newer");
+        assert_eq!(stopped, vec!["newer".to_string()]);
+        assert!(older_up, "the one already running stays");
+    }
+
+    /// A machine counts as started by a stopped command only when its uptime reaches back no
+    /// further than the command's start; a nonsense uptime counts as not.
+    #[test]
+    fn a_machine_started_during_a_command_is_told_from_one_already_running() {
+        let now = std::time::SystemTime::now();
+        let began = now - Duration::from_secs(600);
+        assert!(started_since(300.0, began, now), "up 5 min, the command ran 10");
+        assert!(started_since(601.0, began, now), "within the slack");
+        assert!(!started_since(3600.0, began, now), "up an hour: it was running before");
+        assert!(!started_since(f64::NAN, began, now));
+        assert!(!started_since(-1.0, began, now));
     }
 
     /// A VM made before the build, or touched within the idle time, is left alone.

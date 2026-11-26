@@ -379,6 +379,12 @@ one it rewrote a disassembly it had already read, as the details were in the sum
 and not in its facts file, which alone comes back word for word. A builder nearly at its limit is
 told once to write its findings there first (`FACTS_NUDGE_PERCENT`).
 
+**An emulator that outlived the command that started it.** qvm runs each machine under a
+supervisor detached from the command, so a SysBench run stopped at its 25-minute limit left its
+MAME running, holding the disk image the builder's next boot needed. A build command or program
+run that ends at its limit or is stopped now stops the qvm machines that started during it
+(`qvm::kill_started_since`), and leaves ones that were already running.
+
 **Emulated machines a build left behind.** The same builder made a new qvm VM for each probe and
 left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
 have been idle for 30 minutes (`IDLE_VM`): only ones made since the project and named in its own
