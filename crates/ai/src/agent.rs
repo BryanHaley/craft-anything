@@ -36,6 +36,11 @@ const BUILD_COMMAND_TOOL: &str = "build_command_run";
 /// stops (#399: a model wrote code against APIs that don't exist, never got it to compile, and
 /// spent 9.4M tokens in one stage). Each failed build sends the whole conversation again.
 pub const MAX_FAILED_BUILDS: u32 = 25;
+/// Replies in a row cut off at the output limit with no tool call that the loop asks to carry on,
+/// before it ends the step as it did before.
+pub const MAX_CUT_OFFS: u32 = 2;
+/// What a model is told when its reply was cut off at the output limit.
+pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
 pub const WAIT_NOTE_MINUTES: u64 = 2;
 /// Times a request that went silent ([`crate::http::went_silent`]) is asked again before the turn fails.
@@ -664,6 +669,8 @@ impl AgentLoop {
         let mut msg_usage = Usage::default();
         let mut msg_cost: Option<f64> = Some(0.0);
         let mut turns = 0u32;
+        // Replies in a row cut off at the output limit (see [`MAX_CUT_OFFS`]).
+        let mut cut_offs = 0u32;
         self.failed_builds = 0;
         loop {
             if self.stop.is_stopped() {
@@ -715,6 +722,9 @@ impl AgentLoop {
                 }),
             );
             let uses = result.message.tool_uses();
+            if result.stop != StopReason::MaxTokens {
+                cut_offs = 0;
+            }
             match result.stop {
                 StopReason::Refusal => {
                     self.emit(AgentEvent::Error {
@@ -784,6 +794,17 @@ impl AgentLoop {
                         })
                         .collect();
                     self.history.push(Msg { role: Speaker::User, blocks });
+                }
+                // A reply cut off mid-thought isn't the end of the step: ending there made a
+                // builder's turn look finished, and the System 6 run went to a check round with its
+                // work half done. It's asked to carry on, a few times in a row at most.
+                StopReason::MaxTokens if cut_offs < MAX_CUT_OFFS => {
+                    cut_offs += 1;
+                    self.history.push(result.message);
+                    self.emit(AgentEvent::Status { text: "The answer hit the length limit; asking it to carry on…".into() });
+                    self.host.journal("cut_off", json!({"in_a_row": cut_offs}));
+                    self.history.push(Msg::user_text(CUT_OFF_NOTE.to_string()));
+                    self.save_transcript();
                 }
                 StopReason::MaxTokens => {
                     self.history.push(result.message);
@@ -2567,6 +2588,50 @@ pub(crate) mod tests {
         let events = run(turns);
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
+    }
+
+    /// A reply cut off at the output limit with no tool call is asked to carry on, not taken as the
+    /// end of the step (a builder's step then went to a check round half done); after
+    /// [`MAX_CUT_OFFS`] in a row the step ends as before, and a reply that isn't cut off resets it.
+    #[test]
+    fn a_reply_cut_off_at_the_limit_is_asked_to_carry_on() {
+        let cut = |t: &str| turn(vec![Block::Text { text: t.into() }], StopReason::MaxTokens);
+        let run = |turns: Vec<Result<TurnResult, ToolError>>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+            let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 50,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+            c.send("build it");
+            let events = drain_until_done(&mut c, |_, _| {});
+            let asked = seen.lock().unwrap().len();
+            (events, asked, seen)
+        };
+        let status = |events: &[AgentEvent], want: &str| events.iter().filter(|e| matches!(e, AgentEvent::Status { text } if text.contains(want))).count();
+        // Cut off once, then finished: the model is asked again and told why.
+        let (events, asked, seen) = run(vec![cut("Planning the Enqueue"), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]);
+        assert_eq!(asked, 2, "asked to carry on");
+        assert_eq!(status(&events, "asking it to carry on"), 1);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(second.last().is_some_and(|m| m.text().contains("cut off at the output limit")), "{second:?}");
+        // Cut off every time: the step ends after the limit, as before.
+        let (events, asked, _) = run((0..10).map(|i| cut(&format!("part {i}"))).collect());
+        assert_eq!(asked as u32, MAX_CUT_OFFS + 1);
+        assert_eq!(status(&events, "was cut off"), 1);
+        // A reply that isn't cut off starts the count again.
+        let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let (_, asked, _) = run(vec![cut("a"), cut("b"), look, cut("c"), cut("d"), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]);
+        assert_eq!(asked, 6, "all six replies were asked for");
     }
 
     /// Each model request in a turn is followed by the turn's tokens so far and the request's size,

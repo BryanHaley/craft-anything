@@ -369,6 +369,11 @@ that runs code read only `allow`, so "Always" was dropped and the same tool (a s
 was asked about every time (#563). When a card offers a choice, whoever reads the answer handles
 every field of it, and a test answers it each way and asks again.
 
+**A reply cut off read as a finished step.** When a model's reply hit the output limit with no
+tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6
+build went to a check round while it was still planning its first manager. A cut-off reply is asked
+to carry on (`MAX_CUT_OFFS` in a row); only a reply that ends on its own ends the step.
+
 **A loop that only ends at its step cap.** A builder on an API backend may take 400 steps in one
 step of the run, and each step sends the whole conversation again: one stage spent 9.4M tokens on
 code that never compiled (#399). A failed build command is an `Ok` tool result (`succeeded: false`),
