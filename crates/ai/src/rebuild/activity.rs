@@ -92,7 +92,9 @@ const TOOL_WORDS: &[ToolWords] = &[
 ];
 
 /// The fields any other tool's input usually names its subject in.
-const USUAL_FIELDS: &[&str] = &["path", "file_path", "file", "url", "target", "program", "query", "output_directory"];
+/// `command` first: a build command's start and FAIL lines named nothing, so a command stopped at
+/// its time limit couldn't be told from the others in the System 6 run's log.
+const USUAL_FIELDS: &[&str] = &["command", "path", "file_path", "file", "url", "target", "program", "query", "output_directory"];
 
 /// `tool`'s call in parts. `roots` are left out of paths (the project's folders), so a line says
 /// what it's working on rather than where the projects are kept.
@@ -428,6 +430,11 @@ mod tests {
         let ours = describe("web_site_open", &json!({"url": "http://x.test/"}), &roots);
         assert_eq!(ours.words(), "web site open: http://x.test/");
         assert_eq!(ours.words_with(|_| Some("Open a website".into())), "Open a website: http://x.test/");
+        // Our build command names what it runs, so its start and FAIL lines say which command.
+        assert_eq!(
+            describe("build_command_run", &json!({"command": "grep -rn codeHandle tools", "timeout_secs": 240}), &roots).object.as_deref(),
+            Some("grep -rn codeHandle tools")
+        );
         assert_eq!(describe("Read", &Value::Null, &roots).words(), "Reading");
         assert_eq!(describe("rebuild_check", &Value::Null, &roots).words(), "rebuild check");
     }
