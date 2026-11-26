@@ -1633,6 +1633,8 @@ impl Worker {
                 }
                 if done {
                     self.relay_read_notes(ws);
+                    // Before the stop check, so a pause cleans up too.
+                    self.clear_idle_vms(ws);
                     self.stop.check()?;
                     // An agent-level error (sign-in, crash, limits) ends the run: checking a
                     // build that never happened would only mislead.
@@ -1649,6 +1651,36 @@ impl Worker {
                 self.record_usage(None);
             }
             std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    /// The emulated machines this build left stopped and idle ([`IDLE_VM`]) in the qvm homes it
+    /// used (its commands' `QVM_HOME`, and Craft Anything's own), removed when a turn ends: the
+    /// System 6 builder made a new one for each probe and left twenty behind. Only machines made
+    /// since the project was and named in its activity log are its; a running one is never touched.
+    fn clear_idle_vms(&mut self, ws: &Workspace) {
+        let (program, own_home, roms) = {
+            let s = self.engine.session();
+            (s.settings.engine_path(craft_anything_engines::qvm::ID), s.settings.qvm_home(), s.settings.engines.mame_roms.clone())
+        };
+        let Some(program) = program else { return };
+        let Ok(log) = std::fs::read_to_string(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return };
+        let mut homes = craft_anything_engines::qvm::homes_named(&log);
+        if !homes.contains(&own_home) {
+            homes.push(own_home);
+        }
+        let since = std::time::UNIX_EPOCH + Duration::from_millis(ws.manifest.created_ms);
+        let named = |name: &str| vm_named_in(&log, name);
+        // Not stopped by a pause: it runs at a pause too, and takes seconds.
+        let cancel: craft_anything_engines::qvm::Cancel = Arc::new(|| false);
+        let mut removed = Vec::new();
+        for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
+            let q = craft_anything_engines::qvm::Qvm { program: program.clone(), home, rompath: roms.clone() };
+            removed.extend(craft_anything_engines::qvm::remove_idle_stopped(&q, &named, since, IDLE_VM, &cancel));
+        }
+        if !removed.is_empty() {
+            let text = format!("Removed {} stopped emulated machine(s) this build had left idle: {}.", removed.len(), removed.join(", "));
+            self.emit(RunEvent::Agent(AgentEvent::Status { text }));
         }
     }
 
@@ -1694,6 +1726,21 @@ impl Worker {
             }
         }
     }
+}
+
+/// How long a stopped machine a build made sits untouched before it's taken as left behind.
+pub const IDLE_VM: Duration = Duration::from_secs(30 * 60);
+
+/// Whether `name` appears in `log` as a whole word (a VM name the build's own commands used:
+/// `vm create bp3`, `--vm s6-q`, `quickprobe.py … dp-vm …`).
+pub fn vm_named_in(log: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !name.is_empty()
+        && log.match_indices(name).any(|(at, _)| {
+            let before = log.get(..at).and_then(|b| b.chars().next_back());
+            let after = log.get(at + name.len()..).and_then(|a| a.chars().next());
+            !before.is_some_and(word) && !after.is_some_and(word)
+        })
 }
 
 /// What the run says, and the status it leaves on the project, when it ends: paused, failed, or

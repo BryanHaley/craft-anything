@@ -374,6 +374,16 @@ every field of it, and a test answers it each way and asks again.
 untouched. Programs the builder (and a project's check) start get Craft Anything's own homes for
 tools that keep state (`build_tools::tool_homes`); an environment the person set still wins.
 
+**Findings lost to a compaction.** The System 6 builder compacted about every 90 minutes; after
+one it rewrote a disassembly it had already read, as the details were in the summarised messages
+and not in its facts file, which alone comes back word for word. A builder nearly at its limit is
+told once to write its findings there first (`FACTS_NUDGE_PERCENT`).
+
+**Emulated machines a build left behind.** The same builder made a new qvm VM for each probe and
+left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
+have been idle for 30 minutes (`IDLE_VM`): only ones made since the project and named in its own
+activity log, so older VMs in a shared home, which others made, are kept.
+
 **A reply cut off read as a finished step.** When a model's reply hit the output limit with no
 tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6
 build went to a check round while it was still planning its first manager. A cut-off reply is asked

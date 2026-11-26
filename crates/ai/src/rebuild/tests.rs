@@ -5287,3 +5287,16 @@ fn an_os_that_isnt_riscv_gets_no_xv6_brief_or_boot_check() {
     let ids: Vec<&str> = kind.checks(&ws).iter().map(|c| c.id()).collect();
     assert!(!ids.contains(&"boot") && !ids.contains(&CheckResult::BUILD), "{ids:?}");
 }
+
+/// A VM is the build's when its own commands named it as a whole word: `dp-vm` isn't `dp-vm2`'s,
+/// and a name only inside a longer word (or not there at all) isn't the build's.
+#[test]
+fn a_vm_is_the_builds_when_its_commands_name_it() {
+    let log = "start build command run: python -m qvm --json vm create bp3 --backend mame\nquickprobe.py bin/probe/dp.hd dp-vm2 bin/probe/dp.png 100\n--vm s6-q --results x";
+    for named in ["bp3", "dp-vm2", "s6-q"] {
+        assert!(vm_named_in(log, named), "{named}");
+    }
+    for not in ["dp-vm", "bp", "win11", "s6", ""] {
+        assert!(!vm_named_in(log, not), "{not}");
+    }
+}

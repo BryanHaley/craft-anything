@@ -51,6 +51,12 @@ pub fn announces_a_step(text: &str) -> bool {
     text.trim_end().trim_end_matches(['*', '_']).ends_with(':')
 }
 
+/// How full a builder's conversation is, in percent of the limit that compacts it, when it's
+/// asked to write its findings down first ([`FACTS_BEFORE_COMPACTION`]).
+pub const FACTS_NUDGE_PERCENT: u64 = 85;
+/// What a builder is told shortly before its conversation is compacted.
+pub const FACTS_BEFORE_COMPACTION: &str = "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail; scratch/FACTS.md comes back word for word. Before you carry on, write into scratch/FACTS.md everything you've worked out that isn't there yet: addresses, offsets, layouts, measured results, and what's verified and how.";
+
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
@@ -554,6 +560,9 @@ pub struct AgentLoop {
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
+    /// The builder was told to write its findings down before the coming compaction
+    /// ([`FACTS_BEFORE_COMPACTION`]); cleared when a compaction is done.
+    facts_nudged: bool,
     /// Context windows servers said they have, by chain position: a request that didn't fit
     /// tells us the real size (#962), which may be smaller than the budget we assumed.
     server_windows: BTreeMap<usize, u64>,
@@ -1078,6 +1087,19 @@ impl AgentLoop {
             budget = self.context_budget();
         }
         if size <= budget {
+            // Nearly full: a builder that compacts is asked once to write its findings down first.
+            // After the System 6 builder's compactions it redid work it had done but not written.
+            let compacts = self.chain.get(self.current).is_some_and(|slot| slot.compact.is_some());
+            if compacts
+                && self.cfg.plan_nudge.is_some()
+                && !self.facts_nudged
+                && size.saturating_mul(100) >= budget.saturating_mul(FACTS_NUDGE_PERCENT)
+                && let Some(last) = self.history.last_mut().filter(|m| m.role == Speaker::User)
+            {
+                self.facts_nudged = true;
+                last.blocks.push(Block::Text { text: FACTS_BEFORE_COMPACTION.to_string() });
+                self.host.journal("facts_nudge", json!({"size": size, "budget": budget}));
+            }
             return Ok(None);
         }
         if let Some(cfg) = self.chain.get(self.current).and_then(|slot| slot.compact) {
@@ -1281,6 +1303,7 @@ impl AgentLoop {
                 self.last_input = 0;
                 self.last_history_estimate = 0;
                 self.save_transcript();
+                self.facts_nudged = false;
                 Ok(Some((total, total_cost)))
             }
             Err(crate::compact::CompactError::Model(e)) if e.code == ErrorCode::Cancelled => Err(e),
@@ -1739,6 +1762,7 @@ impl ApiConversation {
             token_scale: 1.0,
             failure: failure.clone(),
             failed_builds: 0,
+            facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
@@ -3070,6 +3094,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
@@ -3118,6 +3143,33 @@ pub(crate) mod tests {
         assert!(done.contains(&format!("of its {budget}-token limit")), "{done}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
+    }
+
+    /// A builder's conversation past [`FACTS_NUDGE_PERCENT`] of the limit that compacts it is told
+    /// once to write its findings down first; not below it, not twice, not for a loop that isn't a
+    /// builder's, and again only after a compaction.
+    #[test]
+    fn a_builder_nearly_full_is_asked_to_write_its_findings_down_before_compaction() {
+        let history = long_build(30);
+        let size = context::estimate_tokens(&history) + context::estimate_overhead("A system prompt.", &[]);
+        let nudged = |agent: &AgentLoop| agent.history.iter().filter(|m| m.text().contains("scratch/FACTS.md everything you've worked out")).count();
+        // At 90% of the limit: told once.
+        let (mut agent, _events, _host) = compacting_loop(history.clone(), size * 100 / 90, 1, vec![]);
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        assert!(agent.fit_context("A system prompt.", &[]).unwrap().is_none(), "not compacted yet");
+        assert_eq!(nudged(&agent), 1);
+        assert_eq!(agent.history.last().map(|m| m.role), Some(Speaker::User), "it goes with the results being sent");
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert_eq!(nudged(&agent), 1, "once");
+        // At 70%: nothing yet.
+        let (mut agent, _e, _h) = compacting_loop(history.clone(), size * 100 / 70, 1, vec![]);
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert_eq!(nudged(&agent), 0);
+        // Not a builder (a chat): nothing.
+        let (mut agent, _e, _h) = compacting_loop(history, size * 100 / 90, 1, vec![]);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        assert_eq!(nudged(&agent), 0);
     }
 
     /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
@@ -3384,6 +3436,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,

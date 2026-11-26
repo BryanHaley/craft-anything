@@ -341,6 +341,65 @@ pub fn run(q: &Qvm, call: &MacCall, cancel: &Cancel) -> Result<MacOutcome, Strin
     Ok(MacOutcome { returned, stop, d0: regs.get("d0").copied().unwrap_or(0), registers: regs, watched, ran_at: entry, machine: machine.to_string() })
 }
 
+/// Whether a VM in `home` (its folder `home/vms/<name>`) was made at or after `since` and nothing
+/// in it has changed for `idle`: a build's leftover, not one still in use.
+pub fn made_since_and_idle(home: &Path, name: &str, since: std::time::SystemTime, idle: Duration, now: std::time::SystemTime) -> bool {
+    let dir = home.join("vms").join(name);
+    let Ok(meta) = std::fs::metadata(&dir) else { return false };
+    let made = meta.created().or_else(|_| meta.modified()).ok();
+    if made.is_none_or(|m| m < since) {
+        return false;
+    }
+    let newest = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).chain(meta.modified().ok()).max();
+    newest.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d >= idle))
+}
+
+/// Remove the stopped VMs in `q`'s home that a build left behind: `owned` says which names are
+/// the build's (its own commands used them), and each must have been made at or after `since` and
+/// been idle for `idle`. A running VM, or one older than the build, is never touched. Returns the
+/// names removed.
+pub fn remove_idle_stopped(q: &Qvm, owned: &dyn Fn(&str) -> bool, since: std::time::SystemTime, idle: Duration, cancel: &Cancel) -> Vec<String> {
+    let Ok(list) = q.call(&["vm".into(), "list".into()], Duration::ZERO, cancel) else { return Vec::new() };
+    let now = std::time::SystemTime::now();
+    let stopped: Vec<String> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["state"].as_str() == Some("stopped"))
+        .filter_map(|v| v["name"].as_str().map(str::to_string))
+        .filter(|n| owned(n) && made_since_and_idle(&q.home, n, since, idle, now))
+        .collect();
+    let mut removed = Vec::new();
+    for name in stopped {
+        if cancel() {
+            break;
+        }
+        if q.call(&["vm".into(), "delete".into(), name.clone(), "--force".into()], Duration::ZERO, cancel).is_ok() {
+            removed.push(name);
+        }
+    }
+    removed
+}
+
+/// The qvm homes a build's own commands named (`QVM_HOME=C:\…`, as `set` or an environment
+/// prefix writes it), in the order first named.
+pub fn homes_named(text: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (at, _) in text.match_indices("QVM_HOME=") {
+        let rest = text.get(at + "QVM_HOME=".len()..).unwrap_or_default();
+        let value: String = rest.trim_start_matches(['"', '\'']).chars().take_while(|c| !matches!(c, '&' | '"' | '\'' | ' ' | '\n' | '\r' | ';')).collect();
+        // The activity log keeps commands as JSON too, where each backslash is doubled.
+        let value = value.replace("\\\\", "\\");
+        let value = value.trim_end_matches(['\\', '/']);
+        // Only absolute Windows or Unix paths: a variable (`$HOME/…`) can't be resolved here.
+        let absolute = value.get(1..3) == Some(":\\") || value.get(1..3) == Some(":/") || value.starts_with('/');
+        if absolute && !out.iter().any(|p| p.as_os_str() == value) {
+            out.push(PathBuf::from(value));
+        }
+    }
+    out
+}
+
 /// The ROM image to boot for a ROM's routine: the file it was opened from, or its bytes kept in
 /// qvm's home by their hash.
 pub fn rom_file(home: &Path, opened_from: &Path, bytes: &[u8], sha256: &str) -> Result<PathBuf, String> {
@@ -406,6 +465,37 @@ mod tests {
         assert_eq!(owner_pid("ca-emulate-4242-3"), Some(4242));
         assert_eq!(owner_pid("win11"), None);
         assert_eq!(owner_pid("ca-emulate-x-1"), None);
+    }
+
+    /// The homes a build's commands named, as cmd's `set` and a shell prefix write them; relative
+    /// paths and variables can't be resolved, so they're left out.
+    #[test]
+    fn qvm_homes_named_in_commands_are_read() {
+        let log = r#"cd /d D:\p && set QVM_HOME=D:\Projects\qemu-mcp\build\qvm-verify&& set QVM_ROMPATH=x&& python -m qvm vm create bp3
+            QVM_HOME="/home/me/qvm" qvm vm list ; QVM_HOME=$HOME/q qvm ; QVM_HOME=rel\dir qvm
+            set QVM_HOME=D:\Projects\qemu-mcp\build\qvm-verify\&& again"#;
+        let homes = homes_named(log);
+        assert_eq!(homes, vec![PathBuf::from(r"D:\Projects\qemu-mcp\build\qvm-verify"), PathBuf::from("/home/me/qvm")]);
+        assert!(homes_named("no homes here").is_empty());
+        // As the activity log's JSON keeps it: the same home, once.
+        let json = r#"{"command":"set QVM_HOME=D:\\Projects\\q\\qvm-verify&& qvm"} set QVM_HOME=D:\Projects\q\qvm-verify&& qvm"#;
+        assert_eq!(homes_named(json), vec![PathBuf::from(r"D:\Projects\q\qvm-verify")]);
+    }
+
+    /// A VM made before the build, or touched within the idle time, is left alone.
+    #[test]
+    fn only_a_vm_made_since_the_build_and_idle_is_a_leftover() {
+        let home = tempfile::tempdir().unwrap();
+        let vm = home.path().join("vms").join("dp-vm");
+        std::fs::create_dir_all(&vm).unwrap();
+        std::fs::write(vm.join("serial.log"), b"x").unwrap();
+        let now = std::time::SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let before = now - hour;
+        assert!(made_since_and_idle(home.path(), "dp-vm", before, Duration::ZERO, now + Duration::from_secs(1)), "made since, idle long enough");
+        assert!(!made_since_and_idle(home.path(), "dp-vm", before, hour, now), "touched just now");
+        assert!(!made_since_and_idle(home.path(), "dp-vm", now + hour, Duration::ZERO, now + 2 * hour), "made before the build");
+        assert!(!made_since_and_idle(home.path(), "gone", before, Duration::ZERO, now));
     }
 
     #[test]
