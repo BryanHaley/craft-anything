@@ -35,7 +35,9 @@ impl Check for ProjectCommandCheck {
         let limit = Duration::from_secs(u64::from(check.minutes.max(1)) * 60);
         let timeout = stop.time_left().map_or(limit, |left| limit.min(left));
         let s = stop.clone();
-        let ran = craft_anything_engine::tools::build_tools::utf8_output(craft_anything_platform::process::shell(&check.command))
+        use craft_anything_engine::tools::build_tools::{utf8_output, with_tool_homes};
+        let homes = cx.tool_homes();
+        let ran = with_tool_homes(utf8_output(craft_anything_platform::process::shell(&check.command)), &homes)
             .cwd(&cx.ws.root)
             .timeout(timeout)
             // A test program may say nothing for a long while (an emulator booting): only the

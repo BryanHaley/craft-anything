@@ -253,7 +253,7 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     ctx.report(None, format!("Running {}", shown.chars().take(120).collect::<String>()));
     // Python in isolated mode reads UTF-8 mode only from its command line.
     let args = python_utf8_args(&program, &p.args).unwrap_or_else(|| p.args.clone());
-    let mut run = utf8_output(Process::new(&program))
+    let mut run = builder_env(Process::new(&program), &ctx.session.settings)
         .args(&args)
         .cwd(&cwd)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(60).clamp(1, 1800)))
@@ -1015,6 +1015,34 @@ pub fn utf8_output(p: Process) -> Process {
     p.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
 }
 
+/// Programs that keep their state in the person's home folder, by the variable that moves it, and
+/// Craft Anything's own place for it. The System 6 builder ran qvm with no `QVM_HOME` and made its
+/// machines among the person's own VMs in `~/.qvm`.
+pub fn tool_homes(settings: &crate::settings::Settings) -> Vec<(&'static str, PathBuf)> {
+    let mut homes = vec![("QVM_HOME", settings.qvm_home())];
+    if let Some(roms) = &settings.engines.mame_roms {
+        homes.push(("QVM_ROMPATH", roms.clone()));
+    }
+    homes
+}
+
+/// `homes` given to `p`, each unless this process's own environment already sets it (the
+/// person's choice stands); a command can still set its own.
+pub fn with_tool_homes(mut p: Process, homes: &[(&'static str, PathBuf)]) -> Process {
+    for (var, path) in homes {
+        if std::env::var_os(var).is_none() {
+            p = p.env(var, path);
+        }
+    }
+    p
+}
+
+/// How the builder's programs start: writing UTF-8 ([`utf8_output`]), with Craft Anything's own
+/// homes for tools that keep state ([`tool_homes`]).
+pub fn builder_env(p: Process, settings: &crate::settings::Settings) -> Process {
+    with_tool_homes(utf8_output(p), &tool_homes(settings))
+}
+
 /// `python -I` ignores every `PYTHON*` variable, [`utf8_output`]'s too (the System 6 builder ran
 /// it that way 26 times); `-X utf8` on its command line is read even then. `cmd` with `-X utf8`
 /// put before each Python's `-I`, or `None` when nothing needed it.
@@ -1053,7 +1081,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
     // Python in isolated mode reads UTF-8 mode only from its command line: said in the result.
     let utf8_command = python_utf8_command(&p.command);
-    let out = utf8_output(craft_anything_platform::process::shell(utf8_command.as_deref().unwrap_or(&p.command)))
+    let out = builder_env(craft_anything_platform::process::shell(utf8_command.as_deref().unwrap_or(&p.command)), &ctx.session.settings)
         .cwd(&app)
         .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
         .stdout_cap(4 * 1024 * 1024)
@@ -1678,6 +1706,24 @@ mod tests {
         let other = call(&e, "build_command_run", json!({"command": "echo hi"})).unwrap();
         assert!(other.get("after_build").is_none(), "only after a build: {other}");
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A builder's qvm runs go to Craft Anything's own qvm home with the ROM sets the settings
+    /// name, never the person's `~/.qvm` (the System 6 builder made VMs there).
+    #[test]
+    fn the_builders_programs_get_craft_anythings_qvm_home() {
+        if std::env::var_os("QVM_HOME").is_some() || std::env::var_os("QVM_ROMPATH").is_some() {
+            return; // the person's own setting stands, so there's nothing to see here
+        }
+        let (_d, _ws, e) = building();
+        let roms = tempfile::tempdir().unwrap();
+        e.session().settings.engines.mame_roms = Some(roms.path().to_path_buf());
+        let home = e.session().settings.qvm_home();
+        let show = if cfg!(windows) { "echo %QVM_HOME%^|%QVM_ROMPATH%" } else { "echo \"$QVM_HOME|$QVM_ROMPATH\"" };
+        let ran = call(&e, "build_command_run", json!({"command": show})).unwrap();
+        assert_eq!(ran["stdout"].as_str().map(str::trim), Some(format!("{}|{}", home.display(), roms.path().display()).as_str()), "{ran}");
+        let homes = super::tool_homes(&e.session().settings);
+        assert_eq!(homes.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["QVM_HOME", "QVM_ROMPATH"]);
     }
 
     /// `python -I` ignores the UTF-8 variables, so it gets `-X utf8` on its command line; other

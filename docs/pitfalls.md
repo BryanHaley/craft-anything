@@ -369,6 +369,11 @@ that runs code read only `allow`, so "Always" was dropped and the same tool (a s
 was asked about every time (#563). When a card offers a choice, whoever reads the answer handles
 every field of it, and a test answers it each way and asks again.
 
+**A builder's machines among the person's own.** The System 6 builder ran qvm by hand, without
+`QVM_HOME`, so its VMs went into the person's `~/.qvm` beside their own, which they had asked to keep
+untouched. Programs the builder (and a project's check) start get Craft Anything's own homes for
+tools that keep state (`build_tools::tool_homes`); an environment the person set still wins.
+
 **A reply cut off read as a finished step.** When a model's reply hit the output limit with no
 tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6
 build went to a check round while it was still planning its first manager. A cut-off reply is asked

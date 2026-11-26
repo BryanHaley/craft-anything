@@ -562,6 +562,12 @@ impl Settings {
         self.engines.store_dir.clone().unwrap_or_else(|| config_dir().join("engines"))
     }
 
+    /// Craft Anything's own qvm home (`QVM_HOME`), apart from the person's: where the emulate
+    /// tool's machines and the builder's go.
+    pub fn qvm_home(&self) -> PathBuf {
+        self.engine_store_dir().join("qvm-home")
+    }
+
     /// Ghidra's headless launcher, when Deep mode can really use Ghidra (`None`: not installed).
     pub fn ghidra_launcher(&self) -> Option<PathBuf> {
         let (dir, store) = (self.engines.ghidra.install_dir.as_deref(), self.engine_store_dir());

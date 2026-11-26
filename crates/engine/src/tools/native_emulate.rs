@@ -132,11 +132,6 @@ fn cpu_of(arch: Arch, bits: u8, format: Format, arch_name: &str) -> Option<Cpu> 
     })
 }
 
-/// Where qvm keeps the machines this runs, apart from the person's own.
-fn qvm_home(settings: &crate::settings::Settings) -> std::path::PathBuf {
-    settings.engine_store_dir().join("qvm-home")
-}
-
 /// A classic Mac's 68k routine, run in an emulated Macintosh through qvm: a ROM's in an SE/30
 /// booting that ROM, a System file's, INIT's or application's copied into an SE/30's RAM.
 fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolError> {
@@ -148,7 +143,7 @@ fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolE
                 "Set Settings → Engines → qvm to the qvm program or the folder of a qvm checkout, and engines.mame_roms to the folder of MAME's ROM sets (settings_set).",
             )
         })?;
-        let home = qvm_home(settings);
+        let home = settings.qvm_home();
         let rompath = settings.engines.mame_roms.clone().or_else(|| std::env::var_os("QVM_ROMPATH").map(Into::into));
         let st = native(ctx)?;
         let t = ctx.session.active()?;

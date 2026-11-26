@@ -253,6 +253,12 @@ impl CheckCx<'_> {
         craft_anything_engines::locate(id, &tools, &store)
     }
 
+    /// Craft Anything's own homes for tools that keep state (qvm's machines), so a check's
+    /// programs, like the builder's, stay out of the person's own.
+    pub fn tool_homes(&self) -> Vec<(&'static str, PathBuf)> {
+        craft_anything_engine::tools::build_tools::tool_homes(&self.worker.engine.session().settings)
+    }
+
     /// A line in the feed about what the check is doing now.
     pub fn say(&self, text: &str) {
         self.worker.emit(RunEvent::Agent(crate::AgentEvent::Status { text: text.to_string() }));
