@@ -5300,3 +5300,31 @@ fn a_vm_is_the_builds_when_its_commands_name_it() {
         assert!(!vm_named_in(log, not), "{not}");
     }
 }
+
+/// A run stops when a pause is asked from outside while it runs, whatever it's doing, as the Pause
+/// button stops it; a pause left from before it started is dropped.
+#[test]
+fn a_run_pauses_when_a_pause_is_asked_from_outside() {
+    use craft_anything_engine::run_requests::{ask_pause, pause_file};
+    let d = tempfile::tempdir().unwrap();
+    let inbox = d.path().join("inbox");
+    let wait_for = |stop: &CancelToken, want: bool| {
+        let until = Instant::now() + PAUSE_POLL * 4;
+        while Instant::now() < until && stop.is_cancelled() != want {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.is_cancelled()
+    };
+    // Left from before: dropped as the run starts, not acted on.
+    ask_pause(&inbox).unwrap();
+    let (stop, running) = (CancelToken::default(), Arc::new(AtomicBool::new(true)));
+    watch_pause_requests(inbox.clone(), stop.clone(), running.clone());
+    assert!(!pause_file(&inbox).exists(), "the old request is gone");
+    std::thread::sleep(PAUSE_POLL + Duration::from_millis(500));
+    assert!(!stop.is_cancelled());
+    // Asked while it runs: it stops.
+    ask_pause(&inbox).unwrap();
+    assert!(wait_for(&stop, true), "the run was stopped");
+    assert!(!pause_file(&inbox).exists(), "and the request taken");
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+}

@@ -1598,8 +1598,8 @@ Owner: open · Status: in progress
       table reach (312 functions in the SE/30's 256 KB): read the ROM's own trap dispatch table
       (where each ROM version keeps it, checked against a real ROM) so every trap's routine is a
       function with its trap's name
-- [ ] `project_run_control`'s pause and resume reach builds the desktop app runs; a build the CLI
-      runs on its own (`rebuild`) doesn't read them yet
+- [ ] `project_run_control`'s resume reaches builds the desktop app runs (a pause reaches any run);
+      a build the CLI runs on its own (`rebuild`) can't be resumed that way yet
 - [ ] `native_function_emulate` on 68k (qvm) boots a machine for every run (about 10 s): keep one
       booted per ROM and restore it between runs; list what a routine wrote (a watchpoint or a
       memory diff), boot a System for routines that need one, and show `engines.mame_roms` in

@@ -43,6 +43,40 @@ pub struct RunRequest {
     pub at_ms: u64,
 }
 
+/// A pause is left in the project itself, and the run watches for it, so it needs nothing of the
+/// app's screen: the app took a pause from the config folder only when its window drew, and a
+/// window Windows wasn't drawing left the System 6 build running with the request taken.
+pub const PAUSE_FILE: &str = "pause-request.json";
+
+/// Where a project's pause request goes: its inbox folder.
+pub fn pause_file(inbox_dir: &Path) -> PathBuf {
+    inbox_dir.join(PAUSE_FILE)
+}
+
+/// Ask the run building the project whose inbox is `inbox_dir` to pause.
+pub fn ask_pause(inbox_dir: &Path) -> Result<PathBuf, ToolError> {
+    std::fs::create_dir_all(inbox_dir).map_err(|e| ToolError::io(inbox_dir.display(), e))?;
+    let path = pause_file(inbox_dir);
+    let json = serde_json::to_vec_pretty(&serde_json::json!({"version": VERSION, "at_ms": now_ms()})).map_err(|e| ToolError::internal(e.to_string()))?;
+    crate::project::write_atomic(&path, &json)?;
+    Ok(path)
+}
+
+/// Whether a pause was asked for since `since` (ms since 1970), taking the request when so; an
+/// older one (left while nothing was building) is removed and doesn't count.
+pub fn take_pause(inbox_dir: &Path, since_ms: u64) -> bool {
+    let path = pause_file(inbox_dir);
+    let Ok(bytes) = std::fs::read(&path) else { return false };
+    let at = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v["at_ms"].as_u64()).unwrap_or(0);
+    let _ = std::fs::remove_file(&path);
+    at >= since_ms
+}
+
+/// Now, in ms since 1970, for [`take_pause`]'s `since_ms`.
+pub fn now_millis() -> u64 {
+    now_ms()
+}
+
 /// Where requests are left, for a config folder.
 pub fn dir(config_dir: &Path) -> PathBuf {
     config_dir.join(DIR)
@@ -98,6 +132,20 @@ pub fn take(config_dir: &Path) -> Vec<RunRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pause asked since a run started is taken once; one from before it is dropped, not acted on.
+    #[test]
+    fn a_pause_counts_once_and_only_when_asked_since_the_run_started() {
+        let d = tempfile::tempdir().unwrap();
+        let inbox = d.path().join("inbox");
+        assert!(!take_pause(&inbox, 0), "none asked");
+        ask_pause(&inbox).unwrap();
+        assert!(take_pause(&inbox, now_millis() - 60_000), "asked since");
+        assert!(!take_pause(&inbox, 0), "taken once");
+        ask_pause(&inbox).unwrap();
+        assert!(!take_pause(&inbox, now_millis() + 60_000), "asked before the run");
+        assert!(!pause_file(&inbox).exists(), "and dropped");
+    }
 
     /// Requests come back once each, oldest first; anything that isn't a request is removed and
     /// skipped; an empty or missing folder gives nothing.

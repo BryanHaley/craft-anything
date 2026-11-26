@@ -335,12 +335,23 @@ fn project_run_control(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     if message.is_some() && p.action == RunAction::Pause {
         return Err(ToolError::invalid("A message goes with resume, not pause."));
     }
-    let file = run_requests::ask(&ctx.session.config_dir(), p.action, &ws.root, message)?;
+    // A pause goes to the run itself, which watches its project for one (in the app or the CLI);
+    // a resume to the app, which starts the run.
+    let (file, note) = match p.action {
+        RunAction::Pause => (
+            run_requests::ask_pause(&ws.inbox_dir())?,
+            "The build pauses within a few seconds, wherever it runs; a pause asked while nothing is building is dropped.",
+        ),
+        RunAction::Resume => (
+            run_requests::ask(&ctx.session.config_dir(), p.action, &ws.root, message)?,
+            "The desktop app acts on it within a few seconds; if it isn't open, when it next starts.",
+        ),
+    };
     Ok(ToolOutput::Value(json!({
         "requested": p.action,
         "project": ws.root.display().to_string(),
         "request": file.display().to_string(),
-        "note": "The desktop app acts on it within a few seconds; if it isn't open, when it next starts.",
+        "note": note,
     })))
 }
 
@@ -882,14 +893,14 @@ mod tests {
         let config = s.config_dir();
         let e = Engine::new(s);
         let call = |p: Value| e.call("project_run_control", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+        // A pause goes to the project, where its run watches for it; a resume to the app.
+        let before = run_requests::now_millis();
         let r = call(json!({"project": ws.root, "action": "pause"})).unwrap();
         assert_eq!(r["requested"], "pause", "{r}");
+        assert!(run_requests::take_pause(&ws.inbox_dir(), before), "left in the project's inbox");
         call(json!({"project": ws.root, "action": "resume", "message": "  Carry on with Dequeue.  "})).unwrap();
         let got = run_requests::take(&config);
-        assert_eq!(
-            got.iter().map(|r| (r.action, r.message.clone())).collect::<Vec<_>>(),
-            [(RunAction::Pause, None), (RunAction::Resume, Some("Carry on with Dequeue.".into()))]
-        );
+        assert_eq!(got.iter().map(|r| (r.action, r.message.clone())).collect::<Vec<_>>(), [(RunAction::Resume, Some("Carry on with Dequeue.".into()))]);
         assert!(got.iter().all(|r| r.project == ws.root));
         assert!(call(json!({"project": d.path().join("nothing"), "action": "pause"})).is_err(), "not a project");
         assert!(call(json!({"project": ws.root, "action": "pause", "message": "x"})).unwrap_err().message.contains("resume"));

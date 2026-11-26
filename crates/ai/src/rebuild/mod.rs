@@ -351,6 +351,9 @@ impl RebuildRun {
             kept_checks: Mutex::default(),
             judge,
         };
+        // A pause asked from outside (`project_run_control`) is watched for here, so it lands
+        // wherever the run is (the app, minimized or not, or the CLI) and whatever it's doing.
+        watch_pause_requests(ws.inbox_dir(), stop.clone(), running.clone());
         let r2 = running.clone();
         let key_store = hub.keys.clone();
         std::thread::Builder::new()
@@ -1725,6 +1728,36 @@ impl Worker {
                 self.emit(RunEvent::Ask(r));
             }
         }
+    }
+}
+
+/// How often a run looks for a pause asked from outside.
+pub const PAUSE_POLL: Duration = Duration::from_secs(2);
+
+/// Watch `inbox_dir` for a pause request ([`craft_anything_engine::run_requests::ask_pause`]) while
+/// `running`, and stop the run as the Pause button does when one comes. One left from before the
+/// run started doesn't count.
+fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, running: Arc<AtomicBool>) {
+    use craft_anything_engine::run_requests::{now_millis, take_pause};
+    let since = now_millis();
+    // A request from before this run is dropped now, not acted on.
+    let _ = take_pause(&inbox_dir, u64::MAX);
+    let spawned = std::thread::Builder::new().name("pause-requests".into()).spawn(move || {
+        // The run sets `running` as it starts: give it a moment before reading it as ended.
+        let started = Instant::now();
+        loop {
+            std::thread::sleep(PAUSE_POLL);
+            if stop.is_cancelled() || (!running.load(Ordering::SeqCst) && started.elapsed() > PAUSE_POLL * 3) {
+                return;
+            }
+            if take_pause(&inbox_dir, since) {
+                stop.cancel();
+                return;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("A build won't see pauses asked from outside: {e}");
     }
 }
 
