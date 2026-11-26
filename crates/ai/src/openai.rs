@@ -543,10 +543,27 @@ struct CallAcc {
     extra: Option<Value>,
 }
 
+/// Send `t` as thinking (or text) when it has anything in it.
+fn emit_nonempty(t: &str, thinking: bool, on_delta: &mut dyn FnMut(Delta)) {
+    if !t.is_empty() {
+        on_delta(if thinking { Delta::Thinking(t.to_string()) } else { Delta::Text(t.to_string()) });
+    }
+}
+
+/// How many bytes at the end of `s` could be the start of `tag` (split across stream pieces).
+fn tag_prefix_len(s: &str, tag: &str) -> usize {
+    (1..tag.len().min(s.len() + 1)).rev().find(|&n| s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..])).unwrap_or(0)
+}
+
 /// Accumulates a streamed chat completion.
 #[derive(Debug, Default)]
 pub struct ChatStream {
     text: String,
+    /// Inside a `<think>` block written into the text, which is reasoning, not the reply.
+    in_think: bool,
+    /// The end of the last piece that may be the start of a `<think>` or `</think>` tag split
+    /// across pieces, held until the next one says.
+    carry: String,
     calls: BTreeMap<u64, CallAcc>,
     pub usage: Usage,
     pub finish: Option<String>,
@@ -591,8 +608,7 @@ impl ChatStream {
         let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else { return Ok(()) };
         let d = choice.get("delta").cloned().unwrap_or(Value::Null);
         if let Some(t) = d.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-            self.text.push_str(t);
-            on_delta(Delta::Text(t.to_string()));
+            self.push_content(t, on_delta);
         }
         if let Some(t) = d.get("reasoning_content").or_else(|| d.get("reasoning")).and_then(Value::as_str).filter(|t| !t.is_empty()) {
             on_delta(Delta::Thinking(t.to_string()));
@@ -624,7 +640,70 @@ impl ChatStream {
         Ok(())
     }
 
-    pub fn finish(self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+    /// A piece of the reply's text. A model's reasoning sometimes comes in the text instead of
+    /// `reasoning_content`: in a `<think>` block, or (with the opening tag in the prompt) as plain
+    /// text closed by a bare `</think>`. The System 6 builder's reply read "The user hasn't asked a
+    /// question yet… no task" then `</think>`, and the loop kept that in the conversation as said.
+    /// Reasoning goes out as thinking and is kept out of the reply; text already shown before a
+    /// bare `</think>` can't be taken back from the screen, but is dropped from what's kept.
+    fn push_content(&mut self, piece: &str, on_delta: &mut dyn FnMut(Delta)) {
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+        let mut s = std::mem::take(&mut self.carry);
+        s.push_str(piece);
+        let mut rest = s.as_str();
+        loop {
+            if self.in_think {
+                match rest.find(CLOSE) {
+                    Some(i) => {
+                        emit_nonempty(&rest[..i], true, on_delta);
+                        self.in_think = false;
+                        rest = rest[i + CLOSE.len()..].trim_start();
+                    }
+                    None => {
+                        let keep = tag_prefix_len(rest, CLOSE);
+                        emit_nonempty(&rest[..rest.len() - keep], true, on_delta);
+                        self.carry = rest[rest.len() - keep..].to_string();
+                        return;
+                    }
+                }
+            } else {
+                match (rest.find(OPEN), rest.find(CLOSE)) {
+                    (Some(o), c) if c.is_none_or(|c| o < c) => {
+                        self.text_piece(&rest[..o], on_delta);
+                        self.in_think = true;
+                        rest = &rest[o + OPEN.len()..];
+                    }
+                    (_, Some(c)) => {
+                        // A bare close: everything so far in this reply was reasoning.
+                        emit_nonempty(&rest[..c], true, on_delta);
+                        self.text.clear();
+                        rest = rest[c + CLOSE.len()..].trim_start();
+                    }
+                    _ => {
+                        let keep = tag_prefix_len(rest, OPEN).max(tag_prefix_len(rest, CLOSE));
+                        self.text_piece(&rest[..rest.len() - keep], on_delta);
+                        self.carry = rest[rest.len() - keep..].to_string();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn text_piece(&mut self, t: &str, on_delta: &mut dyn FnMut(Delta)) {
+        if !t.is_empty() {
+            self.text.push_str(t);
+            on_delta(Delta::Text(t.to_string()));
+        }
+    }
+
+    pub fn finish(mut self, fallback_model: &str) -> Result<TurnResult, ToolError> {
+        // A held piece that never became a tag is the reply's (or the reasoning's) end.
+        let carry = std::mem::take(&mut self.carry);
+        if !self.in_think {
+            self.text.push_str(&carry);
+        }
         let mut blocks = Vec::new();
         if !self.text.is_empty() {
             blocks.push(Block::Text { text: self.text });
@@ -1508,6 +1587,39 @@ mod tests {
         assert_eq!(parse_react("blah\nFinal Answer: it saves JSON"), ReactStep::Final("it saves JSON".into()));
         assert_eq!(parse_react("just words"), ReactStep::Text("just words".into()));
         assert_eq!(parse_react("Action: x\nAction Input: ```json\n{\"k\":1}\n```"), ReactStep::Action { tool: "x".into(), input: json!({"k": 1}) });
+    }
+
+    /// Reasoning written into the reply's text goes out as thinking and isn't kept as the reply:
+    /// a `<think>` block, a bare `</think>` closing reasoning that had no opening tag (as the
+    /// System 6 builder's did), and either tag split across stream pieces.
+    #[test]
+    fn reasoning_written_into_the_text_is_kept_out_of_the_reply() {
+        let run = |pieces: &[&str]| {
+            let mut st = ChatStream::default();
+            let (mut shown, mut thought) = (String::new(), String::new());
+            for p in pieces {
+                let chunk = json!({"choices":[{"delta":{"content": p}}]});
+                st.apply(&SseEvent { event: None, data: chunk.to_string() }, &mut |d| match d {
+                    Delta::Text(t) => shown.push_str(&t),
+                    Delta::Thinking(t) => thought.push_str(&t),
+                })
+                .unwrap();
+            }
+            st.apply(&SseEvent { event: None, data: json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string() }, &mut |_| {}).unwrap();
+            (st.finish("m").unwrap().message.text(), shown, thought)
+        };
+        // A bare close, split across pieces: what came before it is reasoning, not the reply.
+        let (kept, _, thought) = run(&["The user hasn't asked a question yet.\n</th", "ink>\n\nBoth accuracy checks pass."]);
+        assert_eq!(kept, "Both accuracy checks pass.");
+        assert!(thought.is_empty() || !thought.contains("Both"), "{thought}");
+        // A whole block, its tags split: shown as thinking, never as the reply.
+        let (kept, shown, thought) = run(&["Plan: <thi", "nk>work it out", " first</thi", "nk>Answer: 42"]);
+        assert_eq!((kept.as_str(), shown.as_str(), thought.as_str()), ("Plan: Answer: 42", "Plan: Answer: 42", "work it out first"));
+        // Text that only looks like the start of a tag is the reply's.
+        let (kept, shown, _) = run(&["a < b and x </", "y>"]);
+        assert_eq!((kept.as_str(), shown.as_str()), ("a < b and x </y>", "a < b and x </y>"));
+        let (kept, _, _) = run(&["ends with <"]);
+        assert_eq!(kept, "ends with <");
     }
 
     #[test]
