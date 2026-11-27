@@ -530,6 +530,10 @@ been run live.
 - [ ] Send pictures to a chat or question on an API backend that can see, not only to a builder
 - [ ] Offer `compact_effort` and `pick_effort` in Settings → AI (with `auto_compact` and
       `pick_tools`, which are config-only too), and refuse a level the backend's API doesn't take
+- [ ] Send a request's own `max_tokens` to OpenAI-style servers when it's a deliberate cap (a
+      compaction's notes, a tool pick): only `answer_cap` is sent today, so the System 6 builder's
+      merges ran to 15,000-19,000 tokens against a cap of 10,000; a cut-off answer then needs its
+      stop reason handled (keep the notes as they were rather than a merge cut short)
 - [ ] When a server refuses `reasoning_effort` for a model (400 naming it), say so and offer
       "server default", rather than failing every request until the setting is changed
 - [x] Auto-compaction for API backends: `auto_compact` with `compact_chunk_tokens` and

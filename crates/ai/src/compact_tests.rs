@@ -227,6 +227,47 @@ fn notes_still_too_long_after_two_passes_are_refused() {
     assert_eq!(shortenings, 2);
 }
 
+/// The notes a shortening request was given, as a model that can't shorten them answers.
+fn same_notes(prompt: &str) -> String {
+    prompt.split(NOTES_OPEN).nth(1).and_then(|s| s.split(NOTES_CLOSE).next()).unwrap_or_default().trim().to_string()
+}
+
+/// The System 6 builder's merges came back longer than the notes they merged, so notes that are
+/// only added to would one day not fit and stop the build. When a merge doesn't shorten them, the
+/// notes stay as they were and their oldest later sections move to the archive (the replaced
+/// messages) until the rest fits; the first set and the newest section stay.
+#[test]
+fn when_a_merge_cannot_shorten_the_notes_the_oldest_sections_move_out() {
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let history = build(40);
+    let filler = |n: usize| "x".repeat(n);
+    let roomy = estimate_tokens(&history) * 8;
+    let mut current = compact(&history, cfg, roomy, &mut |_| Ok(format!("BASE {}", filler(2_000))), &mut |_| {}).unwrap();
+    for n in 1..=2 {
+        let longer = grown(&current, 100 * n);
+        current = compact(&longer, cfg, roomy, &mut |_| Ok(format!("SECTION {n} {}", filler(4_000))), &mut |_| {}).unwrap();
+    }
+    let longer = grown(&current, 300);
+    let mut ask = |a: Ask<'_>| -> Result<String, ToolError> {
+        Ok(if a.prompt.contains("too long") { same_notes(a.prompt) } else { format!("NEWEST {}", filler(4_000)) })
+    };
+    // A limit that holds the first set and the newest section, and not every section.
+    let found = (2_000..200_000).step_by(250).find_map(|l| match compact(&longer, cfg, l, &mut ask, &mut |_| {}) {
+        Ok(out) if out.passes == 2 && out.replaced.iter().any(|m| m.text().contains("SECTION 1")) => Some(out),
+        _ => None,
+    });
+    let out = found.expect("a limit where the oldest section has to move");
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("BASE") && all.contains("NEWEST") && !all.contains("SECTION 1"), "{all:.400}");
+    assert!(all.contains("older section(s) of these notes were moved out"), "{all:.400}");
+    let moved: String = out.replaced.iter().map(Msg::text).collect();
+    assert!(moved.contains("SECTION 1") && !moved.contains("BASE") && !moved.contains("NEWEST"), "{moved:.300}");
+    assert_shape(&out.history);
+    // Notes with no later sections can't be helped this way.
+    assert_eq!(without_oldest_sections("ONE SET", |_| true), None);
+    assert_eq!(without_oldest_sections(&format!("A\n\n{LATER_NOTES}\nB"), |_| true), None, "the newest section always stays");
+}
+
 /// The System 6 builder's compaction wrote its notes, then two shortened sets that came back no
 /// shorter, and only then cut the long results it kept and started again: 8 minutes. When the
 /// earlier notes and a new part's can't fit beside what's kept, the results are cut first, before
