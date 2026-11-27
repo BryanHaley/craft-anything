@@ -352,6 +352,7 @@ fn compact_once(
     let mut notes = appended(&earlier_notes, &new_notes);
     let mut passes = 1;
     let merged_from = notes.len();
+    let unmerged = notes.clone();
     let full = |notes: &str| rebuilt(head, notes, &verbatim, tail);
     if notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
         // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
@@ -361,10 +362,19 @@ fn compact_once(
         passes += 1;
     }
     let mut out = full(&notes);
+    let mut replaced = middle.to_vec();
     // A merge that came back about as long as it went in says the model writes notes this long
-    // whatever it's asked: another pass would cost as much and end the same.
+    // whatever it's asked (the System 6 builder's came back longer, 15,000-19,000 tokens): another
+    // pass would cost as much and end the same. The notes stay as they were, and their oldest
+    // later sections move to the archive, oldest first, until the rest fits; without that, notes
+    // that only grow would one day stop the build.
     if passes > 1 && estimate_tokens(&out) > target && notes.len() >= merged_from.saturating_mul(9) / 10 {
-        return Err(CompactError::StillTooLarge { size: estimate_tokens(&out), target });
+        let Some((trimmed, moved)) = without_oldest_sections(&unmerged, |n| estimate_tokens(&full(n)) <= target) else {
+            return Err(CompactError::StillTooLarge { size: estimate_tokens(&out), target });
+        };
+        notes = trimmed;
+        out = full(&notes);
+        replaced.push(Msg::user_text(format!("Sections of the working notes moved out of the conversation to make room:\n\n{moved}")));
     }
     if estimate_tokens(&out) > target {
         // A last pass: the notes alone, shortened to what's left after the kept messages.
@@ -378,7 +388,28 @@ fn compact_once(
     if after > target {
         return Err(CompactError::StillTooLarge { size: after, target });
     }
-    Ok(Compacted { history: out, before, after, passes, chunks: parts.len(), replaced: middle.to_vec() })
+    Ok(Compacted { history: out, before, after, passes, chunks: parts.len(), replaced })
+}
+
+/// `notes` without their oldest later sections, as few as `fits` needs, and the sections taken
+/// out; the first set (the goal, the findings, the lessons) and the newest section always stay.
+/// `None` when even those two don't fit, or there's nothing to take out.
+fn without_oldest_sections(notes: &str, fits: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let separator = format!("\n\n{LATER_NOTES}\n");
+    let mut parts = notes.split(separator.as_str());
+    let first = parts.next()?;
+    let later: Vec<&str> = parts.collect();
+    for drop in 1..later.len() {
+        let (moved, kept) = later.split_at(drop);
+        let note = format!(
+            "({drop} older section(s) of these notes were moved out of the conversation to make room; where kept, the conversation's archive has them: search it with rebuild_conversation_search.)"
+        );
+        let candidate = format!("{first}{separator}{note}\n{}", kept.join(separator.as_str()));
+        if fits(&candidate) {
+            return Some((candidate, moved.iter().map(|s| format!("{LATER_NOTES}\n{s}")).collect::<Vec<_>>().join("\n\n")));
+        }
+    }
+    None
 }
 
 /// One request's answer, refused when empty.
