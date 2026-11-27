@@ -298,10 +298,28 @@ fn when_a_merge_cannot_shorten_the_notes_the_oldest_sections_move_out() {
     };
     // A limit that holds the first set and the newest section, and not every section.
     let found = (2_000..200_000).step_by(250).find_map(|l| match compact(&longer, cfg, l, &mut ask, &mut |_| {}) {
-        Ok(out) if out.passes == 2 && out.replaced.iter().any(|m| m.text().contains("SECTION 1")) => Some(out),
+        Ok(out) if out.passes == 2 && out.replaced.iter().any(|m| m.text().contains("SECTION 1")) => Some((l, out)),
         _ => None,
     });
-    let out = found.expect("a limit where the oldest section has to move");
+    let (limit, out) = found.expect("a limit where the oldest section has to move");
+    // The next compaction that doesn't fit moves a section out at once: the System 6 builder paid
+    // 2.75 minutes a compaction for merges that came back longer.
+    let mut merges = 0;
+    let next = compact(
+        &grown(&out, 400),
+        cfg,
+        limit,
+        &mut |a| {
+            merges += usize::from(a.prompt.contains("too long"));
+            Ok(if a.prompt.contains("too long") { same_notes(a.prompt) } else { format!("NEWER {}", filler(4_000)) })
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((merges, next.passes), (0, 1), "no merge asked for again");
+    let all_next: String = next.history.iter().map(Msg::text).collect();
+    assert!(all_next.contains("BASE") && all_next.contains("NEWER") && !all_next.contains("NEWEST"), "{all_next:.400}");
+    assert!(next.replaced.iter().any(|m| m.text().contains("NEWEST")), "moved to the archive");
     let all: String = out.history.iter().map(Msg::text).collect();
     assert!(all.contains("BASE") && all.contains("NEWEST") && !all.contains("SECTION 1"), "{all:.400}");
     assert!(all.contains("older section(s) of these notes were moved out"), "{all:.400}");
