@@ -490,9 +490,40 @@ fn spawn_error_kind(name: &str, program: &OsStr, e: std::io::Error, kind: std::i
                 .with_remediation("Start it yourself, or turn off Run this program as an administrator in its Properties → Compatibility.")
                 .with_details(serde_json::json!({"program": program.to_string_lossy(), "reason": NEEDS_ELEVATION, "os_error": ERROR_ELEVATION_REQUIRED}))
         }
+        // Windows: a script or a file for another system given as the program. The System 6
+        // builder ran `scratch/showrows.py` this way and got "%1 is not a valid Win32 application".
+        _ if e.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT) => {
+            let file = program.to_string_lossy();
+            let how = run_with(&file).map_or_else(
+                || "Start the program that opens it, with this file as its argument.".to_string(),
+                |interpreter| format!("Run `{interpreter}` as the program, with `{file}` as its first argument."),
+            );
+            ToolError::new(ErrorCode::BadInput, format!("{name} isn't a program Windows can start: it's a script, or built for another system."))
+                .with_remediation(how)
+                .with_details(serde_json::json!({"program": file, "reason": NOT_A_PROGRAM, "os_error": ERROR_BAD_EXE_FORMAT}))
+        }
         _ => ToolError::new(ErrorCode::ProgramFailed, format!("{name} could not be started: {e}"))
             .with_details(serde_json::json!({"program": program.to_string_lossy(), "os_error": e.raw_os_error()})),
     }
+}
+
+/// Windows' "%1 is not a valid Win32 application".
+const ERROR_BAD_EXE_FORMAT: i32 = 193;
+/// `reason` for a file given as a program that is a script or for another system.
+pub const NOT_A_PROGRAM: &str = "not_a_program";
+
+/// The program that runs a script, by its extension.
+fn run_with(file: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(file).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" => "python",
+        "sh" => "bash",
+        "js" | "mjs" | "cjs" => "node",
+        "ps1" => "powershell",
+        "rb" => "ruby",
+        "pl" => "perl",
+        _ => return None,
+    })
 }
 
 /// Windows' "The requested operation requires elevation".
@@ -2167,5 +2198,28 @@ mod tests {
         let after = count.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(count.load(Ordering::SeqCst), after, "child kept printing after drop");
+    }
+}
+
+#[cfg(test)]
+mod spawn_error_tests {
+    use super::*;
+
+    /// The System 6 builder gave `scratch/showrows.py` as the program and was told only "%1 is not
+    /// a valid Win32 application". It's said to be a script, with what runs it.
+    #[test]
+    fn a_script_given_as_the_program_says_what_runs_it() {
+        let bad = || std::io::Error::from_raw_os_error(ERROR_BAD_EXE_FORMAT);
+        let e = spawn_error_for("showrows.py", OsStr::new("scratch/showrows.py"), bad(), None, Some("scratch/showrows.py".into()));
+        assert_eq!(e.code, ErrorCode::BadInput);
+        assert!(e.message.contains("isn't a program Windows can start"), "{}", e.message);
+        assert_eq!(e.remediation.as_deref(), Some("Run `python` as the program, with `scratch/showrows.py` as its first argument."));
+        assert_eq!(e.details.as_ref().and_then(|d| d["reason"].as_str()), Some(NOT_A_PROGRAM));
+        for (file, runs) in [("x.sh", "bash"), ("a/b.JS", "node"), ("t.ps1", "powershell")] {
+            let e = spawn_error_for(file, OsStr::new(file), bad(), None, None);
+            assert!(e.remediation.unwrap().starts_with(&format!("Run `{runs}`")), "{file}");
+        }
+        let other = spawn_error_for("tool.bin", OsStr::new("tool.bin"), bad(), None, None);
+        assert_eq!(other.remediation.as_deref(), Some("Start the program that opens it, with this file as its argument."));
     }
 }
