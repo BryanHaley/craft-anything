@@ -266,35 +266,54 @@ fn compacting_again_keeps_the_earlier_notes_and_adds_notes_on_the_new_part() {
     assert!(order.windows(2).all(|w| w[0] < w[1]) && all.matches(LATER_NOTES).count() == 2, "{all}");
 }
 
-/// Notes grown past the cap are merged into one shorter set, newest winning, once.
+/// After [`MERGE_AFTER`] compactions have added to the notes they're merged into one set, newest
+/// winning. The System 6 builder's merge came back longer than asked (34,500 characters for
+/// 22,000); a long merge isn't merged again at the next compaction, as a size cap alone would.
 #[test]
-fn notes_grown_past_the_cap_are_merged_into_one_set() {
+fn notes_added_to_four_times_are_merged_into_one_set_and_a_long_merge_stays() {
     let history = build(40);
     let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
-    let big = format!("OLD NOTES {}", "detail ".repeat(MAX_NOTES_CHARS / 8));
-    // A limit with room for the big notes, so only the cap asks for the merge.
+    // A limit with room for long notes, so only the count asks for the merge.
     let limit = estimate_tokens(&history) * 8;
-    let first = compact(&history, cfg, limit, &mut |_| Ok(big.clone()), &mut |_| {}).unwrap();
-    assert!(first.history.iter().any(|m| m.text().contains("OLD NOTES")), "under the cap on its own: kept");
-    let longer = grown(&first, 100);
-    let mut prompts = Vec::new();
-    let second = compact(
-        &longer,
-        cfg,
-        limit,
-        &mut |a| {
-            prompts.push(a.prompt.to_string());
-            Ok(if a.prompt.contains("too long") { "MERGED NOTES".into() } else { format!("NEW NOTES {}", "more ".repeat(1000)) })
-        },
-        &mut |_| {},
-    )
-    .unwrap();
-    let merge = prompts.last().unwrap();
-    assert!(merge.contains("Rewrite them as one set") && merge.contains("OLD NOTES") && merge.contains("NEW NOTES"), "{merge:.300}");
-    assert!(merge.contains("Where a later section disagrees with an earlier one, keep the later"));
-    let all: String = second.history.iter().map(Msg::text).collect();
-    assert!(all.contains("MERGED NOTES") && !all.contains("OLD NOTES") && !all.contains(LATER_NOTES), "{all:.300}");
-    assert_eq!(second.passes, 2);
+    let long_merge = format!("MERGED NOTES {}", "detail ".repeat(5_000));
+    let mut current = compact(&history, cfg, limit, &mut |_| Ok("NOTES 0".into()), &mut |_| {}).unwrap();
+    let mut prompts: Vec<String> = Vec::new();
+    for n in 1..=MERGE_AFTER + 1 {
+        let longer = grown(&current, 100 * n);
+        current = compact(
+            &longer,
+            cfg,
+            limit,
+            &mut |a| {
+                prompts.push(a.prompt.to_string());
+                Ok(if a.prompt.contains("too long") { long_merge.clone() } else { format!("NOTES {n}") })
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let all: String = current.history.iter().map(Msg::text).collect();
+        if n < MERGE_AFTER {
+            assert_eq!((current.passes, all.matches(LATER_NOTES).count()), (1, n), "added to, not merged: {all:.200}");
+        } else if n == MERGE_AFTER {
+            assert_eq!(current.passes, 2, "merged");
+            let merge = prompts.last().unwrap();
+            assert!(merge.contains("Rewrite them as one set") && merge.contains("NOTES 0") && merge.contains(&format!("NOTES {n}")), "{merge:.300}");
+            assert!(merge.contains("Where a later section disagrees with an earlier one, keep the later"));
+            assert!(all.contains("MERGED NOTES") && !all.contains("NOTES 0") && !all.contains(LATER_NOTES), "{all:.300}");
+        } else {
+            assert!(long_merge.len() > 32_000);
+            assert_eq!(current.passes, 1, "a merge longer than asked isn't merged again at once");
+            assert!(all.contains("MERGED NOTES") && all.matches(LATER_NOTES).count() == 1, "{all:.200}");
+        }
+    }
+    // Past the size cap, the notes are merged sooner.
+    let huge = format!("HUGE {}", "detail ".repeat(MAX_NOTES_CHARS / 7 + 10));
+    let first = compact(&history, cfg, limit * 4, &mut |_| Ok(huge.clone()), &mut |_| {});
+    let first = first.unwrap();
+    let again =
+        compact(&grown(&first, 100), cfg, limit * 4, &mut |a| Ok(if a.prompt.contains("too long") { "SHORT".into() } else { "NEW".into() }), &mut |_| {})
+            .unwrap();
+    assert_eq!(again.passes, 2);
 }
 
 /// A third of the System 6 notes copied what comes back word for word anyway (the facts file, the

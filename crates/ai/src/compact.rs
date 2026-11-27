@@ -5,8 +5,8 @@
 //! what the work needs: the goal, the person's requests, decisions, what's done and left, and the
 //! exact path, URL or id of everything, so the agent can look it up again. The notes replace that
 //! part. Each later compaction writes notes on the part it replaces only and adds them after the
-//! earlier notes, which stay as they are; past [`MAX_NOTES_CHARS`] they're merged into one shorter
-//! set. What comes back word for word (the checklist, the facts and hypotheses files) is shown to
+//! earlier notes, which stay as they are; after [`MERGE_AFTER`] such additions (or past
+//! [`MAX_NOTES_CHARS`]) they're merged into one shorter set. What comes back word for word (the checklist, the facts and hypotheses files) is shown to
 //! the summariser so the notes don't copy it, and the files the agent worked on are listed with
 //! their outlines as they are on disk.
 //!
@@ -50,8 +50,12 @@ const MIN_NOTES_TOKENS: u64 = 200;
 /// The most a compaction's own notes (on the part it replaces) may take: they're added to the
 /// earlier ones, not a rewrite of them.
 pub const MAX_NEW_NOTES_TOKENS: u64 = 3_000;
-/// Once the notes, earlier and new, pass this many characters, they're merged into one shorter set.
-pub const MAX_NOTES_CHARS: usize = 32_000;
+/// The notes are merged into one set once this many compactions have added to them since the
+/// last merge. Counted, not measured: the System 6 builder's merge came back at 34,500
+/// characters when asked for 22,000, so a size cap alone would have merged at every compaction.
+pub const MERGE_AFTER: usize = 4;
+/// Past this many characters the notes are merged sooner.
+pub const MAX_NOTES_CHARS: usize = 64_000;
 /// The most a merged set of notes may take.
 pub const MERGED_NOTES_TOKENS: u64 = 5_000;
 /// The line that starts each compaction's notes after the first.
@@ -314,7 +318,7 @@ fn compact_once(
     let mut notes = appended(&earlier_notes, &new_notes);
     let mut passes = 1;
     let full = |notes: &str| rebuilt(head, notes, &verbatim, tail);
-    if notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
+    if notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
         // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
         progress(Progress { pass: 2, index: 1, count: 1 });
