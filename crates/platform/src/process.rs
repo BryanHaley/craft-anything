@@ -968,6 +968,58 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// What a running process is: its program, the folder it runs in and its command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessFacts {
+    pub exe: Option<std::path::PathBuf>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub command_line: String,
+}
+
+/// What looking a process up by its id found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessLookup {
+    Found(ProcessFacts),
+    /// No process has that id now, or it can't be read.
+    NotThere,
+    /// This system isn't one we can look on (only Windows and Linux are).
+    CantTell,
+}
+
+/// The process with this id, read from the system's process table (Windows) or `/proc` (Linux).
+pub fn process_facts(pid: u32) -> ProcessLookup {
+    #[cfg(windows)]
+    {
+        let Ok(mut sys) = sysinfo::System::new() else { return ProcessLookup::CantTell };
+        let id = sysinfo::Pid::from_u32(pid);
+        let kind = sysinfo::ProcessRefreshKind::nothing()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_exe(sysinfo::UpdateKind::Always)
+            .with_cwd(sysinfo::UpdateKind::Always);
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, kind);
+        match sys.process(id) {
+            Some(p) => ProcessLookup::Found(ProcessFacts {
+                exe: p.exe().map(std::path::Path::to_path_buf),
+                cwd: p.cwd().map(std::path::Path::to_path_buf),
+                command_line: p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            }),
+            None => ProcessLookup::NotThere,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let Ok(raw) = std::fs::read(dir.join("cmdline")) else { return ProcessLookup::NotThere };
+        let command_line = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>().join(" ");
+        ProcessLookup::Found(ProcessFacts { exe: std::fs::read_link(dir.join("exe")).ok(), cwd: std::fs::read_link(dir.join("cwd")).ok(), command_line })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        ProcessLookup::CantTell
+    }
+}
+
 /// One process: its pid, its parent's, and when it started (seconds since 1970).
 type ProcRow = (u32, Option<u32>, u64);
 
