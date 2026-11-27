@@ -1104,7 +1104,7 @@ impl AgentLoop {
         }
         if let Some(cfg) = self.chain.get(self.current).and_then(|slot| slot.compact) {
             // The system prompt and the tools can't be compacted: when they are what's over, a
-            // conversation already within a quarter has nothing to give, and compacting it on
+            // conversation already within a third has nothing to give, and compacting it on
             // every step would only lose it.
             if estimate <= budget / crate::compact::TARGET_DIVISOR {
                 return Ok(None);
@@ -1170,7 +1170,7 @@ impl AgentLoop {
         Ok(accounted)
     }
 
-    /// Compact the conversation to a quarter of `budget` with requests to this backend, none of
+    /// Compact the conversation to a third of `budget` with requests to this backend, none of
     /// which carry tools or the conversation besides the part being read. Returns their usage.
     /// The builder's facts file ([`crate::compact::FACTS_FILE`]) as the notes carry it, read with
     /// its own tool; `None` outside a build or before it wrote one. Cut to
@@ -1292,7 +1292,7 @@ impl AgentLoop {
                 let text = if p.pass == 1 {
                     format!("Compacting the conversation: part {} of {}…", p.index, p.count)
                 } else {
-                    "The notes are still over a quarter of the limit; shortening them…".to_string()
+                    "The notes are still over a third of the limit; shortening them…".to_string()
                 };
                 let _ = events.send(AgentEvent::Status { text });
             };
@@ -3149,15 +3149,15 @@ pub(crate) mod tests {
     }
 
     /// `auto_compact` on a backend: past its limit, the oldest part becomes notes, and the
-    /// conversation ends at a quarter of the limit, its usage counted for the message.
+    /// conversation ends at a third of the limit, its usage counted for the message.
     #[test]
-    fn auto_compaction_replaces_the_middle_with_notes_under_a_quarter_of_the_limit() {
+    fn auto_compaction_replaces_the_middle_with_notes_under_a_third_of_the_limit() {
         let history = long_build(30);
         let budget = context::estimate_tokens(&history) - 100;
         let (mut agent, events, host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app. Read app/src/part0.rs to app/src/part28.rs."]);
         let used = agent.fit_context("A system prompt.", &[]).unwrap();
         assert!(used.is_some(), "the compaction request's usage is counted");
-        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        assert!(context::estimate_tokens(&agent.history) <= budget / crate::compact::TARGET_DIVISOR);
         assert_eq!(agent.history[0].text(), "Build a notes app", "the request stays word for word");
         assert!(agent.history.iter().any(|m| m.text().contains("app/src/part28.rs")), "the notes replace the middle");
         let statuses: Vec<String> = events.try_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
@@ -3413,7 +3413,7 @@ pub(crate) mod tests {
         assert_eq!(scale_from(100, 0), 2.0, "no estimate doesn't divide by zero");
     }
 
-    /// Keeping too much word for word can't reach a quarter: compaction keeps less instead of
+    /// Keeping too much word for word can't reach a third: compaction keeps less instead of
     /// stopping the turn (an unattended build has nobody to change compact_keep), and when even
     /// that can't fit, the turn ends with what to change.
     #[test]
@@ -3422,7 +3422,7 @@ pub(crate) mod tests {
         let budget = context::estimate_tokens(&history) - 100;
         let (mut agent, _events, _host) = compacting_loop(history.clone(), budget, 20, vec!["Goal: a notes app.", "Goal: a notes app."]);
         assert!(agent.fit_context("A system prompt.", &[]).unwrap().is_some(), "compacted");
-        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        assert!(context::estimate_tokens(&agent.history) <= budget / crate::compact::TARGET_DIVISOR);
         // Notes that never get short enough: the turn ends, naming the settings.
         let long = "word ".repeat(40_000);
         let (mut agent, _events, _host) = compacting_loop(history, budget, 20, vec![long.as_str(); 12]);

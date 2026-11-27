@@ -11,9 +11,9 @@
 //! their outlines as they are on disk.
 //!
 //! The first `compact_keep` messages from the person and from the agent, and the last as many of
-//! each, stay word for word. The result must fit in a quarter of the limit; when one pass leaves
+//! each, stay word for word. The result must fit in a third of the limit; when one pass leaves
 //! it larger, a second pass shortens the notes, and when the messages kept word for word are
-//! already a quarter or more, compaction refuses and says to lower `compact_keep`.
+//! already a third or more, compaction refuses and says to lower `compact_keep`.
 //!
 //! Every result keeps the shape providers require: the first message is the person's, each tool
 //! call keeps its result, and two messages from the same side are joined.
@@ -29,8 +29,11 @@ pub const DEFAULT_CHUNK_TOKENS: u64 = 16_000;
 pub const DEFAULT_KEEP: usize = 2;
 /// The smallest chunk: smaller ones would spend most of each request on the notes.
 const MIN_CHUNK_TOKENS: u64 = 1_000;
-/// A compacted conversation must fit in this fraction of the limit (one quarter).
-pub const TARGET_DIVISOR: u64 = 4;
+/// A compacted conversation must fit in this fraction of the limit (one third). A quarter left
+/// the System 6 builder's notes no room beside what's kept word for word (the facts, hypotheses
+/// and checklist): a local model's notes run to 12,000-20,000 tokens whatever it's asked, so every
+/// compaction merged them, 4-13 minutes each.
+pub const TARGET_DIVISOR: u64 = 3;
 /// Each chunk starts with this fraction of the one before (a tenth), so nothing at a boundary is
 /// read without what led up to it.
 const OVERLAP_DIVISOR: usize = 10;
@@ -149,11 +152,11 @@ impl CompactError {
     pub fn to_tool_error(&self, backend: &str, limit: u64) -> ToolError {
         match self {
             CompactError::Preserved { kept, target, keep } => ToolError::invalid(format!(
-                "The conversation can't be compacted to a quarter of its {limit}-token limit ({target} tokens): the messages kept word for word (compact_keep = {keep}) already take about {kept}."
+                "The conversation can't be compacted to a third of its {limit}-token limit ({target} tokens): the messages kept word for word (compact_keep = {keep}) already take about {kept}."
             ))
             .with_remediation(format!("Lower compact_keep for {backend} in config.toml, or set it to 0, then try again.")),
             CompactError::StillTooLarge { size, target } => ToolError::invalid(format!(
-                "Compacting twice left the conversation at about {size} tokens, more than a quarter of its {limit}-token limit ({target})."
+                "Compacting twice left the conversation at about {size} tokens, more than a third of its {limit}-token limit ({target})."
             ))
             .with_remediation(format!("Raise context_tokens for {backend} in config.toml if its server has room, or lower compact_keep.")),
             CompactError::Model(e) => ToolError::internal(format!("Couldn't compact the conversation: {}", e.message))
@@ -189,7 +192,7 @@ pub struct Progress {
     pub count: usize,
 }
 
-/// Compact `history` to a quarter of `limit` tokens, asking a model through `ask`.
+/// Compact `history` to a third of `limit` tokens, asking a model through `ask`.
 pub fn compact(
     history: &[Msg],
     cfg: Compaction,
@@ -207,7 +210,7 @@ pub fn compact(
 /// tries again with every long tool result cut to [`SHORT_RESULT_CHARS`], then keeping fewer
 /// messages word for word, before giving up: a revision of the xv6 build stopped at its second
 /// tool call, as the brief, the standards file it had just read and a page of lint findings came
-/// to more than a quarter of the limit, and an unattended run has nobody to change its settings.
+/// to more than a quarter of the limit (then the target), and an unattended run has nobody to change its settings.
 pub fn compact_with(
     history: &[Msg],
     cfg: Compaction,

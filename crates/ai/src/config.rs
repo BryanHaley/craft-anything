@@ -18,7 +18,7 @@
 //! pick_tools = true
 //! tool_limit = 128
 //! # Past context_tokens, read the oldest part in chunks and replace it with notes, keeping the
-//! # first and last two messages from each side word for word, until a quarter of it is used.
+//! # first and last two messages from each side word for word, until a third of it is used.
 //! auto_compact = true
 //! compact_chunk_tokens = 16000
 //! compact_keep = 2
@@ -130,7 +130,7 @@ pub struct BackendOptions {
     pub tool_budget_tokens: Option<u32>,
     /// API backends: when the conversation outgrows `context_tokens` (or the window its server
     /// reported), separate requests read its oldest part in chunks and replace it with notes that
-    /// keep every path and id, until it fits in a quarter of that limit (see [`crate::compact`]).
+    /// keep every path and id, until it fits in a third of that limit (see [`crate::compact`]).
     /// Off unless set: the oldest tool results are shortened and one summary is asked for instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
