@@ -214,36 +214,180 @@ fn notes_still_too_long_after_two_passes_are_refused() {
     assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
 }
 
-#[test]
-fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
-    let history = build(40);
-    let limit = estimate_tokens(&history);
-    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
-    let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
+/// `history` after `first` compacted it, grown by 40 more writes.
+fn grown(first: &Compacted, from: usize) -> Vec<Msg> {
     let mut longer = first.history.clone();
-    for i in 100..140 {
+    for i in from..from + 40 {
         longer.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
         longer.push(result(&format!("c{i}"), 2000));
     }
     longer.push(reply("Done again."));
     longer.push(prompt("Next step"));
+    longer
+}
+
+/// The System 6 builder's local model rewrote all its notes at every compaction, 22,000-25,000
+/// tokens each, 6-10 minutes, most of it notes it already had. The earlier notes now stay as they
+/// are, word for word; the model is shown them and writes notes on the new part only, which go
+/// after them, in one notes message.
+#[test]
+fn compacting_again_keeps_the_earlier_notes_and_adds_notes_on_the_new_part() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
+    let longer = grown(&first, 100);
     let mut seen = Vec::new();
     let second = compact(
         &longer,
         cfg,
         estimate_tokens(&longer),
         &mut |a| {
-            seen.push(a.prompt.to_string());
+            seen.push(format!("{}\n---\n{}", a.system, a.prompt));
             Ok("SECOND NOTES".into())
         },
         &mut |_| {},
     )
     .unwrap();
-    assert!(seen[0].contains("FIRST NOTES app/src/part3.rs"), "the earlier notes are the starting notes");
+    assert!(seen.iter().all(|r| r.contains("FIRST NOTES app/src/part3.rs")), "the earlier notes are shown");
+    assert!(seen.iter().all(|r| r.contains("notes on the next part of the conversation only") && r.contains("don't repeat")), "{seen:?}");
+    assert!(seen.iter().all(|r| !r.contains("complete updated notes")), "no rewrite is asked for");
     let all: String = second.history.iter().map(Msg::text).collect();
-    assert!(!all.contains("FIRST NOTES") && all.contains("SECOND NOTES"), "{all}");
+    let (first_at, later_at, second_at) =
+        (all.find("FIRST NOTES app/src/part3.rs").unwrap(), all.find(LATER_NOTES).unwrap(), all.find("SECOND NOTES").unwrap());
+    assert!(first_at < later_at && later_at < second_at, "{all}");
     assert_eq!(all.matches(NOTES_OPEN).count(), 1);
+    assert_eq!(second.passes, 1);
     assert_shape(&second.history);
+    // A third time: both earlier sets stay, in order.
+    let third = compact(&grown(&second, 200), cfg, estimate_tokens(&grown(&second, 200)), &mut |_| Ok("THIRD NOTES".into()), &mut |_| {}).unwrap();
+    let all: String = third.history.iter().map(Msg::text).collect();
+    let order: Vec<usize> = ["FIRST NOTES", "SECOND NOTES", "THIRD NOTES"].iter().map(|n| all.find(n).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]) && all.matches(LATER_NOTES).count() == 2, "{all}");
+}
+
+/// Notes grown past the cap are merged into one shorter set, newest winning, once.
+#[test]
+fn notes_grown_past_the_cap_are_merged_into_one_set() {
+    let history = build(40);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let big = format!("OLD NOTES {}", "detail ".repeat(MAX_NOTES_CHARS / 8));
+    // A limit with room for the big notes, so only the cap asks for the merge.
+    let limit = estimate_tokens(&history) * 8;
+    let first = compact(&history, cfg, limit, &mut |_| Ok(big.clone()), &mut |_| {}).unwrap();
+    assert!(first.history.iter().any(|m| m.text().contains("OLD NOTES")), "under the cap on its own: kept");
+    let longer = grown(&first, 100);
+    let mut prompts = Vec::new();
+    let second = compact(
+        &longer,
+        cfg,
+        limit,
+        &mut |a| {
+            prompts.push(a.prompt.to_string());
+            Ok(if a.prompt.contains("too long") { "MERGED NOTES".into() } else { format!("NEW NOTES {}", "more ".repeat(1000)) })
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let merge = prompts.last().unwrap();
+    assert!(merge.contains("Rewrite them as one set") && merge.contains("OLD NOTES") && merge.contains("NEW NOTES"), "{merge:.300}");
+    assert!(merge.contains("Where a later section disagrees with an earlier one, keep the later"));
+    let all: String = second.history.iter().map(Msg::text).collect();
+    assert!(all.contains("MERGED NOTES") && !all.contains("OLD NOTES") && !all.contains(LATER_NOTES), "{all:.300}");
+    assert_eq!(second.passes, 2);
+}
+
+/// A third of the System 6 notes copied what comes back word for word anyway (the facts file, the
+/// hypotheses, the checklist). Every request shows it as kept and says not to repeat it.
+#[test]
+fn what_is_kept_word_for_word_is_shown_to_the_summariser_as_kept() {
+    let mut history = build(40);
+    history.splice(4..4, checklist("plan1", 1));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let recall = Some("Your facts: the ROM checksum is at 0x0.");
+    let mut seen = Vec::new();
+    compact_with(
+        &history,
+        cfg,
+        estimate_tokens(&history),
+        recall,
+        &mut |a| {
+            seen.push(format!("{}\n---\n{}", a.system, a.prompt));
+            Ok("NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    for r in &seen {
+        let kept = r.split("<<<kept>>>").nth(1).and_then(|s| s.split("<<<end of kept>>>").next()).expect("a kept block");
+        assert!(kept.contains("the ROM checksum is at 0x0") && kept.contains("Convert the pictures"), "{kept}");
+        assert!(r.contains("don't repeat any of it in the notes") && r.contains("the facts and hypotheses files"), "{r:.400}");
+    }
+    // With nothing kept beside the notes, no block.
+    let mut plain = Vec::new();
+    compact(
+        &build(40),
+        cfg,
+        estimate_tokens(&build(40)),
+        &mut |a| {
+            plain.push(a.prompt.to_string());
+            Ok("NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(plain.iter().all(|p| !p.contains("<<<kept>>>")));
+}
+
+/// The files worked on, newest first, each once, through call_tool too; the facts and hypotheses
+/// files (which come back whole) and anything but file tools are left out.
+#[test]
+fn the_files_worked_on_are_listed_newest_first_once_each() {
+    let use_ = |name: &str, input: Value| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: "u".into(), name: name.into(), input }] };
+    let h = vec![
+        prompt("go"),
+        use_("build_file_read", json!({"path": "rebuild/build.sh"})),
+        use_("build_files_edit", json!({"edits": [{"path": "rebuild/host/src/main.rs", "old": "a", "new": "b"}, {"path": "rebuild\\build.sh"}]})),
+        use_("build_file_write", json!({"path": FACTS_FILE, "content": "x"})),
+        use_("build_command_run", json!({"command": "cat other.txt", "path": "not/a/file/tool"})),
+        use_("call_tool", json!({"tool": "build_file_read", "arguments": {"path": "rebuild/accuracy/routines.json"}})),
+        use_("build_file_read", json!({"path": HYPOTHESES_FILE})),
+    ];
+    assert_eq!(files_worked_on(&h), ["rebuild/accuracy/routines.json", "rebuild/host/src/main.rs", "rebuild/build.sh"]);
+    let many: Vec<Msg> = (0..30).map(|i| use_("build_file_read", json!({"path": format!("f{i}.rs")}))).collect();
+    let got = files_worked_on(&many);
+    assert_eq!(got.len(), MAX_WORKING_FILES);
+    assert_eq!(got[0], "f29.rs");
+}
+
+#[test]
+fn an_outline_shows_where_things_are_in_a_file() {
+    let rs = "use std::fs;\n\npub fn translate() {}\n    fn inner() {}\npub(crate) struct Fixed;\nimpl Fixed {\n    let x = 1;\n}\nconst A: u8 = 1;\n";
+    assert_eq!(outline("src/fixpoint.rs", rs), ["L3: pub fn translate() {}", "L4: fn inner() {}", "L5: pub(crate) struct Fixed;", "L6: impl Fixed {"]);
+    assert_eq!(outline("fit.py", "import re\ndef fit(x):\n    return x\nclass Case:\n"), ["L2: def fit(x):", "L4: class Case:"]);
+    assert_eq!(outline("NOTES.md", "# Title\ntext\n## Part\n"), ["L1: # Title", "L3: ## Part"]);
+    assert_eq!(outline("bit_entry.s", "BitAnd_entry:\n    move.l (sp)+,a0\n.Lloop:\n  inner: nop\n"), ["L1: BitAnd_entry:", "L3: .Lloop:"]);
+    assert_eq!(outline("probe.c", "#include <x.h>\nstatic int f(int a)\n{\n    g(a);\n}\nint g(int);\n"), ["L2: static int f(int a)"]);
+    let mut keys = outline("routines.json", r#"{"version": 1, "routines": [1, 2, 3], "map": {"a": 1}}"#);
+    keys.sort();
+    assert_eq!(keys, ["\"map\": 1 keys", "\"routines\": 3 entries", "\"version\": 1"]);
+    assert!(outline("data.bin", "anything").is_empty() && outline("broken.json", "{").is_empty());
+    let long = (0..100).map(|i| format!("fn f{i}() {{}}")).collect::<Vec<_>>().join("\n");
+    assert_eq!(outline("many.rs", &long).len(), 30);
+}
+
+/// The list stays within its size: past it, files are named without their outline, then left out.
+#[test]
+fn the_list_of_files_stays_within_its_size() {
+    assert_eq!(working_set_block(&[]), None);
+    let text = (0..30).map(|i| format!("pub fn function_number_{i}_with_a_long_name() {{}}")).collect::<Vec<_>>().join("\n");
+    let files: Vec<(String, Option<(String, usize)>)> = (0..10).map(|i| (format!("src/f{i}.rs"), Some((text.clone(), 30)))).collect();
+    let block = working_set_block(&files).unwrap();
+    assert!(block.len() <= MAX_WORKING_SET_CHARS, "{}", block.len());
+    assert!(block.contains("- src/f0.rs (30 lines)\n  L1: pub fn function_number_0"), "{block:.300}");
+    assert!(block.contains("- src/f9.rs (30 lines)"), "later files by name: {block}");
+    let gone = working_set_block(&[("gone.rs".into(), None)]).unwrap();
+    assert!(gone.contains("- gone.rs (couldn't be read now)"));
 }
 
 fn checklist(id: &str, done: usize) -> Vec<Msg> {

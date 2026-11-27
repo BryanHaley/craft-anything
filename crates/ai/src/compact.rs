@@ -4,7 +4,11 @@
 //! in chunks of `compact_chunk_tokens`, each overlapping the one before, and keep running notes of
 //! what the work needs: the goal, the person's requests, decisions, what's done and left, and the
 //! exact path, URL or id of everything, so the agent can look it up again. The notes replace that
-//! part.
+//! part. Each later compaction writes notes on the part it replaces only and adds them after the
+//! earlier notes, which stay as they are; past [`MAX_NOTES_CHARS`] they're merged into one shorter
+//! set. What comes back word for word (the checklist, the facts and hypotheses files) is shown to
+//! the summariser so the notes don't copy it, and the files the agent worked on are listed with
+//! their outlines as they are on disk.
 //!
 //! The first `compact_keep` messages from the person and from the agent, and the last as many of
 //! each, stay word for word. The result must fit in a quarter of the limit; when one pass leaves
@@ -43,6 +47,15 @@ const MAX_ASKED_CHARS: usize = 8_000;
 const MAX_RESULT_CHARS: usize = 8_000;
 /// The fewest tokens the notes may take; below this they can't hold the work.
 const MIN_NOTES_TOKENS: u64 = 200;
+/// The most a compaction's own notes (on the part it replaces) may take: they're added to the
+/// earlier ones, not a rewrite of them.
+pub const MAX_NEW_NOTES_TOKENS: u64 = 3_000;
+/// Once the notes, earlier and new, pass this many characters, they're merged into one shorter set.
+pub const MAX_NOTES_CHARS: usize = 32_000;
+/// The most a merged set of notes may take.
+pub const MERGED_NOTES_TOKENS: u64 = 5_000;
+/// The line that starts each compaction's notes after the first.
+const LATER_NOTES: &str = "### Later notes (newer than everything above them: where they disagree, these are right)";
 /// Every message that replaced earlier ones starts with this (and older summaries did too).
 const NOTES_PREFIX: &str = "(Earlier messages were ";
 const NOTES_OPEN: &str = "<<<notes>>>";
@@ -276,7 +289,12 @@ fn compact_once(
     if kept >= target {
         return Err(CompactError::Preserved { kept, target, keep: cfg.keep });
     }
-    let notes_tokens = (target - kept).saturating_add(MIN_NOTES_TOKENS).min(cfg.chunk_tokens / 4).max(MIN_NOTES_TOKENS);
+    // The earlier notes stay as they are and the new part's notes are added after them: rewriting
+    // them every time had the System 6 builder's local model write 22,000-25,000 tokens a
+    // compaction (6-10 minutes each, 4.4 of 45 hours), most of it notes it already had.
+    let earlier_notes = earlier.notes;
+    let room = (target - kept).saturating_sub(text_tokens(&earlier_notes)).saturating_add(MIN_NOTES_TOKENS);
+    let notes_tokens = room.min(cfg.chunk_tokens / 4).clamp(MIN_NOTES_TOKENS, MAX_NEW_NOTES_TOKENS);
     let text: String = middle.iter().map(render).collect();
     let chunk_chars = usize::try_from(cfg.chunk_tokens.saturating_mul(4)).unwrap_or(usize::MAX);
     let parts = chunks(&text, chunk_chars);
@@ -284,26 +302,33 @@ fn compact_once(
     // request sees it: without it a live run's notes said the requirements were unknown.
     let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(verbatim.requests.iter().cloned()).collect();
     let asked = cut(&asked.join("\n\n"), MAX_ASKED_CHARS);
-    let mut notes = earlier.notes;
+    // What comes back word for word beside the notes (the checklist, the facts and hypotheses
+    // files): the notes copied it too, a third of their length.
+    let aside = aside_text(&verbatim);
+    let mut new_notes = String::new();
     for (i, part) in parts.iter().enumerate() {
         progress(Progress { pass: 1, index: i + 1, count: parts.len() });
-        let prompt = chunk_prompt(&asked, &notes, i + 1, parts.len(), part);
-        notes = answer(ask, &system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
+        let prompt = chunk_prompt(&asked, &earlier_notes, &aside, &new_notes, i + 1, parts.len(), part);
+        new_notes = answer(ask, &new_notes_system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
     }
-    let mut out = rebuilt(head, &notes, &verbatim, tail);
+    let mut notes = appended(&earlier_notes, &new_notes);
     let mut passes = 1;
+    let full = |notes: &str| rebuilt(head, notes, &verbatim, tail);
+    if notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
+        // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
+        let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
+        progress(Progress { pass: 2, index: 1, count: 1 });
+        notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
+        passes += 1;
+    }
+    let mut out = full(&notes);
     if estimate_tokens(&out) > target {
-        // A second pass: the notes alone, shortened to what's left after the kept messages.
+        // A last pass: the notes alone, shortened to what's left after the kept messages.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS);
         progress(Progress { pass: 2, index: 1, count: 1 });
-        let prompt = format!(
-            "These are the working notes of a long conversation, and they're too long. Rewrite them in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left. Shorten everything else before the findings about the original, and keep each finding's values exactly.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
-            words(room),
-            notes.trim()
-        );
-        notes = answer(ask, &system_prompt(words(room)), &prompt, room)?;
-        out = rebuilt(head, &notes, &verbatim, tail);
-        passes = 2;
+        notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
+        out = full(&notes);
+        passes += 1;
     }
     let after = estimate_tokens(&out);
     if after > target {
@@ -333,10 +358,51 @@ fn text_tokens(text: &str) -> u64 {
     u64::try_from(text.len()).unwrap_or(u64::MAX) / 4
 }
 
-/// What the summariser is told.
+/// What the summariser is told when it rewrites the whole notes (merging or shortening them).
 fn system_prompt(words: u64) -> String {
     format!(
-        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. Answer with the complete notes and nothing else.\n\n{KEEP_RULES} Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+    )
+}
+
+/// What the summariser is told when it writes notes on the next part only, to go after the
+/// earlier notes, which stay as they are.
+fn new_notes_system_prompt(words: u64) -> String {
+    format!(
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. The notes so far stay exactly as they are; you write the notes on the next part of the conversation only, which are added after them. Answer with those new notes and nothing else: don't repeat what the notes so far already say, only what this part adds or changes (when it shows an earlier note was wrong, say so). Start with a \"Where things stand\" section (what is done, what is being done, what is next), which replaces the one in the earlier notes.\n\n{KEEP_RULES} Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+    )
+}
+
+/// What the notes keep and leave out, in either kind of request.
+const KEEP_RULES: &str = "Keep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, anything later replaced, and anything in what is kept word for word beside the notes (the checklist, the facts and hypotheses files): the agent gets that as it is.";
+
+/// The request to rewrite `notes` in at most `room` tokens' worth of words.
+fn shorten_prompt(notes: &str, aside: &str, room: u64) -> String {
+    format!(
+        "{aside}These are the working notes of a long conversation, and they're too long. Rewrite them as one set in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left. Where a later section disagrees with an earlier one, keep the later. Shorten everything else before the findings about the original, and keep each finding's values exactly.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
+        words(room),
+        notes.trim()
+    )
+}
+
+/// The earlier notes with a compaction's own added after them.
+fn appended(earlier: &str, new: &str) -> String {
+    match (earlier.trim(), new.trim()) {
+        ("", new) => new.to_string(),
+        (earlier, "") => earlier.to_string(),
+        (earlier, new) => format!("{earlier}\n\n{LATER_NOTES}\n{new}"),
+    }
+}
+
+/// What is kept word for word beside the notes, shown to the summariser so the notes don't copy it.
+fn aside_text(kept: &Verbatim) -> String {
+    let parts: Vec<&str> = kept.checklist.iter().chain(kept.recall.iter()).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Kept word for word beside the notes (the agent gets this as it is: don't repeat any of it in the notes):\n<<<kept>>>\n{}\n<<<end of kept>>>\n\n",
+        parts.join("\n\n")
     )
 }
 
@@ -349,8 +415,18 @@ const TOOL_LESSONS: &str = "Keep a \"Lessons about the tools and this computer\"
 /// this is reverse-engineering work, and a finding paraphrased is a finding lost.
 const RE_NOTES: &str = "The work studies existing software (reverse engineering) to rebuild it, so what was learned about the original is the most valuable part of the notes: keep a \"Findings about the original\" section and never drop an entry from it unless it was proved wrong (then say so). Copy each detail character for character, never rounded, reworded or converted: addresses, offsets, sizes and constants (hex as written); function, symbol, class, method, export and import names; file formats and their layouts (magic bytes, header and record fields with offsets, types, sizes and byte order); data and save structures; strings and messages the original shows; protocols, endpoints, IPC channels and their messages; keys in config and registry; asset names, archive paths and their formats; engine, framework, compiler and library names with versions; screen sizes, timings, colours, speeds and other values the rebuild must match; evidence ids, finding ids and their confidence; hypotheses and whether each was confirmed; open unknowns. For each, say where it came from (the tool, the file and offset, or the address).";
 
-fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str) -> String {
-    let notes = if notes.trim().is_empty() { "(none yet)" } else { notes.trim() };
+fn chunk_prompt(asked: &str, earlier: &str, aside: &str, new: &str, index: usize, count: usize, part: &str) -> String {
+    let earlier = if earlier.trim().is_empty() { "(none yet)" } else { earlier.trim() };
+    // A part after the first of one compaction: the new notes so far are rewritten with it (they
+    // are short); the earlier ones never are.
+    let so_far = if new.trim().is_empty() {
+        "Answer with your notes on this part.".to_string()
+    } else {
+        format!(
+            "Your notes on the parts before this one, in this compaction:\n<<<new notes>>>\n{}\n<<<end of new notes>>>\n\nAnswer with those notes updated with this part.",
+            new.trim()
+        )
+    };
     let asked = if asked.trim().is_empty() {
         String::new()
     } else {
@@ -360,8 +436,154 @@ fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str
         )
     };
     format!(
-        "{asked}Notes so far:\n{NOTES_OPEN}\n{notes}\n{NOTES_CLOSE}\n\nPart {index} of {count} of the conversation (its first lines may repeat the end of the part before):\n<<<part>>>\n{part}\n<<<end of part>>>\n\nAnswer with the complete updated notes."
+        "{asked}{aside}Notes so far (they stay as they are; don't repeat them):\n{NOTES_OPEN}\n{earlier}\n{NOTES_CLOSE}\n\nPart {index} of {count} of the conversation (its first lines may repeat the end of the part before):\n<<<part>>>\n{part}\n<<<end of part>>>\n\n{so_far}"
     )
+}
+
+/// How many of the files the agent worked on are listed after a compaction.
+pub const MAX_WORKING_FILES: usize = 10;
+/// Outline lines shown for one file.
+const MAX_OUTLINE_LINES: usize = 30;
+/// Characters of one outline line.
+const MAX_OUTLINE_LINE: usize = 100;
+/// Characters of the whole list of files worked on.
+pub const MAX_WORKING_SET_CHARS: usize = 6_000;
+/// The tools whose calls name a file the agent read or changed.
+const FILE_TOOLS: &[&str] = &["build_file_read", "build_file_write", "build_files_edit", "build_file_edit"];
+
+/// The files the agent read, wrote or edited in `history`, newest first, each once, at most
+/// [`MAX_WORKING_FILES`]; the facts and hypotheses files, which come back whole, are left out.
+/// After each compaction the System 6 builder read the same five files again (11-14 times each in
+/// 45 hours), whole, to find where it was.
+pub fn files_worked_on(history: &[Msg]) -> Vec<String> {
+    fn paths(v: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+        match v {
+            serde_json::Value::Object(map) if depth < 4 => {
+                if let Some(p) = map.get("path").and_then(serde_json::Value::as_str) {
+                    out.push(p.to_string());
+                }
+                for (k, inner) in map {
+                    if k != "path" && (inner.is_array() || inner.is_object()) {
+                        paths(inner, out, depth + 1);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) if depth < 4 => items.iter().for_each(|i| paths(i, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        let Block::ToolUse { name, input, .. } = b else { continue };
+        let (tool, args) = if name == craft_anything_engine::tool_selection::CALL_TOOL {
+            (input.get("tool").and_then(serde_json::Value::as_str).unwrap_or(""), input.get("arguments").unwrap_or(&serde_json::Value::Null))
+        } else {
+            (name.as_str(), input)
+        };
+        if !FILE_TOOLS.contains(&tool) {
+            continue;
+        }
+        let mut found = Vec::new();
+        paths(args, &mut found, 0);
+        for p in found {
+            let p = p.trim().replace('\\', "/");
+            if p.is_empty() || p == FACTS_FILE || p == HYPOTHESES_FILE || out.contains(&p) {
+                continue;
+            }
+            out.push(p);
+        }
+        if out.len() >= MAX_WORKING_FILES {
+            out.truncate(MAX_WORKING_FILES);
+            break;
+        }
+    }
+    out
+}
+
+/// The lines of `text` that say where things are in it (functions, types, headings, labels, a
+/// JSON object's keys), as `L<n>: <line>`, at most [`MAX_OUTLINE_LINES`].
+pub fn outline(path: &str, text: &str) -> Vec<String> {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "json" {
+        return match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(map)) => map
+                .iter()
+                .take(MAX_OUTLINE_LINES)
+                .map(|(k, v)| match v {
+                    serde_json::Value::Array(a) => format!("\"{k}\": {} entries", a.len()),
+                    serde_json::Value::Object(o) => format!("\"{k}\": {} keys", o.len()),
+                    other => cut(&format!("\"{k}\": {other}"), MAX_OUTLINE_LINE),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+    let wanted = |line: &str| -> bool {
+        let t = line.trim_start();
+        let indent = line.len() - t.len();
+        match ext.as_str() {
+            "rs" => {
+                let t = t.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ");
+                let t = t.trim_start_matches("unsafe ").trim_start_matches("extern \"C\" ").trim_start_matches("async ");
+                ["fn ", "struct ", "enum ", "trait ", "impl ", "impl<", "mod ", "macro_rules!"].iter().any(|k| t.starts_with(k))
+            }
+            "py" => ["def ", "class ", "async def "].iter().any(|k| t.starts_with(k)),
+            "md" => t.starts_with('#'),
+            "sh" | "bash" => t.contains("() {") || t.starts_with("function "),
+            "s" | "asm" | "a68" => {
+                indent == 0
+                    && t.split_once(':').is_some_and(|(label, _)| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || "_.$".contains(c)))
+            }
+            "c" | "h" | "cc" | "cpp" | "hpp" => {
+                indent == 0
+                    && t.contains('(')
+                    && !t.ends_with(';')
+                    && !["#", "//", "/*", "*", "}", "return", "if", "else", "for", "while"].iter().any(|k| t.starts_with(k))
+            }
+            _ => false,
+        }
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| wanted(l))
+        .take(MAX_OUTLINE_LINES)
+        .map(|(i, l)| format!("L{}: {}", i + 1, cut(l.trim(), MAX_OUTLINE_LINE)))
+        .collect()
+}
+
+/// The files the agent worked on, as a compaction's notes list them: each with its length and
+/// outline as it is now, newest first, at most [`MAX_WORKING_SET_CHARS`]. `files` holds each path
+/// with its text and line count (`None` when it can't be read: it's listed without an outline).
+pub fn working_set_block(files: &[(String, Option<(String, usize)>)]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "The files you worked on before this point, newest first, as they are on disk now (read only the lines you need, with offset and limit, rather than a whole file again):",
+    );
+    for (path, read) in files {
+        let entry = match read {
+            Some((text, lines)) => {
+                let mut e = format!("\n- {path} ({lines} lines)");
+                for l in outline(path, text) {
+                    e.push_str(&format!("\n  {l}"));
+                }
+                e
+            }
+            None => format!("\n- {path} (couldn't be read now)"),
+        };
+        if out.len() + entry.len() > MAX_WORKING_SET_CHARS {
+            // The rest by name only, while there's room.
+            let short = entry.lines().nth(1).map(|l| format!("\n{l}")).unwrap_or_default();
+            if out.len() + short.len() > MAX_WORKING_SET_CHARS {
+                break;
+            }
+            out.push_str(&short);
+            continue;
+        }
+        out.push_str(&entry);
+    }
+    Some(out)
 }
 
 /// The model's notes without the markers it may have copied.

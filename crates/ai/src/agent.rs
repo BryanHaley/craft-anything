@@ -1183,6 +1183,25 @@ impl AgentLoop {
         (!text.is_empty()).then(|| crate::compact::hypotheses_block(&text))
     }
 
+    /// The files the conversation worked on, with their length and outline as they are now, so
+    /// after a compaction the builder reads the part it needs rather than each file again.
+    fn working_set_text(&self) -> Option<String> {
+        let files: Vec<(String, Option<(String, usize)>)> = crate::compact::files_worked_on(&self.history)
+            .into_iter()
+            .map(|path| {
+                let read = self.host.call("build_file_read", json!({"path": path}), false, CancelToken::default()).ok().and_then(|out| {
+                    let v = out.to_json();
+                    let v = v.get("result").unwrap_or(&v);
+                    let text = v.get("text").and_then(Value::as_str)?.to_string();
+                    let lines = v.get("total_lines").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| text.lines().count());
+                    Some((text, lines))
+                });
+                (path, read)
+            })
+            .collect();
+        crate::compact::working_set_block(&files)
+    }
+
     fn facts_text(&self) -> Option<String> {
         let input = json!({"path": crate::compact::FACTS_FILE});
         let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
@@ -1231,11 +1250,12 @@ impl AgentLoop {
         let stop = self.stop.clone();
         // The builder's facts file comes back word for word: notes round and reword the numbers it
         // keeps (addresses, offsets, layouts).
-        let recall = [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let recall =
+            [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text(), self.working_set_text()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n");
         let recall = (!recall.is_empty()).then_some(recall);
         let recall = recall.as_deref();
         let result = {
@@ -2277,6 +2297,11 @@ pub(crate) mod tests {
                     json!({"path": crate::compact::FACTS_FILE, "text": "Zombie sight: 400 world units (FUN_00482490 at 0x484920).\n"}),
                 ));
             }
+            if id == "build_file_read"
+                && let Some(path) = input.get("path").and_then(Value::as_str).filter(|p| p.starts_with("app/src/part"))
+            {
+                return Ok(ToolOutput::Value(json!({"path": path, "text": "pub fn part() {}\nstruct Note;\n", "total_lines": 2})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -3189,6 +3214,22 @@ pub(crate) mod tests {
         agent.cfg.context_tokens = context::estimate_tokens(&agent.history) - 100;
         agent.fit_context("A system prompt.", &[]).unwrap();
         assert_eq!(carried(&agent), 1);
+    }
+
+    /// After each compaction the System 6 builder read the same files again, whole, to find where
+    /// it was. The notes list the files it worked on, newest first, with their length and outline
+    /// as they are on disk now, so it can read only the part it needs.
+    #[test]
+    fn the_files_worked_on_come_back_with_their_outlines_after_a_compaction() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app."]);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        let notes = agent.history.iter().map(Msg::text).find(|t| t.contains("The files you worked on")).expect("the files are listed");
+        let newest = notes.find("- app/src/part29.rs (2 lines)").expect("newest first, with its length");
+        assert!(notes[newest..].starts_with("- app/src/part29.rs (2 lines)\n  L1: pub fn part() {}\n  L2: struct Note;"), "{notes}");
+        let older = notes.find("- app/src/part20.rs").expect("ten of them");
+        assert!(newest < older && !notes.contains("app/src/part19.rs"), "{notes}");
     }
 
     /// Opus was held to 120,000 tokens by a setting while its model takes far more. Once its window
