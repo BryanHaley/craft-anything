@@ -92,7 +92,7 @@ fn the_ends_stay_word_for_word_and_the_middle_becomes_notes_with_its_paths() {
     let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let out = compact(&history, cfg, limit, &mut |a| model.ask(a), &mut |p| progress.push((p.pass, p.index, p.count))).unwrap();
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4, "{} of {limit}", out.after);
+    assert!(out.after <= limit / TARGET_DIVISOR, "{} of {limit}", out.after);
     assert_eq!(out.passes, 1);
     // The first request and answer, and the last answer and request, word for word.
     assert_eq!(out.history[0].text(), "Build a notes app in Rust");
@@ -190,7 +190,7 @@ fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
 }
 
 #[test]
-fn notes_too_long_for_a_quarter_get_a_second_pass() {
+fn notes_too_long_for_a_third_get_a_second_pass() {
     let history = build(40);
     let limit = estimate_tokens(&history);
     let mut calls = 0;
@@ -201,8 +201,50 @@ fn notes_too_long_for_a_quarter_get_a_second_pass() {
     };
     let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut ask, &mut |_| {}).unwrap();
     assert_eq!(out.passes, 2);
-    assert!(out.after <= limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR);
     assert_shape(&out.history);
+}
+
+/// The System 6 builder's numbers: a 120,000-token limit, about 30,000 characters kept beside the
+/// notes (the facts, hypotheses and checklist) and 53,000 characters of notes, which its model
+/// can't shorten. Within a quarter of the limit they never fit and every compaction merged them,
+/// 4-13 minutes each; within a third, a new part's notes are added with no merge.
+#[test]
+fn a_local_models_long_notes_fit_beside_what_is_kept_with_no_merge() {
+    let cfg = Compaction { chunk_tokens: 64_000, keep: 2, effort: None };
+    let recall = format!("Your facts: {}", "f".repeat(30_000));
+    let earlier = format!("NOTES {}", "n".repeat(53_000));
+    let first = compact_with(&build(40), cfg, 1_000_000, Some(&recall), &mut |_| Ok(earlier.clone()), &mut |_| {}).unwrap();
+    let mut longer = grown(&first, 100);
+    // The last answer read 15 files of 2,000 characters each (under the cut): kept word for word.
+    let ids: Vec<String> = (0..15).map(|i| format!("t{i}")).collect();
+    longer.push(Msg {
+        role: Speaker::Assistant,
+        blocks: ids
+            .iter()
+            .map(|id| Block::ToolUse { id: id.clone(), name: "build_file_read".into(), input: json!({"path": format!("src/{id}.rs")}) })
+            .collect(),
+    });
+    longer.push(Msg {
+        role: Speaker::User,
+        blocks: ids.iter().map(|id| Block::ToolResult { tool_use_id: id.clone(), content: "r".repeat(2_000), is_error: false }).collect(),
+    });
+    let mut merges = 0;
+    let out = compact_with(
+        &longer,
+        cfg,
+        120_000,
+        Some(&recall),
+        &mut |a| {
+            merges += usize::from(a.prompt.contains("too long"));
+            Ok(format!("NEW {}", "m".repeat(5_000)))
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((merges, out.passes), (0, 1));
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("NOTES") && all.contains("NEW"));
 }
 
 #[test]
@@ -745,7 +787,7 @@ fn a_resumed_conversation_gives_back_its_latest_checklist() {
 #[test]
 fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
     let history = build(40);
-    // The last ten answers and their results are more than a quarter of a limit this small.
+    // The last ten answers and their results are more than a third of a limit this small.
     let limit = estimate_tokens(&history) / 2;
     let mut asked = 0;
     let out = compact(
@@ -761,7 +803,7 @@ fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
     .unwrap();
     assert!(asked > 0);
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4, "{} of {}", out.after, limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR, "{} of {}", out.after, limit / TARGET_DIVISOR);
     assert_eq!(out.before, estimate_tokens(&history), "measured on the conversation as it was");
     let shown = CompactError::Preserved { kept: 9_000, target: 5_000, keep: 10 }.to_tool_error("GMK", 20_000);
     assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
@@ -769,7 +811,7 @@ fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
 }
 
 /// The xv6 revision: the newest result (a 15 KB standards file, a page of lint findings) is in
-/// the tail kept word for word and alone fills the quarter; it's cut to its start, with how to
+/// the tail kept word for word and alone fills the third; it's cut to its start, with how to
 /// get the rest, and the run goes on.
 #[test]
 fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
@@ -779,7 +821,7 @@ fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
     let limit = 40_000;
     let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 2, effort: None }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR);
     let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
         Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "s1" => Some(content.clone()),
         _ => None,
