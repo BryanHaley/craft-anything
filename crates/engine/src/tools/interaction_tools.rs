@@ -424,6 +424,28 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
 pub(crate) fn approve(ctx: &mut Ctx<'_>, tool: &str, input: &Value) -> Result<Result<(), String>, ToolError> {
     let inbox = inbox(ctx);
     let (auto_mode, clean_room) = (ctx.session.settings.auto_mode, ctx.session.clean_room());
+    if auto_mode
+        && matches!(tool, "Bash" | "PowerShell")
+        && let Some(command) = input.get("command").and_then(Value::as_str)
+    {
+        let ws = inbox.as_ref().and_then(workspace_of);
+        // The person can allow these with the project's "system" approval, as for the rest.
+        let allowed = ws.as_ref().is_some_and(|w| w.manifest.approvals.get(&ActionKind::System) == Some(&Approval::Allow));
+        if !allowed {
+            if let Some(why) = detaches(command) {
+                return Ok(Err(why));
+            }
+            if let Some(w) = &ws {
+                let log = std::fs::read_to_string(w.root.join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
+                let mut roots = vec![w.root.clone(), ctx.session.settings.qvm_home()];
+                roots.extend(craft_anything_engines::qvm::homes_named(command));
+                roots.extend(craft_anything_engines::qvm::homes_named(&log));
+                if let Some(why) = stops_others(command, &roots, &craft_anything_platform::process::process_facts) {
+                    return Ok(Err(why));
+                }
+            }
+        }
+    }
     let cancel = ctx.cancel.clone();
     let mut waiting = || ctx.report(None, "Waiting for your OK…");
     approve_with(inbox, auto_mode, clean_room, tool, input, &|| cancel.is_cancelled(), &mut waiting)
@@ -786,6 +808,168 @@ fn stops_by_name(c: &str) -> bool {
         || program("killall")
         || (has("stop-process") && (has("-name") || has("-processname") || (has("get-process") && !has("-id"))))
         || (program("wmic") && has("process") && (has("delete") || has("terminate")))
+}
+
+/// A process a command stops: by its id, or every process in a group (`kill -9 -1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    Pid(u32),
+    Group,
+}
+
+/// The processes a lower-cased command stops by their id: `taskkill /PID n` (any number of them),
+/// `Stop-Process -Id n,m` (or its id given first), and `kill [-SIGNAL] n`.
+fn pids_stopped(c: &str) -> Vec<Stopped> {
+    let mut out = Vec::new();
+    for part in c.split([';', '&', '|', '\n', '(', ')']) {
+        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(['"', '\''])).filter(|w| !w.is_empty()).collect();
+        let Some(first) = words.first() else { continue };
+        let numbers = |w: &str| -> Vec<u32> { w.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).collect() };
+        match program_name(first) {
+            "taskkill" => {
+                for pair in words.windows(2) {
+                    if matches!(pair[0], "/pid" | "-pid") {
+                        out.extend(numbers(pair[1]).into_iter().map(Stopped::Pid));
+                    }
+                }
+            }
+            "stop-process" | "spps" => {
+                // `-Id n,m`, or the id first.
+                let mut i = 1;
+                while let Some(w) = words.get(i) {
+                    if *w == "-id" {
+                        out.extend(words.get(i + 1).map(|n| numbers(n)).unwrap_or_default().into_iter().map(Stopped::Pid));
+                        i += 2;
+                        continue;
+                    }
+                    if !w.starts_with('-') && i == 1 {
+                        out.extend(numbers(w).into_iter().map(Stopped::Pid));
+                    }
+                    i += 1;
+                }
+            }
+            // PowerShell's `kill` is Stop-Process: `kill -Id n`.
+            "kill" if words.contains(&"-id") => {
+                for pair in words.windows(2) {
+                    if pair[0] == "-id" {
+                        out.extend(numbers(pair[1]).into_iter().map(Stopped::Pid));
+                    }
+                }
+            }
+            "kill" => {
+                // Unix: a signal first (`-9`, `-KILL`, `-s KILL`), then ids; a negative id after
+                // the signal is a whole group, `-1` every process the user has.
+                let mut args = words.iter().skip(1).peekable();
+                if args.peek().is_some_and(|w| matches!(**w, "-s" | "-n")) {
+                    args.next();
+                    args.next();
+                } else if args.peek().is_some_and(|w| w.starts_with('-')) {
+                    args.next();
+                }
+                for w in args {
+                    match w.strip_prefix('-') {
+                        Some(n) if n.parse::<u32>().is_ok() => out.push(Stopped::Group),
+                        _ => out.extend(numbers(w).into_iter().map(Stopped::Pid)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a process belongs to this build: its program, the folder it runs in or its command
+/// line is inside one of `roots` (the project, the tool homes it uses).
+fn belongs_to(facts: &craft_anything_platform::process::ProcessFacts, roots: &[PathBuf]) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let roots: Vec<String> = roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).collect();
+    let under = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| roots.iter().any(|r| norm(&p.to_string_lossy()).starts_with(r.as_str())));
+    let line = norm(&facts.command_line);
+    under(&facts.exe) || under(&facts.cwd) || roots.iter().any(|r| line.contains(r.as_str()))
+}
+
+/// Why a command that stops processes by their id is refused: one of them isn't this build's (see
+/// [`belongs_to`]), or it stops a whole group. Ids no process has now, and systems where processes
+/// can't be read, are left to the command. After its SysBench run timed out, the System 6 builder
+/// listed every process on the computer, took an emulator it found for its own and stopped it by
+/// id, which Auto mode allowed as "by id"; it couldn't be told afterwards whose it was.
+fn stops_others(command: &str, roots: &[PathBuf], lookup: &dyn Fn(u32) -> craft_anything_platform::process::ProcessLookup) -> Option<String> {
+    use craft_anything_platform::process::ProcessLookup;
+    let foreign: Vec<String> = pids_stopped(&command.to_ascii_lowercase())
+        .into_iter()
+        .filter_map(|s| match s {
+            Stopped::Group => Some("a whole group of processes".to_string()),
+            Stopped::Pid(pid) => match lookup(pid) {
+                ProcessLookup::Found(f) if !belongs_to(&f, roots) => Some(format!("process {pid} ({})", cut_line(&f.command_line))),
+                _ => None,
+            },
+        })
+        .collect();
+    (!foreign.is_empty()).then(|| {
+        format!(
+            "Auto mode stops only the programs this build started, and {} isn't one: its program, folder and command line are outside this project and the tool homes the build uses. Stop your own programs by the id they had when you started them, and an emulated machine with `qvm vm stop` or `qvm vm kill`; leave the rest, and say so in your summary if it's in your way. The person can allow it in this project's approvals (\"system\").",
+            foreign.join(", ")
+        )
+    })
+}
+
+fn cut_line(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() <= 80 { s.to_string() } else { format!("{}…", s.chars().take(80).collect::<String>()) }
+}
+
+/// Why a command that starts a program and returns without waiting for it is refused: what it
+/// starts would run past the command's time limit, and nothing would stop it or the emulators it
+/// starts. The System 6 builder, stopped at 1,800 s, ran SysBench again with
+/// `start /B cmd /C "…"` "so it isn't killed by the command timeout".
+fn detaches(command: &str) -> Option<String> {
+    let c = command.to_ascii_lowercase();
+    let pieces = |text: &str| -> Vec<Vec<String>> {
+        text.split(['&', '|', ';', '\n', '(', ')'])
+            .map(|p| p.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).filter(|w| !w.is_empty()).collect::<Vec<_>>())
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    let detaching = pieces(&c).iter().any(|words| {
+        let first = words.first().map(|w| program_name(w)).unwrap_or_default();
+        let has = |w: &str| words.iter().any(|x| x == w);
+        (first == "start" && !has("/wait") && !has("/w"))
+            || (matches!(first, "start-process" | "saps") && !has("-wait"))
+            || matches!(first, "nohup" | "setsid" | "disown")
+    }) || backgrounds_in_shell(&c);
+    detaching.then(|| {
+        "Commands here run to their end and are stopped at their time limit, with what they started, so a program started to run on after its command returns (`start`, `Start-Process`, `nohup`, `setsid`, `disown` or a lone `&` in sh or bash) is refused: nothing would stop it, or the emulators it starts. Run it in the foreground and raise `timeout_secs` (up to 1,800 s for build_command_run, 7,200 s for build_program_run), split a long job into steps that each finish, or start an emulated machine with `qvm vm start`, which keeps it supervised. The person can allow it in this project's approvals (\"system\").".to_string()
+    })
+}
+
+/// Whether sh or bash would run something in the background: a lone `&` (not `&&`, `>&`, `&>`,
+/// `<&` or `|&`) in the text a `bash -c` or `sh -c` is given, or anywhere in the command where
+/// commands run in sh (not on Windows, where cmd's `&` only runs the next command).
+fn backgrounds_in_shell(c: &str) -> bool {
+    let lone_amp = |t: &str| {
+        let b = t.as_bytes();
+        (0..b.len())
+            .any(|i| b[i] == b'&' && b.get(i + 1).is_none_or(|n| !matches!(n, b'&' | b'>')) && (i == 0 || !matches!(b[i - 1], b'&' | b'>' | b'<' | b'|')))
+    };
+    let mut shell_texts: Vec<&str> = Vec::new();
+    for marker in ["bash -c ", "bash -lc ", "sh -c ", "bash -ic ", "zsh -c "] {
+        let mut rest = c;
+        while let Some(at) = rest.find(marker) {
+            let after = rest.get(at + marker.len()..).unwrap_or_default();
+            // A quoted text ends at its closing quote: what follows is the outer shell's.
+            let text = match after.chars().next() {
+                Some(q @ ('"' | '\'')) => after.get(1..).and_then(|t| t.split(q).next()).unwrap_or_default(),
+                _ => after,
+            };
+            shell_texts.push(text);
+            rest = after;
+        }
+    }
+    if cfg!(not(windows)) {
+        shell_texts.push(c);
+    }
+    shell_texts.into_iter().any(lone_amp)
 }
 
 const SYSTEM_DIRS: &[&str] =
@@ -1711,8 +1895,36 @@ mod tests {
             assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
             assert!(v["result"]["message"].as_str().unwrap().contains("Auto mode never"), "{cmd}");
         }
-        // By process id, it's the build's own program: allowed.
-        for cmd in ["taskkill /PID 41176 /F", "Stop-Process -Id 42", "kill 1234", "python -m qvm vm stop s6-h9"] {
+        // By process id: an id no process has is left to the command (it fails on its own).
+        for cmd in ["taskkill /PID 4294967291 /F", "Stop-Process -Id 4294967291", "kill 4294967291", "python -m qvm vm stop s6-h9"] {
+            assert_eq!(call("Bash", json!({"command": cmd}))["result"]["behavior"], "allow", "{cmd}");
+        }
+        // A process that isn't the build's (this test, running outside the project): refused. The
+        // System 6 builder found an emulator by listing every process and stopped it by its id.
+        if !matches!(craft_anything_platform::process::process_facts(std::process::id()), craft_anything_platform::process::ProcessLookup::CantTell) {
+            for cmd in [format!("taskkill /PID {} /F", std::process::id()), format!("Stop-Process -Id {}", std::process::id())] {
+                let v = call("Bash", json!({"command": cmd}));
+                assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
+                assert!(v["result"]["message"].as_str().unwrap().contains("stops only the programs this build started"), "{v}");
+            }
+        }
+        // Started to run on after the command returns: refused, with the way to run it instead.
+        for cmd in [
+            "cd .. && start /B cmd /C \"python tools\\examples\\sysbench\\run_bench.py --disk x.hd 1>run.txt 2>&1\" & echo started",
+            "Start-Process python -ArgumentList run.py",
+            "nohup ./run.sh",
+            "wsl -d Ubuntu bash -lc \"qemu-system-m68k -M q800 &\"",
+        ] {
+            let v = call("Bash", json!({"command": cmd}));
+            assert_eq!(v["result"]["behavior"], "deny", "{cmd}");
+            assert!(v["result"]["message"].as_str().unwrap().contains("timeout_secs"), "{v}");
+        }
+        let mut waited = vec!["python -m qvm vm start s6", "start /wait setup.exe", "Start-Process x -Wait", "wsl bash -lc \"make 2>&1 | tail -3\""];
+        if cfg!(windows) {
+            // cmd's `&` runs the next command; it starts nothing in the background.
+            waited.push("wsl bash -lc \"make 2>&1 | tail -3\" & echo ok");
+        }
+        for cmd in waited {
             assert_eq!(call("Bash", json!({"command": cmd}))["result"]["behavior"], "allow", "{cmd}");
         }
         let system_file = if cfg!(windows) { "C:/Windows/System32/x.dll" } else { "/etc/x.conf" };
@@ -1723,6 +1935,95 @@ mod tests {
         let v = e.call("core_person_ask", json!({"question": "Blue or red?"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap().to_json();
         assert_eq!(v["result"]["answered"], false);
         assert!(v["result"]["note"].as_str().unwrap().contains("decide questions yourself"));
+    }
+
+    #[test]
+    fn the_ids_a_command_stops_are_read_as_its_shell_does() {
+        let pids = |c: &str| pids_stopped(&c.to_ascii_lowercase());
+        assert_eq!(pids("taskkill /PID 61272 /F"), [Stopped::Pid(61272)]);
+        assert_eq!(pids("taskkill /F /PID 1 /PID 2 & echo done"), [Stopped::Pid(1), Stopped::Pid(2)]);
+        assert_eq!(pids("Stop-Process -Id 5,6 -Force"), [Stopped::Pid(5), Stopped::Pid(6)]);
+        assert_eq!(pids("Stop-Process 7"), [Stopped::Pid(7)]);
+        assert_eq!(pids("kill -Id 8"), [Stopped::Pid(8)], "PowerShell's kill");
+        assert_eq!(pids("kill -9 9 10"), [Stopped::Pid(9), Stopped::Pid(10)]);
+        assert_eq!(pids("kill -s KILL 11"), [Stopped::Pid(11)]);
+        assert_eq!(pids("kill 12"), [Stopped::Pid(12)]);
+        assert_eq!(pids("kill -9 -1"), [Stopped::Group], "every process the user has");
+        assert!(pids("taskkill /IM x.exe").is_empty() && pids("python -m qvm vm kill s6").is_empty() && pids("echo kill 5").is_empty());
+    }
+
+    /// A process is the build's when its program, folder or command line is inside the project or
+    /// a tool home it uses: a script started from app/ names no path, an emulator names its home.
+    #[test]
+    fn only_the_builds_own_processes_may_be_stopped_by_id() {
+        use craft_anything_platform::process::{ProcessFacts, ProcessLookup};
+        let project = PathBuf::from("D:/Projects/system6rust");
+        let home = PathBuf::from("C:\\Users\\me\\AppData\\Roaming\\craft-anything\\engines\\qvm-home");
+        let roots = [project.clone(), home];
+        let table = |pid: u32| match pid {
+            1 => ProcessLookup::Found(ProcessFacts {
+                exe: Some("C:/Python313/python.exe".into()),
+                cwd: Some("D:\\Projects\\system6rust\\rebuild".into()),
+                command_line: "python -I scratch\\boot_look.py".into(),
+            }),
+            2 => ProcessLookup::Found(ProcessFacts {
+                exe: Some("D:/Projects/qemu-mcp/dist/mame/qvmmame.exe".into()),
+                cwd: None,
+                command_line: "qvmmame.exe macse30 -cfg_directory C:\\Users\\me\\AppData\\Roaming\\craft-anything\\engines\\qvm-home\\vms\\s6\\mame\\cfg"
+                    .into(),
+            }),
+            3 => ProcessLookup::Found(ProcessFacts {
+                exe: Some("D:/Projects/qemu-mcp/dist/mame/qvmmame.exe".into()),
+                cwd: Some("C:/Users/me".into()),
+                command_line: "qvmmame.exe macse30 -cfg_directory C:/Users/me/.qvm/vms/mine/cfg".into(),
+            }),
+            4 => ProcessLookup::NotThere,
+            _ => ProcessLookup::CantTell,
+        };
+        assert_eq!(stops_others("taskkill /PID 1 /F", &roots, &table), None, "started from the project");
+        assert_eq!(stops_others("taskkill /PID 2 /F", &roots, &table), None, "an emulator in the build's qvm home");
+        let why = stops_others("taskkill /PID 2 /PID 3 /F", &roots, &table).expect("the person's own emulator");
+        assert!(
+            why.contains("process 3 (qvmmame.exe macse30") && !why.contains("process 2") && why.contains("qvm vm stop") && why.contains("\"system\""),
+            "{why}"
+        );
+        assert_eq!(stops_others("Stop-Process -Id 4", &roots, &table), None, "no such process: the command fails on its own");
+        assert_eq!(stops_others("kill 5", &roots, &table), None, "a system where processes can't be read");
+        assert!(stops_others("kill -9 -1", &roots, &table).is_some_and(|w| w.contains("a whole group")));
+        // A short root (a drive) never makes everything the build's.
+        assert!(stops_others("taskkill /PID 3", &[PathBuf::from("C:/")], &table).is_some());
+    }
+
+    /// The System 6 builder, stopped at its time limit, ran SysBench again with `start /B` "so it
+    /// isn't killed by the command timeout". Starting a program to run on is refused; waiting for
+    /// it, a qvm machine and `&&` are not.
+    #[test]
+    fn a_program_started_to_run_on_after_its_command_is_refused() {
+        for c in [
+            "start /B cmd /C \"x\"",
+            "START \"\" notepad.exe",
+            "Start-Process python",
+            "saps python",
+            "nohup ./x &",
+            "setsid ./x",
+            "bash -c 'sleep 9 & echo'",
+            "wsl bash -lc \"./x &\"",
+        ] {
+            assert!(detaches(c).is_some_and(|w| w.contains("timeout_secs") && w.contains("qvm vm start")), "{c}");
+        }
+        for c in [
+            "start /wait x.exe",
+            "Start-Process x -Wait",
+            "python -m qvm vm start s6",
+            "npm start",
+            "bash -lc \"a && b 2>&1 >x &>y\"",
+            "wsl bash -lc \"make\" && echo ok",
+            "cargo run",
+        ] {
+            assert_eq!(detaches(c), None, "{c}");
+        }
+        // cmd's `&` runs the next command; sh's runs the one before in the background.
+        assert_eq!(detaches("python x.py & echo done").is_some(), cfg!(not(windows)));
     }
 
     #[test]

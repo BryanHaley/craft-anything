@@ -389,6 +389,16 @@ run that ends at its limit or is stopped now stops the qvm machines that started
 `taskkill /IM qvmmame.exe /F`, which stops every MAME on the computer, the person's own included.
 Auto mode treats stopping programs by name (`taskkill /IM`, `pkill`, `killall`,
 `Stop-Process -Name`) as a system change and refuses it; by process id is allowed.
+"By id" was taken to mean "its own": refused by name, the builder listed every process on the
+computer, took an emulator it found for an orphan of its own and stopped it by id, and nobody could
+say afterwards whose it was. A stop by id is allowed only for a process whose program, folder or
+command line is inside the project or a tool home the build uses (`stops_others`).
+
+**A program started to outlive its command.** Stopped at the 1,800 s limit, the same builder ran
+SysBench again with `start /B cmd /C "…"` "so it isn't killed by the command timeout": nothing
+would have stopped it or its emulators. Auto mode refuses starting a program to run on (`start`,
+`Start-Process` without `-Wait`, `nohup`, `setsid`, `disown`, a lone `&` in sh) and says how to run
+it within the limits (`detaches`).
 
 **Emulated machines a build left behind.** The same builder made a new qvm VM for each probe and
 left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
