@@ -209,9 +209,75 @@ fn notes_too_long_for_a_quarter_get_a_second_pass() {
 fn notes_still_too_long_after_two_passes_are_refused() {
     let history = build(40);
     let limit = estimate_tokens(&history);
-    let err =
-        compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut |_| Ok("word ".repeat(20_000)), &mut |_| {}).unwrap_err();
+    let mut shortenings = 0;
+    let err = compact(
+        &history,
+        Compaction { chunk_tokens: 4_000, keep: 1, effort: None },
+        limit,
+        &mut |a| {
+            shortenings += usize::from(a.prompt.contains("too long"));
+            Ok("word ".repeat(20_000))
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
+    // The System 6 builder's two shortenings each came back 17,000 tokens, no shorter: one that
+    // didn't shorten isn't asked for again (one each for keeping one message and none).
+    assert_eq!(shortenings, 2);
+}
+
+/// The System 6 builder's compaction wrote its notes, then two shortened sets that came back no
+/// shorter, and only then cut the long results it kept and started again: 8 minutes. When the
+/// earlier notes and a new part's can't fit beside what's kept, the results are cut first, before
+/// the model is asked anything.
+#[test]
+fn long_results_are_cut_first_when_the_notes_cannot_fit_beside_them() {
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let history = build(40);
+    let earlier = format!("EARLIER {}", "detail ".repeat(4_000));
+    let first = compact(&history, cfg, estimate_tokens(&history) * 4, &mut |_| Ok(earlier.clone()), &mut |_| {}).unwrap();
+    let mut longer = grown(&first, 100);
+    longer.push(call("big", "scratch/fltdis10.txt"));
+    longer.push(result("big", 60_000));
+    let shortened = shorten_results(&longer, SHORT_RESULT_CHARS);
+    // A limit with room once the result is cut, and not before.
+    let limit = (20_000..400_000)
+        .step_by(500)
+        .find(|&l| room_for_new_notes(&longer, cfg, l, None) == Some(false) && room_for_new_notes(&shortened, cfg, l, None) == Some(true))
+        .expect("such a limit");
+    let mut asked = Vec::new();
+    let out = compact_with(
+        &longer,
+        cfg,
+        limit,
+        None,
+        &mut |a| {
+            asked.push(a.prompt.to_string());
+            Ok("NEW NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.passes, 1, "no shortening pass");
+    assert_eq!(asked.len(), out.chunks, "each part asked once: {}", asked.len());
+    let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" => Some(content.clone()),
+        _ => None,
+    });
+    assert!(kept.expect("the newest result stays").contains("cut from 60000 characters"));
+    assert_eq!(out.before, estimate_tokens(&longer));
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("EARLIER") && all.contains("NEW NOTES"));
+    // With room, nothing is cut.
+    let roomy = compact_with(&longer, cfg, limit * 4, None, &mut |_| Ok("NEW NOTES".into()), &mut |_| {}).unwrap();
+    assert!(
+        roomy
+            .history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" && content.len() == 60_000))
+    );
 }
 
 /// `history` after `first` compacted it, grown by 40 more writes.

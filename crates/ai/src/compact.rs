@@ -214,14 +214,23 @@ pub fn compact_with(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Compacted, CompactError> {
     let too_large = |r: &Result<Compacted, CompactError>| matches!(r, Err(CompactError::Preserved { .. } | CompactError::StillTooLarge { .. }));
-    let first = compact_once(history, cfg, limit, recall, ask, progress);
+    let shortened = shorten_results(history, SHORT_RESULT_CHARS);
+    // When the earlier notes and a new part's can't fit beside what's kept word for word, long
+    // results are cut first, before asking the model anything: the System 6 builder's compaction
+    // otherwise wrote its notes, then two shortened sets of 17,000 tokens each that came back no
+    // shorter, and only then cut the results and started again, 8 minutes in all.
+    let cut_first = shortened.as_slice() != history && room_for_new_notes(history, cfg, limit, recall) == Some(false);
+    let first = if cut_first {
+        compact_once(&shortened, cfg, limit, recall, ask, progress).map(|done| Compacted { before: estimate_tokens(history), ..done })
+    } else {
+        compact_once(history, cfg, limit, recall, ask, progress)
+    };
     if !too_large(&first) {
         return first;
     }
-    let shortened = shorten_results(history, SHORT_RESULT_CHARS);
     let mut last = first;
     for keep in [cfg.keep, 1, 0] {
-        if keep > cfg.keep || (keep == cfg.keep && shortened == history) {
+        if keep > cfg.keep || (keep == cfg.keep && (shortened == history || cut_first)) {
             continue;
         }
         last = compact_once(&shortened, Compaction { keep, ..cfg }, limit, recall, ask, progress);
@@ -258,16 +267,19 @@ pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
         .collect()
 }
 
-/// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
-fn compact_once(
-    history: &[Msg],
-    cfg: Compaction,
-    limit: u64,
-    recall: Option<&str>,
-    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<Compacted, CompactError> {
-    let before = estimate_tokens(history);
+/// What a compaction keeps as it is: the conversation without its notes, the earlier notes, which
+/// messages stay at each end, what goes word for word beside the notes, the tokens all of that
+/// takes, and the most the result may take.
+struct Layout {
+    clean: Vec<Msg>,
+    earlier_notes: String,
+    plan: Plan,
+    verbatim: Verbatim,
+    kept: u64,
+    target: u64,
+}
+
+fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) -> Result<Layout, CompactError> {
     let target = limit / TARGET_DIVISOR;
     let (clean, earlier) = take_notes(history);
     let plan = plan(&clean, cfg.keep).ok_or(CompactError::Preserved { kept: estimate_tokens(&clean), target, keep: cfg.keep })?;
@@ -293,10 +305,32 @@ fn compact_once(
     if kept >= target {
         return Err(CompactError::Preserved { kept, target, keep: cfg.keep });
     }
+    Ok(Layout { clean, earlier_notes: earlier.notes, plan, verbatim, kept, target })
+}
+
+/// Whether the earlier notes and a new part's (at their most) fit beside what's kept word for
+/// word; `None` when nothing can be compacted.
+fn room_for_new_notes(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) -> Option<bool> {
+    let l = layout(history, cfg, limit, recall).ok()?;
+    Some(l.kept.saturating_add(text_tokens(&l.earlier_notes)).saturating_add(MAX_NEW_NOTES_TOKENS) <= l.target)
+}
+
+/// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
+fn compact_once(
+    history: &[Msg],
+    cfg: Compaction,
+    limit: u64,
+    recall: Option<&str>,
+    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Compacted, CompactError> {
+    let before = estimate_tokens(history);
+    let Layout { clean, earlier_notes, plan, verbatim, kept, target } = layout(history, cfg, limit, recall)?;
+    let (head, rest) = clean.split_at(plan.head);
+    let (middle, tail) = rest.split_at(plan.tail - plan.head);
     // The earlier notes stay as they are and the new part's notes are added after them: rewriting
     // them every time had the System 6 builder's local model write 22,000-25,000 tokens a
     // compaction (6-10 minutes each, 4.4 of 45 hours), most of it notes it already had.
-    let earlier_notes = earlier.notes;
     let room = (target - kept).saturating_sub(text_tokens(&earlier_notes)).saturating_add(MIN_NOTES_TOKENS);
     let notes_tokens = room.min(cfg.chunk_tokens / 4).clamp(MIN_NOTES_TOKENS, MAX_NEW_NOTES_TOKENS);
     let text: String = middle.iter().map(render).collect();
@@ -317,6 +351,7 @@ fn compact_once(
     }
     let mut notes = appended(&earlier_notes, &new_notes);
     let mut passes = 1;
+    let merged_from = notes.len();
     let full = |notes: &str| rebuilt(head, notes, &verbatim, tail);
     if notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
         // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
@@ -326,6 +361,11 @@ fn compact_once(
         passes += 1;
     }
     let mut out = full(&notes);
+    // A merge that came back about as long as it went in says the model writes notes this long
+    // whatever it's asked: another pass would cost as much and end the same.
+    if passes > 1 && estimate_tokens(&out) > target && notes.len() >= merged_from.saturating_mul(9) / 10 {
+        return Err(CompactError::StillTooLarge { size: estimate_tokens(&out), target });
+    }
     if estimate_tokens(&out) > target {
         // A last pass: the notes alone, shortened to what's left after the kept messages.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS);
