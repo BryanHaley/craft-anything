@@ -1,0 +1,471 @@
+//! How far a rebuild compiles to the original's own instructions, function by function.
+//!
+//! Instruction matching (as decompilation projects use the term) asks for the same instructions
+//! in each function, the same opcodes, registers and order, while addresses may differ: where
+//! the linker put things isn't the code. So each instruction is compared as a token, its mnemonic
+//! and operands, with addresses masked: memory at a fixed address, immediates that are references,
+//! and calls or jumps that leave the function. A branch inside the function keeps the index of
+//! the instruction it reaches, so one instruction of a different length earlier doesn't make
+//! every later branch differ. A function's matched count is the longest common subsequence of
+//! the two token lists; its share is that over the longer list, so extra instructions in the
+//! rebuild count against it as much as missing ones. The program's share is weighted by
+//! instruction count over the original's functions in scope, a missing function counting 0.
+
+use crate::function_match;
+use craft_anything_disasm::{Control, DisasmError, Flow, Function, Image, Insn, Op, Program};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Functions with more instructions than this are compared on their common start and end only.
+pub const MAX_INSNS: usize = 50_000;
+/// The diff stops looking past this many differences in one function and counts the rest as
+/// different (the Myers search is O((n+m)·d)).
+pub const MAX_EDITS: usize = 4_000;
+/// Lines shown on each side of a function's first difference.
+pub const CONTEXT: usize = 6;
+
+/// How a pair was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairedBy {
+    /// The caller said which function is which (the rebuild's map.json).
+    Given,
+    ExactName,
+    /// `function_match` paired them on bytes or structure.
+    Matcher,
+}
+
+/// One side's function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Side {
+    #[serde(with = "craft_anything_formats::hex_addr")]
+    pub entry: u64,
+    pub name: String,
+    pub insns: usize,
+}
+
+/// Where two functions first differ: a few tokens from each, from the same index on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Difference {
+    /// The index of the first instruction that differs (both sides agree up to it).
+    pub index: usize,
+    pub original: Vec<String>,
+    pub rebuild: Vec<String>,
+}
+
+/// One of the original's functions, scored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FunctionScore {
+    pub original: Side,
+    /// `None` when nothing in the rebuild is this function.
+    pub rebuild: Option<Side>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_by: Option<PairedBy>,
+    /// Instructions in both, in the same order.
+    pub matched: usize,
+    /// The longer side's count: what `matched` is out of.
+    pub out_of: usize,
+    pub percent: f64,
+    /// Too long or too different to diff exactly: `matched` is a lower bound.
+    pub approximate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_difference: Option<Difference>,
+}
+
+/// A pair asked for by the caller: the original's function by address (`0x401000`,
+/// `FUN_00401000`, `401000`) or name, and the rebuild's by name (or address).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub original: String,
+    pub rebuild: String,
+}
+
+/// The whole comparison.
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct Score {
+    /// Every function in scope, worst first.
+    pub functions: Vec<FunctionScore>,
+    pub matched: u64,
+    pub out_of: u64,
+    pub percent: f64,
+    /// Functions in scope that match exactly.
+    pub exact: usize,
+    /// Asked-for pairs that name a function neither program has, with why.
+    pub unresolved: Vec<String>,
+    /// The two programs are for different processors, so nothing could match.
+    pub different_processors: bool,
+}
+
+/// Find a function by address (`0x…`, `FUN_…`, `sub_…`, bare hex) or name.
+pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
+    let w = what.trim();
+    if let Some(f) = prog.function_by_name(w) {
+        return Some(f);
+    }
+    let hex = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).or_else(|| w.strip_prefix("FUN_")).or_else(|| w.strip_prefix("sub_")).unwrap_or(w);
+    let addr = u64::from_str_radix(hex, 16).ok()?;
+    prog.functions.get(&addr).or_else(|| prog.function_containing(addr).filter(|f| f.entry == addr))
+}
+
+fn flow_target(f: &Flow) -> Option<u64> {
+    match f {
+        Flow::Jump { target } | Flow::Cond { target } | Flow::Call { target } => Some(*target),
+        _ => None,
+    }
+}
+
+/// Mask every hex number of three or more digits in operand text (for processors whose
+/// operands aren't decoded into ops).
+fn mask_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("0x") {
+        let (head, tail) = rest.split_at(i);
+        out.push_str(head);
+        let digits = tail.get(2..).unwrap_or("").chars().take_while(char::is_ascii_hexdigit).count();
+        if digits >= 3 {
+            out.push_str("addr");
+        } else {
+            out.push_str(tail.get(..2 + digits).unwrap_or(tail));
+        }
+        rest = tail.get(2 + digits..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One instruction as compared: mnemonic and operands, addresses masked.
+fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>) -> String {
+    let target = flow_target(&insn.flow);
+    let place = |a: u64| -> String {
+        if f.contains(a)
+            && let Some(i) = index_of.get(&a)
+        {
+            format!("@{i}")
+        } else {
+            "far".into()
+        }
+    };
+    if insn.ops.is_empty() {
+        let ops = match target {
+            Some(t) => place(t),
+            None => mask_text(&insn.operands),
+        };
+        return if ops.is_empty() { insn.mnemonic.to_ascii_lowercase() } else { format!("{} {ops}", insn.mnemonic.to_ascii_lowercase()) };
+    }
+    let ops: Vec<String> = insn
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Reg(r) => r.to_ascii_lowercase(),
+            Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| insn.refs.contains(&a) || target == Some(a)) => {
+                u64::try_from(*v).map(place).unwrap_or_else(|_| "addr".into())
+            }
+            Op::Imm(v) => format!("{v:#x}"),
+            Op::Addr(a) => place(*a),
+            Op::Mem(m) => {
+                let seg = m.seg.as_deref().map(|s| format!("{s}:")).unwrap_or_default();
+                if m.addr.is_some() {
+                    format!("{seg}[addr]/{}", m.size)
+                } else {
+                    let base = m.base.as_deref().unwrap_or("");
+                    let index = m.index.as_deref().map(|i| format!("+{i}*{}", m.scale)).unwrap_or_default();
+                    let step = if m.step != 0 { format!("{:+}", m.step) } else { String::new() };
+                    format!("{seg}[{base}{index}{:+#x}]/{}{step}", m.disp, m.size)
+                }
+            }
+        })
+        .collect();
+    format!("{} {}", insn.mnemonic.to_ascii_lowercase(), ops.join(","))
+}
+
+/// A function's instructions as tokens, in address order.
+pub fn tokens(img: &Image, prog: &Program, f: &Function) -> Vec<String> {
+    let mut insns = prog.instructions(img, f, true);
+    insns.sort_by_key(|i| i.addr);
+    insns.dedup_by_key(|i| i.addr);
+    insns.truncate(MAX_INSNS);
+    let index_of: HashMap<u64, usize> = insns.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
+    insns.iter().map(|i| token(i, f, &index_of)).collect()
+}
+
+/// The longest common subsequence's length, and whether it's exact (false: too many edits, and
+/// the count is the common start and end only).
+pub fn common_length(a: &[String], b: &[String]) -> (usize, bool) {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (a.get(pre..).unwrap_or(&[]), b.get(pre..).unwrap_or(&[]));
+    let suf = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (a.get(..a.len() - suf).unwrap_or(&[]), b.get(..b.len() - suf).unwrap_or(&[]));
+    let fixed = pre + suf;
+    if a.is_empty() || b.is_empty() {
+        return (fixed, true);
+    }
+    // Myers: the fewest insertions and deletions d; the common part is (n + m - d) / 2.
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = (n + m).min(MAX_EDITS as isize);
+    let off = max + 1;
+    let mut v = vec![0isize; (2 * max + 3) as usize];
+    for d in 0..=max {
+        let mut k = -d;
+        while k <= d {
+            let at = |k: isize| (k + off) as usize;
+            let mut x = if k == -d || (k != d && v.get(at(k - 1)).copied().unwrap_or(0) < v.get(at(k + 1)).copied().unwrap_or(0)) {
+                v.get(at(k + 1)).copied().unwrap_or(0)
+            } else {
+                v.get(at(k - 1)).copied().unwrap_or(0) + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a.get(x as usize) == b.get(y as usize) {
+                x += 1;
+                y += 1;
+            }
+            if let Some(slot) = v.get_mut(at(k)) {
+                *slot = x;
+            }
+            if x >= n && y >= m {
+                return (fixed + ((n + m - d) / 2) as usize, true);
+            }
+            k += 2;
+        }
+    }
+    (fixed, false)
+}
+
+fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
+    let index = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if index == a.len() && index == b.len() {
+        return None;
+    }
+    let from = index.saturating_sub(1);
+    let take = |s: &[String]| s.iter().skip(from).take(CONTEXT).cloned().collect();
+    Some(Difference { index, original: take(a), rebuild: take(b) })
+}
+
+fn side(f: &Function, insns: usize) -> Side {
+    Side { entry: f.entry, name: f.name.clone(), insns }
+}
+
+/// Score one pair.
+pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy) -> FunctionScore {
+    let a = tokens(original.0, original.1, original.2);
+    let b = tokens(rebuild.0, rebuild.1, rebuild.2);
+    let (matched, exact) = common_length(&a, &b);
+    let out_of = a.len().max(b.len());
+    FunctionScore {
+        original: side(original.2, a.len()),
+        rebuild: Some(side(rebuild.2, b.len())),
+        paired_by: Some(by),
+        matched,
+        out_of,
+        percent: percent(matched as u64, out_of as u64),
+        approximate: !exact || a.len() >= MAX_INSNS || b.len() >= MAX_INSNS,
+        first_difference: first_difference(&a, &b),
+    }
+}
+
+fn percent(matched: u64, out_of: u64) -> f64 {
+    if out_of == 0 { 100.0 } else { (matched as f64 * 1000.0 / out_of as f64).floor() / 10.0 }
+}
+
+/// Compare a rebuild with the original. With `wanted` pairs, the scope is the original's
+/// functions they name; without, it's every function of the original that isn't an import
+/// thunk, paired by exact name, then by `function_match`.
+pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program), wanted: &[Wanted], ctl: &dyn Control) -> Result<Score, DisasmError> {
+    let mut out = Score { different_processors: original.1.mode != rebuild.1.mode, ..Score::default() };
+    let mut pairs: Vec<(u64, Option<(u64, PairedBy)>)> = Vec::new();
+    if wanted.is_empty() {
+        let m = function_match::match_programs(original, rebuild, ctl)?;
+        let by_left: BTreeMap<u64, (u64, PairedBy)> = m
+            .pairs
+            .iter()
+            .map(|p| (p.left.entry, (p.right.entry, if p.method == function_match::MatchMethod::ExactName { PairedBy::ExactName } else { PairedBy::Matcher })))
+            .collect();
+        for f in original.1.functions.values().filter(|f| f.thunk_of.is_none()) {
+            pairs.push((f.entry, by_left.get(&f.entry).copied()));
+        }
+    } else {
+        let mut seen = BTreeSet::new();
+        for w in wanted {
+            let Some(o) = resolve(original.1, &w.original) else {
+                out.unresolved.push(format!("{:?} isn't a function the original has", w.original));
+                continue;
+            };
+            if !seen.insert(o.entry) {
+                continue;
+            }
+            match resolve(rebuild.1, &w.rebuild) {
+                Some(r) => pairs.push((o.entry, Some((r.entry, PairedBy::Given)))),
+                None => {
+                    out.unresolved.push(format!("{:?} isn't a function the rebuild has (is it stripped, or inlined?)", w.rebuild));
+                    pairs.push((o.entry, None));
+                }
+            }
+        }
+    }
+    let total = pairs.len().max(1) as f32;
+    for (i, (o, r)) in pairs.into_iter().enumerate() {
+        if ctl.cancelled() {
+            return Err(DisasmError::Cancelled);
+        }
+        if i % 256 == 0 {
+            ctl.progress(i as f32 / total, "comparing instructions");
+        }
+        let Some(of) = original.1.functions.get(&o) else { continue };
+        let row = match r.and_then(|(r, by)| rebuild.1.functions.get(&r).map(|rf| (rf, by))) {
+            Some((rf, by)) if !out.different_processors => score_pair((original.0, original.1, of), (rebuild.0, rebuild.1, rf), by),
+            paired => {
+                let n = tokens(original.0, original.1, of).len();
+                FunctionScore {
+                    original: side(of, n),
+                    rebuild: paired.map(|(rf, _)| side(rf, 0)),
+                    paired_by: paired.map(|(_, by)| by),
+                    matched: 0,
+                    out_of: n,
+                    percent: percent(0, n as u64),
+                    approximate: false,
+                    first_difference: None,
+                }
+            }
+        };
+        out.matched += row.matched as u64;
+        out.out_of += row.out_of as u64;
+        out.exact += usize::from(row.matched == row.out_of);
+        out.functions.push(row);
+    }
+    out.percent = percent(out.matched, out.out_of);
+    // Worst first; among equals, the biggest (most to gain) first.
+    out.functions.sort_by(|a, b| a.percent.total_cmp(&b.percent).then(b.out_of.cmp(&a.out_of)).then(a.original.entry.cmp(&b.original.entry)));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_disasm::{Limits, NoControl};
+    use craft_anything_testkit as tk;
+    use std::sync::Arc;
+
+    fn analyze(funcs: &[(&str, Vec<u8>)]) -> (Image, Program) {
+        let bytes: Arc<[u8]> = tk::program_facts::elf_with_functions(funcs).into();
+        let img = Image::parse(bytes).expect("image");
+        let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("program");
+        (img, prog)
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    // push rbp; mov rbp,rsp; mov eax,1; add eax,2; pop rbp; ret
+    fn add_one_two() -> Vec<u8> {
+        vec![0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x83, 0xc0, 0x02, 0x5d, 0xc3]
+    }
+
+    #[test]
+    fn the_common_part_counts_insertions_and_deletions() {
+        assert_eq!(common_length(&s(&["a", "b", "c"]), &s(&["a", "b", "c"])), (3, true));
+        assert_eq!(common_length(&s(&["a", "b", "c", "d"]), &s(&["a", "x", "c", "d"])), (3, true));
+        assert_eq!(common_length(&s(&["a", "b", "c"]), &s(&["a", "c"])), (2, true));
+        assert_eq!(common_length(&s(&["a", "b"]), &s(&["c", "d"])), (0, true));
+        assert_eq!(common_length(&s(&[]), &s(&["a"])), (0, true));
+        assert_eq!(common_length(&s(&["x", "a", "b", "c"]), &s(&["a", "b", "c", "y"])), (3, true));
+    }
+
+    #[test]
+    fn identical_code_at_other_addresses_matches_fully() {
+        // The same call to its neighbour, with the functions moved: the call's offset differs.
+        let call = |pad: usize| -> Vec<(&'static str, Vec<u8>)> {
+            let mut c = vec![0x55, 0x48, 0x89, 0xe5, 0xe8];
+            c.extend_from_slice(&(16i32 + pad as i32 - 9).to_le_bytes());
+            c.extend_from_slice(&[0x5d, 0xc3]);
+            let mut callee = vec![0x90; pad];
+            callee.extend_from_slice(&add_one_two());
+            vec![("caller", c), ("callee", callee)]
+        };
+        let (oi, op) = analyze(&call(0));
+        let (ri, rp) = analyze(&call(32));
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "caller".into(), rebuild: "caller".into() }], &NoControl).expect("score");
+        assert_eq!(score.functions.len(), 1);
+        let f = &score.functions[0];
+        assert_eq!((f.matched, f.out_of), (f.original.insns, f.original.insns), "{f:?}");
+        assert_eq!(score.percent, 100.0);
+        assert_eq!(score.exact, 1);
+        assert!(f.first_difference.is_none());
+    }
+
+    #[test]
+    fn a_different_register_or_constant_is_a_difference() {
+        let mut other = add_one_two();
+        other[11] = 0x03; // add eax,3
+        let (oi, op) = analyze(&[("f", add_one_two())]);
+        let (ri, rp) = analyze(&[("f", other)]);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[], &NoControl).expect("score");
+        let f = score.functions.iter().find(|f| f.original.name == "f").expect("f");
+        assert_eq!(f.paired_by, Some(PairedBy::ExactName));
+        assert_eq!((f.matched, f.out_of), (5, 6));
+        assert_eq!(f.percent, 83.3);
+        let d = f.first_difference.as_ref().expect("difference");
+        assert_eq!(d.index, 3);
+        assert_ne!(d.original.get(1), d.rebuild.get(1));
+    }
+
+    #[test]
+    fn an_extra_instruction_counts_against_the_rebuild() {
+        let mut longer = add_one_two();
+        longer.insert(12, 0x90); // nop before pop rbp
+        let (oi, op) = analyze(&[("f", add_one_two())]);
+        let (ri, rp) = analyze(&[("f", longer)]);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "f".into(), rebuild: "f".into() }], &NoControl).expect("score");
+        let f = &score.functions[0];
+        assert_eq!((f.matched, f.out_of), (6, 7));
+    }
+
+    #[test]
+    fn a_branch_inside_the_function_is_compared_by_where_it_lands() {
+        // test edi,edi; je +N; mov eax,1; ret; (target:) xor eax,eax; ret
+        // The rebuild uses a long je (6 bytes): same instructions, other offsets.
+        let short = vec![0x85, 0xff, 0x74, 0x06, 0xb8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3];
+        let long = vec![0x85, 0xff, 0x0f, 0x84, 0x06, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3];
+        let (oi, op) = analyze(&[("f", short)]);
+        let (ri, rp) = analyze(&[("f", long)]);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "f".into(), rebuild: "f".into() }], &NoControl).expect("score");
+        let f = &score.functions[0];
+        assert_eq!(f.matched, f.out_of, "{:?}", f.first_difference);
+        assert_eq!(f.out_of, 6);
+    }
+
+    #[test]
+    fn a_missing_function_counts_zero_and_unknown_names_are_reported() {
+        let (oi, op) = analyze(&[("f", add_one_two()), ("g", add_one_two())]);
+        let (ri, rp) = analyze(&[("f", add_one_two())]);
+        let wanted = [
+            Wanted { original: "f".into(), rebuild: "f".into() },
+            Wanted { original: "g".into(), rebuild: "g".into() },
+            Wanted { original: "0xdead0".into(), rebuild: "f".into() },
+        ];
+        let score = score_programs((&oi, &op), (&ri, &rp), &wanted, &NoControl).expect("score");
+        assert_eq!(score.functions.len(), 2);
+        assert_eq!(score.functions[0].original.name, "g");
+        assert_eq!(score.functions[0].matched, 0);
+        assert_eq!((score.matched, score.out_of), (6, 12));
+        assert_eq!(score.percent, 50.0);
+        assert_eq!(score.unresolved.len(), 2, "{:?}", score.unresolved);
+    }
+
+    #[test]
+    fn functions_are_found_by_address_too() {
+        let (_, op) = analyze(&[("f", add_one_two())]);
+        let entry = op.function_by_name("f").expect("f").entry;
+        for w in [format!("{entry:#x}"), format!("FUN_{entry:08x}"), format!("{entry:x}")] {
+            assert_eq!(resolve(&op, &w).map(|f| f.entry), Some(entry), "{w}");
+        }
+        assert!(resolve(&op, "nothing").is_none());
+    }
+
+    #[test]
+    fn text_operands_lose_only_their_addresses() {
+        assert_eq!(mask_text("d0,0x40812c(a5)"), "d0,addr(a5)");
+        assert_eq!(mask_text("#0x10,d1"), "#0x10,d1");
+        assert_eq!(mask_text("0x"), "0x");
+    }
+}

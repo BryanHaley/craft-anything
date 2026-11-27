@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod function_match;
+pub mod insn_match;
 pub mod java_decompile;
 pub mod js_app;
 pub mod js_compare;

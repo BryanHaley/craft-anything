@@ -89,6 +89,17 @@ pub fn specs() -> Vec<ToolSpec> {
             app_builds_line_up,
         ),
         spec(
+            INSTRUCTIONS_COMPARE_TOOL,
+            "How many instructions a rebuild matches",
+            "Score how far a rebuild compiles to the original's own instructions (instruction matching), with the built-in engine. Each function's instructions are compared as mnemonic and operands with addresses masked (fixed memory addresses, references, calls and jumps out of the function); a branch inside the function is compared by the instruction it lands on. A function's share is the longest common run of instructions over the longer side, so extra instructions count against it; the total is weighted by instruction count, a missing function counting 0. pairs names which function is which (original by address such as 0x401000 or FUN_00401000, or name; rebuild by name), as in app/accuracy/map.json; without pairs every function of the original is in scope, paired by name and then by app_builds_line_up's matcher. Rows are worst first and paged (offset/limit); function shows one function's instructions side by side. Nothing is executed.",
+            "See what share of the original's instructions a rebuild reproduces exactly, and where each function first differs.",
+            Toolset::Native,
+            e,
+            Requires::Nothing,
+            schema_of::<InstructionsParams>,
+            native_instructions_compare,
+        ),
+        spec(
             "native_source_folder_write",
             "Write pseudo-C to a folder",
             "Write each function of the active target as pseudo-C to its own file in a folder, across as many runs as it takes: running again with the same folder skips what's done and continues, and a state file records the target's SHA-256 (another target is refused) and each finished function. Each call stops at max_functions or max_seconds and says how far it got. Files are written atomically. Uses the built-in decompiler, as native_functions_decompile does. Refuses a folder with other files in it.",
@@ -210,6 +221,163 @@ pub struct MatchParams {
     /// complete (default) returns the page; summary keeps every row for core_evidence_browse.
     #[serde(default)]
     pub detail: Detail,
+}
+
+/// The id of the instruction-matching score, which matching mode's check and brief name.
+pub const INSTRUCTIONS_COMPARE_TOOL: &str = "native_instructions_compare";
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionsParams {
+    /// Absolute path of the original program.
+    pub original: String,
+    /// Absolute path of the rebuild (built with symbols, so its functions have names).
+    pub rebuild: String,
+    /// Which function is which; empty puts every function of the original in scope.
+    #[serde(default)]
+    pub pairs: Vec<InstructionPair>,
+    /// One function of the original (address or name): show its instructions side by side.
+    #[serde(default)]
+    pub function: Option<String>,
+    /// Refuse files bigger than this (up to 2 GiB, default 512 MiB).
+    #[serde(default = "d_match_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default)]
+    pub offset: usize,
+    /// Rows per page (1..=5000, default 200).
+    #[serde(default = "d_limit")]
+    pub limit: usize,
+    /// complete (default) returns the page; summary keeps every row for core_evidence_browse.
+    #[serde(default)]
+    pub detail: Detail,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionPair {
+    /// The original's function: an address (0x401000, FUN_00401000) or a name.
+    pub original: String,
+    /// The rebuild's function: a name (or an address).
+    pub rebuild: String,
+}
+
+/// Lines of a side-by-side view.
+const SIDE_BY_SIDE_LINES: usize = 2_000;
+
+fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    use craft_anything_analysis::insn_match::{self, Wanted};
+    let p: InstructionsParams = parse_params(params)?;
+    if p.max_file_bytes > MAX_PROGRAM {
+        return Err(ToolError::invalid(format!("max_file_bytes can be at most {MAX_PROGRAM}")));
+    }
+    let (orig, oimg, oprog) = analyse_side(ctx, &p.original, p.max_file_bytes, "original")?;
+    ctx.cancel.check()?;
+    let (reb, rimg, rprog) = analyse_side(ctx, &p.rebuild, p.max_file_bytes, "rebuilt")?;
+    ctx.cancel.check()?;
+    let wanted: Vec<Wanted> = p.pairs.iter().map(|w| Wanted { original: w.original.clone(), rebuild: w.rebuild.clone() }).collect();
+    let score = insn_match::score_programs((&oimg, &oprog), (&rimg, &rprog), &wanted, &CtxControl::of(ctx)).map_err(disasm_err)?;
+
+    let mut result = json!({
+        "original": {"path": orig.path, "sha256": orig.subject.sha256, "processor": oprog.mode.name(), "functions": oprog.functions.len()},
+        "rebuild": {"path": reb.path, "sha256": reb.subject.sha256, "processor": rprog.mode.name(), "functions": rprog.functions.len()},
+        "percent": score.percent,
+        "matched": score.matched,
+        "out_of": score.out_of,
+        "functions_in_scope": score.functions.len(),
+        "functions_exact": score.exact,
+        "unresolved": score.unresolved,
+    });
+    // One function side by side.
+    if let Some(name) = &p.function {
+        let Some(of) = insn_match::resolve(&oprog, name) else {
+            return Err(ToolError::invalid(format!("{name:?} isn't a function of the original")));
+        };
+        let rf = score.functions.iter().find(|f| f.original.entry == of.entry).and_then(|r| r.rebuild.as_ref()).and_then(|r| rprog.functions.get(&r.entry));
+        let a = insn_match::tokens(&oimg, &oprog, of);
+        let b = rf.map(|rf| insn_match::tokens(&rimg, &rprog, rf)).unwrap_or_default();
+        let lines: Vec<Value> = (0..a.len().max(b.len()))
+            .take(SIDE_BY_SIDE_LINES)
+            .map(|i| {
+                let (x, y) = (a.get(i), b.get(i));
+                json!({"index": i, "original": x, "rebuild": y, "same": x.is_some() && x == y})
+            })
+            .collect();
+        if let Value::Object(m) = &mut result {
+            m.insert(
+                "side_by_side".into(),
+                json!({"function": of.name, "rebuild_function": rf.map(|f| f.name.clone()), "lines": lines, "cut": a.len().max(b.len()) > SIDE_BY_SIDE_LINES}),
+            );
+        }
+    }
+    let (offset, limit) = if p.detail == Detail::Summary { (0, usize::MAX) } else { (p.offset, p.limit.clamp(1, super::native_common::MAX_LIMIT)) };
+    let total = score.functions.len();
+    let rows: Vec<Value> = score.functions.iter().skip(offset).take(limit).map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+    let more = offset.saturating_add(rows.len()) < total;
+    let examined = rows.len();
+    if let Value::Object(m) = &mut result {
+        m.insert("functions".into(), Value::Array(rows));
+    }
+    let missing = score.functions.iter().filter(|f| f.rebuild.is_none()).count();
+    let summary = format!(
+        "The rebuild matches {}% of the original's instructions ({} of {}): {} of {} function(s) exactly{}{}.",
+        score.percent,
+        score.matched,
+        score.out_of,
+        score.exact,
+        total,
+        if missing > 0 { format!(", {missing} with nothing in the rebuild") } else { String::new() },
+        if score.unresolved.is_empty() { String::new() } else { format!(", {} pair(s) not found", score.unresolved.len()) },
+    );
+    let mut lims = vec![
+        Limitation::new(
+            "calls_masked",
+            "Calls and jumps out of a function are masked like any address, so a call to the wrong function isn't seen as a difference yet; neither is data the code reads.",
+        ),
+        Limitation::new(
+            "found_functions_only",
+            "Only code the built-in engine found as each function's blocks is compared; code it didn't reach (a jump table it couldn't follow) isn't counted on either side.",
+        ),
+    ];
+    if wanted.is_empty() {
+        lims.push(Limitation::new(
+            "whole_program_scope",
+            "Without pairs, every function of the original is in scope, runtime and library code included, and pairs come from names and app_builds_line_up's matcher, which can be wrong.",
+        ));
+    }
+    if score.different_processors {
+        lims.push(Limitation::new(
+            "different_processors",
+            format!("The programs are for different processors ({} and {}), so nothing can match.", oprog.mode.name(), rprog.mode.name()),
+        ));
+    }
+    if score.functions.iter().any(|f| f.approximate) {
+        lims.push(Limitation::new(
+            "approximate_rows",
+            "Some functions were too long or too different to compare exactly; their matched count is a lower bound (approximate: true).",
+        ));
+    }
+    let capped = oprog.discovery_capped() || rprog.discovery_capped();
+    if capped {
+        lims.push(Limitation::new("discovery_capped", "Function discovery hit a limit on at least one side, so some functions weren't considered."));
+    }
+    let coverage = Coverage {
+        status: if more || capped { CoverageStatus::Partial } else { CoverageStatus::Complete },
+        examined: Some(examined as u64),
+        total: Some(total as u64),
+        next_offset: more.then(|| offset.saturating_add(limit) as u64),
+    };
+    let e = builder(ctx, INSTRUCTIONS_COMPARE_TOOL, reb.subject.clone(), params_json(&p))
+        .result(result)
+        .summary(summary)
+        .confidence(Confidence::Derived)
+        .authority(Authority::OriginalFiles)
+        .target_content(true)
+        .limitations(lims)
+        .coverage(coverage)
+        .location(Location::new("path", orig.path.display().to_string()).with_label("original"))
+        .location(Location::new("path", reb.path.display().to_string()).with_label("rebuild"))
+        .build()?;
+    detailed(ctx, e, p.detail, json!({"percent": score.percent, "matched": score.matched, "out_of": score.out_of}))
 }
 
 fn d_max_functions() -> usize {
@@ -1152,6 +1320,7 @@ mod tests {
             ("native_publisher_show", json!({"path": p})),
             ("formats_ai_weights_show", json!({"path": p})),
             ("app_builds_line_up", json!({"left": p, "right": p})),
+            (INSTRUCTIONS_COMPARE_TOOL, json!({"original": p, "rebuild": p})),
         ] {
             assert!(crate::clean_room::is_refusal(&call_err(&e, id, params)), "{id}");
         }
@@ -1434,6 +1603,41 @@ mod tests {
         let v = call(&e, "app_builds_line_up", json!({"left": lp, "right": rp, "detail": "summary"}));
         assert!(v["result"]["saved_evidence"]["evidence_id"].is_string());
         assert_eq!(v["result"]["counts"]["ambiguous_groups"], 1);
+    }
+
+    #[test]
+    fn instructions_are_scored_per_function_worst_first() {
+        // `edited` differs in one constant; `kept` moved but is the same; `gone` isn't rebuilt.
+        let left = pf::elf_with_functions(&[("kept", pf::plain_body(1)), ("edited", pf::plain_body(2)), ("gone", pf::plain_body(3))]);
+        let right = pf::elf_with_functions(&[("pad", pf::plain_body(9)), ("kept_rs", pf::plain_body(1)), ("edited", pf::plain_body(200))]);
+        let (lp, rp) = (temp_file("orig.elf", &left), temp_file("rebuild.elf", &right));
+        let e = engine();
+        let pairs = json!([
+            {"original": "kept", "rebuild": "kept_rs"},
+            {"original": "edited", "rebuild": "edited"},
+            {"original": "gone", "rebuild": "gone"},
+        ]);
+        let v = call(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "pairs": pairs, "function": "edited"}));
+        let r = &v["result"];
+        let rows = r["functions"].as_array().unwrap();
+        let names: Vec<&str> = rows.iter().map(|x| x["original"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["gone", "edited", "kept"], "{v}");
+        assert_eq!(rows[0]["matched"], 0);
+        assert!(rows[0]["rebuild"].is_null());
+        assert_eq!(rows[2]["matched"], rows[2]["out_of"]);
+        assert_eq!(rows[2]["paired_by"], "given");
+        assert!(rows[1]["matched"].as_u64().unwrap() + 1 == rows[1]["out_of"].as_u64().unwrap(), "{}", rows[1]);
+        assert!(rows[1]["first_difference"]["index"].is_u64());
+        assert_eq!(r["functions_exact"], 1);
+        assert_eq!(r["unresolved"].as_array().unwrap().len(), 1);
+        let side = r["side_by_side"]["lines"].as_array().unwrap();
+        assert!(side.iter().any(|l| l["same"] == false) && side.iter().any(|l| l["same"] == true));
+        assert!(v["summary"].as_str().unwrap().contains("1 with nothing in the rebuild"), "{}", v["summary"]);
+
+        // A page at a time, and a function the original doesn't have.
+        let v = call(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "pairs": pairs, "limit": 1}));
+        assert_eq!(v["coverage"]["next_offset"], 1);
+        assert!(call_err(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "function": "nope"})).to_string().contains("nope"));
     }
 
     #[test]
