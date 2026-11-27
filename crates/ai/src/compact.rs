@@ -58,6 +58,9 @@ pub const MERGE_AFTER: usize = 4;
 pub const MAX_NOTES_CHARS: usize = 64_000;
 /// The most a merged set of notes may take.
 pub const MERGED_NOTES_TOKENS: u64 = 5_000;
+/// What the notes say when sections of them were moved out (after a merge that couldn't shorten
+/// them): later compactions move sections out at once rather than merge again.
+const MOVED_OUT: &str = "older section(s) of these notes were moved out of the conversation";
 /// The line that starts each compaction's notes after the first.
 const LATER_NOTES: &str = "### Later notes (newer than everything above them: where they disagree, these are right)";
 /// Every message that replaced earlier ones starts with this (and older summaries did too).
@@ -365,15 +368,27 @@ fn compact_once(
         }
     }
     let full = |notes: &str| rebuilt(head, notes, &verbatim, &tail);
+    let mut replaced = middle.to_vec();
     if due || estimate_tokens(&full(&notes)) > target {
-        // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
-        let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
-        progress(Progress { pass: 2, index: 1, count: 1 });
-        notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
-        passes += 1;
+        // Notes that say sections were moved out had a merge that couldn't shorten them: this
+        // model doesn't, so the oldest sections move out at once. The System 6 builder paid 2.75
+        // minutes a compaction for merges that came back longer, every half hour.
+        let fits = |n: &str| n.len() <= MAX_NOTES_CHARS && estimate_tokens(&full(n)) <= target;
+        match earlier_notes.contains(MOVED_OUT).then(|| without_oldest_sections(&unmerged, fits)).flatten() {
+            Some((trimmed, moved)) => {
+                notes = trimmed;
+                replaced.push(Msg::user_text(format!("Sections of the working notes moved out of the conversation to make room:\n\n{moved}")));
+            }
+            None => {
+                // Merged into one set once they've grown past the cap (or don't fit).
+                let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
+                progress(Progress { pass: 2, index: 1, count: 1 });
+                notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
+                passes += 1;
+            }
+        }
     }
     let mut out = full(&notes);
-    let mut replaced = middle.to_vec();
     // A merge that came back about as long as it went in says the model writes notes this long
     // whatever it's asked (the System 6 builder's came back longer, 15,000-19,000 tokens): another
     // pass would cost as much and end the same. The notes stay as they were, and their oldest
@@ -412,9 +427,7 @@ fn without_oldest_sections(notes: &str, fits: impl Fn(&str) -> bool) -> Option<(
     let later: Vec<&str> = parts.collect();
     for drop in 1..later.len() {
         let (moved, kept) = later.split_at(drop);
-        let note = format!(
-            "({drop} older section(s) of these notes were moved out of the conversation to make room; where kept, the conversation's archive has them: search it with rebuild_conversation_search.)"
-        );
+        let note = format!("({drop} {MOVED_OUT} to make room; where kept, the conversation's archive has them: search it with rebuild_conversation_search.)");
         let candidate = format!("{first}{separator}{note}\n{}", kept.join(separator.as_str()));
         if fits(&candidate) {
             return Some((candidate, moved.iter().map(|s| format!("{LATER_NOTES}\n{s}")).collect::<Vec<_>>().join("\n\n")));
