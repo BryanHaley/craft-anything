@@ -265,8 +265,9 @@ fn notes_still_too_long_after_two_passes_are_refused() {
     .unwrap_err();
     assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
     // The System 6 builder's two shortenings each came back 17,000 tokens, no shorter: one that
-    // didn't shorten isn't asked for again (one each for keeping one message and none).
-    assert_eq!(shortenings, 2);
+    // didn't shorten isn't asked for again: one an attempt (as it is, with long texts cut, and
+    // keeping none), and keeping one message isn't tried twice.
+    assert_eq!(shortenings, 3);
 }
 
 /// The System 6 builder's new notes came to 4,479 tokens for a budget of 3,000, just too long to
@@ -828,6 +829,21 @@ fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
     });
     let kept = kept.expect("the newest result stays in the conversation");
     assert!(kept.starts_with(&"r".repeat(SHORT_RESULT_CHARS)) && kept.contains("cut from 60000 characters") && kept.contains("for the rest"), "{kept:.80}");
-    // Results under the cut are left as they were.
-    assert_eq!(shorten_results(&build(2), SHORT_RESULT_CHARS), build(2));
+    // Results and call texts under the cut are left as they were.
+    assert_eq!(shorten_results(&build(2), 5_000), build(2));
+    // A file written whole in the kept messages (the System 6 builder rewrote its 330 KB facts
+    // file) is cut too: what was written is on disk.
+    let write = Msg {
+        role: Speaker::Assistant,
+        blocks: vec![Block::ToolUse {
+            id: "w".into(),
+            name: "build_file_write".into(),
+            input: json!({"path": "scratch/FACTS.md", "content": "f".repeat(60_000)}),
+        }],
+    };
+    let cut = shorten_results(&[write], SHORT_RESULT_CHARS);
+    let Block::ToolUse { input, .. } = &cut[0].blocks[0] else { panic!("{cut:?}") };
+    assert_eq!(input["path"], "scratch/FACTS.md");
+    let content = input["content"].as_str().unwrap();
+    assert!(content.starts_with(&"f".repeat(SHORT_RESULT_CHARS)) && content.contains("cut from 60000 characters") && content.len() < 2_200, "{content:.80}");
 }

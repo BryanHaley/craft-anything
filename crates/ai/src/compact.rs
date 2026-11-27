@@ -235,10 +235,13 @@ pub fn compact_with(
         return first;
     }
     let mut last = first;
+    let mut tried: Vec<usize> = Vec::new();
     for keep in [cfg.keep, 1, 0] {
-        if keep > cfg.keep || (keep == cfg.keep && (shortened == history || cut_first)) {
+        // Each once: with compact_keep = 1 the list names 1 twice.
+        if keep > cfg.keep || tried.contains(&keep) || (keep == cfg.keep && (shortened == history || cut_first)) {
             continue;
         }
+        tried.push(keep);
         last = compact_once(&shortened, Compaction { keep, ..cfg }, limit, recall, ask, progress);
         if !too_large(&last) {
             return last.map(|done| Compacted { before: estimate_tokens(history), ..done });
@@ -258,14 +261,21 @@ pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
         .map(|m| {
             let mut m = m.clone();
             for b in &mut m.blocks {
-                if let Block::ToolResult { content, .. } = b {
-                    let total = content.chars().count();
-                    if total > max {
-                        let kept: String = content.chars().take(max).collect();
-                        *content = format!(
-                            "{kept}\n… (cut from {total} characters when the conversation was compacted: run the tool again, or read the file, for the rest)"
-                        );
+                match b {
+                    Block::ToolResult { content, .. } => {
+                        let total = content.chars().count();
+                        if total > max {
+                            let kept: String = content.chars().take(max).collect();
+                            *content = format!(
+                                "{kept}\n… (cut from {total} characters when the conversation was compacted: run the tool again, or read the file, for the rest)"
+                            );
+                        }
                     }
+                    // A call's long text (a file written whole): it's on disk. The System 6
+                    // builder's rewrite of its 330 KB facts file sat in the kept messages, and
+                    // the conversation fitted only once none were kept.
+                    Block::ToolUse { input, .. } => *input = cut_strings(input, max, 0),
+                    _ => {}
                 }
             }
             m
@@ -319,6 +329,20 @@ fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) ->
 fn room_for_new_notes(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) -> Option<bool> {
     let l = layout(history, cfg, limit, recall).ok()?;
     Some(l.kept.saturating_add(text_tokens(&l.earlier_notes)).saturating_add(MAX_NEW_NOTES_TOKENS) <= l.target)
+}
+
+/// `value` with every text longer than `max` characters cut to its start, saying how long it was.
+fn cut_strings(value: &serde_json::Value, max: usize, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) if s.chars().count() > max => {
+            let kept: String = s.chars().take(max).collect();
+            Value::String(format!("{kept}\n… (cut from {} characters when the conversation was compacted: what was written is on disk)", s.chars().count()))
+        }
+        Value::Array(items) if depth < MAX_INPUT_DEPTH => Value::Array(items.iter().map(|v| cut_strings(v, max, depth + 1)).collect()),
+        Value::Object(map) if depth < MAX_INPUT_DEPTH => Value::Object(map.iter().map(|(k, v)| (k.clone(), cut_strings(v, max, depth + 1))).collect()),
+        other => other.clone(),
+    }
 }
 
 /// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
