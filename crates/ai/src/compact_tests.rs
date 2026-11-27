@@ -227,6 +227,51 @@ fn notes_still_too_long_after_two_passes_are_refused() {
     assert_eq!(shortenings, 2);
 }
 
+/// The System 6 builder's new notes came to 4,479 tokens for a budget of 3,000, just too long to
+/// fit, and it merged (2.5 minutes, longer than before) and then started again with the results
+/// cut. When cutting the long results kept at the end makes them fit, that's done instead, in the
+/// same attempt, with no merge.
+#[test]
+fn new_notes_over_their_budget_fit_by_cutting_the_kept_results_not_by_merging() {
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let mut longer = build(40);
+    longer.push(call("big", "scratch/mathblock.txt"));
+    longer.push(result("big", 60_000));
+    let overshoot = format!("NEW NOTES {}", "y".repeat(4 * (MAX_NEW_NOTES_TOKENS as usize) * 3));
+    let run = |limit: u64, asked: &mut Vec<String>| {
+        compact_with(
+            &longer,
+            cfg,
+            limit,
+            None,
+            &mut |a| {
+                asked.push(a.prompt.to_string());
+                Ok(if a.prompt.contains("too long") { "MERGED".into() } else { overshoot.clone() })
+            },
+            &mut |_| {},
+        )
+    };
+    // A limit where the notes fit only once the result is cut, and room was thought to be there.
+    let limit = (20_000..400_000)
+        .step_by(250)
+        .find(|&l| {
+            let mut asked = Vec::new();
+            room_for_new_notes(&longer, cfg, l, None) == Some(true)
+                && run(l, &mut asked).is_ok_and(|o| o.history.iter().any(|m| m.text().contains("NEW NOTES")))
+        })
+        .expect("such a limit");
+    let mut asked = Vec::new();
+    let out = run(limit, &mut asked).unwrap();
+    assert_eq!(out.passes, 1, "no merge");
+    assert!(asked.iter().all(|p| !p.contains("too long")), "no merge was asked for");
+    assert_eq!(asked.len(), out.chunks, "each part asked once");
+    let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" => Some(content.clone()),
+        _ => None,
+    });
+    assert!(kept.unwrap().contains("cut from 60000 characters"));
+}
+
 /// The notes a shortening request was given, as a model that can't shorten them answers.
 fn same_notes(prompt: &str) -> String {
     prompt.split(NOTES_OPEN).nth(1).and_then(|s| s.split(NOTES_CLOSE).next()).unwrap_or_default().trim().to_string()

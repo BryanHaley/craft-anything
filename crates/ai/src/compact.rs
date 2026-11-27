@@ -353,8 +353,19 @@ fn compact_once(
     let mut passes = 1;
     let merged_from = notes.len();
     let unmerged = notes.clone();
-    let full = |notes: &str| rebuilt(head, notes, &verbatim, tail);
-    if notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS || estimate_tokens(&full(&notes)) > target {
+    let mut tail = tail.to_vec();
+    let due = notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS;
+    // New notes longer than asked (4,479 tokens for 3,000) can leave them just over: cutting the
+    // long results kept at the end costs nothing, where a merge cost the System 6 builder 2.5
+    // minutes and came back longer.
+    if !due && estimate_tokens(&rebuilt(head, &notes, &verbatim, &tail)) > target {
+        let cut_tail = shorten_results(&tail, SHORT_RESULT_CHARS);
+        if estimate_tokens(&rebuilt(head, &notes, &verbatim, &cut_tail)) <= target {
+            tail = cut_tail;
+        }
+    }
+    let full = |notes: &str| rebuilt(head, notes, &verbatim, &tail);
+    if due || estimate_tokens(&full(&notes)) > target {
         // Merged into one set once they've grown past the cap (or don't fit): the rare rewrite.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
         progress(Progress { pass: 2, index: 1, count: 1 });
