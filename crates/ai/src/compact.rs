@@ -256,10 +256,15 @@ pub const SHORT_RESULT_CHARS: usize = 2_000;
 /// `history` with every tool result longer than `max` characters cut to its start, saying how
 /// long it was and how to get the rest (the tool or file is still there).
 pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
+    // The newest answer's calls are the work in hand: cut, the System 6 builder took its probe's
+    // shortened text for a write that had gone wrong and wrote the file again from scratch.
+    let newest = history.iter().rposition(|m| m.role == Speaker::Assistant);
     history
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(i, m)| {
             let mut m = m.clone();
+            let keep_calls = Some(i) == newest;
             for b in &mut m.blocks {
                 match b {
                     Block::ToolResult { content, .. } => {
@@ -274,7 +279,7 @@ pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
                     // A call's long text (a file written whole): it's on disk. The System 6
                     // builder's rewrite of its 330 KB facts file sat in the kept messages, and
                     // the conversation fitted only once none were kept.
-                    Block::ToolUse { input, .. } => *input = cut_strings(input, max, 0),
+                    Block::ToolUse { input, .. } if !keep_calls => *input = cut_strings(input, max, 0),
                     _ => {}
                 }
             }
@@ -337,7 +342,10 @@ fn cut_strings(value: &serde_json::Value, max: usize, depth: usize) -> serde_jso
     match value {
         Value::String(s) if s.chars().count() > max => {
             let kept: String = s.chars().take(max).collect();
-            Value::String(format!("{kept}\n… (cut from {} characters when the conversation was compacted: what was written is on disk)", s.chars().count()))
+            Value::String(format!(
+                "{kept}\n… (only this copy in the conversation was shortened, from {} characters, when it was compacted: the call ran with the whole text, and a file it wrote is on disk complete)",
+                s.chars().count()
+            ))
         }
         Value::Array(items) if depth < MAX_INPUT_DEPTH => Value::Array(items.iter().map(|v| cut_strings(v, max, depth + 1)).collect()),
         Value::Object(map) if depth < MAX_INPUT_DEPTH => Value::Object(map.iter().map(|(k, v)| (k.clone(), cut_strings(v, max, depth + 1))).collect()),
