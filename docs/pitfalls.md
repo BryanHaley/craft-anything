@@ -420,6 +420,9 @@ to carry on (`MAX_CUT_OFFS` in a row); only a reply that ends on its own ends th
 A reply can also end on its own and still not be done: "Fixing it and re-running:" with no call
 sent the same build to another early check. A reply that ends announcing a step is asked to make
 the call (`MAX_ANNOUNCED` in a row).
+And an empty one (no words, no call, right after writing a script it meant to run) sent it to a
+check in the middle of measuring its image: an empty reply is asked to carry on (`MAX_EMPTY`), and
+left out of the conversation, as some APIs refuse an empty message.
 
 **A loop that only ends at its step cap.** A builder on an API backend may take 400 steps in one
 step of the run, and each step sends the whole conversation again: one stage spent 9.4M tokens on

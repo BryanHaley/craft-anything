@@ -45,6 +45,13 @@ pub const MAX_ANNOUNCED: u32 = 2;
 /// What a model is told when its reply announced a step and made no call.
 pub const ANNOUNCED_NOTE: &str = "Your reply ended announcing a next step but made no tool call, so nothing ran. Make the call now. If you're done, say so in a sentence that doesn't end with a colon.";
 
+/// Empty replies in a row (no words, no tool call) that the loop asks to carry on, before it takes
+/// the step as done.
+pub const MAX_EMPTY: u32 = 2;
+/// What a model is told when its reply was empty.
+pub const EMPTY_NOTE: &str =
+    "Your reply was empty: no words and no tool call, so nothing ran. Carry on with your next step. If you're done, say so in a sentence.";
+
 /// Whether a reply's text ends announcing what comes next ("…and re-running:"), the way a model
 /// writes just before a tool call it then didn't make.
 pub fn announces_a_step(text: &str) -> bool {
@@ -694,6 +701,8 @@ impl AgentLoop {
         let mut cut_offs = 0u32;
         // Replies in a row that announced a step and made no call (see [`MAX_ANNOUNCED`]).
         let mut announced = 0u32;
+        // Empty replies in a row (see [`MAX_EMPTY`]).
+        let mut empty = 0u32;
         self.failed_builds = 0;
         loop {
             if self.stop.is_stopped() {
@@ -750,6 +759,7 @@ impl AgentLoop {
             }
             if !uses.is_empty() {
                 announced = 0;
+                empty = 0;
             }
             match result.stop {
                 StopReason::Refusal => {
@@ -846,6 +856,20 @@ impl AgentLoop {
                     self.emit(AgentEvent::Status { text: "It said what it would do next but didn't do it; asking it to carry on…".into() });
                     self.host.journal("announced_without_call", json!({"in_a_row": announced}));
                     self.history.push(Msg::user_text(ANNOUNCED_NOTE.to_string()));
+                    self.save_transcript();
+                }
+                // An empty reply (the System 6 builder's, right after writing a script it meant to
+                // run) isn't the step done either: taking it so sent the build to a check round in
+                // the middle of measuring its image. The reply itself is left out (some APIs refuse
+                // an empty message); the note joins the last message from the person's side.
+                StopReason::EndTurn if uses.is_empty() && empty < MAX_EMPTY && result.message.text().trim().is_empty() => {
+                    empty += 1;
+                    self.emit(AgentEvent::Status { text: "Its reply was empty; asking it to carry on…".into() });
+                    self.host.journal("empty_reply", json!({"in_a_row": empty}));
+                    match self.history.last_mut() {
+                        Some(last) if last.role == Speaker::User => last.blocks.push(Block::Text { text: EMPTY_NOTE.to_string() }),
+                        _ => self.history.push(Msg::user_text(EMPTY_NOTE.to_string())),
+                    }
                     self.save_transcript();
                 }
                 _ => {
@@ -2705,6 +2729,44 @@ pub(crate) mod tests {
         assert_eq!(asked, 1, "an ordinary ending ends the step");
         let (asked, _) = run((0..10).map(|i| said(&format!("Step {i}:"))).collect());
         assert_eq!(asked as u32, MAX_ANNOUNCED + 1, "not forever");
+    }
+
+    /// The System 6 builder wrote a script it meant to run and then sent an empty reply (3 tokens,
+    /// no words, no call); taken as done, the build went to a check round in the middle of its
+    /// measurement. An empty reply is asked to carry on, a few times in a row at most, and the
+    /// empty message never reaches the next request.
+    #[test]
+    fn an_empty_reply_is_asked_to_carry_on() {
+        let empty = || turn(vec![], StopReason::EndTurn);
+        let said = |t: &str| turn(vec![Block::Text { text: t.into() }], StopReason::EndTurn);
+        let run = |turns: Vec<Result<TurnResult, ToolError>>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+            let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 50,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+            c.send("build it");
+            drain_until_done(&mut c, |_, _| {});
+            let n = seen.lock().unwrap().len();
+            (n, seen)
+        };
+        let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let (asked, seen) = run(vec![look, empty(), said("Measured: 17 KB.")]);
+        assert_eq!(asked, 3, "asked again after the empty reply, then finished");
+        let second = seen.lock().unwrap()[2].clone();
+        assert!(second.last().is_some_and(|m| m.role == Speaker::User && m.text().contains("Your reply was empty")), "{second:?}");
+        assert!(second.iter().all(|m| !(m.role == Speaker::Assistant && m.blocks.is_empty())), "no empty message is sent: {second:?}");
+        let (asked, _) = run((0..10).map(|_| empty()).collect());
+        assert_eq!(asked as u32, MAX_EMPTY + 1, "not forever");
     }
 
     /// A reply cut off at the output limit with no tool call is asked to carry on, not taken as the
