@@ -408,6 +408,10 @@ it within the limits (`detaches`).
 left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
 have been idle for 30 minutes (`IDLE_VM`): only ones made since the project and named in its own
 activity log, so older VMs in a shared home, which others made, are kept.
+Its probes also left machines running "for more looks": 18 at once, the emulator slowed, and a
+SysBench run hit its 30-minute limit. A turn lasts hours, so a clean-up only at its end is too late:
+every few minutes (`VM_SWEEP`) the build's running machines quiet for an hour (`IDLE_RUNNING_VM`)
+are stopped, by the same rules of whose they are.
 
 **A reply cut off read as a finished step.** When a model's reply hit the output limit with no
 tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6

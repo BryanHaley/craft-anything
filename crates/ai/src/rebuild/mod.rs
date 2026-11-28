@@ -1566,9 +1566,14 @@ impl Worker {
         }
         let mut reply = String::new();
         let mut failed = None;
+        let mut swept = std::time::Instant::now();
         loop {
             if self.stop.is_cancelled() {
                 agent.stop();
+            }
+            if swept.elapsed() >= VM_SWEEP {
+                swept = std::time::Instant::now();
+                self.clear_idle_vms(ws);
             }
             for e in agent.poll() {
                 if matches!(e, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. }) {
@@ -1657,10 +1662,11 @@ impl Worker {
         }
     }
 
-    /// The emulated machines this build left stopped and idle ([`IDLE_VM`]) in the qvm homes it
-    /// used (its commands' `QVM_HOME`, and Craft Anything's own), removed when a turn ends: the
-    /// System 6 builder made a new one for each probe and left twenty behind. Only machines made
-    /// since the project was and named in its activity log are its; a running one is never touched.
+    /// The emulated machines this build left running unused ([`IDLE_RUNNING_VM`]: stopped) or
+    /// stopped and idle ([`IDLE_VM`]: removed) in the qvm homes it used (its commands' `QVM_HOME`,
+    /// and Craft Anything's own), every [`VM_SWEEP`] during a turn and when it ends: the System 6
+    /// builder made a new one for each probe and left twenty behind, and once 18 running at once.
+    /// Only machines made since the project was and named in its activity log are its.
     fn clear_idle_vms(&mut self, ws: &Workspace) {
         let (program, own_home, roms) = {
             let s = self.engine.session();
@@ -1676,10 +1682,15 @@ impl Worker {
         let named = |name: &str| vm_named_in(&log, name);
         // Not stopped by a pause: it runs at a pause too, and takes seconds.
         let cancel: craft_anything_engines::qvm::Cancel = Arc::new(|| false);
-        let mut removed = Vec::new();
+        let (mut removed, mut stopped) = (Vec::new(), Vec::new());
         for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
             let q = craft_anything_engines::qvm::Qvm { program: program.clone(), home, rompath: roms.clone() };
+            stopped.extend(craft_anything_engines::qvm::stop_idle_running(&q, &named, since, IDLE_RUNNING_VM, &cancel));
             removed.extend(craft_anything_engines::qvm::remove_idle_stopped(&q, &named, since, IDLE_VM, &cancel));
+        }
+        if !stopped.is_empty() {
+            let text = format!("Stopped {} emulated machine(s) this build had left running unused for an hour: {}.", stopped.len(), stopped.join(", "));
+            self.emit(RunEvent::Agent(AgentEvent::Status { text }));
         }
         if !removed.is_empty() {
             let text = format!("Removed {} stopped emulated machine(s) this build had left idle: {}.", removed.len(), removed.join(", "));
@@ -1763,6 +1774,13 @@ fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, running: Arc<Atom
 
 /// How long a stopped machine a build made sits untouched before it's taken as left behind.
 pub const IDLE_VM: Duration = Duration::from_secs(30 * 60);
+/// How long a running machine a build made goes with nothing in its folder changing (no serial
+/// output, no command) before it's stopped: longer than [`IDLE_VM`], as a long program run may be
+/// using one quietly.
+pub const IDLE_RUNNING_VM: Duration = Duration::from_secs(60 * 60);
+/// How often, during a turn, the build's idle machines are looked for: a builder's turn can run
+/// for hours, and the System 6 builder's left 18 running before one ended.
+pub const VM_SWEEP: Duration = Duration::from_secs(5 * 60);
 
 /// Whether `name` appears in `log` as a whole word (a VM name the build's own commands used:
 /// `vm create bp3`, `--vm s6-q`, `quickprobe.py … dp-vm …`).
