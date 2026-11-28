@@ -381,6 +381,44 @@ pub fn remove_idle_stopped(q: &Qvm, owned: &dyn Fn(&str) -> bool, since: std::ti
     removed
 }
 
+/// Stop (`vm stop`) the machines still running in `q`'s home that a build left behind: `owned`
+/// says which names are the build's, and each must have been made at or after `since` and had
+/// nothing in its folder change for `idle` (no serial output, no command). The System 6 builder's
+/// probes left 18 running at once, the emulator slowed, and a SysBench run hit its 30-minute limit.
+/// Returns the names stopped.
+pub fn stop_idle_running(q: &Qvm, owned: &dyn Fn(&str) -> bool, since: std::time::SystemTime, idle: Duration, cancel: &Cancel) -> Vec<String> {
+    let Ok(list) = q.call(&["vm".into(), "list".into()], Duration::ZERO, cancel) else { return Vec::new() };
+    let mut stopped = Vec::new();
+    for name in idle_running(&list, &q.home, owned, since, idle, std::time::SystemTime::now()) {
+        if cancel() {
+            break;
+        }
+        if q.call(&["vm".into(), "stop".into(), name.clone()], Duration::ZERO, cancel).is_ok() {
+            stopped.push(name);
+        }
+    }
+    stopped
+}
+
+/// The running machines in a `vm list` answer that are the build's (`owned`), made since `since`
+/// and idle for `idle` at `now` (see [`made_since_and_idle`]).
+pub fn idle_running(
+    list: &Value,
+    home: &Path,
+    owned: &dyn Fn(&str) -> bool,
+    since: std::time::SystemTime,
+    idle: Duration,
+    now: std::time::SystemTime,
+) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["state"].as_str().is_some_and(|s| s != "stopped"))
+        .filter_map(|v| v["name"].as_str().map(str::to_string))
+        .filter(|n| owned(n) && made_since_and_idle(home, n, since, idle, now))
+        .collect()
+}
+
 /// Stop (`vm kill`) the machines in `q`'s home still running that started at or after `since`:
 /// the ones a command stopped at its time limit left behind. qvm runs each machine under a
 /// supervisor detached from the command, so stopping the command doesn't reach it, and the
@@ -584,6 +622,33 @@ mod tests {
         assert!(!made_since_and_idle(home.path(), "dp-vm", before, hour, now), "touched just now");
         assert!(!made_since_and_idle(home.path(), "dp-vm", now + hour, Duration::ZERO, now + 2 * hour), "made before the build");
         assert!(!made_since_and_idle(home.path(), "gone", before, Duration::ZERO, now));
+    }
+
+    /// The System 6 builder's probes left 18 machines running at once, and a SysBench run slowed
+    /// past its limit. A running machine is stopped when it's the build's, made since the build
+    /// and quiet for the idle time; a stopped one, someone else's, or one still printing is not.
+    #[test]
+    fn only_the_builds_running_machines_left_quiet_are_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["quiet", "mine-stopped", "theirs"] {
+            let vm = home.path().join("vms").join(name);
+            std::fs::create_dir_all(&vm).unwrap();
+            std::fs::write(vm.join("serial.log"), b"booted").unwrap();
+        }
+        let list = serde_json::json!([
+            {"name": "quiet", "state": "running"},
+            {"name": "mine-stopped", "state": "stopped"},
+            {"name": "theirs", "state": "running"},
+            {"name": "gone", "state": "running"},
+        ]);
+        let owned = |n: &str| n != "theirs";
+        let now = std::time::SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let later = now + 2 * hour;
+        assert_eq!(idle_running(&list, home.path(), &owned, now - hour, hour, later), ["quiet"]);
+        assert!(idle_running(&list, home.path(), &owned, now - hour, hour, now).is_empty(), "printed just now");
+        assert!(idle_running(&list, home.path(), &owned, later, hour, later + 2 * hour).is_empty(), "made before the build");
+        assert!(idle_running(&serde_json::json!({"oops": 1}), home.path(), &owned, now - hour, hour, later).is_empty());
     }
 
     #[test]
