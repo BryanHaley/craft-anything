@@ -833,17 +833,21 @@ fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
     assert_eq!(shorten_results(&build(2), 5_000), build(2));
     // A file written whole in the kept messages (the System 6 builder rewrote its 330 KB facts
     // file) is cut too: what was written is on disk.
-    let write = Msg {
+    let write = |id: &str, path: &str| Msg {
         role: Speaker::Assistant,
-        blocks: vec![Block::ToolUse {
-            id: "w".into(),
-            name: "build_file_write".into(),
-            input: json!({"path": "scratch/FACTS.md", "content": "f".repeat(60_000)}),
-        }],
+        blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_write".into(), input: json!({"path": path, "content": "f".repeat(60_000)}) }],
     };
-    let cut = shorten_results(&[write], SHORT_RESULT_CHARS);
+    let cut = shorten_results(&[write("w", "scratch/FACTS.md"), result("w", 10), write("p", "scratch/bmprobe.c"), result("p", 10)], SHORT_RESULT_CHARS);
     let Block::ToolUse { input, .. } = &cut[0].blocks[0] else { panic!("{cut:?}") };
     assert_eq!(input["path"], "scratch/FACTS.md");
     let content = input["content"].as_str().unwrap();
-    assert!(content.starts_with(&"f".repeat(SHORT_RESULT_CHARS)) && content.contains("cut from 60000 characters") && content.len() < 2_200, "{content:.80}");
+    assert!(content.starts_with(&"f".repeat(SHORT_RESULT_CHARS)) && content.len() < 2_300, "{content:.80}");
+    // The note says the file is whole: the System 6 builder read a cut copy as a write gone wrong.
+    assert!(
+        content.contains("only this copy in the conversation was shortened, from 60000 characters") && content.contains("on disk complete"),
+        "{content:.300}"
+    );
+    // The newest answer's calls (the work in hand) stay whole.
+    let Block::ToolUse { input, .. } = &cut[2].blocks[0] else { panic!("{cut:?}") };
+    assert_eq!(input["content"].as_str().unwrap().len(), 60_000, "the newest write is kept whole");
 }
