@@ -134,6 +134,29 @@ fn cpu_of(arch: Arch, bits: u8, format: Format, arch_name: &str) -> Option<Cpu> 
 
 /// A classic Mac's 68k routine, run in an emulated Macintosh through qvm: a ROM's in an SE/30
 /// booting that ROM, a System file's, INIT's or application's copied into an SE/30's RAM.
+/// Why an address can't be run: it isn't in the code of the program as it's open now. Says where
+/// that code is, and, when it's a classic Mac ROM opened somewhere else, how to open it where it
+/// runs.
+fn not_in_code(a: u64, bin: &craft_anything_formats::Binary, path: &std::path::Path) -> ToolError {
+    let code: Vec<_> = bin.sections.iter().filter(|s| s.exec && s.size > 0).collect();
+    let span = match (code.iter().map(|s| s.addr).min(), code.iter().map(|s| s.addr.saturating_add(s.size)).max()) {
+        (Some(lo), Some(hi)) => format!("its code is at {lo:#x}..{hi:#x}"),
+        _ => format!("it's loaded at {:#x}", bin.image_base),
+    };
+    let mac_rom = (0x4080_0000..0x4100_0000).contains(&a) && bin.image_base != 0x4080_0000;
+    let how = if mac_rom {
+        format!(
+            "{a:#x} is in a Mac ROM's own address space: open the ROM there (core_target_open with path {}, format raw-binary, architecture m68k, entry_point 0x40800000, os mac), then run it again.",
+            path.display()
+        )
+    } else {
+        "Give an address inside the program's code, or a function's name (native_functions_search finds it).".to_string()
+    };
+    ToolError::invalid(format!("{a:#x} isn't in this program's code as it's open now: {span}."))
+        .with_remediation(how)
+        .with_details(json!({"reason": "address_not_in_code", "address": format!("{a:#x}"), "image_base": format!("{:#x}", bin.image_base)}))
+}
+
 fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolError> {
     use craft_anything_engines::qvm;
     let (call, name, q) = {
@@ -152,6 +175,12 @@ fn mac_emulate(ctx: &mut Ctx<'_>, p: &EmulateParams) -> Result<ToolOutput, ToolE
         // through the trap table) runs from where it says.
         let (entry, fname) = match super::parse_address(&p.function) {
             Ok(a) if bin.is_exec(a) => (a, st.prog.functions.get(&a).map_or_else(|| format!("the routine at {a:#x}"), |f| f.name.clone())),
+            // An address outside the code as it's open now: the ROM opened at another address (the
+            // run reopens it as it starts). The System 6 builder was told "No function named or
+            // at 0x4080eea2" eight times for routines that ran once it was opened at its own.
+            Ok(a) if !st.prog.functions.contains_key(&a) && st.prog.function_containing(a).is_none() => {
+                return Err(not_in_code(a, bin, &t.target.path));
+            }
             _ => {
                 let f = resolve_function(t, &st.prog, &p.function)?;
                 (f.entry, f.name.clone())
@@ -392,6 +421,23 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// The System 6 builder was told "No function named or at 0x4080eea2" eight times for ROM
+    /// routines that ran once the ROM was opened at its own address. An address outside the code
+    /// says where the code is, and how to open a Mac ROM where it runs.
+    #[test]
+    fn an_address_outside_the_code_says_where_the_code_is() {
+        use craft_anything_formats::{Arch, Binary};
+        let at_zero = Binary::raw(Arch::M68k, 0, 0x40000, 0);
+        let e = super::not_in_code(0x4080_eea2, &at_zero, std::path::Path::new("D:/p/rom.bin"));
+        assert!(e.message.contains("0x4080eea2 isn't in this program's code") && e.message.contains("0x0..0x40000"), "{}", e.message);
+        let how = e.remediation.unwrap();
+        assert!(how.contains("entry_point 0x40800000") && how.contains("os mac") && how.contains("D:/p/rom.bin"), "{how}");
+        assert_eq!(e.details.unwrap()["reason"], "address_not_in_code");
+        // Not a Mac ROM address: just where the code is, and how to name a function instead.
+        let e = super::not_in_code(0x9000_0000, &at_zero, std::path::Path::new("x"));
+        assert!(e.remediation.unwrap().contains("native_functions_search"));
+    }
 
     /// The xv6 builder passed growproc "-4096" and got "must be a whole number or 0x-hex".
     #[test]
