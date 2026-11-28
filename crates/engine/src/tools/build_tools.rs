@@ -1099,8 +1099,27 @@ pub fn python_utf8_args(program: &Path, args: &[String]) -> Option<Vec<String>> 
     (python && isolated && !already).then(|| ["-X".to_string(), "utf8".to_string()].into_iter().chain(args.iter().cloned()).collect())
 }
 
+/// Why a command line with a line break in it is refused where commands run in cmd (Windows): cmd
+/// reads a command only up to its first line break and runs that, so the rest was dropped and the
+/// command still exited 0. The System 6 builder sent 104 such commands in two days (`python -I -c
+/// "` and the program on the next lines), each printing nothing, and came to know it as "the
+/// empty-stdout issue".
+pub fn multi_line_refusal(command: &str, windows: bool) -> Option<ToolError> {
+    let lines = command.trim().lines().filter(|l| !l.trim().is_empty()).count();
+    (windows && lines > 1).then(|| {
+        ToolError::invalid(format!(
+            "This command has {lines} lines, and commands here run in cmd, which reads only up to the first line break: the rest would be dropped without a word."
+        ))
+        .with_remediation("Write the program to a script file with build_file_write and run the file (`python -I scratch\\x.py`), give a program its text as one argument with build_program_run (program `python`, args `[\"-I\", \"-c\", \"…\"]`), or join commands on one line with `&&`.")
+        .with_details(json!({"reason": "multi_line_command", "lines": lines}))
+    })
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
+    if let Some(e) = multi_line_refusal(&p.command, cfg!(windows)) {
+        return Err(e);
+    }
     let ws = workspace(ctx)?;
     approve(ctx, "Bash", &json!({"command": p.command}))?.map_err(refused)?;
     let app = ws.app_dir();
@@ -1535,6 +1554,31 @@ mod tests {
         assert!(err.message.contains("dev servers"), "{}", err.message);
     }
 
+    /// cmd runs a command only up to its first line break: the System 6 builder's 104 multi-line
+    /// commands (`python -I -c "` with the program below it) each exited 0 having printed nothing.
+    /// Where commands run in cmd, one with more than one line is refused, saying how to run it.
+    #[test]
+    fn a_multi_line_command_is_refused_where_cmd_would_drop_its_other_lines() {
+        let program = "cd /d D:\\p && python -I -c \"\nimport re\nprint(1)\"";
+        let e = multi_line_refusal(program, true).expect("refused on Windows");
+        assert!(e.message.contains("3 lines") && e.message.contains("first line break"), "{}", e.message);
+        let how = e.remediation.unwrap();
+        assert!(how.contains("build_file_write") && how.contains("build_program_run") && how.contains("&&"), "{how}");
+        assert_eq!(e.details.unwrap()["reason"], "multi_line_command");
+        assert!(multi_line_refusal(program, false).is_none(), "sh reads every line");
+        assert!(multi_line_refusal("cargo build\n", true).is_none(), "a trailing line break is one line");
+        assert!(multi_line_refusal("cargo build && cargo test", true).is_none());
+        assert!(multi_line_refusal("\n\ncargo build\n\n", true).is_none());
+        // Through the tool, before anything runs.
+        let (_d, _ws, e) = building();
+        let got = call(&e, "build_command_run", json!({"command": "echo one\necho two"}));
+        if cfg!(windows) {
+            assert!(got.unwrap_err().message.contains("first line break"));
+        } else {
+            assert!(got.is_ok());
+        }
+    }
+
     /// The lz4 run: `cargo build 2>&1 | grep … | head` exited 0 with nothing printed while the
     /// build had 9 errors, and a script printed a PowerShell error but exited 0.
     #[test]
@@ -1804,8 +1848,14 @@ mod tests {
         let lost = call(&e, "build_command_run", json!({"command": "cd app && echo built"})).unwrap();
         assert_eq!(lost["succeeded"], false, "{lost}");
         assert!(lost["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lost}");
-        let lines = call(&e, "build_command_run", json!({"command": "cd app\necho built"})).unwrap();
-        assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lines}");
+        let lines = call(&e, "build_command_run", json!({"command": "cd app\necho built"}));
+        if cfg!(windows) {
+            // cmd would run only the first line: refused (see multi_line_refusal).
+            assert!(lines.unwrap_err().message.contains("first line break"));
+        } else {
+            let lines = lines.unwrap();
+            assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lines}");
+        }
         // Live, its first command was `cargo new app`, which made a project in app/app/.
         let nested = call(&e, "build_command_run", json!({"command": "mkdir app && cd app && echo [package]> Cargo.toml"})).unwrap();
         assert!(nested["note"].as_str().is_some_and(|n| n.contains("This made a project in app/app/")), "{nested}");

@@ -329,6 +329,10 @@ escape, and `python x.py "struct Cpu"` gave the script `"struct` and `Cpu"`. The
 found it hours in, after several searches had silently printed nothing. Run a command line with
 `process::shell` (`cmd /S /C "…"`, given raw), and test a quoted argument and a quoted program
 path with a space on Windows.
+cmd also reads a command only up to its first line break: the System 6 builder sent 104 commands
+with a `python -I -c "` and the program on the lines below it, and each ran only its first line,
+printed nothing and exited 0; it called that "the empty-stdout issue". Where commands run in cmd,
+one with more than one line is refused, saying how to run it (`multi_line_refusal`).
 
 **A message on the command line.** Claude Code was handed the whole task as `-p <message>`; a
 34,641-character brief passed Windows' 32,767-character command-line limit, so the build never
