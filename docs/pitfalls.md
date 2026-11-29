@@ -314,6 +314,12 @@ outside the code, and it wrote "re-check the active target after any session gap
 run keeps what the builder opened last, with how it opened it and its hash (`builder_target`), and
 reopens that. A builder's note about a trap it works around is a harness gap.
 
+**A size measured from the first page.** The reminder before a compaction sized the facts file
+with one `build_file_read`, which returns at most 256 KiB, so it told the System 6 builder its
+1.4 MB file was "255 KB now", and the journal logged the same 261,602 characters each time while
+the file grew. A tool that pages answers for one page: to measure a whole file, read until `more`
+is false, and check a logged number against the file once.
+
 **A ✓ that broke a builder's scripts.** We read every program's output as UTF-8, but Python on
 Windows writes to a pipe in the ANSI code page, so a script printing ✓ died with
 `UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start
