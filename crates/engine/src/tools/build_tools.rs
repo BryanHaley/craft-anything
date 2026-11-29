@@ -825,8 +825,12 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             "Add new facts with append: true, correct one with build_file_edit, or write the whole file again with every fact that still holds.",
         ));
     }
+    let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
+    if let Some(kept) = kept {
+        out["kept_earlier"] = json!(kept);
+    }
     if let Some(note) = place_note(&ws, &path) {
         out["note"] = json!(note);
     }
@@ -842,6 +846,51 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 
 /// Below this size, a rewrite of scratch/FACTS.md isn't checked for what it drops.
 const FACTS_GUARD: usize = 1024;
+
+/// Where earlier versions of scratch/FACTS.md are kept when a write shortens it: searchable, and
+/// never read into the conversation unless the builder looks.
+pub const FACTS_HISTORY_DIR: &str = "scratch/facts-history";
+/// Earlier versions kept; the oldest go past this.
+const FACTS_HISTORY_KEEP: usize = 10;
+/// At most one kept version in this long: a tidy made of many small edits keeps the version
+/// before its first one.
+const FACTS_HISTORY_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Before a write makes scratch/FACTS.md shorter, keep the version on disk in
+/// [`FACTS_HISTORY_DIR`], so what's corrected or tidied away can still be searched for. Asked
+/// to keep its 1.3 MB of notes consistent, the System 6 builder would drop entries, and nothing
+/// would have held them. Returns the kept copy's path as the builder names it.
+pub(super) fn keep_facts_version(ws: &Workspace, path: &Path, new: &str) -> Option<String> {
+    if path != ws.scratch_dir().join("FACTS.md") {
+        return None;
+    }
+    let old = std::fs::read_to_string(path).ok()?;
+    if new.len() >= old.len() || old.len() < FACTS_GUARD {
+        return None;
+    }
+    let dir = ws.root.join(FACTS_HISTORY_DIR);
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("FACTS-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    let now = std::time::SystemTime::now();
+    if kept.last().is_some_and(|(t, _)| now.duration_since(*t).is_ok_and(|d| d < FACTS_HISTORY_EVERY)) {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let secs = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let copy = dir.join(format!("FACTS-{secs}.md"));
+    craft_anything_platform::fs::write_atomic(&copy, old.as_bytes()).ok()?;
+    kept.push((now, copy.clone()));
+    for (_, gone) in kept.iter().take(kept.len().saturating_sub(FACTS_HISTORY_KEEP)) {
+        let _ = std::fs::remove_file(gone);
+    }
+    Some(shown(ws, &copy))
+}
 
 fn build_file_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: RestoreParams = parse_params(params)?;
@@ -899,8 +948,13 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
         }
     };
+    let kept = keep_facts_version(&ws, &path, &new);
     write_checked(ctx, &path, &new)?;
-    Ok(ToolOutput::Value(json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }})))
+    let mut out = json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }});
+    if let Some(kept) = kept {
+        out["kept_earlier"] = json!(kept);
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 /// What to run after a build command that succeeded, set by a higher layer (the OS kind boots the
@@ -1354,6 +1408,41 @@ mod tests {
         call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": format!("# Facts\n{text}")})).unwrap();
         // Other files are written as before.
         call(&e, "build_file_write", json!({"path": "app/notes.txt", "content": "x"})).unwrap();
+    }
+
+    /// Asked to keep its 1.3 MB facts file consistent, the System 6 builder would correct and drop
+    /// entries, and nothing would hold what it dropped. A write that shortens the file keeps the
+    /// version before in scratch/facts-history/ (at most one each half hour, ten in all), searchable
+    /// and never read unless the builder looks; one that grows it, or another file, keeps nothing.
+    #[test]
+    fn a_write_that_shortens_the_facts_keeps_the_version_before() {
+        let (_dir, ws, e) = building();
+        let history = ws.root.join(FACTS_HISTORY_DIR);
+        let kept = || std::fs::read_dir(&history).map(|d| d.flatten().map(|f| f.path()).collect::<Vec<_>>()).unwrap_or_default();
+        let facts: String = (0..80).map(|i| format!("- fact {i}: offset 0x{i:x}\n")).collect();
+        let v = call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": facts})).unwrap();
+        assert!(v.get("kept_earlier").is_none() && kept().is_empty(), "a new file: nothing before it");
+        call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- fact 80\n", "append": true})).unwrap();
+        assert!(kept().is_empty(), "growing it keeps nothing");
+        // Corrected in place, shorter: the version before is kept, and the result says where.
+        let before = std::fs::read_to_string(ws.scratch_dir().join("FACTS.md")).unwrap();
+        let v = call(&e, "build_file_edit", json!({"path": "scratch/FACTS.md", "old_text": "- fact 3: offset 0x3\n", "new_text": ""})).unwrap();
+        let named = v["kept_earlier"].as_str().expect("named in the result").to_string();
+        assert!(named.starts_with("scratch/facts-history/FACTS-") && named.ends_with(".md"), "{named}");
+        assert_eq!(kept().len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept()[0]).unwrap(), before, "the version before, whole");
+        // Another shortening within the half hour (a tidy of many edits) keeps no second copy.
+        let v = call(&e, "build_files_edit", json!({"edits": [{"path": "scratch/FACTS.md", "old_text": "- fact 4: offset 0x4\n", "new_text": ""}]})).unwrap();
+        assert!(v.get("kept_earlier").is_none() && kept().len() == 1, "{v}");
+        // Once the last copy is older than that, the next shortening keeps another.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&kept()[0]).unwrap().set_modified(old).unwrap();
+        let v = call(&e, "build_files_edit", json!({"edits": [{"path": "scratch/FACTS.md", "old_text": "- fact 5: offset 0x5\n", "new_text": ""}]})).unwrap();
+        assert!(v["kept_earlier"].is_string() && kept().len() == 2, "{v}");
+        // Any other file shortened keeps nothing.
+        call(&e, "build_file_write", json!({"path": "scratch/notes.md", "content": "a long note\n".repeat(200)})).unwrap();
+        call(&e, "build_file_write", json!({"path": "scratch/notes.md", "content": "short"})).unwrap();
+        assert_eq!(kept().len(), 2);
     }
 
     /// The xv6 build broke three files with a PowerShell replace and rebuilt them from its own

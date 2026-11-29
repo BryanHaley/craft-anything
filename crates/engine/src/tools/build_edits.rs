@@ -179,10 +179,16 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     }
     // A change to many places is kept in the project's history first, so it can be undone.
     let _ = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before {} edits in {} file(s)", p.edits.len(), files.len()));
+    let mut kept = None;
     for (path, text) in &files {
+        kept = kept.or(super::build_tools::keep_facts_version(&ws, path, text));
         write_checked(ctx, path, text)?;
     }
-    Ok(ToolOutput::Value(json!({"edited": files.keys().map(|f| shown(&ws, f)).collect::<Vec<_>>(), "edits": done})))
+    let mut out = json!({"edited": files.keys().map(|f| shown(&ws, f)).collect::<Vec<_>>(), "edits": done});
+    if let Some(kept) = kept {
+        out["kept_earlier"] = json!(kept);
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

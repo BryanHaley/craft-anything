@@ -75,9 +75,10 @@ pub const LARGE_FACTS_CHARS: usize = 200_000;
 pub fn facts_reminder(chars: Option<usize>) -> String {
     match chars {
         Some(n) if n >= LARGE_FACTS_CHARS => format!(
-            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top.",
+            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top. Nothing is lost by shortening it: the version before is kept in {}/, to search when you need something you took out.",
             n / 1024,
-            crate::compact::MAX_FACTS_CHARS
+            crate::compact::MAX_FACTS_CHARS,
+            craft_anything_engine::tools::build_tools::FACTS_HISTORY_DIR
         ),
         _ => FACTS_BEFORE_COMPACTION.to_string(),
     }
@@ -3305,6 +3306,7 @@ pub(crate) mod tests {
         assert!(large.contains(&format!("only its first {} characters come back", crate::compact::MAX_FACTS_CHARS)), "{large}");
         assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
         assert!(!large.contains("comes back word for word"), "not true of a large file: {large}");
+        assert!(large.contains("the version before is kept in scratch/facts-history/"), "{large}");
     }
 
     /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
