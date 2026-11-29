@@ -509,6 +509,12 @@ pub struct Manifest {
     /// (a SCZ build carried a local model's wrong premises into Opus's turns). Missing: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_with_model: Option<String>,
+    /// What the builder opened last with `core_target_open` (path, hash, and for raw machine code
+    /// its architecture and entry point), written by the run. A later run opens it again: the
+    /// program the study looked at may not be the one the builder was reading (a ROM beside the
+    /// System file), and its next calls were refused as outside the code. Missing: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_target: Option<crate::target::TargetContext>,
     /// Tools this project's builder is always offered when its tools are picked for each step (a
     /// local model that takes only some): the person's, like the budget. Ids as the tools have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -580,6 +586,7 @@ impl Manifest {
             not_working_checks: 0,
             decompiled: false,
             built_with_model: None,
+            builder_target: None,
             always_tools: Vec::new(),
             check: None,
         }

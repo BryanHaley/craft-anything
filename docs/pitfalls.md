@@ -307,6 +307,13 @@ first read the builder's "the checker's disk is dirty" as a wrong guess. A check
 evidence once and works from the copy (the kept disk, with its hash); and when a builder blames
 the harness, check the file's hash and dates before saying it's wrong.
 
+**A restart that reopened the wrong program.** A later run opened the program the study had
+looked at (the System file) so the builder had something open, but the builder had been reading the
+ROM, opened as raw m68k code; after every pause and resume its next ROM calls were refused as
+outside the code, and it wrote "re-check the active target after any session gap" in its facts. A
+run keeps what the builder opened last, with how it opened it and its hash (`builder_target`), and
+reopens that. A builder's note about a trap it works around is a harness gap.
+
 **A ✓ that broke a builder's scripts.** We read every program's output as UTF-8, but Python on
 Windows writes to a pipe in the ANSI code page, so a script printing ✓ died with
 `UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start

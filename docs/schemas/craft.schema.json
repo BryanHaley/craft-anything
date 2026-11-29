@@ -80,6 +80,17 @@
         "null"
       ]
     },
+    "builder_target": {
+      "description": "What the builder opened last with `core_target_open` (path, hash, and for raw machine code\nits architecture and entry point), written by the run. A later run opens it again: the\nprogram the study looked at may not be the one the builder was reading (a ROM beside the\nSystem file), and its next calls were refused as outside the code. Missing: not known.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TargetContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "built_with_model": {
       "description": "The model that built it last (`claude-opus-5-5`, `qwen3.8-flash-next`), written by the run.\nWhen another model takes over, its first message asks it to check what the build assumes\n(a SCZ build carried a local model's wrong premises into Opus's turns). Missing: not known.",
       "type": [
@@ -396,6 +407,32 @@
         }
       ]
     },
+    "RawSpec": {
+      "type": "object",
+      "properties": {
+        "architecture": {
+          "description": "`x86`, `x86_64`, `arm`, `arm64`.",
+          "type": "string"
+        },
+        "entry_point": {
+          "description": "Load and entry address.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "os": {
+          "description": "The system the code was made for, when the person says: `mac` (a classic Mac ROM or\nresource) names the Mac OS low-memory globals.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "architecture",
+        "entry_point"
+      ]
+    },
     "Status": {
       "description": "Where a workspace is in its life.",
       "oneOf": [
@@ -414,6 +451,108 @@
           "description": "Waiting for the person (a question, an approval, or after an error).",
           "type": "string",
           "const": "needs_you"
+        }
+      ]
+    },
+    "TargetContext": {
+      "description": "Metadata handed to an agent's MCP session. No file contents or caches cross the command\nline; Deep mode reloads and verifies the file, while Clean room keeps only this metadata.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TargetKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "raw": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "kind"
+      ]
+    },
+    "TargetKind": {
+      "description": "What kind of thing a target is. Detected from content, never from the extension alone.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "elf",
+            "pe",
+            "mach-o",
+            "wasm",
+            "apk",
+            "dex",
+            "jar",
+            "zip",
+            "asar",
+            "plist",
+            "unknown"
+          ]
+        },
+        {
+          "description": "A fat/universal Mach-O.",
+          "type": "string",
+          "const": "mach-o-fat"
+        },
+        {
+          "description": "A .NET assembly (PE with a CLI header).",
+          "type": "string",
+          "const": "managed"
+        },
+        {
+          "description": "A single Java `.class` file.",
+          "type": "string",
+          "const": "java-class"
+        },
+        {
+          "description": "A folder: an app bundle, an unpacked Electron app, a project.",
+          "type": "string",
+          "const": "directory"
+        },
+        {
+          "description": "A JavaScript or HTML file.",
+          "type": "string",
+          "const": "script"
+        },
+        {
+          "description": "A HAR or other network capture.",
+          "type": "string",
+          "const": "network-capture"
+        },
+        {
+          "description": "EVM bytecode.",
+          "type": "string",
+          "const": "evm"
+        },
+        {
+          "description": "A SQLite 3 database file.",
+          "type": "string",
+          "const": "sqlite"
+        },
+        {
+          "description": "A DOS .COM program.",
+          "type": "string",
+          "const": "dos-com"
+        },
+        {
+          "description": "Raw bytes with a user-declared architecture (firmware, shellcode).",
+          "type": "string",
+          "const": "raw-binary"
         }
       ]
     },
