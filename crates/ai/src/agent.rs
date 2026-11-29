@@ -63,6 +63,25 @@ pub fn announces_a_step(text: &str) -> bool {
 pub const FACTS_NUDGE_PERCENT: u64 = 85;
 /// What a builder is told shortly before its conversation is compacted.
 pub const FACTS_BEFORE_COMPACTION: &str = "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail; scratch/FACTS.md comes back word for word. Before you carry on, write into scratch/FACTS.md everything you've worked out that isn't there yet: addresses, offsets, layouts, measured results, and what's verified and how.";
+/// Characters of the facts file past which the reminder also asks for it to be kept consistent.
+/// The System 6 builder's reached 1.3 MB of entries appended one after another, corrections
+/// after the claims they corrected, and it spent two hours re-measuring a rule because "my notes
+/// disagree".
+pub const LARGE_FACTS_CHARS: usize = 200_000;
+
+/// The reminder sent before a compaction, for a facts file of `chars` characters (`None`: not
+/// there or unreadable). A large one comes back only in part, so it says so, and asks for wrong
+/// entries to be corrected where they stand rather than contradicted further down.
+pub fn facts_reminder(chars: Option<usize>) -> String {
+    match chars {
+        Some(n) if n >= LARGE_FACTS_CHARS => format!(
+            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top.",
+            n / 1024,
+            crate::compact::MAX_FACTS_CHARS
+        ),
+        _ => FACTS_BEFORE_COMPACTION.to_string(),
+    }
+}
 
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
@@ -1118,11 +1137,15 @@ impl AgentLoop {
                 && self.cfg.plan_nudge.is_some()
                 && !self.facts_nudged
                 && size.saturating_mul(100) >= budget.saturating_mul(FACTS_NUDGE_PERCENT)
-                && let Some(last) = self.history.last_mut().filter(|m| m.role == Speaker::User)
+                && self.history.last().is_some_and(|m| m.role == Speaker::User)
             {
-                self.facts_nudged = true;
-                last.blocks.push(Block::Text { text: FACTS_BEFORE_COMPACTION.to_string() });
-                self.host.journal("facts_nudge", json!({"size": size, "budget": budget}));
+                let facts = self.facts_chars();
+                let text = facts_reminder(facts);
+                if let Some(last) = self.history.last_mut() {
+                    self.facts_nudged = true;
+                    last.blocks.push(Block::Text { text });
+                    self.host.journal("facts_nudge", json!({"size": size, "budget": budget, "facts_chars": facts}));
+                }
             }
             return Ok(None);
         }
@@ -1224,6 +1247,15 @@ impl AgentLoop {
             })
             .collect();
         crate::compact::working_set_block(&files)
+    }
+
+    /// How long the facts file is, in characters (up to the first page a read returns, which is
+    /// past [`LARGE_FACTS_CHARS`]); `None` when it isn't there.
+    fn facts_chars(&self) -> Option<usize> {
+        let out = self.host.call("build_file_read", json!({"path": crate::compact::FACTS_FILE}), false, CancelToken::default()).ok()?;
+        let v = out.to_json();
+        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?;
+        Some(text.chars().count())
     }
 
     fn facts_text(&self) -> Option<String> {
@@ -3257,6 +3289,22 @@ pub(crate) mod tests {
         let (mut agent, _e, _h) = compacting_loop(history, size * 100 / 90, 1, vec![]);
         agent.fit_context("A system prompt.", &[]).unwrap();
         assert_eq!(nudged(&agent), 0);
+    }
+
+    /// The System 6 builder's facts file reached 1.3 MB of entries appended one after another,
+    /// corrections after the claims they corrected; it spent two hours re-measuring a rule because
+    /// its notes disagreed, and the reminder still said the file "comes back word for word". Past
+    /// [`LARGE_FACTS_CHARS`] the reminder says only its start comes back and asks for wrong entries
+    /// to be corrected where they stand; a small or missing file gets the reminder as it was.
+    #[test]
+    fn a_large_facts_file_is_asked_to_be_kept_consistent() {
+        assert_eq!(facts_reminder(None), FACTS_BEFORE_COMPACTION);
+        assert_eq!(facts_reminder(Some(LARGE_FACTS_CHARS - 1)), FACTS_BEFORE_COMPACTION);
+        let large = facts_reminder(Some(1_300_000));
+        assert!(large.contains("scratch/FACTS.md is 1269 KB now"), "{large}");
+        assert!(large.contains(&format!("only its first {} characters come back", crate::compact::MAX_FACTS_CHARS)), "{large}");
+        assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
+        assert!(!large.contains("comes back word for word"), "not true of a large file: {large}");
     }
 
     /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
