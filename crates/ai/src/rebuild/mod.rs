@@ -1621,6 +1621,15 @@ impl Worker {
                             None => ws.manifest.decompiled = true,
                         }
                     }
+                    // What the builder opened, so a later run opens it again (`reopen_target`).
+                    AgentEvent::ToolFinished { tool, ok, .. }
+                        if *ok && self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::session_tools::OPEN_TOOL) =>
+                    {
+                        let active = self.engine.session().active().ok().map(|open| craft_anything_engine::target::TargetContext::from_target(&open.target));
+                        if active.is_some() {
+                            ws.manifest.builder_target = active;
+                        }
+                    }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
                     _ => {}
                 }

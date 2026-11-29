@@ -4436,6 +4436,100 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
     }
 }
 
+/// A builder that opened a target (as an API builder does, in this process) and ends its turn.
+struct OpensTarget {
+    events: Vec<AgentEvent>,
+}
+
+impl Conversation for OpensTarget {
+    fn send(&mut self, _text: &str) {
+        let tool = craft_anything_engine::tools::session_tools::OPEN_TOOL.to_string();
+        self.events = vec![
+            AgentEvent::ToolStarted { call_id: "1".into(), tool: tool.clone(), input: json!({}) },
+            AgentEvent::ToolFinished { call_id: "1".into(), tool, ok: true, summary: "Opened".into(), evidence_id: None },
+            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false },
+        ];
+    }
+    fn poll(&mut self) -> Vec<AgentEvent> {
+        std::mem::take(&mut self.events)
+    }
+    fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+    fn stop(&mut self) {}
+    fn is_busy(&self) -> bool {
+        !self.events.is_empty()
+    }
+}
+
+/// The System 6 builder studied the System file but worked on the ROM, opened as raw m68k code;
+/// every restart reopened the System file, so its next ROM calls were refused as outside the code
+/// and it noted "re-check the active target after any session gap". A later run opens what the
+/// builder opened last, as it opened it, and the study's program only when that file changed.
+#[test]
+fn a_later_run_opens_what_the_builder_opened_last_as_it_opened_it() {
+    let d = tempfile::tempdir().unwrap();
+    let program = d.path().join("System.rsrc");
+    std::fs::write(&program, b"not really a program").unwrap();
+    let rom = d.path().join("machine.rom");
+    std::fs::write(&rom, [0x4e_u8, 0x75, 0x4e, 0x75]).unwrap();
+    let mut ws = Workspace::create(d.path(), "Copy", "Copy this system", TargetRef::Local { path: program.clone() }).unwrap();
+    let app = kind("app");
+    let worker = |ws: &Workspace| {
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.deep_mode = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = Worker {
+            wake: Default::default(),
+            engine: Arc::new(Engine::new(s)),
+            tx,
+            stop: CancelToken::default(),
+            preview: Arc::default(),
+            seen: HashSet::new(),
+            inbox: Inbox::new(ws.inbox_dir()),
+            editor: None,
+            notes: Arc::default(),
+            feed: Arc::new(Mutex::new(feed::FeedLog::open(ws))),
+            keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
+            kept_checks: Mutex::default(),
+            judge: None,
+            assets: false,
+            usage: None,
+            self_check: None,
+            reset_progress_after_notes: false,
+        };
+        (w, rx)
+    };
+    let (mut w, _rx) = worker(&ws);
+    let raw = json!({"path": rom.display().to_string(), "format": "raw-binary", "architecture": "m68k", "entry_point": "0x40800000"});
+    w.engine.call("core_target_open", raw, CallOptions::new(Caller::Cli)).unwrap();
+    w.turn(&mut ws, &mut OpensTarget { events: Vec::new() }, "Build it.", true, None).unwrap();
+    ws.save().unwrap();
+    let mut ws = Workspace::open(&ws.root).unwrap();
+    assert_eq!(ws.manifest.builder_target.as_ref().map(|t| t.path.clone()), Some(rom.clone()), "craft.json keeps what the builder opened");
+
+    let (mut w, _rx) = worker(&ws);
+    w.reopen_target(&mut ws, app.as_ref(), false).unwrap();
+    let opened = w.engine.session().shared_targets();
+    assert_eq!(opened.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), std::slice::from_ref(&rom), "the ROM, not the study's program");
+    let spec = opened.first().and_then(|t| t.raw.clone()).expect("opened as raw code");
+    assert_eq!((spec.architecture.as_str(), spec.entry_point), ("m68k", 0x4080_0000), "with the architecture and entry point it was opened with");
+
+    // A ROM that changed since isn't the one the builder read: the study's program is opened, and
+    // the feed says why.
+    std::fs::write(&rom, [0u8; 8]).unwrap();
+    let (mut w, rx) = worker(&ws);
+    w.reopen_target(&mut ws, app.as_ref(), false).unwrap();
+    let opened: Vec<PathBuf> = w.engine.session().shared_targets().into_iter().map(|t| t.path).collect();
+    assert_eq!(opened, std::slice::from_ref(&program));
+    let said: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            RunEvent::Step { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(said.iter().any(|t| t.contains("machine.rom")), "{said:?}");
+}
+
 /// A build answers its API builder's consent requests itself: the Build tools always, playing and
 /// picturing programs (the Runtime tools) only with runtime study or the play check on, and
 /// nothing else. A refusal doesn't claim the person said no.
