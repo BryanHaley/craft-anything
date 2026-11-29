@@ -4437,8 +4437,11 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
 }
 
 /// A builder that opened a target (as an API builder does, in this process) and ends its turn.
+/// It looks at craft.json on disk before its turn ends (`on_disk`): a turn lasts hours.
 struct OpensTarget {
     events: Vec<AgentEvent>,
+    root: PathBuf,
+    on_disk: Option<Option<PathBuf>>,
 }
 
 impl Conversation for OpensTarget {
@@ -4447,16 +4450,20 @@ impl Conversation for OpensTarget {
         self.events = vec![
             AgentEvent::ToolStarted { call_id: "1".into(), tool: tool.clone(), input: json!({}) },
             AgentEvent::ToolFinished { call_id: "1".into(), tool, ok: true, summary: "Opened".into(), evidence_id: None },
-            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false },
         ];
     }
     fn poll(&mut self) -> Vec<AgentEvent> {
+        if self.events.is_empty() && self.on_disk.is_none() {
+            let saved = Workspace::open(&self.root).ok().and_then(|ws| ws.manifest.builder_target).map(|t| t.path);
+            self.on_disk = Some(saved);
+            return vec![AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false }];
+        }
         std::mem::take(&mut self.events)
     }
     fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
     fn stop(&mut self) {}
     fn is_busy(&self) -> bool {
-        !self.events.is_empty()
+        !self.events.is_empty() || self.on_disk.is_none()
     }
 }
 
@@ -4501,8 +4508,9 @@ fn a_later_run_opens_what_the_builder_opened_last_as_it_opened_it() {
     let (mut w, _rx) = worker(&ws);
     let raw = json!({"path": rom.display().to_string(), "format": "raw-binary", "architecture": "m68k", "entry_point": "0x40800000"});
     w.engine.call("core_target_open", raw, CallOptions::new(Caller::Cli)).unwrap();
-    w.turn(&mut ws, &mut OpensTarget { events: Vec::new() }, "Build it.", true, None).unwrap();
-    ws.save().unwrap();
+    let mut builder = OpensTarget { events: Vec::new(), root: ws.root.clone(), on_disk: None };
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert_eq!(builder.on_disk, Some(Some(rom.clone())), "saved as soon as it's opened, not when the turn ends");
     let mut ws = Workspace::open(&ws.root).unwrap();
     assert_eq!(ws.manifest.builder_target.as_ref().map(|t| t.path.clone()), Some(rom.clone()), "craft.json keeps what the builder opened");
 
@@ -4531,16 +4539,26 @@ fn a_later_run_opens_what_the_builder_opened_last_as_it_opened_it() {
 }
 
 /// A build answers its API builder's consent requests itself: the Build tools always, playing and
-/// picturing programs (the Runtime tools) only with runtime study or the play check on, and
+/// picturing programs (the Runtime tools) only with runtime study or the play check on, Frida
+/// (High accuracy's routine cases from the running original) only with runtime study, and
 /// nothing else. A refusal doesn't claim the person said no.
 #[test]
 fn a_build_lets_its_builder_play_games_only_when_the_person_turned_it_on() {
+    use super::RunsAllowed;
     use craft_anything_engine::Toolset;
-    assert!(super::build_consent(Some(Toolset::Build), false));
-    assert!(super::build_consent(Some(Toolset::Runtime), true), "play check or runtime study on");
-    assert!(!super::build_consent(Some(Toolset::Runtime), false), "both off");
-    assert!(!super::build_consent(Some(Toolset::Native), true), "other tools that run code stay refused");
-    assert!(!super::build_consent(None, true));
+    let off = RunsAllowed::default();
+    let play_check = RunsAllowed { runtime: true, study: false };
+    let study = RunsAllowed { runtime: true, study: true };
+    assert!(super::build_consent(Some(Toolset::Build), off));
+    assert!(super::build_consent(Some(Toolset::Runtime), play_check), "play check or runtime study on");
+    assert!(!super::build_consent(Some(Toolset::Runtime), off), "both off");
+    assert!(super::build_consent(Some(Toolset::Frida), study), "runtime study lets it instrument the original");
+    assert!(!super::build_consent(Some(Toolset::Frida), play_check), "the play check alone doesn't");
+    assert!(!super::build_consent(Some(Toolset::Native), study), "other tools that run code stay refused");
+    assert!(!super::build_consent(None, study));
+    let registry = craft_anything_engine::Engine::new(craft_anything_engine::testing::session());
+    let call = registry.registry().get(craft_anything_engine::tools::frida_tools::CALL_TOOL).map(|s| s.toolset);
+    assert_eq!(call, Some(Toolset::Frida), "the call a routine case needs is one of Frida's");
     let engine = craft_anything_engine::Engine::new(craft_anything_engine::testing::session());
     for id in ["runtime_game_start", "runtime_game_pause", "runtime_games_compare"] {
         assert_eq!(engine.registry().get(id).map(|s| s.toolset), Some(Toolset::Runtime), "{id} is a Runtime tool");
@@ -4963,7 +4981,7 @@ fn a_turns_usage_is_saved_as_it_goes() {
 fn a_refusal_by_the_build_says_who_refused() {
     let note = super::consent_refused_note("runtime_game_start");
     assert!(note.contains("The build didn't let the builder run runtime_game_start") && note.contains("Settings"), "{note}");
-    assert!(super::build_consent(Some(craft_anything_engine::Toolset::Build), false), "a Build tool goes ahead, quietly");
+    assert!(super::build_consent(Some(craft_anything_engine::Toolset::Build), super::RunsAllowed::default()), "a Build tool goes ahead, quietly");
 }
 
 /// The lz4 run: `--build-with rust` made a console compressor a macroquad game. A game engine for

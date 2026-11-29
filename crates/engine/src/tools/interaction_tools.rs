@@ -880,13 +880,18 @@ fn pids_stopped(c: &str) -> Vec<Stopped> {
 }
 
 /// Whether a process belongs to this build: its program, the folder it runs in or its command
-/// line is inside one of `roots` (the project, the tool homes it uses).
-fn belongs_to(facts: &craft_anything_platform::process::ProcessFacts, roots: &[PathBuf]) -> bool {
+/// line is inside one of `roots` (the project, the tool homes it uses). Inside means at a folder
+/// boundary: `C:/Apps/SCZ Backup` isn't inside `C:/Apps/SCZ`.
+pub(super) fn belongs_to(facts: &craft_anything_platform::process::ProcessFacts, roots: &[PathBuf]) -> bool {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
     let roots: Vec<String> = roots.iter().map(|r| norm(&r.to_string_lossy())).filter(|r| r.len() > 3).collect();
-    let under = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| roots.iter().any(|r| norm(&p.to_string_lossy()).starts_with(r.as_str())));
-    let line = norm(&facts.command_line);
-    under(&facts.exe) || under(&facts.cwd) || roots.iter().any(|r| line.contains(r.as_str()))
+    let inside = |p: &str, r: &str| p.strip_prefix(r).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let under = |p: &Option<PathBuf>| p.as_ref().map(|p| norm(&p.to_string_lossy())).is_some_and(|p| roots.iter().any(|r| inside(&p, r)));
+    // An argument names a root, or something in it, as a whole word (`"C:\Apps\SCZ Backup\x"` is
+    // one word, and not in `C:\Apps\SCZ`), or after an option's `=`.
+    let words: Vec<String> = commands_in(&facts.command_line).into_iter().flatten().map(|w| norm(&w)).collect();
+    let named = |w: &str, r: &str| inside(w, r) || w.split_once('=').is_some_and(|(_, v)| inside(v, r));
+    under(&facts.exe) || under(&facts.cwd) || words.iter().any(|w| roots.iter().any(|r| named(w, r)))
 }
 
 /// Why a command that stops processes by their id is refused: one of them isn't this build's (see
@@ -925,21 +930,73 @@ fn cut_line(s: &str) -> String {
 /// `start /B cmd /C "…"` "so it isn't killed by the command timeout".
 fn detaches(command: &str) -> Option<String> {
     let c = command.to_ascii_lowercase();
-    let pieces = |text: &str| -> Vec<Vec<String>> {
-        text.split(['&', '|', ';', '\n', '(', ')'])
-            .map(|p| p.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).filter(|w| !w.is_empty()).collect::<Vec<_>>())
-            .filter(|w| !w.is_empty())
-            .collect()
+    (starts_to_run_on(&c, 0) || backgrounds_in_shell(&c)).then(|| {
+        "Commands here run to their end and are stopped at their time limit, with what they started, so a program started to run on after its command returns (`start`, `Start-Process`, `nohup`, `setsid`, `disown` or a lone `&` in sh or bash) is refused: nothing would stop it, or the emulators it starts. Run it in the foreground and raise `timeout_secs` (up to 1,800 s for build_command_run, 7,200 s for build_program_run), split a long job into steps that each finish, or start an emulated machine with `qvm vm start`, which keeps it supervised. The person can allow it in this project's approvals (\"system\").".to_string()
+    })
+}
+
+/// The commands in `text`, each as its words, read as a shell does: commands end at `&`, `|`, `;`,
+/// a line break or a parenthesis outside quotes, and words at spaces outside quotes; a quoted
+/// text is part of its word, without the quotes, so `/c:"(START HERE)"` is one word and starts
+/// nothing. A `'` is a quote only when another one closes it (cmd has none).
+fn commands_in(text: &str) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut commands, mut words, mut word, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
+    let end_word = |words: &mut Vec<String>, word: &mut String, quoted: &mut bool| {
+        if !word.is_empty() || *quoted {
+            words.push(std::mem::take(word));
+        }
+        *quoted = false;
     };
-    let detaching = pieces(&c).iter().any(|words| {
+    let mut i = 0usize;
+    while let Some(&c) = chars.get(i) {
+        let rest = chars.get(i.saturating_add(1)..).unwrap_or_default();
+        let close = rest.iter().position(|&d| d == c);
+        if c == '"' || (c == '\'' && close.is_some()) {
+            let n = close.unwrap_or(rest.len());
+            word.extend(rest.iter().take(n));
+            quoted = true;
+            i = i.saturating_add(n).saturating_add(2);
+            continue;
+        }
+        if matches!(c, '&' | '|' | ';' | '\n' | '(' | ')') {
+            end_word(&mut words, &mut word, &mut quoted);
+            if !words.is_empty() {
+                commands.push(std::mem::take(&mut words));
+            }
+        } else if c.is_whitespace() {
+            end_word(&mut words, &mut word, &mut quoted);
+        } else {
+            word.push(c);
+        }
+        i = i.saturating_add(1);
+    }
+    end_word(&mut words, &mut word, &mut quoted);
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
+}
+
+/// Whether a command in `text` starts a program and returns without waiting for it, including
+/// one in a script handed to another shell (`powershell -Command "…"`, `cmd /c …`, `sh -c "…"`),
+/// which is read again the same way.
+fn starts_to_run_on(text: &str, depth: u32) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    commands_in(text).iter().any(|words| {
         let first = words.first().map(|w| program_name(w)).unwrap_or_default();
         let has = |w: &str| words.iter().any(|x| x == w);
-        (first == "start" && !has("/wait") && !has("/w"))
+        if (first == "start" && !has("/wait") && !has("/w"))
             || (matches!(first, "start-process" | "saps") && !has("-wait"))
             || matches!(first, "nohup" | "setsid" | "disown")
-    }) || backgrounds_in_shell(&c);
-    detaching.then(|| {
-        "Commands here run to their end and are stopped at their time limit, with what they started, so a program started to run on after its command returns (`start`, `Start-Process`, `nohup`, `setsid`, `disown` or a lone `&` in sh or bash) is refused: nothing would stop it, or the emulators it starts. Run it in the foreground and raise `timeout_secs` (up to 1,800 s for build_command_run, 7,200 s for build_program_run), split a long job into steps that each finish, or start an emulated machine with `qvm vm start`, which keeps it supervised. The person can allow it in this project's approvals (\"system\").".to_string()
+        {
+            return true;
+        }
+        let shell = matches!(first, "powershell" | "pwsh" | "cmd" | "bash" | "sh" | "zsh" | "wsl");
+        let script = words.iter().position(|w| matches!(w.as_str(), "-command" | "-c" | "-lc" | "-ic" | "/c" | "/k")).filter(|_| shell);
+        script.is_some_and(|at| starts_to_run_on(&words.get(at.saturating_add(1)..).unwrap_or_default().join(" "), depth.saturating_add(1)))
     })
 }
 
@@ -2008,6 +2065,9 @@ mod tests {
             "setsid ./x",
             "bash -c 'sleep 9 & echo'",
             "wsl bash -lc \"./x &\"",
+            "powershell -NoProfile -Command \"Start-Process x\"",
+            "cmd /c \"start /b x.exe\"",
+            "cmd /c start x.exe",
         ] {
             assert!(detaches(c).is_some_and(|w| w.contains("timeout_secs") && w.contains("qvm vm start")), "{c}");
         }
@@ -2019,6 +2079,12 @@ mod tests {
             "bash -lc \"a && b 2>&1 >x &>y\"",
             "wsl bash -lc \"make\" && echo ok",
             "cargo run",
+            // The System 6 builder's searches for its own "(START HERE)" heading were refused three
+            // times: a quoted word starts nothing.
+            "cd /d D:\\p && findstr /n /c:\"(START HERE)\" /c:\"## (TOP)\" scratch\\FACTS.md && findstr /n /r /c:\".\" scratch\\FACTS.md | find /c \":\"",
+            "cd /d D:\\p && powershell -NoProfile -Command \"$c = Get-Content -Raw scratch\\FACTS.md; Write-Output ('STARTHERE_at=' + $c.IndexOf('(START HERE)'))\"",
+            "echo \"start x\" > notes.txt",
+            "git commit -m \"Start-Process is refused (start /b too)\"",
         ] {
             assert_eq!(detaches(c), None, "{c}");
         }

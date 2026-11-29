@@ -1595,14 +1595,16 @@ impl Worker {
                     // builder's job (they apply the approval policy themselves). Running the
                     // original and the build (the Runtime tools: playing, picturing, watching) is
                     // allowed when the person turned on runtime study or the play check, which
-                    // are their say-so for exactly that; nothing else runs.
+                    // are their say-so for exactly that. Frida, which runs code inside the
+                    // original (High accuracy's routine cases), only with runtime study, and the
+                    // tools reach only the project's and the original's programs. Nothing else.
                     AgentEvent::ConsentNeeded { call_id, tool, .. } => {
                         let toolset = self.engine.registry().get(tool).map(|s| s.toolset);
-                        let runtime_allowed = {
+                        let allowed_runs = {
                             let s = self.engine.session();
-                            s.settings.runtime_study || s.settings.build.play_check
+                            RunsAllowed { runtime: s.settings.runtime_study || s.settings.build.play_check, study: s.settings.runtime_study }
                         };
-                        let allowed = build_consent(toolset, runtime_allowed);
+                        let allowed = build_consent(toolset, allowed_runs);
                         agent.answer_consent(call_id, allowed);
                         answered = Some(if allowed { String::new() } else { consent_refused_note(tool) });
                     }
@@ -1626,8 +1628,13 @@ impl Worker {
                         if *ok && self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::session_tools::OPEN_TOOL) =>
                     {
                         let active = self.engine.session().active().ok().map(|open| craft_anything_engine::target::TargetContext::from_target(&open.target));
-                        if active.is_some() {
+                        // Saved now: a builder's turn lasts hours, and a run that stops mid-turn
+                        // would reopen what it had before.
+                        if active.is_some() && active != ws.manifest.builder_target {
                             ws.manifest.builder_target = active;
+                            if let Err(e) = ws.save() {
+                                log::warn!("Couldn't save the builder's target: {}", e.message);
+                            }
                         }
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
@@ -1976,14 +1983,24 @@ pub(crate) fn switched_engine(recorded: &str, app: &Path) -> Option<&'static sta
 /// person can allow it.
 pub(crate) fn consent_refused_note(tool: &str) -> String {
     format!(
-        "The build didn't let the builder run {tool}: a build allows its Build tools, and the runtime tools when runtime study or the play check is on. To allow it, run {tool} yourself or turn those on in Settings."
+        "The build didn't let the builder run {tool}: a build allows its Build tools, the runtime tools when runtime study or the play check is on, and Frida when runtime study is on. To allow it, run {tool} yourself or turn those on in Settings."
     )
 }
 
-pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, runtime_allowed: bool) -> bool {
+/// What the person's settings let a build's builder run besides its Build tools.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunsAllowed {
+    /// Runtime study or the play check is on: playing, picturing and watching programs.
+    pub runtime: bool,
+    /// Runtime study is on: studying the original as it runs, Frida's instrumentation included.
+    pub study: bool,
+}
+
+pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, allowed: RunsAllowed) -> bool {
     match toolset {
         Some(craft_anything_engine::Toolset::Build) => true,
-        Some(craft_anything_engine::Toolset::Runtime) => runtime_allowed,
+        Some(craft_anything_engine::Toolset::Runtime) => allowed.runtime,
+        Some(craft_anything_engine::Toolset::Frida) => allowed.study,
         _ => false,
     }
 }

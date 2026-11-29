@@ -961,6 +961,7 @@ Rizin debug session status	Rizin 偵錯工作階段狀態
 Rough guide:	概略參考：
 Run	執行
 Run a Frida script	執行 Frida 指令碼
+Call a Frida script's function	呼叫 Frida 腳本的函式
 Run a build command	執行建置命令
 Run a scripted Electron session	執行 Electron 工作階段指令碼
 Run a scripted web session	執行網頁工作階段指令碼

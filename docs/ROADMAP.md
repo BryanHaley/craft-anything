@@ -1544,8 +1544,17 @@ to the project next.
 An open lane: anyone may take these at any time.
 
 ### R3.3 Frida sessions for real
-Owner: open · Status: todo
-- [ ] Replace the in-memory session bookkeeping with real attach, resume and detach
+Owner: open · Status: in progress
+- [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a helper on
+      Frida's own Python module holds each session (`FridaHost`), `frida_script_call` calls a loaded
+      script's export, and a build's builder may use Frida with runtime study on, only on the
+      project's and the original's programs
+- [x] Run the session tools against a real program with Frida installed: Frida 17.29.0 on
+      Windows 11, a 64-bit and a 32-bit program, through `a_live_session_calls_the_programs_own_functions`
+      (spawn paused, load, call exports paused and running, resume, show, unload, end and stop,
+      and the one-shot `frida_instrument_run`)
+- [ ] The same against a real game (SCZ, VB6) and on macOS and Linux; `frida_devices_find` and
+      `frida_targets_list` weren't part of the live run
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression

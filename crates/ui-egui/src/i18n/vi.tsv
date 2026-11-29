@@ -961,6 +961,7 @@ Rizin debug session status	Trạng thái phiên gỡ lỗi Rizin
 Rough guide:	Hướng dẫn sơ bộ:
 Run	Chạy
 Run a Frida script	Chạy một tập lệnh Frida
+Call a Frida script's function	Gọi một hàm của script Frida
 Run a build command	Chạy một lệnh dựng
 Run a scripted Electron session	Chạy một phiên Electron theo kịch bản
 Run a scripted web session	Chạy một phiên web theo kịch bản
