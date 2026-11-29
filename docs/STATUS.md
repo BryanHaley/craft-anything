@@ -563,7 +563,12 @@ launch or preview was run for this documentation correction.
 - Several projects build at once (`[build] parallel`, 2 by default; Settings → Builds); more wait
   their turn. Queued builds start on their own as places come free, from MCP too. A build with an
   API key works alone, for now: it shares the app's session, so others wait for it and it for them.
-- Engine gaps from the audit: Frida session tools are partly simulated; imports outside the
+- Frida sessions are real (R3.3): `frida_session_begin` attaches or spawns paused through a helper
+  on Frida's Python module, scripts stay loaded between calls, `frida_script_call` calls their
+  exports, and a build allows them with runtime study on, for its own and the original's programs
+  only. Run live with Frida 17.29.0 on Windows against a 64-bit and a 32-bit program (an ignored
+  test, `CRAFT_ANYTHING_LIVE_FRIDA`); not yet against a real game, or on macOS or Linux.
+- Engine gaps from the audit: imports outside the
   argument-count table show only the arguments set in the calling block. See tool-status.md.
 
 ## Next

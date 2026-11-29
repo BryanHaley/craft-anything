@@ -961,6 +961,7 @@ Rizin debug session status	Stav ladicí relace Rizin
 Rough guide:	Orientační vodítko:
 Run	Spustit
 Run a Frida script	Spustit skript Frida
+Call a Frida script's function	Zavolat funkci skriptu Frida
 Run a build command	Spustit příkaz sestavení
 Run a scripted Electron session	Spustit skriptovanou relaci Electron
 Run a scripted web session	Spustit skriptovanou webovou relaci

@@ -961,6 +961,7 @@ Rizin debug session status	สถานะเซสชันดีบัก Rizi
 Rough guide:	คำแนะนำคร่าว ๆ:
 Run	รัน
 Run a Frida script	รันสคริปต์ Frida
+Call a Frida script's function	เรียกฟังก์ชันของสคริปต์ Frida
 Run a build command	รันคำสั่งสร้าง
 Run a scripted Electron session	รันเซสชัน Electron ที่เขียนสคริปต์
 Run a scripted web session	รันเซสชันเว็บที่เขียนสคริปต์

@@ -961,6 +961,7 @@ Rizin debug session status	Rizini silumisseansi olek
 Rough guide:	Ligikaudne juhend:
 Run	Käivita
 Run a Frida script	Käivita Frida skript
+Call a Frida script's function	Kutsu Frida skripti funktsiooni
 Run a build command	Käivita ehituse käsk
 Run a scripted Electron session	Käivita skriptitud Electroni seanss
 Run a scripted web session	Käivita skriptitud veebiseanss

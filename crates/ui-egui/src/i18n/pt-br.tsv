@@ -961,6 +961,7 @@ Rizin debug session status	Estado da sessão de depuração Rizin
 Rough guide:	Referência aproximada:
 Run	Executar
 Run a Frida script	Executar um script Frida
+Call a Frida script's function	Chamar uma função de um script Frida
 Run a build command	Executar um comando de build
 Run a scripted Electron session	Executar uma sessão Electron automatizada
 Run a scripted web session	Executar uma sessão web automatizada

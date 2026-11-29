@@ -1296,6 +1296,7 @@ Rizin command	Commande Rizin
 Rizin debug command	Commande de débogage Rizin
 Rizin debug session status	État de la session de débogage Rizin
 Run a Frida script	Exécuter un script Frida
+Call a Frida script's function	Appeler une fonction d'un script Frida
 Run a build command	Exécuter une commande de build
 Run a scripted Electron session	Exécuter une session Electron scriptée
 Run a scripted web session	Exécuter une session web scriptée

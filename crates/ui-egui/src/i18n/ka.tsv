@@ -979,6 +979,7 @@ Rizin debug session status	Rizin-ის გამართვის სესი
 Rough guide:	მიახლოებით:
 Run	გაშვება
 Run a Frida script	Frida-ს სკრიპტის გაშვება
+Call a Frida script's function	Frida-ს სკრიპტის ფუნქციის გამოძახება
 Run a build command	აწყობის ბრძანების გაშვება
 Run a scripted Electron session	Electron-ის სკრიპტული სესიის გაშვება
 Run a scripted web session	სკრიპტული ვებსესიის გაშვება

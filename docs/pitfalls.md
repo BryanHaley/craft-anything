@@ -320,6 +320,24 @@ with one `build_file_read`, which returns at most 256 KiB, so it told the System
 the file grew. A tool that pages answers for one page: to measure a whole file, read until `more`
 is false, and check a logged number against the file once.
 
+**A tool a brief recommends that the build refuses.** The High accuracy brief told builders to take
+routine cases by calling the original's functions with Frida, but a build answers its API
+builder's consent itself and allowed only the Build and Runtime tools, so every Frida call would
+have been refused; and its "sessions" were bookkeeping, so a script was gone by the next call.
+When a brief names a tool, check that the build's consent lets that builder run it and that it
+does what the brief says.
+
+**A refusal that read inside quotes.** The check that refuses starting a program to run on split
+the whole command at parentheses, quotes and all, so `findstr /c:"(START HERE)"` began a piece
+with the word `start`, and the System 6 builder's three searches for its own heading were
+refused. Read a command as its shell does: split it outside quotes, keep a quoted text in its
+word, and read a script handed to `powershell -Command`, `cmd /c` or `sh -c` again the same way.
+Test each refusal with its words inside a quoted argument.
+
+**"Inside a folder" by text prefix.** The check that a process belongs to a build compared paths
+with `starts_with`, so `C:/Apps/SCZ Backup/SCZ.exe` was inside `C:/Apps/SCZ`. Compare at a folder
+boundary (the rest is empty or starts with `/`), and test a folder named like the root.
+
 **A ✓ that broke a builder's scripts.** We read every program's output as UTF-8, but Python on
 Windows writes to a pipe in the ANSI code page, so a script printing ✓ died with
 `UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start

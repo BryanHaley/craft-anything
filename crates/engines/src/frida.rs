@@ -9,11 +9,15 @@
 //! the CLI as process arguments. It is never logged, returned, or placed in evidence.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
-use craft_anything_platform::process::{Cancel, Output, Process};
+use craft_anything_platform::process::{Cancel, Output, Process, RunningProcess, StdinMode};
 use serde::Serialize;
+use serde_json::Value;
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::ChildStdin;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 /// Default deadline for a quick Frida query (listing devices or processes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -250,6 +254,204 @@ impl Frida {
     }
 }
 
+/// The helper a [`FridaHost`] runs: it holds one Frida session through Frida's own Python module.
+const HOST_PY: &str = include_str!("frida_host.py");
+/// How long a host may take to say it's ready (Python starting and importing frida).
+const HOST_READY: Duration = Duration::from_secs(20);
+/// A host lives at most this long; it also ends itself after 30 minutes without a request.
+const HOST_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+/// Longest line a host may answer with (a script's messages, handed out together).
+const HOST_LINE: usize = 16 * 1024 * 1024;
+
+impl Frida {
+    /// The Python interpreters that may have Frida's module, best first: the one beside `frida`
+    /// (a virtual environment's `bin/` or `Scripts\`, pipx's included), the install above a
+    /// Windows `Scripts\` folder, the one `frida`'s `#!` line names, then `python3` and `python`.
+    pub fn python_candidates(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        for name in ["python.exe", "python3", "python"] {
+            out.push(dir.join(name));
+        }
+        if let Some(up) = dir.parent() {
+            out.push(up.join("python.exe"));
+        }
+        if let Some(interpreter) = shebang_interpreter(&self.path) {
+            out.push(interpreter);
+        }
+        for name in ["python3", "python"] {
+            out.extend(craft_anything_platform::which::which(name));
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|p| p.is_file() && seen.insert(p.clone()));
+        out
+    }
+
+    /// Start a session host with the first of `pythons` that imports Frida's module.
+    /// `module_dir` goes first on its module path (tests put a stand-in there).
+    pub fn host(&self, pythons: &[PathBuf], module_dir: Option<&Path>) -> Result<FridaHost, ToolError> {
+        let mut tried = Vec::new();
+        for python in pythons {
+            match FridaHost::start(python, module_dir, self.cancel.clone()) {
+                Ok(host) => return Ok(host),
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(e) => tried.push(format!("{}: {}", python.display(), e.message)),
+            }
+        }
+        let tried = if tried.is_empty() { " No Python was found.".to_string() } else { format!(" Tried: {}", tried.join("; ")) };
+        Err(ToolError::new(ErrorCode::EngineMissing, "No Python with Frida's module was found for a lasting session.").with_remediation(format!(
+            "Lasting sessions use the Python that frida-tools was installed into: install frida-tools with that Python (`python -m pip install frida-tools`), or use frida_instrument_run, which needs only the frida command.{tried}"
+        )))
+    }
+}
+
+/// The program a script's `#!` line runs, unless it's `env` (then PATH decides, as below).
+fn shebang_interpreter(script: &Path) -> Option<PathBuf> {
+    let mut head = vec![0u8; 512];
+    let n = std::io::Read::read(&mut std::fs::File::open(script).ok()?, &mut head).ok()?;
+    let head = head.get(..n)?;
+    let line = head.split(|c| *c == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    let first = line.strip_prefix("#!")?.split_whitespace().next()?.to_string();
+    (!first.ends_with("/env")).then(|| PathBuf::from(first))
+}
+
+/// One lasting Frida session, held by a helper process ([`HOST_PY`]) that answers one request per
+/// line. Dropping it ends the helper: its stdin closes, so it detaches and exits, and one that
+/// doesn't is stopped.
+pub struct FridaHost {
+    process: RunningProcess,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    next: u64,
+    dir: PathBuf,
+    /// The Frida version the helper imported.
+    pub frida_version: Option<String>,
+}
+
+impl FridaHost {
+    fn start(python: &Path, module_dir: Option<&Path>, cancel: Option<Cancel>) -> Result<FridaHost, ToolError> {
+        let dir = private_dir()?;
+        let script = dir.join("frida_host.py");
+        let started = (|| {
+            craft_anything_platform::fs::write_atomic(&script, HOST_PY.as_bytes())?;
+            let (tx, lines) = channel();
+            let mut p = Process::new(python)
+                .arg("-X")
+                .arg("utf8")
+                .arg("-E")
+                .arg(&script)
+                .stdin(StdinMode::Piped)
+                .timeout(HOST_LIFETIME)
+                .stdout_cap(HOST_LINE)
+                .on_stdout_line(move |l| {
+                    let _ = tx.send(l.to_string());
+                })
+                .label("Frida's session host")
+                .remediation(INSTALL);
+            if let Some(m) = module_dir {
+                p = p.arg("--path").arg(m);
+            }
+            if let Some(c) = cancel {
+                p = p.cancel(c);
+            }
+            let mut process = p.spawn()?;
+            let stdin = process.take_stdin();
+            let mut host = FridaHost { process, stdin, lines, next: 1, dir: dir.clone(), frida_version: None };
+            let ready = host.read_answer(0, Instant::now() + HOST_READY)?;
+            host.frida_version = ready.get("frida").and_then(Value::as_str).map(str::to_string);
+            Ok(host)
+        })();
+        if started.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        started
+    }
+
+    /// Send one request (`op` and its fields) and wait up to `limit` for its answer.
+    pub fn request(&mut self, op: &str, mut fields: Value, limit: Duration) -> Result<Value, ToolError> {
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        if let Some(o) = fields.as_object_mut() {
+            o.insert("id".into(), Value::from(id));
+            o.insert("op".into(), Value::from(op));
+        }
+        let mut line = fields.to_string();
+        line.push('\n');
+        let stdin = self.stdin.as_mut().ok_or_else(ended)?;
+        stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).map_err(|_| ended())?;
+        self.read_answer(id, Instant::now() + limit)
+    }
+
+    fn read_answer(&mut self, id: u64, deadline: Instant) -> Result<Value, ToolError> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Frida's session host didn't answer in time.")
+                    .with_remediation("The target may be busy or stopped in a debugger. End the session and begin a new one."));
+            }
+            match self.lines.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(line) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if v.get("id").and_then(Value::as_u64) != Some(id) {
+                        continue;
+                    }
+                    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return Ok(v);
+                    }
+                    let error = v.get("error").and_then(Value::as_str).unwrap_or("it gave no reason").to_string();
+                    let missing = v.get("missing_module").and_then(Value::as_bool) == Some(true);
+                    let code = if missing { ErrorCode::EngineMissing } else { ErrorCode::ProgramFailed };
+                    return Err(ToolError::new(code, format!("Frida: {error}")));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.process.is_finished() {
+                        return Err(ended());
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(ended()),
+            }
+        }
+    }
+
+    /// Whether the helper is still running.
+    pub fn alive(&mut self) -> bool {
+        !self.process.is_finished()
+    }
+}
+
+impl Drop for FridaHost {
+    fn drop(&mut self) {
+        // Closing stdin tells the helper to detach and exit; one that doesn't is stopped.
+        self.stdin = None;
+        if self.process.wait_timeout(Duration::from_secs(3)).is_none() {
+            self.process.kill_and_wait(Duration::from_secs(3));
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ended() -> ToolError {
+    ToolError::new(ErrorCode::ProgramFailed, "Frida's session host has ended.").with_remediation("Begin a new session with frida_session_begin.")
+}
+
+/// A new folder of our own for the helper script: Python puts a script's folder first on its
+/// module path, so a shared folder could hand it someone else's `frida.py`.
+fn private_dir() -> Result<PathBuf, ToolError> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("craft-anything-frida-{}-{n}-{nanos}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ToolError::io(dir.display(), e)),
+        }
+    }
+    Err(ToolError::internal("couldn't make a folder for Frida's session host"))
+}
+
 /// How a script run attaches to its target.
 #[derive(Debug, Clone)]
 pub enum Attach {
@@ -457,6 +659,97 @@ mod tests {
         };
         let err = frida.list_devices(Some(&selector)).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadInput);
+    }
+
+    /// A Python that runs, for the session host's tests; none (the test says so and passes) on a
+    /// machine without one. The Microsoft Store's `python3` alias is skipped: it doesn't run.
+    fn test_python() -> Option<PathBuf> {
+        ["python3", "python"]
+            .into_iter()
+            .flat_map(craft_anything_platform::which::which_all)
+            .find(|p| Process::new(p).arg("-c").arg("pass").timeout(Duration::from_secs(20)).run().is_ok_and(|o| o.success))
+    }
+
+    /// A folder with the stand-in `frida` module, and its record of what it was asked.
+    fn stand_in() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frida.py"), include_str!("frida_stand_in.py")).unwrap();
+        let log = dir.path().join("events.log");
+        (dir, log)
+    }
+
+    /// R3.3: a session stays attached between calls. One host spawns a program paused, loads a
+    /// script whose output is kept, calls one of its exports with given arguments, resumes the
+    /// program, unloads the script and detaches, each as its own request.
+    #[test]
+    fn a_session_host_keeps_one_session_across_requests() {
+        let Some(python) = test_python() else {
+            eprintln!("no Python here: the session host isn't tested");
+            return;
+        };
+        let (dir, log) = stand_in();
+        let mut host = Frida::new("/nonexistent/frida").host(&[python], Some(dir.path())).unwrap();
+        assert_eq!(host.frida_version.as_deref(), Some("0.0-stand-in"));
+        let t = Duration::from_secs(20);
+        let begun =
+            host.request("begin", serde_json::json!({"mode": "spawn", "program": "C:/Games/game.exe", "argv": ["-w"], "device_id": "local"}), t).unwrap();
+        assert_eq!((begun["pid"].as_u64(), begun["state"].as_str()), (Some(4242), Some("paused")));
+        let source = "console.log(\"hello\"); send(7); rpc.exports = { add(a, b) { return a + b; } };";
+        let loaded = host.request("load", serde_json::json!({"source": source}), t).unwrap();
+        let script = loaded["script_id"].as_str().unwrap().to_string();
+        let got = host.request("messages", serde_json::json!({"wait_ms": 0}), t).unwrap();
+        let kinds: Vec<&str> = got["messages"].as_array().unwrap().iter().filter_map(|m| m["kind"].as_str()).collect();
+        assert_eq!(kinds, ["log", "send"], "{got}");
+        assert_eq!(got["messages"][1]["payload"], 7);
+        let called = host.request("call", serde_json::json!({"script_id": script, "export": "add", "args": [2, 3]}), t).unwrap();
+        assert_eq!(called["result"], 5, "the export ran with the arguments given");
+        let missing = host.request("call", serde_json::json!({"script_id": "s99", "export": "add", "args": []}), t).unwrap_err();
+        assert!(missing.message.contains("no script s99"), "{}", missing.message);
+        assert!(host.alive(), "a refused request doesn't end the session");
+        host.request("resume", serde_json::json!({}), t).unwrap();
+        host.request("unload", serde_json::json!({"script_id": script}), t).unwrap();
+        let ended = host.request("end", serde_json::json!({}), t).unwrap();
+        assert_eq!(ended["target_stopped"], false, "a resumed program is left running");
+        drop(host);
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(events.lines().collect::<Vec<_>>(), ["spawn C:/Games/game.exe -w", "attach 4242 on local", "load", "resume 4242", "unload", "detach"]);
+    }
+
+    /// A program spawned paused and never resumed never ran; left alone it would wait for good.
+    /// When its session's owner goes away without ending it, the host stops it.
+    #[test]
+    fn a_spawned_program_never_resumed_is_stopped_when_its_session_goes() {
+        let Some(python) = test_python() else { return };
+        let (dir, log) = stand_in();
+        let mut host = Frida::new("/nonexistent/frida").host(&[python], Some(dir.path())).unwrap();
+        host.request("begin", serde_json::json!({"mode": "spawn", "program": "C:/Games/game.exe"}), Duration::from_secs(20)).unwrap();
+        drop(host);
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert!(events.lines().any(|l| l == "kill 4242"), "{events}");
+    }
+
+    /// A Python without Frida's module is named, with what to install; a remote device's
+    /// options reach Frida through the pipe, never the command line.
+    #[test]
+    fn a_python_without_frida_says_what_to_install() {
+        let Some(python) = test_python() else { return };
+        let probe = Process::new(&python).arg("-E").arg("-c").arg("import frida").timeout(Duration::from_secs(20)).run();
+        if probe.is_ok_and(|o| o.success) {
+            eprintln!("this Python has Frida's module: the missing case isn't tested");
+            return;
+        }
+        let empty = tempfile::tempdir().unwrap();
+        let err = Frida::new("/nonexistent/frida").host(&[python], Some(empty.path())).err().unwrap();
+        assert_eq!(err.code, ErrorCode::EngineMissing);
+        assert!(err.remediation.as_deref().unwrap_or("").contains("pip install frida-tools"), "{err:?}");
+        let (dir, log) = stand_in();
+        let python = test_python().unwrap();
+        let mut host = Frida::new("/nonexistent/frida").host(&[python], Some(dir.path())).unwrap();
+        let remote = serde_json::json!({"address": "10.0.0.5:27042", "token": "sk-test"});
+        host.request("begin", serde_json::json!({"mode": "attach", "pid": 77, "remote": remote}), Duration::from_secs(20)).unwrap();
+        drop(host);
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert!(events.contains("remote 10.0.0.5:27042 with token") && events.contains("attach 77 on 10.0.0.5:27042"), "{events}");
     }
 
     #[test]

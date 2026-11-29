@@ -958,6 +958,7 @@ Rizin debug session status	Состояние отладочной сессии 
 Rough guide:	Грубое руководство:
 Run	Запустить
 Run a Frida script	Запустить скрипт Frida
+Call a Frida script's function	Вызвать функцию скрипта Frida
 Run a build command	Запустить команду сборки
 Run a scripted Electron session	Запустить записанную сессию Electron
 Run a scripted web session	Запустить записанную веб-сессию

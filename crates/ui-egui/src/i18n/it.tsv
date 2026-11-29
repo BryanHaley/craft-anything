@@ -963,6 +963,7 @@ Rizin debug session status	Stato della sessione di debug Rizin
 Rough guide:	Guida approssimativa:
 Run	Esegui
 Run a Frida script	Esegui uno script Frida
+Call a Frida script's function	Chiama una funzione di uno script Frida
 Run a build command	Esegui un comando di build
 Run a scripted Electron session	Esegui una sessione Electron con script
 Run a scripted web session	Esegui una sessione web con script
