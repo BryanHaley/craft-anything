@@ -84,6 +84,30 @@ pub fn facts_reminder(chars: Option<usize>) -> String {
     }
 }
 
+/// Pages of the facts file read to measure it ([`facts_size`]): 64 of 256 KiB is 16 MiB.
+const MAX_FACTS_PAGES: usize = 64;
+
+/// How many characters the facts file holds, all of it. `build_file_read` returns one page of up
+/// to 256 KiB, and the System 6 builder's 1.4 MB file was measured from its first page alone, so
+/// the reminder told it the file was 255 KB. Reads page after page; past [`MAX_FACTS_PAGES`] the
+/// count is what was read. None: no facts file.
+fn facts_size(host: &dyn ToolHost) -> Option<usize> {
+    let mut chars = 0usize;
+    let mut offset = 0usize;
+    for _ in 0..MAX_FACTS_PAGES {
+        let input = json!({"path": crate::compact::FACTS_FILE, "offset": offset});
+        let v = host.call("build_file_read", input, false, CancelToken::default()).ok()?.to_json();
+        let page = v.get("result").unwrap_or(&v);
+        chars = chars.saturating_add(page.get("text").and_then(Value::as_str)?.chars().count());
+        let lines = page.get("lines").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        if page.get("more").and_then(Value::as_bool) != Some(true) || lines == 0 {
+            break;
+        }
+        offset = offset.saturating_add(lines);
+    }
+    Some(chars)
+}
+
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
@@ -1253,10 +1277,7 @@ impl AgentLoop {
     /// How long the facts file is, in characters (up to the first page a read returns, which is
     /// past [`LARGE_FACTS_CHARS`]); `None` when it isn't there.
     fn facts_chars(&self) -> Option<usize> {
-        let out = self.host.call("build_file_read", json!({"path": crate::compact::FACTS_FILE}), false, CancelToken::default()).ok()?;
-        let v = out.to_json();
-        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?;
-        Some(text.chars().count())
+        facts_size(self.host.as_ref())
     }
 
     fn facts_text(&self) -> Option<String> {
@@ -3307,6 +3328,53 @@ pub(crate) mod tests {
         assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
         assert!(!large.contains("comes back word for word"), "not true of a large file: {large}");
         assert!(large.contains("the version before is kept in scratch/facts-history/"), "{large}");
+    }
+
+    /// A host whose facts file comes back in pages of two lines, as `build_file_read` pages a
+    /// large one.
+    struct PagedFacts(Vec<String>);
+
+    impl ToolHost for PagedFacts {
+        fn tools(&self, _enabled: &BTreeSet<Toolset>) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        fn toolset_of(&self, _id: &str) -> Option<Toolset> {
+            Some(Toolset::Core)
+        }
+        fn call(&self, _id: &str, input: Value, _consent: bool, _c: CancelToken) -> Result<ToolOutput, ToolError> {
+            let start = input["offset"].as_u64().unwrap_or(0) as usize;
+            let page: Vec<&String> = self.0.iter().skip(start).take(2).collect();
+            let text: String = page
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{l}
+"
+                    )
+                })
+                .collect();
+            Ok(ToolOutput::Value(json!({"offset": start, "lines": page.len(), "more": start + page.len() < self.0.len(), "text": text})))
+        }
+        fn journal(&self, _kind: &str, _entry: Value) {}
+        fn investigation(&self) -> String {
+            String::new()
+        }
+        fn clean_room(&self) -> bool {
+            false
+        }
+        fn title(&self, id: &str) -> String {
+            id.into()
+        }
+    }
+
+    /// The reminder told the System 6 builder its 1.4 MB facts file was 255 KB: it was measured
+    /// from the first page `build_file_read` returns. Every page counts.
+    #[test]
+    fn the_facts_file_is_measured_whole_not_by_its_first_page() {
+        let lines: Vec<String> = (0..5).map(|i| "x".repeat(10 + i)).collect();
+        let whole: usize = lines.iter().map(|l| l.len() + 1).sum();
+        assert_eq!(facts_size(&PagedFacts(lines)), Some(whole));
+        assert_eq!(facts_size(&PagedFacts(Vec::new())), Some(0));
     }
 
     /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
