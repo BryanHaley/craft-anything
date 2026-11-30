@@ -237,8 +237,23 @@ fn as_text(bytes: &[u8]) -> Option<String> {
     (controls * 50 <= s.len().max(1)).then(|| s.to_string())
 }
 
+/// The tool `program` names, when it names one of ours rather than a program: the System 6
+/// builder ran `build_program_run` on `native_function_emulate` twice and was told the program
+/// "isn't installed or isn't on your PATH", which points the wrong way.
+fn tool_named(program: &str) -> Option<&'static str> {
+    let name = program.trim();
+    if name.is_empty() || name.contains(['/', '\\', '.', ' ']) {
+        return None;
+    }
+    crate::tools::all().into_iter().map(|s| s.id).find(|id| *id == name)
+}
+
 fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ProgramParams = parse_params(params)?;
+    if let Some(id) = tool_named(&p.program) {
+        return Err(ToolError::invalid(format!("{id} is one of your tools, not a program: call {id} itself, with its own parameters."))
+            .with_remediation("build_program_run runs a program file: one in the project (a path like bin/tool.exe) or one on PATH."));
+    }
     let ws = workspace(ctx)?;
     let program = program_path(ctx, &ws, &p.program)?;
     let cwd = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
@@ -2040,6 +2055,25 @@ mod tests {
         assert!(ws.app_dir().join("s.plain.lz4").is_file());
         let v = call(&e, "build_command_run", json!({"command": "echo built"})).unwrap();
         assert!(v.get("warnings").is_none(), "only files this run made: {v}");
+    }
+
+    /// The System 6 builder ran `build_program_run` on `native_function_emulate` and was told it
+    /// "isn't installed or isn't on your PATH". A tool's name is answered as a tool, before
+    /// anything is looked up or run; a program that only looks like one is still looked for.
+    #[test]
+    fn a_tools_name_given_as_a_program_says_to_call_the_tool() {
+        let (_d, _ws, e) = building();
+        let err = call(&e, "build_program_run", json!({"program": "native_function_emulate"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert!(
+            err.message.contains("native_function_emulate is one of your tools") && err.message.contains("call native_function_emulate itself"),
+            "{}",
+            err.message
+        );
+        assert_eq!(tool_named(" build_file_read "), Some("build_file_read"));
+        for not in ["native_function_emulate.exe", "bin/native_function_emulate", "python", "", "run tools"] {
+            assert_eq!(tool_named(not), None, "{not:?}");
+        }
     }
 
     /// The lz4 run lost about 25 minutes to quoting in probe scripts. A program runs with its
