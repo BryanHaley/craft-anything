@@ -597,6 +597,8 @@ pub struct CraftApp {
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.
     backends_read: u64,
+    /// The AIs were asked for (`refresh_backends`); until the first answer, outside requests wait.
+    backends_asked: bool,
     /// What has been typed in each API backend's key field, kept across frames and after a failed
     /// save.
     pub backend_key_inputs: std::collections::BTreeMap<String, String>,
@@ -641,6 +643,8 @@ pub struct CraftApp {
     /// Pauses and resumes asked from outside the app, read off the disk by a thread of their own
     /// ([`CraftApp::watch_run_requests`]).
     pub run_requests: Option<std::sync::mpsc::Receiver<Vec<craft_anything_engine::run_requests::RunRequest>>>,
+    /// Requests read before the AIs were: a resume then would find no builder and ask to set one up.
+    pub held_run_requests: Vec<craft_anything_engine::run_requests::RunRequest>,
     /// A build asked something since the last frame: the taskbar flashes if the window is behind.
     attention: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
@@ -736,6 +740,7 @@ impl CraftApp {
             backend_keys: None,
             backend_keys_request: 0,
             backends_read: 0,
+            backends_asked: false,
             backend_key_inputs: Default::default(),
             backend_key_pending: Default::default(),
             facts: Default::default(),
@@ -755,6 +760,7 @@ impl CraftApp {
             asking: Default::default(),
             pausing: Default::default(),
             run_requests: None,
+            held_run_requests: Vec::new(),
             pending_consent: Default::default(),
             next_consent: 1,
             attention: false,
@@ -1451,6 +1457,7 @@ impl CraftApp {
 
     pub fn refresh_backends(&mut self) {
         let hub = self.hub.clone();
+        self.backends_asked = true;
         self.jobs.spawn("Read AI settings", false, move |_| Ok(backends(&hub)));
     }
 
@@ -2139,7 +2146,13 @@ impl CraftApp {
     /// Act on the pauses and resumes the watcher found.
     pub fn take_run_requests(&mut self) {
         let found: Vec<_> = self.run_requests.as_ref().map(|rx| rx.try_iter().flatten().collect()).unwrap_or_default();
-        for request in found {
+        self.held_run_requests.extend(found);
+        // Requests left while the app was closed are read at once, before the AIs: a resume then
+        // found no builder. They wait for the first read of the AIs.
+        if self.backends_asked && self.backends_read == 0 {
+            return;
+        }
+        for request in std::mem::take(&mut self.held_run_requests) {
             self.act_on_run_request(request);
         }
     }

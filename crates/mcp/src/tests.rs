@@ -886,6 +886,7 @@ fn stdio_batch_rejection_transcript() {
     assert_eq!(out[3], craft_mcp_server::response(json!(3), json!({})));
 }
 
+/// A Build tool on a build's server no longer asks, so this waits on a tool that still does.
 #[test]
 fn stdio_cancel_inflight_tool_call_transcript() {
     use craft_anything_engine::inbox::{Inbox, InboxDir};
@@ -903,7 +904,7 @@ fn stdio_cancel_inflight_tool_call_transcript() {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             if self.pos >= self.current.len() {
                 self.current = match self.step {
-                    0 => b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"build_command_run\",\"arguments\":{\"command\":\"echo hi\"}}}\n",
+                    0 => b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"project_play\",\"arguments\":{}}}\n",
                     1 => {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         while self.inbox.pending().is_empty() {
@@ -1004,6 +1005,54 @@ fn stdio_cancel_running_job_transcript() {
     assert!(!ws.app_dir().join("finished.txt").exists(), "cancelled running job must be aborted before completion");
     assert!(out.iter().all(|m| m["id"] != json!(1)), "cancelled running call must not emit a response: {out:?}");
     assert_eq!(out, vec![craft_mcp_server::response(json!(2), json!({}))]);
+}
+
+/// SCZ's Claude Code builder waited on "May I allow: Run a build command?" for each build command:
+/// its tool server asked as any client's would. A build's server (one with an inbox) runs the
+/// Build tools without a card, as the built-in builder does; a server with no build still asks.
+#[test]
+fn a_builds_server_runs_build_commands_without_asking() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let call = |inbox: Option<&Workspace>| {
+        let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+        assert!(engine.session().settings.ask_before_running);
+        if let Some(ws) = inbox {
+            engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        }
+        let line = format!(
+            "{}
+",
+            req(1, "tools/call", json!({"name": "build_command_run", "arguments": {"command": "echo built"}}))
+        );
+        let buf = Buf::default();
+        serve(engine, ServerOptions { all_tools: true, ..Default::default() }, std::io::Cursor::new(line.into_bytes()), Box::new(buf.clone())).unwrap();
+        let out: Vec<Value> = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        out.into_iter().find(|m| m["id"] == json!(1)).unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    // A card that is posted anyway is answered "no" at once, so the call fails rather than waits.
+    let (inbox, done) = (Inbox::new(ws.inbox_dir()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d, p) = (done.clone(), posted.clone());
+    let refuser = std::thread::spawn(move || {
+        while !d.load(Ordering::SeqCst) {
+            for r in inbox.pending() {
+                p.store(true, Ordering::SeqCst);
+                let _ = inbox.answer(&r.id, &Answer { allow: Some(false), ..Default::default() });
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let built = call(Some(&ws));
+    done.store(true, Ordering::SeqCst);
+    refuser.join().unwrap();
+    assert!(!posted.load(Ordering::SeqCst), "no card was posted");
+    assert_eq!(built["result"]["isError"], json!(false), "{built}");
+    assert!(built.to_string().contains("built"), "{built}");
+    let asked = call(None);
+    assert!(asked.to_string().contains("needs your OK"), "{asked}");
 }
 
 /// SCZ's person answered "Always for this project" to starting a Frida session, then was asked

@@ -662,7 +662,7 @@ impl Server {
         {
             self.enable(spec.toolset);
         }
-        let consent = if self.opts.allow_run { Consent::Granted } else { Consent::NotAsked };
+        let consent = if self.opts.allow_run || self.builds_with(name) { Consent::Granted } else { Consent::NotAsked };
         let out = self.out.clone();
         let pt = progress_token.cloned();
         let last = Mutex::new(None::<Instant>);
@@ -700,6 +700,14 @@ impl Server {
     /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
     /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
     /// about again (#563: it was asked every time, whatever was chosen).
+    /// A build's own server (started with `--inbox`) and one of the Build tools: building is what
+    /// the person started it for, so it's allowed, as the built-in builder's are. An approval card
+    /// for every build command left a build waiting on someone to press Allow.
+    fn builds_with(&self, name: &str) -> bool {
+        self.engine.registry().get(name).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build)
+            && self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>().is_some()
+    }
+
     fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<bool> {
         let dir = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>()?;
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());

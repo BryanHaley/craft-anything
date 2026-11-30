@@ -4673,6 +4673,41 @@ fn a_build_is_paused_and_resumed_from_outside_the_app() {
     assert_eq!(runs.started().len(), 2);
 }
 
+/// A resume left while the app was closed is read on its first frame, before the AIs are: it
+/// waits for them, rather than finding no builder and asking to set one up.
+#[test]
+fn a_resume_left_while_the_app_was_closed_waits_for_the_ais() {
+    use craft_anything_ai::rebuild::StandIns;
+    use craft_anything_engine::run_requests::{RunAction, RunRequest};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let a = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = a.root.clone();
+    tx.send(vec![RunRequest { version: 1, action: RunAction::Resume, project: root, message: None, at_ms: 1 }]).unwrap();
+    let mut h = harness(move || {
+        let mut app = stand_in_app(dir, &r);
+        app.run_requests = Some(rx);
+        // As at startup: the AIs are asked for, and the request is read before they answer.
+        app.refresh_backends();
+        app.take_run_requests();
+        app
+    });
+    assert!(runs.continued().is_empty(), "nothing resumed before the AIs are read");
+    assert!(h.state().state.modal.is_none(), "and no setup asked for");
+    for _ in 0..50 {
+        h.run_steps(1);
+        if !runs.continued().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(runs.continued(), vec![a.root.clone()], "carried on once they are");
+    assert!(h.state().state.modal.is_none(), "without asking to set up a builder");
+}
+
 /// #1300: the app's version can be seen on every system, under Settings → About at the bottom of
 /// the tab list (only macOS has an About in its menu bar).
 #[test]
