@@ -113,9 +113,17 @@ pub struct ExternalEngine {
     /// Whether Settings → Engines has a path override for it (`ToolPaths`). Ghidra has its own folder setting.
     pub path_setting: bool,
     pub install: Install,
+    /// A file that makes a folder set as this engine's path the engine itself: a source checkout
+    /// run by its own launcher (qvm's `python -m qvm`), with no executable inside to find.
+    pub checkout: Option<&'static str>,
 }
 
 impl ExternalEngine {
+    /// The same engine, also found as a source checkout: a folder holding `marker`.
+    const fn with_checkout(self, marker: &'static str) -> ExternalEngine {
+        ExternalEngine { checkout: Some(marker), ..self }
+    }
+
     /// The executable names to look for on this computer.
     pub fn host_exes(&self) -> &'static [&'static str] {
         if cfg!(windows) { self.exes_windows } else { self.exes }
@@ -405,7 +413,18 @@ const fn manual(
     exes: &'static [&'static str],
     exes_windows: &'static [&'static str],
 ) -> ExternalEngine {
-    ExternalEngine { id, name, needed_for, exes, exes_windows, known_paths: NO_PATHS, known_roots: NO_ROOTS, path_setting: true, install: Install::Manual }
+    ExternalEngine {
+        id,
+        name,
+        needed_for,
+        exes,
+        exes_windows,
+        known_paths: NO_PATHS,
+        known_roots: NO_ROOTS,
+        path_setting: true,
+        install: Install::Manual,
+        checkout: None,
+    }
 }
 
 /// Every external engine. Ghidra first, then in the order of the Settings → Engines path list
@@ -420,6 +439,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: GHIDRA_PATHS,
         known_roots: GHIDRA_ROOTS,
         path_setting: false,
+        checkout: None,
         install: Install::Guided { pins: GHIDRA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::ID },
     },
     ExternalEngine {
@@ -431,6 +451,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Pinned(ADB_PINS),
     },
     ExternalEngine {
@@ -442,6 +463,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Pinned(JADX_PINS),
     },
     ExternalEngine {
@@ -453,6 +475,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Pinned(APKTOOL_PINS),
     },
     ExternalEngine {
@@ -477,6 +500,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: CHROMIUM_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Manual,
     },
     manual("frida", "Frida", "Tracing apps while they run", &["frida"], &["frida.exe"]),
@@ -495,6 +519,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Guided { pins: JAVA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::JAVA_FOLDER },
     },
     manual("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
@@ -508,6 +533,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Pinned(RIZIN_PINS),
     },
     manual("rtl433", "rtl_433", "Decoding radio recordings", &["rtl_433"], &["rtl_433.exe"]),
@@ -520,6 +546,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Pinned(VINEFLOWER_PINS),
     },
     ExternalEngine {
@@ -532,6 +559,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_paths: NO_PATHS,
         known_roots: IMAGEMAGICK_ROOTS,
         path_setting: true,
+        checkout: None,
         install: Install::Manual,
     },
     // Reading videos (the original's walkthroughs). Often unpacked by hand or shipped inside another
@@ -539,7 +567,8 @@ pub const ENGINES: &[ExternalEngine] = &[
     manual("ffmpeg", "FFmpeg", "Looking at videos frame by frame", &["ffmpeg"], &["ffmpeg.exe"]),
     manual("qemu", "QEMU (RISC-V)", "Booting operating systems and firmware", &["qemu-system-riscv64"], &["qemu-system-riscv64.exe"]),
     // A qvm checkout runs as `python -m qvm` in its folder: set the folder, or a `qvm` program.
-    manual("qvm", "qvm (MAME Macs)", "Running classic Mac (68k) routines in an emulated Macintosh", &["qvm"], &["qvm.exe", "qvm.cmd"]),
+    manual("qvm", "qvm (MAME Macs)", "Running classic Mac (68k) routines in an emulated Macintosh", &["qvm"], &["qvm.exe", "qvm.cmd"])
+        .with_checkout("qvm/__main__.py"),
 ];
 
 /// Windows installs ImageMagick in a versioned folder (`ImageMagick-7.1.1-Q16-HDRI`) under Program Files.

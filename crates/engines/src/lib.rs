@@ -142,6 +142,11 @@ fn in_path_setting(id: &str, p: &Path) -> Option<PathBuf> {
         return None;
     }
     let e = engine(id)?;
+    // A checkout set as the path is the engine: the System 6 builder's qvm checkout counted as
+    // "not set up", so native_function_emulate refused although qvm ran fine from the shell.
+    if e.checkout.is_some_and(|marker| p.join(marker).is_file()) {
+        return Some(p.to_path_buf());
+    }
     in_managed(p, e.host_exes()).or_else(|| {
         e.pins().iter().find_map(|pin| match pin.format {
             ArchiveFormat::File { name } => Some(p.join(name)).filter(|f| f.is_file()),
@@ -302,6 +307,21 @@ mod tests {
         fn override_for(&self, _: &str) -> Option<PathBuf> {
             Some(self.0.clone())
         }
+    }
+
+    /// A qvm checkout set as qvm's path is qvm (run as `python -m qvm` there): the System 6 builder's
+    /// was "not set up", so running 68k code refused. A folder without the checkout's marker isn't.
+    #[test]
+    fn a_checkout_set_as_an_engines_path_is_the_engine() {
+        let store = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("qvm")).unwrap();
+        std::fs::write(checkout.path().join("qvm").join("__main__.py"), "").unwrap();
+        assert_eq!(locate_configured("qvm", &SetPath(checkout.path().to_path_buf()), store.path()), Some(checkout.path().to_path_buf()));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(locate_configured("qvm", &SetPath(plain.path().to_path_buf()), store.path()), None, "a folder that isn't a checkout");
+        // Another engine's folder isn't taken for a checkout because it holds qvm's marker.
+        assert_eq!(locate_configured("ffmpeg", &SetPath(checkout.path().to_path_buf()), store.path()), None);
     }
 
     /// A path set to a folder (a JDK's folder for the Java runtime) counted as found, and running
