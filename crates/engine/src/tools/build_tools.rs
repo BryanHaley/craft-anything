@@ -715,10 +715,11 @@ fn build_files_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let ws = workspace(ctx)?;
     let default = if ws.manifest.app_in_root { "." } else { "app" };
     let root = in_project_or_app(&ws, p.path.as_deref().unwrap_or(default), false)?;
+    // Missing, not outside: "isn't in the project" read as a refusal, and the System 6 builder
+    // took a header the toolchain generates elsewhere for one it wasn't allowed to search.
     if !root.exists() {
-        return Err(
-            ToolError::invalid(format!("{} isn't in the project.", shown(&ws, &root))).with_remediation("List the project's files with build_files_list.")
-        );
+        return Err(ToolError::new(ErrorCode::NotFound, format!("Nothing is at {} in the project.", shown(&ws, &root)))
+            .with_remediation("List the folder it should be in with build_files_list; a file made by a build may be somewhere else."));
     }
     let searching_own = ws.is_own_record(&root);
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
@@ -1588,7 +1589,11 @@ mod tests {
         assert!(page["text"].as_str().unwrap().contains("form-popup:set-db"), "{page}");
         let capped = call(&e, "build_files_search", json!({"text": "// line", "limit": 3})).unwrap();
         assert!(capped["matches"].as_array().unwrap().len() == 3 && capped["more"] == true, "{capped}");
-        assert!(call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).is_err());
+        // A path that isn't there is missing, not outside the project (a builder read "isn't in the
+        // project" as a refusal).
+        let missing = call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound, "{}", missing.message);
+        assert!(missing.message.contains("Nothing is at app/missing") && !missing.message.contains("isn't in the project"), "{}", missing.message);
     }
 
     #[test]
