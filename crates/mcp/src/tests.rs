@@ -401,22 +401,22 @@ fn always_for_this_project_on_a_consent_card_is_remembered() {
         })
     };
     let once = answerer(false);
-    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(true));
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(Some(true)));
     once.join().unwrap();
     assert!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions.is_empty());
 
     // Always: remembered as `tool:<id>`, and the next call isn't asked (the token is already
     // cancelled, so asking would be refused, not waited on).
     let always = answerer(true);
-    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(true));
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(Some(true)));
     always.join().unwrap();
     assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_session_run".to_string()]);
     let cancelled = CancelToken::default();
     cancelled.cancel();
-    assert_eq!(server.ask_consent("web_session_run", "why", &cancelled), Some(true), "not asked again");
+    assert_eq!(server.ask_consent("web_session_run", "why", &cancelled), Some(Some(true)), "not asked again");
     assert!(inbox.pending().is_empty());
-    // Another tool is still asked about.
-    assert_eq!(server.ask_consent("browser_other", "why", &cancelled), Some(false));
+    // Another tool is still asked about; stopped while it waits, it has no answer.
+    assert_eq!(server.ask_consent("browser_other", "why", &cancelled), Some(None), "asked, and not answered: the call was stopped");
 }
 
 /// #855, #856: In restricted mode, tools that act on the machine (build_command_run, plugins_add,
@@ -1053,6 +1053,47 @@ fn a_builds_server_runs_build_commands_without_asking() {
     assert!(built.to_string().contains("built"), "{built}");
     let asked = call(None);
     assert!(asked.to_string().contains("needs your OK"), "{asked}");
+}
+
+/// A card nobody answered isn't a no: SCZ's builder told the person they had declined a
+/// side-by-side comparison when the card had only waited. An answered "no" still says declined.
+#[test]
+fn an_unanswered_approval_is_not_reported_as_declined() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let call = |refuse: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+        let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+        engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        let (inbox, done) = (Inbox::new(ws.inbox_dir()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let d = done.clone();
+        let answerer = std::thread::spawn(move || {
+            while !d.load(Ordering::SeqCst) {
+                for r in inbox.pending() {
+                    if refuse {
+                        let _ = inbox.answer(&r.id, &Answer { allow: Some(false), ..Default::default() });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let line = format!(
+            "{}
+",
+            req(1, "tools/call", json!({"name": "project_play", "arguments": {}}))
+        );
+        let buf = Buf::default();
+        let opts = ServerOptions { all_tools: true, consent_wait: Duration::from_millis(300), ..Default::default() };
+        serve(engine, opts, std::io::Cursor::new(line.into_bytes()), Box::new(buf.clone())).unwrap();
+        done.store(true, Ordering::SeqCst);
+        answerer.join().unwrap();
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    };
+    let waited = call(false);
+    assert!(waited.contains("nobody answered") && !waited.contains("declined this action"), "{waited}");
+    let refused = call(true);
+    assert!(refused.contains("the person declined this action"), "{refused}");
 }
 
 /// SCZ's person answered "Always for this project" to starting a Frida session, then was asked

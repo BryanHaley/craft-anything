@@ -77,6 +77,8 @@ pub struct ServerOptions {
     /// Lower the budget for a client known to take less (Claude Code), from its name in
     /// `initialize`. Off when the budget was set explicitly.
     pub budget_for_client: bool,
+    /// How long a call waits for the person to answer its approval card.
+    pub consent_wait: Duration,
 }
 
 /// Tools that change the machine without an effect that says so.
@@ -101,6 +103,7 @@ impl Default for ServerOptions {
             allow_capture: false,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             budget_for_client: true,
+            consent_wait: CONSENT_WAIT,
         }
     }
 }
@@ -685,21 +688,24 @@ impl Server {
         match self.engine.call(name, args.clone(), opts(consent)) {
             // With an inbox, the person approves in the app instead of the call failing.
             Err(e) if e.code == craft_anything_evidence::ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token) {
-                Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
-                Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
+                Some(Some(true)) => self.engine.call(name, args, opts(Consent::Granted)),
+                Some(Some(false)) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
                     .with_remediation("Continue without it, or explain why it's needed and ask again.")),
+                // SCZ's builder told the person they had declined a comparison nobody had answered.
+                Some(None) => Err(ToolError::new(
+                    craft_anything_evidence::ErrorCode::ConsentRequired,
+                    format!(
+                        "nobody answered the approval request in {} minutes, so this didn't run; the person hasn't said no",
+                        self.opts.consent_wait.as_secs().div_ceil(60)
+                    ),
+                )
+                .with_remediation("Carry on with the rest, and ask again later; when you report, say it's waiting for their OK, never that they declined.")),
                 None => Err(e),
             },
             r => r,
         }
     }
 
-    /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
-    /// there is no inbox.
-    ///
-    /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
-    /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
-    /// about again (#563: it was asked every time, whatever was chosen).
     /// A build's own server (started with `--inbox`) and one of the Build tools: building is what
     /// the person started it for, so it's allowed, as the built-in builder's are. An approval card
     /// for every build command left a build waiting on someone to press Allow.
@@ -708,21 +714,30 @@ impl Server {
             && self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>().is_some()
     }
 
-    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<bool> {
+    /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
+    /// there is no inbox; `Some(None)` when nobody answered in time.
+    ///
+    /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
+    /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
+    /// about again (#563: it was asked every time, whatever was chosen).
+    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<Option<bool>> {
         let dir = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>()?;
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
         let kind = format!("tool:{name}");
         let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
         if project.as_ref().is_some_and(|p| always_allowed(self.engine.registry(), &p.manifest.allowed_actions, name)) {
-            return Some(true);
+            return Some(Some(true));
         }
         let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
         let id =
             inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone())).ok()?;
-        let answer = inbox.wait(&id, Duration::from_secs(30 * 60), &|| token.is_cancelled());
-        let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
+        let Some(answer) = inbox.wait(&id, self.opts.consent_wait, &|| token.is_cancelled()) else {
+            // Not a no: the card went unanswered (or the call was stopped).
+            return Some(None);
+        };
+        let allowed = answer.allow.unwrap_or(false);
         if allowed
-            && answer.is_some_and(|a| a.always)
+            && answer.always
             && let Some(p) = project.as_mut()
         {
             let _ = p.set_person(|m| {
@@ -731,7 +746,7 @@ impl Server {
                 }
             });
         }
-        Some(allowed)
+        Some(Some(allowed))
     }
 
     fn success_body(&self, name: &str, out: &ToolOutput) -> Value {
@@ -957,6 +972,9 @@ fn send_to(out: &Writer, msg: &Value) {
 /// Whether the person chose "Always for this project" for `name`, or for another tool of its
 /// toolset (`tool:<id>` in `allowed_actions`): one capability is often several tools (a Frida
 /// session is begin, run, call, continue), and SCZ's person was asked about each in turn.
+/// How long a tool call waits for the person to answer its approval card.
+const CONSENT_WAIT: Duration = Duration::from_secs(30 * 60);
+
 fn always_allowed(registry: &craft_anything_engine::Registry, allowed: &[String], name: &str) -> bool {
     let toolset = registry.get(name).map(|s| s.toolset);
     allowed.iter().filter_map(|k| k.strip_prefix("tool:")).any(|id| id == name || (toolset.is_some() && registry.get(id).map(|s| s.toolset) == toolset))

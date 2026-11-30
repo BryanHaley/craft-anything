@@ -252,10 +252,12 @@ fn compiled_sources(app: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// Folders no function reader looks in: build output, dependencies, tests, the accuracy files.
 const SOURCE_SKIP: &[&str] = &["target", "node_modules", "dist", "build", ".git", "tests", "test", "accuracy", "vendor", "Original", "obj", "bin"];
 
-/// The functions of the files read by their keywords (Rust, Go, Python, JavaScript, TypeScript).
+/// The functions of the files read by their keywords (Rust, Go, Python, JavaScript, TypeScript,
+/// GDScript). A Godot rebuild's .gd files weren't read, so every function of SCZ's map was "not
+/// in the source", and its builder gave up on the check as one that can't read Godot's language.
 fn keyword_functions(app: &std::path::Path) -> Vec<(String, String)> {
     const SKIP: &[&str] = SOURCE_SKIP;
-    const SOURCE: &[&str] = &["rs", "go", "py", "js", "ts", "mjs"];
+    const SOURCE: &[&str] = &["rs", "go", "py", "js", "ts", "mjs", "gd"];
     let mut out = Vec::new();
     let mut stack = vec![(app.to_path_buf(), 0u8)];
     let mut files = 0usize;

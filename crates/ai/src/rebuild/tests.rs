@@ -5806,6 +5806,45 @@ fn every_map_gap_is_written_where_the_builder_can_read_it() {
     assert!(listed.contains("unmapped_11 (src/extra.rs) isn't in map.json"), "{listed}");
 }
 
+/// A Godot rebuild's functions are read from its .gd files: SCZ's 609 mapped functions were all
+/// "not in the source", and its builder decided the check couldn't read Godot's language and stopped.
+#[test]
+fn a_godot_rebuilds_gdscript_functions_are_read() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "SCZ", "The same game", TargetRef::Local { path: d.path().join("SCZ.exe") }).unwrap();
+    accuracy_files(&ws, GRAB_DAMAGE);
+    accuracy_rebuild(&ws, false);
+    let gd: String = (0..3)
+        .map(|i| {
+            format!(
+                "func unmapped_{i}(a: int) -> void:
+	pass
+
+static func layer_{i}() -> int:
+	return {i}
+"
+            )
+        })
+        .collect();
+    std::fs::write(
+        ws.app_dir().join("game.gd"),
+        format!(
+            "extends Node2D
+
+# func of_a_comment
+{gd}"
+        ),
+    )
+    .unwrap();
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.accurate_mode = true;
+    let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
+    let listed = std::fs::read_to_string(ws.checks_dir().join("round-1").join("map-gaps.txt")).unwrap_or_default();
+    assert!(r.note.contains("6 gaps"), "{}", r.note);
+    assert!(listed.contains("unmapped_2 (game.gd) isn't in map.json") && listed.contains("layer_0 (game.gd)"), "{listed}");
+    assert!(!listed.contains("of_a_comment"), "{listed}");
+}
+
 /// A C file's functions are read through clang's syntax tree: one the map names isn't "not in the
 /// source", and one it leaves out is named. Without clang the file is said to be unread and its
 /// map entries aren't failed (a function nobody could see isn't a missing one). Before, C files
