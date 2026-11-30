@@ -1005,3 +1005,19 @@ fn stdio_cancel_running_job_transcript() {
     assert!(out.iter().all(|m| m["id"] != json!(1)), "cancelled running call must not emit a response: {out:?}");
     assert_eq!(out, vec![craft_mcp_server::response(json!(2), json!({}))]);
 }
+
+/// SCZ's person answered "Always for this project" to starting a Frida session, then was asked
+/// again for running a script, resuming and calling a function. An "Always" counts for every tool
+/// of its toolset; another toolset still asks.
+#[test]
+fn always_for_one_tool_covers_its_toolset() {
+    let engine = craft_anything_engine::Engine::new(craft_anything_engine::testing::session());
+    let reg = engine.registry();
+    let allowed = vec!["tool:frida_session_begin".to_string()];
+    for same in ["frida_session_begin", "frida_script_run", "frida_script_call", "frida_session_continue"] {
+        assert!(always_allowed(reg, &allowed, same), "{same}");
+    }
+    assert!(!always_allowed(reg, &allowed, "runtime_game_start"), "another toolset still asks");
+    assert!(!always_allowed(reg, &[], "frida_script_run"));
+    assert!(!always_allowed(reg, &["bash:npm".to_string()], "frida_script_run"), "other kinds of approval don't count");
+}

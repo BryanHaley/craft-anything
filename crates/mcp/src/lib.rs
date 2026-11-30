@@ -705,7 +705,7 @@ impl Server {
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
         let kind = format!("tool:{name}");
         let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
-        if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
+        if project.as_ref().is_some_and(|p| always_allowed(self.engine.registry(), &p.manifest.allowed_actions, name)) {
             return Some(true);
         }
         let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
@@ -944,6 +944,14 @@ fn send_raw_to(out: &Writer, line: &str) {
 fn send_to(out: &Writer, msg: &Value) {
     let Ok(line) = serde_json::to_string(msg) else { return };
     send_raw_to(out, &line);
+}
+
+/// Whether the person chose "Always for this project" for `name`, or for another tool of its
+/// toolset (`tool:<id>` in `allowed_actions`): one capability is often several tools (a Frida
+/// session is begin, run, call, continue), and SCZ's person was asked about each in turn.
+fn always_allowed(registry: &craft_anything_engine::Registry, allowed: &[String], name: &str) -> bool {
+    let toolset = registry.get(name).map(|s| s.toolset);
+    allowed.iter().filter_map(|k| k.strip_prefix("tool:")).any(|id| id == name || (toolset.is_some() && registry.get(id).map(|s| s.toolset) == toolset))
 }
 
 fn tool_error_body(e: &ToolError) -> Value {
