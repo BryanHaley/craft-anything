@@ -1602,6 +1602,7 @@ mod tests {
                 st.apply(&SseEvent { event: None, data: chunk.to_string() }, &mut |d| match d {
                     Delta::Text(t) => shown.push_str(&t),
                     Delta::Thinking(t) => thought.push_str(&t),
+                    Delta::Status(_) => {}
                 })
                 .unwrap();
             }
