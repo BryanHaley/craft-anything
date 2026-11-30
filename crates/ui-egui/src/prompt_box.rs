@@ -26,6 +26,9 @@ pub struct PromptBox<'a> {
     pub hint: String,
     /// Visible text rows: (at least, at most before it scrolls).
     pub rows: (usize, usize),
+    /// The share of a taller window the text may grow to before it scrolls, when that's more
+    /// than `rows` allows (#473). The console's is smaller: its panel stops growing at 600 points.
+    pub share: f32,
     /// The paperclip's tooltip; `None` hides it (no attachments here).
     pub attach: Option<&'a str>,
     /// A small picture of each attachment, in order, once it's decoded (`CraftApp::previews`).
@@ -229,7 +232,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
             let taller_key = id.with("taller");
             let taller = ui.data(|d| d.get_temp::<bool>(taller_key)).unwrap_or(false);
             let window = ui.ctx().content_rect().height();
-            let usual = tallest_text(line, b.rows.1, window);
+            let usual = tallest_text(line, b.rows.1, window, b.share);
             // Taller fills the window down to its bottom, leaving the box's own row (and this
             // button) in view: a share of the window would push them off it below a heading.
             let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - FOOTER;
@@ -348,11 +351,14 @@ fn fit(size: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
     size * (max.x / size.x).min(max.y / size.y)
 }
 
-/// How tall the text may grow before it scrolls: the box's own limit of `rows` lines, or
-/// two-fifths of a taller window, so a long prompt shows more of itself there (#473).
-fn tallest_text(line: f32, rows: usize, window: f32) -> f32 {
-    (line * rows as f32).max(window * 0.4)
+/// How tall the text may grow before it scrolls: the box's own limit of `rows` lines, or its
+/// `share` of a taller window, so a long prompt shows more of itself there (#473).
+fn tallest_text(line: f32, rows: usize, window: f32, share: f32) -> f32 {
+    (line * rows as f32).max(window * share)
 }
+
+/// Most boxes may grow to two-fifths of the window.
+pub const SHARE: f32 = 0.4;
 
 /// What Tab would complete the box to, when it starts with a partial command name. Only the
 /// name is replaced, so a question after it is kept; `None` when there is nothing to complete.
@@ -459,9 +465,10 @@ mod tests {
     /// #473: eight lines at most, whatever the window, left most of a detailed prompt out of view.
     #[test]
     fn a_long_prompt_shows_more_of_itself_in_a_tall_window() {
-        assert_eq!(tallest_text(20.0, 8, 300.0), 160.0, "a small window keeps the box's own limit");
-        assert_eq!(tallest_text(20.0, 8, 1400.0), 560.0, "a tall one shows up to two-fifths of it");
-        assert_eq!(tallest_text(20.0, 30, 1000.0), 600.0, "a box allowed more keeps it");
+        assert_eq!(tallest_text(20.0, 8, 300.0, SHARE), 160.0, "a small window keeps the box's own limit");
+        assert_eq!(tallest_text(20.0, 8, 1400.0, SHARE), 560.0, "a tall one shows up to two-fifths of it");
+        assert_eq!(tallest_text(20.0, 30, 1000.0, SHARE), 600.0, "a box allowed more keeps it");
+        assert_eq!(tallest_text(20.0, 4, 1000.0, 0.3), 300.0, "a box given a smaller share stops sooner");
     }
 
     #[test]
@@ -508,6 +515,7 @@ mod tests {
                     name: "Box",
                     hint: String::new(),
                     rows: (1, 4),
+                    share: SHARE,
                     attach: Some("Attach"),
                     previews: &previews,
                     stop_button: None,
@@ -582,6 +590,7 @@ mod tests {
                         name: "Ask for a change",
                         hint: String::new(),
                         rows: (1, 8),
+                        share: SHARE,
                         attach: None,
                         previews: &[],
                         stop_button: Some("Pause"),

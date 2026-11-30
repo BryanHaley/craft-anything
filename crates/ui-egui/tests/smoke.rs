@@ -2537,7 +2537,8 @@ fn a_plugin_is_checked_and_tested_before_its_added() {
 }
 
 /// A demo engine (every UI test's) saves its settings in a folder of its own: adding plugins in
-/// the test below once replaced the person's config.toml, and took their AIs with it.
+/// the test below once replaced the person's config.toml, and took their AIs with it. Its engine
+/// store is its own too: the workbench's lists ran the Ghidra in the person's store, and hung.
 #[test]
 fn a_demo_engines_settings_are_never_the_persons() {
     let e = demo::engine(Mode::Beginner, true);
@@ -2545,6 +2546,9 @@ fn a_demo_engines_settings_are_never_the_persons() {
     assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     assert_ne!(dir, craft_anything_engine::settings::config_dir());
     assert_ne!(demo::engine(Mode::Beginner, true).session().config_dir(), dir, "each demo engine its own");
+    let store = e.session().settings.engine_store_dir();
+    assert!(store.starts_with(&dir), "the engine store is the demo's: {}", store.display());
+    assert!(e.session().settings.engines.only_configured, "and nothing on this computer's PATH is found");
 }
 
 /// The form is emptied once its plugin is added, unless it was changed while the add ran: then
@@ -4615,10 +4619,15 @@ fn the_request_box_grows_and_can_be_made_taller() {
     };
     let grown = height(&h);
     assert!(grown > 300.0, "it grows with the text: {grown}");
+    // Under Make's steps the long box's own row is below the window: scrolled to, as by the person.
+    h.get_by_label("Make the box taller").scroll_to_me();
+    h.run_steps(6);
     h.get_by_label("Make the box taller").click();
     h.run_steps(4);
     let taller = height(&h);
     assert!(taller > grown + 150.0, "{grown} -> {taller}");
+    h.get_by_label("Make the box smaller").scroll_to_me();
+    h.run_steps(6);
     h.get_by_label("Make the box smaller").click();
     h.run_steps(4);
     let back = height(&h);

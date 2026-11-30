@@ -142,6 +142,12 @@ created folders in the real config directory (`Session::default()` uses it).
   caches, engine store and projects in a temp folder); `cargo xtask layers` rejects
   `Session::default()`. CLI tests set `CRAFT_ANYTHING_CONFIG_DIR` to a temp folder.
 
+**A demo engine that used the person's engine store.** After `demo::engine` got its own config
+folder, its engine store was still the person's, so on a machine with Ghidra installed the
+workbench's lists ran it in a UI test; one list held the session, the rest waited, and the test
+failed only there. Build a demo or test session with `Session::isolated` (store, projects and
+config in one temp folder) and `engines.only_configured`, and test where its store is.
+
 **A demo app wired to the person's settings.** The headless app the UI tests use built its AI hub
 with `AiHub::new`, which saves to the real `config.toml` and the system keychain; no test had
 added or removed an AI yet, so nothing noticed. Everything a test app can save goes to a temp

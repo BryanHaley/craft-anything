@@ -349,6 +349,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
                 name: "Ask a question",
                 hint,
                 rows: if dense { (3, 4) } else { (1, 8) },
+                // The console stops growing at 600 points, with its tabs and send row in it.
+                share: if dense { 0.3 } else { crate::prompt_box::SHARE },
                 attach: None,
                 previews: &[],
                 stop_button: answering.then_some("Stop"),

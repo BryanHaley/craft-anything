@@ -296,6 +296,7 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
             name: "Say what you want",
             hint: tr(hint),
             rows: (3, 10),
+            share: crate::prompt_box::SHARE,
             attach,
             previews: &previews,
             stop_button: None,
