@@ -188,7 +188,11 @@ fn this_programs_own_debug_information_is_read() {
     eprintln!("reading {}", pdb_path.display());
     let (t, id) = pdb_types(&std::fs::read(pdb_path).unwrap()).unwrap();
     assert_eq!((id.guid.as_str(), id.age), (r.guid.as_str(), r.age), "the PDB the program names");
-    let s = t.types.iter().find(|x| x.name == "alloc::string::String").unwrap_or_else(|| panic!("{} types", t.types.len()));
+    // Development builds carry line tables only (#1584): types are there with CARGO_PROFILE_DEV_DEBUG=2.
+    let Some(s) = t.types.iter().find(|x| x.name == "alloc::string::String") else {
+        assert!(std::env::var("CARGO_PROFILE_DEV_DEBUG").as_deref() != Ok("2"), "{} types", t.types.len());
+        return;
+    };
     assert_eq!((s.kind, s.size), ("struct", Some(24)));
     assert!(s.members.iter().any(|m| m.offset == Some(0)), "{s:?}");
 }

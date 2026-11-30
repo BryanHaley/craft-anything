@@ -1,7 +1,7 @@
 //! Pictures for a builder whose model can see (`vision`): read from the project and sent in a
 //! form every API that takes pictures accepts (PNG or JPEG, within a size every one allows).
 
-use crate::model::{Block, Msg, picture_media_type};
+use crate::model::{Block, Msg, image_media_type};
 use base64::Engine as _;
 use craft_anything_evidence::ToolError;
 use std::io::Cursor;
@@ -20,7 +20,7 @@ const SIDES: [u32; 5] = [2048, 1568, 1024, 768, 512];
 /// (some servers take only PNG or JPEG) and anything over the limit decoded and written again,
 /// scaled down as far as it must be. `Err` says why it can't be shown.
 pub fn sendable(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
-    let kind = picture_media_type(bytes).ok_or("isn't a PNG, JPEG, GIF or WebP picture inside")?;
+    let kind = image_media_type(bytes).ok_or("isn't a PNG, JPEG, GIF or WebP picture inside")?;
     if matches!(kind, "image/png" | "image/jpeg") && bytes.len() as u64 <= MAX_PICTURE_BYTES {
         return Ok((kind, bytes.to_vec()));
     }
@@ -72,7 +72,7 @@ pub fn read(root: &Path, rel: &str) -> Result<Block, ToolError> {
     let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
     let (media_type, bytes) = sendable(&bytes)
         .map_err(|why| ToolError::invalid(format!("{rel} {why}.")).with_remediation("Convert it to PNG with build_command_run and read that."))?;
-    Ok(Block::Image { path: rel.replace('\\', "/"), media_type: media_type.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) })
+    Ok(Block::Image { name: rel.replace('\\', "/"), media_type: media_type.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) })
 }
 
 /// Make every picture in a kept conversation sendable (one saved before pictures were converted
@@ -81,13 +81,13 @@ pub fn read(root: &Path, rel: &str) -> Result<Block, ToolError> {
 pub fn make_sendable(history: &mut [Msg]) -> usize {
     let mut changed = 0;
     for b in history.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
-        let Block::Image { path, media_type, data } = b else { continue };
+        let Block::Image { name: path, media_type, data } = b else { continue };
         if matches!(media_type.as_str(), "image/png" | "image/jpeg") && data.len() as u64 <= MAX_PICTURE_BYTES / 3 * 4 + 4 {
             continue;
         }
         let fixed = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| e.to_string()).and_then(|bytes| sendable(&bytes));
         *b = match fixed {
-            Ok((kind, bytes)) => Block::Image { path: path.clone(), media_type: kind.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) },
+            Ok((kind, bytes)) => Block::Image { name: path.clone(), media_type: kind.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) },
             Err(why) => Block::Text { text: format!("[The picture {path} {why}, so it isn't shown.]") },
         };
         changed += 1;
@@ -148,13 +148,13 @@ mod tests {
         let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])));
         let webp = base64::engine::general_purpose::STANDARD.encode(encoded(&picture, image::ImageFormat::WebP));
         let png = base64::engine::general_purpose::STANDARD.encode(encoded(&picture, image::ImageFormat::Png));
-        let image = |path: &str, media_type: &str, data: &str| Block::Image { path: path.into(), media_type: media_type.into(), data: data.into() };
+        let image = |path: &str, media_type: &str, data: &str| Block::Image { name: path.into(), media_type: media_type.into(), data: data.into() };
         let mut history = vec![Msg {
             role: Speaker::User,
             blocks: vec![image("a.webp", "image/webp", &webp), image("b.png", "image/png", &png), image("c.webp", "image/webp", "not base64!")],
         }];
         assert_eq!(make_sendable(&mut history), 2);
-        assert!(matches!(&history[0].blocks[0], Block::Image { path, media_type, .. } if path == "a.webp" && media_type == "image/png"));
+        assert!(matches!(&history[0].blocks[0], Block::Image { name: path, media_type, .. } if path == "a.webp" && media_type == "image/png"));
         assert_eq!(history[0].blocks[1], image("b.png", "image/png", &png));
         assert!(matches!(&history[0].blocks[2], Block::Text { text } if text.contains("c.webp")));
         assert_eq!(make_sendable(&mut history), 0);

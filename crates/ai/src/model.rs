@@ -37,17 +37,34 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
-    /// A picture for a model that can see: the project file `path`, its `media_type` and its
-    /// bytes in base64. Only the latest few stay in a conversation ([`crate::context::keep_recent_pictures`]).
+    /// A picture shown to the model: in a person's message, or a project file a builder that can
+    /// see opened. A saved transcript keeps its bytes, so a resumed builder still sees what it was
+    /// looking at; only the latest few keep them ([`crate::context::keep_recent_pictures`]), so
+    /// screenshots don't grow the file that's rewritten after every turn. One whose bytes are gone
+    /// is sent as [`Block::image_note`]. Make one with [`Block::image`] or [`Block::image_file`].
     Image {
-        path: String,
+        /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`, read from the bytes.
         media_type: String,
+        /// What the picture is: a project file's path, a file name or a few words. Saved by
+        /// older builds of this branch as `path`.
+        #[serde(alias = "path")]
+        name: String,
+        /// The bytes, base64-encoded; empty once dropped from an older part of the conversation.
+        #[serde(default)]
         data: String,
     },
 }
 
-/// The picture formats every API that takes pictures accepts, by their first bytes.
-pub fn picture_media_type(bytes: &[u8]) -> Option<&'static str> {
+/// The largest picture sent to a model, in bytes: base64 makes it 5 MB, the most Anthropic
+/// takes for one picture (OpenAI-style servers take more).
+pub const MAX_IMAGE_BYTES: usize = 3_750_000;
+
+/// About how many tokens a picture takes in a model's context (a screenshot of about 1,100 ×
+/// 1,100 at Anthropic's 750 pixels a token; local vision models are in the same range).
+pub const IMAGE_TOKENS: u64 = 1_600;
+
+/// The kind of picture `bytes` hold, read from their first bytes, or `None` for anything else.
+pub fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -58,6 +75,42 @@ pub fn picture_media_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
+    }
+}
+
+impl Block {
+    /// A picture from its bytes, refused when it isn't a PNG, JPEG, GIF or WebP, or is larger
+    /// than [`MAX_IMAGE_BYTES`].
+    pub fn image(name: impl Into<String>, bytes: &[u8]) -> Result<Block, ToolError> {
+        use base64::Engine as _;
+        let name = name.into();
+        let Some(media_type) = image_media_type(bytes) else {
+            return Err(ToolError::invalid(format!("{name} isn't a PNG, JPEG, GIF or WebP picture, so it can't be shown to the model."))
+                .with_remediation("Save it as a PNG or JPEG and try again."));
+        };
+        if bytes.len() > MAX_IMAGE_BYTES {
+            // Only the limit: `image_file` reads one byte past it, so the size read isn't the file's.
+            return Err(ToolError::invalid(format!("{name} is more than the {} MB a picture shown to a model may be.", MAX_IMAGE_BYTES as f64 / 1_000_000.0))
+                .with_remediation("Use a smaller picture: a lower resolution, or a JPEG."));
+        }
+        Ok(Block::Image { media_type: media_type.into(), name, data: base64::engine::general_purpose::STANDARD.encode(bytes) })
+    }
+
+    /// A picture read from `path`, named by its file name. Reads at most one byte more than
+    /// [`MAX_IMAGE_BYTES`], so a huge file is refused without being loaded.
+    pub fn image_file(path: &std::path::Path) -> Result<Block, ToolError> {
+        use std::io::Read as _;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the picture".into());
+        let file = std::fs::File::open(path).map_err(|e| ToolError::io(format!("couldn't open {name}"), e))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| ToolError::io(format!("couldn't read {name}"), e))?;
+        Block::image(name, &bytes)
+    }
+
+    /// What a model is sent in place of a picture whose bytes aren't here (a resumed or trimmed
+    /// conversation).
+    pub fn image_note(name: &str) -> String {
+        format!("[A picture was shown here ({name}); it isn't kept once the conversation is saved or shortened.]")
     }
 }
 
@@ -257,6 +310,8 @@ pub struct TurnResult {
 pub enum Delta {
     Text(String),
     Thinking(String),
+    /// A line for the feed about the request itself, not the model's words (a wait for its rate limit).
+    Status(String),
 }
 
 /// Cooperative cancellation for a conversation.
@@ -313,9 +368,78 @@ pub trait ChatModel: Send {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError>;
     /// Model id, for display, journal and pricing.
     fn model(&self) -> String;
-    /// The model's context window (input tokens), when its service can say; asked at most once.
-    /// None leaves the budget to settings and defaults.
-    fn context_window(&mut self) -> Option<u64> {
+    /// The context window its server says it has loaded, when it says one (see [`crate::window`]).
+    /// Asked on the agent's worker, never on the UI thread.
+    fn context_window(&self) -> Option<crate::window::Window> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    #[test]
+    fn a_pictures_kind_is_read_from_its_bytes() {
+        assert_eq!(image_media_type(PNG), Some("image/png"));
+        assert_eq!(image_media_type(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(image_media_type(b"GIF89a\x01\0"), Some("image/gif"));
+        assert_eq!(image_media_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        for not in [b"".as_slice(), b"\x89PN", b"RIFF\0\0\0\0WAVE", b"RIFF\0\0\0\0WEB", b"<svg xmlns=", b"BM6\0\0\0"] {
+            assert_eq!(image_media_type(not), None, "{not:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_refused_when_it_isnt_one_or_is_too_big() {
+        let Block::Image { media_type, name, data } = Block::image("now.png", PNG).unwrap() else { panic!() };
+        assert_eq!((media_type.as_str(), name.as_str()), ("image/png", "now.png"));
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&data).unwrap(), PNG);
+        // The kind comes from the bytes, never the name.
+        let e = Block::image("fake.png", b"not a picture").unwrap_err();
+        assert!(e.message.contains("isn't a PNG, JPEG, GIF or WebP") && e.remediation.is_some(), "{e:?}");
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES, 0);
+        assert!(Block::image("big.png", &big).is_ok(), "exactly the limit is taken");
+        big.push(0);
+        let e = Block::image("big.png", &big).unwrap_err();
+        assert!(e.message.contains("more than the 3.75 MB"), "{e:?}");
+        // Base64 of the largest picture fits Anthropic's 5 MB.
+        assert!(MAX_IMAGE_BYTES.div_ceil(3) * 4 <= 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_picture_file_is_read_up_to_the_limit_and_a_missing_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("now.png");
+        std::fs::write(&small, PNG).unwrap();
+        assert!(matches!(Block::image_file(&small).unwrap(), Block::Image { name, .. } if name == "now.png"));
+        let huge = dir.path().join("huge.png");
+        let mut bytes = PNG.to_vec();
+        bytes.resize(MAX_IMAGE_BYTES * 2, 0);
+        std::fs::write(&huge, &bytes).unwrap();
+        let e = Block::image_file(&huge).unwrap_err();
+        assert_eq!(e.message, "huge.png is more than the 3.75 MB a picture shown to a model may be.");
+        assert!(Block::image_file(&dir.path().join("gone.png")).is_err());
+        assert!(Block::image_file(dir.path()).is_err(), "a folder isn't a picture");
+    }
+
+    #[test]
+    fn a_saved_picture_keeps_its_name_and_its_bytes() {
+        // A resumed builder still sees what it was looking at; only the latest few pictures keep
+        // their bytes (`context::keep_recent_pictures`, `context::trim_old`).
+        let msg = Msg { role: Speaker::User, blocks: vec![Block::Text { text: "Here:".into() }, Block::image("now.png", PNG).unwrap()] };
+        let saved = serde_json::to_string(&msg).unwrap();
+        assert!(saved.contains("\"name\":\"now.png\"") && saved.contains("\"data\""), "{saved}");
+        let back: Msg = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back, msg);
+        assert_eq!(back.text(), "Here:", "a picture isn't text");
+        // What an earlier build saved: the project file's `path`, and no bytes once dropped.
+        let old = r#"{"role":"user","blocks":[{"type":"image","path":"reference/a.png","media_type":"image/png"}]}"#;
+        let back: Msg = serde_json::from_str(old).unwrap();
+        assert_eq!(back.blocks[0], Block::Image { media_type: "image/png".into(), name: "reference/a.png".into(), data: String::new() });
     }
 }

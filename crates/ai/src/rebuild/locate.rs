@@ -35,14 +35,18 @@ pub(super) fn find_program(path: &Path, kind: &dyn kinds::TargetKind) -> (PathBu
     locate(path, kind.studies_folder())
 }
 
-/// What to study for a local target: the program itself (a launcher script points at it), and
-/// the folder whose maps, pictures and sounds show how it looks (for launchers, and for games
-/// when `game`).
+/// What to study for a local target: the program itself (a launcher script points at it, a macOS
+/// app bundle names it), and the folder whose maps, pictures and sounds show how it looks (for
+/// launchers, and for games when `game`).
 pub(super) fn locate(path: &Path, game: bool) -> (PathBuf, Option<PathBuf>) {
     if path.is_dir() {
         if game {
             let root = game_root(path);
             return (main_program(&root).unwrap_or_else(|| path.to_path_buf()), Some(root));
+        }
+        let bundle = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if bundle && let Some(program) = craft_anything_engine::tools::apple_tools::bundle_executable(path) {
+            return (program, None);
         }
         return (path.to_path_buf(), None);
     }
@@ -73,7 +77,14 @@ pub(super) fn script_program(script: &Path) -> Option<PathBuf> {
         .map(|w| w.trim_start_matches("%~dp0").trim_start_matches("$(dirname \"$0\")/").trim_start_matches("./"))
         .filter(|w| !w.is_empty() && !w.starts_with('-'))
         .map(|w| dir.join(w.replace('\\', std::path::MAIN_SEPARATOR_STR)))
-        .find(|p| p.is_file() && p.as_path() != script && is_program(p))
+        .find(|p| p.is_file() && p.as_path() != script && studies_as_program(p))
+}
+
+/// Whether `p` is a program to study: one this computer can start, or a Windows program on any
+/// system. A Windows game copied to Linux or macOS has no executable bits, and is still the program
+/// to decompile; whether it can be started here is a separate question ([`is_program`]).
+pub(super) fn studies_as_program(p: &Path) -> bool {
+    is_program(p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 
 /// The most files [`programs_in`] reads, the largest it reads, and the most it returns.
@@ -132,7 +143,7 @@ pub(super) fn main_program(dir: &Path) -> Option<PathBuf> {
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-            if is_program(&p) && !SKIP.iter().any(|s| name.contains(s)) && best.as_ref().is_none_or(|(b, _)| size > *b) {
+            if studies_as_program(&p) && !SKIP.iter().any(|s| name.contains(s)) && best.as_ref().is_none_or(|(b, _)| size > *b) {
                 best = Some((size, p));
             }
         }

@@ -101,7 +101,14 @@ fn strings_evidence() -> Option<Evidence> {
 /// An engine with the sample program open and a few findings in the ledger.
 pub fn engine(mode: Mode, first_run_done: bool) -> Arc<Engine> {
     let settings = Settings { mode, first_run_done, language: "en".into(), ..Default::default() };
-    let mut session = Session::new(settings);
+    // Its settings (a plugin added in a test, a setting changed) are saved in a folder of its own,
+    // never the person's config.toml: a smoke test that added plugins once replaced theirs.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("craft-anything-demo-engine-{now}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let mut session = Session::for_a_run_from(settings, Some(dir), None);
+    // Nothing here reads this computer's Cargo setup either.
+    session.cargo_env = Some(craft_anything_engine::outputs::CargoEnv::default());
     session.add_target(sample_target());
     for e in [strings_evidence(), functions_evidence(), percent_evidence()].into_iter().flatten() {
         let _ = session.record(e);
@@ -224,6 +231,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             request: request.into(),
             target,
             stack: "React + TypeScript (Vite)".into(),
+            toolchain: None,
             status,
             note: String::new(),
             created_ms: at,
@@ -232,6 +240,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             agent_session: None,
             agent_session_by: None,
             agent_session_deep: None,
+            capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
             asset_budget_usd: craft_anything_engine::workspace::ASSET_BUDGET_USD,

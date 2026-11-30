@@ -302,6 +302,12 @@ mod tests {
         let e = Engine::new(s);
         let path = exe.display().to_string();
         let listed = call(&e, "native_types_list", json!({"path": path, "filter": "string::String", "kind": "struct"})).unwrap();
+        // Development builds carry line tables only (#1584): types are there with
+        // CARGO_PROFILE_DEV_DEBUG=2, which is when this test checks them.
+        if listed["matching"].as_u64() == Some(0) && std::env::var("CARGO_PROFILE_DEV_DEBUG").as_deref() != Ok("2") {
+            eprintln!("this build has no type information (line tables only): run with CARGO_PROFILE_DEV_DEBUG=2 to test it");
+            return;
+        }
         assert!(listed["matching"].as_u64().unwrap() >= 1, "{listed}");
         let shown = call(&e, "native_type_show", json!({"path": path, "name": "alloc::string::String"})).unwrap();
         let t = &shown["types"][0];

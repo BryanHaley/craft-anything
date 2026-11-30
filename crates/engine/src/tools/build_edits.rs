@@ -157,7 +157,7 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                 return Err(ToolError::invalid(format!("{given} is a folder; each edit names one file in it."))
                     .with_remediation("Give the file's path, e.g. app/src/main.rs."));
             }
-            let text = std::fs::read_to_string(&path).map_err(|err| ToolError::io(path.display(), err))?;
+            let text = super::build_tools::read_text_for_edit(&path, given)?;
             files.insert(path.clone(), text);
         }
         let Some(text) = files.get_mut(&path) else { continue };

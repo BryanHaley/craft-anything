@@ -12,11 +12,14 @@
 
 use crate::settings::Settings;
 use crate::tool::{Ctx, ToolOutput};
+use crate::workspace::MANIFEST;
 use craft_anything_engines::ghidra::{self, DeepDecompiler, DeepFunction};
-use craft_anything_evidence::{Confidence, Environment, EvidenceBuilder, Limitation, Location, ToolError, host_triple};
+use craft_anything_evidence::{Confidence, Environment, ErrorCode, EvidenceBuilder, Limitation, Location, ToolError, host_triple};
+use craft_anything_platform::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 /// The analysis settings hash for the default Deep profile. Part of the project cache key, so a
@@ -34,7 +37,93 @@ pub struct LanguageOverride(pub String);
 
 /// Cached decision for one target: a live provider, or why there isn't one.
 struct DeepSlot {
-    provider: Result<Arc<dyn DeepDecompiler>, String>,
+    provider: Result<Arc<dyn DeepDecompiler>, NotUsed>,
+}
+
+/// Why Deep mode's engine gave no answer, as a typed, machine-readable reason (#2209). Serialized
+/// in snake case under `deep_engine_unavailable.reason` in a fallback's result and error details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unavailable {
+    /// Deep mode is on but Ghidra isn't installed.
+    NotInstalled,
+    /// The program's bytes aren't loaded, so there was nothing to give Ghidra.
+    NoBytes,
+    /// Ghidra was stopped before it was ready.
+    Stopped,
+    /// Ghidra couldn't import the program or its headless analyzer didn't start.
+    OpenFailed,
+    /// Ghidra opened the program but has no function at this address and couldn't make one.
+    NoFunction,
+    /// Ghidra answered with no pseudo-C for the function.
+    NoAnswer,
+    /// Ghidra opened the program but decompiling this function failed.
+    DecompileFailed,
+}
+
+impl Unavailable {
+    /// A few plain words for the engine label of a fallback answer.
+    pub fn short(self) -> &'static str {
+        match self {
+            Unavailable::NotInstalled => "Ghidra isn't installed",
+            Unavailable::NoBytes => "the program's bytes aren't loaded",
+            Unavailable::Stopped => "Ghidra was stopped",
+            Unavailable::OpenFailed => "Ghidra couldn't open this program",
+            Unavailable::NoFunction => "Ghidra has no function here",
+            Unavailable::NoAnswer => "Ghidra had no answer",
+            Unavailable::DecompileFailed => "Ghidra couldn't decompile this function",
+        }
+    }
+
+    /// Whether Ghidra itself failed (rather than answering that there is no function there).
+    pub fn is_failure(self) -> bool {
+        !matches!(self, Unavailable::NoFunction | Unavailable::NoAnswer)
+    }
+
+    /// The error code for a request that only Ghidra could have answered.
+    pub fn error_code(self) -> ErrorCode {
+        match self {
+            Unavailable::NotInstalled | Unavailable::OpenFailed => ErrorCode::EngineMissing,
+            Unavailable::NoBytes => ErrorCode::FeatureMissing,
+            Unavailable::Stopped => ErrorCode::Cancelled,
+            Unavailable::DecompileFailed => ErrorCode::ProgramFailed,
+            Unavailable::NoFunction | Unavailable::NoAnswer => ErrorCode::NotFound,
+        }
+    }
+}
+
+/// Deep mode was asked for and Ghidra wasn't used: the typed reason and what to say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotUsed {
+    pub reason: Unavailable,
+    /// Says only why Ghidra wasn't used; the caller adds what it did instead.
+    pub message: String,
+}
+
+impl NotUsed {
+    fn new(reason: Unavailable, message: impl Into<String>) -> Self {
+        NotUsed { reason, message: message.into() }
+    }
+
+    /// The limitation and result field code, the same everywhere a Deep request falls back.
+    pub const CODE: &'static str = "deep_engine_unavailable";
+
+    /// The engine label of an answer the built-in lifter gave instead of Ghidra.
+    pub fn engine_label(&self) -> String {
+        format!("clean-room lifter (Deep mode fallback: {})", self.reason.short())
+    }
+
+    /// The machine-readable record of the fallback, for results and error details.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"requested": true, "engine": "ghidra", "reason": self.reason, "message": self.message})
+    }
+}
+
+#[cfg(test)]
+struct TestProviderStart {
+    result: Result<Arc<dyn DeepDecompiler>, Option<NotUsed>>,
+    delay: Duration,
+    calls: AtomicUsize,
 }
 
 /// How long Ghidra's one-time analysis of a target may take by default: a big game can take hours,
@@ -45,13 +134,27 @@ const ANALYSIS_LIMIT_SECS: u64 = 8 * 3600;
 /// instead (the built-in decompiler's answer, or that no function was found).
 /// Deep mode is on but Ghidra isn't installed.
 pub const NOT_INSTALLED: &str = "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines.";
+/// The person stopped Ghidra's analysis for this project.
+pub const STOPPED_NOTE: &str = "The person stopped Ghidra's analysis for this project; a new request starts it again.";
 
 /// Get (or lazily create) the deep provider for the active target. `Err(Some(why))`: Deep mode is
 /// on but Ghidra can't be used; `Err(None)`: Clean room (never launches). Either way the caller
 /// uses the built-in engine.
-fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Option<String>> {
+pub(super) fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Option<NotUsed>> {
     if ctx.session.clean_room() {
         return Err(None);
+    }
+    // Stopped for this workspace's builds (its investigation is `<workspace>/investigation.cany`):
+    // a decompile mustn't start the analysis again (#1118 review), nor use a Ghidra opened before
+    // the stop. Not remembered: a new request lets the next call use Ghidra.
+    let workspace = ctx.session.project.as_ref().and_then(|p| p.root.parent()).map(Path::to_path_buf);
+    if workspace.as_deref().is_some_and(stopped) {
+        // A Ghidra already open for this target ends too: its process goes with the last handle
+        // (a decompile still running holds one until it returns).
+        if let Ok(t) = ctx.session.active_mut() {
+            t.ext.remove::<DeepSlot>();
+        }
+        return Err(Some(NotUsed::new(Unavailable::Stopped, STOPPED_NOTE)));
     }
     // Already decided for this target?
     if let Ok(t) = ctx.session.active()
@@ -60,13 +163,23 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
         return slot.provider.clone().map_err(Some);
     }
 
+    // A target-local startup fixture leaves the real slot reuse and bridge invalidation in
+    // place. An unavailable installation is not remembered here, matching config's fallback.
+    #[cfg(test)]
+    if let Some(start) = ctx.session.active().ok().and_then(|t| t.ext.get::<TestProviderStart>()) {
+        start.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(start.delay);
+        let provider = start.result.clone()?;
+        return remember(ctx, Ok(provider));
+    }
+
     // The target's bytes and identity.
     let (bytes, sha256) = match ctx.session.active() {
         Ok(t) => (t.target.bytes.clone(), t.target.sha256.clone()),
         Err(_) => return Err(None),
     };
     if bytes.is_empty() {
-        return remember(ctx, Err("Ghidra needs the program's bytes, which aren't loaded, so the built-in decompiler was used.".into()));
+        return remember(ctx, Err(NotUsed::new(Unavailable::NoBytes, "Ghidra needs the program's bytes, which aren't loaded.")));
     }
 
     // A per-target language override (from core_target_open) wins over the global setting.
@@ -84,10 +197,10 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
     };
     // Not remembered: once the person installs Ghidra, the next call uses it.
     let Some((cfg, digest)) = config(&ctx.session.settings, language, input.as_ref()) else {
-        return Err(Some(NOT_INSTALLED.into()));
+        return Err(Some(NotUsed::new(Unavailable::NotInstalled, NOT_INSTALLED)));
     };
     let cancel = ctx.cancel.clone();
-    let cancel_fn = move || cancel.is_cancelled();
+    let cancel_fn = move || cancel.is_cancelled() || workspace.as_deref().is_some_and(stopped);
     let progress = ctx.progress;
     let report = |f: f32, m: &str| (progress)(crate::tool::Progress { fraction: Some(f), message: m.to_string() });
 
@@ -103,10 +216,10 @@ fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecompiler>, Opt
             remember(ctx, Ok(Arc::new(session)))
         }
         // Stopped by the caller: try again next time rather than remembering a failure.
-        Err(ghidra::GhidraError::Cancelled) => Err(Some("Ghidra was stopped before it was ready.".into())),
+        Err(ghidra::GhidraError::Cancelled) => Err(Some(NotUsed::new(Unavailable::Stopped, "Ghidra was stopped before it was ready."))),
         Err(e) => {
             log::warn!("Deep mode (Ghidra) unavailable; using the built-in engine: {e}");
-            remember(ctx, Err(format!("Ghidra couldn't open this program ({e}).")))
+            remember(ctx, Err(NotUsed::new(Unavailable::OpenFailed, format!("Ghidra couldn't open this program ({e})."))))
         }
     }
 }
@@ -135,8 +248,9 @@ fn config(settings: &Settings, language_override: Option<String>, input: Option<
 
 /// Analyse a program with Ghidra ahead of time (Deep mode), so the builder's first decompile opens
 /// a saved analysis instead of waiting hours for one. Shares the analysis with any other process
-/// doing the same. `progress` gets a line now and then.
-pub fn prepare(settings: &Settings, bytes: &[u8], sha256: &str, progress: &(dyn Fn(&str) + Send + Sync)) -> Result<(), String> {
+/// doing the same. `progress` gets a line now and then. It stops early once `project`, the
+/// workspace whose build asked, is deleted or stops it ([`stop_for`]) (#948).
+pub fn prepare(settings: &Settings, bytes: &[u8], sha256: &str, project: &Path, progress: &(dyn Fn(&str) + Send + Sync)) -> Result<(), String> {
     // The same input the session will open, or the two would make different analyses.
     let input = super::deep_input::deep_input(bytes);
     let laid_out = input.as_ref().map(|i| craft_anything_evidence::sha256_hex(&i.bytes));
@@ -145,16 +259,187 @@ pub fn prepare(settings: &Settings, bytes: &[u8], sha256: &str, progress: &(dyn 
         _ => (bytes, sha256),
     };
     let (cfg, digest) = config(settings, None, input.as_ref()).ok_or_else(|| NOT_INSTALLED.to_string())?;
-    ANALYSING.fetch_add(1, Ordering::SeqCst);
-    let closing = || CLOSING.load(Ordering::SeqCst);
+    let asked = Asked::new(project);
+    let record = project.join(MANIFEST);
+    let closing = || {
+        CLOSING.load(Ordering::SeqCst)
+            // Only a record known to be gone: a drive that can't be read for a moment isn't a delete.
+            || matches!(record.try_exists(), Ok(false))
+            || stopped(project)
+    };
     let result = ghidra::analyse(&cfg, bytes, sha256, &digest, &closing, &|_, m: &str| progress(m)).map(|_| ()).map_err(|e| e.to_string());
-    ANALYSING.fetch_sub(1, Ordering::SeqCst);
+    drop(asked);
     result
+}
+
+/// A file in a project's folder: Ghidra's analysis was stopped for its builds, and stays off for
+/// them (the builder's tool server too) until a new request ([`resume`]), a note added to a
+/// running build included. It holds a [`StopRecord`].
+pub const STOPPED: &str = crate::workspace::GHIDRA_STOPPED;
+
+/// What [`STOPPED`] holds (`docs/schemas/ghidra-stopped.schema.json`). A file from before it had
+/// a version is the bare number of nanoseconds, read as version 0.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct StopRecord {
+    pub version: u32,
+    /// When the person stopped it, in nanoseconds since 1970: a request made before then doesn't
+    /// undo it ([`resume_for`]).
+    pub stopped_at_ns: u64,
+}
+
+/// The current [`StopRecord`] version.
+pub const STOP_VERSION: u32 = 1;
+
+/// The JSON Schema of [`StopRecord`], published by `cargo xtask schemas`.
+pub fn stop_schema() -> String {
+    let schema = schemars::generate::SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<StopRecord>();
+    serde_json::to_string_pretty(&schema).map(|s| s + "\n").unwrap_or_default()
+}
+
+/// When a stop file says Ghidra was stopped; None when it says nothing readable.
+fn stopped_at(text: &str) -> Option<u128> {
+    match serde_json::from_str::<StopRecord>(text) {
+        Ok(r) => Some(r.stopped_at_ns.into()),
+        Err(_) => text.trim().parse().ok(),
+    }
+}
+
+/// Whether Ghidra was stopped for `project`'s builds.
+pub fn stopped(project: &Path) -> bool {
+    project.join(STOPPED).is_file()
+}
+
+/// Stop Ghidra for `project`'s builds: the analyses its builds asked [`prepare`] for end at their
+/// next check (within 2 s), and its decompiles use the built-in engine until a new request.
+/// Whether this process had one under way.
+pub fn stop_for(project: &Path) -> Result<bool, ToolError> {
+    if !project.join(MANIFEST).is_file() {
+        return Err(ToolError::invalid(format!("{} isn't a project folder (it has no {MANIFEST}).", project.display())));
+    }
+    // When it was stopped, so a request made before it doesn't start Ghidra again ([`resume_for`]).
+    let _lock = marker_lock(project, true).map_err(|e| ToolError::io(project.display(), e))?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let record = StopRecord { version: STOP_VERSION, stopped_at_ns: u64::try_from(at).unwrap_or(u64::MAX) };
+    let bytes = serde_json::to_vec(&record).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&project.join(STOPPED), &bytes)?;
+    let mut asked = PREPARING.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = asked.len();
+    asked.retain(|(_, p)| p != project);
+    Ok(asked.len() != before)
+}
+
+/// A new request for `project`, made now: Ghidra may be used for its builds again.
+pub fn resume(project: &Path) -> std::io::Result<()> {
+    resume_for(project, std::time::SystemTime::now())
+}
+
+/// A request the person made at `asked` for `project`: Ghidra may be used again, unless they
+/// stopped it after making it (a note left waiting while they pressed Stop). A stop with no time
+/// (an older version's) is cleared.
+pub fn resume_for(project: &Path, asked: std::time::SystemTime) -> std::io::Result<()> {
+    let at = asked.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let marker = project.join(STOPPED);
+    // Judged in place under the lock: the stop stays visible to `stopped` the whole time, and a stop
+    // or another resume (from any process) waits for this one instead of interleaving with it. No
+    // lock file: never stopped, and a stop creates it before taking its time, so any stop to come
+    // is later than this request.
+    let _lock = match marker_lock(project, false) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    let when = match std::fs::read_to_string(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        r => Some(stopped_at(&r?)),
+    };
+    if when.is_some_and(|s| s.is_some_and(|s| s > at)) {
+        return Ok(());
+    }
+    match std::fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // No stop left, so the lock isn't needed: one that waits on this file sees it gone and takes a
+    // new one ([`marker_lock`]). Removed while held, so no stop slips in between.
+    let _ = std::fs::remove_file(project.join(STOP_LOCK));
+    Ok(())
+}
+
+/// The lock file beside [`STOPPED`], there only while a stop is.
+pub const STOP_LOCK: &str = crate::workspace::GHIDRA_STOP_LOCK;
+
+/// How long a stop or a request waits for the other to finish with the marker.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// [`marker_lock`]'s hold on the lock file. Unlocked when dropped rather than left to the file
+/// closing, since a program started meanwhile may hold a copy of the handle.
+struct StopLock(std::fs::File);
+
+impl Drop for StopLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Held while the stop marker is written or judged ([`stop_for`], [`resume_for`]). Holders touch
+/// one small file, and the system frees a lock whose process ended, so a short wait is enough.
+/// `create` false: no lock file means no stop (NotFound).
+fn marker_lock(project: &Path, create: bool) -> std::io::Result<StopLock> {
+    let path = project.join(STOP_LOCK);
+    let started = std::time::Instant::now();
+    let busy = || std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} is held by another program", path.display()));
+    loop {
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(&path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(5)),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(busy()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        let lock = StopLock(file);
+        // shortcut: only checks the path is there, not that it's the same file; a stop and a
+        // request racing a removal could each lock one. Compare file ids if that ever shows.
+        if path.is_file() {
+            return Ok(lock);
+        }
+        if started.elapsed() >= LOCK_WAIT {
+            return Err(busy());
+        }
+    }
+}
+
+/// Whether Ghidra is analysing a program for `project`'s build in this process, and wasn't
+/// stopped. Reads memory only, so a screen can ask while drawing.
+pub fn analysing_for(project: &Path) -> bool {
+    PREPARING.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(_, p)| p == project)
+}
+
+/// One [`prepare`] under way, counted while it lives.
+struct Asked(u64);
+
+impl Asked {
+    fn new(project: &Path) -> Self {
+        let id = NEXT_ASKED.fetch_add(1, Ordering::SeqCst);
+        PREPARING.lock().unwrap_or_else(PoisonError::into_inner).push((id, project.to_path_buf()));
+        ANALYSING.fetch_add(1, Ordering::SeqCst);
+        Asked(id)
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        PREPARING.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != self.0);
+        ANALYSING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Analyses [`prepare`] has under way, and whether they are being stopped.
 static ANALYSING: AtomicUsize = AtomicUsize::new(0);
 static CLOSING: AtomicBool = AtomicBool::new(false);
+/// Each [`prepare`] under way and the project that asked, until [`stop_for`] takes it out.
+static PREPARING: Mutex<Vec<(u64, PathBuf)>> = Mutex::new(Vec::new());
+static NEXT_ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The app is closing: stop every analysis [`prepare`] started and wait up to `within` for them to
 /// end, as nothing acts on a process's drop once the app has gone (#946).
@@ -209,7 +494,7 @@ fn send_symbols(ctx: &mut Ctx<'_>, provider: &dyn DeepDecompiler, even_empty: bo
     })
 }
 
-fn remember(ctx: &mut Ctx<'_>, provider: Result<Arc<dyn DeepDecompiler>, String>) -> Result<Arc<dyn DeepDecompiler>, Option<String>> {
+fn remember(ctx: &mut Ctx<'_>, provider: Result<Arc<dyn DeepDecompiler>, NotUsed>) -> Result<Arc<dyn DeepDecompiler>, Option<NotUsed>> {
     if let Ok(t) = ctx.session.active_mut() {
         t.ext.insert(Arc::new(DeepSlot { provider: provider.clone() }));
     }
@@ -229,7 +514,7 @@ pub enum At {
 /// base the built-in engine reads the program at; Ghidra may have loaded it elsewhere (a
 /// position-independent ELF goes to 0x100000), so addresses are moved between the two.
 /// `Err(why)` → the caller uses the built-in lifter and passes on why Ghidra wasn't used (`None`
-/// in Clean room). `Ok(Err(..))` only for a cancellation the caller should surface.
+/// in Clean room), with a typed reason to put on its answer. `Ok(Err(..))` only for a cancellation the caller should surface.
 /// `extra` is added to the result as it is (what the built-in analysis knows about the function
 /// that Ghidra's text leaves out, such as the strings each switch case loads).
 pub fn pseudo_code(
@@ -238,19 +523,30 @@ pub fn pseudo_code(
     our_base: u64,
     params: serde_json::Value,
     extra: serde_json::Map<String, serde_json::Value>,
-) -> Result<Result<ToolOutput, ToolError>, Option<String>> {
+) -> Result<Result<ToolOutput, ToolError>, Option<NotUsed>> {
     let provider = provider_for_active(ctx)?;
     let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
     let entry = match at {
         At::Ours(a) => rebase.to_engine(a),
         At::Engine(a) => a,
     };
-    match provider.decompile(entry) {
+    // Said while it waits: as the tool's progress, and in the project's inbox for the app's feed,
+    // which the progress doesn't reach when a coding agent runs this tool (#1714).
+    let progress = ctx.progress;
+    let activity = ctx.session.ext.get::<crate::inbox::InboxDir>().map(|d| crate::inbox::Activity::start(&d.0));
+    let waiting = |line: &str| {
+        progress(crate::tool::Progress { fraction: None, message: line.to_string() });
+        if let Some(a) = &activity {
+            a.say(line);
+        }
+    };
+    let cancel = ctx.cancel.clone();
+    match provider.decompile(entry, &|| cancel.is_cancelled(), &waiting) {
         Ok(Some(df)) => {
             let renames = user_renames(ctx, rebase);
             Ok(build_evidence(ctx, provider.as_ref(), df, rebase, &renames, params, extra))
         }
-        Ok(None) => Err(Some("Ghidra had no answer for this function.".into())),
+        Ok(None) => Err(Some(NotUsed::new(Unavailable::NoAnswer, "Ghidra had no answer for this function."))),
         Err(ghidra::GhidraError::Cancelled) => Ok(Err(ToolError::cancelled())),
         Err(e) => {
             log::warn!("Ghidra decompile failed; falling back to the built-in engine: {e}");
@@ -265,9 +561,9 @@ pub fn pseudo_code(
                 // The bridge looks up the function containing the address and, when its analysis
                 // has none, tries to make one there; the message says why it couldn't.
                 ghidra::GhidraError::Bridge { ref code, ref message } if code == "not_found" => {
-                    format!("Ghidra's analysis has no function at this address and it couldn't make one: {message}.")
+                    NotUsed::new(Unavailable::NoFunction, format!("Ghidra's analysis has no function at this address and it couldn't make one: {message}."))
                 }
-                e => format!("Ghidra couldn't decompile this function ({e})."),
+                e => NotUsed::new(Unavailable::DecompileFailed, format!("Ghidra couldn't decompile this function ({e}).")),
             }))
         }
     }
@@ -289,7 +585,7 @@ pub type DeepListing = (String, Vec<DeepInsn>, bool);
 /// trap code from memory because nothing would show it the instructions). `Err(why)` when there's
 /// no deep engine or it couldn't; `Ok(Err(e))` for a stop.
 pub fn disassembly(ctx: &mut Ctx<'_>, at: At, our_base: u64) -> Result<Result<DeepListing, ToolError>, String> {
-    let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
+    let provider = provider_for_active(ctx).map_err(|why| why.map(|n| n.message).unwrap_or_else(|| "Deep mode is off".into()))?;
     let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
     let entry = match at {
         At::Ours(a) => rebase.to_engine(a),
@@ -381,7 +677,7 @@ const MAX_ENTRIES_SENT: usize = 50_000;
 /// code the built-in decoder doesn't read. `Err(why)` when there's no deep engine or it couldn't;
 /// `Ok(Err(e))` for a stop.
 pub fn references(ctx: &mut Ctx<'_>, at: u64, name: Option<&str>, our_base: u64) -> Result<Result<DeepRefs, ToolError>, String> {
-    let provider = provider_for_active(ctx).map_err(|why| why.unwrap_or_else(|| "Deep mode is off".into()))?;
+    let provider = provider_for_active(ctx).map_err(|why| why.map(|n| n.message).unwrap_or_else(|| "Deep mode is off".into()))?;
     let rebase = ghidra::Rebase::for_engine(our_base, &*provider);
     // Our functions, from the symbols: Ghidra makes none where nothing it follows calls (an
     // interrupt handler), and its references from there were missing.
@@ -751,7 +1047,7 @@ mod tests {
         fn image_base(&self) -> Option<u64> {
             Some(self.base)
         }
-        fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, entry: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             self.asked.store(entry, Ordering::SeqCst);
             if entry < self.base {
                 return Err(ghidra::GhidraError::Bridge { code: "not_found".into(), message: "the address is not in executable memory".into() });
@@ -807,7 +1103,7 @@ mod tests {
         fn image_base(&self) -> Option<u64> {
             Some(tk::ELF_BASE)
         }
-        fn decompile(&self, _entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, _entry: u64, _cancel: &dyn Fn() -> bool, _waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             Ok(None)
         }
         fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
@@ -866,7 +1162,7 @@ mod tests {
         fn image_base(&self) -> Option<u64> {
             Some(self.base)
         }
-        fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, entry: u64, _cancel: &dyn Fn() -> bool, _waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             let pseudocode = Some("int f(int param_1) { return param_1 + g_score; }".to_string());
             Ok(Some(DeepFunction { entry, name: format!("FUN_{entry:08x}"), signature: None, pseudocode, created: false }))
         }
@@ -940,6 +1236,55 @@ mod tests {
         );
     }
 
+    /// A deep engine that waits before answering, and what the project's inbox showed meanwhile.
+    struct Slow {
+        inbox: std::path::PathBuf,
+        seen: craft_anything_platform::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl DeepDecompiler for Slow {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(tk::ELF_BASE)
+        }
+        fn decompile(&self, entry: u64, _: &dyn Fn() -> bool, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            waiting("Ghidra is decompiling this function (1 min so far; it gives up at 15 min)");
+            *self.seen.lock().unwrap() = crate::inbox::activity(&self.inbox);
+            Ok(Some(DeepFunction { entry, name: "main".into(), signature: None, pseudocode: Some("int main(void) { return 0; }".into()), created: false }))
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// #1714: what a decompile says while it waits reaches the project's inbox, where the run that
+    /// shows the feed reads it, and is gone once the decompile is done.
+    #[test]
+    fn a_decompile_says_in_the_inbox_what_it_waits_on() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let d = tempfile::tempdir().unwrap();
+        let slow = Arc::new(Slow { inbox: d.path().to_path_buf(), seen: craft_anything_platform::sync::Mutex::default() });
+        {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            s.ext.insert(Arc::new(crate::inbox::InboxDir(d.path().to_path_buf())));
+            let provider: Arc<dyn DeepDecompiler> = slow.clone();
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+        }
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_eq!(r["environment"]["engine"], "ghidra", "{r}");
+        let seen = slow.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].1.starts_with("Ghidra is decompiling this function"), "{seen:?}");
+        assert!(crate::inbox::activity(d.path()).is_empty(), "the line goes when the decompile is done");
+    }
+
     /// A deep engine at our base that gives the same answer for every function: Ghidra's view of
     /// `main`, calling `helper` by its symbol.
     struct Symbols;
@@ -954,7 +1299,7 @@ mod tests {
         fn image_base(&self) -> Option<u64> {
             Some(tk::ELF_BASE)
         }
-        fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, entry: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             let pseudocode = Some(
                 "int main(void) {
   return helper(5) + helper_count + my_helper();
@@ -972,6 +1317,428 @@ mod tests {
         let mut s = e.session();
         s.settings.deep_mode = true;
         s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+    }
+
+    enum ExportReply {
+        Code,
+        NoFunction,
+        NoText,
+        BlankText,
+        FailFirst,
+        Disconnected,
+        InvalidProtocol,
+        CancelSecond,
+        StopSecond(crate::tool::CancelToken),
+        WaitSecond { started: std::sync::mpsc::Sender<()>, release: Arc<AtomicBool> },
+    }
+
+    struct ExportProvider {
+        calls: AtomicUsize,
+        reply: ExportReply,
+    }
+
+    const EXPORT_SHIFT: u64 = 0x10_0000;
+
+    impl ExportProvider {
+        fn new(reply: ExportReply) -> Arc<Self> {
+            Arc::new(Self { calls: AtomicUsize::new(0), reply })
+        }
+    }
+
+    impl DeepDecompiler for ExportProvider {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test-export".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(tk::ELF_BASE + EXPORT_SHIFT)
+        }
+        fn decompile(&self, entry: u64, cancel: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            match &self.reply {
+                ExportReply::NoFunction => return Ok(None),
+                ExportReply::FailFirst if call == 1 => {
+                    return Err(ghidra::GhidraError::Bridge { code: "not_found".into(), message: "fixture has no answer here".into() });
+                }
+                ExportReply::Disconnected => return Err(ghidra::GhidraError::Connection("fixture bridge closed".into())),
+                ExportReply::InvalidProtocol => return Err(ghidra::GhidraError::Protocol("fixture bridge sent invalid data".into())),
+                ExportReply::CancelSecond if call == 2 => return Err(ghidra::GhidraError::Cancelled),
+                ExportReply::StopSecond(token) if call == 2 => token.cancel(),
+                ExportReply::WaitSecond { started, release } if call == 2 => {
+                    let _ = started.send(());
+                    while !release.load(Ordering::SeqCst) {
+                        if cancel() {
+                            return Err(ghidra::GhidraError::Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                _ => {}
+            }
+            let name = format!("FUN_{entry:08x}");
+            let pseudocode = match &self.reply {
+                ExportReply::NoText => None,
+                ExportReply::BlankText => Some(" \n\t".into()),
+                _ => Some(format!("int {name}(void) {{ return 73; }}")),
+            };
+            Ok(Some(DeepFunction { entry, name, signature: None, pseudocode, created: false }))
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            panic!("folder export uses the built-in function inventory")
+        }
+    }
+
+    fn export_state(folder: &std::path::Path) -> serde_json::Value {
+        let path = folder.join(super::super::program_facts_tools::EXPORT_STATE_FILE);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn source_folder_uses_deep_code_with_rebased_addresses_and_user_names() {
+        let (elf, layout) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let provider = ExportProvider::new(ExportReply::Code);
+        with_deep(&e, provider.clone());
+        call(&e, "native_name_set", json!({"address": format!("{:#x}", layout.code_va), "name": "start_here"}));
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+
+        let v = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        let total = v["result"]["functions_total"].as_u64().unwrap();
+        assert_eq!(v["result"]["functions_by_engine"]["ghidra"], total);
+        assert_eq!(v["result"]["deep_fallbacks"], 0);
+        assert_eq!(v["environment"]["engine"], "ghidra");
+        assert_eq!(v["confidence"], "derived");
+        assert_eq!(provider.calls.load(Ordering::SeqCst) as u64, total);
+        let state = export_state(&folder);
+        assert_eq!(state["version"], 2);
+        let key = format!("{:#x}", layout.code_va);
+        let main = &state["functions"][&key];
+        assert_eq!(main["name"], "start_here");
+        assert_eq!(main["source"]["entry"], key);
+        assert_eq!(main["source"]["engine_entry"], format!("{:#x}", layout.code_va + EXPORT_SHIFT));
+        assert_eq!(main["source"]["engine_version"], "test-export");
+        assert!(main["structured"].is_null());
+        let text = std::fs::read_to_string(folder.join(main["file"].as_str().unwrap())).unwrap();
+        assert!(text.contains("int start_here(void) { return 73; }"), "{text}");
+        assert!(text.contains("engine_rebased"), "{text}");
+        assert!(text.contains("user_names_applied"), "{text}");
+
+        let resumed = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        assert_eq!(resumed["result"]["written_now"], 0);
+        assert_eq!(resumed["result"]["already_done"], total);
+        assert_eq!(provider.calls.load(Ordering::SeqCst) as u64, total, "completed files are not decompiled again");
+    }
+
+    #[test]
+    fn source_folder_keeps_v1_files_when_a_deep_run_finishes_the_folder() {
+        let (elf, layout) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let sha = e.session().active().unwrap().target.sha256.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        std::fs::create_dir(&folder).unwrap();
+        let legacy = folder.join("legacy-main.c");
+        std::fs::write(&legacy, b"// keep this completed version-1 file\nint main(void) { return 5; }\n").unwrap();
+        let before = std::fs::read(&legacy).unwrap();
+        let modified = std::fs::metadata(&legacy).unwrap().modified().unwrap();
+        let key = format!("{:#x}", layout.code_va);
+        let v1 = json!({
+            "version": 1, "target_sha256": sha, "target_name": "prog", "engine": "clean-room lifter",
+            "functions": {(key.clone()): {"file": "legacy-main.c", "name": "main", "lines": 1, "structured": true}}
+        });
+        std::fs::write(folder.join(super::super::program_facts_tools::EXPORT_STATE_FILE), serde_json::to_vec(&v1).unwrap()).unwrap();
+        let provider = ExportProvider::new(ExportReply::Code);
+        with_deep(&e, provider.clone());
+
+        let first = call(&e, "native_source_folder_write", json!({"folder": folder, "max_functions": 1}));
+        assert_eq!(first["result"]["functions_by_engine"]["builtin"], 1);
+        assert_eq!(first["result"]["functions_by_engine"]["ghidra"], 1);
+        assert_eq!(first["environment"]["engine"], "mixed");
+        let first_file = folder.join(first["result"]["written_files"][0].as_str().unwrap());
+        let first_bytes = std::fs::read(&first_file).unwrap();
+        let first_modified = std::fs::metadata(&first_file).unwrap().modified().unwrap();
+        let v = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        let total = v["result"]["functions_total"].as_u64().unwrap();
+        assert_eq!(v["result"]["finished"], true);
+        assert_eq!(v["result"]["functions_by_engine"]["builtin"], 1);
+        assert_eq!(v["result"]["functions_by_engine"]["ghidra"], total - 1);
+        assert_eq!(v["environment"]["engine"], "mixed");
+        assert_eq!(v["confidence"], "inferred");
+        assert_eq!(provider.calls.load(Ordering::SeqCst) as u64, total - 1);
+        let state = export_state(&folder);
+        assert_eq!(state["functions"][&key]["source"]["engine"], "builtin");
+        assert_eq!(state["functions"][&key]["source"]["entry"], key);
+        assert_eq!(state["functions"][&key]["structured"], true);
+        assert_eq!(std::fs::read(&legacy).unwrap(), before);
+        assert_eq!(std::fs::metadata(&legacy).unwrap().modified().unwrap(), modified);
+        assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes);
+        assert_eq!(std::fs::metadata(&first_file).unwrap().modified().unwrap(), first_modified);
+    }
+
+    #[test]
+    fn source_folder_falls_back_for_absent_or_empty_deep_code() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        for reply in [ExportReply::NoFunction, ExportReply::NoText, ExportReply::BlankText] {
+            let e = engine_with("prog", &elf);
+            with_deep(&e, ExportProvider::new(reply));
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("out");
+            let v = call(&e, "native_source_folder_write", json!({"folder": folder}));
+            let total = v["result"]["functions_total"].as_u64().unwrap();
+            assert_eq!(v["result"]["functions_by_engine"]["builtin"], total);
+            assert_eq!(v["result"]["deep_fallbacks"], total);
+            assert_eq!(v["result"]["fallback_examples"].as_array().unwrap().len() as u64, total.min(5));
+            assert_eq!(v["environment"]["engine"], "builtin");
+            for function in export_state(&folder)["functions"].as_object().unwrap().values() {
+                assert_eq!(function["source"]["engine"], "builtin");
+                assert!(function["lines"].as_u64().unwrap() > 0);
+                let text = std::fs::read_to_string(folder.join(function["file"].as_str().unwrap())).unwrap();
+                assert!(text.contains("deep_engine_unavailable"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_folder_can_fall_back_for_one_function_and_use_deep_for_the_rest() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        with_deep(&e, ExportProvider::new(ExportReply::FailFirst));
+        let tmp = tempfile::tempdir().unwrap();
+        let v = call(&e, "native_source_folder_write", json!({"folder": tmp.path().join("out")}));
+        let total = v["result"]["functions_total"].as_u64().unwrap();
+        assert_eq!(v["result"]["functions_by_engine"]["builtin"], 1);
+        assert_eq!(v["result"]["functions_by_engine"]["ghidra"], total - 1);
+        assert_eq!(v["result"]["deep_fallbacks"], 1);
+        assert_eq!(v["environment"]["engine"], "mixed");
+    }
+
+    #[test]
+    fn source_folder_rechecks_the_deadline_after_a_failed_bridge_restarts() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        for failure in [ExportReply::Disconnected, ExportReply::InvalidProtocol] {
+            let e = engine_with("prog", &elf);
+            let failed = ExportProvider::new(failure);
+            with_deep(&e, failed.clone());
+            let replacement = ExportProvider::new(ExportReply::Code);
+            let start = Arc::new(TestProviderStart { result: Ok(replacement.clone()), delay: Duration::from_millis(1100), calls: AtomicUsize::new(0) });
+            e.session().active_mut().unwrap().ext.insert(start.clone());
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("out");
+
+            let v = call(&e, "native_source_folder_write", json!({"folder": folder, "max_seconds": 1}));
+
+            assert_eq!(failed.calls.load(Ordering::SeqCst), 1, "a real bridge error invalidates the first provider");
+            assert_eq!(start.calls.load(Ordering::SeqCst), 1, "the next function starts its replacement");
+            assert_eq!(replacement.calls.load(Ordering::SeqCst), 0, "startup spent the budget, so no replacement decompile may start");
+            assert_eq!(v["result"]["written_now"], 1);
+            assert_eq!(v["result"]["functions_done"], 1);
+            assert_eq!(v["result"]["deep_fallbacks"], 1);
+            assert_eq!(v["result"]["stopped_because"], "time_limit");
+            assert_eq!(v["result"]["finished"], false);
+            assert!(v["result"]["next_function"].is_string());
+            let state = export_state(&folder);
+            let functions = state["functions"].as_object().unwrap();
+            assert_eq!(functions.len(), 1, "the unstarted function gets no file or completed record");
+            let first = folder.join(functions.values().next().unwrap()["file"].as_str().unwrap());
+            let before = std::fs::read(&first).unwrap();
+            let modified = std::fs::metadata(&first).unwrap().modified().unwrap();
+
+            let resumed = call(&e, "native_source_folder_write", json!({"folder": folder}));
+
+            assert_eq!(resumed["result"]["finished"], true);
+            assert_eq!(resumed["result"]["already_done"], 1);
+            assert_eq!(start.calls.load(Ordering::SeqCst), 1, "the ready replacement is reused");
+            assert_eq!(replacement.calls.load(Ordering::SeqCst) as u64, resumed["result"]["functions_total"].as_u64().unwrap() - 1);
+            assert_eq!(std::fs::read(&first).unwrap(), before);
+            assert_eq!(std::fs::metadata(&first).unwrap().modified().unwrap(), modified);
+        }
+    }
+
+    #[test]
+    fn source_folder_checks_an_unavailable_installation_once_per_call() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let start = Arc::new(TestProviderStart {
+            result: Err(Some(NotUsed::new(Unavailable::NotInstalled, NOT_INSTALLED))),
+            delay: Duration::ZERO,
+            calls: AtomicUsize::new(0),
+        });
+        {
+            let mut session = e.session();
+            session.settings.deep_mode = true;
+            session.active_mut().unwrap().ext.insert(start.clone());
+        }
+        let tmp = tempfile::tempdir().unwrap();
+
+        let v = call(&e, "native_source_folder_write", json!({"folder": tmp.path().join("out")}));
+
+        let total = v["result"]["functions_total"].as_u64().unwrap();
+        assert!(total > 1, "the cache must cover more than one function");
+        assert_eq!(start.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(v["result"]["functions_by_engine"]["builtin"], total);
+        assert_eq!(v["result"]["deep_fallbacks"], total);
+        assert_eq!(v["result"]["finished"], true);
+        let next = call(&e, "native_source_folder_write", json!({"folder": tmp.path().join("another-export")}));
+        assert_eq!(next["result"]["finished"], true);
+        assert_eq!(start.calls.load(Ordering::SeqCst), 2, "another export gets its own availability check");
+    }
+
+    #[test]
+    fn source_folder_cancellation_saves_finished_functions_without_writing_the_cancelled_one() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        for stop_token in [false, true] {
+            let e = engine_with("prog", &elf);
+            let token = crate::tool::CancelToken::default();
+            let reply = if stop_token { ExportReply::StopSecond(token.clone()) } else { ExportReply::CancelSecond };
+            with_deep(&e, ExportProvider::new(reply));
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("out");
+            let out = e.call("native_source_folder_write", json!({"folder": folder}), crate::CallOptions::new(crate::Caller::Mcp).with_cancel(token));
+            assert_eq!(out.unwrap_err().code, craft_anything_evidence::ErrorCode::Cancelled);
+            let state = export_state(&folder);
+            let functions = state["functions"].as_object().unwrap();
+            assert_eq!(functions.len(), 1, "the first function is saved before cancellation: {state}");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "only one code file and the state");
+            let first = folder.join(functions.values().next().unwrap()["file"].as_str().unwrap());
+            let before = std::fs::read(&first).unwrap();
+            let modified = std::fs::metadata(&first).unwrap().modified().unwrap();
+            let provider = ExportProvider::new(ExportReply::Code);
+            with_deep(&e, provider.clone());
+            let v = call(&e, "native_source_folder_write", json!({"folder": folder}));
+            assert_eq!(v["result"]["finished"], true);
+            assert_eq!(v["result"]["already_done"], 1);
+            assert_eq!(provider.calls.load(Ordering::SeqCst) as u64, v["result"]["functions_total"].as_u64().unwrap() - 1);
+            assert_eq!(std::fs::read(&first).unwrap(), before);
+            assert_eq!(std::fs::metadata(&first).unwrap().modified().unwrap(), modified);
+        }
+    }
+
+    #[test]
+    fn source_folder_cancels_an_in_flight_decompile_and_can_resume() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        for cached in [false, true] {
+            let e = engine_with("prog", &elf);
+            let token = crate::tool::CancelToken::default();
+            let (started, waiting) = std::sync::mpsc::channel();
+            let (finished, done) = std::sync::mpsc::channel();
+            let release = Arc::new(AtomicBool::new(false));
+            let provider = ExportProvider::new(ExportReply::WaitSecond { started, release: release.clone() });
+            if cached {
+                with_deep(&e, provider);
+            } else {
+                let start = Arc::new(TestProviderStart { result: Ok(provider), delay: Duration::ZERO, calls: AtomicUsize::new(0) });
+                let mut session = e.session();
+                session.settings.deep_mode = true;
+                session.active_mut().unwrap().ext.insert(start);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("out");
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let result =
+                        e.call("native_source_folder_write", json!({"folder": folder}), crate::CallOptions::new(crate::Caller::Mcp).with_cancel(token.clone()));
+                    let _ = finished.send(());
+                    result
+                });
+                let entered = waiting.recv_timeout(Duration::from_secs(5));
+                token.cancel();
+                let cancelled_while_waiting = done.recv_timeout(Duration::from_secs(5));
+                // Release and join even when cancellation was not forwarded. The negative
+                // control must finish before asserting, rather than leave a blocked provider.
+                release.store(true, Ordering::SeqCst);
+                let result = worker.join().expect("export worker");
+                assert!(entered.is_ok(), "the second decompile did not start (cached={cached})");
+                assert!(cancelled_while_waiting.is_ok(), "the export waited for the decompile to return (cached={cached})");
+                assert_eq!(result.unwrap_err().code, craft_anything_evidence::ErrorCode::Cancelled);
+            });
+
+            let state = export_state(&folder);
+            let functions = state["functions"].as_object().unwrap();
+            assert_eq!(functions.len(), 1, "save the first function but not the in-flight one");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "one code file and its resumable state");
+            let first = folder.join(functions.values().next().unwrap()["file"].as_str().unwrap());
+            let before = std::fs::read(&first).unwrap();
+            with_deep(&e, ExportProvider::new(ExportReply::Code));
+            let resumed = call(&e, "native_source_folder_write", json!({"folder": folder}));
+            assert_eq!(resumed["result"]["already_done"], 1);
+            assert_eq!(resumed["result"]["finished"], true);
+            assert_eq!(std::fs::read(first).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn source_folder_does_not_decompile_when_no_function_can_start() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let provider = ExportProvider::new(ExportReply::Code);
+        with_deep(&e, provider.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let v = call(&e, "native_source_folder_write", json!({"folder": tmp.path().join("out"), "max_seconds": 0}));
+        assert_eq!(v["result"]["written_now"], 0);
+        assert_eq!(v["result"]["functions_done"], 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// #1903 review: once Ghidra is stopped for the project, a Ghidra already open for its target
+    /// is let go, so its process ends, and the decompile uses the built-in engine.
+    #[test]
+    fn a_stop_ends_the_ghidra_already_open() {
+        struct Open(Arc<AtomicBool>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl DeepDecompiler for Open {
+            fn engine(&self) -> &'static str {
+                "ghidra"
+            }
+            fn engine_version(&self) -> Option<String> {
+                None
+            }
+            fn decompile(&self, _: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+                Ok(None)
+            }
+            fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+                Ok(Vec::new())
+            }
+        }
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
+        std::fs::write(d.path().join(MANIFEST), "{}").unwrap();
+        let investigation = crate::project::Project::create(&d.path().join("investigation.cany"), "Game", Default::default()).unwrap();
+        e.session().open_project(investigation).unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        with_deep(&e, Arc::new(Open(ended.clone())));
+        stop_for(d.path()).unwrap();
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert!(ended.load(Ordering::SeqCst), "the open Ghidra was let go");
+        assert_ne!(r["environment"]["engine"], "ghidra", "{r}");
+        assert!(e.session().active().unwrap().ext.get::<DeepSlot>().is_none());
+    }
+
+    /// #1903 review: the stop file has a version, and one from before it had one still counts.
+    #[test]
+    fn the_stop_file_has_a_version_and_older_ones_are_read() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(MANIFEST), "{}").unwrap();
+        stop_for(d.path()).unwrap();
+        let record: StopRecord = serde_json::from_slice(&std::fs::read(d.path().join(STOPPED)).unwrap()).unwrap();
+        assert_eq!(record.version, STOP_VERSION);
+        assert_eq!(stopped_at(&serde_json::to_string(&record).unwrap()), Some(u128::from(record.stopped_at_ns)));
+        assert_eq!(
+            stopped_at(
+                "1700000000000000000
+"
+            ),
+            Some(1_700_000_000_000_000_000),
+            "version 0: the bare number"
+        );
+        assert_eq!(stopped_at("not a time"), None);
     }
 
     #[test]
@@ -1065,7 +1832,7 @@ mod tests {
         fn image_base(&self) -> Option<u64> {
             Some(tk::ELF_BASE)
         }
-        fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, entry: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             let pseudocode = Some("int sub_parse(void) { return 0; }".into());
             Ok(Some(DeepFunction { entry, name: "sub_parse".into(), signature: None, pseudocode, created: false }))
         }
@@ -1128,6 +1895,116 @@ mod tests {
         assert!(r["result"].get("engine_entry").is_none(), "{r}");
         assert!(!r["limitations"].as_array().unwrap().iter().any(|x| x["code"] == "engine_rebased"));
     }
+
+    /// A deep engine whose every decompile fails the same way.
+    struct Failing(fn() -> ghidra::GhidraError);
+
+    impl DeepDecompiler for Failing {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            Some("test".into())
+        }
+        fn image_base(&self) -> Option<u64> {
+            Some(tk::ELF_BASE)
+        }
+        fn decompile(&self, _: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            Err((self.0)())
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Deep mode with Ghidra already known not to open this target, as a failed import leaves it.
+    fn with_failed_open(e: &crate::Engine, message: &str) {
+        let mut s = e.session();
+        s.settings.deep_mode = true;
+        s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Err(NotUsed::new(Unavailable::OpenFailed, message)) }));
+    }
+
+    /// The built-in answer to a Deep request says, in its engine, summary, result and
+    /// limitations, that Ghidra was tried and why it gave nothing.
+    fn assert_fallback(r: &serde_json::Value, reason: &str, says: &str) {
+        let engine = r["result"]["engine"].as_str().unwrap();
+        assert!(engine.starts_with("clean-room lifter (Deep mode fallback: "), "{engine}");
+        let field = &r["result"]["deep_engine_unavailable"];
+        assert_eq!(field["reason"], reason, "{r}");
+        assert_eq!(field["requested"], true);
+        assert!(field["message"].as_str().unwrap().contains(says), "{field}");
+        let summary = r["summary"].as_str().unwrap();
+        assert!(summary.contains("Deep mode was on but Ghidra wasn't used") && summary.contains("built-in decompiler"), "{summary}");
+        let l = r["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "deep_engine_unavailable").expect("limitation");
+        assert!(l["message"].as_str().unwrap().contains(says), "{l}");
+        assert_eq!(r["environment"]["engine"], "builtin");
+    }
+
+    /// #2209: Ghidra couldn't import the program (or its headless analyzer didn't start). The
+    /// built-in answer is labelled as a fallback with the reason, and an address only Ghidra
+    /// could have placed fails with Ghidra's failure as the cause, not just "no function".
+    #[test]
+    fn a_failed_ghidra_import_is_named_on_the_fallback_and_on_the_error() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let open = "Ghidra couldn't open this program (could not start Ghidra: No load spec found for import file: target-1).";
+        with_failed_open(&e, open);
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_fallback(&r, "open_failed", "No load spec found");
+        assert_eq!(r["result"]["engine"], "clean-room lifter (Deep mode fallback: Ghidra couldn't open this program)");
+
+        let err = call_err(&e, "native_function_pseudocode", json!({"function": "0x7fff0000"}));
+        assert!(err.message.starts_with("Ghidra couldn't open this program (could not start Ghidra: No load spec found"), "{}", err.message);
+        assert!(err.message.contains("no function named or at"), "{}", err.message);
+        assert_eq!(err.code, ErrorCode::EngineMissing);
+        let details = err.details.unwrap();
+        assert_eq!(details["reason"], "deep_engine_unavailable");
+        assert_eq!(details["deep_engine_unavailable"]["reason"], "open_failed");
+        assert_eq!(details["function"], "0x7fff0000");
+        assert!(err.remediation.unwrap_or_default().contains("native_function_find"));
+    }
+
+    /// Ghidra opened the program but has no function at the address: the built-in answer still
+    /// says so, and for an address neither engine knows it stays a "no function" error, with
+    /// Ghidra's answer as the hint and the typed reason in the details.
+    #[test]
+    fn ghidra_having_no_function_is_named_on_the_fallback_and_the_error() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        with_deep(&e, Arc::new(Failing(|| ghidra::GhidraError::Bridge { code: "not_found".into(), message: "no code there".into() })));
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_fallback(&r, "no_function", "no code there");
+
+        let err = call_err(&e, "native_function_pseudocode", json!({"function": "FUN_7fff0000"}));
+        assert!(err.message.starts_with("No function named or at"), "{}", err.message);
+        assert!(err.remediation.unwrap_or_default().starts_with("Ghidra's analysis has no function at this address"));
+        assert_eq!(err.details.unwrap()["deep_engine_unavailable"]["reason"], "no_function");
+    }
+
+    /// A decompile that fails in the bridge falls back with that reason, and the dead bridge is
+    /// forgotten so the next call starts it again.
+    #[test]
+    fn a_failed_decompile_is_named_on_the_fallback() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        with_deep(&e, Arc::new(Failing(|| ghidra::GhidraError::Connection("the bridge closed".into()))));
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_fallback(&r, "decompile_failed", "the bridge closed");
+        assert!(e.session().active().unwrap().ext.get::<DeepSlot>().is_none(), "a dead bridge is started again next time");
+    }
+
+    /// Without Deep mode nothing about Ghidra is added (Clean room refuses the tool anyway; this
+    /// is the engine's answer with Deep mode on and Ghidra answering).
+    #[test]
+    fn a_ghidra_answer_carries_no_fallback_field() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        with_deep(&e, Arc::new(Symbols));
+        let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
+        assert_eq!(r["environment"]["engine"], "ghidra", "{r}");
+        assert!(r["result"].get("deep_engine_unavailable").is_none(), "{r}");
+        assert!(!r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "deep_engine_unavailable"));
+    }
 }
 
 #[cfg(test)]
@@ -1159,7 +2036,7 @@ mod reference_tests {
         fn image_base(&self) -> Option<u64> {
             Some(tk::ELF_BASE + SHIFT)
         }
-        fn decompile(&self, _entry: u64) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+        fn decompile(&self, _entry: u64, _cancel: &dyn Fn() -> bool, _waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
             Ok(None)
         }
         fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {

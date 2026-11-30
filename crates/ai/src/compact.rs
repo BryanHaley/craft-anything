@@ -951,7 +951,7 @@ fn render(m: &Msg) -> String {
                 let label = if *is_error { "TOOL FAILED" } else { "TOOL RESULT" };
                 out.push_str(&format!("{label}: {}\n", cut(content, MAX_RESULT_CHARS)));
             }
-            Block::Image { path, .. } => out.push_str(&format!("{who} SHOWED THE PICTURE {path}\n")),
+            Block::Image { name: path, .. } => out.push_str(&format!("{who} SHOWED THE PICTURE {path}\n")),
             _ => {}
         }
     }

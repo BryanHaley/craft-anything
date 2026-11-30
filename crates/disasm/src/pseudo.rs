@@ -4,7 +4,7 @@
 //! graph isn't structured. Calls get resolved names and arguments from the calling convention;
 //! string literals are inlined.
 
-use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, canonical_reg};
+use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, canonical_reg};
 use crate::image::Image;
 use crate::program::{Function, Program};
 use craft_anything_formats::Format;
@@ -44,6 +44,191 @@ struct BlockCode {
     cond: Option<String>,
     /// Condition is for the taken edge; `taken` is its target.
     taken: Option<u64>,
+}
+
+/// Source expression and read-dependencies for an assignment that may be folded into a later call.
+struct InlineExpr {
+    idx: usize,
+    expr: String,
+    deps: Vec<String>,
+    /// The memory the expression reads, if any: a later store that may overlap it changes the
+    /// value, so the expression can't move past that store.
+    mem: Option<MemOp>,
+}
+
+/// Latest assignment to a register or outgoing stack slot in the current basic block.
+/// While `inline` is `Some`, its RHS can be folded straight into a call and its statement removed;
+/// if a source dependency changes before the call, `inline` clears to `None` so the statement stays
+/// emitted and the call receives the assigned target name (`rsi`, `stack_20`, etc.).
+struct PendingAssign {
+    target: String,
+    inline: Option<InlineExpr>,
+}
+
+/// Clear `inline` on pending assignments that read any canonical register overwritten in `written`,
+/// keeping the target slot registered so callers still pass the preserved register or stack slot.
+fn invalidate_dependents<K: Ord>(map: &mut BTreeMap<K, PendingAssign>, written: &[String]) {
+    if written.is_empty() {
+        return;
+    }
+    for assign in map.values_mut() {
+        if assign.inline.as_ref().is_some_and(|e| e.deps.iter().any(|r| written.contains(r))) {
+            assign.inline = None;
+        }
+    }
+}
+
+/// Registers that can be distinguished from static addresses in this function and block.
+#[derive(Clone, Copy)]
+struct FrameBases {
+    stack: bool,
+    pointer: Option<&'static str>,
+}
+
+/// An A64 stack adjustment by an immediate preserves the stack base. A new value from
+/// another register can point into static storage, including in a later block.
+fn replaces_a64_stack(i: &Insn) -> bool {
+    if !i.writes.iter().any(|r| r == "sp") {
+        return false;
+    }
+    match (i.kind, i.ops.as_slice()) {
+        (Kind::Add | Kind::Sub | Kind::Mov, [Op::Reg(dst), Op::Reg(src), Op::Imm(_)]) if dst == "sp" && src == "sp" => false,
+        // Scalar LDR/STR and pair writebacks have an immediate offset. Vector structure
+        // loads and stores can take their increment from a register.
+        (Kind::Load | Kind::Store, [_, Op::Mem(m)]) if m.base.as_deref() == Some("sp") && (i.mnemonic.starts_with("ldr") || i.mnemonic.starts_with("str")) => {
+            false
+        }
+        (Kind::StorePair | Kind::LoadPair, [_, _, Op::Mem(m)]) if m.base.as_deref() == Some("sp") => false,
+        _ => true,
+    }
+}
+
+/// Keep the x86 stack distinct from static data only while stack writes preserve its base.
+fn replaces_x86_stack(i: &Insn) -> bool {
+    if !i.writes.iter().any(|r| r == "rsp") {
+        return false;
+    }
+    match (i.kind, i.ops.as_slice()) {
+        (Kind::Add | Kind::Sub, [Op::Reg(dst), Op::Imm(_)]) if dst == "rsp" => false,
+        (Kind::Lea, [Op::Reg(dst), Op::Mem(m)]) if dst == "rsp" && m.base.as_deref() == Some("rsp") && m.index.is_none() && m.seg.is_none() => false,
+        _ => true,
+    }
+}
+
+/// Clear `inline` on pending assignments whose expression reads memory that a write to `written`
+/// may overlap. `None` is a write whose bytes aren't known, which may overlap any read.
+fn invalidate_memory_readers(map: &mut BTreeMap<String, PendingAssign>, written: Option<&MemOp>, frame: FrameBases) {
+    for assign in map.values_mut() {
+        if assign.inline.as_ref().and_then(|e| e.mem.as_ref()).is_some_and(|read| written.is_none_or(|w| may_overlap(read, w, frame))) {
+            assign.inline = None;
+        }
+    }
+}
+
+/// Clear `inline` on Win64 outgoing stack arguments (`[rsp+off]`, eight bytes) that a write to
+/// `written` may change, so the call passes the slot as it is and the store that set it stays.
+fn invalidate_stack_slots(slots: &mut BTreeMap<i64, PendingAssign>, written: Option<&MemOp>, frame: FrameBases) {
+    if let Some(w) = written
+        && w.base.as_deref() == Some("rsp")
+        && w.index.is_none()
+        && w.seg.is_none()
+        && w.addr.is_none()
+        && w.size > 0
+    {
+        let first = w.disp.saturating_sub(7);
+        let last = w.disp.saturating_add(i64::from(w.size) - 1);
+        for (_, assign) in slots.range_mut(first..=last) {
+            assign.inline = None;
+        }
+        return;
+    }
+    for (&off, assign) in slots.iter_mut() {
+        let slot = MemOp { step: 0, base: Some("rsp".into()), index: None, index_shift: None, scale: 1, disp: off, size: 8, addr: None, seg: None };
+        if written.is_none_or(|w| may_overlap(&slot, w, frame)) {
+            assign.inline = None;
+        }
+    }
+}
+
+/// Size of an A64 data register in bytes.
+fn reg_width(o: Option<&Op>) -> u8 {
+    match o {
+        Some(Op::Reg(r)) => match r.as_bytes().first() {
+            Some(b'x') => 8,
+            Some(b'w') => 4,
+            Some(b'q') => 16,
+            Some(b'd') => 8,
+            Some(b's') if r != "sp" => 4,
+            Some(b'h') => 2,
+            Some(b'b') => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Memory width and sign extension of a scalar A64 load.
+fn scalar_load(i: &Insn) -> (u8, bool) {
+    match i.mnemonic.as_str() {
+        "ldrb" | "ldurb" | "ldarb" => (1, false),
+        "ldrh" | "ldurh" | "ldarh" => (2, false),
+        "ldrsb" | "ldursb" => (1, true),
+        "ldrsh" | "ldursh" => (2, true),
+        "ldrsw" | "ldursw" => (4, true),
+        _ => (reg_width(i.ops.first()), false),
+    }
+}
+
+/// Memory footprint used to check whether a pending argument survives a write.
+fn accessed(mode: Mode, i: &Insn, m: &MemOp) -> MemOp {
+    let pair_width = |start: usize| {
+        let (a, b) = (reg_width(i.ops.get(start)), reg_width(i.ops.get(start + 1)));
+        if a == 0 || b == 0 { 0 } else { a + b }
+    };
+    let size = match (m.size, mode, i.kind) {
+        (0, Mode::A64, Kind::Store) if matches!(i.mnemonic.as_str(), "stxp" | "stlxp") => pair_width(1),
+        (0, Mode::A64, Kind::Store) if matches!(i.mnemonic.as_str(), "stxr" | "stxrb" | "stxrh" | "stlxr" | "stlxrb" | "stlxrh") => reg_width(i.ops.get(1)),
+        (0, Mode::A64, Kind::Load) => scalar_load(i).0,
+        (0, Mode::A64, Kind::Store) => reg_width(i.ops.first()),
+        (0, Mode::A64, Kind::LoadPair | Kind::StorePair) => pair_width(0),
+        (s, ..) => s,
+    };
+    let addr = if mode == Mode::A64 && matches!(i.kind, Kind::Load | Kind::Store) && matches!(i.ops.get(1), Some(Op::Mem(_))) {
+        m.addr.or_else(|| i.refs.first().copied())
+    } else {
+        m.addr
+    };
+    MemOp { size, addr, ..m.clone() }
+}
+
+/// Whether two memory operands can share a byte. Without a known overlap they are assumed to:
+/// only the same absolute address range, or the same segment, base and index with displacements
+/// far enough apart, are told apart, and an unindexed, unsegmented frame slot never overlaps an
+/// absolute address. An access of unknown width (0) may reach any byte from its start on.
+fn may_overlap(a: &MemOp, b: &MemOp, frame: FrameBases) -> bool {
+    // A segment base (`fs:[rax]`) moves the address by an amount that isn't known here.
+    if a.seg != b.seg {
+        return true;
+    }
+    let ends_by = |x: i64, m: &MemOp, y: i64| m.size != 0 && x.saturating_add(i64::from(m.size)) <= y;
+    let apart = |x: i64, y: i64| ends_by(x, a, y) || ends_by(y, b, x);
+    let is_frame = |m: &MemOp| {
+        m.addr.is_none()
+            && m.index.is_none()
+            && m.seg.is_none()
+            && m.base.as_deref().is_some_and(|r| frame.stack && (matches!(r, "rsp" | "esp" | "sp") || Some(r) == frame.pointer))
+    };
+    match (a.addr, b.addr) {
+        (Some(x), Some(y)) => !apart(x as i64, y as i64),
+        (Some(_), None) => !is_frame(b),
+        (None, Some(_)) => !is_frame(a),
+        (None, None) => {
+            let same = |p: &Option<String>, q: &Option<String>| p.as_deref().map(canonical_reg) == q.as_deref().map(canonical_reg);
+            // The scale and extension only matter with an index.
+            let same_index = same(&a.index, &b.index) && (a.index.is_none() || (a.scale == b.scale && a.index_shift == b.index_shift));
+            if same(&a.base, &b.base) && same_index { !apart(a.disp, b.disp) } else { true }
+        }
+    }
 }
 
 struct Lifter<'a> {
@@ -100,6 +285,11 @@ fn access_type(i: &Insn) -> &'static str {
     }
 }
 
+/// True when `op` is the AArch64 zero register (`wzr` or `xzr`).
+fn is_zero_reg(op: Option<&Op>) -> bool {
+    matches!(op, Some(Op::Reg(r)) if matches!(r.as_str(), "wzr" | "xzr"))
+}
+
 fn ty(size: u8) -> &'static str {
     match size {
         1 => "uint8_t",
@@ -108,6 +298,62 @@ fn ty(size: u8) -> &'static str {
         8 => "uint64_t",
         16 => "uint128_t",
         _ => "void",
+    }
+}
+
+/// Dereference a scalar load with its encoded width and sign extension.
+fn scalar_deref(mode: Mode, i: &Insn, addr: &str) -> String {
+    let word = matches!(i.ops.first(), Some(Op::Reg(r)) if r.starts_with('w'));
+    let ty = match mode {
+        Mode::A32 | Mode::T32 => "uint32_t",
+        Mode::A64 => {
+            let (width, signed) = scalar_load(i);
+            let name = ty(width);
+            if signed {
+                name.trim_start_matches('u')
+            } else if width == 0 {
+                "uint64_t"
+            } else {
+                name
+            }
+        }
+        // Other architectures (68k, RISC-V) read the width the memory operand gives.
+        _ => access_type(i),
+    };
+    // Writing W zeroes the high half of X even for a sign-extending load.
+    let cast = if word && ty.starts_with("int") { "(uint32_t)" } else { "" };
+    format!("{cast}*({ty}*){addr}")
+}
+
+/// A shifted or extended register as C: the shift's signedness and width are spelled out, since
+/// registers have no types here.
+fn shifted(reg: &str, shift: Shift, n: u8) -> String {
+    let bits: u8 = if reg.starts_with('w') { 32 } else { 64 };
+    // (the extension, the 64-bit type it widens to before a shift)
+    let (cast, wide) = match shift {
+        Shift::Lsl => return format!("({reg} << {n})"),
+        Shift::Lsr => return format!("((uint{bits}_t){reg} >> {n})"),
+        Shift::Asr => return format!("((int{bits}_t){reg} >> {n})"),
+        Shift::Ror => {
+            return match bits.checked_sub(n) {
+                Some(back) if n > 0 && back > 0 => format!("((uint{bits}_t){reg} >> {n} | (uint{bits}_t){reg} << {back})"),
+                _ => reg.to_string(),
+            };
+        }
+        Shift::Uxtb => ("uint8_t", "uint64_t"),
+        Shift::Uxth => ("uint16_t", "uint64_t"),
+        Shift::Uxtw => ("uint32_t", "uint64_t"),
+        Shift::Uxtx => ("uint64_t", "uint64_t"),
+        Shift::Sxtb => ("int8_t", "int64_t"),
+        Shift::Sxth => ("int16_t", "int64_t"),
+        Shift::Sxtw => ("int32_t", "int64_t"),
+        Shift::Sxtx => ("int64_t", "int64_t"),
+    };
+    // Extend, then widen before shifting, so the shift can't lose the bits C's narrower type would drop.
+    match n {
+        0 => format!("({cast}){reg}"),
+        _ if cast == wide => format!("(({wide}){reg} << {n})"),
+        _ => format!("(({wide})({cast}){reg} << {n})"),
     }
 }
 
@@ -126,10 +372,35 @@ impl Lifter<'_> {
         (self.names)(a).or_else(|| self.prog.name_at(a))
     }
 
+    /// Inline a string literal at `a`, slicing by byte offset for UTF-8 and 2-byte code-unit offset
+    /// for UTF-16LE while rejecting misaligned interior addresses.
     fn string_lit(&mut self, a: u64) -> Option<String> {
         let s = self.prog.string_at(a)?;
-        let off = a.checked_sub(s.addr)?;
-        let text: String = if off == 0 { s.text.clone() } else { s.text.chars().skip(off as usize).collect() };
+        let off = usize::try_from(a.checked_sub(s.addr)?).ok()?;
+        let text = match s.encoding {
+            craft_anything_formats::strings::Encoding::Ascii | craft_anything_formats::strings::Encoding::Utf8 => {
+                let tail = s.text.get(off..)?;
+                if off > 0 && tail.is_empty() {
+                    return None;
+                }
+                tail.to_string()
+            }
+            craft_anything_formats::strings::Encoding::Utf16le => {
+                if off == 0 {
+                    s.text.clone()
+                } else {
+                    if !off.is_multiple_of(2) {
+                        return None;
+                    }
+                    let units: Vec<u16> = s.text.encode_utf16().collect();
+                    let tail = units.get(off / 2..)?;
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    String::from_utf16(tail).ok()?
+                }
+            }
+        };
         if !self.strings.contains(&text) && self.strings.len() < 256 {
             self.strings.push(text.clone());
         }
@@ -163,7 +434,7 @@ impl Lifter<'_> {
             parts.push(b.clone());
         }
         if let Some(i) = &m.index {
-            parts.push(if m.scale > 1 { format!("{i} * {}", m.scale) } else { i.clone() });
+            parts.push(self.index_expr(i, m));
         }
         if m.disp != 0 || parts.is_empty() {
             parts.push(imm(m.disp));
@@ -192,12 +463,22 @@ impl Lifter<'_> {
             parts.push(b.clone());
         }
         if let Some(i) = &m.index {
-            parts.push(if m.scale > 1 { format!("{i} * {}", m.scale) } else { i.clone() });
+            parts.push(self.index_expr(i, m));
         }
         if m.disp != 0 || parts.is_empty() {
             parts.push(imm(m.disp));
         }
         format!("*({}*)({})", ty(m.size), parts.join(" + ").replace("+ -", "- "))
+    }
+
+    /// An index register as it enters the address: extended when the instruction extends it
+    /// (`[x1, w2, sxtw #2]`), scaled when the encoding only says a scale (x86), plain otherwise.
+    fn index_expr(&mut self, index: &str, m: &MemOp) -> String {
+        match m.index_shift {
+            Some(s) => shifted(index, s.shift, s.amount),
+            None if m.scale > 1 => format!("{index} * {}", m.scale),
+            None => index.to_string(),
+        }
     }
 
     fn op(&mut self, o: &Op) -> String {
@@ -206,6 +487,7 @@ impl Lifter<'_> {
             Op::Imm(v) => imm(*v),
             Op::Mem(m) => self.mem(m),
             Op::Addr(a) => self.address_of(*a),
+            Op::Shifted { reg, shift, amount } => shifted(reg, *shift, *amount),
         }
     }
 
@@ -240,24 +522,28 @@ impl Lifter<'_> {
     }
 
     /// Register arguments of a call: up to the last argument register assigned in this block (at
-    /// least `min`). Their assignments are folded into the call.
-    fn reg_args(&self, defs: &BTreeMap<String, (usize, String)>, dead: &mut BTreeSet<usize>, min: usize) -> Vec<String> {
+    /// least `min`). Assignments whose dependencies stay intact are folded into the call; invalidated
+    /// ones keep their emitted statement and pass the register name itself.
+    fn reg_args(&self, defs: &BTreeMap<String, PendingAssign>, dead: &mut BTreeSet<usize>, min: usize) -> Vec<String> {
         let n = self.arg_regs.iter().rposition(|r| defs.contains_key(*r)).map(|p| p + 1).unwrap_or(0).max(min).min(self.arg_regs.len());
         self.arg_regs
             .iter()
             .take(n)
             .map(|r| match defs.get(*r) {
-                Some((idx, e)) => {
-                    dead.insert(*idx);
-                    e.clone()
-                }
+                Some(assign) => match &assign.inline {
+                    Some(def) => {
+                        dead.insert(def.idx);
+                        def.expr.clone()
+                    }
+                    None => assign.target.clone(),
+                },
                 None => (*r).to_string(),
             })
             .collect()
     }
 
     /// Statements for one block plus its branch condition.
-    fn block(&mut self, insns: &[Insn], entry_or_exit: bool) -> BlockCode {
+    fn block(&mut self, insns: &[Insn], entry_or_exit: bool, stack_is_frame: bool) -> BlockCode {
         // A 68k compare through `(An)+` moves An before the branch reads the condition, so the
         // condition reads what was compared from where An was (`*(a0 - 1)`).
         let compared: Vec<Insn>;
@@ -284,21 +570,147 @@ impl Lifter<'_> {
             insns
         };
         let mut stmts: Vec<String> = Vec::new();
-        // canonical reg → (statement index, expression) of its latest assignment in this block
-        let mut defs: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        // canonical reg → pending assignment of its latest value in this block
+        let mut defs: BTreeMap<String, PendingAssign> = BTreeMap::new();
+        // canonical reg → (statement index, value) while that assignment is a plain constant,
+        // so a following MOVK can fold with it
+        let mut consts: BTreeMap<String, (usize, u64)> = BTreeMap::new();
         let mut pushes: Vec<String> = Vec::new();
         let mut flag_src: Option<&Insn> = None;
         let mut cond = None;
         let mut taken = None;
         let mut dead: BTreeSet<usize> = BTreeSet::new();
-        // Win64 outgoing stack arguments stored in this block: rsp offset → (statement, value).
-        let mut stack_args: BTreeMap<i64, (usize, String)> = BTreeMap::new();
+        // Win64 outgoing stack arguments stored in this block: rsp offset → pending assignment.
+        let mut stack_args: BTreeMap<i64, PendingAssign> = BTreeMap::new();
+        // A split argument may be initialized high half first, before its low-address store.
+        let mut written_slots = BTreeSet::new();
+        // Registers assigned in this block whose assignment a later read took out of `defs`:
+        // still set here, so a memory-indirect call's base among them is still an argument.
+        let mut read_after_set: BTreeSet<String> = BTreeSet::new();
+        let mut frame = FrameBases { stack: stack_is_frame, pointer: None };
         for (k, i) in insns.iter().enumerate() {
-            // A register read by a later instruction keeps its assignment.
-            if !matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
-                for r in &i.reads {
-                    defs.remove(r);
+            if i.writes.iter().any(|r| matches!(r.as_str(), "rbp" | "x29")) {
+                frame.pointer = match (i.kind, i.ops.as_slice()) {
+                    (Kind::Mov, [Op::Reg(dst), Op::Reg(src)]) if i.mnemonic == "mov" && dst == "rbp" && src == "rsp" => Some("rbp"),
+                    (Kind::Add | Kind::Mov, [Op::Reg(dst), Op::Reg(src), Op::Imm(_)]) if dst == "x29" && src == "sp" => Some("x29"),
+                    _ => None,
+                };
+            }
+            let exclusive_memory = self.mode == Mode::A64
+                && matches!(
+                    i.mnemonic.as_str(),
+                    "ldxr"
+                        | "ldxrb"
+                        | "ldxrh"
+                        | "ldaxr"
+                        | "ldaxrb"
+                        | "ldaxrh"
+                        | "ldxp"
+                        | "ldaxp"
+                        | "stxr"
+                        | "stxrb"
+                        | "stxrh"
+                        | "stlxr"
+                        | "stlxrb"
+                        | "stlxrh"
+                        | "stxp"
+                        | "stlxp"
+                );
+            // The constant a MOVK is about to fold with, before its own read of the destination
+            // hides the assignment (the read-removal below is what makes the pair two statements).
+            let insert_dst = (self.mode == Mode::A64 && i.kind == Kind::Insert)
+                .then(|| i.ops.first().and_then(|o| if let Op::Reg(r) = o { Some(canonical_reg(r)) } else { None }))
+                .flatten();
+            let insert_src = insert_dst.as_ref().and_then(|r| consts.get(r).copied());
+            // A register read by a later instruction (including an indirect call's target,
+            // address base/index, or pointer-authentication modifier) keeps its assignment
+            // instead of being folded away as a call argument.
+            //
+            // The base of a memory-indirect call (`call [rdi + 16]`) is usually the object the
+            // callee is reached through, so an argument register there still counts as an
+            // argument: it is passed by name and its assignment stays visible. A register target,
+            // an index or a modifier only addresses the callee.
+            let call_base = match (&i.flow, i.ops.first()) {
+                (Flow::IndirectCall { .. }, Some(Op::Mem(m))) => m.base.as_deref().map(canonical_reg),
+                _ => None,
+            };
+            for r in &i.reads {
+                consts.remove(r);
+                if call_base.as_ref() == Some(r) {
+                    if let Some(base) = defs.get_mut(r) {
+                        base.inline = None;
+                        continue;
+                    }
+                    if read_after_set.contains(r) {
+                        defs.insert(r.clone(), PendingAssign { target: r.clone(), inline: None });
+                        continue;
+                    }
                 }
+                if defs.remove(r).is_some() {
+                    read_after_set.insert(r.clone());
+                }
+            }
+            for w in &i.writes {
+                read_after_set.remove(w);
+            }
+            // A memory write moves no load past it that may read the bytes it writes, and an
+            // outgoing stack argument it may change no longer folds to the value stored before it.
+            let mem_op = |o: &Op| if let Op::Mem(m) = o { Some(accessed(self.mode, i, m)) } else { None };
+            let written: Option<Option<MemOp>> = match i.kind {
+                Kind::Store | Kind::StorePair => i.ops.iter().find_map(mem_op).map(Some),
+                Kind::Mov
+                | Kind::Add
+                | Kind::Sub
+                | Kind::And
+                | Kind::Or
+                | Kind::Xor
+                | Kind::Inc
+                | Kind::Dec
+                | Kind::Not
+                | Kind::Neg
+                | Kind::Shl
+                | Kind::Shr
+                | Kind::Sar => i.ops.first().and_then(mem_op).map(Some),
+                // An instruction the lifter doesn't model (A32 `strb`, x86 `stosb`) may write its
+                // memory operand at a width that isn't known, or memory it doesn't name at all.
+                Kind::Other if self.mode.is_x86() => match (i.mnemonic.split_ascii_whitespace().next_back(), i.ops.as_slice()) {
+                    (Some("bts" | "btr" | "btc"), [Op::Mem(_), Op::Reg(_)]) => Some(None),
+                    (Some("movdir64b"), [Op::Reg(base), Op::Mem(_)]) if self.mode == Mode::X64 && canonical_reg(base) != *base => Some(None),
+                    (Some("movdir64b"), [Op::Reg(base), Op::Mem(_)]) => Some(Some(MemOp {
+                        step: 0,
+                        base: Some(base.clone()),
+                        index: None,
+                        index_shift: None,
+                        scale: 1,
+                        disp: 0,
+                        size: 64,
+                        addr: None,
+                        seg: None,
+                    })),
+                    _ => Some(i.ops.iter().find_map(mem_op).map(|m| MemOp { size: 0, ..m })),
+                },
+                Kind::Other => Some(i.ops.iter().find_map(mem_op).map(|m| MemOp { size: 0, ..m })),
+                _ => None,
+            };
+            let mut prior_slot_write = false;
+            if let Some(w) = &written {
+                if self.win64
+                    && let Some(w) = w
+                    && w.base.as_deref() == Some("rsp")
+                    && w.index.is_none()
+                    && w.seg.is_none()
+                    && w.size > 0
+                {
+                    let first = (w.disp & !7).max(0x20);
+                    let last = w.disp.saturating_add(i64::from(w.size) - 1) & !7;
+                    for slot in (first..=last).step_by(8) {
+                        if !written_slots.insert(slot) && slot == w.disp {
+                            prior_slot_write = true;
+                        }
+                    }
+                }
+                invalidate_memory_readers(&mut defs, w.as_ref(), frame);
+                invalidate_stack_slots(&mut stack_args, w.as_ref(), frame);
             }
             // AArch64 page loads and import-slot loads are shown through what uses them. RISC-V's
             // `lui`/`auipc` too, when the next instruction completes the address; one nothing
@@ -310,8 +722,23 @@ impl Lifter<'_> {
                 })
             };
             if (i.kind == Kind::Adrp && (!self.mode.is_riscv() || rv_completed(i)))
-                || (i.kind == Kind::Load && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r)))
+                || (self.mode == Mode::A64
+                    && !exclusive_memory
+                    && i.kind == Kind::Load
+                    && i.refs.first().is_some_and(|r| self.prog.import_slots.contains_key(r)))
             {
+                // The skipped instruction still overwrites its destination: no constant,
+                // assignment, or pending expression reading it survives.
+                invalidate_dependents(&mut defs, &i.writes);
+                invalidate_dependents(&mut stack_args, &i.writes);
+                for w in &i.writes {
+                    defs.remove(w);
+                    consts.remove(w);
+                }
+                if i.writes.iter().any(|w| w == "rsp") {
+                    stack_args.clear();
+                    written_slots.clear();
+                }
                 continue;
             }
             // A RISC-V prologue saves the return address and callee-saved registers on the stack,
@@ -323,12 +750,37 @@ impl Lifter<'_> {
             let s = i.ops.get(1).map(|o| self.op(o));
             let t = i.ops.get(2).map(|o| self.op(o));
             let mut stmt: Option<String> = None;
-            let dest_reg = match i.ops.first() {
-                Some(Op::Reg(r)) => Some(canonical_reg(r)),
+            // set when this statement leaves its destination holding a known constant
+            let mut const_def: Option<(String, u64)> = None;
+            // A store's first operand is the register it reads (`str r1, [r4]`), not a destination:
+            // recording it would fold the store's own statement away as that register's value.
+            let dest_reg = match (i.kind, i.ops.first()) {
+                (Kind::Store | Kind::StorePair, _) => None,
+                (_, Some(Op::Reg(r))) => Some(canonical_reg(r)),
                 _ => None,
+            };
+            // The memory this instruction's value comes from (a load, or an operation with a memory
+            // source); `lea` only computes an address. A PC-relative literal load names its fixed
+            // address as an `Addr` operand.
+            let read_mem = match i.kind {
+                Kind::Lea | Kind::Store | Kind::StorePair => None,
+                _ => i.ops.iter().skip(1).find_map(|o| match o {
+                    Op::Mem(m) => Some(accessed(self.mode, i, m)),
+                    &Op::Addr(a) if i.kind == Kind::Load => Some(accessed(
+                        self.mode,
+                        i,
+                        &MemOp { step: 0, base: None, index: None, index_shift: None, scale: 0, disp: 0, size: 0, addr: Some(a), seg: None },
+                    )),
+                    _ => None,
+                }),
             };
             let frame_reg = |r: &str| matches!(canonical_reg(r).as_str(), "rsp" | "rbp" | "sp" | "x29" | "x30");
             match (i.kind, &i.flow) {
+                // Keep the exclusive monitor and unrepresented SIMD pair operands in assembly.
+                _ if exclusive_memory || (i.kind == Kind::StorePair && !matches!(i.ops.first(), Some(Op::Reg(_)))) => {
+                    self.asm_fallbacks += 1;
+                    stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                }
                 (_, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
                     let name = self.call_name(i);
                     if self.calls.len() < 512 {
@@ -354,9 +806,14 @@ impl Lifter<'_> {
                         let mut stack = Vec::new();
                         if self.win64 && import.is_some() {
                             let mut off = 0x20i64;
-                            while let Some((idx, v)) = stack_args.get(&off) {
-                                dead.insert(*idx);
-                                stack.push(v.clone());
+                            while let Some(arg) = stack_args.get(&off) {
+                                match &arg.inline {
+                                    Some(def) => {
+                                        dead.insert(def.idx);
+                                        stack.push(def.expr.clone());
+                                    }
+                                    None => stack.push(arg.target.clone()),
+                                }
                                 off += 8;
                             }
                         }
@@ -368,6 +825,7 @@ impl Lifter<'_> {
                         a
                     };
                     stack_args.clear();
+                    written_slots.clear();
                     let uses_ret = insns
                         .get(k + 1..)
                         .unwrap_or(&[])
@@ -389,6 +847,8 @@ impl Lifter<'_> {
                     stmt = Some(if uses_ret == Some(true) { format!("{} = {call};", self.ret_reg_name()) } else { format!("{call};") });
                     // Calls clobber argument registers.
                     defs.clear();
+                    read_after_set.clear();
+                    consts.clear();
                 }
                 (_, Flow::Return) => {
                     stmt = Some(if self.ret_reg.is_empty() { "return;".into() } else { format!("return {};", self.ret_reg) });
@@ -429,8 +889,18 @@ impl Lifter<'_> {
                     }
                 }
                 (_, Flow::IndirectJump { slot }) => {
-                    stmt = Some(match slot.and_then(|s| self.prog.import_slots.get(&s)) {
-                        Some(si) => format!("return {}(); /* tail call */", si.name),
+                    let import = slot.and_then(|s| self.prog.import_slots.get(&s)).map(|si| si.name.clone());
+                    stmt = Some(match import {
+                        // A jump through an import slot (an x86 `jmp [slot]` or ARM `ldr pc` GOT
+                        // thunk) is a tail call: it passes the block's argument registers and is
+                        // recorded like any other call.
+                        Some(name) => {
+                            if self.calls.len() < 512 {
+                                self.calls.insert(name.clone());
+                            }
+                            let args = self.reg_args(&defs, &mut dead, crate::arity::import_arity(&name).unwrap_or(0));
+                            format!("return {name}({}); /* tail call */", args.join(", "))
+                        }
                         None => format!("goto *{}; /* computed jump */", d.clone().unwrap_or_default()),
                     });
                 }
@@ -449,12 +919,40 @@ impl Lifter<'_> {
                 (Kind::Cmp | Kind::Test, _) => flag_src = Some(i),
                 (Kind::Mov | Kind::MovSx | Kind::MovZx, _) if i.ops.len() >= 2 => {
                     let (dd, ss) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
-                    if (frame_reg(&dd) && dest_reg.is_some()) || dd == ss {
-                        // frame setup (mov rbp, rsp / mov x29, sp)
+                    let zero_dst = self.mode == Mode::A64 && is_zero_reg(i.ops.first());
+                    if (frame_reg(&dd) && dest_reg.is_some()) || dd == ss || zero_dst {
+                        // frame setup (mov rbp, rsp / mov x29, sp) or discarded write to wzr/xzr
                     } else {
                         stmt = Some(format!("{dd} = {ss};"));
                     }
+                    // A register set to a plain immediate holds a constant a MOVK can fold with
+                    // (a W register's constant lives in the low 32 bits).
+                    if !zero_dst && let (Some(Op::Reg(r)), Some(Op::Imm(v))) = (i.ops.first(), i.ops.get(1)) {
+                        let value = if r.starts_with('w') { u64::from(*v as u32) } else { *v as u64 };
+                        const_def = Some((canonical_reg(r), value));
+                    }
                 }
+                (Kind::Insert, _) => match (i.ops.get(1), i.ops.get(2)) {
+                    (Some(Op::Imm(v)), Some(Op::Imm(keep))) => {
+                        let dd = d.clone().unwrap_or_default();
+                        // A MOVZ (or an earlier folded MOVK) beside this MOVK is one constant:
+                        // fold the pair into a single assignment.
+                        if let (Some((idx, base)), Some(dr)) = (insert_src, dest_reg.as_ref())
+                            && !dead.contains(&idx)
+                        {
+                            let combined = (base & (*keep as u64)) | (*v as u64);
+                            dead.insert(idx);
+                            stmt = Some(format!("{dd} = {};", imm(combined as i64)));
+                            const_def = Some((dr.clone(), combined));
+                        } else {
+                            stmt = Some(format!("{dd} = ({dd} & {:#x}) | {:#x};", *keep as u64, *v as u64));
+                        }
+                    }
+                    _ => {
+                        self.asm_fallbacks += 1;
+                        stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                    }
+                },
                 (Kind::Lea, _) => {
                     let e = match i.ops.get(1) {
                         Some(Op::Mem(m)) => match m.addr {
@@ -496,6 +994,8 @@ impl Lifter<'_> {
                     }
                     if dest_reg.as_deref().is_some_and(frame_reg) && matches!(i.kind, Kind::Add | Kind::Sub) {
                         // stack frame adjustment
+                    } else if self.mode == Mode::A64 && is_zero_reg(i.ops.first()) {
+                        // discarded write to wzr/xzr (e.g. `cmn` = `adds xzr, …`); flags are kept above
                     } else if i.kind == Kind::Xor && i.ops.len() == 2 && i.ops.first() == i.ops.get(1) {
                         stmt = Some(format!("{dd} = 0;"));
                     } else if self.mode.builds_addresses()
@@ -530,7 +1030,13 @@ impl Lifter<'_> {
                 (Kind::Neg, _) => stmt = Some(format!("{0} = -{0};", d.clone().unwrap_or_default())),
                 (Kind::Load, _) if i.ops.len() >= 2 => {
                     let e = match i.refs.first() {
-                        Some(&r) => self.addr_name(r).unwrap_or_else(|| format!("*({}*){r:#x}", access_type(i))),
+                        Some(&r) => self.addr_name(r).unwrap_or_else(|| scalar_deref(self.mode, i, &format!("{r:#x}"))),
+                        None if self.mode == Mode::A64
+                            && scalar_load(i).0 < reg_width(i.ops.first())
+                            && let Some(Op::Mem(m)) = i.ops.get(1) =>
+                        {
+                            scalar_deref(self.mode, i, &format!("({})", self.mem_addr(m)))
+                        }
                         None => s.clone().unwrap_or_default(),
                     };
                     let e = if e.starts_with("&") && i.refs.is_empty() { e.trim_start_matches('&').to_string() } else { e };
@@ -548,10 +1054,28 @@ impl Lifter<'_> {
                 }
                 (Kind::LoadPair | Kind::StorePair, _) => {
                     let all_frame = i.ops.iter().take(2).all(|o| matches!(o, Op::Reg(r) if frame_reg(r)));
-                    if !(entry_or_exit && all_frame) {
+                    let stack_pair = matches!(i.ops.get(2), Some(Op::Mem(m)) if m.base.as_deref() == Some("sp") && m.index.is_none());
+                    let frame_save = i.kind == Kind::StorePair
+                        && i.mnemonic == "stp"
+                        && matches!(i.ops.as_slice(), [Op::Reg(fp), Op::Reg(lr), _] if fp == "x29" && lr == "x30")
+                        && matches!(i.ops.get(2), Some(Op::Mem(m)) if m.disp < 0)
+                        && i.writes.iter().any(|r| r == "sp");
+                    if !(entry_or_exit && all_frame && stack_pair && frame.stack && (i.kind == Kind::LoadPair || frame_save)) {
                         let (a, b) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
-                        let m = t.clone().unwrap_or_default();
-                        stmt = Some(if i.kind == Kind::LoadPair { format!("{a} = {m}[0]; {b} = {m}[1];") } else { format!("{m}[0] = {a}; {m}[1] = {b};") });
+                        if i.kind == Kind::LoadPair {
+                            let m = t.clone().unwrap_or_default();
+                            stmt = Some(format!("{a} = {m}[0]; {b} = {m}[1];"));
+                        } else if let Some(Op::Mem(m)) = i.ops.get(2) {
+                            if m.base.as_ref().is_some_and(|base| i.writes.contains(base)) {
+                                self.asm_fallbacks += 1;
+                                stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
+                            } else {
+                                let elem = ty(reg_width(i.ops.first()));
+                                let base = m.addr.map(|addr| format!("{addr:#x}")).unwrap_or_else(|| self.mem_addr(m));
+                                let ptr = format!("(({elem}*)({base}))");
+                                stmt = Some(format!("{ptr}[0] = {a}; {ptr}[1] = {b};"));
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -577,6 +1101,11 @@ impl Lifter<'_> {
             for (r, n) in steps.iter().filter(|(_, n)| *n < 0) {
                 stmts.push(format!("{r} -= {};", n.unsigned_abs()));
             }
+            // Writing a register invalidates earlier pending expressions that read it (before
+            // recording this instruction's own new pending expression). For calls, arguments were
+            // already consumed above so post-call register clobbers still invalidate surviving slots.
+            invalidate_dependents(&mut defs, &i.writes);
+            invalidate_dependents(&mut stack_args, &i.writes);
             if let Some(st) = stmt {
                 stmts.push(st);
                 if self.win64
@@ -586,33 +1115,62 @@ impl Lifter<'_> {
                     && m.index.is_none()
                     && m.seg.is_none()
                     && m.disp >= 0x20
-                    && let Some(v) = stmts.last().and_then(|l| l.split_once(" = ")).map(|(_, e)| e.trim_end_matches(';').to_string())
+                    && m.disp % 8 == 0
+                    && let Some((lhs, rhs)) = stmts.last().and_then(|l| l.split_once(" = "))
                 {
-                    stack_args.insert(m.disp, (stmts.len() - 1, v));
+                    let target = lhs.trim().to_string();
+                    let v = rhs.trim_end_matches(';').to_string();
+                    let inline = (m.size == 8 || (m.size > 0 && m.size < 8 && !prior_slot_write)).then(|| InlineExpr {
+                        idx: stmts.len() - 1,
+                        expr: v,
+                        deps: i.reads.clone(),
+                        mem: None,
+                    });
+                    stack_args.insert(m.disp, PendingAssign { target, inline });
                 }
                 if let Some(r) = &dest_reg {
                     let expr = stmts.last().and_then(|l| l.split_once(" = ").map(|(_, e)| e.trim_end_matches(';').to_string()));
                     match expr {
                         Some(e) if !e.contains(';') && !matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
-                            defs.insert(r.clone(), (stmts.len() - 1, e));
+                            let deps = if const_def.is_some() { Vec::new() } else { i.reads.clone() };
+                            defs.insert(
+                                r.clone(),
+                                PendingAssign { target: r.clone(), inline: Some(InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() }) },
+                            );
                         }
                         _ => {
                             defs.remove(r);
                         }
                     }
+                    match const_def {
+                        Some((cr, v)) if cr == *r => {
+                            consts.insert(r.clone(), (stmts.len() - 1, v));
+                        }
+                        _ => {
+                            consts.remove(r);
+                        }
+                    }
+                }
+                for w in &i.writes {
+                    if dest_reg.as_ref() != Some(w) {
+                        defs.remove(w);
+                        consts.remove(w);
+                    }
+                }
+            } else {
+                for w in &i.writes {
+                    defs.remove(w);
+                    consts.remove(w);
                 }
             }
+            // A 68k `(An)+` moves An after the access.
             for (r, n) in steps.iter().filter(|(_, n)| *n > 0) {
                 stmts.push(format!("{r} += {n};"));
-            }
-            for w in &i.writes {
-                if dest_reg.as_ref() != Some(w) {
-                    defs.remove(w);
-                }
             }
             // Moving the stack pointer shifts every slot: forget the pending stack arguments.
             if i.writes.iter().any(|w| w == "rsp") {
                 stack_args.clear();
+                written_slots.clear();
             }
         }
         let stmts = stmts.into_iter().enumerate().filter(|(i, _)| !dead.contains(i)).map(|(_, s)| s).collect();
@@ -712,9 +1270,10 @@ impl Lifter<'_> {
             other => other.op(),
         };
         let Some(src) = src else { return format!("/* {c:?} */ flags") };
+        let zero_dst = self.mode == Mode::A64 && is_zero_reg(src.ops.first());
         let a = src.ops.first().map(|o| self.op(o)).unwrap_or_default();
-        // ARM compare aliases encode the zero register first.
-        let (a, b) = if self.mode == Mode::A64 && matches!(src.kind, Kind::Cmp | Kind::Test) {
+        // ARM compare/test/cmn aliases encode the zero register first.
+        let (a, b) = if self.mode == Mode::A64 && (matches!(src.kind, Kind::Cmp | Kind::Test) || (src.kind == Kind::Add && zero_dst)) {
             (src.ops.get(1).map(|o| self.op(o)).unwrap_or_default(), src.ops.get(2).map(|o| self.op(o)).unwrap_or_default())
         } else {
             (a, src.ops.get(1).map(|o| self.op(o)).unwrap_or_default())
@@ -736,6 +1295,7 @@ impl Lifter<'_> {
                     format!("({a} & {b}) {op} 0")
                 }
             }
+            Kind::Add if zero_dst => format!("({a} + {b}) {op} 0{unsigned}"),
             _ => format!("{a} {op} 0{unsigned}"),
         }
     }
@@ -1245,7 +1805,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     }
     // Parameters: argument registers read before written in the entry block.
     let mut params = Vec::new();
-    if let Some(entry_block) = per_block.first() {
+    if let Some(entry_block) = f.blocks.iter().position(|b| b.start == f.entry).and_then(|i| per_block.get(i)) {
         let mut written: BTreeSet<String> = BTreeSet::new();
         for i in entry_block {
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
@@ -1273,12 +1833,17 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     let mut lifter =
         Lifter { img, prog, names, mode, arg_regs, win64, tail_calls: &f.tail_calls, ret_reg, calls: BTreeSet::new(), strings: Vec::new(), asm_fallbacks: 0 };
     let n = f.blocks.len();
+    let stack_is_frame = match mode {
+        Mode::A64 => !per_block.iter().flatten().any(replaces_a64_stack),
+        Mode::X64 => !per_block.iter().flatten().any(replaces_x86_stack),
+        _ => true,
+    };
     let codes: Vec<BlockCode> = per_block
         .iter()
         .zip(&f.blocks)
         .map(|(v, b)| {
             let edge = b.start == f.entry || b.succs.is_empty();
-            lifter.block(v, edge)
+            lifter.block(v, edge, stack_is_frame)
         })
         .collect();
     let structured_ok = n <= MAX_STRUCTURED_BLOCKS;
@@ -1380,6 +1945,21 @@ mod tests {
     use craft_anything_testkit as tk;
     use std::sync::Arc;
 
+    /// The eight-byte slots straddling the write are the only ones that lose their values.
+    #[test]
+    fn fixed_stack_writes_invalidate_only_intersecting_slots() {
+        let mut slots = (0..10_000)
+            .map(|offset| {
+                let expr = InlineExpr { idx: 0, expr: String::new(), deps: Vec::new(), mem: None };
+                (offset, PendingAssign { target: String::new(), inline: Some(expr) })
+            })
+            .collect::<BTreeMap<_, _>>();
+        let write = MemOp { step: 0, base: Some("rsp".into()), index: None, index_shift: None, scale: 1, disp: 32, size: 4, addr: None, seg: None };
+        invalidate_stack_slots(&mut slots, Some(&write), FrameBases { stack: true, pointer: None });
+        let invalid: Vec<_> = slots.iter().filter(|(_, assign)| assign.inline.is_none()).map(|(&off, _)| off).collect();
+        assert_eq!(invalid, (25..=35).collect::<Vec<_>>());
+    }
+
     fn setup(bytes: Vec<u8>) -> (Image, Program) {
         let img = Image::parse(Arc::from(bytes)).unwrap();
         let p = Program::analyze(&img, &Limits::default(), &NoControl).unwrap();
@@ -1397,6 +1977,29 @@ mod tests {
         let text = lift(&img, &p, f, &none).text;
         assert!(text.contains("puts(rcx)"), "{text}");
         assert!(!text.contains("puts()"), "{text}");
+    }
+
+    /// `sub w9, w9, w9, lsl #3` came out as `w9 -= w9;`: the shift of a register operand was dropped.
+    #[test]
+    fn aarch64_shifted_operands_keep_their_shift() {
+        // add w9, w10, w9, lsr #31; sub w9, w9, w9, lsl #3; add x0, x1, x2, asr #4;
+        // add x3, x1, w2, sxtw #2; add x4, x1, w2, uxtw; orr x5, x1, x2, ror #8; ret
+        let words = [0x0b49_7d49u32, 0x4b09_0d29, 0x8b82_1020, 0x8b22_c823, 0x8b22_4024, 0xaac2_2025, 0xd65f_03c0];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let image = Image::raw(Arc::from(bytes), craft_anything_formats::Arch::Aarch64, 0x1000);
+        let program = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        let p = lift(&image, &program, program.functions.get(&0x1000).unwrap(), &|_| None);
+        for want in [
+            "w9 = w10 + ((uint32_t)w9 >> 31);",
+            "w9 -= (w9 << 3);",
+            "x0 = x1 + ((int64_t)x2 >> 4);",
+            "x3 = x1 + ((int64_t)(int32_t)w2 << 2);",
+            "x4 = x1 + (uint32_t)w2;",
+            "x5 = x1 | ((uint64_t)x2 >> 8 | (uint64_t)x2 << 56);",
+        ] {
+            assert!(p.text.contains(want), "{want}\n{}", p.text);
+        }
+        assert!(!p.text.contains("w9 -= w9;"), "{}", p.text);
     }
 
     #[test]
@@ -1457,6 +2060,75 @@ mod tests {
         assert!(main.text.contains("puts(\"Hello, Craft!\")"), "{}", main.text);
         let helper = lift(&img, &p, p.function_by_name("helper").unwrap(), &none);
         assert!(helper.text.contains("w0 == 0") || helper.text.contains("w0 != 0"), "{}", helper.text);
+    }
+
+    fn lift_a64(words: &[u32]) -> Pseudo {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let image = Image::raw(Arc::from(bytes), craft_anything_formats::Arch::Aarch64, 0x1000);
+        let program = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        let f = program.functions.get(&0x1000).unwrap();
+        lift(&image, &program, f, &|_| None)
+    }
+
+    /// `mov w9, #0x2493` followed by `movk w9, #0x9249, lsl #16` read as two statements, not
+    /// one constant (R3.11).
+    #[test]
+    fn aarch64_movz_movk_pairs_fold_into_one_constant() {
+        // mov w9, #0x2493; movk w9, #0x9249, lsl #16
+        let p = lift_a64(&[0x5284_9269, 0x72b2_4929, 0xd65f_03c0]);
+        assert!(p.text.contains("w9 = 0x92492493;"), "{}", p.text);
+        assert!(!p.text.contains("(w9 & "), "{}", p.text);
+
+        // mov x10, #0x1122; movk ×4: the whole 64-bit constant, one statement
+        let p = lift_a64(&[0xd282_244a, 0xf2a6_688a, 0xf2ca_acca, 0xf2ee_f10a, 0xd65f_03c0]);
+        assert!(p.text.contains("x10 = 0x7788556633441122;"), "{}", p.text);
+        assert!(!p.text.contains("(x10 & "), "{}", p.text);
+
+        // A W pair over a MOVN keeps its inverted low half
+        let p = lift_a64(&[0x1280_000d, 0x72b2_492d, 0xd65f_03c0]);
+        assert!(p.text.contains("w13 = 0x9249ffff;"), "{}", p.text);
+
+        // A read between the pair keeps both statements
+        let p = lift_a64(&[0xd284_926e, 0x8b0e_01cf, 0xf2b2_492e, 0xd65f_03c0]);
+        assert!(p.text.contains("x14 = 0x2493;"), "{}", p.text);
+        assert!(p.text.contains("x15 = x14 + x14;"), "{}", p.text);
+        assert!(p.text.contains("x14 = (x14 & 0xffffffff0000ffff) | 0x92490000;"), "{}", p.text);
+        // A page load between the pair overwrites the register: the MOVK folds with nothing
+        let p = lift_a64(&[0xd284_9269, 0x9000_0009, 0xf2b2_4929, 0xd65f_03c0]);
+        assert!(p.text.contains("x9 = 0x2493;"), "{}", p.text);
+        assert!(p.text.contains("x9 = (x9 & 0xffffffff0000ffff) | 0x92490000;"), "{}", p.text);
+        assert!(!p.text.contains("x9 = 0x92492493;"), "{}", p.text);
+    }
+
+    /// `ldr w0, [x1, w2, sxtw #2]` read the index as the plain register, so the address lost
+    /// the sign extension (R3.11).
+    #[test]
+    fn aarch64_extended_memory_indices_keep_the_extension() {
+        // ldr w0, [x1, w2, sxtw #2]; ldr x6, [x7, x8, lsl #3]; ldr x24, [x25, w26, uxtw];
+        // ldr x15, [x16, x17]; str w9, [x10, w11, sxtw #2]; ret
+        let words = [0xb862_d820u32, 0xf868_78e6, 0xf87a_4b38, 0xf871_6a0f, 0xb82b_d949, 0xd65f_03c0];
+        let p = lift_a64(&words);
+        for want in [
+            "w0 = *(void*)(x1 + ((int64_t)(int32_t)w2 << 2));",
+            "x6 = *(void*)(x7 + (x8 << 3));",
+            "x24 = *(void*)(x25 + (uint32_t)w26);",
+            "x15 = *(void*)(x16 + x17);",
+            "*(void*)(x10 + ((int64_t)(int32_t)w11 << 2)) = w9;",
+        ] {
+            assert!(p.text.contains(want), "{want}\n{}", p.text);
+        }
+        assert!(!p.text.contains("*(void*)(x1 + x2)"), "{}", p.text);
+        assert!(!p.text.contains("*(void*)(x10 + x11)"), "{}", p.text);
+    }
+
+    /// `mov x19, x0` came out as `x19 = xzr;`: the zero register of its ORR form was taken as the value.
+    #[test]
+    fn aarch64_moves_copy_the_source_not_the_zero_register() {
+        // mov x19, x0; mov w1, w2; mov w0, #0xff00ff00; ret
+        let p = lift_a64(&[0xaa00_03f3, 0x2a02_03e1, 0x3208_9fe0, 0xd65f_03c0]);
+        assert!(p.text.contains("x19 = x0;") && p.text.contains("w1 = w2;"), "{}", p.text);
+        assert!(p.text.contains("w0 = 0xff00ff00;"), "{}", p.text);
+        assert!(!p.text.contains("zr"), "{}", p.text);
     }
 
     #[test]
@@ -1549,5 +2221,21 @@ mod tests {
         assert!(p.text.contains("__asm(") && !p.text.contains("r0 = 0;") && p.asm_fallbacks == 1, "{}", p.text);
         let i = crate::decode::decode(Mode::A32, &0xe591_0004u32.to_le_bytes(), 0x1000, false).unwrap();
         assert!(i.reads.contains(&"r1".to_string()) && i.writes == ["r0"], "{i:?}");
+    }
+
+    /// `movk w9, #0x9249, lsl #16` came out as `w9 = 0x92490000;`, losing the low half set just
+    /// before, and `mov w0, #-1` (MOVN) as `w0 = 0;`.
+    #[test]
+    fn aarch64_move_wide_immediates_keep_their_value() {
+        // mov w9, #0x2493; movk w9, #0x9249, lsl #16; mov w0, #-1; ret
+        let bytes: Vec<u8> = [0x5284_9269u32, 0x72b2_4929, 0x1280_0000, 0xd65f_03c0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let image = Image::raw(Arc::from(bytes), craft_anything_formats::Arch::Aarch64, 0x1000);
+        let program = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        let p = lift(&image, &program, program.functions.get(&0x1000).unwrap(), &|_| None);
+        // The pair folds into one constant, whose low half is the MOVZ's
+        assert!(p.text.contains("w9 = 0x92492493;"), "{}", p.text);
+        assert!(!p.text.contains("w9 = 0x92490000;"), "{}", p.text);
+        assert!(p.text.contains("w0 = -1;") && !p.text.contains("w0 = 0;"), "{}", p.text);
+        assert_eq!(p.asm_fallbacks, 0, "{}", p.text);
     }
 }

@@ -3,9 +3,11 @@
 //! itself the way its toolchain says.
 
 use super::*;
+use std::ffi::OsStr;
 
-/// Run a step of a project's build in `app`: whether it succeeded, and what it printed.
-pub(super) fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop) -> Result<(bool, String), ToolError> {
+/// Run a step of a project's build in `app`, with `env` set for it on top of ours: whether it
+/// succeeded, and what it printed.
+pub(super) fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
     // A round with a time limit (the builder's own checks) cuts a step that would run past it,
     // instead of waiting out the step's own, much longer, deadline.
     let limit = Duration::from_secs(minutes * 60);
@@ -14,7 +16,8 @@ pub(super) fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, sto
     // zero deadline is seen and count as passed.
     stop.check()?;
     let s = stop.clone();
-    craft_anything_platform::Process::new(prog)
+    env.iter()
+        .fold(craft_anything_platform::Process::new(prog), |p, (k, v)| p.env(k, v))
         .args(args)
         .cwd(app)
         .timeout(timeout)
@@ -25,7 +28,10 @@ pub(super) fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, sto
         // above, which says the step took longer than allowed.
         .cancel_when(move || s.paused())
         .run()
-        .map(|o| (o.success, format!("{}{}", o.stdout_text(), o.stderr_text())))
+        .map(|o| {
+            let (stdout, stderr) = if o.success { (o.stdout_text(), o.stderr_text()) } else { (o.stdout_end_text(), o.stderr_end_text()) };
+            (o.success, format!("{stdout}{stderr}"))
+        })
 }
 
 /// Whether a check error is definitely a missing or non-executable local tool (not a transient
@@ -61,11 +67,18 @@ fn step_error(what: &str, err: ToolError) -> Result<(bool, String), ToolError> {
 }
 
 /// Run one of a toolchain's commands in `app`.
-fn run_tool(app: &Path, tool: &stacks::Toolchain, command: &[String], minutes: u64, stop: &CheckStop) -> Result<(bool, String), ToolError> {
+fn run_tool(
+    app: &Path,
+    tool: &stacks::Toolchain,
+    command: &[String],
+    minutes: u64,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(bool, String), ToolError> {
     let Some((program, args)) = tool.command(app, command) else {
         return Err(ToolError::invalid(format!("{} has no such command.", tool.name)));
     };
-    run_in(app, &program, &args, minutes, stop)
+    run_in(app, &program, &args, minutes, stop, env)
 }
 
 /// What a Unity without a licence prints, and what to tell the person.
@@ -74,14 +87,22 @@ const UNITY_LICENCE_FIX: &str = "Unity needs its free licence first: open Unity 
 
 /// A person's own project: its engine's build, else its toolchain's, else a static site. One we
 /// know no way to build isn't a failure, and the note says nothing ran.
-pub(super) fn own_build_check(app: &Path, place: &str, stack: &str, editor: Option<&Path>, stop: &CheckStop) -> Result<(bool, String), ToolError> {
+pub(super) fn own_build_check(
+    app: &Path,
+    place: &str,
+    stack: &str,
+    toolchain: Option<&str>,
+    editor: Option<&Path>,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(bool, String), ToolError> {
     let engine = engine_for(stack, app);
     if let (Some(game::Builder::Unity), Some(ed)) = (engine, editor) {
-        return own_unity_check(app, ed, stop);
+        return own_unity_check(app, ed, stop, env);
     }
-    match stacks::toolchain_in(app).filter(|_| engine.is_none()) {
-        Some(tool) => own_build(app, tool, stop),
-        None if engine.is_some() || static_site(app) => build_check(app, place, stack, editor, stop),
+    match stacks::toolchain_for(stack, toolchain, app).filter(|_| engine.is_none()) {
+        Some(tool) => own_build(app, tool, stop, env),
+        None if engine.is_some() || static_site(app) => build_check(app, place, stack, toolchain, editor, stop, env),
         None => Ok((true, "Nothing was built: Craft Anything doesn't know how to build this kind of project.".into())),
     }
 }
@@ -89,11 +110,12 @@ pub(super) fn own_build_check(app: &Path, place: &str, stack: &str, editor: Opti
 /// How a Unity project we didn't make is opened: in batch mode, which compiles its scripts. There's
 /// no `CraftBuild.Build` to call, as there is in one we made ([`build_check`]).
 fn own_unity_args(app: &Path) -> Vec<String> {
+    let app = craft_anything_engine::workspace::absolute(app);
     ["-batchmode", "-quit", "-nographics", "-projectPath", &app.display().to_string(), "-logFile", "-"].map(String::from).to_vec()
 }
 
-fn own_unity_check(app: &Path, editor: &Path, stop: &CheckStop) -> Result<(bool, String), ToolError> {
-    match run_in(app, editor, &own_unity_args(app), 4 * 60, stop) {
+fn own_unity_check(app: &Path, editor: &Path, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
+    match run_in(app, editor, &own_unity_args(app), 4 * 60, stop, env) {
         Ok((_, out)) if out.contains(UNITY_NO_LICENCE) => Ok((false, UNITY_LICENCE_FIX.into())),
         Ok((true, _)) => Ok((true, "The Unity project opened and its scripts compiled.".into())),
         Ok((false, out)) => Ok((false, format!("Build failed: {}", error_lines(&out)))),
@@ -101,17 +123,17 @@ fn own_unity_check(app: &Path, editor: &Path, stop: &CheckStop) -> Result<(bool,
     }
 }
 
-fn own_build(app: &Path, tool: &stacks::Toolchain, stop: &CheckStop) -> Result<(bool, String), ToolError> {
-    match run_tool(app, tool, &tool.build, 2 * 60, stop) {
+fn own_build(app: &Path, tool: &stacks::Toolchain, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
+    match run_tool(app, tool, &tool.build, 2 * 60, stop, env) {
         Ok((true, _)) => Ok((true, format!("`{}` passed.", tool.build.join(" ")))),
-        Ok((false, out)) => Ok((false, format!("Build failed: {}", error_lines(&out)))),
-        Err(e) => step_error("build", e),
+        Ok((false, out)) => Ok((false, format!("Build failed (`{}`): {}", tool.build.join(" "), error_lines(&out)))),
+        Err(e) => step_error(&format!("build (`{}`)", tool.build.join(" ")), e),
     }
 }
 
 /// A person's own project: run its tests. Output that says none ran isn't a failure, and neither
 /// is a project we know no way to test, and the note says so.
-pub(super) fn own_tests_check(app: &Path, tool: Option<&stacks::Toolchain>, stop: &CheckStop) -> Result<(bool, String), ToolError> {
+pub(super) fn own_tests_check(app: &Path, tool: Option<&stacks::Toolchain>, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
     let Some(tool) = tool else { return Ok((true, "No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
     let says_none = |text: &str| tool.no_tests.iter().find(|n| text.contains(n.as_str())).cloned();
     if let Some(name) = &tool.test_script {
@@ -122,7 +144,7 @@ pub(super) fn own_tests_check(app: &Path, tool: Option<&stacks::Toolchain>, stop
             return Ok((true, format!("No tests ran: package.json has no `{name}` script to run.")));
         }
     }
-    match run_tool(app, tool, &tool.test, 30, stop) {
+    match run_tool(app, tool, &tool.test, 30, stop, env) {
         Ok((true, _)) => Ok((true, format!("`{}` passed.", tool.test.join(" ")))),
         Ok((false, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
             Some(why) => Ok((true, format!("No tests ran: {}.", why.trim_end_matches('.')))),
@@ -141,11 +163,22 @@ fn last_lines(out: &str, n: usize) -> String {
 
 /// For non-website builds: run the project's build (its engine's own, for Unity, Unreal and
 /// Godot) and report whether it succeeded, with a note (the first error lines when it didn't).
-/// `place` says where `app` is, for messages (`Workspace::app_place`).
-pub(super) fn build_check(app: &Path, place: &str, stack: &str, editor: Option<&Path>, stop: &CheckStop) -> Result<(bool, String), ToolError> {
-    let run = |prog: &Path, args: &[String], minutes: u64| run_in(app, prog, args, minutes, stop);
-    let app_s = app.display().to_string();
-    let built = || packaged_program(&app.join("Build")).is_some();
+/// `place` says where `app` is, for messages (`Workspace::app_place`); `toolchain` is the one a move
+/// to `stack` was confirmed with (`Manifest::toolchain`).
+pub(super) fn build_check(
+    app: &Path,
+    place: &str,
+    stack: &str,
+    toolchain: Option<&str>,
+    editor: Option<&Path>,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(bool, String), ToolError> {
+    let run = |prog: &Path, args: &[String], minutes: u64| run_in(app, prog, args, minutes, stop, env);
+    let app_abs = craft_anything_engine::workspace::absolute(app);
+    let app_s = app_abs.display().to_string();
+    let built = || packaged_program(&app_abs.join("Build")).is_some();
+    let builds_with = |name: &str| stacks::toolchain_for(stack, toolchain, app).is_none_or(|t| t.name == name);
     let result: Result<(bool, String), ToolError> = match (engine_for(stack, app), editor) {
         (Some(game::Builder::Unity), Some(ed)) => {
             if !app.join("Assets").is_dir() {
@@ -182,7 +215,7 @@ pub(super) fn build_check(app: &Path, place: &str, stack: &str, editor: Option<&
                 "-stage".into(),
                 "-pak".into(),
                 "-archive".into(),
-                format!("-archivedirectory={}", app.join("Build").display()),
+                format!("-archivedirectory={}", app_abs.join("Build").display()),
                 "-unattended".into(),
                 "-utf8output".into(),
                 "-nop4".into(),
@@ -203,10 +236,12 @@ pub(super) fn build_check(app: &Path, place: &str, stack: &str, editor: Option<&
                 (ok && !bad, out)
             })
         }
-        _ if app.join("Cargo.toml").is_file() => run(Path::new("cargo"), &["build".into(), "--quiet".into()], 2 * 60),
-        _ if app.join("package.json").is_file() => run(Path::new(if cfg!(windows) { "npm.cmd" } else { "npm" }), &["run".into(), "build".into()], 2 * 60),
+        _ if app.join("Cargo.toml").is_file() && builds_with("Rust") => run(Path::new("cargo"), &["build".into(), "--quiet".into()], 2 * 60),
+        _ if app.join("package.json").is_file() && builds_with("Node.js") => {
+            run(Path::new(if cfg!(windows) { "npm.cmd" } else { "npm" }), &["run".into(), "build".into()], 2 * 60)
+        }
         (None, _) => {
-            return stacks::toolchain_in(app).map_or_else(
+            return stacks::toolchain_for(stack, toolchain, app).map_or_else(
                 || {
                     if static_site(app) {
                         Ok((true, "Nothing to build: a static site.".into()))
@@ -214,7 +249,7 @@ pub(super) fn build_check(app: &Path, place: &str, stack: &str, editor: Option<&
                         Ok((false, missing(app, place, format!("No project to build found in {place} yet."))))
                     }
                 },
-                |tool| own_build(app, tool, stop),
+                |tool| own_build(app, tool, stop, env),
             );
         }
         _ => return Ok((false, missing(app, place, format!("No project to build found in {place} yet.")))),
@@ -272,7 +307,8 @@ fn nested_project(app: &Path) -> Option<(String, &'static str)> {
 
 /// The Unreal project file in `app`, if there is one.
 fn uproject(app: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(app).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "uproject"))
+    let project = std::fs::read_dir(app).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "uproject"))?;
+    Some(craft_anything_engine::workspace::absolute(&project))
 }
 
 /// Whether `app` holds a project of the engine `b` builds with (Rust's is an ordinary cargo one).
@@ -303,11 +339,53 @@ mod tests {
         stacks::Toolchain { build: command.clone(), test: command, no_tests: no_tests.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
+    /// Exercise the actual Go catalogue commands through the existing-project check path. Go's
+    /// build cache and module folder go to the test's temp folder, not the real home.
+    #[test]
+    #[ignore = "requires Go on PATH; runs an owned project without dependencies"]
+    fn real_go_project_build_and_tests() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, cache, gopath) = (temp.path().join("app"), temp.path().join("gocache"), temp.path().join("gopath"));
+        std::fs::create_dir(&app).unwrap();
+        let app = app.as_path();
+        let env = [("GOCACHE", cache.as_os_str()), ("GOPATH", gopath.as_os_str())];
+        let stop = CheckStop::default();
+        std::fs::write(app.join("go.mod"), "module example.invalid/probe\n\ngo 1.18\n").unwrap();
+        std::fs::write(app.join("main.go"), "package main\nfunc answer() int { return 42 }\nfunc main() {}\n").unwrap();
+        let tests = app.join("main_test.go");
+        let passing_test = r#"package main
+import "testing"
+func TestAnswer(t *testing.T) {
+    if answer() != 42 {
+        t.Fatal("unexpected answer")
+    }
+}
+"#;
+        std::fs::write(&tests, passing_test).unwrap();
+        let tool = stacks::toolchain_in(app).expect("go.mod identifies the Go toolchain");
+        assert_eq!(tool.name, "Go");
+
+        let build = || own_build_check(app, "the project folder", stacks::BUILDERS_CHOICE, None, None, &stop, &env).unwrap();
+        let test = || own_tests_check(app, Some(tool), &stop, &env).unwrap();
+        assert_eq!(build(), (true, "`go build ./...` passed.".into()));
+        assert_eq!(test(), (true, "`go test ./...` passed.".into()));
+        assert!(cache.join("README").is_file(), "Go's build cache is the test's own");
+
+        std::fs::write(&tests, passing_test.replace("!= 42", "!= 43")).unwrap();
+        assert!(build().0, "a test assertion must not fail the build");
+        let (passed, note) = test();
+        assert!(!passed && note.contains("unexpected answer"), "{note}");
+
+        std::fs::write(app.join("main.go"), "package main\nfunc main(\n").unwrap();
+        let (passed, note) = build();
+        assert!(!passed && note.starts_with("Build failed (`go build ./...`):"), "{note}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_persons_own_tests_decide_and_no_tests_is_no_failure() {
         let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
-        let tests = |tool: &stacks::Toolchain| own_tests_check(d.path(), Some(tool), &stop);
+        let tests = |tool: &stacks::Toolchain| own_tests_check(d.path(), Some(tool), &stop, &[]);
         assert!(tests(&stand_in("exit 0", &[])).unwrap().0);
         let (passed, note) = tests(&stand_in("echo 'adds: 4 is not 5'; echo; echo '1 failed'; exit 1", &[])).unwrap();
         assert!(!passed && note.ends_with("adds: 4 is not 5\n1 failed"), "the summary, not only lines saying error: {note}");
@@ -317,7 +395,7 @@ mod tests {
         let err = tests(&missing).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
         assert!(err.message.starts_with("Couldn't run the tests"), "{err:?}");
-        let (passed, note) = own_tests_check(d.path(), None, &stop).unwrap();
+        let (passed, note) = own_tests_check(d.path(), None, &stop, &[]).unwrap();
         assert!(passed && note.starts_with("No tests ran"), "{note}");
     }
 
@@ -329,7 +407,7 @@ mod tests {
         std::fs::write(d.path().join("own-sh.bat"), "not for this system").unwrap();
         let test = ["no-such-program-here", "-c", "echo 'error: from its own copy'; exit 1"].map(String::from).to_vec();
         let tool = stacks::Toolchain { test, local_programs: vec!["not-here".into(), "own-sh.bat".into(), "own-sh".into()], ..Default::default() };
-        let (passed, note) = own_tests_check(d.path(), Some(&tool), &stop).unwrap();
+        let (passed, note) = own_tests_check(d.path(), Some(&tool), &stop, &[]).unwrap();
         assert!(!passed && note.contains("from its own copy"), "{note}");
     }
 
@@ -345,7 +423,7 @@ mod tests {
         };
         let printing = |tool: &stacks::Toolchain, line: &str| {
             let test = ["sh", "-c", "printf '%s\\n' \"$1\"; exit 2", "sh", line].map(String::from).to_vec();
-            own_tests_check(d.path(), Some(&stacks::Toolchain { test, ..tool.clone() }), &stop).unwrap().0
+            own_tests_check(d.path(), Some(&stacks::Toolchain { test, ..tool.clone() }), &stop, &[]).unwrap().0
         };
         let (make, node) = (named_by("Makefile"), named_by("package.json"));
         assert!(printing(make, "make: *** No rule to make target `test'.  Stop."));
@@ -367,20 +445,24 @@ mod tests {
         let node = stacks::Toolchain { test: vec!["no-such-program-here".into()], windows_program: None, ..table.clone() };
         for json in [r#"{"name":"x"}"#, r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#] {
             std::fs::write(d.path().join("package.json"), json).unwrap();
-            let (passed, note) = own_tests_check(d.path(), Some(&node), &stop).unwrap();
+            let (passed, note) = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap();
             assert!(passed && note.starts_with("No tests ran"), "nothing is started: {note}");
         }
         let real = r#"{"scripts":{"test":"jest && echo 'no test specified for integration'"}}"#;
         std::fs::write(d.path().join("package.json"), real).unwrap();
-        let err = own_tests_check(d.path(), Some(&node), &stop).unwrap_err();
+        let err = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "it's started and fails as missing tool: {err:?}");
         assert!(err.message.starts_with("Couldn't run the tests"), "it's started: {err:?}");
     }
 
+    /// A person's own Unity project is opened in batch mode, not built through our execute
+    /// method, and its project path is native and absolute.
     #[test]
     fn a_persons_own_unity_project_is_opened_not_built_with_our_script() {
-        let args = own_unity_args(Path::new("/x/game"));
-        assert!(args.iter().any(|a| a == "-batchmode") && args.iter().any(|a| a == "/x/game"), "{args:?}");
+        let project = std::env::current_dir().unwrap().join("game");
+        let expected = project.display().to_string();
+        let args = own_unity_args(&project);
+        assert!(args.iter().any(|a| a == "-batchmode") && args.iter().any(|a| a == &expected), "{args:?}");
         assert!(!args.iter().any(|a| a == "-executeMethod" || a.contains("CraftBuild")), "{args:?}");
     }
 
@@ -388,9 +470,22 @@ mod tests {
     #[test]
     fn a_persons_own_build_is_judged_by_its_toolchain() {
         let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
-        assert!(own_build(d.path(), &stand_in("exit 0", &[]), &stop).unwrap().0);
-        let (passed, note) = own_build(d.path(), &stand_in("echo 'error: no such file'; exit 2", &[]), &stop).unwrap();
+        assert!(own_build(d.path(), &stand_in("exit 0", &[]), &stop, &[]).unwrap().0);
+        let (passed, note) = own_build(d.path(), &stand_in("echo 'error: no such file'; exit 2", &[]), &stop, &[]).unwrap();
         assert!(!passed && note.contains("no such file"), "{note}");
+    }
+
+    /// What a check is given for its program's environment reaches the program, for the build
+    /// and for the tests alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_checks_program_gets_the_environment_it_is_given() {
+        let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
+        let tool = stand_in(r#"test "$CRAFT_PROBE" = given"#, &[]);
+        let env = [("CRAFT_PROBE", OsStr::new("given"))];
+        assert!(own_build(d.path(), &tool, &stop, &env).unwrap().0);
+        assert!(own_tests_check(d.path(), Some(&tool), &stop, &env).unwrap().0);
+        assert!(!own_build(d.path(), &tool, &stop, &[]).unwrap().0, "nothing is set without being given");
     }
 
     /// A round with a time limit cuts a running build step at the limit, instead of waiting out
@@ -402,7 +497,7 @@ mod tests {
         let limited = CheckStop::limited(Instant::now() + Duration::from_millis(1_200));
         let args = ["-c", "sleep 30; exit 7"].map(String::from).to_vec();
         let began = Instant::now();
-        let out = run_in(d.path(), Path::new("sh"), &args, 60, &limited).unwrap_err();
+        let out = run_in(d.path(), Path::new("sh"), &args, 60, &limited, &[]).unwrap_err();
         assert!(began.elapsed() < Duration::from_secs(10), "the step ran past the round's limit: {} s", began.elapsed().as_secs());
         assert!(out.message.contains("stopped"), "the step's own program was stopped: {out:?}");
         assert!(limited.expired() && limited.cancelled() && limited.time_left().is_some_and(|l| l.is_zero()));
@@ -421,7 +516,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let marker = d.path().join("started");
         let args = ["-c", "touch started"].map(String::from).to_vec();
-        let started = |stop: &CheckStop| run_in(d.path(), Path::new("sh"), &args, 60, stop);
+        let started = |stop: &CheckStop| run_in(d.path(), Path::new("sh"), &args, 60, stop, &[]);
         let e = started(&CheckStop::limited(Instant::now())).unwrap_err();
         assert!(e.message.contains("time limit"), "{e:?}");
         assert!(!marker.exists(), "the step ran after the round's limit");
@@ -437,11 +532,11 @@ mod tests {
         let stop = CheckStop::default();
         let notes = tempfile::tempdir().unwrap();
         std::fs::write(notes.path().join("notes.md"), "ideas").unwrap();
-        let (passed, note) = own_build_check(notes.path(), "the project folder", stacks::BUILDERS_CHOICE, None, &stop).unwrap();
+        let (passed, note) = own_build_check(notes.path(), "the project folder", stacks::BUILDERS_CHOICE, None, None, &stop, &[]).unwrap();
         assert!(passed && note.starts_with("Nothing was built"), "{note}");
         let site = tempfile::tempdir().unwrap();
         std::fs::write(site.path().join("index.html"), "<p>hi</p>").unwrap();
-        let (passed, note) = own_build_check(site.path(), "the project folder", "Plain HTML and CSS", None, &stop).unwrap();
+        let (passed, note) = own_build_check(site.path(), "the project folder", "Plain HTML and CSS", None, None, &stop, &[]).unwrap();
         assert!(passed && note.contains("static site"), "{note}");
     }
 
@@ -469,12 +564,32 @@ mod tests {
         assert_eq!(engine_for("Rust + macroquad", app), None);
     }
 
+    /// #1837: with a Rust project's Cargo.toml left beside the Python it was rewritten in, a
+    /// Python build isn't checked with Cargo, and a build is still run (Python's, the only other
+    /// toolchain there). Whether Python is installed doesn't matter here: every outcome's note
+    /// names the command that was chosen.
+    #[test]
+    fn a_build_moved_to_python_is_not_checked_with_cargo() {
+        let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
+        std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"game\"\n").unwrap();
+        std::fs::write(d.path().join("pyproject.toml"), "[project]\nname = \"game\"\n").unwrap();
+        let note = |res: Result<(bool, String), ToolError>| match res {
+            Ok((_, note)) => note,
+            Err(err) => err.message,
+        };
+        let py = note(build_check(d.path(), "app/", "Python", None, None, &stop, &[]));
+        assert!(!py.to_lowercase().contains("cargo"), "{py}");
+        assert!(py.contains("-m compileall"), "Python's build was chosen, not \"nothing to build\": {py}");
+        let rust = note(build_check(d.path(), "app/", "Rust + macroquad", None, None, &stop, &[]));
+        assert!(rust.to_lowercase().contains("cargo"), "a Rust stack still builds with Cargo: {rust}");
+    }
+
     #[test]
     fn a_project_one_folder_down_is_named() {
         let d = tempfile::tempdir().unwrap();
         let app = d.path();
         let stop = CheckStop::default();
-        let check = |place| build_check(app, place, "Rust + egui (eframe)", None, &stop).unwrap();
+        let check = |place| build_check(app, place, "Rust + egui (eframe)", None, None, &stop, &[]).unwrap();
         assert_eq!(check("app/"), (false, "No project to build found in app/ yet.".into()), "nothing anywhere");
         std::fs::create_dir(app.join("notes")).unwrap();
         assert_eq!(check("app/").1, "No project to build found in app/ yet.", "a folder without a project");
@@ -494,8 +609,42 @@ mod tests {
         );
         // The engines' own missing-project notes say it too.
         let unity = Path::new("C:/Engines/Unity/Editor/Unity.exe");
-        let note = build_check(app, "app/", "Unity", Some(unity), &stop).unwrap().1;
+        let note = build_check(app, "app/", "Unity", None, Some(unity), &stop, &[]).unwrap().1;
         assert!(note.starts_with("No Unity project found in app/ yet. There's a Cargo.toml one folder down, in app/app/"), "{note}");
+    }
+
+    /// A relative project must give an engine build absolute project paths: the child already
+    /// runs with app/ as its working folder, so a relative `-projectPath` would point inside app/
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_project_gives_engine_builds_absolute_project_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = std::env::current_dir().unwrap();
+        let d = tempfile::tempdir_in(&cwd).unwrap();
+        let app = d.path().strip_prefix(&cwd).unwrap();
+        std::fs::create_dir_all(app.join("Assets")).unwrap();
+        std::fs::create_dir_all(app.join("Build")).unwrap();
+        let game = app.join("Build/game");
+        std::fs::write(&game, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let editor = d.path().join("editor");
+        std::fs::write(&editor, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\nexit 0\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stop = CheckStop::default();
+        assert!(build_check(app, "app/", "Unity", None, Some(&editor), &stop, &[]).unwrap().0);
+        let args = std::fs::read_to_string(app.join("args.txt")).unwrap();
+        let project = args.lines().skip_while(|l| *l != "-projectPath").nth(1).unwrap();
+        assert!(Path::new(project).is_absolute(), "{project}");
+
+        let own = own_unity_args(app);
+        let project = own.iter().skip_while(|l| *l != "-projectPath").nth(1).unwrap();
+        assert!(Path::new(project).is_absolute(), "{project}");
+
+        std::fs::write(app.join("Game.uproject"), "{}").unwrap();
+        assert!(uproject(app).is_some_and(|p| p.is_absolute()));
     }
 
     #[test]
@@ -504,7 +653,7 @@ mod tests {
         let app = d.path();
         let stop = CheckStop::default();
         let passed = (true, "Nothing to build: a static site.".to_string());
-        let check = |stack, editor| build_check(app, "app/", stack, editor, &stop).unwrap();
+        let check = |stack, editor| build_check(app, "app/", stack, None, editor, &stop, &[]).unwrap();
         assert!(!check("Plain HTML and CSS", None).0, "nothing there yet");
 
         // #496: the page itself, with no manifest.
@@ -541,7 +690,7 @@ mod tests {
         let built = tempfile::tempdir().unwrap();
         std::fs::create_dir(built.path().join("dist")).unwrap();
         std::fs::write(built.path().join("dist").join("index.html"), "<h1>Hello</h1>").unwrap();
-        assert_eq!(build_check(built.path(), "app/", "Builder's choice", None, &stop).unwrap(), passed);
+        assert_eq!(build_check(built.path(), "app/", "Builder's choice", None, None, &stop, &[]).unwrap(), passed);
     }
 
     /// #2178: unavailable-tool errors (`EngineMissing`, `NoPermission`, `found_but_not_started`)
@@ -593,10 +742,10 @@ mod tests {
             test: vec!["no-such-test-tool-xyz".into()],
             ..Default::default()
         };
-        assert_eq!(own_build(d.path(), &missing_tool, &stop).unwrap_err().code, ErrorCode::EngineMissing);
-        assert_eq!(own_unity_check(d.path(), &d.path().join("missing-unity"), &stop).unwrap_err().code, ErrorCode::EngineMissing);
+        assert_eq!(own_build(d.path(), &missing_tool, &stop, &[]).unwrap_err().code, ErrorCode::EngineMissing);
+        assert_eq!(own_unity_check(d.path(), &d.path().join("missing-unity"), &stop, &[]).unwrap_err().code, ErrorCode::EngineMissing);
         std::fs::write(d.path().join("Demo.uproject"), "{}").unwrap();
-        let unreal_err = build_check(d.path(), "app/", "Unreal Engine", Some(Path::new("UnrealEditor")), &stop).unwrap_err();
+        let unreal_err = build_check(d.path(), "app/", "Unreal Engine", None, Some(Path::new("UnrealEditor")), &stop, &[]).unwrap_err();
         assert_eq!(unreal_err.code, ErrorCode::EngineMissing);
         assert!(is_unavailable_tool_error(&unreal_err));
     }
