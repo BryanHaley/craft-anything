@@ -572,8 +572,20 @@ const SHOWN_OUTPUT_LINE_CHARS: usize = 300;
 /// given raw, so cmd strips only the outer pair of quotes and runs the rest as written. Passed as
 /// a normal argument instead, each `"` inside reached cmd as `\"`, and a program given
 /// `"struct Cpu"` got the quote characters in its arguments.
+///
+/// On Windows the system's own folders come first in its PATH: cmd's commands expect Windows'
+/// `find`, `sort` and `more`, and an app started from Git Bash had Git's Unix tools first, so a
+/// builder's `findstr … | find /c "x"` ran GNU find over all of drive C: until its time limit.
 pub fn shell(command: &str) -> Process {
-    if cfg!(windows) { Process::new("cmd").args(["/S", "/C"]).raw_arg(format!("\"{command}\"")) } else { Process::new("sh").args(["-c", command]) }
+    if cfg!(windows) {
+        let p = Process::new("cmd").args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
+        match (crate::which::search_path(), std::env::var_os("SystemRoot")) {
+            (Some(path), Some(root)) => p.env("PATH", crate::which::system_dirs_first(&path, std::path::Path::new(&root))),
+            _ => p,
+        }
+    } else {
+        Process::new("sh").args(["-c", command])
+    }
 }
 
 pub fn printable_command<S: AsRef<OsStr>>(program: &OsStr, args: &[S]) -> String {

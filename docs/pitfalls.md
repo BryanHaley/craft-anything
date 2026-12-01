@@ -345,6 +345,12 @@ console, so the button did nothing, three times in a row. Pick what to start fro
 declares (Cargo manifests: `default-run`, the package using a window library), never from file
 dates, and make a start that exits at once say so.
 
+**Unix tools first on the PATH, under cmd.** The app was restarted from Git Bash, whose PATH puts
+Git's `usrin` first, and every program it started inherited that: a builder's cmd command
+`findstr … | find /c "x"` ran GNU find, which read `/c` as drive C: and walked it until its time
+limit. cmd's commands (`process::shell`) get Windows' own folders first on their PATH; start the
+app the way people do (Explorer, the Start menu), not from a Unix shell, when testing it live.
+
 **A launcher's exit read as the program's.** On some Windows machines `chrome.exe` hands the
 browser to a second process and exits; the supervisor took that exit as the run ending and stopped
 the whole group, so websites never opened ("closed after 0.3 s"). Where it didn't hand off, the

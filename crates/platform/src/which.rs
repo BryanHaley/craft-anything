@@ -59,6 +59,18 @@ pub fn search_path() -> Option<OsString> {
     with_usual_dirs(path, std::env::var_os(HOME_VAR).map(PathBuf::from), local_data)
 }
 
+/// `path` with Windows' own folders (`<root>\System32`, `<root>`, `<root>\System32\Wbem`) moved to
+/// its front, in that order, and the rest kept in theirs. cmd's built-in names (`find`, `sort`,
+/// `more`) are Windows' programs there; a PATH with Git's or MSYS2's Unix tools first gave cmd
+/// commands GNU `find`. Folders are compared without case and without a trailing separator.
+pub fn system_dirs_first(path: &std::ffi::OsStr, root: &Path) -> OsString {
+    let system: Vec<PathBuf> = vec![root.join("System32"), root.to_path_buf(), root.join("System32").join("Wbem")];
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let wanted: Vec<String> = system.iter().map(|p| norm(p)).collect();
+    let rest: Vec<PathBuf> = std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty() && !wanted.contains(&norm(p))).collect();
+    std::env::join_paths(system.into_iter().chain(rest)).unwrap_or_else(|_| path.to_os_string())
+}
+
 /// `PATH` with its `%NAME%` references expanded. A PATH saved in the registry as plain text (not
 /// as an expandable string) keeps entries such as `%ProgramFiles%\nodejs` or nvm's
 /// `%NVM_SYMLINK%` as written; a terminal expands them, but a program started from the Start menu
@@ -451,6 +463,41 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app started from Git Bash had Git's Unix tools before System32, so a builder's cmd
+    /// command `findstr … | find /c "x"` ran GNU find over drive C: until its time limit. Windows'
+    /// own folders go first, once each, and the rest keep their order.
+    #[test]
+    fn windows_folders_come_first_for_cmd() {
+        let root = Path::new(r"C:\WINDOWS");
+        let path = std::env::join_paths([
+            PathBuf::from(r"C:\Program Files\Git\usr\bin"),
+            PathBuf::from(r"C:\windows\system32\"),
+            PathBuf::from(r"D:\tools"),
+            PathBuf::from(r"C:\WINDOWS"),
+        ])
+        .unwrap();
+        let got: Vec<PathBuf> = std::env::split_paths(&system_dirs_first(&path, root)).collect();
+        assert_eq!(
+            got,
+            [
+                PathBuf::from(r"C:\WINDOWS\System32"),
+                PathBuf::from(r"C:\WINDOWS"),
+                PathBuf::from(r"C:\WINDOWS\System32\Wbem"),
+                PathBuf::from(r"C:\Program Files\Git\usr\bin"),
+                PathBuf::from(r"D:\tools"),
+            ]
+        );
+    }
+
+    /// The builder's cmd finds Windows' own `find`, whatever order the app's PATH had.
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_command_gets_windows_find() {
+        let out = crate::process::shell("where find").timeout(std::time::Duration::from_secs(30)).run().unwrap();
+        let first = out.stdout_text().lines().next().unwrap_or("").to_lowercase();
+        assert!(first.ends_with(r"\system32\find.exe"), "{}", out.stdout_text());
+    }
 
     /// Rust 1.100's Cargo runs a test binary from target/<profile>/build/<package>/<hash>/out, so
     /// the CLI one level up wasn't there any more and every test that starts the helper failed.
