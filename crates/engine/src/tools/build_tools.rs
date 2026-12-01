@@ -832,6 +832,25 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let p: ReadParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let (path, _) = readable(ctx, &ws, &p.path)?;
+    // A file the builder remembers in the wrong folder: the System 6 builder read
+    // rebuild/src/finder/src/placement.rs twice, and "cannot find the file" didn't say it was in
+    // rebuild/src/system/s6-support/src/.
+    if !path.exists()
+        && let Some(name) = path.file_name()
+    {
+        let mut found = same_name_in_project(&ws.root, name);
+        // Clean room never looks inside the original, not even at its file names.
+        if ctx.session.clean_room()
+            && let Some(source) = ws.source_dir()
+        {
+            found.retain(|f| !really_inside(&source, f));
+        }
+        if !found.is_empty() {
+            let at = found.iter().map(|f| shown(&ws, f)).collect::<Vec<_>>().join(", ");
+            return Err(ToolError::new(ErrorCode::NotFound, format!("There's no {}.", p.path))
+                .with_remediation(format!("A file named {} is at {at}.", name.to_string_lossy())));
+        }
+    }
     let bytes = read_file_for_builder(&path, &p.path)?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return Err(ToolError::invalid(format!("{} is a binary file.", p.path)).with_remediation("Read text files; look at pictures with your own viewer."));
@@ -858,6 +877,33 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         v["note"] = json!(format!("Line {} is longer than {} KiB, so only its start is shown.", start + 1, MAX_READ / 1024));
     }
     Ok(ToolOutput::Value(v))
+}
+
+/// Up to three files called `name` in the project, outside build output and dependencies, looked
+/// for in at most 20,000 entries so a large project answers at once.
+fn same_name_in_project(root: &Path, name: &std::ffi::OsStr) -> Vec<PathBuf> {
+    const SKIP: &[&str] = &["target", "node_modules", ".git", "dist", "out", "obj"];
+    let (mut found, mut seen, mut stack) = (Vec::new(), 0usize, vec![root.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 || found.len() >= 3 {
+                return found;
+            }
+            let p = e.path();
+            let file_name = e.file_name();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !SKIP.iter().any(|s| file_name == *s) {
+                    stack.push(p);
+                }
+            } else if file_name == name {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
@@ -1002,32 +1048,37 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let path = writable(ctx, &ws, &p.path)?;
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     let before = std::fs::read_to_string(&path).ok();
-    let content = match (&before, p.append) {
-        (Some(old), true) if !old.is_empty() && !old.ends_with('\n') => format!("{old}\n{}", p.content),
-        (Some(old), true) => format!("{old}{}", p.content),
+    let appended = |old: &str| if !old.is_empty() && !old.ends_with('\n') { format!("{old}\n{}", p.content) } else { format!("{old}{}", p.content) };
+    let mut content = match (&before, p.append) {
+        (Some(old), true) => appended(old),
         _ => p.content.clone(),
     };
+    // Replacing a long scratch/FACTS.md with a short text would drop most of its facts. Refusing
+    // kept them, but the System 6 builder then went on without its new ones (four times), so
+    // they're added at the end instead, and the result says so.
+    let mut appended_instead = None;
     if path == ws.scratch_dir().join("FACTS.md")
         && let Some(old) = &before
         && old.len() >= FACTS_GUARD
         && content.len() < old.len() / 2
     {
-        return Err(ToolError::invalid(format!(
-            "This would replace scratch/FACTS.md ({} bytes) with {} bytes, dropping most of the facts in it: that file is what survives compaction.",
-            old.len(),
-            content.len()
-        ))
-        .with_remediation(
-            "Add new facts with append: true, correct one with build_file_edit, or write the whole file again with every fact that still holds.",
-        ));
+        appended_instead = Some(old.len());
+        content = appended(old);
     }
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
+    if let Some(old) = appended_instead {
+        out["appended_instead"] = json!(true);
+        out["note"] = json!(format!(
+            "scratch/FACTS.md holds {old} bytes, and replacing it with {} would have dropped most of its facts, so these were added at its end instead. Add facts with append: true, and correct one with build_file_edit.",
+            p.content.len()
+        ));
+    }
     if let Some(kept) = kept {
         out["kept_earlier"] = json!(kept);
     }
-    if let Some(note) = place_note(&ws, &path) {
+    if let Some(note) = place_note(&ws, &path).filter(|_| appended_instead.is_none()) {
         out["note"] = json!(note);
     }
     if path.parent() == Some(ws.app_dir().as_path()) {
@@ -1619,7 +1670,9 @@ mod tests {
     }
 
     /// The xv6 build replaced its 24 KB FACTS.md with 5.7 KB of new facts, then rebuilt it from
-    /// memory: facts are appended, and a write that drops most of them is refused.
+    /// memory: facts are appended, and a write that would drop most of them adds its text at the
+    /// end instead. Refusing it kept the old facts, but the System 6 builder then went on without
+    /// its new ones, four times.
     #[test]
     fn facts_are_appended_and_never_wiped_by_one_write() {
         let (_dir, ws, e) = building();
@@ -1629,20 +1682,35 @@ mod tests {
         call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- NOFILE is 16 (fdalloc)", "append": true})).unwrap();
         let text = std::fs::read_to_string(&facts).unwrap();
         assert!(text.starts_with("- fact 0:") && text.ends_with("- fact 59: offset 0x3b\n- NOFILE is 16 (fdalloc)"), "{text}");
-        let err = e
-            .call(
-                "build_file_write",
-                json!({"path": "scratch/FACTS.md", "content": "- only the new facts\n"}),
-                CallOptions::new(Caller::Mcp).with_consent(Consent::Granted),
-            )
-            .unwrap_err();
-        assert!(err.message.contains("dropping most of the facts") && err.remediation.as_deref().unwrap_or("").contains("append: true"), "{err:?}");
-        assert_eq!(std::fs::read_to_string(&facts).unwrap(), text, "the refused write changed nothing");
+        let out = call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- only the new facts\n"})).unwrap();
+        assert_eq!(out["appended_instead"], true, "{out}");
+        assert!(out["note"].as_str().unwrap_or("").contains("added at its end instead"), "{out}");
+        let text = std::fs::read_to_string(&facts).unwrap();
+        assert!(
+            text.starts_with("- fact 0:") && text.ends_with("- NOFILE is 16 (fdalloc)\n- only the new facts\n"),
+            "nothing dropped, the new fact kept: {text}"
+        );
         // A correction in place, and a rewrite that keeps the facts, go ahead.
         call(&e, "build_file_edit", json!({"path": "scratch/FACTS.md", "old_text": "NOFILE is 16", "new_text": "NOFILE is 16 (argfd too)"})).unwrap();
         call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": format!("# Facts\n{text}")})).unwrap();
         // Other files are written as before.
         call(&e, "build_file_write", json!({"path": "app/notes.txt", "content": "x"})).unwrap();
+    }
+
+    /// The System 6 builder read rebuild/src/finder/src/placement.rs twice; the file is in
+    /// rebuild/src/system/s6-support/src/. A read of a missing file names where one of that name is.
+    #[test]
+    fn a_missing_file_says_where_one_of_that_name_is() {
+        let (_dir, _ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/src/system/support/src/placement.rs", "content": "pub fn place() {}\n"})).unwrap();
+        let err = e
+            .call("build_file_read", json!({"path": "app/src/finder/src/placement.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("app/src/system/support/src/placement.rs")), "{err:?}");
+        // A name found nowhere still says the file can't be found.
+        let none = e.call("build_file_read", json!({"path": "app/nowhere.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err();
+        assert!(!none.remediation.as_deref().unwrap_or("").contains("is at"), "{none:?}");
     }
 
     /// Asked to keep its 1.3 MB facts file consistent, the System 6 builder would correct and drop
