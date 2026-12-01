@@ -204,6 +204,17 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         select_document(ctx, &p.document)?;
     }
     let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    // An empty file has nothing to search: "0 matches" read as "not in it". A classic Mac file kept
+    // as NAME (its data fork, often empty) with NAME.rsrc beside it has its code and strings in the
+    // latter, and the System 6 builder searched the empty Finder for a string in its resources.
+    if input.bytes.is_empty() {
+        let fork = p.path.as_deref().map(std::path::Path::new).and_then(resource_fork_beside);
+        let err = ToolError::invalid(format!("{} is empty (0 bytes), so there is nothing in it to search.", input.name));
+        return Err(match fork {
+            Some(f) => err.with_remediation(format!("Its resource fork is beside it: search {} instead.", f.display())),
+            None => err.with_remediation("Search the file that holds the content, or check the path."),
+        });
+    }
     ctx.report(None, format!("Searching {} ({} bytes)", input.name, input.bytes.len()));
 
     // Address mapping for native programs: the cached image for the active target, a fresh parse for a path.
@@ -291,6 +302,12 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         b = b.location(Location::new("file_offset", hex(off as u64)));
     }
     Ok(ToolOutput::evidence(b.build()?))
+}
+
+/// A classic Mac file's resource fork kept beside its data fork, as `NAME.rsrc` or `NAME.rsrc.d`.
+fn resource_fork_beside(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    [".rsrc", ".rsrc.d"].iter().map(|ext| path.with_file_name(format!("{name}{ext}"))).find(|p| p.metadata().is_ok_and(|m| m.len() > 0))
 }
 
 #[cfg(test)]
@@ -416,5 +433,22 @@ mod tests {
         assert_eq!(v["result"]["matches"][0]["file_offset"], 2);
         call_err(&e, "native_bytes_find", json!({"path": p}));
         call_err(&e, "native_bytes_find", json!({"path": p, "pattern": "?? ??"}));
+    }
+
+    /// The System 6 builder searched source/system/Finder, the Finder's empty data fork, and was
+    /// told "0 match(es)": an empty file says it's empty, and names the resource fork beside it.
+    #[test]
+    fn an_empty_file_says_so_and_names_its_resource_fork() {
+        let d = tempfile::tempdir().unwrap();
+        let finder = d.path().join("Finder");
+        std::fs::write(&finder, b"").unwrap();
+        let e = Engine::new(crate::testing::session());
+        let alone = call_err(&e, "native_bytes_find", json!({"path": finder, "text": "Trash"}));
+        assert!(alone.message.contains("is empty (0 bytes)"), "{}", alone.message);
+        std::fs::write(d.path().join("Finder.rsrc"), b"..Trash..").unwrap();
+        let err = call_err(&e, "native_bytes_find", json!({"path": finder, "text": "Trash"}));
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Finder.rsrc")), "{:?}", err.remediation);
+        let v = call(&e, "native_bytes_find", json!({"path": d.path().join("Finder.rsrc"), "text": "Trash"}));
+        assert_eq!(v["result"]["total_matches"], 1);
     }
 }
