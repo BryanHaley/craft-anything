@@ -1416,9 +1416,39 @@ pub fn multi_line_refusal(command: &str, windows: bool) -> Option<ToolError> {
     })
 }
 
+/// Why a `find` from the file system's root is refused: under WSL `/` holds every Windows drive
+/// (`/mnt/c`, `/mnt/d`…), so the System 6 builder's `find / -name LowMem.h` walked them all and was
+/// stopped at its time limit, twice (10 and 5 minutes). One that stays on the root's own file
+/// system (`-xdev`, `-mount`) goes ahead, as does a find from any folder.
+pub fn whole_disk_find_refusal(command: &str) -> Option<ToolError> {
+    // A `find` that starts a command: at the beginning, after a separator, or first in a quoted
+    // script (`wsl … bash -lc "find / …"`), and given `/` as where to start. Words mentioning it
+    // (`echo find / is slow`) don't count.
+    let starts = command.match_indices("find").any(|(at, _)| {
+        let before = command.get(..at).unwrap_or("").trim_end();
+        let starts_command = before.is_empty() || before.ends_with([';', '&', '|', '(', '`', '"', '\'']);
+        let rest = command.get(at + 4..).unwrap_or("");
+        let root = rest.trim_start().strip_prefix('/').is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '\''));
+        starts_command && rest.starts_with(char::is_whitespace) && root
+    });
+    let stays = command.split_whitespace().any(|w| w.trim_matches(['"', '\'']) == "-xdev" || w.trim_matches(['"', '\'']) == "-mount");
+    (starts && !stays).then(|| {
+        ToolError::invalid(
+            "`find /` searches the whole file system, and under WSL that includes every Windows drive (/mnt/c, /mnt/d…): it runs until its time limit.",
+        )
+        .with_remediation(
+            "Start it from the folder the file should be in (a toolchain's include folder, the project), or keep it to one file system with -xdev.",
+        )
+        .with_details(json!({"reason": "whole_disk_find"}))
+    })
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     if let Some(e) = multi_line_refusal(&p.command, cfg!(windows)) {
+        return Err(e);
+    }
+    if let Some(e) = whole_disk_find_refusal(&p.command) {
         return Err(e);
     }
     let ws = workspace(ctx)?;
@@ -2020,6 +2050,26 @@ mod tests {
         } else {
             assert!(got.is_ok());
         }
+    }
+
+    /// The System 6 builder's `find / -name LowMem.h` inside WSL walked every Windows drive under
+    /// /mnt and was stopped at its time limit, twice. A find from the root is refused before it runs;
+    /// one from a folder, or kept to one file system, goes ahead.
+    #[test]
+    fn a_find_from_the_root_is_refused() {
+        let refused = |c: &str| whole_disk_find_refusal(c).is_some();
+        assert!(refused(r#"wsl -d Ubuntu-24.04 bash -lc "find / -name 'LowMem.h' -path '*m68k*' 2>/dev/null | head""#));
+        assert!(refused("find / -name x"));
+        assert!(refused("ls x; find / -iname '*.h'"));
+        assert!(!refused("find /home/bryan/Retro68-build -name Multiverse.h"));
+        assert!(!refused("find / -xdev -name x"), "kept to one file system");
+        assert!(!refused("find . -name '*.rs'"));
+        assert!(!refused("echo find / is slow"), "words about find aren't a find");
+        assert!(!refused("findstr /n /c:x file.txt"), "findstr isn't find");
+        // Through the tool, before anything runs.
+        let (_d, _ws, e) = building();
+        let err = call(&e, "build_command_run", json!({"command": "find / -name nothing-here"})).unwrap_err();
+        assert!(err.message.contains("whole file system") && err.remediation.as_deref().unwrap_or("").contains("-xdev"), "{err:?}");
     }
 
     /// The lz4 run: `cargo build 2>&1 | grep … | head` exited 0 with nothing printed while the
