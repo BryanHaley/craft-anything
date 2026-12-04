@@ -109,6 +109,36 @@ fn facts_size(host: &dyn ToolHost) -> Option<usize> {
     Some(chars)
 }
 
+/// The loop's own asks to carry on, sent as messages of their own: not the person's words, so a
+/// compaction doesn't keep them as the person's requests.
+pub const LOOP_NOTES: [&str; 3] = [CUT_OFF_NOTE, ANNOUNCED_NOTE, EMPTY_NOTE];
+
+/// How each reminder the loop adds beside a step's results begins: the builder can tell it from
+/// what the person said, and so can a compaction, which keeps the person's requests word for word.
+pub const REMINDER_START: &str = "(A reminder from Craft Anything, not from the person.) ";
+
+/// Words only the loop's reminders used before they carried [`REMINDER_START`]: notes made then
+/// still hold those reminders as the person's requests.
+const UNMARKED_REMINDERS: [&str; 6] = [
+    " tool calls in a row without writing anything in app/.",
+    " minutes since you last updated your checklist.",
+    " minutes. Before the next probe, note each idea you've tested with build_hypothesis_note",
+    "\", and the hypothesis record still has ",
+    "Your conversation is close to its limit and will soon be compacted into a summary",
+    "\", but your checklist still has \"",
+];
+
+/// Whether `text` is the loop's own (a reminder or an ask to carry on), not the person's words.
+pub fn is_loop_text(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(REMINDER_START.trim()) || LOOP_NOTES.iter().any(|n| n.trim() == text) || UNMARKED_REMINDERS.iter().any(|s| text.contains(s))
+}
+
+/// A reminder from the loop, marked as one.
+fn reminder(text: String) -> Block {
+    Block::Text { text: format!("{REMINDER_START}{text}") }
+}
+
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
@@ -423,7 +453,7 @@ pub const STUDY_NUDGE_CALLS: u32 = 40;
 /// spent hours on one boot step and went back to a cause it had ruled out.
 pub const STEP_NUDGE_AFTER: Duration = Duration::from_secs(45 * 60);
 
-fn study_nudge_text() -> String {
+pub(crate) fn study_nudge_text() -> String {
     format!(
         "That's {STUDY_NUDGE_CALLS} tool calls in a row without writing anything in app/. Write what you've learned and the questions still open to scratch/FACTS.md, then build the parts you already know (in High accuracy mode, the phase files in app/accuracy/ first); come back to the open questions when the build needs them."
     )
@@ -966,15 +996,15 @@ impl AgentLoop {
                     }
                     if let Some(text) = self.plan_reminder(&uses, Instant::now()) {
                         self.host.journal("plan_nudge", json!({}));
-                        results.push(Block::Text { text });
+                        results.push(reminder(text));
                     }
                     for text in self.work_nudges(&uses) {
                         self.host.journal("work_nudge", json!({"text": text}));
-                        results.push(Block::Text { text });
+                        results.push(reminder(text));
                     }
                     if let Some(text) = self.step_reminder(Instant::now()) {
                         self.host.journal("step_nudge", json!({}));
-                        results.push(Block::Text { text });
+                        results.push(reminder(text));
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     context::keep_recent_pictures(&mut self.history);
@@ -1305,7 +1335,7 @@ impl AgentLoop {
                 let text = facts_reminder(facts);
                 if let Some(last) = self.history.last_mut() {
                     self.facts_nudged = true;
-                    last.blocks.push(Block::Text { text });
+                    last.blocks.push(reminder(text));
                     self.host.journal("facts_nudge", json!({"size": size, "budget": budget, "facts_chars": facts}));
                 }
             }

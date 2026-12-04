@@ -309,10 +309,11 @@ fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) ->
     // The person's first and last requests stay word for word: those in the head and the tail
     // already do; the rest come from the part being replaced (and from the notes that replaced
     // earlier parts), in order.
-    let in_head = head.iter().filter(|m| is_prompt(m)).count();
-    let in_tail = tail.iter().filter(|m| is_prompt(m)).count();
-    let mut requests = earlier.requests.clone();
-    requests.extend(middle.iter().filter(|m| is_prompt(m)).map(Msg::text));
+    let in_head = head.iter().filter_map(person_words).count();
+    let in_tail = tail.iter().filter_map(person_words).count();
+    // Earlier notes may hold the loop's reminders as requests, from before they were told apart.
+    let mut requests: Vec<String> = earlier.requests.iter().filter(|r| !crate::agent::is_loop_text(r)).cloned().collect();
+    requests.extend(middle.iter().filter_map(person_words));
     let first = cfg.keep.saturating_sub(in_head).min(requests.len());
     let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
     let kept_requests: Vec<String> = requests.iter().take(first).chain(requests.iter().skip(last_from)).cloned().collect();
@@ -376,7 +377,7 @@ fn compact_once(
     let parts = chunks(&text, chunk_chars);
     // What the person asked stays in the conversation, so the notes needn't repeat it, but each
     // request sees it: without it a live run's notes said the requirements were unknown.
-    let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(verbatim.requests.iter().cloned()).collect();
+    let asked: Vec<String> = head.iter().filter_map(person_words).chain(verbatim.requests.iter().cloned()).collect();
     let asked = cut(&asked.join("\n\n"), MAX_ASKED_CHARS);
     // What comes back word for word beside the notes (the checklist, the facts and hypotheses
     // files): the notes copied it too, a third of their length.
@@ -735,6 +736,24 @@ pub struct Plan {
 /// A message with the person's words. Their words after tool results join that message (two
 /// messages from one side aren't allowed), so results may come with them; its words are
 /// [`Msg::text`]. Notes are taken out before this is asked.
+/// What the person said in `m`, if anything: its text, without the loop's own (its reminders
+/// beside a step's results, its asks to carry on). Kept as "the person's requests", those
+/// reminders had pushed the System 6 person's own requests out of the notes.
+fn person_words(m: &Msg) -> Option<String> {
+    if m.role != Speaker::User {
+        return None;
+    }
+    let said: Vec<&str> = m
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } if !text.trim().is_empty() && !crate::agent::is_loop_text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(""))
+}
+
 fn is_prompt(m: &Msg) -> bool {
     m.role == Speaker::User && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()))
 }

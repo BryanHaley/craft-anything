@@ -578,6 +578,14 @@ the builder's checklist to the notes; a live build's plan sat in the part that w
 notes keep neither its steps nor their status. When the conversation is cut down, anything the
 person watches or the agent works from (its checklist) is kept as it was sent, not described.
 
+**The loop's reminders kept as the person's requests.** Compaction kept "the person's first and
+latest requests" by taking every text on the person's side of the conversation, and the loop's
+own reminders (40 calls without writing to app/, the checklist's age, the facts file) ride there
+beside tool results. After a day of them the System 6 builder's notes held three reminders under
+"the person's requests, word for word", and the person's own requests were gone. A text the
+loop adds says it's the loop's (`REMINDER_START`), and anything that reads "what the person
+said" leaves out the loop's text (`agent::is_loop_text`).
+
 **Notes written for a coding task, used for a study.** The compaction prompt asked for paths,
 decisions and what's left, as for any coding conversation; for a reverse-engineering build the
 valuable part is what was learned about the original (an offset, a header's layout, a symbol), and

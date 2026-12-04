@@ -189,6 +189,78 @@ fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
     assert_shape(&out.history);
 }
 
+/// The loop's reminders ride beside tool results (and its asks to carry on come as messages of
+/// their own); kept as "the person's requests" they pushed the System 6 person's own requests out
+/// of the notes, and the builder read its reminders back as what the person asked. Only the
+/// person's words are kept: their requests and the notes they added during a step.
+#[test]
+fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
+    let reminders = [
+        // As the loop sends them now, and as it sent them before they were marked.
+        format!("{}{}", crate::agent::REMINDER_START, crate::agent::study_nudge_text()),
+        "It's been 62 minutes since you last updated your checklist. Update it with build_checklist (what's done, what's next), or, if it's still right, say in one line where you are on it. Then resume where you left off.".to_string(),
+        "That's 40 tool calls in a row without writing anything in app/. Write what you've learned and the questions still open to scratch/FACTS.md.".to_string(),
+    ];
+    let mut history = build(40);
+    let person_note = crate::rebuild::notes::context(&["Make it work like the original, not only look like it".into()]).unwrap();
+    for (i, m) in history.iter_mut().enumerate() {
+        if has_results(m) {
+            m.blocks.push(Block::Text { text: reminders[i % 3].clone() });
+            if i == 31 {
+                m.blocks.push(Block::Text { text: person_note.clone() });
+            }
+        }
+    }
+    // A cut-off answer and the loop's ask to carry on, after the second request's answer.
+    let at = history.iter().position(|m| m.text() == "Adding the dark theme.").unwrap() + 1;
+    history.insert(at, prompt(crate::agent::CUT_OFF_NOTE));
+    history.insert(at + 1, reply("Carrying on."));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 3, effort: None };
+    let not_a_reminder = |kept: &[String]| {
+        for r in kept {
+            assert!(
+                !r.contains("tool calls in a row") && !r.contains("since you last updated") && r != crate::agent::CUT_OFF_NOTE,
+                "a reminder kept as a request: {r}"
+            );
+        }
+    };
+    let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    let kept = read_notes(&notes).1.requests;
+    assert!(kept.iter().any(|r| r == "Also add a dark theme"), "{kept:?}");
+    assert!(kept.iter().any(|r| r.contains("Make it work like the original")), "the person's note from a step: {kept:?}");
+    not_a_reminder(&kept);
+    assert_shape(&out.history);
+
+    // Notes made before reminders were told apart hold them as requests: the next compaction
+    // drops them, and a request of the person's that happens to start like one stays.
+    let old = notes_text("Goal: notes app.", &Verbatim { requests: reminders[1..].to_vec(), checklist: None, recall: None });
+    let mut again = vec![prompt("Build a notes app in Rust"), reply("Starting."), prompt(&old), reply("Carrying on.")];
+    again.extend(build(40).into_iter().skip(2));
+    again.insert(40, prompt("That's great, now add tags"));
+    again.insert(41, reply("Adding tags."));
+    let out = compact(&again, cfg, estimate_tokens(&again), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    let kept = read_notes(&notes).1.requests;
+    not_a_reminder(&kept);
+    assert!(kept.iter().any(|r| r == "That's great, now add tags"), "{kept:?}");
+}
+
+/// The reminders the loop adds say they're its own, so a builder doesn't read them as the person.
+#[test]
+fn every_reminder_the_loop_sends_is_marked_as_its_own() {
+    for text in [crate::agent::study_nudge_text(), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))] {
+        let marked = format!("{}{text}", crate::agent::REMINDER_START);
+        assert!(crate::agent::is_loop_text(&marked));
+        assert!(crate::agent::is_loop_text(&text), "a reminder from before the mark: {text}");
+    }
+    for note in crate::agent::LOOP_NOTES {
+        assert!(crate::agent::is_loop_text(note));
+    }
+    assert!(!crate::agent::is_loop_text("That's great, now add tags"));
+    assert!(!crate::agent::is_loop_text(&crate::rebuild::notes::context(&["Make it work".into()]).unwrap()));
+}
+
 #[test]
 fn notes_too_long_for_a_third_get_a_second_pass() {
     let history = build(40);
