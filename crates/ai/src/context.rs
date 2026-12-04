@@ -58,13 +58,37 @@ pub fn keep_recent_pictures(history: &mut [Msg]) -> usize {
             if let Block::Image { name: path, .. } = b {
                 seen += 1;
                 if seen > MAX_PICTURES_KEPT {
-                    *b = Block::Text { text: format!("[The picture {path} was shown here; read it again to look at it.]") };
+                    *b = Block::Text { text: format!("{PICTURE_GONE_START}{path}{PICTURE_GONE_END}") };
                     dropped += 1;
                 }
             }
         }
     }
     dropped
+}
+
+const PICTURE_GONE_START: &str = "[The picture ";
+const PICTURE_GONE_END: &str = " was shown here; read it again to look at it.]";
+
+/// Whether `text`, read back from earlier notes, is only a picture's name before it (`bin/x.png:`)
+/// and the line it became: the text the loop puts around a picture, not anything said.
+pub fn is_picture_line(text: &str) -> bool {
+    let text = text.trim();
+    let name = match text.split_once(PICTURE_GONE_START) {
+        Some((name, rest)) if rest.ends_with(PICTURE_GONE_END) => name,
+        Some(_) => return false,
+        None => text,
+    };
+    name.is_empty() || (name.ends_with(':') && !name.contains(char::is_whitespace) && name.contains(['/', '.', '\\']))
+}
+
+/// Whether `block` is a picture, or the line an older one became ([`keep_recent_pictures`]).
+pub fn is_picture(block: &Block) -> bool {
+    match block {
+        Block::Image { .. } => true,
+        Block::Text { text } => text.starts_with(PICTURE_GONE_START) && text.ends_with(PICTURE_GONE_END),
+        _ => false,
+    }
 }
 
 /// About how many tokens go with every turn besides the conversation: the system prompt, and each

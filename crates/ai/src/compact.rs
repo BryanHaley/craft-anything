@@ -312,7 +312,8 @@ fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) ->
     let in_head = head.iter().filter_map(person_words).count();
     let in_tail = tail.iter().filter_map(person_words).count();
     // Earlier notes may hold the loop's reminders as requests, from before they were told apart.
-    let mut requests: Vec<String> = earlier.requests.iter().filter(|r| !crate::agent::is_loop_text(r)).cloned().collect();
+    let mut requests: Vec<String> =
+        earlier.requests.iter().filter(|r| !crate::agent::is_loop_text(r) && !crate::context::is_picture_line(r)).cloned().collect();
     requests.extend(middle.iter().filter_map(person_words));
     let first = cfg.keep.saturating_sub(in_head).min(requests.len());
     let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
@@ -737,8 +738,9 @@ pub struct Plan {
 /// messages from one side aren't allowed), so results may come with them; its words are
 /// [`Msg::text`]. Notes are taken out before this is asked.
 /// What the person said in `m`, if anything: its text, without the loop's own (its reminders
-/// beside a step's results, its asks to carry on). Kept as "the person's requests", those
-/// reminders had pushed the System 6 person's own requests out of the notes.
+/// beside a step's results, its asks to carry on, a picture's name before it and the line an
+/// older picture became). Kept as "the person's requests", those had pushed the System 6
+/// person's own requests out of the notes.
 fn person_words(m: &Msg) -> Option<String> {
     if m.role != Speaker::User {
         return None;
@@ -746,7 +748,9 @@ fn person_words(m: &Msg) -> Option<String> {
     let said: Vec<&str> = m
         .blocks
         .iter()
-        .filter_map(|b| match b {
+        .enumerate()
+        .filter(|(i, b)| !crate::context::is_picture(b) && !m.blocks.get(i + 1).is_some_and(crate::context::is_picture))
+        .filter_map(|(_, b)| match b {
             Block::Text { text } if !text.trim().is_empty() && !crate::agent::is_loop_text(text) => Some(text.as_str()),
             _ => None,
         })

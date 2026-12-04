@@ -209,8 +209,15 @@ fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
             if i == 31 {
                 m.blocks.push(Block::Text { text: person_note.clone() });
             }
+            // Pictures the builder looked at, each named before it.
+            if (33..=41).contains(&i) {
+                m.blocks.push(Block::Text { text: format!("bin/shot{i}.png:") });
+                m.blocks.push(Block::Image { media_type: "image/png".into(), name: format!("bin/shot{i}.png"), data: String::new() });
+            }
         }
     }
+    // The oldest picture becomes a line naming it.
+    assert_eq!(crate::context::keep_recent_pictures(&mut history), 1);
     // A cut-off answer and the loop's ask to carry on, after the second request's answer.
     let at = history.iter().position(|m| m.text() == "Adding the dark theme.").unwrap() + 1;
     history.insert(at, prompt(crate::agent::CUT_OFF_NOTE));
@@ -222,6 +229,7 @@ fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
                 !r.contains("tool calls in a row") && !r.contains("since you last updated") && r != crate::agent::CUT_OFF_NOTE,
                 "a reminder kept as a request: {r}"
             );
+            assert!(!r.contains(".png"), "a picture's name kept as a request: {r}");
         }
     };
     let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
@@ -234,7 +242,11 @@ fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
 
     // Notes made before reminders were told apart hold them as requests: the next compaction
     // drops them, and a request of the person's that happens to start like one stays.
-    let old = notes_text("Goal: notes app.", &Verbatim { requests: reminders[1..].to_vec(), checklist: None, recall: None });
+    // (as the System 6 notes held them, with two pictures' names)
+    let mut old_requests = reminders[1..].to_vec();
+    old_requests.push("bin/tb8.png:[The picture bin/tb8.png was shown here; read it again to look at it.]".into());
+    old_requests.push("bin/vbar2.png:".into());
+    let old = notes_text("Goal: notes app.", &Verbatim { requests: old_requests, checklist: None, recall: None });
     let mut again = vec![prompt("Build a notes app in Rust"), reply("Starting."), prompt(&old), reply("Carrying on.")];
     again.extend(build(40).into_iter().skip(2));
     again.insert(40, prompt("That's great, now add tags"));
@@ -258,6 +270,11 @@ fn every_reminder_the_loop_sends_is_marked_as_its_own() {
         assert!(crate::agent::is_loop_text(note));
     }
     assert!(!crate::agent::is_loop_text("That's great, now add tags"));
+    // A picture's name and the line it became are the loop's; what the person says about one isn't.
+    assert!(crate::context::is_picture_line("bin/vbar2.png:"));
+    assert!(crate::context::is_picture_line("bin/tb8.png:[The picture bin/tb8.png was shown here; read it again to look at it.]"));
+    assert!(!crate::context::is_picture_line("Look at bin/tb8.png:"));
+    assert!(!crate::context::is_picture_line("Note:"));
     assert!(!crate::agent::is_loop_text(&crate::rebuild::notes::context(&["Make it work".into()]).unwrap()));
 }
 

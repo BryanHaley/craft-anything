@@ -584,7 +584,9 @@ own reminders (40 calls without writing to app/, the checklist's age, the facts 
 beside tool results. After a day of them the System 6 builder's notes held three reminders under
 "the person's requests, word for word", and the person's own requests were gone. A text the
 loop adds says it's the loop's (`REMINDER_START`), and anything that reads "what the person
-said" leaves out the loop's text (`agent::is_loop_text`).
+said" leaves out the loop's text (`agent::is_loop_text`). The first fix missed the name the
+loop writes before each picture (`bin/tb8.png:`) and the line an old picture becomes, and the next
+compaction kept those instead: check a fix like this against the notes a live run writes next.
 
 **Notes written for a coding task, used for a study.** The compaction prompt asked for paths,
 decisions and what's left, as for any coding conversation; for a reverse-engineering build the
