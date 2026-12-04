@@ -111,7 +111,7 @@ fn facts_size(host: &dyn ToolHost) -> Option<usize> {
 
 /// The loop's own asks to carry on, sent as messages of their own: not the person's words, so a
 /// compaction doesn't keep them as the person's requests.
-pub const LOOP_NOTES: [&str; 3] = [CUT_OFF_NOTE, ANNOUNCED_NOTE, EMPTY_NOTE];
+pub const LOOP_NOTES: [&str; 4] = [CUT_OFF_NOTE, ANNOUNCED_NOTE, EMPTY_NOTE, THOUGHT_NOTE];
 
 /// How each reminder the loop adds beside a step's results begins: the builder can tell it from
 /// what the person said, and so can a compaction, which keeps the person's requests word for word.
@@ -141,6 +141,19 @@ fn reminder(text: String) -> Block {
 
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
+/// What a model is told when its reply spent the whole output limit thinking and wrote nothing.
+pub const THOUGHT_NOTE: &str = "Your last reply spent the whole output limit thinking and wrote nothing, so nothing ran. Take the next step now with less deliberation: make a tool call that tests an idea (compile it, run it, read more of the original) rather than working everything out in your head.";
+
+/// The level to ask for once after a reply thought through the whole output limit: low, unless
+/// the usual level is already that low (unset means the backend's own, which may be high), when
+/// there's nothing lower worth asking for.
+fn less_thinking(usual: Option<Effort>) -> Option<Effort> {
+    match usual {
+        Some(Effort::None | Effort::Minimal | Effort::Low) => None,
+        _ => Some(Effort::Low),
+    }
+}
+
 /// Minutes with nothing from the model between the feed's "Waiting for …" lines.
 pub const WAIT_NOTE_MINUTES: u64 = 2;
 /// Times a request that went silent ([`crate::http::went_silent`]) is asked again before the turn fails.
@@ -717,6 +730,9 @@ pub struct AgentLoop {
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
+    /// A thinking level for the next request only, after a reply spent the whole output limit
+    /// thinking (see [`less_thinking`]); the request after it goes back to the usual level.
+    think_less_once: Option<Effort>,
     /// The builder was told to write its findings down before the coming compaction
     /// ([`FACTS_BEFORE_COMPACTION`]); cleared when a compaction is done.
     facts_nudged: bool,
@@ -1032,6 +1048,23 @@ impl AgentLoop {
                         })
                         .collect();
                     self.history.push(Msg { role: Speaker::User, blocks });
+                }
+                // A reply that spent the whole output limit thinking has nothing to carry on from:
+                // Qwen4 on a 68020 jump table thought for 32,000 tokens and wrote no word, and
+                // asking the same again does the same. It's asked once more with less thinking
+                // (that request only), the reply itself left out like an empty one.
+                StopReason::MaxTokens if cut_offs < MAX_CUT_OFFS && result.message.text().trim().is_empty() => {
+                    cut_offs += 1;
+                    let usual = self.cfg.reasoning.or_else(|| self.chain.get(self.current).and_then(|s| s.effort));
+                    self.think_less_once = less_thinking(usual);
+                    let level = self.think_less_once.map(Effort::as_str);
+                    self.emit(AgentEvent::Status { text: "It spent the whole answer thinking and wrote nothing; asking again with less thinking…".into() });
+                    self.host.journal("thought_to_the_limit", json!({"in_a_row": cut_offs, "retry_effort": level}));
+                    match self.history.last_mut() {
+                        Some(last) if last.role == Speaker::User => last.blocks.push(Block::Text { text: THOUGHT_NOTE.to_string() }),
+                        _ => self.history.push(Msg::user_text(THOUGHT_NOTE.to_string())),
+                    }
+                    self.save_transcript();
                 }
                 // A reply cut off mid-thought isn't the end of the step: ending there made a
                 // builder's turn look finished, and the System 6 run went to a check round with its
@@ -1614,6 +1647,8 @@ impl AgentLoop {
         let mut refitted = BTreeSet::new();
         // Requests that went silent (a server restarted or stuck mid-answer), asked again.
         let mut silent_retries = 0u32;
+        // A lower level asked for this request alone; the next one goes back to the usual.
+        let reasoning = self.think_less_once.take().or(self.cfg.reasoning);
         loop {
             // Each try is offered its backend's own tool list: a fallback can have another
             // setting, and a window a server names can change what Auto chooses.
@@ -1643,14 +1678,7 @@ impl AgentLoop {
             let mut produced = false;
             let mut markup = CallMarkupFilter::default();
             let stop = self.stop.clone();
-            let req = TurnRequest {
-                system,
-                messages: &self.history,
-                tools,
-                effort: self.effort(),
-                max_tokens: crate::anthropic::MAX_TOKENS,
-                reasoning: self.cfg.reasoning,
-            };
+            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, reasoning };
             let slot = self.chain.get_mut(self.current)?;
             let slot_name = slot.name.clone();
             // A request the model says nothing to for this long is given up and sent again, each
@@ -2069,6 +2097,7 @@ impl ApiConversation {
             token_scale: 1.0,
             failure: failure.clone(),
             failed_builds: 0,
+            think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
@@ -3139,6 +3168,72 @@ pub(crate) mod tests {
         assert_eq!(asked, 6, "all six replies were asked for");
     }
 
+    /// Each request's thinking level and messages.
+    type LevelsSeen = Arc<Mutex<Vec<(Option<Effort>, Vec<Msg>)>>>;
+
+    /// Replies from a script, recording each request's thinking level and messages.
+    struct ScriptedLevels {
+        turns: VecDeque<Result<TurnResult, ToolError>>,
+        seen: LevelsSeen,
+    }
+
+    impl ChatModel for ScriptedLevels {
+        fn turn(&mut self, req: &TurnRequest<'_>, _on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.seen.lock().unwrap().push((req.reasoning, req.messages.to_vec()));
+            self.turns.pop_front().unwrap_or_else(|| Err(ToolError::internal("script ended")))
+        }
+        fn model(&self) -> String {
+            "scripted-levels".into()
+        }
+    }
+
+    /// A reply that spends the whole output limit thinking (Qwen4 on a 68020 jump table: 32,000
+    /// reasoning tokens, no word) is asked again once with less thinking, told why, and left out of
+    /// the conversation; the request after that goes back to the usual level.
+    #[test]
+    fn a_reply_that_only_thought_is_asked_again_with_less_thinking_then_the_level_returns() {
+        let thought =
+            || turn(vec![Block::Thinking { thinking: "Let me re-decode the branch opcode…".into(), signature: String::new() }], StopReason::MaxTokens);
+        let look = || turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let done = || turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+        let run = |turns: Vec<Result<TurnResult, ToolError>>, reasoning: Option<Effort>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: LevelsSeen = Arc::default();
+            let slot = ModelSlot {
+                tools: Default::default(),
+                name: "Fake".into(),
+                model: Box::new(ScriptedLevels { turns: VecDeque::from(turns), seen: seen.clone() }),
+                local: true,
+                effort: None,
+                max_turns: 50,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let cfg = LoopConfig { beginner: true, reasoning, ..LoopConfig::default() };
+            let mut c = ApiConversation::start(host, vec![slot], cfg).unwrap();
+            c.send("decompile f4");
+            let events = drain_until_done(&mut c, |_, _| {});
+            let seen = seen.lock().unwrap().clone();
+            (events, seen)
+        };
+        let (events, seen) = run(vec![thought(), look(), done()], None);
+        let levels: Vec<_> = seen.iter().map(|(r, _)| *r).collect();
+        assert_eq!(levels, [None, Some(Effort::Low), None], "low for the retry only, then the backend's own again");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("less thinking"))));
+        let retry = &seen[1].1;
+        assert!(retry.last().is_some_and(|m| m.role == Speaker::User && m.text().contains("spent the whole output limit thinking")), "{retry:?}");
+        assert!(retry.iter().all(|m| m.role != Speaker::Assistant), "the thinking-only reply isn't sent back: {retry:?}");
+        // A level the loop chose itself is the one it returns to.
+        let (_, seen) = run(vec![thought(), look(), done()], Some(Effort::Xhigh));
+        let levels: Vec<_> = seen.iter().map(|(r, _)| *r).collect();
+        assert_eq!(levels, [Some(Effort::Xhigh), Some(Effort::Low), Some(Effort::Xhigh)]);
+        // Already low: nothing lower is asked for, and it still stops after the usual limit.
+        let (_, seen) = run((0..10).map(|_| thought()).collect(), Some(Effort::Low));
+        assert_eq!(seen.len() as u32, MAX_CUT_OFFS + 1, "not forever");
+        assert!(seen.iter().all(|(r, _)| *r == Some(Effort::Low)), "{:?}", seen.iter().map(|(r, _)| *r).collect::<Vec<_>>());
+    }
+
     /// Each model request in a turn is followed by the turn's tokens so far and the request's size,
     /// so a long turn's usage is known before it ends.
     #[test]
@@ -3577,6 +3672,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
@@ -4002,6 +4098,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
@@ -4105,6 +4202,7 @@ pub(crate) mod tests {
             last_history_estimate: 0,
             failure: Arc::default(),
             failed_builds: 0,
+            think_less_once: None,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
         };

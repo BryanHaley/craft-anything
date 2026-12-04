@@ -550,6 +550,9 @@ the call (`MAX_ANNOUNCED` in a row).
 And an empty one (no words, no call, right after writing a script it meant to run) sent it to a
 check in the middle of measuring its image: an empty reply is asked to carry on (`MAX_EMPTY`), and
 left out of the conversation, as some APIs refuse an empty message.
+And a reply cut off with only thinking (Qwen4 spent 32,000 tokens decoding a 68020 jump table by
+hand and wrote nothing) has nothing to carry on from, and the same request thinks the same way
+again: it's asked once more at low thinking (`less_thinking`), for that request only.
 
 **A loop that only ends at its step cap.** A builder on an API backend may take 400 steps in one
 step of the run, and each step sends the whole conversation again: one stage spent 9.4M tokens on
