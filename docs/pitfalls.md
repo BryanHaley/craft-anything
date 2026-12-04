@@ -588,7 +588,9 @@ said" leaves out the loop's text (`agent::is_loop_text`). The first fix missed t
 loop writes before each picture (`bin/tb8.png:`) and the line an old picture becomes, and the next
 compaction kept those instead: check a fix like this against the notes a live run writes next.
 The one after that kept the same "your last run stopped" twice, one per restart, in both places
-for the latest requests: the same words take one place.
+for the latest requests: the same words take one place. Two restarts a minute apart then put the
+same message twice in one (the first run stopped before answering, and the next appended to it):
+a message isn't given words it already holds, and a request that is one text repeated counts once.
 
 **Notes written for a coding task, used for a study.** The compaction prompt asked for paths,
 decisions and what's left, as for any coding conversation; for a reverse-engineering build the

@@ -280,6 +280,27 @@ fn the_same_request_twice_is_kept_once_and_leaves_room_for_another() {
     assert!(kept.iter().any(|r| r == "Also add a dark theme"), "{kept:?}");
 }
 
+/// Notes from before a restart's words were checked hold them twice in one request; they count as
+/// the same request said once.
+#[test]
+fn a_request_repeated_inside_itself_is_kept_once() {
+    let resume = "Your last run stopped before it finished. Pick up where you left off.";
+    assert_eq!(once(resume.repeat(2)), resume);
+    assert_eq!(once(resume.to_string()), resume);
+    assert_eq!(once("aab".into()), "aab");
+    assert_eq!(once("éé".into()), "é");
+    assert_eq!(once(String::new()), "");
+    let old = notes_text("Goal: notes app.", &Verbatim { requests: vec![resume.repeat(2), resume.into()], checklist: None, recall: None });
+    let mut history = vec![prompt("Build a notes app in Rust"), reply("Starting."), prompt(&old), reply("Carrying on.")];
+    history.extend(build(40).into_iter().skip(2));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 3, effort: None };
+    let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    let kept = read_notes(&notes).1.requests;
+    assert_eq!(kept.iter().filter(|r| r.contains("Your last run stopped")).count(), 1, "{kept:?}");
+    assert!(kept.iter().all(|r| r.matches("Your last run stopped").count() <= 1), "{kept:?}");
+}
+
 #[test]
 fn every_reminder_the_loop_sends_is_marked_as_its_own() {
     for text in [crate::agent::study_nudge_text(), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))] {

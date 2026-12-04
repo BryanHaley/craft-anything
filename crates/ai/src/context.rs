@@ -167,10 +167,15 @@ pub fn with_summary_request(history: &[Msg]) -> Vec<Msg> {
 }
 
 /// Add the person's text: appended to the last message when that is already theirs (a resumed
-/// conversation can end with tool results).
+/// conversation can end with tool results). A run stopped before its first answer leaves its
+/// message last, and the next run's is often the same words: those aren't added twice.
 pub fn push_user_text(history: &mut Vec<Msg>, text: &str) {
     match history.last_mut() {
-        Some(m) if m.role == Speaker::User => m.blocks.push(Block::Text { text: text.into() }),
+        Some(m) if m.role == Speaker::User => {
+            if !m.blocks.iter().any(|b| matches!(b, Block::Text { text: t } if t == text)) {
+                m.blocks.push(Block::Text { text: text.into() });
+            }
+        }
         _ => history.push(Msg::user_text(text)),
     }
 }
@@ -364,6 +369,10 @@ mod tests {
         let mut back = back;
         push_user_text(&mut back, "Make it blue");
         assert_eq!(back.len(), h.len() - 1, "joined to the last tool results");
+        // A restart's message after a run that stopped before answering the same one.
+        let blocks = back.last().map(|m| m.blocks.len());
+        push_user_text(&mut back, "Make it blue");
+        assert_eq!(back.last().map(|m| m.blocks.len()), blocks, "the same words aren't added twice");
         std::fs::write(&p, b"not a transcript").unwrap();
         assert!(load(&p, true).is_none(), "an unreadable transcript is left alone");
         std::fs::write(&p, r#"{"version":99,"deep":true,"history":[]}"#).unwrap();

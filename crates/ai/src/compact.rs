@@ -319,7 +319,7 @@ fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) ->
     // and two copies of it pushed the person's own request out of the System 6 notes. Words the
     // head or tail keep already needn't come back either.
     let mut seen: std::collections::HashSet<String> = head.iter().chain(tail).filter_map(person_words).collect();
-    let mut requests: Vec<String> = requests.into_iter().rev().filter(|r| seen.insert(r.clone())).collect();
+    let mut requests: Vec<String> = requests.into_iter().map(once).rev().filter(|r| seen.insert(r.clone())).collect();
     requests.reverse();
     let first = cfg.keep.saturating_sub(in_head).min(requests.len());
     let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
@@ -738,6 +738,17 @@ fn strip_markers(notes: &str) -> String {
 pub struct Plan {
     pub head: usize,
     pub tail: usize,
+}
+
+/// A request that is one text said more than once in a row, said once: a restart added its
+/// message to the same words a stopped run had left (as the System 6 notes still hold).
+fn once(text: String) -> String {
+    let len = text.len();
+    let period = (1..=len / 2).find(|&p| len.is_multiple_of(p) && text.get(..p).is_some_and(|part| part.repeat(len / p) == text));
+    match period.and_then(|p| text.get(..p)) {
+        Some(part) => part.to_string(),
+        None => text,
+    }
 }
 
 /// A message with the person's words. Their words after tool results join that message (two
