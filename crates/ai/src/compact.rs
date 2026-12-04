@@ -315,6 +315,12 @@ fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) ->
     let mut requests: Vec<String> =
         earlier.requests.iter().filter(|r| !crate::agent::is_loop_text(r) && !crate::context::is_picture_line(r)).cloned().collect();
     requests.extend(middle.iter().filter_map(person_words));
+    // The same words twice take one place, the latest: every restart sends the same "carry on",
+    // and two copies of it pushed the person's own request out of the System 6 notes. Words the
+    // head or tail keep already needn't come back either.
+    let mut seen: std::collections::HashSet<String> = head.iter().chain(tail).filter_map(person_words).collect();
+    let mut requests: Vec<String> = requests.into_iter().rev().filter(|r| seen.insert(r.clone())).collect();
+    requests.reverse();
     let first = cfg.keep.saturating_sub(in_head).min(requests.len());
     let last_from = requests.len().saturating_sub(cfg.keep.saturating_sub(in_tail)).max(first);
     let kept_requests: Vec<String> = requests.iter().take(first).chain(requests.iter().skip(last_from)).cloned().collect();

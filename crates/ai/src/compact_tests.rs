@@ -259,6 +259,27 @@ fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
 }
 
 /// The reminders the loop adds say they're its own, so a builder doesn't read them as the person.
+/// Each restart sends the same "carry on" message; in the System 6 notes its two copies took both
+/// places kept for the latest requests, and the person's own request before them was lost.
+#[test]
+fn the_same_request_twice_is_kept_once_and_leaves_room_for_another() {
+    let resume = "Your last run stopped before it finished. Pick up where you left off.";
+    let mut history = build(40);
+    // build(40): the dark theme request sits at 42; restarts at 70 and 60, then one before it at 20.
+    history.insert(70, prompt(resume));
+    history.insert(71, reply("Carrying on."));
+    history.insert(60, prompt(resume));
+    history.insert(61, reply("Carrying on."));
+    history.insert(20, prompt(resume));
+    history.insert(21, reply("Carrying on."));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 2, effort: None };
+    let out = compact(&history, cfg, estimate_tokens(&history), &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    let kept = read_notes(&notes).1.requests;
+    assert_eq!(kept.iter().filter(|r| r.as_str() == resume).count(), 1, "{kept:?}");
+    assert!(kept.iter().any(|r| r == "Also add a dark theme"), "{kept:?}");
+}
+
 #[test]
 fn every_reminder_the_loop_sends_is_marked_as_its_own() {
     for text in [crate::agent::study_nudge_text(), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))] {
