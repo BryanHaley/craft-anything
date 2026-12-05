@@ -144,6 +144,22 @@ pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit befor
 /// What a model is told when its reply spent the whole output limit thinking and wrote nothing.
 pub const THOUGHT_NOTE: &str = "Your last reply spent the whole output limit thinking and wrote nothing, so nothing ran. Take the next step now with less deliberation: make a tool call that tests an idea (compile it, run it, read more of the original) rather than working everything out in your head.";
 
+/// The reminder when a checklist step is finished in a build with a git repository. The brief says
+/// to commit as you go, but the System 6 builder took step 8 to 0 differing pixels, ticked it off,
+/// and an hour later had still committed nothing, with edits on top that it had already had to undo
+/// once: a later mistake would have lost the step.
+pub fn commit_note(step: &str, repo: &str) -> String {
+    format!(
+        "You finished \"{step}\". If its work isn't committed to {repo} yet, commit it now, before the next step changes anything, so a later mistake can't lose it (take temporary probes out first, or commit them and remove them in the next commit)."
+    )
+}
+
+/// The builder's own git repository in a project, as the builder names it: the folder it builds in
+/// (`rebuild/` for an OS, `app/` otherwise) when that folder is a git work tree.
+pub fn builder_repo(project: &std::path::Path) -> Option<String> {
+    ["rebuild", "app"].into_iter().find(|dir| project.join(dir).join(".git").exists()).map(|dir| format!("{dir}/"))
+}
+
 /// The level to ask for once after a reply thought through the whole output limit: low, unless
 /// the usual level is already that low (unset means the backend's own, which may be high), when
 /// there's nothing lower worth asking for.
@@ -443,6 +459,10 @@ pub struct LoopConfig {
     /// A builder that keeps a checklist is reminded, with a step's tool results, to update it (or
     /// say where it is on it) after this long without touching it ([`PLAN_NUDGE_AFTER`]).
     pub plan_nudge: Option<Duration>,
+    /// The builder's git repository, as it names it (`rebuild/`): when a checklist step is
+    /// finished it's reminded to commit that step's work there ([`commit_note`]). None when the
+    /// build has none.
+    pub commit_to: Option<String>,
     /// A thinking level for every request, in place of the backend's own (a tool pick's
     /// `pick_effort`). None keeps the backend's.
     pub reasoning: Option<Effort>,
@@ -545,6 +565,7 @@ impl Default for LoopConfig {
             picked_tools: None,
             notes: None,
             plan_nudge: None,
+            commit_to: None,
             reasoning: None,
             pictures: None,
             required_tools: None,
@@ -1221,11 +1242,17 @@ impl AgentLoop {
                     .filter(|(step, status)| status == "completed" && !self.checklist.iter().any(|(s, st)| s == step && st == "completed"))
                     .map(|(step, _)| step.clone())
                     .collect();
+                // The first list this loop sees (a new run, or one picked up after a restart)
+                // finished nothing in it.
+                let seen_before = !self.checklist.is_empty();
                 self.checklist = updated;
                 if let Some(step) = finished.first()
                     && let Some(text) = self.open_hypotheses_note(step)
                 {
                     out.push(text);
+                }
+                if let (Some(step), Some(repo), true) = (finished.first(), self.cfg.commit_to.as_deref(), seen_before) {
+                    out.push(commit_note(step, repo));
                 }
             }
             let written = matches!(name, "build_file_write" | "build_file_edit")
@@ -3571,6 +3598,38 @@ pub(crate) mod tests {
         // The record is kept through compaction word for word, labelled as working notes.
         let block = crate::compact::hypotheses_block("- H1 [ruled out] wrong stack pointer\n  - ruled out: sp=0x3fe0");
         assert!(block.contains("sp=0x3fe0") && block.contains("reopen an entry"), "{block}");
+    }
+
+    /// The System 6 builder took step 8 to 0 differing pixels, ticked it off, and an hour later
+    /// had committed nothing: a build with a git repository is reminded to commit when a step is
+    /// finished, once for that step, never for steps already done in the first list it sees (a
+    /// restart), and not at all without a repository.
+    #[test]
+    fn a_finished_step_is_reminded_to_commit_its_work() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        let todo = |c: &str, s: &str| json!({"content": c, "status": s});
+        let list = |todos: Vec<Value>| vec![("c".to_string(), "build_checklist".to_string(), json!({"todos": todos}))];
+        let commit = |told: &[String]| told.iter().filter(|t| t.contains("commit it now")).cloned().collect::<Vec<_>>();
+        // No repository: nothing.
+        agent.work_nudges(&list(vec![todo("Step 8", "in_progress")]));
+        assert!(commit(&agent.work_nudges(&list(vec![todo("Step 8", "completed"), todo("Step 9", "in_progress")]))).is_empty());
+        // With one, after a restart: the first list's finished steps are old news.
+        agent.cfg.commit_to = Some("rebuild/".into());
+        agent.checklist.clear();
+        assert!(commit(&agent.work_nudges(&list(vec![todo("Step 8", "completed"), todo("Step 9", "in_progress")]))).is_empty());
+        let told = commit(&agent.work_nudges(&list(vec![todo("Step 8", "completed"), todo("Step 9", "completed"), todo("Step 10", "in_progress")])));
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("\"Step 9\"") && told[0].contains("rebuild/") && told[0].contains("temporary probes"), "{told:?}");
+        assert!(
+            commit(&agent.work_nudges(&list(vec![todo("Step 8", "completed"), todo("Step 9", "completed"), todo("Step 10", "in_progress")]))).is_empty(),
+            "once"
+        );
+        // Which folder is the builder's repository.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(builder_repo(dir.path()), None);
+        std::fs::create_dir_all(dir.path().join("rebuild/.git")).unwrap();
+        assert_eq!(builder_repo(dir.path()).as_deref(), Some("rebuild/"));
     }
 
     /// The lz4 run: 106 calls in three hours before the first line of Rust, and a checklist that
