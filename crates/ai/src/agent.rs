@@ -445,6 +445,9 @@ pub struct LoopConfig {
     /// A builder conversation: it may be offered the tools for building rather than the whole Core
     /// set, as each backend's tool list says (see [`offers_lean`] and [`lean_for_local`]).
     pub lean_for_local: bool,
+    /// The folder a builder writes its code in, as it names it ([`builder_code_dir`]): writes there
+    /// count as building for the study reminder. None is `app/`.
+    pub code_dir: Option<String>,
     /// Where a model turn that failed writes a failure log (`logs/` in the config folder), as an
     /// agent CLI's failure does. `None`: no log (a test, or a fork's loop).
     pub logs: Option<std::path::PathBuf>,
@@ -486,10 +489,34 @@ pub const STUDY_NUDGE_CALLS: u32 = 40;
 /// spent hours on one boot step and went back to a cause it had ruled out.
 pub const STEP_NUDGE_AFTER: Duration = Duration::from_secs(45 * 60);
 
-pub(crate) fn study_nudge_text() -> String {
+/// The study reminder, naming the folder the builder writes its code in (`app/`, or `rebuild/`
+/// for an OS): the System 6 builder, whose code is in rebuild/, was told 286 times that it had
+/// written nothing in an app/ it doesn't have, its real edits never counting.
+pub(crate) fn study_nudge_text(code_dir: &str) -> String {
     format!(
-        "That's {STUDY_NUDGE_CALLS} tool calls in a row without writing anything in app/. Write what you've learned and the questions still open to scratch/FACTS.md, then build the parts you already know (in High accuracy mode, the phase files in app/accuracy/ first); come back to the open questions when the build needs them."
+        "That's {STUDY_NUDGE_CALLS} tool calls in a row without writing anything in {code_dir}. Write what you've learned and the questions still open to scratch/FACTS.md, then build the parts you already know (in High accuracy mode, the phase files in {code_dir}accuracy/ first); come back to the open questions when the build needs them."
     )
+}
+
+/// The paths a call writes in the project: a file write or edit's `path`, and each of a multi-file
+/// edit's (its edits' own `path`, or the call's for all of them).
+fn written_paths(name: &str, input: &Value) -> Vec<String> {
+    let one = input.get("path").and_then(Value::as_str);
+    let paths: Vec<&str> = match name {
+        "build_file_write" | "build_file_edit" => one.into_iter().collect(),
+        "build_files_edit" => {
+            let each = input.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|e| e.get("path").and_then(Value::as_str));
+            each.chain(one).collect()
+        }
+        _ => Vec::new(),
+    };
+    paths.into_iter().map(|p| p.replace('\\', "/")).collect()
+}
+
+/// The folder a builder writes its code in, as it names it: `app/`, or `rebuild/` for an OS
+/// (whose project has no app/).
+pub fn builder_code_dir(project: &std::path::Path) -> Option<String> {
+    (!project.join("app").is_dir() && project.join("rebuild").is_dir()).then(|| "rebuild/".to_string())
 }
 
 /// Which checklist step a file in app/ belongs to: a High accuracy phase's file to its phase, any
@@ -502,7 +529,8 @@ fn step_of(checklist: &[(String, String)], path: &str) -> Option<usize> {
         })
     };
     let file = path.rsplit('/').next().unwrap_or(path);
-    if path.starts_with("app/accuracy/") {
+    // `app/accuracy/…`, or `rebuild/accuracy/…` for an OS.
+    if path.split_once('/').is_some_and(|(_, rest)| rest.starts_with("accuracy/")) {
         return match file {
             "symbols.md" => find(&["symbol"]),
             "interfaces.json" => find(&["interface"]),
@@ -562,6 +590,7 @@ impl Default for LoopConfig {
             deep: true,
             context_tokens: 0,
             lean_for_local: false,
+            code_dir: None,
             picked_tools: None,
             notes: None,
             plan_nudge: None,
@@ -1255,16 +1284,13 @@ impl AgentLoop {
                     out.push(commit_note(step, repo));
                 }
             }
-            let written = matches!(name, "build_file_write" | "build_file_edit")
-                .then(|| input.get("path").and_then(Value::as_str))
-                .flatten()
-                .map(|p| p.replace('\\', "/"))
-                .filter(|p| p.starts_with("app/"));
+            let code_dir = self.cfg.code_dir.as_deref().unwrap_or("app/");
+            let written = written_paths(name, input).into_iter().find(|p| p.starts_with(code_dir));
             let Some(path) = written else {
                 self.calls_without_app = self.calls_without_app.saturating_add(1);
                 if self.calls_without_app >= STUDY_NUDGE_CALLS {
                     self.calls_without_app = 0;
-                    out.push(study_nudge_text());
+                    out.push(study_nudge_text(code_dir));
                 }
                 continue;
             };
@@ -3668,6 +3694,47 @@ pub(crate) mod tests {
         let done = json!({"todos": [todo("Symbol analysis", "completed"), todo("Interface analysis", "completed"), todo("Routine analysis", "completed"), todo("Build the Rust program", "in_progress")]});
         agent.work_nudges(&call("build_checklist", done));
         assert!(agent.work_nudges(&call("build_file_write", json!({"path": "app/src/block.rs"}))).is_empty());
+    }
+
+    /// The System 6 builder writes its code in rebuild/ (an OS project has no app/), mostly with
+    /// build_files_edit: it was told 286 times it had written nothing in app/, while its real edits
+    /// never reset the count. The reminder names the builder's own folder, and a write there, by any
+    /// of the write tools, starts the count again.
+    #[test]
+    fn the_study_reminder_counts_the_builders_own_folder_and_every_write_tool() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        agent.cfg.code_dir = Some("rebuild/".into());
+        let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
+        let look = call("build_file_read", json!({"path": "rebuild/src/finder/src/window.rs"}));
+        let almost = |agent: &mut AgentLoop| {
+            for _ in 1..STUDY_NUDGE_CALLS {
+                assert!(agent.work_nudges(&look).is_empty());
+            }
+        };
+        almost(&mut agent);
+        let told = agent.work_nudges(&look);
+        assert!(told.len() == 1 && told[0].contains("without writing anything in rebuild/") && !told[0].contains("app/"), "{told:?}");
+        // A write in rebuild/ is building, by a multi-file edit's own paths, its shared path, or a write.
+        for (name, input) in [
+            ("build_files_edit", json!({"edits": [{"path": "rebuild\\src\\finder\\toolbox.c", "old_text": "a", "new_text": "b"}]})),
+            ("build_files_edit", json!({"path": "rebuild/src/finder/src/window.rs", "edits": [{"old_text": "a", "new_text": "b"}]})),
+            ("build_file_edit", json!({"path": "rebuild/build.sh", "old_text": "a", "new_text": "b"})),
+            ("build_file_write", json!({"path": "rebuild/notes.txt", "content": ""})),
+        ] {
+            almost(&mut agent);
+            assert!(agent.work_nudges(&call(name, input.clone())).is_empty(), "{input} resets the count");
+        }
+        // Notes aren't building, nor is app/ in a project whose code is in rebuild/.
+        almost(&mut agent);
+        assert_eq!(agent.work_nudges(&call("build_file_write", json!({"path": "app/x.rs", "content": ""}))).len(), 1);
+        // Which folder is the builder's.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(builder_code_dir(dir.path()), None, "app/, the default, when there's neither");
+        std::fs::create_dir_all(dir.path().join("rebuild")).unwrap();
+        assert_eq!(builder_code_dir(dir.path()).as_deref(), Some("rebuild/"));
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        assert_eq!(builder_code_dir(dir.path()), None, "app/ when there is one");
     }
 
     /// A local builder worked for hours without touching its checklist unless asked. After an hour

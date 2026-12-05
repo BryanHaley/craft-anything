@@ -1426,6 +1426,13 @@ the cap only stopped long builds that were working: a Godot rewrite at 6 of 10 c
 after 8 hours. When a narrower guard takes over a broad limit's job, revisit the limit, and judge
 a stop by the checklist's progress, not the step count.
 
+**A reminder that counted the wrong folder and the wrong tools.** "40 tool calls in a row without
+writing anything in app/" counted only `build_file_write` and `build_file_edit` paths in `app/`;
+an OS rebuild keeps its code in `rebuild/` and mostly edits with `build_files_edit`, so the System 6
+builder was told 286 times it had written nothing while it was committing working code. A reminder
+about what the builder did reads every tool that does it, in the folder that kind of project uses
+(`builder_code_dir`), and its test uses that project's layout, not only app/'s.
+
 **A promise made for one agent, shown for all.** The prompt box said every note is read "at its
 next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
 runs for hours, left the note waiting while it took step after step. When the UI promises timing,

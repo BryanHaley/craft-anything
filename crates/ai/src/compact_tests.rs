@@ -197,7 +197,7 @@ fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
 fn the_loops_reminders_are_not_kept_as_the_persons_requests() {
     let reminders = [
         // As the loop sends them now, and as it sent them before they were marked.
-        format!("{}{}", crate::agent::REMINDER_START, crate::agent::study_nudge_text()),
+        format!("{}{}", crate::agent::REMINDER_START, crate::agent::study_nudge_text("app/")),
         "It's been 62 minutes since you last updated your checklist. Update it with build_checklist (what's done, what's next), or, if it's still right, say in one line where you are on it. Then resume where you left off.".to_string(),
         "That's 40 tool calls in a row without writing anything in app/. Write what you've learned and the questions still open to scratch/FACTS.md.".to_string(),
     ];
@@ -303,7 +303,9 @@ fn a_request_repeated_inside_itself_is_kept_once() {
 
 #[test]
 fn every_reminder_the_loop_sends_is_marked_as_its_own() {
-    for text in [crate::agent::study_nudge_text(), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))] {
+    for text in
+        [crate::agent::study_nudge_text("app/"), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))]
+    {
         let marked = format!("{}{text}", crate::agent::REMINDER_START);
         assert!(crate::agent::is_loop_text(&marked));
         assert!(crate::agent::is_loop_text(&text), "a reminder from before the mark: {text}");

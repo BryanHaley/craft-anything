@@ -1503,6 +1503,7 @@ impl AiHub {
             notes,
             plan_nudge: Some(agent::PLAN_NUDGE_AFTER),
             commit_to: project.as_deref().and_then(agent::builder_repo),
+            code_dir: project.as_deref().and_then(agent::builder_code_dir),
             pictures: project.filter(|_| entry.sees_pictures()),
             required_tools: Some(tool_pick::RequiredTools::default()),
             ..LoopConfig::default()
