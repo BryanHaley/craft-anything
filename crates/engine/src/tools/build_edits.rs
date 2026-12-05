@@ -104,15 +104,32 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
             (n, false) => Err(format!("the pattern matches {n} places; set replace_all, or make it match one")),
         };
     }
-    let count = text.matches(e.old_text.as_str()).count();
+    let (old, new) = as_meant(text, &e.old_text, &e.new_text);
+    let count = text.matches(old.as_ref()).count();
     match (count, e.replace_all) {
         (0, _) => Err(match nearest(text, &e.old_text) {
             Some((line, near)) => format!("old_text isn't there; the closest line is {line}: {near:?} (copy the text from the file exactly)"),
             None => "old_text isn't there (read the file again and copy it exactly)".into(),
         }),
-        (1, _) | (_, true) => Ok((text.replace(e.old_text.as_str(), &e.new_text), count)),
+        (1, _) | (_, true) => Ok((text.replace(old.as_ref(), &new), count)),
         (n, false) => Err(format!("old_text appears {n} times; include more around it, or set replace_all")),
     }
+}
+
+/// An edit's old and new text as the model meant them. A file read comes back inside JSON, where each
+/// backslash in the file shows as two, and a model that copies from it asks for `\\` where the file
+/// has `\`: the System 6 builder's edits of a comment naming `tools\Retro68\multiversal\…` failed three
+/// times in a row so. When old_text isn't in the file as written but is with each doubled backslash
+/// made single, that's what was meant, and new_text was copied the same way.
+pub fn as_meant<'a>(text: &str, old: &'a str, new: &'a str) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    if old.contains("\\\\") && !text.contains(old) {
+        let single = old.replace("\\\\", "\\");
+        if text.contains(&single) {
+            return (Cow::Owned(single), Cow::Owned(new.replace("\\\\", "\\")));
+        }
+    }
+    (Cow::Borrowed(old), Cow::Borrowed(new))
 }
 
 /// The file's line most like the first line of `wanted` that has words in it, with its number: so

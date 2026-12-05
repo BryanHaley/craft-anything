@@ -1181,7 +1181,8 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let path = writable(ctx, &ws, &p.path)?;
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     let text = read_text_for_edit(&path, &p.path)?;
-    let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
+    let (old, new_text) = super::build_edits::as_meant(&text, &p.old_text, &p.new_text);
+    let count = if old.is_empty() { 0 } else { text.matches(old.as_ref()).count() };
     let new = match (count, p.replace_all) {
         (0, _) => {
             let near =
@@ -1189,7 +1190,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             return Err(ToolError::invalid(format!("old_text isn't in {}.{near}", p.path))
                 .with_remediation("Copy the text from the file exactly (read it again if the closest line isn't it)."));
         }
-        (1, _) | (_, true) => text.replace(p.old_text.as_str(), &p.new_text),
+        (1, _) | (_, true) => text.replace(old.as_ref(), &new_text),
         (n, false) => {
             return Err(ToolError::invalid(format!("old_text appears {n} times in {}.", p.path))
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
@@ -1697,6 +1698,34 @@ mod tests {
         assert!(near.message.contains("closest line is 2"), "{near:?}");
         assert!(call(&e, "build_file_read", json!({"path": "../../etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
+    }
+
+    /// A read comes back inside JSON, where a backslash in the file shows as two; the System 6
+    /// builder copied `tools\\Retro68` from one into old_text three times and every edit failed. An
+    /// edit whose old_text is there only with its doubled backslashes made single goes ahead, its new
+    /// text read the same way, in both edit tools; text that really holds two backslashes still
+    /// matches as written.
+    #[test]
+    fn an_edit_copied_from_a_read_with_its_backslashes_doubled_still_applies() {
+        let (_d, ws, e) = building();
+        let file = ws.app_dir().join("src/toolbox.c");
+        call(&e, "build_file_write", json!({"path": "app/src/toolbox.c", "content": "/* see tools\\Retro68\\defs */\nconst char *esc = \"a\\\\b\";\n"}))
+            .unwrap();
+        call(&e, "build_file_edit", json!({"path": "app/src/toolbox.c", "old_text": "tools\\\\Retro68\\\\defs", "new_text": "tools\\\\Retro68\\\\include"}))
+            .unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.starts_with("/* see tools\\Retro68\\include */"), "{after:?}");
+        call(
+            &e,
+            "build_files_edit",
+            json!({"edits": [{"path": "app/src/toolbox.c", "old_text": "tools\\\\Retro68\\\\include", "new_text": "tools\\\\multiversal"}]}),
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.starts_with("/* see tools\\multiversal */"), "{after:?}");
+        // The file's own `a\\b` matches as written, and its replacement keeps its backslashes.
+        call(&e, "build_file_edit", json!({"path": "app/src/toolbox.c", "old_text": "\"a\\\\b\"", "new_text": "\"c\\\\d\""})).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"c\\\\d\""));
     }
 
     /// The xv6 build replaced its 24 KB FACTS.md with 5.7 KB of new facts, then rebuilt it from

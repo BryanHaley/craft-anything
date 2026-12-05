@@ -1467,6 +1467,12 @@ wrote its own pak reader in Python for a large archive. Tools an AI drives make 
 can (folders), take whole sets in one call, and every brief says to fix the call rather than
 replace the tool. Read an AI run's transcript for tools it gave up on.
 
+**An exact match against text the tool itself had escaped.** File reads come back inside JSON,
+so a backslash in the file reaches the model as `\\`; the System 6 builder copied
+`tools\\Retro68` into an edit three times and each was "old_text isn't in" the file. When a tool
+shows text in one form and asks for it back exactly, accept the form it showed
+(`build_edits::as_meant`).
+
 **Two engines, two address spaces.** Ghidra loads a position-independent ELF (lowest segment at
 0) at 0x100000, while the built-in engine reads it where its headers say. Handing Ghidra our
 address found nothing there, and Deep mode quietly fell back to the built-in decompiler for every
