@@ -21,14 +21,17 @@ const SIDES: [u32; 5] = [2048, 1568, 1024, 768, 512];
 /// scaled down as far as it must be. `Err` says why it can't be shown.
 pub fn sendable(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
     let kind = image_media_type(bytes).ok_or("isn't a PNG, JPEG, GIF or WebP picture inside")?;
-    if matches!(kind, "image/png" | "image/jpeg") && bytes.len() as u64 <= MAX_PICTURE_BYTES {
-        return Ok((kind, bytes.to_vec()));
-    }
+    // Decoded even when it's sent as it is: a PNG whose header promised 420x312 pixels and whose
+    // data held none (a builder's own zoom script wrote it) was sent, the server refused the request
+    // with "invalid PNG image", and as it stayed in the conversation, every request after it.
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("couldn't be read as a picture: {e}"))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
     let picture = reader.decode().map_err(|e| format!("couldn't be read as a picture: {e}"))?;
+    if matches!(kind, "image/png" | "image/jpeg") && bytes.len() as u64 <= MAX_PICTURE_BYTES {
+        return Ok((kind, bytes.to_vec()));
+    }
     for side in SIDES {
         let scaled =
             if picture.width().max(picture.height()) > side { picture.resize(side, side, image::imageops::FilterType::Triangle) } else { picture.clone() };
@@ -82,12 +85,17 @@ pub fn make_sendable(history: &mut [Msg]) -> usize {
     let mut changed = 0;
     for b in history.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
         let Block::Image { name: path, media_type, data } = b else { continue };
-        if matches!(media_type.as_str(), "image/png" | "image/jpeg") && data.len() as u64 <= MAX_PICTURE_BYTES / 3 * 4 + 4 {
-            continue;
-        }
+        // Every picture is decoded, a PNG within the limit too: one that can't be is refused by
+        // the server with every request it stays in.
         let fixed = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| e.to_string()).and_then(|bytes| sendable(&bytes));
         *b = match fixed {
-            Ok((kind, bytes)) => Block::Image { name: path.clone(), media_type: kind.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) },
+            Ok((kind, bytes)) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                if kind == media_type.as_str() && encoded == *data {
+                    continue;
+                }
+                Block::Image { name: path.clone(), media_type: kind.into(), data: encoded }
+            }
             Err(why) => Block::Text { text: format!("[The picture {path} {why}, so it isn't shown.]") },
         };
         changed += 1;
@@ -122,7 +130,7 @@ mod tests {
             assert_eq!(sendable(&original).unwrap(), (kind, original.clone()), "{format:?} unchanged");
         }
         assert!(sendable(b"plain text").unwrap_err().contains("isn't a PNG"));
-        assert!(sendable(b"\x89PNG\r\n\x1a\nbroken").is_ok(), "a small PNG goes as it is; the server judges it");
+        assert!(sendable(b"\x89PNG\r\n\x1a\nbroken").is_err(), "a PNG that doesn't decode isn't sent: the server refuses the whole request");
     }
 
     /// A picture over the limit is scaled down until it fits, not refused.
@@ -158,5 +166,38 @@ mod tests {
         assert_eq!(history[0].blocks[1], image("b.png", "image/png", &png));
         assert!(matches!(&history[0].blocks[2], Block::Text { text } if text.contains("c.webp")));
         assert_eq!(make_sendable(&mut history), 0);
+    }
+
+    /// The System 6 builder's zoom script wrote a 65-byte PNG whose header said 420x312 and whose
+    /// data held nothing; it was sent as it was, the server refused the request ("invalid PNG
+    /// image"), and the run stopped. A PNG that doesn't decode is refused when it's read, with a
+    /// way forward, and one already kept in a conversation becomes a line saying so when it loads.
+    #[test]
+    fn a_png_whose_data_doesnt_decode_is_never_sent() {
+        let mut broken = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\xa4\0\0\x01\x38\x08\x02\0\0\0".to_vec();
+        broken.extend_from_slice(&crc32fast_free_crc(&broken[12..29]));
+        broken.extend_from_slice(b"\0\0\0\x08IDATx\x9c\x03\0\0\0\0\x01\x48\x06\x89\xd2\0\0\0\0IEND\xaeB`\x82");
+        assert!(sendable(&broken).unwrap_err().contains("couldn't be read as a picture"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("z9.png"), &broken).unwrap();
+        let err = read(dir.path(), "z9.png").unwrap_err();
+        assert!(err.message.contains("z9.png couldn't be read as a picture"), "{err:?}");
+        let data = base64::engine::general_purpose::STANDARD.encode(&broken);
+        let mut history = vec![Msg { role: Speaker::User, blocks: vec![Block::Image { name: "scratch/z9.png".into(), media_type: "image/png".into(), data }] }];
+        assert_eq!(make_sendable(&mut history), 1);
+        assert!(matches!(&history[0].blocks[0], Block::Text { text } if text.contains("scratch/z9.png") && text.contains("isn't shown")), "{history:?}");
+    }
+
+    /// The CRC-32 of a PNG chunk's type and data, written here so the broken picture above is
+    /// broken only in its pixel data.
+    fn crc32fast_free_crc(bytes: &[u8]) -> [u8; 4] {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        (!crc).to_be_bytes()
     }
 }

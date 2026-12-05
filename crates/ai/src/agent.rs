@@ -2826,7 +2826,10 @@ pub(crate) mod tests {
     #[test]
     fn a_builder_that_can_see_is_sent_the_pictures_it_reads() {
         let dir = tempfile::tempdir().unwrap();
-        let png = b"\x89PNG\r\n\x1a\nrest of the picture";
+        // A real picture: one that doesn't decode is never sent.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let png = png.as_slice();
         std::fs::create_dir_all(dir.path().join("reference")).unwrap();
         std::fs::write(dir.path().join("reference/picture-1.png"), png).unwrap();
         std::fs::write(dir.path().join("reference/fake.png"), b"plain text").unwrap();

@@ -1387,6 +1387,9 @@ The first version then sent pictures in whatever format the file was; a LiteLLM 
 PNG and refused the WebP with 400, and as the picture stayed in the kept conversation, every retry
 would have failed too. Send the formats every API takes (PNG, JPEG) and convert the rest, and make
 anything kept in a conversation sendable when it's loaded, not only when it's added.
+A PNG was still sent unread when it was small: the System 6 builder's own zoom script wrote one
+whose data held no pixels, the same server refused it ("invalid PNG image"), and the run stopped.
+A file's format is its name, not proof it decodes: decode every picture before it's sent.
 It happened again the other way: `vision` unset meant "can't see" for every API backend, Claude
 included, so an Opus builder got the play check's pictures only as paths, and a build that looked
 nothing like SCZ was called ready. A setting that's unset uses what the model is known to do
