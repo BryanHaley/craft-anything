@@ -248,6 +248,27 @@ fn tool_named(program: &str) -> Option<&'static str> {
     crate::tools::all().into_iter().map(|s| s.id).find(|id| *id == name)
 }
 
+/// A note for a failed run whose relative paths name files that aren't in the folder it ran in
+/// but are in the project folder: the System 6 builder ran `python -I scratch/x.py bin/probe/…`
+/// from rebuild/ (and was told it ran in app/), and Python couldn't find the script.
+fn paths_from_elsewhere(cwd: &std::path::Path, root: &std::path::Path, ran_in: &str, program: &str, args: &[String]) -> Option<String> {
+    let misplaced: Vec<&str> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .filter(|a| a.contains(['/', '\\']) && !std::path::Path::new(a).is_absolute() && !a.starts_with('-'))
+        .filter(|a| !cwd.join(a).exists() && root.join(a).exists())
+        .take(5)
+        .collect();
+    let first = misplaced.first()?;
+    let up = if ran_in == "the project folder" { String::new() } else { "../".repeat(ran_in.trim_end_matches('/').split('/').count()) };
+    Some(format!(
+        "It ran in {ran_in}, but {} {} in the project folder, not there: give {} from {ran_in} (like {up}{}), or use build_command_run with `cd` to the project folder first.",
+        misplaced.join(", "),
+        if misplaced.len() == 1 { "is" } else { "are" },
+        if misplaced.len() == 1 { "its path" } else { "their paths" },
+        first.replace('\\', "/"),
+    ))
+}
+
 fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ProgramParams = parse_params(params)?;
     if let Some(id) = tool_named(&p.program) {
@@ -256,10 +277,10 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let ws = workspace(ctx)?;
     let program = program_path(ctx, &ws, &p.program)?;
-    let cwd = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
-        ("app" | "rebuild", _) => ws.app_dir(),
-        ("scratch", _) => ws.scratch_dir(),
-        ("bin", Some(bin)) => bin,
+    let (cwd, ran_in) = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
+        ("app" | "rebuild", _) => (ws.app_dir(), ws.app_place()),
+        ("scratch", _) => (ws.scratch_dir(), "scratch/"),
+        ("bin", Some(bin)) => (bin, "bin/"),
         (other, None) => return Err(ToolError::invalid(format!("cwd is \"app\" or \"scratch\", not {other:?}"))),
         (other, Some(_)) => return Err(ToolError::invalid(format!("cwd is \"rebuild\", \"bin\" or \"scratch\", not {other:?}"))),
     };
@@ -344,7 +365,7 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let text = as_text(&stdout);
     let mut v = json!({
         "program": shown,
-        "ran_in": if p.cwd.as_deref() == Some("scratch") { "scratch/" } else { "app/" },
+        "ran_in": ran_in,
         "exit_code": out.code,
         "succeeded": out.success,
         "stdout": text.clone().unwrap_or_default(),
@@ -352,6 +373,11 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "stderr": String::from_utf8_lossy(&tail(&out.stderr)),
         "files": files,
     });
+    if !out.success
+        && let Some(note) = paths_from_elsewhere(&cwd, &ws.root, ran_in, &p.program, &p.args)
+    {
+        v["note"] = json!(note);
+    }
     if text.is_none() || p.hex {
         v["stdout_hex"] = json!(hex::encode(stdout.get(..4096).unwrap_or(&stdout)));
     }
@@ -1576,6 +1602,34 @@ mod tests {
         let ws = Workspace::create_os(dir.path(), "os", "Rebuild this OS", None).unwrap();
         s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         (dir, ws, Engine::new(s))
+    }
+
+    /// The System 6 builder ran `python -I scratch/x.py bin/probe/…` with build_program_run; it ran
+    /// in rebuild/, was told it ran in app/ (a folder the project doesn't have), and the script
+    /// wasn't found, 54 times over the build. A run says the folder it really ran in, and a failed
+    /// one whose paths are in the project folder instead says so and how to give them.
+    #[test]
+    fn a_program_says_where_it_ran_and_which_paths_are_from_the_project_folder() {
+        let (dir, _ws, e) = os_project(true);
+        e.session().settings.auto_mode = true;
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch").join("x.txt"), "notes\n").unwrap();
+        let (program, args): (&str, Vec<&str>) = if cfg!(windows) { ("cmd", vec!["/C", "type", "scratch\\x.txt"]) } else { ("cat", vec!["scratch/x.txt"]) };
+        let ran = call(&e, "build_program_run", json!({"program": program, "args": args})).unwrap();
+        assert_eq!((ran["ran_in"].as_str(), ran["succeeded"].as_bool()), (Some("rebuild/"), Some(false)), "{ran}");
+        let note = ran["note"].as_str().unwrap_or_default();
+        assert!(note.contains("It ran in rebuild/") && note.contains("../scratch/x.txt"), "{ran}");
+        let bin = call(&e, "build_program_run", json!({"program": program, "args": args, "cwd": "bin"})).unwrap();
+        assert_eq!(bin["ran_in"], "bin/", "{bin}");
+        let scratch_args: Vec<&str> = if cfg!(windows) { vec!["/C", "type", "x.txt"] } else { vec!["x.txt"] };
+        let found = call(&e, "build_program_run", json!({"program": program, "args": scratch_args, "cwd": "scratch"})).unwrap();
+        assert_eq!((found["ran_in"].as_str(), found["succeeded"].as_bool(), found.get("note")), (Some("scratch/"), Some(true), None), "{found}");
+        // Only paths: a flag or a word is left alone, and a path that's nowhere gets no note.
+        let root = dir.path();
+        let rebuild = root.join("rebuild");
+        assert_eq!(paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-I".into(), "scratch/gone.py".into()]), None);
+        let two = paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["scratch/x.txt".into(), "source/rom.txt".into()]).unwrap();
+        assert!(two.contains("scratch/x.txt, source/rom.txt are in the project folder"), "{two}");
     }
 
     #[test]

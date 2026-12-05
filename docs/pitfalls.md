@@ -1433,6 +1433,12 @@ builder was told 286 times it had written nothing while it was committing workin
 about what the builder did reads every tool that does it, in the folder that kind of project uses
 (`builder_code_dir`), and its test uses that project's layout, not only app/'s.
 
+**A result that named a folder the project doesn't have.** `build_program_run` said `ran_in: app/`
+for every run outside scratch/, while an OS project's runs happen in `rebuild/`; the System 6
+builder gave paths from the project folder (`python -I scratch/x.py bin/probe/…`) and the script
+wasn't found, 54 times. A result names the folder that was used, from the same value that chose
+it, and a failure whose paths would have been found from the project folder says so.
+
 **A promise made for one agent, shown for all.** The prompt box said every note is read "at its
 next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
 runs for hours, left the note waiting while it took step after step. When the UI promises timing,
