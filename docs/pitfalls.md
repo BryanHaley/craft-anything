@@ -423,6 +423,9 @@ with the word `start`, and the System 6 builder's three searches for its own hea
 refused. Read a command as its shell does: split it outside quotes, keep a quoted text in its
 word, and read a script handed to `powershell -Command`, `cmd /c` or `sh -c` again the same way.
 Test each refusal with its words inside a quoted argument.
+It came back from the system-change list, which still matched anywhere in the line: the System 6
+builder's `git commit -m "… calls _ShutDown …"` was refused four times as shutting the computer
+down, and it reworded its own history to get past. Every keyword check reads the words that run.
 
 **"Inside a folder" by text prefix.** The check that a process belongs to a build compared paths
 with `starts_with`, so `C:/Apps/SCZ Backup/SCZ.exe` was inside `C:/Apps/SCZ`. Compare at a folder

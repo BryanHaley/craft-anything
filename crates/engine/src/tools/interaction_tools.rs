@@ -644,7 +644,7 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
     if publishes(&c) {
         kinds.push(ActionKind::Publish);
     }
-    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) || stops_by_name(&c) {
+    if changes_system(&c) || names_records(&c, ws) || stops_by_name(&c) {
         kinds.push(ActionKind::System);
     }
     // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
@@ -1066,6 +1066,50 @@ const SYSTEM_COMMANDS: &[&str] = &[
     "set-mppreference",
     "disable-netadapter",
 ];
+/// Whether a (lower-cased) command line runs one of [`SYSTEM_COMMANDS`]. A keyword counts outside
+/// quotes, or inside a quoted script a shell is handed to run (`bash -c "…"`, `cmd /c "…"`,
+/// `powershell -Command "…"`); quoted words given to a program are its data. The System 6 builder's
+/// `git commit -m "… calls _ShutDown …"` was refused four times as shutting the computer down, and it
+/// reworded its own history to get past. Keywords that name their own quote (`-path 'hk`) are read
+/// in the whole line.
+fn changes_system(c: &str) -> bool {
+    let run = run_text(c, 0);
+    SYSTEM_COMMANDS.iter().any(|k| if k.contains(['\'', '"']) { c.contains(k) } else { run.contains(k) })
+}
+
+/// The text of a command line that runs as commands: everything outside quotes, with a quoted
+/// script given to a shell (after `-c`, `-lc`, `-ic`, `-command`, `/c`, `/k`) read the same way.
+fn run_text(c: &str, depth: usize) -> String {
+    if depth > 8 {
+        return c.to_string();
+    }
+    let mut out = String::new();
+    let mut quoted = String::new();
+    let mut quote: Option<char> = None;
+    for ch in c.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                let flag = out.split_whitespace().last().unwrap_or_default();
+                // Where a command starts, a quoted word is the program (`"C:/…/shutdown.exe" /s`,
+                // PowerShell's `& 'shutdown' /s`).
+                let program = out.trim_end().is_empty() || flag == "&" || out.trim_end().ends_with(['&', '|', ';', '(', '\n']);
+                if matches!(flag, "-c" | "-lc" | "-ic" | "-command" | "/c" | "/k") || program {
+                    out.push_str(&run_text(&quoted, depth + 1));
+                }
+                out.push(' ');
+                quoted.clear();
+            }
+            Some(_) => quoted.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    // An unclosed quote: read the rest as written, as refusing too much is the safe side.
+    out.push_str(&quoted);
+    out
+}
+
 /// Programs that delete, by name as typed (lower-cased, without folder or extension).
 const DELETES: &[&str] = &["rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "unlink"];
 
@@ -1947,6 +1991,37 @@ mod tests {
         assert_eq!(ask()["answered"], false);
         let back = call("project_questions_set", json!({"project": w.root, "mode": "default"}));
         assert_eq!((back["questions"].as_str(), back["chosen"].is_null(), back["app_default"].as_str()), (Some("ask"), true, Some("ask")));
+    }
+
+    /// The System 6 builder's commits of its Shut Down item were refused four times as shutting the
+    /// computer down: the word was in the quoted message. A system command counts where it runs
+    /// (outside quotes, a quoted program, a script a shell is handed), not in a program's data.
+    #[test]
+    fn a_system_command_counts_where_it_runs_not_in_a_quoted_message() {
+        let system = |cmd: &str| kinds_of(None, "Bash", &json!({"command": cmd})).contains(&ActionKind::System);
+        for cmd in [
+            "cd /d D:\\p\\rebuild && git add -A && git commit -q -m \"Shut Down and Restart: flush the volumes then call _ShutDown, so the System draws Apple's own box\" && git log --oneline -3",
+            "git commit -m \"finder: menu item 7 flushes the volumes and calls ShutDown\"",
+            "python -I scratch/find.py 'shutdown' 'reg add'",
+            "findstr /n /c:\"ShutDown\" src\\finder\\toolbox.c",
+        ] {
+            assert!(!system(cmd), "{cmd}");
+        }
+        for cmd in [
+            "shutdown /s /t 0",
+            "echo done & shutdown /r",
+            "cmd /c \"shutdown /s\"",
+            "bash -lc 'sudo reboot'",
+            "powershell -NoProfile -Command \"Stop-Computer -Force\"",
+            "wsl bash -c \"sh -c 'shutdown now'\"",
+            "\"C:/Windows/System32/shutdown.exe\" /s",
+            "& 'shutdown' /r",
+            "cd x && \"shutdown\" /s",
+            "Remove-Item -Path 'HKCU:\\Software\\x'",
+            "git commit -m \"unclosed shutdown /s",
+        ] {
+            assert!(system(cmd), "{cmd}");
+        }
     }
 
     #[test]
