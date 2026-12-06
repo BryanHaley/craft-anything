@@ -293,8 +293,8 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
             return Err(ToolError::invalid(format!("{name:?} isn't a function of the original")));
         };
         let rf = score.functions.iter().find(|f| f.original.entry == of.entry).and_then(|r| r.rebuild.as_ref()).and_then(|r| rprog.functions.get(&r.entry));
-        let a = insn_match::tokens(&oimg, &oprog, of);
-        let b = rf.map(|rf| insn_match::tokens(&rimg, &rprog, rf)).unwrap_or_default();
+        let a = insn_match::tokens(&oimg, &oprog, of, &score.callees.original);
+        let b = rf.map(|rf| insn_match::tokens(&rimg, &rprog, rf, &score.callees.rebuild)).unwrap_or_default();
         let lines: Vec<Value> = (0..a.len().max(b.len()))
             .take(SIDE_BY_SIDE_LINES)
             .map(|i| {
@@ -331,7 +331,7 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     let mut lims = vec![
         Limitation::new(
             "calls_masked",
-            "Calls and jumps out of a function are masked like any address, so a call to the wrong function isn't seen as a difference yet; neither is data the code reads.",
+            "A call or jump to a function paired on both sides is compared by which function it reaches, so a call to the wrong one differs; a call to a function unpaired on either side, an indirect call (through a register or memory) and the data the code reads are masked like any address, so a wrong one isn't seen.",
         ),
         Limitation::new(
             "found_functions_only",

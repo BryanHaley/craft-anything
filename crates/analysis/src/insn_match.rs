@@ -6,7 +6,9 @@
 //! and operands, with addresses masked: memory at a fixed address, immediates that are references,
 //! and calls or jumps that leave the function. A branch inside the function keeps the index of
 //! the instruction it reaches, so one instruction of a different length earlier doesn't make
-//! every later branch differ. A function's matched count is the longest common subsequence of
+//! every later branch differ. A call (or a jump, or a reference) to a function paired on both
+//! sides names the pair instead (`call fn#7`, the same id on both sides), so a call to the wrong
+//! function is a difference; one to a function unpaired on either side is `far`. A function's matched count is the longest common subsequence of
 //! the two token lists; its share is that over the longer list, so extra instructions in the
 //! rebuild count against it as much as missing ones. The program's share is weighted by
 //! instruction count over the original's functions in scope, a missing function counting 0.
@@ -94,6 +96,31 @@ pub struct Score {
     pub unresolved: Vec<String>,
     /// The two programs are for different processors, so nothing could match.
     pub different_processors: bool,
+    /// The paired functions a call can name, for `tokens`.
+    #[serde(skip)]
+    pub callees: Callees,
+}
+
+/// Functions paired on both sides, each pair with one id, so a call names its callee by the
+/// pair's id: the same on both sides when the callees are each other's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Callees {
+    /// The original's function entries, by pair id.
+    pub original: HashMap<u64, usize>,
+    /// The rebuild's function entries, by pair id.
+    pub rebuild: HashMap<u64, usize>,
+}
+
+impl Callees {
+    /// Pair two functions, unless either is paired already (the first pairing wins).
+    pub fn add(&mut self, original: u64, rebuild: u64) {
+        if self.original.contains_key(&original) || self.rebuild.contains_key(&rebuild) {
+            return;
+        }
+        let id = self.original.len();
+        self.original.insert(original, id);
+        self.rebuild.insert(rebuild, id);
+    }
 }
 
 /// Find a function by address (`0x…`, `FUN_…`, `sub_…`, bare hex) or name.
@@ -135,13 +162,15 @@ fn mask_text(s: &str) -> String {
 }
 
 /// One instruction as compared: mnemonic and operands, addresses masked.
-fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>) -> String {
+fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>) -> String {
     let target = flow_target(&insn.flow);
     let place = |a: u64| -> String {
         if f.contains(a)
             && let Some(i) = index_of.get(&a)
         {
             format!("@{i}")
+        } else if let Some(id) = callees.get(&a) {
+            format!("fn#{id}")
         } else {
             "far".into()
         }
@@ -179,14 +208,15 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>) -> String {
     format!("{} {}", insn.mnemonic.to_ascii_lowercase(), ops.join(","))
 }
 
-/// A function's instructions as tokens, in address order.
-pub fn tokens(img: &Image, prog: &Program, f: &Function) -> Vec<String> {
+/// A function's instructions as tokens, in address order. `callees` is this side's map of
+/// `Callees` (`score.callees.original` or `.rebuild`); an empty map leaves every call `far`.
+pub fn tokens(img: &Image, prog: &Program, f: &Function, callees: &HashMap<u64, usize>) -> Vec<String> {
     let mut insns = prog.instructions(img, f, true);
     insns.sort_by_key(|i| i.addr);
     insns.dedup_by_key(|i| i.addr);
     insns.truncate(MAX_INSNS);
     let index_of: HashMap<u64, usize> = insns.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
-    insns.iter().map(|i| token(i, f, &index_of)).collect()
+    insns.iter().map(|i| token(i, f, &index_of, callees)).collect()
 }
 
 /// The longest common subsequence's length, and whether it's exact (false: too many edits, and
@@ -245,10 +275,10 @@ fn side(f: &Function, insns: usize) -> Side {
     Side { entry: f.entry, name: f.name.clone(), insns }
 }
 
-/// Score one pair.
-pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy) -> FunctionScore {
-    let a = tokens(original.0, original.1, original.2);
-    let b = tokens(rebuild.0, rebuild.1, rebuild.2);
+/// Score one pair, calls named by `callees`.
+pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy, callees: &Callees) -> FunctionScore {
+    let a = tokens(original.0, original.1, original.2, &callees.original);
+    let b = tokens(rebuild.0, rebuild.1, rebuild.2, &callees.rebuild);
     let (matched, exact) = common_length(&a, &b);
     let out_of = a.len().max(b.len());
     FunctionScore {
@@ -269,17 +299,18 @@ fn percent(matched: u64, out_of: u64) -> f64 {
 
 /// Compare a rebuild with the original. With `wanted` pairs, the scope is the original's
 /// functions they name; without, it's every function of the original that isn't an import
-/// thunk, paired by exact name, then by `function_match`.
+/// thunk, paired by exact name, then by `function_match`. Calls are named by the same pairing
+/// (the wanted pairs first, then names, then the matcher's), whatever the scope.
 pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program), wanted: &[Wanted], ctl: &dyn Control) -> Result<Score, DisasmError> {
     let mut out = Score { different_processors: original.1.mode != rebuild.1.mode, ..Score::default() };
     let mut pairs: Vec<(u64, Option<(u64, PairedBy)>)> = Vec::new();
+    let m = function_match::match_programs(original, rebuild, ctl)?;
+    let by_left: BTreeMap<u64, (u64, PairedBy)> = m
+        .pairs
+        .iter()
+        .map(|p| (p.left.entry, (p.right.entry, if p.method == function_match::MatchMethod::ExactName { PairedBy::ExactName } else { PairedBy::Matcher })))
+        .collect();
     if wanted.is_empty() {
-        let m = function_match::match_programs(original, rebuild, ctl)?;
-        let by_left: BTreeMap<u64, (u64, PairedBy)> = m
-            .pairs
-            .iter()
-            .map(|p| (p.left.entry, (p.right.entry, if p.method == function_match::MatchMethod::ExactName { PairedBy::ExactName } else { PairedBy::Matcher })))
-            .collect();
         for f in original.1.functions.values().filter(|f| f.thunk_of.is_none()) {
             pairs.push((f.entry, by_left.get(&f.entry).copied()));
         }
@@ -302,6 +333,20 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
             }
         }
     }
+    // Given pairs first, so a map.json pairing wins over the matcher's; exact names before the
+    // matcher's guesses.
+    for (o, r) in &pairs {
+        if let Some((r, PairedBy::Given)) = r {
+            out.callees.add(*o, *r);
+        }
+    }
+    for by in [PairedBy::ExactName, PairedBy::Matcher] {
+        for (o, (r, b)) in &by_left {
+            if *b == by {
+                out.callees.add(*o, *r);
+            }
+        }
+    }
     let total = pairs.len().max(1) as f32;
     for (i, (o, r)) in pairs.into_iter().enumerate() {
         if ctl.cancelled() {
@@ -312,9 +357,9 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
         }
         let Some(of) = original.1.functions.get(&o) else { continue };
         let row = match r.and_then(|(r, by)| rebuild.1.functions.get(&r).map(|rf| (rf, by))) {
-            Some((rf, by)) if !out.different_processors => score_pair((original.0, original.1, of), (rebuild.0, rebuild.1, rf), by),
+            Some((rf, by)) if !out.different_processors => score_pair((original.0, original.1, of), (rebuild.0, rebuild.1, rf), by, &out.callees),
             paired => {
-                let n = tokens(original.0, original.1, of).len();
+                let n = tokens(original.0, original.1, of, &out.callees.original).len();
                 FunctionScore {
                     original: side(of, n),
                     rebuild: paired.map(|(rf, _)| side(rf, 0)),
@@ -373,17 +418,9 @@ mod tests {
 
     #[test]
     fn identical_code_at_other_addresses_matches_fully() {
-        // The same call to its neighbour, with the functions moved: the call's offset differs.
-        let call = |pad: usize| -> Vec<(&'static str, Vec<u8>)> {
-            let mut c = vec![0x55, 0x48, 0x89, 0xe5, 0xe8];
-            c.extend_from_slice(&(16i32 + pad as i32 - 9).to_le_bytes());
-            c.extend_from_slice(&[0x5d, 0xc3]);
-            let mut callee = vec![0x90; pad];
-            callee.extend_from_slice(&add_one_two());
-            vec![("caller", c), ("callee", callee)]
-        };
-        let (oi, op) = analyze(&call(0));
-        let (ri, rp) = analyze(&call(32));
+        // The same call to the same callee, with the callees moved: the call's offset differs.
+        let (oi, op) = analyze(&caller_and_two(1, 0, false));
+        let (ri, rp) = analyze(&caller_and_two(1, 32, false));
         let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "caller".into(), rebuild: "caller".into() }], &NoControl).expect("score");
         assert_eq!(score.functions.len(), 1);
         let f = &score.functions[0];
@@ -391,6 +428,84 @@ mod tests {
         assert_eq!(score.percent, 100.0);
         assert_eq!(score.exact, 1);
         assert!(f.first_difference.is_none());
+    }
+
+    // A caller that calls (or, with `tail`, jumps to) `one` (target 1) or `two` (target 2), two
+    // callees with different bodies, and `pad` bytes of unnamed filler before them to move them.
+    fn caller_and_two(target: usize, pad: usize, tail: bool) -> Vec<(&'static str, Vec<u8>)> {
+        let body = |third: u8| {
+            let mut f = add_one_two();
+            f[11] = third;
+            f
+        };
+        let mut funcs: Vec<(&'static str, Vec<u8>)> = vec![("caller", vec![0; 11])];
+        if pad > 0 {
+            funcs.push(("", vec![0xcc; pad]));
+        }
+        funcs.push(("one", body(1)));
+        funcs.push(("two", body(2)));
+        let offsets = tk::program_facts::layout(funcs.iter().map(|f| f.1.len()));
+        let to = offsets[funcs.len() - 3 + target] as i32;
+        let mut c = vec![0x55, 0x48, 0x89, 0xe5, if tail { 0xe9 } else { 0xe8 }];
+        c.extend_from_slice(&(to - 9).to_le_bytes());
+        c.extend_from_slice(&[0x5d, 0xc3]);
+        funcs[0].1 = c;
+        funcs
+    }
+
+    fn caller_score(original: &[(&str, Vec<u8>)], rebuild: &[(&str, Vec<u8>)]) -> FunctionScore {
+        let (oi, op) = analyze(original);
+        let (ri, rp) = analyze(rebuild);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "caller".into(), rebuild: "caller".into() }], &NoControl).expect("score");
+        score.functions.into_iter().find(|f| f.original.name == "caller").expect("caller")
+    }
+
+    #[test]
+    fn a_call_to_another_paired_function_is_a_difference() {
+        let f = caller_score(&caller_and_two(1, 0, false), &caller_and_two(2, 0, false));
+        assert_eq!(f.matched + 1, f.out_of, "{f:?}");
+        let d = f.first_difference.as_ref().expect("difference");
+        assert_eq!(d.index, 2);
+        assert!(d.original.iter().chain(&d.rebuild).all(|t| !t.contains("far")), "{d:?}");
+    }
+
+    #[test]
+    fn a_tail_jump_to_a_paired_function_counts_like_a_call() {
+        let same = caller_score(&caller_and_two(2, 0, true), &caller_and_two(2, 8, true));
+        assert_eq!(same.matched, same.out_of, "{:?}", same.first_difference);
+        let other = caller_score(&caller_and_two(2, 0, true), &caller_and_two(1, 0, true));
+        assert!(other.matched < other.out_of, "{other:?}");
+    }
+
+    #[test]
+    fn a_call_to_an_unpaired_function_is_far_on_both_sides() {
+        // The callee is renamed and its body changed, so nothing pairs it: the call stays `far`.
+        let original = caller_and_two(1, 0, false);
+        let mut rebuild = caller_and_two(1, 0, false);
+        rebuild[1] = ("renamed", vec![0x31, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x90, 0xc3]);
+        let (oi, op) = analyze(&original);
+        let (ri, rp) = analyze(&rebuild);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "caller".into(), rebuild: "caller".into() }], &NoControl).expect("score");
+        let renamed = rp.function_by_name("renamed").expect("renamed").entry;
+        assert!(!score.callees.rebuild.contains_key(&renamed), "the matcher paired it: {:?}", score.callees);
+        let caller = rp.function_by_name("caller").expect("caller");
+        assert!(tokens(&ri, &rp, caller, &score.callees.rebuild).iter().any(|t| t == "call far"));
+        // `one` has no partner either, so the original's call is `far` too, and they match.
+        let ocaller = op.function_by_name("caller").expect("caller");
+        assert!(tokens(&oi, &op, ocaller, &score.callees.original).iter().any(|t| t == "call far"));
+        let f = score.functions.iter().find(|f| f.original.name == "caller").expect("caller");
+        assert_eq!(f.matched, f.out_of, "{:?}", f.first_difference);
+    }
+
+    #[test]
+    fn a_given_pair_names_the_callee_over_the_names() {
+        // map.json says the rebuild's `two` is the original's `one`: a call to `two` matches.
+        let (oi, op) = analyze(&caller_and_two(1, 0, false));
+        let (ri, rp) = analyze(&caller_and_two(2, 0, false));
+        let wanted = [Wanted { original: "caller".into(), rebuild: "caller".into() }, Wanted { original: "one".into(), rebuild: "two".into() }];
+        let score = score_programs((&oi, &op), (&ri, &rp), &wanted, &NoControl).expect("score");
+        let f = score.functions.iter().find(|f| f.original.name == "caller").expect("caller");
+        assert_eq!(f.matched, f.out_of, "{:?}", f.first_difference);
     }
 
     #[test]
