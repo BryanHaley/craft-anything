@@ -357,7 +357,12 @@ fn build_hypothesis_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     // handling shifts the bytes", then confirmed the same cause as a new entry, leaving the first
     // marked ruled out).
     let mut close: Vec<(u32, String, HypothesisAction)> = Vec::new();
-    let id = match p.id {
+    // A new idea with a number of its own: the record numbers entries. The System 6 builder opened
+    // "step 10's extra pixels are rows the window can't show" as H194, the record's H194 was
+    // another idea, it was told to reopen that, and its finding was never written down.
+    let fresh = p.action == HypothesisAction::Open && p.hypothesis.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let asked_for = p.id.filter(|_| fresh);
+    let id = match p.id.filter(|_| !fresh) {
         Some(id) => {
             if !record.items.iter().any(|h| h.id == id) {
                 // After a compaction the builder's own notes may number ideas the record never had
@@ -434,6 +439,9 @@ fn build_hypothesis_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             ),
             _ => format!(" H{id} looks close to H{other} (\"{other_text}\", {}). If they're the same idea, keep one entry.", word(*status)),
         });
+    }
+    if let Some(asked) = asked_for.filter(|asked| *asked != id) {
+        note.push_str(&format!(" A new idea gets the record's next number: this one is H{id}, not H{asked} (the record numbers its entries)."));
     }
     let close: Vec<String> = close.iter().map(|(other, _, _)| format!("H{other}")).collect();
     Ok(ToolOutput::Value(json!({"noted": format!("H{id}"), "record": text, "note": note, "close_to": close})))
@@ -611,6 +619,30 @@ mod tests {
         let other =
             call(&e, "build_hypothesis_note", json!({"action": "open", "hypothesis": "the UART transmit interrupt is never enabled in uartinit"})).unwrap();
         assert_eq!(other["close_to"], json!([]), "{other}");
+    }
+
+    /// The System 6 builder opened a new idea as H194, the record's H194 was another, and it was
+    /// told to reopen that one; it moved on and the idea was never written down. A new idea with
+    /// its own text is added with the record's next number, which the result says.
+    #[test]
+    fn a_new_idea_given_a_number_of_its_own_is_added_under_the_records_next() {
+        let (_ws, e) = building();
+        call(&e, "build_hypothesis_note", json!({"action": "open", "hypothesis": "our startup code can live inside Easy Access"})).unwrap();
+        let taken =
+            call(&e, "build_hypothesis_note", json!({"action": "open", "id": 1, "hypothesis": "step 10's extra pixels are rows drawn below the window"}))
+                .unwrap();
+        assert_eq!(taken["noted"], "H2", "{taken}");
+        assert!(taken["note"].as_str().unwrap().contains("this one is H2, not H1"), "{taken}");
+        let text = taken["record"].as_str().unwrap();
+        assert!(text.contains("H1 [open] our startup code") && text.contains("H2 [open] step 10's extra pixels"), "{text}");
+        // A number the record hasn't reached yet is the record's to give too.
+        let ahead = call(&e, "build_hypothesis_note", json!({"action": "open", "id": 9, "hypothesis": "the scroll bar clips the third row"})).unwrap();
+        assert_eq!(ahead["noted"], "H3", "{ahead}");
+        // Its own number, when the record would give it that anyway: no note about numbers.
+        let same = call(&e, "build_hypothesis_note", json!({"action": "open", "id": 4, "hypothesis": "the grid pitch is 64 points"})).unwrap();
+        assert!(!same["note"].as_str().unwrap().contains("next number"), "{same}");
+        // `open` with only a number still means an entry already there.
+        assert!(call(&e, "build_hypothesis_note", json!({"action": "open", "id": 1})).is_err());
     }
 
     /// The xv6 builder went back to a cause it had ruled out 11 minutes before. The record keeps

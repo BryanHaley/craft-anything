@@ -1448,6 +1448,12 @@ exist; the System 6 builder's edit of build.sh came out without `$OBJDIR` and `$
 goes through a library's template syntax, escape what isn't meant for it (`groups_only`), and test
 with the text it will meet (a shell script's variables).
 
+**A refusal that pointed at the wrong entry.** `build_hypothesis_note` refused an `open` whose
+number was taken ("H194 is already there; reopen it instead"), but the System 6 builder was opening
+a new idea and had guessed the next number; it moved on, and its finding was never written down.
+Numbers the record hands out are the record's: a new idea with its own text gets the next one,
+and the result says which. When a refusal names a way forward, check it fits what was asked.
+
 **A promise made for one agent, shown for all.** The prompt box said every note is read "at its
 next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
 runs for hours, left the note waiting while it took step after step. When the UI promises timing,
