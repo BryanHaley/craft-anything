@@ -92,7 +92,7 @@ fn the_ends_stay_word_for_word_and_the_middle_becomes_notes_with_its_paths() {
     let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
     let out = compact(&history, cfg, limit, &mut |a| model.ask(a), &mut |p| progress.push((p.pass, p.index, p.count))).unwrap();
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4, "{} of {limit}", out.after);
+    assert!(out.after <= limit / TARGET_DIVISOR, "{} of {limit}", out.after);
     assert_eq!(out.passes, 1);
     // The first request and answer, and the last answer and request, word for word.
     assert_eq!(out.history[0].text(), "Build a notes app in Rust");
@@ -190,7 +190,7 @@ fn a_request_in_the_middle_is_kept_word_for_word_when_it_is_among_the_last() {
 }
 
 #[test]
-fn notes_too_long_for_a_quarter_get_a_second_pass() {
+fn notes_too_long_for_a_third_get_a_second_pass() {
     let history = build(40);
     let limit = estimate_tokens(&history);
     let mut calls = 0;
@@ -201,49 +201,425 @@ fn notes_too_long_for_a_quarter_get_a_second_pass() {
     };
     let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut ask, &mut |_| {}).unwrap();
     assert_eq!(out.passes, 2);
-    assert!(out.after <= limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR);
     assert_shape(&out.history);
+}
+
+/// The System 6 builder's numbers: a 120,000-token limit, about 30,000 characters kept beside the
+/// notes (the facts, hypotheses and checklist) and 53,000 characters of notes, which its model
+/// can't shorten. Within a quarter of the limit they never fit and every compaction merged them,
+/// 4-13 minutes each; within a third, a new part's notes are added with no merge.
+#[test]
+fn a_local_models_long_notes_fit_beside_what_is_kept_with_no_merge() {
+    let cfg = Compaction { chunk_tokens: 64_000, keep: 2, effort: None };
+    let recall = format!("Your facts: {}", "f".repeat(30_000));
+    let earlier = format!("NOTES {}", "n".repeat(53_000));
+    let first = compact_with(&build(40), cfg, 1_000_000, Some(&recall), &mut |_| Ok(earlier.clone()), &mut |_| {}).unwrap();
+    let mut longer = grown(&first, 100);
+    // The last answer read 15 files of 2,000 characters each (under the cut): kept word for word.
+    let ids: Vec<String> = (0..15).map(|i| format!("t{i}")).collect();
+    longer.push(Msg {
+        role: Speaker::Assistant,
+        blocks: ids
+            .iter()
+            .map(|id| Block::ToolUse { id: id.clone(), name: "build_file_read".into(), input: json!({"path": format!("src/{id}.rs")}) })
+            .collect(),
+    });
+    longer.push(Msg {
+        role: Speaker::User,
+        blocks: ids.iter().map(|id| Block::ToolResult { tool_use_id: id.clone(), content: "r".repeat(2_000), is_error: false }).collect(),
+    });
+    let mut merges = 0;
+    let out = compact_with(
+        &longer,
+        cfg,
+        120_000,
+        Some(&recall),
+        &mut |a| {
+            merges += usize::from(a.prompt.contains("too long"));
+            Ok(format!("NEW {}", "m".repeat(5_000)))
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((merges, out.passes), (0, 1));
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("NOTES") && all.contains("NEW"));
 }
 
 #[test]
 fn notes_still_too_long_after_two_passes_are_refused() {
     let history = build(40);
     let limit = estimate_tokens(&history);
-    let err =
-        compact(&history, Compaction { chunk_tokens: 4_000, keep: 1, effort: None }, limit, &mut |_| Ok("word ".repeat(20_000)), &mut |_| {}).unwrap_err();
+    let mut shortenings = 0;
+    let err = compact(
+        &history,
+        Compaction { chunk_tokens: 4_000, keep: 1, effort: None },
+        limit,
+        &mut |a| {
+            shortenings += usize::from(a.prompt.contains("too long"));
+            Ok("word ".repeat(20_000))
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert!(matches!(err, CompactError::StillTooLarge { .. }), "{err:?}");
+    // The System 6 builder's two shortenings each came back 17,000 tokens, no shorter: one that
+    // didn't shorten isn't asked for again: one an attempt (as it is, with long texts cut, and
+    // keeping none), and keeping one message isn't tried twice.
+    assert_eq!(shortenings, 3);
 }
 
+/// The System 6 builder's new notes came to 4,479 tokens for a budget of 3,000, just too long to
+/// fit, and it merged (2.5 minutes, longer than before) and then started again with the results
+/// cut. When cutting the long results kept at the end makes them fit, that's done instead, in the
+/// same attempt, with no merge.
 #[test]
-fn compacting_again_reads_the_earlier_notes_instead_of_keeping_them_twice() {
-    let history = build(40);
-    let limit = estimate_tokens(&history);
+fn new_notes_over_their_budget_fit_by_cutting_the_kept_results_not_by_merging() {
     let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
-    let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
+    let mut longer = build(40);
+    longer.push(call("big", "scratch/mathblock.txt"));
+    longer.push(result("big", 60_000));
+    let overshoot = format!("NEW NOTES {}", "y".repeat(4 * (MAX_NEW_NOTES_TOKENS as usize) * 3));
+    let run = |limit: u64, asked: &mut Vec<String>| {
+        compact_with(
+            &longer,
+            cfg,
+            limit,
+            None,
+            &mut |a| {
+                asked.push(a.prompt.to_string());
+                Ok(if a.prompt.contains("too long") { "MERGED".into() } else { overshoot.clone() })
+            },
+            &mut |_| {},
+        )
+    };
+    // A limit where the notes fit only once the result is cut, and room was thought to be there.
+    let limit = (20_000..400_000)
+        .step_by(250)
+        .find(|&l| {
+            let mut asked = Vec::new();
+            room_for_new_notes(&longer, cfg, l, None) == Some(true)
+                && run(l, &mut asked).is_ok_and(|o| o.history.iter().any(|m| m.text().contains("NEW NOTES")))
+        })
+        .expect("such a limit");
+    let mut asked = Vec::new();
+    let out = run(limit, &mut asked).unwrap();
+    assert_eq!(out.passes, 1, "no merge");
+    assert!(asked.iter().all(|p| !p.contains("too long")), "no merge was asked for");
+    assert_eq!(asked.len(), out.chunks, "each part asked once");
+    let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" => Some(content.clone()),
+        _ => None,
+    });
+    assert!(kept.unwrap().contains("cut from 60000 characters"));
+}
+
+/// The notes a shortening request was given, as a model that can't shorten them answers.
+fn same_notes(prompt: &str) -> String {
+    prompt.split(NOTES_OPEN).nth(1).and_then(|s| s.split(NOTES_CLOSE).next()).unwrap_or_default().trim().to_string()
+}
+
+/// The System 6 builder's merges came back longer than the notes they merged, so notes that are
+/// only added to would one day not fit and stop the build. When a merge doesn't shorten them, the
+/// notes stay as they were and their oldest later sections move to the archive (the replaced
+/// messages) until the rest fits; the first set and the newest section stay.
+#[test]
+fn when_a_merge_cannot_shorten_the_notes_the_oldest_sections_move_out() {
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let history = build(40);
+    let filler = |n: usize| "x".repeat(n);
+    let roomy = estimate_tokens(&history) * 8;
+    let mut current = compact(&history, cfg, roomy, &mut |_| Ok(format!("BASE {}", filler(2_000))), &mut |_| {}).unwrap();
+    for n in 1..=2 {
+        let longer = grown(&current, 100 * n);
+        current = compact(&longer, cfg, roomy, &mut |_| Ok(format!("SECTION {n} {}", filler(4_000))), &mut |_| {}).unwrap();
+    }
+    let longer = grown(&current, 300);
+    let mut ask = |a: Ask<'_>| -> Result<String, ToolError> {
+        Ok(if a.prompt.contains("too long") { same_notes(a.prompt) } else { format!("NEWEST {}", filler(4_000)) })
+    };
+    // A limit that holds the first set and the newest section, and not every section.
+    let found = (2_000..200_000).step_by(250).find_map(|l| match compact(&longer, cfg, l, &mut ask, &mut |_| {}) {
+        Ok(out) if out.passes == 2 && out.replaced.iter().any(|m| m.text().contains("SECTION 1")) => Some((l, out)),
+        _ => None,
+    });
+    let (limit, out) = found.expect("a limit where the oldest section has to move");
+    // The next compaction that doesn't fit moves a section out at once: the System 6 builder paid
+    // 2.75 minutes a compaction for merges that came back longer.
+    let mut merges = 0;
+    let next = compact(
+        &grown(&out, 400),
+        cfg,
+        limit,
+        &mut |a| {
+            merges += usize::from(a.prompt.contains("too long"));
+            Ok(if a.prompt.contains("too long") { same_notes(a.prompt) } else { format!("NEWER {}", filler(4_000)) })
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((merges, next.passes), (0, 1), "no merge asked for again");
+    let all_next: String = next.history.iter().map(Msg::text).collect();
+    assert!(all_next.contains("BASE") && all_next.contains("NEWER") && !all_next.contains("NEWEST"), "{all_next:.400}");
+    assert!(next.replaced.iter().any(|m| m.text().contains("NEWEST")), "moved to the archive");
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("BASE") && all.contains("NEWEST") && !all.contains("SECTION 1"), "{all:.400}");
+    assert!(all.contains("older section(s) of these notes were moved out"), "{all:.400}");
+    let moved: String = out.replaced.iter().map(Msg::text).collect();
+    assert!(moved.contains("SECTION 1") && !moved.contains("BASE") && !moved.contains("NEWEST"), "{moved:.300}");
+    assert_shape(&out.history);
+    // Notes with no later sections can't be helped this way.
+    assert_eq!(without_oldest_sections("ONE SET", |_| true), None);
+    assert_eq!(without_oldest_sections(&format!("A\n\n{LATER_NOTES}\nB"), |_| true), None, "the newest section always stays");
+}
+
+/// The System 6 builder's compaction wrote its notes, then two shortened sets that came back no
+/// shorter, and only then cut the long results it kept and started again: 8 minutes. When the
+/// earlier notes and a new part's can't fit beside what's kept, the results are cut first, before
+/// the model is asked anything.
+#[test]
+fn long_results_are_cut_first_when_the_notes_cannot_fit_beside_them() {
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let history = build(40);
+    let earlier = format!("EARLIER {}", "detail ".repeat(4_000));
+    let first = compact(&history, cfg, estimate_tokens(&history) * 4, &mut |_| Ok(earlier.clone()), &mut |_| {}).unwrap();
+    let mut longer = grown(&first, 100);
+    longer.push(call("big", "scratch/fltdis10.txt"));
+    longer.push(result("big", 60_000));
+    let shortened = shorten_results(&longer, SHORT_RESULT_CHARS);
+    // A limit with room once the result is cut, and not before.
+    let limit = (20_000..400_000)
+        .step_by(500)
+        .find(|&l| room_for_new_notes(&longer, cfg, l, None) == Some(false) && room_for_new_notes(&shortened, cfg, l, None) == Some(true))
+        .expect("such a limit");
+    let mut asked = Vec::new();
+    let out = compact_with(
+        &longer,
+        cfg,
+        limit,
+        None,
+        &mut |a| {
+            asked.push(a.prompt.to_string());
+            Ok("NEW NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.passes, 1, "no shortening pass");
+    assert_eq!(asked.len(), out.chunks, "each part asked once: {}", asked.len());
+    let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" => Some(content.clone()),
+        _ => None,
+    });
+    assert!(kept.expect("the newest result stays").contains("cut from 60000 characters"));
+    assert_eq!(out.before, estimate_tokens(&longer));
+    let all: String = out.history.iter().map(Msg::text).collect();
+    assert!(all.contains("EARLIER") && all.contains("NEW NOTES"));
+    // With room, nothing is cut.
+    let roomy = compact_with(&longer, cfg, limit * 4, None, &mut |_| Ok("NEW NOTES".into()), &mut |_| {}).unwrap();
+    assert!(
+        roomy
+            .history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "big" && content.len() == 60_000))
+    );
+}
+
+/// `history` after `first` compacted it, grown by 40 more writes.
+fn grown(first: &Compacted, from: usize) -> Vec<Msg> {
     let mut longer = first.history.clone();
-    for i in 100..140 {
+    for i in from..from + 40 {
         longer.push(call(&format!("c{i}"), &format!("app/src/part{i}.rs")));
         longer.push(result(&format!("c{i}"), 2000));
     }
     longer.push(reply("Done again."));
     longer.push(prompt("Next step"));
+    longer
+}
+
+/// The System 6 builder's local model rewrote all its notes at every compaction, 22,000-25,000
+/// tokens each, 6-10 minutes, most of it notes it already had. The earlier notes now stay as they
+/// are, word for word; the model is shown them and writes notes on the new part only, which go
+/// after them, in one notes message.
+#[test]
+fn compacting_again_keeps_the_earlier_notes_and_adds_notes_on_the_new_part() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let first = compact(&history, cfg, limit, &mut |_| Ok("FIRST NOTES app/src/part3.rs".into()), &mut |_| {}).unwrap();
+    let longer = grown(&first, 100);
     let mut seen = Vec::new();
     let second = compact(
         &longer,
         cfg,
         estimate_tokens(&longer),
         &mut |a| {
-            seen.push(a.prompt.to_string());
+            seen.push(format!("{}\n---\n{}", a.system, a.prompt));
             Ok("SECOND NOTES".into())
         },
         &mut |_| {},
     )
     .unwrap();
-    assert!(seen[0].contains("FIRST NOTES app/src/part3.rs"), "the earlier notes are the starting notes");
+    assert!(seen.iter().all(|r| r.contains("FIRST NOTES app/src/part3.rs")), "the earlier notes are shown");
+    assert!(seen.iter().all(|r| r.contains("notes on the next part of the conversation only") && r.contains("don't repeat")), "{seen:?}");
+    assert!(seen.iter().all(|r| !r.contains("complete updated notes")), "no rewrite is asked for");
     let all: String = second.history.iter().map(Msg::text).collect();
-    assert!(!all.contains("FIRST NOTES") && all.contains("SECOND NOTES"), "{all}");
+    let (first_at, later_at, second_at) =
+        (all.find("FIRST NOTES app/src/part3.rs").unwrap(), all.find(LATER_NOTES).unwrap(), all.find("SECOND NOTES").unwrap());
+    assert!(first_at < later_at && later_at < second_at, "{all}");
     assert_eq!(all.matches(NOTES_OPEN).count(), 1);
+    assert_eq!(second.passes, 1);
     assert_shape(&second.history);
+    // A third time: both earlier sets stay, in order.
+    let third = compact(&grown(&second, 200), cfg, estimate_tokens(&grown(&second, 200)), &mut |_| Ok("THIRD NOTES".into()), &mut |_| {}).unwrap();
+    let all: String = third.history.iter().map(Msg::text).collect();
+    let order: Vec<usize> = ["FIRST NOTES", "SECOND NOTES", "THIRD NOTES"].iter().map(|n| all.find(n).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]) && all.matches(LATER_NOTES).count() == 2, "{all}");
+}
+
+/// After [`MERGE_AFTER`] compactions have added to the notes they're merged into one set, newest
+/// winning. The System 6 builder's merge came back longer than asked (34,500 characters for
+/// 22,000); a long merge isn't merged again at the next compaction, as a size cap alone would.
+#[test]
+fn notes_added_to_four_times_are_merged_into_one_set_and_a_long_merge_stays() {
+    let history = build(40);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    // A limit with room for long notes, so only the count asks for the merge.
+    let limit = estimate_tokens(&history) * 8;
+    let long_merge = format!("MERGED NOTES {}", "detail ".repeat(5_000));
+    let mut current = compact(&history, cfg, limit, &mut |_| Ok("NOTES 0".into()), &mut |_| {}).unwrap();
+    let mut prompts: Vec<String> = Vec::new();
+    for n in 1..=MERGE_AFTER + 1 {
+        let longer = grown(&current, 100 * n);
+        current = compact(
+            &longer,
+            cfg,
+            limit,
+            &mut |a| {
+                prompts.push(a.prompt.to_string());
+                Ok(if a.prompt.contains("too long") { long_merge.clone() } else { format!("NOTES {n}") })
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let all: String = current.history.iter().map(Msg::text).collect();
+        if n < MERGE_AFTER {
+            assert_eq!((current.passes, all.matches(LATER_NOTES).count()), (1, n), "added to, not merged: {all:.200}");
+        } else if n == MERGE_AFTER {
+            assert_eq!(current.passes, 2, "merged");
+            let merge = prompts.last().unwrap();
+            assert!(merge.contains("Rewrite them as one set") && merge.contains("NOTES 0") && merge.contains(&format!("NOTES {n}")), "{merge:.300}");
+            assert!(merge.contains("Where a later section disagrees with an earlier one, keep the later"));
+            assert!(all.contains("MERGED NOTES") && !all.contains("NOTES 0") && !all.contains(LATER_NOTES), "{all:.300}");
+        } else {
+            assert!(long_merge.len() > 32_000);
+            assert_eq!(current.passes, 1, "a merge longer than asked isn't merged again at once");
+            assert!(all.contains("MERGED NOTES") && all.matches(LATER_NOTES).count() == 1, "{all:.200}");
+        }
+    }
+    // Past the size cap, the notes are merged sooner.
+    let huge = format!("HUGE {}", "detail ".repeat(MAX_NOTES_CHARS / 7 + 10));
+    let first = compact(&history, cfg, limit * 4, &mut |_| Ok(huge.clone()), &mut |_| {});
+    let first = first.unwrap();
+    let again =
+        compact(&grown(&first, 100), cfg, limit * 4, &mut |a| Ok(if a.prompt.contains("too long") { "SHORT".into() } else { "NEW".into() }), &mut |_| {})
+            .unwrap();
+    assert_eq!(again.passes, 2);
+}
+
+/// A third of the System 6 notes copied what comes back word for word anyway (the facts file, the
+/// hypotheses, the checklist). Every request shows it as kept and says not to repeat it.
+#[test]
+fn what_is_kept_word_for_word_is_shown_to_the_summariser_as_kept() {
+    let mut history = build(40);
+    history.splice(4..4, checklist("plan1", 1));
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    let recall = Some("Your facts: the ROM checksum is at 0x0.");
+    let mut seen = Vec::new();
+    compact_with(
+        &history,
+        cfg,
+        estimate_tokens(&history),
+        recall,
+        &mut |a| {
+            seen.push(format!("{}\n---\n{}", a.system, a.prompt));
+            Ok("NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    for r in &seen {
+        let kept = r.split("<<<kept>>>").nth(1).and_then(|s| s.split("<<<end of kept>>>").next()).expect("a kept block");
+        assert!(kept.contains("the ROM checksum is at 0x0") && kept.contains("Convert the pictures"), "{kept}");
+        assert!(r.contains("don't repeat any of it in the notes") && r.contains("the facts and hypotheses files"), "{r:.400}");
+    }
+    // With nothing kept beside the notes, no block.
+    let mut plain = Vec::new();
+    compact(
+        &build(40),
+        cfg,
+        estimate_tokens(&build(40)),
+        &mut |a| {
+            plain.push(a.prompt.to_string());
+            Ok("NOTES".into())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(plain.iter().all(|p| !p.contains("<<<kept>>>")));
+}
+
+/// The files worked on, newest first, each once, through call_tool too; the facts and hypotheses
+/// files (which come back whole) and anything but file tools are left out.
+#[test]
+fn the_files_worked_on_are_listed_newest_first_once_each() {
+    let use_ = |name: &str, input: Value| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: "u".into(), name: name.into(), input }] };
+    let h = vec![
+        prompt("go"),
+        use_("build_file_read", json!({"path": "rebuild/build.sh"})),
+        use_("build_files_edit", json!({"edits": [{"path": "rebuild/host/src/main.rs", "old": "a", "new": "b"}, {"path": "rebuild\\build.sh"}]})),
+        use_("build_file_write", json!({"path": FACTS_FILE, "content": "x"})),
+        use_("build_command_run", json!({"command": "cat other.txt", "path": "not/a/file/tool"})),
+        use_("call_tool", json!({"tool": "build_file_read", "arguments": {"path": "rebuild/accuracy/routines.json"}})),
+        use_("build_file_read", json!({"path": HYPOTHESES_FILE})),
+    ];
+    assert_eq!(files_worked_on(&h), ["rebuild/accuracy/routines.json", "rebuild/host/src/main.rs", "rebuild/build.sh"]);
+    let many: Vec<Msg> = (0..30).map(|i| use_("build_file_read", json!({"path": format!("f{i}.rs")}))).collect();
+    let got = files_worked_on(&many);
+    assert_eq!(got.len(), MAX_WORKING_FILES);
+    assert_eq!(got[0], "f29.rs");
+}
+
+#[test]
+fn an_outline_shows_where_things_are_in_a_file() {
+    let rs = "use std::fs;\n\npub fn translate() {}\n    fn inner() {}\npub(crate) struct Fixed;\nimpl Fixed {\n    let x = 1;\n}\nconst A: u8 = 1;\n";
+    assert_eq!(outline("src/fixpoint.rs", rs), ["L3: pub fn translate() {}", "L4: fn inner() {}", "L5: pub(crate) struct Fixed;", "L6: impl Fixed {"]);
+    assert_eq!(outline("fit.py", "import re\ndef fit(x):\n    return x\nclass Case:\n"), ["L2: def fit(x):", "L4: class Case:"]);
+    assert_eq!(outline("NOTES.md", "# Title\ntext\n## Part\n"), ["L1: # Title", "L3: ## Part"]);
+    assert_eq!(outline("bit_entry.s", "BitAnd_entry:\n    move.l (sp)+,a0\n.Lloop:\n  inner: nop\n"), ["L1: BitAnd_entry:", "L3: .Lloop:"]);
+    assert_eq!(outline("probe.c", "#include <x.h>\nstatic int f(int a)\n{\n    g(a);\n}\nint g(int);\n"), ["L2: static int f(int a)"]);
+    let mut keys = outline("routines.json", r#"{"version": 1, "routines": [1, 2, 3], "map": {"a": 1}}"#);
+    keys.sort();
+    assert_eq!(keys, ["\"map\": 1 keys", "\"routines\": 3 entries", "\"version\": 1"]);
+    assert!(outline("data.bin", "anything").is_empty() && outline("broken.json", "{").is_empty());
+    let long = (0..100).map(|i| format!("fn f{i}() {{}}")).collect::<Vec<_>>().join("\n");
+    assert_eq!(outline("many.rs", &long).len(), 30);
+}
+
+/// The list stays within its size: past it, files are named without their outline, then left out.
+#[test]
+fn the_list_of_files_stays_within_its_size() {
+    assert_eq!(working_set_block(&[]), None);
+    let text = (0..30).map(|i| format!("pub fn function_number_{i}_with_a_long_name() {{}}")).collect::<Vec<_>>().join("\n");
+    let files: Vec<(String, Option<(String, usize)>)> = (0..10).map(|i| (format!("src/f{i}.rs"), Some((text.clone(), 30)))).collect();
+    let block = working_set_block(&files).unwrap();
+    assert!(block.len() <= MAX_WORKING_SET_CHARS, "{}", block.len());
+    assert!(block.contains("- src/f0.rs (30 lines)\n  L1: pub fn function_number_0"), "{block:.300}");
+    assert!(block.contains("- src/f9.rs (30 lines)"), "later files by name: {block}");
+    let gone = working_set_block(&[("gone.rs".into(), None)]).unwrap();
+    assert!(gone.contains("- gone.rs (couldn't be read now)"));
 }
 
 fn checklist(id: &str, done: usize) -> Vec<Msg> {
@@ -412,7 +788,7 @@ fn a_resumed_conversation_gives_back_its_latest_checklist() {
 #[test]
 fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
     let history = build(40);
-    // The last ten answers and their results are more than a quarter of a limit this small.
+    // The last ten answers and their results are more than a third of a limit this small.
     let limit = estimate_tokens(&history) / 2;
     let mut asked = 0;
     let out = compact(
@@ -428,7 +804,7 @@ fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
     .unwrap();
     assert!(asked > 0);
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4, "{} of {}", out.after, limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR, "{} of {}", out.after, limit / TARGET_DIVISOR);
     assert_eq!(out.before, estimate_tokens(&history), "measured on the conversation as it was");
     let shown = CompactError::Preserved { kept: 9_000, target: 5_000, keep: 10 }.to_tool_error("GMK", 20_000);
     assert!(shown.message.contains("compact_keep = 10"), "{}", shown.message);
@@ -436,7 +812,7 @@ fn keeping_too_much_word_for_word_keeps_less_rather_than_stopping() {
 }
 
 /// The xv6 revision: the newest result (a 15 KB standards file, a page of lint findings) is in
-/// the tail kept word for word and alone fills the quarter; it's cut to its start, with how to
+/// the tail kept word for word and alone fills the third; it's cut to its start, with how to
 /// get the rest, and the run goes on.
 #[test]
 fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
@@ -446,13 +822,32 @@ fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
     let limit = 40_000;
     let out = compact(&history, Compaction { chunk_tokens: 4_000, keep: 2, effort: None }, limit, &mut |_| Ok("Goal: notes app.".into()), &mut |_| {}).unwrap();
     assert_shape(&out.history);
-    assert!(out.after <= limit / 4);
+    assert!(out.after <= limit / TARGET_DIVISOR);
     let kept = out.history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
         Block::ToolResult { tool_use_id, content, .. } if tool_use_id == "s1" => Some(content.clone()),
         _ => None,
     });
     let kept = kept.expect("the newest result stays in the conversation");
     assert!(kept.starts_with(&"r".repeat(SHORT_RESULT_CHARS)) && kept.contains("cut from 60000 characters") && kept.contains("for the rest"), "{kept:.80}");
-    // Results under the cut are left as they were.
-    assert_eq!(shorten_results(&build(2), SHORT_RESULT_CHARS), build(2));
+    // Results and call texts under the cut are left as they were.
+    assert_eq!(shorten_results(&build(2), 5_000), build(2));
+    // A file written whole in the kept messages (the System 6 builder rewrote its 330 KB facts
+    // file) is cut too: what was written is on disk.
+    let write = |id: &str, path: &str| Msg {
+        role: Speaker::Assistant,
+        blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_write".into(), input: json!({"path": path, "content": "f".repeat(60_000)}) }],
+    };
+    let cut = shorten_results(&[write("w", "scratch/FACTS.md"), result("w", 10), write("p", "scratch/bmprobe.c"), result("p", 10)], SHORT_RESULT_CHARS);
+    let Block::ToolUse { input, .. } = &cut[0].blocks[0] else { panic!("{cut:?}") };
+    assert_eq!(input["path"], "scratch/FACTS.md");
+    let content = input["content"].as_str().unwrap();
+    assert!(content.starts_with(&"f".repeat(SHORT_RESULT_CHARS)) && content.len() < 2_300, "{content:.80}");
+    // The note says the file is whole: the System 6 builder read a cut copy as a write gone wrong.
+    assert!(
+        content.contains("only this copy in the conversation was shortened, from 60000 characters") && content.contains("on disk complete"),
+        "{content:.300}"
+    );
+    // The newest answer's calls (the work in hand) stay whole.
+    let Block::ToolUse { input, .. } = &cut[2].blocks[0] else { panic!("{cut:?}") };
+    assert_eq!(input["content"].as_str().unwrap().len(), 60_000, "the newest write is kept whole");
 }

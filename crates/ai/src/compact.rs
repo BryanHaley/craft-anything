@@ -4,12 +4,16 @@
 //! in chunks of `compact_chunk_tokens`, each overlapping the one before, and keep running notes of
 //! what the work needs: the goal, the person's requests, decisions, what's done and left, and the
 //! exact path, URL or id of everything, so the agent can look it up again. The notes replace that
-//! part.
+//! part. Each later compaction writes notes on the part it replaces only and adds them after the
+//! earlier notes, which stay as they are; after [`MERGE_AFTER`] such additions (or past
+//! [`MAX_NOTES_CHARS`]) they're merged into one shorter set. What comes back word for word (the checklist, the facts and hypotheses files) is shown to
+//! the summariser so the notes don't copy it, and the files the agent worked on are listed with
+//! their outlines as they are on disk.
 //!
 //! The first `compact_keep` messages from the person and from the agent, and the last as many of
-//! each, stay word for word. The result must fit in a quarter of the limit; when one pass leaves
+//! each, stay word for word. The result must fit in a third of the limit; when one pass leaves
 //! it larger, a second pass shortens the notes, and when the messages kept word for word are
-//! already a quarter or more, compaction refuses and says to lower `compact_keep`.
+//! already a third or more, compaction refuses and says to lower `compact_keep`.
 //!
 //! Every result keeps the shape providers require: the first message is the person's, each tool
 //! call keeps its result, and two messages from the same side are joined.
@@ -25,8 +29,11 @@ pub const DEFAULT_CHUNK_TOKENS: u64 = 16_000;
 pub const DEFAULT_KEEP: usize = 2;
 /// The smallest chunk: smaller ones would spend most of each request on the notes.
 const MIN_CHUNK_TOKENS: u64 = 1_000;
-/// A compacted conversation must fit in this fraction of the limit (one quarter).
-pub const TARGET_DIVISOR: u64 = 4;
+/// A compacted conversation must fit in this fraction of the limit (one third). A quarter left
+/// the System 6 builder's notes no room beside what's kept word for word (the facts, hypotheses
+/// and checklist): a local model's notes run to 12,000-20,000 tokens whatever it's asked, so every
+/// compaction merged them, 4-13 minutes each.
+pub const TARGET_DIVISOR: u64 = 3;
 /// Each chunk starts with this fraction of the one before (a tenth), so nothing at a boundary is
 /// read without what led up to it.
 const OVERLAP_DIVISOR: usize = 10;
@@ -43,6 +50,22 @@ const MAX_ASKED_CHARS: usize = 8_000;
 const MAX_RESULT_CHARS: usize = 8_000;
 /// The fewest tokens the notes may take; below this they can't hold the work.
 const MIN_NOTES_TOKENS: u64 = 200;
+/// The most a compaction's own notes (on the part it replaces) may take: they're added to the
+/// earlier ones, not a rewrite of them.
+pub const MAX_NEW_NOTES_TOKENS: u64 = 3_000;
+/// The notes are merged into one set once this many compactions have added to them since the
+/// last merge. Counted, not measured: the System 6 builder's merge came back at 34,500
+/// characters when asked for 22,000, so a size cap alone would have merged at every compaction.
+pub const MERGE_AFTER: usize = 4;
+/// Past this many characters the notes are merged sooner.
+pub const MAX_NOTES_CHARS: usize = 64_000;
+/// The most a merged set of notes may take.
+pub const MERGED_NOTES_TOKENS: u64 = 5_000;
+/// What the notes say when sections of them were moved out (after a merge that couldn't shorten
+/// them): later compactions move sections out at once rather than merge again.
+const MOVED_OUT: &str = "older section(s) of these notes were moved out of the conversation";
+/// The line that starts each compaction's notes after the first.
+const LATER_NOTES: &str = "### Later notes (newer than everything above them: where they disagree, these are right)";
 /// Every message that replaced earlier ones starts with this (and older summaries did too).
 const NOTES_PREFIX: &str = "(Earlier messages were ";
 const NOTES_OPEN: &str = "<<<notes>>>";
@@ -129,11 +152,11 @@ impl CompactError {
     pub fn to_tool_error(&self, backend: &str, limit: u64) -> ToolError {
         match self {
             CompactError::Preserved { kept, target, keep } => ToolError::invalid(format!(
-                "The conversation can't be compacted to a quarter of its {limit}-token limit ({target} tokens): the messages kept word for word (compact_keep = {keep}) already take about {kept}."
+                "The conversation can't be compacted to a third of its {limit}-token limit ({target} tokens): the messages kept word for word (compact_keep = {keep}) already take about {kept}."
             ))
             .with_remediation(format!("Lower compact_keep for {backend} in config.toml, or set it to 0, then try again.")),
             CompactError::StillTooLarge { size, target } => ToolError::invalid(format!(
-                "Compacting twice left the conversation at about {size} tokens, more than a quarter of its {limit}-token limit ({target})."
+                "Compacting twice left the conversation at about {size} tokens, more than a third of its {limit}-token limit ({target})."
             ))
             .with_remediation(format!("Raise context_tokens for {backend} in config.toml if its server has room, or lower compact_keep.")),
             CompactError::Model(e) => ToolError::internal(format!("Couldn't compact the conversation: {}", e.message))
@@ -169,7 +192,7 @@ pub struct Progress {
     pub count: usize,
 }
 
-/// Compact `history` to a quarter of `limit` tokens, asking a model through `ask`.
+/// Compact `history` to a third of `limit` tokens, asking a model through `ask`.
 pub fn compact(
     history: &[Msg],
     cfg: Compaction,
@@ -187,7 +210,7 @@ pub fn compact(
 /// tries again with every long tool result cut to [`SHORT_RESULT_CHARS`], then keeping fewer
 /// messages word for word, before giving up: a revision of the xv6 build stopped at its second
 /// tool call, as the brief, the standards file it had just read and a page of lint findings came
-/// to more than a quarter of the limit, and an unattended run has nobody to change its settings.
+/// to more than a quarter of the limit (then the target), and an unattended run has nobody to change its settings.
 pub fn compact_with(
     history: &[Msg],
     cfg: Compaction,
@@ -197,16 +220,28 @@ pub fn compact_with(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Compacted, CompactError> {
     let too_large = |r: &Result<Compacted, CompactError>| matches!(r, Err(CompactError::Preserved { .. } | CompactError::StillTooLarge { .. }));
-    let first = compact_once(history, cfg, limit, recall, ask, progress);
+    let shortened = shorten_results(history, SHORT_RESULT_CHARS);
+    // When the earlier notes and a new part's can't fit beside what's kept word for word, long
+    // results are cut first, before asking the model anything: the System 6 builder's compaction
+    // otherwise wrote its notes, then two shortened sets of 17,000 tokens each that came back no
+    // shorter, and only then cut the results and started again, 8 minutes in all.
+    let cut_first = shortened.as_slice() != history && room_for_new_notes(history, cfg, limit, recall) == Some(false);
+    let first = if cut_first {
+        compact_once(&shortened, cfg, limit, recall, ask, progress).map(|done| Compacted { before: estimate_tokens(history), ..done })
+    } else {
+        compact_once(history, cfg, limit, recall, ask, progress)
+    };
     if !too_large(&first) {
         return first;
     }
-    let shortened = shorten_results(history, SHORT_RESULT_CHARS);
     let mut last = first;
+    let mut tried: Vec<usize> = Vec::new();
     for keep in [cfg.keep, 1, 0] {
-        if keep > cfg.keep || (keep == cfg.keep && shortened == history) {
+        // Each once: with compact_keep = 1 the list names 1 twice.
+        if keep > cfg.keep || tried.contains(&keep) || (keep == cfg.keep && (shortened == history || cut_first)) {
             continue;
         }
+        tried.push(keep);
         last = compact_once(&shortened, Compaction { keep, ..cfg }, limit, recall, ask, progress);
         if !too_large(&last) {
             return last.map(|done| Compacted { before: estimate_tokens(history), ..done });
@@ -221,19 +256,31 @@ pub const SHORT_RESULT_CHARS: usize = 2_000;
 /// `history` with every tool result longer than `max` characters cut to its start, saying how
 /// long it was and how to get the rest (the tool or file is still there).
 pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
+    // The newest answer's calls are the work in hand: cut, the System 6 builder took its probe's
+    // shortened text for a write that had gone wrong and wrote the file again from scratch.
+    let newest = history.iter().rposition(|m| m.role == Speaker::Assistant);
     history
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(i, m)| {
             let mut m = m.clone();
+            let keep_calls = Some(i) == newest;
             for b in &mut m.blocks {
-                if let Block::ToolResult { content, .. } = b {
-                    let total = content.chars().count();
-                    if total > max {
-                        let kept: String = content.chars().take(max).collect();
-                        *content = format!(
-                            "{kept}\n… (cut from {total} characters when the conversation was compacted: run the tool again, or read the file, for the rest)"
-                        );
+                match b {
+                    Block::ToolResult { content, .. } => {
+                        let total = content.chars().count();
+                        if total > max {
+                            let kept: String = content.chars().take(max).collect();
+                            *content = format!(
+                                "{kept}\n… (cut from {total} characters when the conversation was compacted: run the tool again, or read the file, for the rest)"
+                            );
+                        }
                     }
+                    // A call's long text (a file written whole): it's on disk. The System 6
+                    // builder's rewrite of its 330 KB facts file sat in the kept messages, and
+                    // the conversation fitted only once none were kept.
+                    Block::ToolUse { input, .. } if !keep_calls => *input = cut_strings(input, max, 0),
+                    _ => {}
                 }
             }
             m
@@ -241,16 +288,19 @@ pub fn shorten_results(history: &[Msg], max: usize) -> Vec<Msg> {
         .collect()
 }
 
-/// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
-fn compact_once(
-    history: &[Msg],
-    cfg: Compaction,
-    limit: u64,
-    recall: Option<&str>,
-    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<Compacted, CompactError> {
-    let before = estimate_tokens(history);
+/// What a compaction keeps as it is: the conversation without its notes, the earlier notes, which
+/// messages stay at each end, what goes word for word beside the notes, the tokens all of that
+/// takes, and the most the result may take.
+struct Layout {
+    clean: Vec<Msg>,
+    earlier_notes: String,
+    plan: Plan,
+    verbatim: Verbatim,
+    kept: u64,
+    target: u64,
+}
+
+fn layout(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) -> Result<Layout, CompactError> {
     let target = limit / TARGET_DIVISOR;
     let (clean, earlier) = take_notes(history);
     let plan = plan(&clean, cfg.keep).ok_or(CompactError::Preserved { kept: estimate_tokens(&clean), target, keep: cfg.keep })?;
@@ -276,7 +326,51 @@ fn compact_once(
     if kept >= target {
         return Err(CompactError::Preserved { kept, target, keep: cfg.keep });
     }
-    let notes_tokens = (target - kept).saturating_add(MIN_NOTES_TOKENS).min(cfg.chunk_tokens / 4).max(MIN_NOTES_TOKENS);
+    Ok(Layout { clean, earlier_notes: earlier.notes, plan, verbatim, kept, target })
+}
+
+/// Whether the earlier notes and a new part's (at their most) fit beside what's kept word for
+/// word; `None` when nothing can be compacted.
+fn room_for_new_notes(history: &[Msg], cfg: Compaction, limit: u64, recall: Option<&str>) -> Option<bool> {
+    let l = layout(history, cfg, limit, recall).ok()?;
+    Some(l.kept.saturating_add(text_tokens(&l.earlier_notes)).saturating_add(MAX_NEW_NOTES_TOKENS) <= l.target)
+}
+
+/// `value` with every text longer than `max` characters cut to its start, saying how long it was.
+fn cut_strings(value: &serde_json::Value, max: usize, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) if s.chars().count() > max => {
+            let kept: String = s.chars().take(max).collect();
+            Value::String(format!(
+                "{kept}\n… (only this copy in the conversation was shortened, from {} characters, when it was compacted: the call ran with the whole text, and a file it wrote is on disk complete)",
+                s.chars().count()
+            ))
+        }
+        Value::Array(items) if depth < MAX_INPUT_DEPTH => Value::Array(items.iter().map(|v| cut_strings(v, max, depth + 1)).collect()),
+        Value::Object(map) if depth < MAX_INPUT_DEPTH => Value::Object(map.iter().map(|(k, v)| (k.clone(), cut_strings(v, max, depth + 1))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// One attempt at [`compact_with`], keeping `cfg.keep` messages word for word at each end.
+fn compact_once(
+    history: &[Msg],
+    cfg: Compaction,
+    limit: u64,
+    recall: Option<&str>,
+    ask: &mut dyn FnMut(Ask<'_>) -> Result<String, ToolError>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Compacted, CompactError> {
+    let before = estimate_tokens(history);
+    let Layout { clean, earlier_notes, plan, verbatim, kept, target } = layout(history, cfg, limit, recall)?;
+    let (head, rest) = clean.split_at(plan.head);
+    let (middle, tail) = rest.split_at(plan.tail - plan.head);
+    // The earlier notes stay as they are and the new part's notes are added after them: rewriting
+    // them every time had the System 6 builder's local model write 22,000-25,000 tokens a
+    // compaction (6-10 minutes each, 4.4 of 45 hours), most of it notes it already had.
+    let room = (target - kept).saturating_sub(text_tokens(&earlier_notes)).saturating_add(MIN_NOTES_TOKENS);
+    let notes_tokens = room.min(cfg.chunk_tokens / 4).clamp(MIN_NOTES_TOKENS, MAX_NEW_NOTES_TOKENS);
     let text: String = middle.iter().map(render).collect();
     let chunk_chars = usize::try_from(cfg.chunk_tokens.saturating_mul(4)).unwrap_or(usize::MAX);
     let parts = chunks(&text, chunk_chars);
@@ -284,32 +378,97 @@ fn compact_once(
     // request sees it: without it a live run's notes said the requirements were unknown.
     let asked: Vec<String> = head.iter().filter(|m| is_prompt(m)).map(Msg::text).chain(verbatim.requests.iter().cloned()).collect();
     let asked = cut(&asked.join("\n\n"), MAX_ASKED_CHARS);
-    let mut notes = earlier.notes;
+    // What comes back word for word beside the notes (the checklist, the facts and hypotheses
+    // files): the notes copied it too, a third of their length.
+    let aside = aside_text(&verbatim);
+    let mut new_notes = String::new();
     for (i, part) in parts.iter().enumerate() {
         progress(Progress { pass: 1, index: i + 1, count: parts.len() });
-        let prompt = chunk_prompt(&asked, &notes, i + 1, parts.len(), part);
-        notes = answer(ask, &system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
+        let prompt = chunk_prompt(&asked, &earlier_notes, &aside, &new_notes, i + 1, parts.len(), part);
+        new_notes = answer(ask, &new_notes_system_prompt(words(notes_tokens)), &prompt, notes_tokens)?;
     }
-    let mut out = rebuilt(head, &notes, &verbatim, tail);
+    let mut notes = appended(&earlier_notes, &new_notes);
     let mut passes = 1;
+    let merged_from = notes.len();
+    let unmerged = notes.clone();
+    let mut tail = tail.to_vec();
+    let due = notes.matches(LATER_NOTES).count() >= MERGE_AFTER || notes.len() > MAX_NOTES_CHARS;
+    // New notes longer than asked (4,479 tokens for 3,000) can leave them just over: cutting the
+    // long results kept at the end costs nothing, where a merge cost the System 6 builder 2.5
+    // minutes and came back longer.
+    if !due && estimate_tokens(&rebuilt(head, &notes, &verbatim, &tail)) > target {
+        let cut_tail = shorten_results(&tail, SHORT_RESULT_CHARS);
+        if estimate_tokens(&rebuilt(head, &notes, &verbatim, &cut_tail)) <= target {
+            tail = cut_tail;
+        }
+    }
+    let full = |notes: &str| rebuilt(head, notes, &verbatim, &tail);
+    let mut replaced = middle.to_vec();
+    if due || estimate_tokens(&full(&notes)) > target {
+        // Notes that say sections were moved out had a merge that couldn't shorten them: this
+        // model doesn't, so the oldest sections move out at once. The System 6 builder paid 2.75
+        // minutes a compaction for merges that came back longer, every half hour.
+        let fits = |n: &str| n.len() <= MAX_NOTES_CHARS && estimate_tokens(&full(n)) <= target;
+        match earlier_notes.contains(MOVED_OUT).then(|| without_oldest_sections(&unmerged, fits)).flatten() {
+            Some((trimmed, moved)) => {
+                notes = trimmed;
+                replaced.push(Msg::user_text(format!("Sections of the working notes moved out of the conversation to make room:\n\n{moved}")));
+            }
+            None => {
+                // Merged into one set once they've grown past the cap (or don't fit).
+                let room = (target - kept).saturating_add(MIN_NOTES_TOKENS).clamp(MIN_NOTES_TOKENS, MERGED_NOTES_TOKENS);
+                progress(Progress { pass: 2, index: 1, count: 1 });
+                notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
+                passes += 1;
+            }
+        }
+    }
+    let mut out = full(&notes);
+    // A merge that came back about as long as it went in says the model writes notes this long
+    // whatever it's asked (the System 6 builder's came back longer, 15,000-19,000 tokens): another
+    // pass would cost as much and end the same. The notes stay as they were, and their oldest
+    // later sections move to the archive, oldest first, until the rest fits; without that, notes
+    // that only grow would one day stop the build.
+    if passes > 1 && estimate_tokens(&out) > target && notes.len() >= merged_from.saturating_mul(9) / 10 {
+        let Some((trimmed, moved)) = without_oldest_sections(&unmerged, |n| estimate_tokens(&full(n)) <= target) else {
+            return Err(CompactError::StillTooLarge { size: estimate_tokens(&out), target });
+        };
+        notes = trimmed;
+        out = full(&notes);
+        replaced.push(Msg::user_text(format!("Sections of the working notes moved out of the conversation to make room:\n\n{moved}")));
+    }
     if estimate_tokens(&out) > target {
-        // A second pass: the notes alone, shortened to what's left after the kept messages.
+        // A last pass: the notes alone, shortened to what's left after the kept messages.
         let room = (target - kept).saturating_add(MIN_NOTES_TOKENS);
         progress(Progress { pass: 2, index: 1, count: 1 });
-        let prompt = format!(
-            "These are the working notes of a long conversation, and they're too long. Rewrite them in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left. Shorten everything else before the findings about the original, and keep each finding's values exactly.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
-            words(room),
-            notes.trim()
-        );
-        notes = answer(ask, &system_prompt(words(room)), &prompt, room)?;
-        out = rebuilt(head, &notes, &verbatim, tail);
-        passes = 2;
+        notes = answer(ask, &system_prompt(words(room)), &shorten_prompt(&notes, &aside, room), room)?;
+        out = full(&notes);
+        passes += 1;
     }
     let after = estimate_tokens(&out);
     if after > target {
         return Err(CompactError::StillTooLarge { size: after, target });
     }
-    Ok(Compacted { history: out, before, after, passes, chunks: parts.len(), replaced: middle.to_vec() })
+    Ok(Compacted { history: out, before, after, passes, chunks: parts.len(), replaced })
+}
+
+/// `notes` without their oldest later sections, as few as `fits` needs, and the sections taken
+/// out; the first set (the goal, the findings, the lessons) and the newest section always stay.
+/// `None` when even those two don't fit, or there's nothing to take out.
+fn without_oldest_sections(notes: &str, fits: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let separator = format!("\n\n{LATER_NOTES}\n");
+    let mut parts = notes.split(separator.as_str());
+    let first = parts.next()?;
+    let later: Vec<&str> = parts.collect();
+    for drop in 1..later.len() {
+        let (moved, kept) = later.split_at(drop);
+        let note = format!("({drop} {MOVED_OUT} to make room; where kept, the conversation's archive has them: search it with rebuild_conversation_search.)");
+        let candidate = format!("{first}{separator}{note}\n{}", kept.join(separator.as_str()));
+        if fits(&candidate) {
+            return Some((candidate, moved.iter().map(|s| format!("{LATER_NOTES}\n{s}")).collect::<Vec<_>>().join("\n\n")));
+        }
+    }
+    None
 }
 
 /// One request's answer, refused when empty.
@@ -333,10 +492,51 @@ fn text_tokens(text: &str) -> u64 {
     u64::try_from(text.len()).unwrap_or(u64::MAX) / 4
 }
 
-/// What the summariser is told.
+/// What the summariser is told when it rewrites the whole notes (merging or shortening them).
 fn system_prompt(words: u64) -> String {
     format!(
-        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. You get the notes so far and the next part of the conversation; answer with the complete updated notes and nothing else.\n\nKeep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, and anything later replaced. Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. Answer with the complete notes and nothing else.\n\n{KEEP_RULES} Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+    )
+}
+
+/// What the summariser is told when it writes notes on the next part only, to go after the
+/// earlier notes, which stay as they are.
+fn new_notes_system_prompt(words: u64) -> String {
+    format!(
+        "You keep the working notes of a long conversation between a person, a coding agent and the agent's tools, so the agent can carry on once the original messages are gone. The notes so far stay exactly as they are; you write the notes on the next part of the conversation only, which are added after them. Answer with those new notes and nothing else: don't repeat what the notes so far already say, only what this part adds or changes (when it shows an earlier note was wrong, say so). Start with a \"Where things stand\" section (what is done, what is being done, what is next), which replaces the one in the earlier notes.\n\n{KEEP_RULES} Use short headed lists in plain text, at most {words} words. Don't call tools.\n\n{RE_NOTES}\n\n{TOOL_LESSONS}"
+    )
+}
+
+/// What the notes keep and leave out, in either kind of request.
+const KEEP_RULES: &str = "Keep what the work needs: the goal and everything the person asked for or prefers; decisions and their reasons; facts learned about the project and anything it studies; what has been done; errors met and whether they were fixed; what is left to do. For every file, folder, URL, command, tool, evidence id or other id, write its exact path or name so the agent can look it up again with its tools; don't copy a file's contents, say what is in it and where. Leave out chit-chat, repeated attempts that led nowhere, anything later replaced, and anything in what is kept word for word beside the notes (the checklist, the facts and hypotheses files): the agent gets that as it is.";
+
+/// The request to rewrite `notes` in at most `room` tokens' worth of words.
+fn shorten_prompt(notes: &str, aside: &str, room: u64) -> String {
+    format!(
+        "{aside}These are the working notes of a long conversation, and they're too long. Rewrite them as one set in at most {} words, under the same rules: keep every path, URL, id and command exactly, and the goal, requests, decisions, what's done and what's left. Where a later section disagrees with an earlier one, keep the later. Shorten everything else before the findings about the original, and keep each finding's values exactly.\n\n{NOTES_OPEN}\n{}\n{NOTES_CLOSE}",
+        words(room),
+        notes.trim()
+    )
+}
+
+/// The earlier notes with a compaction's own added after them.
+fn appended(earlier: &str, new: &str) -> String {
+    match (earlier.trim(), new.trim()) {
+        ("", new) => new.to_string(),
+        (earlier, "") => earlier.to_string(),
+        (earlier, new) => format!("{earlier}\n\n{LATER_NOTES}\n{new}"),
+    }
+}
+
+/// What is kept word for word beside the notes, shown to the summariser so the notes don't copy it.
+fn aside_text(kept: &Verbatim) -> String {
+    let parts: Vec<&str> = kept.checklist.iter().chain(kept.recall.iter()).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Kept word for word beside the notes (the agent gets this as it is: don't repeat any of it in the notes):\n<<<kept>>>\n{}\n<<<end of kept>>>\n\n",
+        parts.join("\n\n")
     )
 }
 
@@ -349,8 +549,18 @@ const TOOL_LESSONS: &str = "Keep a \"Lessons about the tools and this computer\"
 /// this is reverse-engineering work, and a finding paraphrased is a finding lost.
 const RE_NOTES: &str = "The work studies existing software (reverse engineering) to rebuild it, so what was learned about the original is the most valuable part of the notes: keep a \"Findings about the original\" section and never drop an entry from it unless it was proved wrong (then say so). Copy each detail character for character, never rounded, reworded or converted: addresses, offsets, sizes and constants (hex as written); function, symbol, class, method, export and import names; file formats and their layouts (magic bytes, header and record fields with offsets, types, sizes and byte order); data and save structures; strings and messages the original shows; protocols, endpoints, IPC channels and their messages; keys in config and registry; asset names, archive paths and their formats; engine, framework, compiler and library names with versions; screen sizes, timings, colours, speeds and other values the rebuild must match; evidence ids, finding ids and their confidence; hypotheses and whether each was confirmed; open unknowns. For each, say where it came from (the tool, the file and offset, or the address).";
 
-fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str) -> String {
-    let notes = if notes.trim().is_empty() { "(none yet)" } else { notes.trim() };
+fn chunk_prompt(asked: &str, earlier: &str, aside: &str, new: &str, index: usize, count: usize, part: &str) -> String {
+    let earlier = if earlier.trim().is_empty() { "(none yet)" } else { earlier.trim() };
+    // A part after the first of one compaction: the new notes so far are rewritten with it (they
+    // are short); the earlier ones never are.
+    let so_far = if new.trim().is_empty() {
+        "Answer with your notes on this part.".to_string()
+    } else {
+        format!(
+            "Your notes on the parts before this one, in this compaction:\n<<<new notes>>>\n{}\n<<<end of new notes>>>\n\nAnswer with those notes updated with this part.",
+            new.trim()
+        )
+    };
     let asked = if asked.trim().is_empty() {
         String::new()
     } else {
@@ -360,8 +570,154 @@ fn chunk_prompt(asked: &str, notes: &str, index: usize, count: usize, part: &str
         )
     };
     format!(
-        "{asked}Notes so far:\n{NOTES_OPEN}\n{notes}\n{NOTES_CLOSE}\n\nPart {index} of {count} of the conversation (its first lines may repeat the end of the part before):\n<<<part>>>\n{part}\n<<<end of part>>>\n\nAnswer with the complete updated notes."
+        "{asked}{aside}Notes so far (they stay as they are; don't repeat them):\n{NOTES_OPEN}\n{earlier}\n{NOTES_CLOSE}\n\nPart {index} of {count} of the conversation (its first lines may repeat the end of the part before):\n<<<part>>>\n{part}\n<<<end of part>>>\n\n{so_far}"
     )
+}
+
+/// How many of the files the agent worked on are listed after a compaction.
+pub const MAX_WORKING_FILES: usize = 10;
+/// Outline lines shown for one file.
+const MAX_OUTLINE_LINES: usize = 30;
+/// Characters of one outline line.
+const MAX_OUTLINE_LINE: usize = 100;
+/// Characters of the whole list of files worked on.
+pub const MAX_WORKING_SET_CHARS: usize = 6_000;
+/// The tools whose calls name a file the agent read or changed.
+const FILE_TOOLS: &[&str] = &["build_file_read", "build_file_write", "build_files_edit", "build_file_edit"];
+
+/// The files the agent read, wrote or edited in `history`, newest first, each once, at most
+/// [`MAX_WORKING_FILES`]; the facts and hypotheses files, which come back whole, are left out.
+/// After each compaction the System 6 builder read the same five files again (11-14 times each in
+/// 45 hours), whole, to find where it was.
+pub fn files_worked_on(history: &[Msg]) -> Vec<String> {
+    fn paths(v: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+        match v {
+            serde_json::Value::Object(map) if depth < 4 => {
+                if let Some(p) = map.get("path").and_then(serde_json::Value::as_str) {
+                    out.push(p.to_string());
+                }
+                for (k, inner) in map {
+                    if k != "path" && (inner.is_array() || inner.is_object()) {
+                        paths(inner, out, depth + 1);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) if depth < 4 => items.iter().for_each(|i| paths(i, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        let Block::ToolUse { name, input, .. } = b else { continue };
+        let (tool, args) = if name == craft_anything_engine::tool_selection::CALL_TOOL {
+            (input.get("tool").and_then(serde_json::Value::as_str).unwrap_or(""), input.get("arguments").unwrap_or(&serde_json::Value::Null))
+        } else {
+            (name.as_str(), input)
+        };
+        if !FILE_TOOLS.contains(&tool) {
+            continue;
+        }
+        let mut found = Vec::new();
+        paths(args, &mut found, 0);
+        for p in found {
+            let p = p.trim().replace('\\', "/");
+            if p.is_empty() || p == FACTS_FILE || p == HYPOTHESES_FILE || out.contains(&p) {
+                continue;
+            }
+            out.push(p);
+        }
+        if out.len() >= MAX_WORKING_FILES {
+            out.truncate(MAX_WORKING_FILES);
+            break;
+        }
+    }
+    out
+}
+
+/// The lines of `text` that say where things are in it (functions, types, headings, labels, a
+/// JSON object's keys), as `L<n>: <line>`, at most [`MAX_OUTLINE_LINES`].
+pub fn outline(path: &str, text: &str) -> Vec<String> {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "json" {
+        return match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(map)) => map
+                .iter()
+                .take(MAX_OUTLINE_LINES)
+                .map(|(k, v)| match v {
+                    serde_json::Value::Array(a) => format!("\"{k}\": {} entries", a.len()),
+                    serde_json::Value::Object(o) => format!("\"{k}\": {} keys", o.len()),
+                    other => cut(&format!("\"{k}\": {other}"), MAX_OUTLINE_LINE),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+    let wanted = |line: &str| -> bool {
+        let t = line.trim_start();
+        let indent = line.len() - t.len();
+        match ext.as_str() {
+            "rs" => {
+                let t = t.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ");
+                let t = t.trim_start_matches("unsafe ").trim_start_matches("extern \"C\" ").trim_start_matches("async ");
+                ["fn ", "struct ", "enum ", "trait ", "impl ", "impl<", "mod ", "macro_rules!"].iter().any(|k| t.starts_with(k))
+            }
+            "py" => ["def ", "class ", "async def "].iter().any(|k| t.starts_with(k)),
+            "md" => t.starts_with('#'),
+            "sh" | "bash" => t.contains("() {") || t.starts_with("function "),
+            "s" | "asm" | "a68" => {
+                indent == 0
+                    && t.split_once(':').is_some_and(|(label, _)| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || "_.$".contains(c)))
+            }
+            "c" | "h" | "cc" | "cpp" | "hpp" => {
+                indent == 0
+                    && t.contains('(')
+                    && !t.ends_with(';')
+                    && !["#", "//", "/*", "*", "}", "return", "if", "else", "for", "while"].iter().any(|k| t.starts_with(k))
+            }
+            _ => false,
+        }
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| wanted(l))
+        .take(MAX_OUTLINE_LINES)
+        .map(|(i, l)| format!("L{}: {}", i + 1, cut(l.trim(), MAX_OUTLINE_LINE)))
+        .collect()
+}
+
+/// The files the agent worked on, as a compaction's notes list them: each with its length and
+/// outline as it is now, newest first, at most [`MAX_WORKING_SET_CHARS`]. `files` holds each path
+/// with its text and line count (`None` when it can't be read: it's listed without an outline).
+pub fn working_set_block(files: &[(String, Option<(String, usize)>)]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "The files you worked on before this point, newest first, as they are on disk now (read only the lines you need, with offset and limit, rather than a whole file again):",
+    );
+    for (path, read) in files {
+        let entry = match read {
+            Some((text, lines)) => {
+                let mut e = format!("\n- {path} ({lines} lines)");
+                for l in outline(path, text) {
+                    e.push_str(&format!("\n  {l}"));
+                }
+                e
+            }
+            None => format!("\n- {path} (couldn't be read now)"),
+        };
+        if out.len() + entry.len() > MAX_WORKING_SET_CHARS {
+            // The rest by name only, while there's room.
+            let short = entry.lines().nth(1).map(|l| format!("\n{l}")).unwrap_or_default();
+            if out.len() + short.len() > MAX_WORKING_SET_CHARS {
+                break;
+            }
+            out.push_str(&short);
+            continue;
+        }
+        out.push_str(&entry);
+    }
+    Some(out)
 }
 
 /// The model's notes without the markers it may have copied.

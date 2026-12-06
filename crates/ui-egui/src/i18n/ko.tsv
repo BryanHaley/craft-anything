@@ -961,6 +961,7 @@ Rizin debug session status	Rizin 디버그 세션 상태
 Rough guide:	대략:
 Run	실행
 Run a Frida script	Frida 스크립트 실행
+Call a Frida script's function	Frida 스크립트 함수 호출
 Run a build command	빌드 명령 실행
 Run a scripted Electron session	스크립트로 Electron 세션 실행
 Run a scripted web session	스크립트로 웹 세션 실행

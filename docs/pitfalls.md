@@ -307,6 +307,37 @@ first read the builder's "the checker's disk is dirty" as a wrong guess. A check
 evidence once and works from the copy (the kept disk, with its hash); and when a builder blames
 the harness, check the file's hash and dates before saying it's wrong.
 
+**A restart that reopened the wrong program.** A later run opened the program the study had
+looked at (the System file) so the builder had something open, but the builder had been reading the
+ROM, opened as raw m68k code; after every pause and resume its next ROM calls were refused as
+outside the code, and it wrote "re-check the active target after any session gap" in its facts. A
+run keeps what the builder opened last, with how it opened it and its hash (`builder_target`), and
+reopens that. A builder's note about a trap it works around is a harness gap.
+
+**A size measured from the first page.** The reminder before a compaction sized the facts file
+with one `build_file_read`, which returns at most 256 KiB, so it told the System 6 builder its
+1.4 MB file was "255 KB now", and the journal logged the same 261,602 characters each time while
+the file grew. A tool that pages answers for one page: to measure a whole file, read until `more`
+is false, and check a logged number against the file once.
+
+**A tool a brief recommends that the build refuses.** The High accuracy brief told builders to take
+routine cases by calling the original's functions with Frida, but a build answers its API
+builder's consent itself and allowed only the Build and Runtime tools, so every Frida call would
+have been refused; and its "sessions" were bookkeeping, so a script was gone by the next call.
+When a brief names a tool, check that the build's consent lets that builder run it and that it
+does what the brief says.
+
+**A refusal that read inside quotes.** The check that refuses starting a program to run on split
+the whole command at parentheses, quotes and all, so `findstr /c:"(START HERE)"` began a piece
+with the word `start`, and the System 6 builder's three searches for its own heading were
+refused. Read a command as its shell does: split it outside quotes, keep a quoted text in its
+word, and read a script handed to `powershell -Command`, `cmd /c` or `sh -c` again the same way.
+Test each refusal with its words inside a quoted argument.
+
+**"Inside a folder" by text prefix.** The check that a process belongs to a build compared paths
+with `starts_with`, so `C:/Apps/SCZ Backup/SCZ.exe` was inside `C:/Apps/SCZ`. Compare at a folder
+boundary (the rest is empty or starts with `/`), and test a folder named like the root.
+
 **A ✓ that broke a builder's scripts.** We read every program's output as UTF-8, but Python on
 Windows writes to a pipe in the ANSI code page, so a script printing ✓ died with
 `UnicodeEncodeError`, and the System 6 builder noted "print ASCII only" and worked around it. Start
@@ -329,6 +360,10 @@ escape, and `python x.py "struct Cpu"` gave the script `"struct` and `Cpu"`. The
 found it hours in, after several searches had silently printed nothing. Run a command line with
 `process::shell` (`cmd /S /C "…"`, given raw), and test a quoted argument and a quoted program
 path with a space on Windows.
+cmd also reads a command only up to its first line break: the System 6 builder sent 104 commands
+with a `python -I -c "` and the program on the lines below it, and each ran only its first line,
+printed nothing and exited 0; it called that "the empty-stdout issue". Where commands run in cmd,
+one with more than one line is refused, saying how to run it (`multi_line_refusal`).
 
 **A message on the command line.** Claude Code was handed the whole task as `-p <message>`; a
 34,641-character brief passed Windows' 32,767-character command-line limit, so the build never
@@ -389,11 +424,25 @@ run that ends at its limit or is stopped now stops the qvm machines that started
 `taskkill /IM qvmmame.exe /F`, which stops every MAME on the computer, the person's own included.
 Auto mode treats stopping programs by name (`taskkill /IM`, `pkill`, `killall`,
 `Stop-Process -Name`) as a system change and refuses it; by process id is allowed.
+"By id" was taken to mean "its own": refused by name, the builder listed every process on the
+computer, took an emulator it found for an orphan of its own and stopped it by id, and nobody could
+say afterwards whose it was. A stop by id is allowed only for a process whose program, folder or
+command line is inside the project or a tool home the build uses (`stops_others`).
+
+**A program started to outlive its command.** Stopped at the 1,800 s limit, the same builder ran
+SysBench again with `start /B cmd /C "…"` "so it isn't killed by the command timeout": nothing
+would have stopped it or its emulators. Auto mode refuses starting a program to run on (`start`,
+`Start-Process` without `-Wait`, `nohup`, `setsid`, `disown`, a lone `&` in sh) and says how to run
+it within the limits (`detaches`).
 
 **Emulated machines a build left behind.** The same builder made a new qvm VM for each probe and
 left twenty stopped ones in its qvm home. A turn's end removes the build's stopped machines that
 have been idle for 30 minutes (`IDLE_VM`): only ones made since the project and named in its own
 activity log, so older VMs in a shared home, which others made, are kept.
+Its probes also left machines running "for more looks": 18 at once, the emulator slowed, and a
+SysBench run hit its 30-minute limit. A turn lasts hours, so a clean-up only at its end is too late:
+every few minutes (`VM_SWEEP`) the build's running machines quiet for an hour (`IDLE_RUNNING_VM`)
+are stopped, by the same rules of whose they are.
 
 **A reply cut off read as a finished step.** When a model's reply hit the output limit with no
 tool call, the loop ended the turn, and for a builder an ended turn means "check me": the System 6
@@ -402,6 +451,9 @@ to carry on (`MAX_CUT_OFFS` in a row); only a reply that ends on its own ends th
 A reply can also end on its own and still not be done: "Fixing it and re-running:" with no call
 sent the same build to another early check. A reply that ends announcing a step is asked to make
 the call (`MAX_ANNOUNCED` in a row).
+And an empty one (no words, no call, right after writing a script it meant to run) sent it to a
+check in the middle of measuring its image: an empty reply is asked to carry on (`MAX_EMPTY`), and
+left out of the conversation, as some APIs refuse an empty message.
 
 **A loop that only ends at its step cap.** A builder on an API backend may take 400 steps in one
 step of the run, and each step sends the whole conversation again: one stage spent 9.4M tokens on

@@ -961,6 +961,7 @@ Rizin debug session status	Status der Rizin-Debug-Sitzung
 Rough guide:	Grobe Orientierung:
 Run	Ausführen
 Run a Frida script	Ein Frida-Skript ausführen
+Call a Frida script's function	Eine Funktion eines Frida-Skripts aufrufen
 Run a build command	Einen Build-Befehl ausführen
 Run a scripted Electron session	Eine skriptgesteuerte Electron-Sitzung ausführen
 Run a scripted web session	Eine skriptgesteuerte Websitzung ausführen

@@ -12,6 +12,9 @@ use std::path::PathBuf;
 /// The session tool's id: every MCP server lists it, so `doctor` looks for it.
 pub const SESSION_TOOL: &str = "core_session_show";
 
+/// The tool that opens a target: a build remembers what its builder opened with it.
+pub const OPEN_TOOL: &str = "core_target_open";
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

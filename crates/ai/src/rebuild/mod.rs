@@ -1566,9 +1566,14 @@ impl Worker {
         }
         let mut reply = String::new();
         let mut failed = None;
+        let mut swept = std::time::Instant::now();
         loop {
             if self.stop.is_cancelled() {
                 agent.stop();
+            }
+            if swept.elapsed() >= VM_SWEEP {
+                swept = std::time::Instant::now();
+                self.clear_idle_vms(ws);
             }
             for e in agent.poll() {
                 if matches!(e, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. }) {
@@ -1590,14 +1595,16 @@ impl Worker {
                     // builder's job (they apply the approval policy themselves). Running the
                     // original and the build (the Runtime tools: playing, picturing, watching) is
                     // allowed when the person turned on runtime study or the play check, which
-                    // are their say-so for exactly that; nothing else runs.
+                    // are their say-so for exactly that. Frida, which runs code inside the
+                    // original (High accuracy's routine cases), only with runtime study, and the
+                    // tools reach only the project's and the original's programs. Nothing else.
                     AgentEvent::ConsentNeeded { call_id, tool, .. } => {
                         let toolset = self.engine.registry().get(tool).map(|s| s.toolset);
-                        let runtime_allowed = {
+                        let allowed_runs = {
                             let s = self.engine.session();
-                            s.settings.runtime_study || s.settings.build.play_check
+                            RunsAllowed { runtime: s.settings.runtime_study || s.settings.build.play_check, study: s.settings.runtime_study }
                         };
-                        let allowed = build_consent(toolset, runtime_allowed);
+                        let allowed = build_consent(toolset, allowed_runs);
                         agent.answer_consent(call_id, allowed);
                         answered = Some(if allowed { String::new() } else { consent_refused_note(tool) });
                     }
@@ -1614,6 +1621,20 @@ impl Worker {
                                 }
                             }
                             None => ws.manifest.decompiled = true,
+                        }
+                    }
+                    // What the builder opened, so a later run opens it again (`reopen_target`).
+                    AgentEvent::ToolFinished { tool, ok, .. }
+                        if *ok && self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::session_tools::OPEN_TOOL) =>
+                    {
+                        let active = self.engine.session().active().ok().map(|open| craft_anything_engine::target::TargetContext::from_target(&open.target));
+                        // Saved now: a builder's turn lasts hours, and a run that stops mid-turn
+                        // would reopen what it had before.
+                        if active.is_some() && active != ws.manifest.builder_target {
+                            ws.manifest.builder_target = active;
+                            if let Err(e) = ws.save() {
+                                log::warn!("Couldn't save the builder's target: {}", e.message);
+                            }
                         }
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
@@ -1657,10 +1678,11 @@ impl Worker {
         }
     }
 
-    /// The emulated machines this build left stopped and idle ([`IDLE_VM`]) in the qvm homes it
-    /// used (its commands' `QVM_HOME`, and Craft Anything's own), removed when a turn ends: the
-    /// System 6 builder made a new one for each probe and left twenty behind. Only machines made
-    /// since the project was and named in its activity log are its; a running one is never touched.
+    /// The emulated machines this build left running unused ([`IDLE_RUNNING_VM`]: stopped) or
+    /// stopped and idle ([`IDLE_VM`]: removed) in the qvm homes it used (its commands' `QVM_HOME`,
+    /// and Craft Anything's own), every [`VM_SWEEP`] during a turn and when it ends: the System 6
+    /// builder made a new one for each probe and left twenty behind, and once 18 running at once.
+    /// Only machines made since the project was and named in its activity log are its.
     fn clear_idle_vms(&mut self, ws: &Workspace) {
         let (program, own_home, roms) = {
             let s = self.engine.session();
@@ -1676,10 +1698,15 @@ impl Worker {
         let named = |name: &str| vm_named_in(&log, name);
         // Not stopped by a pause: it runs at a pause too, and takes seconds.
         let cancel: craft_anything_engines::qvm::Cancel = Arc::new(|| false);
-        let mut removed = Vec::new();
+        let (mut removed, mut stopped) = (Vec::new(), Vec::new());
         for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
             let q = craft_anything_engines::qvm::Qvm { program: program.clone(), home, rompath: roms.clone() };
+            stopped.extend(craft_anything_engines::qvm::stop_idle_running(&q, &named, since, IDLE_RUNNING_VM, &cancel));
             removed.extend(craft_anything_engines::qvm::remove_idle_stopped(&q, &named, since, IDLE_VM, &cancel));
+        }
+        if !stopped.is_empty() {
+            let text = format!("Stopped {} emulated machine(s) this build had left running unused for an hour: {}.", stopped.len(), stopped.join(", "));
+            self.emit(RunEvent::Agent(AgentEvent::Status { text }));
         }
         if !removed.is_empty() {
             let text = format!("Removed {} stopped emulated machine(s) this build had left idle: {}.", removed.len(), removed.join(", "));
@@ -1763,6 +1790,13 @@ fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, running: Arc<Atom
 
 /// How long a stopped machine a build made sits untouched before it's taken as left behind.
 pub const IDLE_VM: Duration = Duration::from_secs(30 * 60);
+/// How long a running machine a build made goes with nothing in its folder changing (no serial
+/// output, no command) before it's stopped: longer than [`IDLE_VM`], as a long program run may be
+/// using one quietly.
+pub const IDLE_RUNNING_VM: Duration = Duration::from_secs(60 * 60);
+/// How often, during a turn, the build's idle machines are looked for: a builder's turn can run
+/// for hours, and the System 6 builder's left 18 running before one ended.
+pub const VM_SWEEP: Duration = Duration::from_secs(5 * 60);
 
 /// Whether `name` appears in `log` as a whole word (a VM name the build's own commands used:
 /// `vm create bp3`, `--vm s6-q`, `quickprobe.py … dp-vm …`).
@@ -1949,14 +1983,24 @@ pub(crate) fn switched_engine(recorded: &str, app: &Path) -> Option<&'static sta
 /// person can allow it.
 pub(crate) fn consent_refused_note(tool: &str) -> String {
     format!(
-        "The build didn't let the builder run {tool}: a build allows its Build tools, and the runtime tools when runtime study or the play check is on. To allow it, run {tool} yourself or turn those on in Settings."
+        "The build didn't let the builder run {tool}: a build allows its Build tools, the runtime tools when runtime study or the play check is on, and Frida when runtime study is on. To allow it, run {tool} yourself or turn those on in Settings."
     )
 }
 
-pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, runtime_allowed: bool) -> bool {
+/// What the person's settings let a build's builder run besides its Build tools.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunsAllowed {
+    /// Runtime study or the play check is on: playing, picturing and watching programs.
+    pub runtime: bool,
+    /// Runtime study is on: studying the original as it runs, Frida's instrumentation included.
+    pub study: bool,
+}
+
+pub(crate) fn build_consent(toolset: Option<craft_anything_engine::Toolset>, allowed: RunsAllowed) -> bool {
     match toolset {
         Some(craft_anything_engine::Toolset::Build) => true,
-        Some(craft_anything_engine::Toolset::Runtime) => runtime_allowed,
+        Some(craft_anything_engine::Toolset::Runtime) => allowed.runtime,
+        Some(craft_anything_engine::Toolset::Frida) => allowed.study,
         _ => false,
     }
 }

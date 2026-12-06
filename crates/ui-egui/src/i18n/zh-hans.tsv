@@ -961,6 +961,7 @@ Rizin debug session status	Rizin 调试会话状态
 Rough guide:	大致参考：
 Run	运行
 Run a Frida script	运行 Frida 脚本
+Call a Frida script's function	调用 Frida 脚本的函数
 Run a build command	运行构建命令
 Run a scripted Electron session	运行 Electron 会话脚本
 Run a scripted web session	运行网页会话脚本

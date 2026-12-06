@@ -530,6 +530,10 @@ been run live.
 - [ ] Send pictures to a chat or question on an API backend that can see, not only to a builder
 - [ ] Offer `compact_effort` and `pick_effort` in Settings → AI (with `auto_compact` and
       `pick_tools`, which are config-only too), and refuse a level the backend's API doesn't take
+- [ ] Send a request's own `max_tokens` to OpenAI-style servers when it's a deliberate cap (a
+      compaction's notes, a tool pick): only `answer_cap` is sent today, so the System 6 builder's
+      merges ran to 15,000-19,000 tokens against a cap of 10,000; a cut-off answer then needs its
+      stop reason handled (keep the notes as they were rather than a merge cut short)
 - [ ] When a server refuses `reasoning_effort` for a model (400 naming it), say so and offer
       "server default", rather than failing every request until the setting is changed
 - [x] Auto-compaction for API backends: `auto_compact` with `compact_chunk_tokens` and
@@ -1283,7 +1287,9 @@ Gaps found while using the app for real projects.
       — claimed: Afloat16, branch bugfix/r2.9-atomic-temp-creation-20261103b
 - [x] A prompt brought back with Up keeps its pictures (their paths are absolute, so they don't
       come back after the project is moved)
-- [ ] Change a project's builder from its page (a tool, so the CLI and MCP can too) — in PR #245
+- [x] Change a project's builder from the CLI and MCP: `project_builder_set`, with `default`
+      giving it back to the app's choice — PR #1833
+- [ ] Change a project's builder from its page, through that same tool (the app's own control)
 - [x] `chat --backend <a name that is turned off>` and `compare` refuse it before model or
       agent setup: `AiHub::start` checks `enabled` and says how to turn it on or choose another
       — PR #1008; claimed: Codex, branch bugfix/r2.9-disabled-chat-backend
@@ -1540,8 +1546,17 @@ to the project next.
 An open lane: anyone may take these at any time.
 
 ### R3.3 Frida sessions for real
-Owner: open · Status: todo
-- [ ] Replace the in-memory session bookkeeping with real attach, resume and detach
+Owner: open · Status: in progress
+- [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a helper on
+      Frida's own Python module holds each session (`FridaHost`), `frida_script_call` calls a loaded
+      script's export, and a build's builder may use Frida with runtime study on, only on the
+      project's and the original's programs
+- [x] Run the session tools against a real program with Frida installed: Frida 17.29.0 on
+      Windows 11, a 64-bit and a 32-bit program, through `a_live_session_calls_the_programs_own_functions`
+      (spawn paused, load, call exports paused and running, resume, show, unload, end and stop,
+      and the one-shot `frida_instrument_run`)
+- [ ] The same against a real game (SCZ, VB6) and on macOS and Linux; `frida_devices_find` and
+      `frida_targets_list` weren't part of the live run
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression

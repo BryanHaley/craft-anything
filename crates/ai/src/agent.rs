@@ -45,6 +45,13 @@ pub const MAX_ANNOUNCED: u32 = 2;
 /// What a model is told when its reply announced a step and made no call.
 pub const ANNOUNCED_NOTE: &str = "Your reply ended announcing a next step but made no tool call, so nothing ran. Make the call now. If you're done, say so in a sentence that doesn't end with a colon.";
 
+/// Empty replies in a row (no words, no tool call) that the loop asks to carry on, before it takes
+/// the step as done.
+pub const MAX_EMPTY: u32 = 2;
+/// What a model is told when its reply was empty.
+pub const EMPTY_NOTE: &str =
+    "Your reply was empty: no words and no tool call, so nothing ran. Carry on with your next step. If you're done, say so in a sentence.";
+
 /// Whether a reply's text ends announcing what comes next ("…and re-running:"), the way a model
 /// writes just before a tool call it then didn't make.
 pub fn announces_a_step(text: &str) -> bool {
@@ -56,6 +63,50 @@ pub fn announces_a_step(text: &str) -> bool {
 pub const FACTS_NUDGE_PERCENT: u64 = 85;
 /// What a builder is told shortly before its conversation is compacted.
 pub const FACTS_BEFORE_COMPACTION: &str = "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail; scratch/FACTS.md comes back word for word. Before you carry on, write into scratch/FACTS.md everything you've worked out that isn't there yet: addresses, offsets, layouts, measured results, and what's verified and how.";
+/// Characters of the facts file past which the reminder also asks for it to be kept consistent.
+/// The System 6 builder's reached 1.3 MB of entries appended one after another, corrections
+/// after the claims they corrected, and it spent two hours re-measuring a rule because "my notes
+/// disagree".
+pub const LARGE_FACTS_CHARS: usize = 200_000;
+
+/// The reminder sent before a compaction, for a facts file of `chars` characters (`None`: not
+/// there or unreadable). A large one comes back only in part, so it says so, and asks for wrong
+/// entries to be corrected where they stand rather than contradicted further down.
+pub fn facts_reminder(chars: Option<usize>) -> String {
+    match chars {
+        Some(n) if n >= LARGE_FACTS_CHARS => format!(
+            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top. Nothing is lost by shortening it: the version before is kept in {}/, to search when you need something you took out.",
+            n / 1024,
+            crate::compact::MAX_FACTS_CHARS,
+            craft_anything_engine::tools::build_tools::FACTS_HISTORY_DIR
+        ),
+        _ => FACTS_BEFORE_COMPACTION.to_string(),
+    }
+}
+
+/// Pages of the facts file read to measure it ([`facts_size`]): 64 of 256 KiB is 16 MiB.
+const MAX_FACTS_PAGES: usize = 64;
+
+/// How many characters the facts file holds, all of it. `build_file_read` returns one page of up
+/// to 256 KiB, and the System 6 builder's 1.4 MB file was measured from its first page alone, so
+/// the reminder told it the file was 255 KB. Reads page after page; past [`MAX_FACTS_PAGES`] the
+/// count is what was read. None: no facts file.
+fn facts_size(host: &dyn ToolHost) -> Option<usize> {
+    let mut chars = 0usize;
+    let mut offset = 0usize;
+    for _ in 0..MAX_FACTS_PAGES {
+        let input = json!({"path": crate::compact::FACTS_FILE, "offset": offset});
+        let v = host.call("build_file_read", input, false, CancelToken::default()).ok()?.to_json();
+        let page = v.get("result").unwrap_or(&v);
+        chars = chars.saturating_add(page.get("text").and_then(Value::as_str)?.chars().count());
+        let lines = page.get("lines").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        if page.get("more").and_then(Value::as_bool) != Some(true) || lines == 0 {
+            break;
+        }
+        offset = offset.saturating_add(lines);
+    }
+    Some(chars)
+}
 
 /// What a model is told when its reply was cut off at the output limit.
 pub const CUT_OFF_NOTE: &str = "Your reply was cut off at the output limit before it finished. Carry on from where it stopped. Keep replies short, and write anything long (code, notes) to files with the file tools, in parts.";
@@ -694,6 +745,8 @@ impl AgentLoop {
         let mut cut_offs = 0u32;
         // Replies in a row that announced a step and made no call (see [`MAX_ANNOUNCED`]).
         let mut announced = 0u32;
+        // Empty replies in a row (see [`MAX_EMPTY`]).
+        let mut empty = 0u32;
         self.failed_builds = 0;
         loop {
             if self.stop.is_stopped() {
@@ -750,6 +803,7 @@ impl AgentLoop {
             }
             if !uses.is_empty() {
                 announced = 0;
+                empty = 0;
             }
             match result.stop {
                 StopReason::Refusal => {
@@ -846,6 +900,20 @@ impl AgentLoop {
                     self.emit(AgentEvent::Status { text: "It said what it would do next but didn't do it; asking it to carry on…".into() });
                     self.host.journal("announced_without_call", json!({"in_a_row": announced}));
                     self.history.push(Msg::user_text(ANNOUNCED_NOTE.to_string()));
+                    self.save_transcript();
+                }
+                // An empty reply (the System 6 builder's, right after writing a script it meant to
+                // run) isn't the step done either: taking it so sent the build to a check round in
+                // the middle of measuring its image. The reply itself is left out (some APIs refuse
+                // an empty message); the note joins the last message from the person's side.
+                StopReason::EndTurn if uses.is_empty() && empty < MAX_EMPTY && result.message.text().trim().is_empty() => {
+                    empty += 1;
+                    self.emit(AgentEvent::Status { text: "Its reply was empty; asking it to carry on…".into() });
+                    self.host.journal("empty_reply", json!({"in_a_row": empty}));
+                    match self.history.last_mut() {
+                        Some(last) if last.role == Speaker::User => last.blocks.push(Block::Text { text: EMPTY_NOTE.to_string() }),
+                        _ => self.history.push(Msg::user_text(EMPTY_NOTE.to_string())),
+                    }
                     self.save_transcript();
                 }
                 _ => {
@@ -1094,17 +1162,21 @@ impl AgentLoop {
                 && self.cfg.plan_nudge.is_some()
                 && !self.facts_nudged
                 && size.saturating_mul(100) >= budget.saturating_mul(FACTS_NUDGE_PERCENT)
-                && let Some(last) = self.history.last_mut().filter(|m| m.role == Speaker::User)
+                && self.history.last().is_some_and(|m| m.role == Speaker::User)
             {
-                self.facts_nudged = true;
-                last.blocks.push(Block::Text { text: FACTS_BEFORE_COMPACTION.to_string() });
-                self.host.journal("facts_nudge", json!({"size": size, "budget": budget}));
+                let facts = self.facts_chars();
+                let text = facts_reminder(facts);
+                if let Some(last) = self.history.last_mut() {
+                    self.facts_nudged = true;
+                    last.blocks.push(Block::Text { text });
+                    self.host.journal("facts_nudge", json!({"size": size, "budget": budget, "facts_chars": facts}));
+                }
             }
             return Ok(None);
         }
         if let Some(cfg) = self.chain.get(self.current).and_then(|slot| slot.compact) {
             // The system prompt and the tools can't be compacted: when they are what's over, a
-            // conversation already within a quarter has nothing to give, and compacting it on
+            // conversation already within a third has nothing to give, and compacting it on
             // every step would only lose it.
             if estimate <= budget / crate::compact::TARGET_DIVISOR {
                 return Ok(None);
@@ -1170,7 +1242,7 @@ impl AgentLoop {
         Ok(accounted)
     }
 
-    /// Compact the conversation to a quarter of `budget` with requests to this backend, none of
+    /// Compact the conversation to a third of `budget` with requests to this backend, none of
     /// which carry tools or the conversation besides the part being read. Returns their usage.
     /// The builder's facts file ([`crate::compact::FACTS_FILE`]) as the notes carry it, read with
     /// its own tool; `None` outside a build or before it wrote one. Cut to
@@ -1181,6 +1253,31 @@ impl AgentLoop {
         let v = out.to_json();
         let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.trim().to_string();
         (!text.is_empty()).then(|| crate::compact::hypotheses_block(&text))
+    }
+
+    /// The files the conversation worked on, with their length and outline as they are now, so
+    /// after a compaction the builder reads the part it needs rather than each file again.
+    fn working_set_text(&self) -> Option<String> {
+        let files: Vec<(String, Option<(String, usize)>)> = crate::compact::files_worked_on(&self.history)
+            .into_iter()
+            .map(|path| {
+                let read = self.host.call("build_file_read", json!({"path": path}), false, CancelToken::default()).ok().and_then(|out| {
+                    let v = out.to_json();
+                    let v = v.get("result").unwrap_or(&v);
+                    let text = v.get("text").and_then(Value::as_str)?.to_string();
+                    let lines = v.get("total_lines").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| text.lines().count());
+                    Some((text, lines))
+                });
+                (path, read)
+            })
+            .collect();
+        crate::compact::working_set_block(&files)
+    }
+
+    /// How long the facts file is, in characters (up to the first page a read returns, which is
+    /// past [`LARGE_FACTS_CHARS`]); `None` when it isn't there.
+    fn facts_chars(&self) -> Option<usize> {
+        facts_size(self.host.as_ref())
     }
 
     fn facts_text(&self) -> Option<String> {
@@ -1231,11 +1328,12 @@ impl AgentLoop {
         let stop = self.stop.clone();
         // The builder's facts file comes back word for word: notes round and reword the numbers it
         // keeps (addresses, offsets, layouts).
-        let recall = [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let recall =
+            [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text(), self.working_set_text()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n");
         let recall = (!recall.is_empty()).then_some(recall);
         let recall = recall.as_deref();
         let result = {
@@ -1272,7 +1370,7 @@ impl AgentLoop {
                 let text = if p.pass == 1 {
                     format!("Compacting the conversation: part {} of {}…", p.index, p.count)
                 } else {
-                    "The notes are still over a quarter of the limit; shortening them…".to_string()
+                    "The notes are still over a third of the limit; shortening them…".to_string()
                 };
                 let _ = events.send(AgentEvent::Status { text });
             };
@@ -2277,6 +2375,11 @@ pub(crate) mod tests {
                     json!({"path": crate::compact::FACTS_FILE, "text": "Zombie sight: 400 world units (FUN_00482490 at 0x484920).\n"}),
                 ));
             }
+            if id == "build_file_read"
+                && let Some(path) = input.get("path").and_then(Value::as_str).filter(|p| p.starts_with("app/src/part"))
+            {
+                return Ok(ToolOutput::Value(json!({"path": path, "text": "pub fn part() {}\nstruct Note;\n", "total_lines": 2})));
+            }
             Ok(ToolOutput::Value(json!({"ran": id})))
         }
         fn journal(&self, kind: &str, entry: Value) {
@@ -2680,6 +2783,44 @@ pub(crate) mod tests {
         assert_eq!(asked, 1, "an ordinary ending ends the step");
         let (asked, _) = run((0..10).map(|i| said(&format!("Step {i}:"))).collect());
         assert_eq!(asked as u32, MAX_ANNOUNCED + 1, "not forever");
+    }
+
+    /// The System 6 builder wrote a script it meant to run and then sent an empty reply (3 tokens,
+    /// no words, no call); taken as done, the build went to a check round in the middle of its
+    /// measurement. An empty reply is asked to carry on, a few times in a row at most, and the
+    /// empty message never reaches the next request.
+    #[test]
+    fn an_empty_reply_is_asked_to_carry_on() {
+        let empty = || turn(vec![], StopReason::EndTurn);
+        let said = |t: &str| turn(vec![Block::Text { text: t.into() }], StopReason::EndTurn);
+        let run = |turns: Vec<Result<TurnResult, ToolError>>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+            let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
+            let slot = ModelSlot {
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 50,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { beginner: true, ..LoopConfig::default() }).unwrap();
+            c.send("build it");
+            drain_until_done(&mut c, |_, _| {});
+            let n = seen.lock().unwrap().len();
+            (n, seen)
+        };
+        let look = turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let (asked, seen) = run(vec![look, empty(), said("Measured: 17 KB.")]);
+        assert_eq!(asked, 3, "asked again after the empty reply, then finished");
+        let second = seen.lock().unwrap()[2].clone();
+        assert!(second.last().is_some_and(|m| m.role == Speaker::User && m.text().contains("Your reply was empty")), "{second:?}");
+        assert!(second.iter().all(|m| !(m.role == Speaker::Assistant && m.blocks.is_empty())), "no empty message is sent: {second:?}");
+        let (asked, _) = run((0..10).map(|_| empty()).collect());
+        assert_eq!(asked as u32, MAX_EMPTY + 1, "not forever");
     }
 
     /// A reply cut off at the output limit with no tool call is asked to carry on, not taken as the
@@ -3124,15 +3265,15 @@ pub(crate) mod tests {
     }
 
     /// `auto_compact` on a backend: past its limit, the oldest part becomes notes, and the
-    /// conversation ends at a quarter of the limit, its usage counted for the message.
+    /// conversation ends at a third of the limit, its usage counted for the message.
     #[test]
-    fn auto_compaction_replaces_the_middle_with_notes_under_a_quarter_of_the_limit() {
+    fn auto_compaction_replaces_the_middle_with_notes_under_a_third_of_the_limit() {
         let history = long_build(30);
         let budget = context::estimate_tokens(&history) - 100;
         let (mut agent, events, host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app. Read app/src/part0.rs to app/src/part28.rs."]);
         let used = agent.fit_context("A system prompt.", &[]).unwrap();
         assert!(used.is_some(), "the compaction request's usage is counted");
-        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        assert!(context::estimate_tokens(&agent.history) <= budget / crate::compact::TARGET_DIVISOR);
         assert_eq!(agent.history[0].text(), "Build a notes app", "the request stays word for word");
         assert!(agent.history.iter().any(|m| m.text().contains("app/src/part28.rs")), "the notes replace the middle");
         let statuses: Vec<String> = events.try_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
@@ -3172,6 +3313,70 @@ pub(crate) mod tests {
         assert_eq!(nudged(&agent), 0);
     }
 
+    /// The System 6 builder's facts file reached 1.3 MB of entries appended one after another,
+    /// corrections after the claims they corrected; it spent two hours re-measuring a rule because
+    /// its notes disagreed, and the reminder still said the file "comes back word for word". Past
+    /// [`LARGE_FACTS_CHARS`] the reminder says only its start comes back and asks for wrong entries
+    /// to be corrected where they stand; a small or missing file gets the reminder as it was.
+    #[test]
+    fn a_large_facts_file_is_asked_to_be_kept_consistent() {
+        assert_eq!(facts_reminder(None), FACTS_BEFORE_COMPACTION);
+        assert_eq!(facts_reminder(Some(LARGE_FACTS_CHARS - 1)), FACTS_BEFORE_COMPACTION);
+        let large = facts_reminder(Some(1_300_000));
+        assert!(large.contains("scratch/FACTS.md is 1269 KB now"), "{large}");
+        assert!(large.contains(&format!("only its first {} characters come back", crate::compact::MAX_FACTS_CHARS)), "{large}");
+        assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
+        assert!(!large.contains("comes back word for word"), "not true of a large file: {large}");
+        assert!(large.contains("the version before is kept in scratch/facts-history/"), "{large}");
+    }
+
+    /// A host whose facts file comes back in pages of two lines, as `build_file_read` pages a
+    /// large one.
+    struct PagedFacts(Vec<String>);
+
+    impl ToolHost for PagedFacts {
+        fn tools(&self, _enabled: &BTreeSet<Toolset>) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        fn toolset_of(&self, _id: &str) -> Option<Toolset> {
+            Some(Toolset::Core)
+        }
+        fn call(&self, _id: &str, input: Value, _consent: bool, _c: CancelToken) -> Result<ToolOutput, ToolError> {
+            let start = input["offset"].as_u64().unwrap_or(0) as usize;
+            let page: Vec<&String> = self.0.iter().skip(start).take(2).collect();
+            let text: String = page
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{l}
+"
+                    )
+                })
+                .collect();
+            Ok(ToolOutput::Value(json!({"offset": start, "lines": page.len(), "more": start + page.len() < self.0.len(), "text": text})))
+        }
+        fn journal(&self, _kind: &str, _entry: Value) {}
+        fn investigation(&self) -> String {
+            String::new()
+        }
+        fn clean_room(&self) -> bool {
+            false
+        }
+        fn title(&self, id: &str) -> String {
+            id.into()
+        }
+    }
+
+    /// The reminder told the System 6 builder its 1.4 MB facts file was 255 KB: it was measured
+    /// from the first page `build_file_read` returns. Every page counts.
+    #[test]
+    fn the_facts_file_is_measured_whole_not_by_its_first_page() {
+        let lines: Vec<String> = (0..5).map(|i| "x".repeat(10 + i)).collect();
+        let whole: usize = lines.iter().map(|l| l.len() + 1).sum();
+        assert_eq!(facts_size(&PagedFacts(lines)), Some(whole));
+        assert_eq!(facts_size(&PagedFacts(Vec::new())), Some(0));
+    }
+
     /// A live build's notes rounded and reworded the addresses it had found. The builder's facts
     /// file comes back after each compaction word for word, and again after the next one, once.
     #[test]
@@ -3189,6 +3394,22 @@ pub(crate) mod tests {
         agent.cfg.context_tokens = context::estimate_tokens(&agent.history) - 100;
         agent.fit_context("A system prompt.", &[]).unwrap();
         assert_eq!(carried(&agent), 1);
+    }
+
+    /// After each compaction the System 6 builder read the same files again, whole, to find where
+    /// it was. The notes list the files it worked on, newest first, with their length and outline
+    /// as they are on disk now, so it can read only the part it needs.
+    #[test]
+    fn the_files_worked_on_come_back_with_their_outlines_after_a_compaction() {
+        let history = long_build(30);
+        let budget = context::estimate_tokens(&history) - 100;
+        let (mut agent, _events, _host) = compacting_loop(history, budget, 1, vec!["Goal: a notes app."]);
+        agent.fit_context("A system prompt.", &[]).unwrap();
+        let notes = agent.history.iter().map(Msg::text).find(|t| t.contains("The files you worked on")).expect("the files are listed");
+        let newest = notes.find("- app/src/part29.rs (2 lines)").expect("newest first, with its length");
+        assert!(notes[newest..].starts_with("- app/src/part29.rs (2 lines)\n  L1: pub fn part() {}\n  L2: struct Note;"), "{notes}");
+        let older = notes.find("- app/src/part20.rs").expect("ten of them");
+        assert!(newest < older && !notes.contains("app/src/part19.rs"), "{notes}");
     }
 
     /// Opus was held to 120,000 tokens by a setting while its model takes far more. Once its window
@@ -3372,7 +3593,7 @@ pub(crate) mod tests {
         assert_eq!(scale_from(100, 0), 2.0, "no estimate doesn't divide by zero");
     }
 
-    /// Keeping too much word for word can't reach a quarter: compaction keeps less instead of
+    /// Keeping too much word for word can't reach a third: compaction keeps less instead of
     /// stopping the turn (an unattended build has nobody to change compact_keep), and when even
     /// that can't fit, the turn ends with what to change.
     #[test]
@@ -3381,7 +3602,7 @@ pub(crate) mod tests {
         let budget = context::estimate_tokens(&history) - 100;
         let (mut agent, _events, _host) = compacting_loop(history.clone(), budget, 20, vec!["Goal: a notes app.", "Goal: a notes app."]);
         assert!(agent.fit_context("A system prompt.", &[]).unwrap().is_some(), "compacted");
-        assert!(context::estimate_tokens(&agent.history) <= budget / 4);
+        assert!(context::estimate_tokens(&agent.history) <= budget / crate::compact::TARGET_DIVISOR);
         // Notes that never get short enough: the turn ends, naming the settings.
         let long = "word ".repeat(40_000);
         let (mut agent, _events, _host) = compacting_loop(history, budget, 20, vec![long.as_str(); 12]);

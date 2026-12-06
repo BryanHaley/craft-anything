@@ -45,6 +45,17 @@ impl Worker {
         if open {
             return Ok(());
         }
+        // What the builder had open last, with how it opened it (a raw ROM's architecture and
+        // entry point), before the program the study looked at.
+        if deep && let Some(last) = ws.manifest.builder_target.clone() {
+            let restored = self.engine.session().restore_targets(std::slice::from_ref(&last));
+            match restored {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.step(ws, Step::Build, Status::Building, &format!("Couldn't open {} again for the builder: {}", last.path.display(), e.message))?;
+                }
+            }
+        }
         let Some(program) = program_to_reopen(&ws.manifest.target, kind, deep) else { return Ok(()) };
         if let Err(e) = self.call("core_target_open", json!({"path": program.display().to_string()})) {
             if e.code == ErrorCode::Cancelled {

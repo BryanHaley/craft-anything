@@ -18,13 +18,14 @@
 //! pick_tools = true
 //! tool_limit = 128
 //! # Past context_tokens, read the oldest part in chunks and replace it with notes, keeping the
-//! # first and last two messages from each side word for word, until a quarter of it is used.
+//! # first and last two messages from each side word for word, until a third of it is used.
 //! auto_compact = true
 //! compact_chunk_tokens = 16000
 //! compact_keep = 2
 //! # How hard the model thinks while compacting (low unless set) and picking tools (its own
-//! # level unless set).
-//! compact_effort = "low"
+//! # level unless set). Notes are copying, not reasoning: on a self-hosted Qwen only "none"
+//! # turns its thinking off ("low" still thinks, and wrote twice the notes' length in thought).
+//! compact_effort = "none"
 //! pick_effort = "low"
 //! # The model can look at pictures (API backends): builders are sent the ones they open.
 //! vision = true
@@ -129,7 +130,7 @@ pub struct BackendOptions {
     pub tool_budget_tokens: Option<u32>,
     /// API backends: when the conversation outgrows `context_tokens` (or the window its server
     /// reported), separate requests read its oldest part in chunks and replace it with notes that
-    /// keep every path and id, until it fits in a quarter of that limit (see [`crate::compact`]).
+    /// keep every path and id, until it fits in a third of that limit (see [`crate::compact`]).
     /// Off unless set: the oldest tool results are shortened and one summary is asked for instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
@@ -143,6 +144,8 @@ pub struct BackendOptions {
     pub compact_keep: Option<u32>,
     /// How hard the model thinks while writing compaction notes: `none` to `max` (an OpenAI-style
     /// API takes `none` to `high`). Unset sends Claude `low` and an OpenAI-style API its own level.
+    /// On a self-hosted Qwen only `none` turns thinking off: at `low` the System 6 builder's
+    /// compactions wrote 12,000-15,000 tokens of thought beside 10,000 of notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_effort: Option<Effort>,
     /// How hard the second session thinks while picking tools (`pick_tools`). Unset uses the

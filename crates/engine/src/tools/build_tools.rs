@@ -220,8 +220,23 @@ fn as_text(bytes: &[u8]) -> Option<String> {
     (controls * 50 <= s.len().max(1)).then(|| s.to_string())
 }
 
+/// The tool `program` names, when it names one of ours rather than a program: the System 6
+/// builder ran `build_program_run` on `native_function_emulate` twice and was told the program
+/// "isn't installed or isn't on your PATH", which points the wrong way.
+fn tool_named(program: &str) -> Option<&'static str> {
+    let name = program.trim();
+    if name.is_empty() || name.contains(['/', '\\', '.', ' ']) {
+        return None;
+    }
+    crate::tools::all().into_iter().map(|s| s.id).find(|id| *id == name)
+}
+
 fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ProgramParams = parse_params(params)?;
+    if let Some(id) = tool_named(&p.program) {
+        return Err(ToolError::invalid(format!("{id} is one of your tools, not a program: call {id} itself, with its own parameters."))
+            .with_remediation("build_program_run runs a program file: one in the project (a path like bin/tool.exe) or one on PATH."));
+    }
     let ws = workspace(ctx)?;
     let program = program_path(ctx, &ws, &p.program)?;
     let cwd = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
@@ -825,8 +840,12 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             "Add new facts with append: true, correct one with build_file_edit, or write the whole file again with every fact that still holds.",
         ));
     }
+    let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
+    if let Some(kept) = kept {
+        out["kept_earlier"] = json!(kept);
+    }
     if let Some(note) = place_note(&ws, &path) {
         out["note"] = json!(note);
     }
@@ -842,6 +861,51 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 
 /// Below this size, a rewrite of scratch/FACTS.md isn't checked for what it drops.
 const FACTS_GUARD: usize = 1024;
+
+/// Where earlier versions of scratch/FACTS.md are kept when a write shortens it: searchable, and
+/// never read into the conversation unless the builder looks.
+pub const FACTS_HISTORY_DIR: &str = "scratch/facts-history";
+/// Earlier versions kept; the oldest go past this.
+const FACTS_HISTORY_KEEP: usize = 10;
+/// At most one kept version in this long: a tidy made of many small edits keeps the version
+/// before its first one.
+const FACTS_HISTORY_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Before a write makes scratch/FACTS.md shorter, keep the version on disk in
+/// [`FACTS_HISTORY_DIR`], so what's corrected or tidied away can still be searched for. Asked
+/// to keep its 1.3 MB of notes consistent, the System 6 builder would drop entries, and nothing
+/// would have held them. Returns the kept copy's path as the builder names it.
+pub(super) fn keep_facts_version(ws: &Workspace, path: &Path, new: &str) -> Option<String> {
+    if path != ws.scratch_dir().join("FACTS.md") {
+        return None;
+    }
+    let old = std::fs::read_to_string(path).ok()?;
+    if new.len() >= old.len() || old.len() < FACTS_GUARD {
+        return None;
+    }
+    let dir = ws.root.join(FACTS_HISTORY_DIR);
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("FACTS-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    let now = std::time::SystemTime::now();
+    if kept.last().is_some_and(|(t, _)| now.duration_since(*t).is_ok_and(|d| d < FACTS_HISTORY_EVERY)) {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let secs = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let copy = dir.join(format!("FACTS-{secs}.md"));
+    craft_anything_platform::fs::write_atomic(&copy, old.as_bytes()).ok()?;
+    kept.push((now, copy.clone()));
+    for (_, gone) in kept.iter().take(kept.len().saturating_sub(FACTS_HISTORY_KEEP)) {
+        let _ = std::fs::remove_file(gone);
+    }
+    Some(shown(ws, &copy))
+}
 
 fn build_file_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: RestoreParams = parse_params(params)?;
@@ -899,8 +963,13 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
         }
     };
+    let kept = keep_facts_version(&ws, &path, &new);
     write_checked(ctx, &path, &new)?;
-    Ok(ToolOutput::Value(json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }})))
+    let mut out = json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }});
+    if let Some(kept) = kept {
+        out["kept_earlier"] = json!(kept);
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 /// What to run after a build command that succeeded, set by a higher layer (the OS kind boots the
@@ -1099,8 +1168,27 @@ pub fn python_utf8_args(program: &Path, args: &[String]) -> Option<Vec<String>> 
     (python && isolated && !already).then(|| ["-X".to_string(), "utf8".to_string()].into_iter().chain(args.iter().cloned()).collect())
 }
 
+/// Why a command line with a line break in it is refused where commands run in cmd (Windows): cmd
+/// reads a command only up to its first line break and runs that, so the rest was dropped and the
+/// command still exited 0. The System 6 builder sent 104 such commands in two days (`python -I -c
+/// "` and the program on the next lines), each printing nothing, and came to know it as "the
+/// empty-stdout issue".
+pub fn multi_line_refusal(command: &str, windows: bool) -> Option<ToolError> {
+    let lines = command.trim().lines().filter(|l| !l.trim().is_empty()).count();
+    (windows && lines > 1).then(|| {
+        ToolError::invalid(format!(
+            "This command has {lines} lines, and commands here run in cmd, which reads only up to the first line break: the rest would be dropped without a word."
+        ))
+        .with_remediation("Write the program to a script file with build_file_write and run the file (`python -I scratch\\x.py`), give a program its text as one argument with build_program_run (program `python`, args `[\"-I\", \"-c\", \"…\"]`), or join commands on one line with `&&`.")
+        .with_details(json!({"reason": "multi_line_command", "lines": lines}))
+    })
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
+    if let Some(e) = multi_line_refusal(&p.command, cfg!(windows)) {
+        return Err(e);
+    }
     let ws = workspace(ctx)?;
     approve(ctx, "Bash", &json!({"command": p.command}))?.map_err(refused)?;
     let app = ws.app_dir();
@@ -1337,6 +1425,41 @@ mod tests {
         call(&e, "build_file_write", json!({"path": "app/notes.txt", "content": "x"})).unwrap();
     }
 
+    /// Asked to keep its 1.3 MB facts file consistent, the System 6 builder would correct and drop
+    /// entries, and nothing would hold what it dropped. A write that shortens the file keeps the
+    /// version before in scratch/facts-history/ (at most one each half hour, ten in all), searchable
+    /// and never read unless the builder looks; one that grows it, or another file, keeps nothing.
+    #[test]
+    fn a_write_that_shortens_the_facts_keeps_the_version_before() {
+        let (_dir, ws, e) = building();
+        let history = ws.root.join(FACTS_HISTORY_DIR);
+        let kept = || std::fs::read_dir(&history).map(|d| d.flatten().map(|f| f.path()).collect::<Vec<_>>()).unwrap_or_default();
+        let facts: String = (0..80).map(|i| format!("- fact {i}: offset 0x{i:x}\n")).collect();
+        let v = call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": facts})).unwrap();
+        assert!(v.get("kept_earlier").is_none() && kept().is_empty(), "a new file: nothing before it");
+        call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- fact 80\n", "append": true})).unwrap();
+        assert!(kept().is_empty(), "growing it keeps nothing");
+        // Corrected in place, shorter: the version before is kept, and the result says where.
+        let before = std::fs::read_to_string(ws.scratch_dir().join("FACTS.md")).unwrap();
+        let v = call(&e, "build_file_edit", json!({"path": "scratch/FACTS.md", "old_text": "- fact 3: offset 0x3\n", "new_text": ""})).unwrap();
+        let named = v["kept_earlier"].as_str().expect("named in the result").to_string();
+        assert!(named.starts_with("scratch/facts-history/FACTS-") && named.ends_with(".md"), "{named}");
+        assert_eq!(kept().len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept()[0]).unwrap(), before, "the version before, whole");
+        // Another shortening within the half hour (a tidy of many edits) keeps no second copy.
+        let v = call(&e, "build_files_edit", json!({"edits": [{"path": "scratch/FACTS.md", "old_text": "- fact 4: offset 0x4\n", "new_text": ""}]})).unwrap();
+        assert!(v.get("kept_earlier").is_none() && kept().len() == 1, "{v}");
+        // Once the last copy is older than that, the next shortening keeps another.
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&kept()[0]).unwrap().set_modified(old).unwrap();
+        let v = call(&e, "build_files_edit", json!({"edits": [{"path": "scratch/FACTS.md", "old_text": "- fact 5: offset 0x5\n", "new_text": ""}]})).unwrap();
+        assert!(v["kept_earlier"].is_string() && kept().len() == 2, "{v}");
+        // Any other file shortened keeps nothing.
+        call(&e, "build_file_write", json!({"path": "scratch/notes.md", "content": "a long note\n".repeat(200)})).unwrap();
+        call(&e, "build_file_write", json!({"path": "scratch/notes.md", "content": "short"})).unwrap();
+        assert_eq!(kept().len(), 2);
+    }
+
     /// The xv6 build broke three files with a PowerShell replace and rebuilt them from its own
     /// transcript: a snapshot before each command brings a file back in one call.
     #[test]
@@ -1535,6 +1658,31 @@ mod tests {
         assert!(err.message.contains("dev servers"), "{}", err.message);
     }
 
+    /// cmd runs a command only up to its first line break: the System 6 builder's 104 multi-line
+    /// commands (`python -I -c "` with the program below it) each exited 0 having printed nothing.
+    /// Where commands run in cmd, one with more than one line is refused, saying how to run it.
+    #[test]
+    fn a_multi_line_command_is_refused_where_cmd_would_drop_its_other_lines() {
+        let program = "cd /d D:\\p && python -I -c \"\nimport re\nprint(1)\"";
+        let e = multi_line_refusal(program, true).expect("refused on Windows");
+        assert!(e.message.contains("3 lines") && e.message.contains("first line break"), "{}", e.message);
+        let how = e.remediation.unwrap();
+        assert!(how.contains("build_file_write") && how.contains("build_program_run") && how.contains("&&"), "{how}");
+        assert_eq!(e.details.unwrap()["reason"], "multi_line_command");
+        assert!(multi_line_refusal(program, false).is_none(), "sh reads every line");
+        assert!(multi_line_refusal("cargo build\n", true).is_none(), "a trailing line break is one line");
+        assert!(multi_line_refusal("cargo build && cargo test", true).is_none());
+        assert!(multi_line_refusal("\n\ncargo build\n\n", true).is_none());
+        // Through the tool, before anything runs.
+        let (_d, _ws, e) = building();
+        let got = call(&e, "build_command_run", json!({"command": "echo one\necho two"}));
+        if cfg!(windows) {
+            assert!(got.unwrap_err().message.contains("first line break"));
+        } else {
+            assert!(got.is_ok());
+        }
+    }
+
     /// The lz4 run: `cargo build 2>&1 | grep … | head` exited 0 with nothing printed while the
     /// build had 9 errors, and a script printed a PowerShell error but exited 0.
     #[test]
@@ -1641,6 +1789,25 @@ mod tests {
         assert!(ws.app_dir().join("s.plain.lz4").is_file());
         let v = call(&e, "build_command_run", json!({"command": "echo built"})).unwrap();
         assert!(v.get("warnings").is_none(), "only files this run made: {v}");
+    }
+
+    /// The System 6 builder ran `build_program_run` on `native_function_emulate` and was told it
+    /// "isn't installed or isn't on your PATH". A tool's name is answered as a tool, before
+    /// anything is looked up or run; a program that only looks like one is still looked for.
+    #[test]
+    fn a_tools_name_given_as_a_program_says_to_call_the_tool() {
+        let (_d, _ws, e) = building();
+        let err = call(&e, "build_program_run", json!({"program": "native_function_emulate"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert!(
+            err.message.contains("native_function_emulate is one of your tools") && err.message.contains("call native_function_emulate itself"),
+            "{}",
+            err.message
+        );
+        assert_eq!(tool_named(" build_file_read "), Some("build_file_read"));
+        for not in ["native_function_emulate.exe", "bin/native_function_emulate", "python", "", "run tools"] {
+            assert_eq!(tool_named(not), None, "{not:?}");
+        }
     }
 
     /// The lz4 run lost about 25 minutes to quoting in probe scripts. A program runs with its
@@ -1804,8 +1971,14 @@ mod tests {
         let lost = call(&e, "build_command_run", json!({"command": "cd app && echo built"})).unwrap();
         assert_eq!(lost["succeeded"], false, "{lost}");
         assert!(lost["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lost}");
-        let lines = call(&e, "build_command_run", json!({"command": "cd app\necho built"})).unwrap();
-        assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lines}");
+        let lines = call(&e, "build_command_run", json!({"command": "cd app\necho built"}));
+        if cfg!(windows) {
+            // cmd would run only the first line: refused (see multi_line_refusal).
+            assert!(lines.unwrap_err().message.contains("first line break"));
+        } else {
+            let lines = lines.unwrap();
+            assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lines}");
+        }
         // Live, its first command was `cargo new app`, which made a project in app/app/.
         let nested = call(&e, "build_command_run", json!({"command": "mkdir app && cd app && echo [package]> Cargo.toml"})).unwrap();
         assert!(nested["note"].as_str().is_some_and(|n| n.contains("This made a project in app/app/")), "{nested}");

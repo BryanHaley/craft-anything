@@ -12,7 +12,7 @@ pub type TargetId = String;
 
 /// Metadata handed to an agent's MCP session. No file contents or caches cross the command
 /// line; Deep mode reloads and verifies the file, while Clean room keeps only this metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TargetContext {
     pub path: PathBuf,

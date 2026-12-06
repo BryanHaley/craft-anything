@@ -961,6 +961,7 @@ Rizin debug session status	Rizin hata ayıklama oturum durumu
 Rough guide:	Kaba kılavuz:
 Run	Çalıştır
 Run a Frida script	Bir Frida betiği çalıştır
+Call a Frida script's function	Bir Frida betiğinin işlevini çağır
 Run a build command	Bir derleme komutu çalıştır
 Run a scripted Electron session	Betikli bir Electron oturumu çalıştır
 Run a scripted web session	Betikli bir web oturumu çalıştır
