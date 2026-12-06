@@ -250,14 +250,23 @@ fn tool_named(program: &str) -> Option<&'static str> {
 
 /// A note for a failed run whose relative paths name files that aren't in the folder it ran in
 /// but are in the project folder: the System 6 builder ran `python -I scratch/x.py bin/probe/…`
-/// from rebuild/ (and was told it ran in app/), and Python couldn't find the script.
+/// from rebuild/ (and was told it ran in app/), and Python couldn't find the script. Paths are
+/// also read inside an argument: its `python -I -c "…sys.path.insert(0,'tools/macfiles')…"` named
+/// them in quotes inside the script.
 fn paths_from_elsewhere(cwd: &std::path::Path, root: &std::path::Path, ran_in: &str, program: &str, args: &[String]) -> Option<String> {
-    let misplaced: Vec<&str> = std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .filter(|a| a.contains(['/', '\\']) && !std::path::Path::new(a).is_absolute() && !a.starts_with('-'))
-        .filter(|a| !cwd.join(a).exists() && root.join(a).exists())
-        .take(5)
-        .collect();
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-');
+    let mut misplaced: Vec<&str> = Vec::new();
+    for arg in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        // The whole argument, then each path-like piece of it (split at quotes, commas, brackets…).
+        for piece in std::iter::once(arg).chain(arg.split(|c: char| !path_char(c))) {
+            let piece = piece.trim();
+            let looks = piece.contains(['/', '\\']) && !std::path::Path::new(piece).is_absolute() && !piece.starts_with('-');
+            if looks && !misplaced.contains(&piece) && !cwd.join(piece).exists() && root.join(piece).exists() {
+                misplaced.push(piece);
+            }
+        }
+    }
+    misplaced.truncate(5);
     let first = misplaced.first()?;
     let up = if ran_in == "the project folder" { String::new() } else { "../".repeat(ran_in.trim_end_matches('/').split('/').count()) };
     Some(format!(
@@ -1630,6 +1639,11 @@ mod tests {
         assert_eq!(paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-I".into(), "scratch/gone.py".into()]), None);
         let two = paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["scratch/x.txt".into(), "source/rom.txt".into()]).unwrap();
         assert!(two.contains("scratch/x.txt, source/rom.txt are in the project folder"), "{two}");
+        // Inside a script given with -c: `sys.path.insert(0,'tools/bin')` and a quoted file.
+        let script = "import sys,pathlib; sys.path.insert(0,'tools/bin'); import cc; print(pathlib.Path('source/rom.txt').read_bytes())";
+        let inside = paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-I".into(), "-c".into(), script.into()]).unwrap();
+        assert!(inside.contains("tools/bin, source/rom.txt are in the project folder") && inside.contains("../tools/bin"), "{inside}");
+        assert_eq!(paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-c".into(), "print('a/b', 1/2)".into()]), None);
     }
 
     #[test]

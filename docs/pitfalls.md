@@ -1440,7 +1440,7 @@ about what the builder did reads every tool that does it, in the folder that kin
 for every run outside scratch/, while an OS project's runs happen in `rebuild/`; the System 6
 builder gave paths from the project folder (`python -I scratch/x.py bin/probe/…`) and the script
 wasn't found, 54 times. A result names the folder that was used, from the same value that chose
-it, and a failure whose paths would have been found from the project folder says so.
+it, and a failure whose paths would have been found from the project folder says so, inside a script too (`python -c "…'tools/macfiles'…"`).
 
 **A replacement read as a template.** `build_files_edit` with `regex` handed `new_text` to the
 regex crate, which reads every `$word` as a capture group and writes nothing for one that doesn't
