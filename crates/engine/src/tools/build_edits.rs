@@ -15,6 +15,8 @@ use std::path::PathBuf;
 
 /// Where the record of hypotheses is shown to the builder, and kept through compaction.
 pub const HYPOTHESES_FILE: &str = "scratch/HYPOTHESES.md";
+/// The tool that keeps the record; its answer is the whole record.
+pub const HYPOTHESIS_TOOL: &str = "build_hypothesis_note";
 /// The record's data, versioned.
 const HYPOTHESES_DATA: &str = "scratch/hypotheses.json";
 const HYPOTHESES_VERSION: u32 = 1;
@@ -47,7 +49,7 @@ pub fn specs() -> Vec<ToolSpec> {
             build_files_edit,
         ),
         spec(
-            "build_hypothesis_note",
+            HYPOTHESIS_TOOL,
             "Note a hypothesis",
             "Keep a record of the ideas you test while debugging (scratch/HYPOTHESES.md, kept word for word through compaction): open one, rule it out or confirm it with the evidence (the probe and what it showed), or reopen one. Returns the whole record. The record is working notes, not facts: an idea ruled out by a probe that measured the wrong thing was ruled out wrongly, so reopen one when something contradicts it.",
             "Keeps track of what the builder has tried while debugging.",

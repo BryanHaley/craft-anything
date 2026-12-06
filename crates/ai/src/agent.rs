@@ -73,12 +73,12 @@ pub const LARGE_FACTS_CHARS: usize = 200_000;
 /// The reminder sent before a compaction, for a facts file of `chars` characters (`None`: not
 /// there or unreadable). A large one comes back only in part, so it says so, and asks for wrong
 /// entries to be corrected where they stand rather than contradicted further down.
-pub fn facts_reminder(chars: Option<usize>) -> String {
+pub fn facts_reminder(chars: Option<usize>, limit: u64) -> String {
     match chars {
         Some(n) if n >= LARGE_FACTS_CHARS => format!(
             "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top. Nothing is lost by shortening it: the version before is kept in {}/, to search when you need something you took out.",
             n / 1024,
-            crate::compact::MAX_FACTS_CHARS,
+            crate::compact::for_limit(crate::compact::MAX_FACTS_CHARS, limit),
             craft_anything_engine::tools::build_tools::FACTS_HISTORY_DIR
         ),
         _ => FACTS_BEFORE_COMPACTION.to_string(),
@@ -1418,7 +1418,7 @@ impl AgentLoop {
                 && self.history.last().is_some_and(|m| m.role == Speaker::User)
             {
                 let facts = self.facts_chars();
-                let text = facts_reminder(facts);
+                let text = facts_reminder(facts, budget);
                 if let Some(last) = self.history.last_mut() {
                     self.facts_nudged = true;
                     last.blocks.push(reminder(text));
@@ -1435,7 +1435,7 @@ impl AgentLoop {
                 return Ok(None);
             }
             let overhead = scaled(context::estimate_overhead(system, tools));
-            return self.compact(cfg, budget, size, overhead);
+            return self.compact(cfg, budget, size, overhead, system, tools);
         }
         // Use the same approximate scale to judge the trimmed history before the next turn.
         let scale = size as f64 / estimate as f64;
@@ -1505,12 +1505,12 @@ impl AgentLoop {
     /// The builder's facts file ([`crate::compact::FACTS_FILE`]) as the notes carry it, read with
     /// its own tool; `None` outside a build or before it wrote one. Cut to
     /// [`crate::compact::MAX_FACTS_CHARS`], saying so.
-    fn hypotheses_text(&self) -> Option<String> {
+    fn hypotheses_text(&self, limit: u64) -> Option<String> {
         let input = json!({"path": crate::compact::HYPOTHESES_FILE});
         let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
         let v = out.to_json();
         let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.trim().to_string();
-        (!text.is_empty()).then(|| crate::compact::hypotheses_block(&text))
+        (!text.is_empty()).then(|| crate::compact::hypotheses_block(&text, limit))
     }
 
     /// The files the conversation worked on, with their length and outline as they are now, so
@@ -1538,7 +1538,7 @@ impl AgentLoop {
         facts_size(self.host.as_ref())
     }
 
-    fn facts_text(&self) -> Option<String> {
+    fn facts_text(&self, limit: u64) -> Option<String> {
         let input = json!({"path": crate::compact::FACTS_FILE});
         let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
         let v = out.to_json();
@@ -1546,7 +1546,7 @@ impl AgentLoop {
         if text.is_empty() {
             return None;
         }
-        Some(crate::compact::facts_block(&text))
+        Some(crate::compact::facts_block(&text, limit))
     }
 
     /// What to say when the person's `context_tokens` holds the model to less than half of what its
@@ -1565,7 +1565,18 @@ impl AgentLoop {
         })
     }
 
-    fn compact(&mut self, cfg: crate::compact::Compaction, budget: u64, size: u64, overhead: u64) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
+    /// `system` and `tools` are what the next request sends (and, within a turn, what the last one
+    /// sent): the new notes are asked for after the conversation with them, so a server that keeps
+    /// its cache reads only the request for notes.
+    fn compact(
+        &mut self,
+        cfg: crate::compact::Compaction,
+        budget: u64,
+        size: u64,
+        overhead: u64,
+        system: &str,
+        tools: &[ToolDef],
+    ) -> Result<Option<(Usage, Option<f64>)>, ToolError> {
         if !self.said_window_cap
             && let Some(note) = self.window_cap_note()
         {
@@ -1586,12 +1597,16 @@ impl AgentLoop {
         let stop = self.stop.clone();
         // The builder's facts file comes back word for word: notes round and reword the numbers it
         // keeps (addresses, offsets, layouts).
-        let recall =
-            [self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()), self.facts_text(), self.hypotheses_text(), self.working_set_text()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n\n");
+        let recall = [
+            self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()),
+            self.facts_text(budget),
+            self.hypotheses_text(budget),
+            self.working_set_text(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
         let recall = (!recall.is_empty()).then_some(recall);
         let recall = recall.as_deref();
         let result = {
@@ -1600,11 +1615,12 @@ impl AgentLoop {
             let meter = &mut self.meter;
             let host = &self.host;
             let prices = &self.cfg.prices;
-            let mut ask = |a: crate::compact::Ask<'_>| -> Result<String, ToolError> {
-                let messages = [Msg::user_text(a.prompt)];
+            let scale = self.token_scale;
+            // One request to the backend, metered and journaled; both kinds of request use it, one
+            // at a time.
+            let send = std::cell::RefCell::new(|req: TurnRequest<'_>, in_place: bool| -> Result<crate::model::TurnResult, ToolError> {
                 let slot = chain.get_mut(current).ok_or_else(|| ToolError::internal("No backend is left to compact with."))?;
-                let chosen = slot.compact.and_then(|c| c.effort);
-                let req = TurnRequest { system: a.system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: a.max_tokens, reasoning: chosen };
+                let req = TurnRequest { reasoning: slot.compact.and_then(|c| c.effort), ..req };
                 let r = slot.model.turn(&req, &mut |_| {}, &stop)?;
                 let cost = price::cost(&r.model, &r.usage, prices, local);
                 meter.add(r.usage, cost);
@@ -1619,10 +1635,49 @@ impl AgentLoop {
                         "backend": slot.name, "model": r.model, "input_tokens": r.usage.input_tokens,
                         "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
                         "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
-                        "effort": chosen.unwrap_or(Effort::Low).as_str(), "purpose": "compaction",
+                        "effort": req.reasoning.unwrap_or(Effort::Low).as_str(), "purpose": "compaction", "in_place": in_place,
                     }),
                 );
+                Ok(r)
+            });
+            let busy = || ToolError::internal("A compaction request was sent while another was still going.");
+            let mut ask = |a: crate::compact::Ask<'_>| -> Result<String, ToolError> {
+                let messages = [Msg::user_text(a.prompt)];
+                let req = TurnRequest { system: a.system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: a.max_tokens, reasoning: None };
+                let r = (send.try_borrow_mut().map_err(|_| busy())?)(req, false)?;
                 Ok(r.message.text())
+            };
+            let mut in_place = |p: crate::compact::InPlace<'_>| -> Result<Option<String>, ToolError> {
+                // The conversation the server last read, with the request for notes after it (in the
+                // same message as the last results, as a request can't have two from one side).
+                let instructions = format!("\n\n{}", p.instructions);
+                let mut messages = p.messages.to_vec();
+                match messages.last_mut() {
+                    Some(last) if last.role == Speaker::User => last.blocks.push(Block::Text { text: instructions }),
+                    _ => messages.push(Msg::user_text(instructions)),
+                }
+                // With room for the answer: one that wouldn't fit isn't sent.
+                let request = ((context::estimate_tokens(&messages) as f64 * scale) as u64).saturating_add(overhead).saturating_add(u64::from(p.max_tokens));
+                if request > budget {
+                    host.journal("compaction_in_place", json!({"sent": false, "request": request, "budget": budget}));
+                    return Ok(None);
+                }
+                let req = TurnRequest { system, messages: &messages, tools, effort: Effort::Low, max_tokens: p.max_tokens, reasoning: None };
+                let r = match (send.try_borrow_mut().map_err(|_| busy())?)(req, true) {
+                    Ok(r) => r,
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(e) => {
+                        host.journal("compaction_in_place", json!({"sent": true, "error": e.message}));
+                        return Ok(None);
+                    }
+                };
+                // Asked not to, a model may still carry on with the task: its call isn't run, and
+                // the notes are written the other way.
+                if r.message.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+                    host.journal("compaction_in_place", json!({"sent": true, "called_a_tool": true}));
+                    return Ok(None);
+                }
+                Ok(Some(r.message.text()))
             };
             let mut progress = |p: crate::compact::Progress| {
                 let text = if p.pass == 1 {
@@ -1632,7 +1687,7 @@ impl AgentLoop {
                 };
                 let _ = events.send(AgentEvent::Status { text });
             };
-            crate::compact::compact_with(&history, cfg, budget, recall, &mut ask, &mut progress)
+            crate::compact::compact_in_place(&history, cfg, budget, recall, &mut ask, Some(&mut in_place), &mut progress)
         };
         match result {
             Ok(done) => {
@@ -3625,7 +3680,7 @@ pub(crate) mod tests {
         assert!(agent.step_reminder(later).is_none());
         assert!(agent.step_reminder(later + STEP_NUDGE_AFTER).unwrap().contains("\"Run the commands\""));
         // The record is kept through compaction word for word, labelled as working notes.
-        let block = crate::compact::hypotheses_block("- H1 [ruled out] wrong stack pointer\n  - ruled out: sp=0x3fe0");
+        let block = crate::compact::hypotheses_block("- H1 [ruled out] wrong stack pointer\n  - ruled out: sp=0x3fe0", crate::compact::REFERENCE_LIMIT);
         assert!(block.contains("sp=0x3fe0") && block.contains("reopen an entry"), "{block}");
     }
 
@@ -3853,6 +3908,84 @@ pub(crate) mod tests {
         assert!(journal.iter().any(|(kind, e)| kind == "context" && e["action"] == "compaction"), "{journal:?}");
     }
 
+    /// A model that records each request's instructions, tool names and messages.
+    /// Each request a [`RequestLog`] saw: its instructions, tool names and messages.
+    type Requests = Arc<Mutex<Vec<(String, Vec<String>, Vec<Msg>)>>>;
+
+    struct RequestLog {
+        turns: VecDeque<Result<TurnResult, ToolError>>,
+        seen: Requests,
+    }
+
+    impl ChatModel for RequestLog {
+        fn turn(&mut self, req: &TurnRequest<'_>, _on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            self.seen.lock().unwrap().push((req.system.to_string(), req.tools.iter().map(|t| t.name.clone()).collect(), req.messages.to_vec()));
+            self.turns.pop_front().unwrap_or_else(|| Err(ToolError::internal("script ended")))
+        }
+        fn model(&self) -> String {
+            "recorded".into()
+        }
+    }
+
+    /// A build past its limit, its last read long, and the compacting loop over it whose model
+    /// answers `answers` and records what it's sent.
+    fn recorded_compaction(answers: Vec<Result<TurnResult, ToolError>>) -> (Vec<Msg>, Vec<ToolDef>, AgentLoop, Arc<FakeHost>, Requests) {
+        let mut history = long_build(30);
+        history.push(Msg {
+            role: Speaker::Assistant,
+            blocks: vec![Block::ToolUse { id: "big".into(), name: "build_file_read".into(), input: json!({"path": "app/src/big.rs"}) }],
+        });
+        history.push(Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: "big".into(), content: "y".repeat(32_000), is_error: false }] });
+        let tools = vec![ToolDef { name: "build_file_read".into(), description: "Read a file".into(), schema: json!({"type": "object"}) }];
+        let size = context::estimate_tokens(&history) + context::estimate_overhead("A system prompt.", &tools);
+        let (mut agent, _events, host) = compacting_loop(history.clone(), size - 100, 1, vec![]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        agent.chain[0].model = Box::new(RequestLog { turns: answers.into(), seen: seen.clone() });
+        (history, tools, agent, host, seen)
+    }
+
+    /// The notes are asked for after the conversation the server has just read, with the same
+    /// instructions and tools, so a server that keeps its cache reads only the request: the System
+    /// 6 builder's summariser read about 80,000 tokens afresh at each compaction, the builder's own
+    /// requests 95,000 from the cache.
+    #[test]
+    fn compaction_asks_for_the_notes_after_the_conversation_the_server_has_read() {
+        let notes = "Where things stand: app/src/part29.rs is read; app/src/big.rs next.";
+        let (history, tools, mut agent, host, seen) = recorded_compaction(vec![turn(vec![Block::Text { text: notes.into() }], StopReason::EndTurn)]);
+        agent.fit_context("A system prompt.", &tools).unwrap().expect("compacted");
+        let seen = seen.lock().unwrap();
+        let [(system, names, messages)] = seen.as_slice() else { panic!("one request: {}", seen.len()) };
+        assert_eq!((system.as_str(), names.as_slice()), ("A system prompt.", ["build_file_read".to_string()].as_slice()));
+        // Word for word as sent, the request added to the last message (two from one side aren't allowed).
+        let n = messages.len();
+        assert_eq!(&messages[..n - 1], &history[..n - 1]);
+        let last = &messages[n - 1];
+        assert_eq!(&last.blocks[..history[n - 1].blocks.len()], history[n - 1].blocks.as_slice());
+        assert!(last.text().contains("This conversation is being compacted"), "{}", last.text());
+        assert_eq!(n, history.len() - 2, "the last reply and its result (keep = 1) stay, so they aren't sent");
+        assert!(agent.history.iter().any(|m| m.text().contains(notes)));
+        assert!(!agent.history.iter().any(|m| m.text().contains("This conversation is being compacted")), "the request isn't kept");
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["purpose"] == "compaction" && e["in_place"] == true), "{journal:?}");
+    }
+
+    /// A model that carries on with the task instead (a tool call) has its call ignored, and the
+    /// notes are written from the rendered conversation, with no tools.
+    #[test]
+    fn a_tool_call_instead_of_notes_falls_back_to_the_rendered_conversation() {
+        let call = turn(vec![Block::ToolUse { id: "x".into(), name: "build_file_read".into(), input: json!({"path": "app/src/big.rs"}) }], StopReason::ToolUse);
+        let notes = turn(vec![Block::Text { text: "Goal: a notes app. Read app/src/part0.rs to app/src/part29.rs.".into() }], StopReason::EndTurn);
+        let (_history, tools, mut agent, host, seen) = recorded_compaction(vec![call, notes]);
+        agent.fit_context("A system prompt.", &tools).unwrap().expect("compacted");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].0.contains("You keep the working notes") && seen[1].1.is_empty(), "{:.100}", seen[1].0);
+        assert!(agent.history.iter().any(|m| m.text().contains("app/src/part29.rs")));
+        assert!(!agent.history.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolUse { id, .. } if id == "x"))), "the call isn't kept or run");
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "compaction_in_place" && e["called_a_tool"] == true), "{journal:?}");
+    }
+
     /// A builder's conversation past [`FACTS_NUDGE_PERCENT`] of the limit that compacts it is told
     /// once to write its findings down first; not below it, not twice, not for a loop that isn't a
     /// builder's, and again only after a compaction.
@@ -3887,9 +4020,9 @@ pub(crate) mod tests {
     /// to be corrected where they stand; a small or missing file gets the reminder as it was.
     #[test]
     fn a_large_facts_file_is_asked_to_be_kept_consistent() {
-        assert_eq!(facts_reminder(None), FACTS_BEFORE_COMPACTION);
-        assert_eq!(facts_reminder(Some(LARGE_FACTS_CHARS - 1)), FACTS_BEFORE_COMPACTION);
-        let large = facts_reminder(Some(1_300_000));
+        assert_eq!(facts_reminder(None, crate::compact::REFERENCE_LIMIT), FACTS_BEFORE_COMPACTION);
+        assert_eq!(facts_reminder(Some(LARGE_FACTS_CHARS - 1), crate::compact::REFERENCE_LIMIT), FACTS_BEFORE_COMPACTION);
+        let large = facts_reminder(Some(1_300_000), crate::compact::REFERENCE_LIMIT);
         assert!(large.contains("scratch/FACTS.md is 1269 KB now"), "{large}");
         assert!(large.contains(&format!("only its first {} characters come back", crate::compact::MAX_FACTS_CHARS)), "{large}");
         assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
@@ -4005,9 +4138,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_long_facts_file_is_cut_and_says_where_the_rest_is() {
-        let short = crate::compact::facts_block("a = 1");
+        let short = crate::compact::facts_block("a = 1", crate::compact::REFERENCE_LIMIT);
         assert!(short.contains("<<<facts>>>\na = 1\n<<<end of facts>>>") && !short.contains("goes on"), "{short}");
-        let long = crate::compact::facts_block(&"x".repeat(crate::compact::MAX_FACTS_CHARS + 50));
+        let long = crate::compact::facts_block(&"x".repeat(crate::compact::MAX_FACTS_CHARS + 50), crate::compact::REFERENCE_LIMIT);
         assert!(long.contains("It goes on") && long.len() < crate::compact::MAX_FACTS_CHARS + 400);
     }
 

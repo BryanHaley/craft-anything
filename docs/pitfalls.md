@@ -605,6 +605,13 @@ a summariser rounds or rewords such values. Say what the domain's facts are and 
 copied exactly, and keep the originals somewhere the agent can search, since notes always lose
 something.
 
+**A side request that threw away the server's cache.** Compaction asked for its notes in a fresh
+request holding the conversation rendered as text, so a local server read 75,000-84,000 tokens
+afresh each time (about 2,600 cached, over three minutes before the first word), while the
+builder's own requests read 95,000 from its cache. A request about the conversation goes after the
+conversation as it was sent, with the same instructions and tools, and only then, if that can't
+work, as a request of its own; check `cache_read_tokens` in the journal for every kind of request.
+
 **A limit left unset is the largest one.** We sent OpenRouter no `max_tokens`, so it held the
 model's whole output limit (131,072 tokens for Kimi K3.1 Pro) against the key's credit, and a key
 with $35 left of its daily limit was refused with 402 before the model ran (#1213). When a service

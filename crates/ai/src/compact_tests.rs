@@ -303,9 +303,11 @@ fn a_request_repeated_inside_itself_is_kept_once() {
 
 #[test]
 fn every_reminder_the_loop_sends_is_marked_as_its_own() {
-    for text in
-        [crate::agent::study_nudge_text("app/"), crate::agent::facts_reminder(None), crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS))]
-    {
+    for text in [
+        crate::agent::study_nudge_text("app/"),
+        crate::agent::facts_reminder(None, crate::compact::REFERENCE_LIMIT),
+        crate::agent::facts_reminder(Some(crate::agent::LARGE_FACTS_CHARS), crate::compact::REFERENCE_LIMIT),
+    ] {
         let marked = format!("{}{text}", crate::agent::REMINDER_START);
         assert!(crate::agent::is_loop_text(&marked));
         assert!(crate::agent::is_loop_text(&text), "a reminder from before the mark: {text}");
@@ -653,7 +655,7 @@ fn notes_added_to_four_times_are_merged_into_one_set_and_a_long_merge_stays() {
         }
     }
     // Past the size cap, the notes are merged sooner.
-    let huge = format!("HUGE {}", "detail ".repeat(MAX_NOTES_CHARS / 7 + 10));
+    let huge = format!("HUGE {}", "detail ".repeat(for_limit(MAX_NOTES_CHARS, limit * 4) / 7 + 10));
     let first = compact(&history, cfg, limit * 4, &mut |_| Ok(huge.clone()), &mut |_| {});
     let first = first.unwrap();
     let again =
@@ -983,4 +985,191 @@ fn a_long_result_kept_word_for_word_is_cut_to_fit_before_anything_else() {
     // The newest answer's calls (the work in hand) stay whole.
     let Block::ToolUse { input, .. } = &cut[2].blocks[0] else { panic!("{cut:?}") };
     assert_eq!(input["content"].as_str().unwrap().len(), 60_000, "the newest write is kept whole");
+}
+
+/// The new notes are asked for at the end of the conversation as it was sent, so a server that
+/// keeps its cache reads only the request for them: the messages up to the first kept reply, word
+/// for word, earlier notes included, and nothing read in chunks.
+#[test]
+fn the_new_notes_are_asked_for_at_the_end_of_the_conversation_as_it_was_sent() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    // A first compaction leaves earlier notes in the conversation; more work follows them.
+    let first = compact(&history, cfg, limit, &mut |_| Ok("Goal: a notes app. Files: app/src/part0.rs".into()), &mut |_| {}).unwrap();
+    let mut again = first.history.clone();
+    again.extend(build(40).into_iter().skip(1));
+    let limit = estimate_tokens(&again);
+    let mut chunked = 0;
+    let mut asked: Vec<(Vec<Msg>, String, u32)> = Vec::new();
+    let mut in_place = |p: InPlace<'_>| -> Result<Option<String>, ToolError> {
+        asked.push((p.messages.to_vec(), p.instructions.to_string(), p.max_tokens));
+        Ok(Some("Where things stand: the window is next. Files: app/src/part39.rs".into()))
+    };
+    let mut progress = Vec::new();
+    let out = compact_in_place(
+        &again,
+        cfg,
+        limit,
+        None,
+        &mut |_| {
+            chunked += 1;
+            Ok("unused".into())
+        },
+        Some(&mut in_place),
+        &mut |p| progress.push((p.pass, p.index, p.count)),
+    )
+    .unwrap();
+    assert_eq!(chunked, 0, "nothing read in chunks");
+    assert_eq!((out.chunks, progress), (1, vec![(1, 1, 1)]));
+    let [(messages, instructions, max_tokens)] = asked.as_slice() else { panic!("one request: {}", asked.len()) };
+    // Word for word as sent, up to the first reply that stays.
+    assert_eq!(messages.as_slice(), &again[..messages.len()]);
+    assert_eq!(messages.last().map(|m| m.role), Some(Speaker::User));
+    assert_eq!(again[messages.len()].text(), "The app builds.", "the last reply (keep = 1) is kept, not covered");
+    assert!(messages.iter().any(|m| m.text().contains(NOTES_PREFIX)), "the earlier notes are in it as they were sent");
+    for words in [
+        "(From Craft Anything, not the person.)",
+        "starts \"(Earlier messages were\"",
+        "Don't call any tools",
+        "Where things stand",
+        "Findings about the original",
+        FACTS_FILE,
+    ] {
+        assert!(instructions.contains(words), "{words}: {instructions}");
+    }
+    assert!(*max_tokens >= 4_096);
+    // The answer is added after the earlier notes, as the chunked notes are.
+    let notes = out.history.iter().map(Msg::text).find(|t| t.contains(NOTES_OPEN)).unwrap();
+    assert!(notes.contains("Goal: a notes app.") && notes.contains(LATER_NOTES) && notes.contains("app/src/part39.rs"), "{notes}");
+    assert_shape(&out.history);
+    // Without earlier notes, the request says which part is replaced.
+    let mut said = String::new();
+    compact_in_place(
+        &history,
+        Compaction { keep: 2, ..cfg },
+        estimate_tokens(&history),
+        None,
+        &mut |_| Ok("unused".into()),
+        Some(&mut |p: InPlace<'_>| {
+            said = p.instructions.to_string();
+            Ok(Some("Goal: a notes app.".into()))
+        }),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(said.contains("everything after the person's first message and your first 2 replies"), "{said}");
+}
+
+/// When the notes can't be asked for that way (the request wouldn't fit, the model called a tool,
+/// the request failed, or it answered nothing), the rendered conversation is read in chunks as
+/// before; a stop is a stop.
+#[test]
+fn notes_not_asked_at_the_end_of_the_conversation_are_written_from_its_chunks() {
+    let history = build(40);
+    let limit = estimate_tokens(&history);
+    let cfg = Compaction { chunk_tokens: 4_000, keep: 1, effort: None };
+    type Answer = fn() -> Result<Option<String>, ToolError>;
+    let answers: [Answer; 3] = [|| Ok(None), || Ok(Some("  \n".into())), || Err(ToolError::internal("the server said no"))];
+    for answer in answers {
+        let mut model = Notes { seen: Vec::new(), words: 10 };
+        let out = compact_in_place(&history, cfg, limit, None, &mut |a| model.ask(a), Some(&mut |_: InPlace<'_>| answer()), &mut |_| {}).unwrap();
+        assert!(out.chunks > 1 && model.seen.len() == out.chunks, "read in chunks: {}", model.seen.len());
+        assert!(out.history.iter().any(|m| m.text().contains("app/src/part39.rs")));
+    }
+    let stopped =
+        compact_in_place(&history, cfg, limit, None, &mut |_| Ok("unused".into()), Some(&mut |_: InPlace<'_>| Err(ToolError::cancelled())), &mut |_| {});
+    assert!(matches!(stopped, Err(CompactError::Model(e)) if e.code == craft_anything_evidence::ErrorCode::Cancelled));
+}
+
+/// The summariser reads less of what's still on disk or comes back anyway: a file read's start, a
+/// hypothesis note's first line, other results' start and end; a failure up to the usual cap.
+#[test]
+fn the_summariser_reads_less_of_results_that_are_on_disk_or_kept() {
+    let call = |id: &str, name: &str| Msg {
+        role: Speaker::Assistant,
+        blocks: vec![Block::ToolUse { id: id.into(), name: name.into(), input: json!({"path": "app/src/a.rs"}) }],
+    };
+    let res =
+        |id: &str, content: String, is_error: bool| Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content, is_error }] };
+    let long = |c: char| format!("START{}END", c.to_string().repeat(20_000));
+    let text = render_all(&[
+        call("r", "build_file_read"),
+        res("r", long('f'), false),
+        call("h", craft_anything_engine::tools::build_edits::HYPOTHESIS_TOOL),
+        res("h", long('h'), false),
+        Msg {
+            role: Speaker::Assistant,
+            blocks: vec![Block::ToolUse {
+                id: "c".into(),
+                name: craft_anything_engine::tool_selection::CALL_TOOL.into(),
+                input: json!({"tool": "build_command_run", "arguments": {"command": "probe"}}),
+            }],
+        },
+        res("c", long('c'), false),
+        call("e", "build_command_run"),
+        res("e", long('e'), true),
+    ]);
+    let line = |label: &str, c: char| {
+        text.lines().find(|l| l.starts_with(label) && l.contains(&c.to_string().repeat(10))).unwrap_or_else(|| panic!("{label} {c}: {text:.2000}")).to_string()
+    };
+    let read = line("TOOL RESULT", 'f');
+    assert!(read.starts_with("TOOL RESULT: START") && read.chars().count() < 1_100 && read.contains("19008 more characters not shown here"), "{read:.200}");
+    let note = line("TOOL RESULT", 'h');
+    assert!(note.chars().count() < 400, "{}", note.len());
+    // A command's output: its start and its end, where a probe often prints what it found.
+    let ran = text.split("TOOL RESULT: START").nth(3).unwrap_or_else(|| panic!("{text:.3000}"));
+    let ran = ran.split("\nAGENT CALLED").next().unwrap();
+    assert!(ran.contains("characters not shown here") && ran.trim_end().ends_with("END"), "{ran:.200}");
+    assert!(ran.len() < 4_200, "{}", ran.len());
+    // A failure: why it failed is the lesson, read up to the usual cap.
+    let failed = text.split("TOOL FAILED: ").nth(1).unwrap();
+    assert!(failed.starts_with("START") && failed.len() > 7_900 && failed.len() < 8_100, "{}", failed.len());
+    // A result shorter than its cap is read whole.
+    let short = render_all(&[call("r", "build_file_read"), res("r", "a short file".into(), false)]);
+    assert!(short.contains("TOOL RESULT: a short file\n"), "{short}");
+}
+
+/// What compaction keeps grows with the limit, so the same code serves a 120,000-token window, a
+/// 256,000-token one and a 1,000,000-token one; below the size it was measured at it stays as it was.
+#[test]
+fn what_compaction_keeps_grows_with_the_limit() {
+    assert_eq!(for_limit(MAX_FACTS_CHARS, REFERENCE_LIMIT), MAX_FACTS_CHARS);
+    assert_eq!(for_limit(MAX_FACTS_CHARS, 32_000), MAX_FACTS_CHARS, "never below the floor");
+    assert_eq!(for_limit(MAX_FACTS_CHARS, 256_000), MAX_FACTS_CHARS * 256 / 120);
+    assert_eq!(for_limit(MAX_NOTES_CHARS, 1_000_000), MAX_NOTES_CHARS * 100 / 12);
+    assert_eq!(for_limit(usize::MAX, u64::MAX), usize::MAX, "no overflow");
+    let facts = "x".repeat(MAX_FACTS_CHARS * 2);
+    assert!(facts_block(&facts, REFERENCE_LIMIT).contains("It goes on"));
+    assert!(!facts_block(&facts, 256_000).contains("It goes on"), "a 256K window carries twice the facts");
+    assert!(crate::agent::facts_reminder(Some(1_300_000), 256_000).contains(&format!("only its first {} characters", MAX_FACTS_CHARS * 256 / 120)));
+    // The new notes may run longer for a larger window: the request for them says so.
+    let asked_for = |limit: u64| {
+        let mut history = build(40);
+        let scale = usize::try_from(limit / REFERENCE_LIMIT).unwrap().max(1);
+        for m in &mut history {
+            for b in &mut m.blocks {
+                if let Block::ToolResult { content, .. } = b {
+                    *content = content.repeat(scale);
+                }
+            }
+        }
+        let mut max = 0;
+        let cfg = Compaction { chunk_tokens: 200_000, keep: 1, effort: None };
+        compact_in_place(
+            &history,
+            cfg,
+            limit,
+            None,
+            &mut |_| Ok("unused".into()),
+            Some(&mut |p: InPlace<'_>| {
+                max = p.max_tokens;
+                Ok(Some("Goal: a notes app.".into()))
+            }),
+            &mut |_| {},
+        )
+        .unwrap();
+        max
+    };
+    assert!(asked_for(1_000_000) > asked_for(REFERENCE_LIMIT) * 4, "{} vs {}", asked_for(1_000_000), asked_for(REFERENCE_LIMIT));
 }
