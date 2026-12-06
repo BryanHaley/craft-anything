@@ -1442,6 +1442,12 @@ builder gave paths from the project folder (`python -I scratch/x.py bin/probe/â€
 wasn't found, 54 times. A result names the folder that was used, from the same value that chose
 it, and a failure whose paths would have been found from the project folder says so.
 
+**A replacement read as a template.** `build_files_edit` with `regex` handed `new_text` to the
+regex crate, which reads every `$word` as a capture group and writes nothing for one that doesn't
+exist; the System 6 builder's edit of build.sh came out without `$OBJDIR` and `$ROOT`. When text
+goes through a library's template syntax, escape what isn't meant for it (`groups_only`), and test
+with the text it will meet (a shell script's variables).
+
 **A promise made for one agent, shown for all.** The prompt box said every note is read "at its
 next step", but only Claude Code's tool hook claimed notes; a builder on a local model, whose turn
 runs for hours, left the note waiting while it took step after step. When the UI promises timing,

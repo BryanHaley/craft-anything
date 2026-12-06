@@ -90,6 +90,53 @@ pub struct EditsParams {
     pub dry_run: bool,
 }
 
+/// A regex edit's new text with only its references to the pattern's own groups kept (`$1`,
+/// `${1}`, `$name`, `${name}` for a group that exists); every other `$` is written as it is. The
+/// regex crate reads any `$word` as a group, empty when there's none, so the System 6 builder's
+/// edit of build.sh lost `$OBJDIR` and `$ROOT`; and it reads `$1abc` as a group named `1abc`,
+/// which is written here as `${1}abc`, the group followed by the text.
+fn groups_only(re: &regex::Regex, new: &str) -> String {
+    let named = |n: &str| re.capture_names().flatten().any(|g| g == n);
+    let numbered = |n: &str| n.parse::<usize>().is_ok_and(|i| i < re.captures_len());
+    let mut out = String::with_capacity(new.len());
+    let mut rest = new;
+    while let Some(at) = rest.find('$') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let after = rest.get(at + 1..).unwrap_or_default();
+        if let Some(tail) = after.strip_prefix('$') {
+            out.push_str("$$");
+            rest = tail;
+            continue;
+        }
+        if let Some(inner) = after.strip_prefix('{')
+            && let Some(close) = inner.find('}')
+        {
+            let name = inner.get(..close).unwrap_or_default();
+            out.push_str(if named(name) || numbered(name) { "$" } else { "$$" });
+            out.push('{');
+            rest = inner;
+            continue;
+        }
+        let word_len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+        let word = after.get(..word_len).unwrap_or_default();
+        let digits = word.find(|c: char| !c.is_ascii_digit()).unwrap_or(word.len());
+        if named(word) || numbered(word) {
+            out.push('$');
+        } else if digits > 0 && numbered(word.get(..digits).unwrap_or_default()) {
+            out.push_str("${");
+            out.push_str(word.get(..digits).unwrap_or_default());
+            out.push('}');
+            rest = after.get(digits..).unwrap_or_default();
+            continue;
+        } else {
+            out.push_str("$$");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One edit applied to `text`: the new text and how many places changed, or why it can't apply.
 fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
     if e.old_text.is_empty() {
@@ -100,7 +147,7 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
         let count = re.find_iter(text).count();
         return match (count, e.replace_all) {
             (0, _) => Err("the pattern matches nothing".into()),
-            (1, _) | (_, true) => Ok((re.replace_all(text, e.new_text.as_str()).into_owned(), count)),
+            (1, _) | (_, true) => Ok((re.replace_all(text, groups_only(&re, &e.new_text).as_str()).into_owned(), count)),
             (n, false) => Err(format!("the pattern matches {n} places; set replace_all, or make it match one")),
         };
     }
@@ -444,6 +491,26 @@ mod tests {
 
     fn call(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
         e.call(id, p, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
+    }
+
+    /// The System 6 builder's regex edit of build.sh wrote `cc -o $OBJDIR/x.o $ROOT/x.c` and got
+    /// `cc -o /x.o /x.c`: the regex crate read each `$word` as a group. Only the pattern's own groups
+    /// are filled in; every other `$` stays as written.
+    #[test]
+    fn a_regex_edit_keeps_dollars_that_name_no_group() {
+        let (ws, e) = building();
+        let sh = ws.app_dir().join("build.sh");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(&sh, "\tcc -o old.o old.c\n").unwrap();
+        let edit = |old: &str, new: &str| {
+            call(&e, "build_files_edit", json!({"edits": [{"path": "app/build.sh", "old_text": old, "new_text": new, "regex": true}]})).unwrap();
+            std::fs::read_to_string(&sh).unwrap()
+        };
+        assert_eq!(edit(r"\tcc -o (\w+)\.o (\w+)\.c", "\tcc -o $OBJDIR/$1.o ${ROOT}/$2.c $$HOME $"), "\tcc -o $OBJDIR/old.o ${ROOT}/old.c $HOME $\n");
+        // A group by number or name, and `$1abc` (to the crate, a group named `1abc`) as group 1 then text.
+        assert_eq!(edit(r"\$OBJDIR/(?P<stem>\w+)\.o", "${stem}_$1abc.o"), "\tcc -o old_oldabc.o ${ROOT}/old.c $HOME $\n");
+        let re = regex::Regex::new("(a)(?P<b>b)").unwrap();
+        assert_eq!(groups_only(&re, "$1 $2 $b ${b} $3 $c ${c} $10x $$ $"), "$1 $2 $b ${b} $$3 $$c $${c} $$10x $$ $$");
     }
 
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes
