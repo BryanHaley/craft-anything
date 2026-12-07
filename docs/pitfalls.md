@@ -611,6 +611,10 @@ afresh each time (about 2,600 cached, over three minutes before the first word),
 builder's own requests read 95,000 from its cache. A request about the conversation goes after the
 conversation as it was sent, with the same instructions and tools, and only then, if that can't
 work, as a request of its own; check `cache_read_tokens` in the journal for every kind of request.
+The first such request still read nothing from the cache (239,858 tokens, 0 cached): it asked for
+no thinking where the builder's turns ask for the server's default, and a thinking setting can
+change the prompt a chat template renders. A request meant to reuse the cache sends the same
+settings as the requests before it, not only the same messages.
 
 **A limit left unset is the largest one.** We sent OpenRouter no `max_tokens`, so it held the
 model's whole output limit (131,072 tokens for Kimi K3.1 Pro) against the key's credit, and a key

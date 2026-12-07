@@ -1407,10 +1407,14 @@ impl AgentLoop {
         if size > budget && self.learn_window() {
             budget = self.context_budget();
         }
-        if size <= budget {
+        let compacts = self.chain.get(self.current).is_some_and(|slot| slot.compact.is_some());
+        // A loop that compacts starts a little before the limit, with room for the notes to be asked
+        // for after the conversation as it was sent (`compact::in_place_room`); at most a sixteenth of
+        // the limit, which leaves the reminder below (at 85%) before it.
+        let room = if compacts { scaled(crate::compact::in_place_room(budget)).min(budget / 16) } else { 0 };
+        if size <= budget.saturating_sub(room) {
             // Nearly full: a builder that compacts is asked once to write its findings down first.
             // After the System 6 builder's compactions it redid work it had done but not written.
-            let compacts = self.chain.get(self.current).is_some_and(|slot| slot.compact.is_some());
             if compacts
                 && self.cfg.plan_nudge.is_some()
                 && !self.facts_nudged
@@ -1585,10 +1589,13 @@ impl AgentLoop {
         }
         let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
         let local = self.chain.get(self.current).is_some_and(|s| s.local);
+        let against = if size > budget {
+            format!("over its {budget}-token limit")
+        } else {
+            format!("nearly its {budget}-token limit, with room left to write the notes")
+        };
         self.emit(AgentEvent::Status {
-            text: format!(
-                "A request is about {size} tokens with the instructions and tools, over its {budget}-token limit; compacting the conversation's messages…"
-            ),
+            text: format!("A request is about {size} tokens with the instructions and tools, {against}; compacting the conversation's messages…"),
         });
         let mut total = Usage::default();
         let mut total_cost = Some(0.0);
@@ -1609,6 +1616,10 @@ impl AgentLoop {
         .join("\n\n");
         let recall = (!recall.is_empty()).then_some(recall);
         let recall = recall.as_deref();
+        // The request after the conversation asks for the thinking the loop's own turns ask for: a
+        // different level renders a different prompt on some servers (llama.cpp with Qwen), and
+        // the System 6 builder's first one at 256,000 tokens read nothing from the cache.
+        let (usual_effort, usual_reasoning) = (self.effort(), self.cfg.reasoning);
         let result = {
             let current = self.current;
             let chain = &mut self.chain;
@@ -1620,7 +1631,7 @@ impl AgentLoop {
             // at a time.
             let send = std::cell::RefCell::new(|req: TurnRequest<'_>, in_place: bool| -> Result<crate::model::TurnResult, ToolError> {
                 let slot = chain.get_mut(current).ok_or_else(|| ToolError::internal("No backend is left to compact with."))?;
-                let req = TurnRequest { reasoning: slot.compact.and_then(|c| c.effort), ..req };
+                let req = if in_place { req } else { TurnRequest { reasoning: slot.compact.and_then(|c| c.effort), ..req } };
                 let r = slot.model.turn(&req, &mut |_| {}, &stop)?;
                 let cost = price::cost(&r.model, &r.usage, prices, local);
                 meter.add(r.usage, cost);
@@ -1635,7 +1646,7 @@ impl AgentLoop {
                         "backend": slot.name, "model": r.model, "input_tokens": r.usage.input_tokens,
                         "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
                         "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
-                        "effort": req.reasoning.unwrap_or(Effort::Low).as_str(), "purpose": "compaction", "in_place": in_place,
+                        "effort": req.reasoning.unwrap_or(req.effort).as_str(), "purpose": "compaction", "in_place": in_place,
                     }),
                 );
                 Ok(r)
@@ -1662,7 +1673,7 @@ impl AgentLoop {
                     host.journal("compaction_in_place", json!({"sent": false, "request": request, "budget": budget}));
                     return Ok(None);
                 }
-                let req = TurnRequest { system, messages: &messages, tools, effort: Effort::Low, max_tokens: p.max_tokens, reasoning: None };
+                let req = TurnRequest { system, messages: &messages, tools, effort: usual_effort, max_tokens: p.max_tokens, reasoning: usual_reasoning };
                 let r = match (send.try_borrow_mut().map_err(|_| busy())?)(req, true) {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
@@ -3969,6 +3980,33 @@ pub(crate) mod tests {
         assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["purpose"] == "compaction" && e["in_place"] == true), "{journal:?}");
     }
 
+    /// Compaction starts just before the limit, so the request at the end of the conversation fits:
+    /// started only past it, the System 6 builder's first request at 256,000 tokens would have been
+    /// 257,791 and wasn't sent. Further below the limit, nothing happens.
+    #[test]
+    fn compaction_starts_before_the_limit_with_room_for_the_request_at_the_end() {
+        let notes = "Where things stand: app/src/big.rs next.";
+        let answer = || vec![turn(vec![Block::Text { text: notes.into() }], StopReason::EndTurn)];
+        let (history, tools, mut agent, host, seen) = recorded_compaction(answer());
+        let size = context::estimate_tokens(&history) + context::estimate_overhead("A system prompt.", &tools);
+        // Just under the limit, within the room the request needs.
+        let budget = size + 100;
+        agent.chain[0].context_tokens = budget;
+        assert!(crate::compact::in_place_room(budget) > 100);
+        agent.fit_context("A system prompt.", &tools).unwrap().expect("compacted before the limit");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the request at the end of the conversation, and nothing else");
+        assert!(agent.history.iter().any(|m| m.text().contains(notes)));
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["in_place"] == true), "{journal:?}");
+        assert!(!journal.iter().any(|(kind, _)| kind == "compaction_in_place"), "sent, not refused: {journal:?}");
+        drop(journal);
+        // Below the room: not yet.
+        let (_history, tools, mut agent, _host, seen) = recorded_compaction(answer());
+        agent.chain[0].context_tokens = size + size / 15;
+        assert!(agent.fit_context("A system prompt.", &tools).unwrap().is_none());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
     /// A model that carries on with the task instead (a tool call) has its call ignored, and the
     /// notes are written from the rendered conversation, with no tools.
     #[test]
@@ -4149,34 +4187,45 @@ pub(crate) mod tests {
 
     struct Levels {
         seen: Seen,
+        /// Answers nothing when asked for notes after the conversation, so they're written from
+        /// the rendered conversation too.
+        not_in_place: bool,
     }
 
     impl ChatModel for Levels {
         fn turn(&mut self, req: &TurnRequest<'_>, _on_delta: &mut dyn FnMut(Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
             self.seen.lock().unwrap().push((req.effort, req.reasoning));
-            turn(vec![Block::Text { text: "Goal: a notes app.".into() }], StopReason::EndTurn)
+            let in_place = req.messages.last().is_some_and(|m| m.text().contains("This conversation is being compacted"));
+            let text = if in_place && self.not_in_place { "" } else { "Goal: a notes app." };
+            turn(vec![Block::Text { text: text.into() }], StopReason::EndTurn)
         }
         fn model(&self) -> String {
             "levels".into()
         }
     }
 
-    /// `compact_effort` reaches every compaction request, and a loop's own level (a tool pick's
+    /// `compact_effort` reaches the compaction requests that read the rendered conversation; the
+    /// one after the conversation as sent asks for the loop's own levels, or the server renders a
+    /// different prompt and reads none of it from its cache. A loop's own level (a tool pick's
     /// `pick_effort`) reaches its turns; unset, neither request names one, so the backend's applies.
     #[test]
     fn compaction_and_a_loops_chosen_level_reach_the_request() {
-        let history = long_build(30);
-        let budget = context::estimate_tokens(&history) - 100;
-        let (mut agent, _events, host) = compacting_loop(history, budget, 1, vec![]);
+        // A long result kept at the end leaves room for the request after the conversation.
+        let (_history, tools, mut agent, host, _) = recorded_compaction(vec![]);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let slot = &mut agent.chain[0];
-        slot.model = Box::new(Levels { seen: seen.clone() });
+        slot.model = Box::new(Levels { seen: seen.clone(), not_in_place: true });
         slot.compact = slot.compact.map(|c| crate::compact::Compaction { effort: Some(Effort::Low), ..c });
-        agent.fit_context("A system prompt.", &[]).unwrap();
-        assert!(!seen.lock().unwrap().is_empty() && seen.lock().unwrap().iter().all(|(_, r)| *r == Some(Effort::Low)), "{:?}", seen.lock().unwrap());
+        agent.cfg.reasoning = Some(Effort::Minimal);
+        let usual = (agent.effort(), Some(Effort::Minimal));
+        agent.fit_context("A system prompt.", &tools).unwrap();
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.first(), Some(&usual), "after the conversation, as the loop asks: {asked:?}");
+        assert!(asked.len() > 1 && asked[1..].iter().all(|(_, r)| *r == Some(Effort::Low)), "the rendered conversation: {asked:?}");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["purpose"] == "compaction" && e["effort"] == "low"), "{journal:?}");
         drop(journal);
+        agent.cfg.reasoning = None;
 
         seen.lock().unwrap().clear();
         agent.history = vec![Msg::user_text("Which tools?")];
