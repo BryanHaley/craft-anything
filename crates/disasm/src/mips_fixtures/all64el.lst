@@ -1,0 +1,80 @@
+
+all64el.o:	file format elf64-mips
+
+Disassembly of section .text:
+
+0000000000000000 <start>:
+       0:      	dadd	$2, $3, $4
+       4:      	daddu	$2, $3, $4
+       8:      	move	$2, $3
+       c:      	dsub	$2, $3, $4
+      10:      	dsubu	$2, $3, $4
+      14:      	dnegu	$2, $4
+      18:      	dneg	$2, $4
+      1c:      	daddi	$2, $3, -0x8 <start+0xfffffffffffffff8>
+      20:      	daddiu	$sp, $sp, -0x40 <start+0xffffffffffffffc0>
+      24:      	daddiu	$2, $zero, 0x1 <start+0x1>
+      28:      	dsll	$2, $3, 0x4 <start+0x4>
+      2c:      	dsrl	$2, $3, 0x4 <start+0x4>
+      30:      	dsra	$2, $3, 0x4 <start+0x4>
+      34:      	dsll32	$2, $3, 0x0 <start>
+      38:      	dsrl32	$2, $3, 0x1f <start+0x1f>
+      3c:      	dsra32	$2, $3, 0x1 <start+0x1>
+      40:      	dsllv	$2, $3, $4
+      44:      	dsrlv	$2, $3, $4
+      48:      	dsrav	$2, $3, $4
+      4c:      	drotr	$2, $3, 0x4 <start+0x4>
+      50:      	drotr32	$2, $3, 0x4 <start+0x4>
+      54:      	drotrv	$2, $3, $4
+      58:      	dmult	$4, $5
+      5c:      	dmultu	$4, $5
+      60:      	ddiv	$zero, $4, $5
+      64:      	ddivu	$zero, $4, $5
+      68:      	dclz	$2, $4
+      6c:      	dclo	$2, $4
+      70:      	ld	$2, 0x8($sp)
+      74:      	sd	$ra, 0x38($sp)
+      78:      	sd	$zero, 0x0($4)
+      7c:      	lwu	$2, 0x4($4)
+      80:      	ldl	$2, 0x7($4)
+      84:      	ldr	$2, 0x0($4)
+      88:      	sdl	$2, 0x7($4)
+      8c:      	sdr	$2, 0x0($4)
+      90:      	lld	$2, 0x0($4)
+      94:      	scd	$2, 0x0($4)
+      98:      	dmfc0	$2, $14, 0x0 <start>
+      9c:      	dmtc0	$2, $14, 0x0 <start>
+      a0:      	dmfc1	$2, $f4
+      a4:      	dmtc1	$2, $f4
+      a8:      	dmfc2	$2, $3, 0x0 <start>
+      ac:      	dmtc2	$2, $3, 0x0 <start>
+      b0:      	cvt.l.s	$f0, $f2
+      b4:      	cvt.l.d	$f0, $f2
+      b8:      	cvt.s.l	$f0, $f2
+      bc:      	cvt.d.l	$f0, $f2
+      c0:      	round.l.s	$f0, $f2
+      c4:      	trunc.l.d	$f0, $f2
+      c8:      	ceil.l.s	$f0, $f2
+      cc:      	floor.l.d	$f0, $f2
+      d0:      	dext	$2, $3, 0x4, 0x8 <start+0x8>
+      d4:      	dext	$2, $3, 0x4, 0x28 <start+0x28>
+      d8:      	dext	$2, $3, 0x24, 0x8 <start+0x8>
+      dc:      	dins	$2, $3, 0x4, 0x8 <start+0x8>
+      e0:      	dins	$2, $3, 0x4, 0x28 <start+0x28>
+      e4:      	dins	$2, $3, 0x24, 0x8 <start+0x8>
+      e8:      	dsbh	$2, $3
+      ec:      	dshd	$2, $3
+      f0:      	or	$8, $9, $10
+      f4:      	or	$11, $12, $13
+      f8:      	or	$14, $15, $24
+      fc:      	lui	$1, 0x1234 <start+0x1234>
+     100:      	ori	$1, $1, 0x5678 <start+0x5678>
+     104:      	dsll	$1, $1, 0x10 <start+0x10>
+     108:      	jalr	$25
+     10c:      	move	$8, $4
+     110:      	beql	$8, $11, 0x0 <start>
+     114:      	nop <start>
+     118:      	bc1tl	0x0 <start>
+     11c:      	nop <start>
+     120:      	jr	$ra
+     124:      	nop <start>

@@ -718,10 +718,13 @@ impl Lifter<'_> {
             let rv_completed = |i: &Insn| {
                 let r = i.writes.first();
                 insns.get(k + 1).is_some_and(|n| {
-                    r.is_some_and(|r| n.reads.contains(r)) && matches!(n.kind, Kind::Add | Kind::Load | Kind::Store | Kind::Call | Kind::Branch)
+                    r.is_some_and(|r| n.reads.contains(r))
+                        && matches!(n.kind, Kind::Add | Kind::Load | Kind::Store | Kind::Call | Kind::Branch)
+                        // A MIPS `lui` is completed only into an address the tracker resolved.
+                        && (!self.mode.is_mips() || !n.refs.is_empty())
                 })
             };
-            if (i.kind == Kind::Adrp && (!self.mode.is_riscv() || rv_completed(i)))
+            if (i.kind == Kind::Adrp && (!(self.mode.is_riscv() || self.mode.is_mips()) || rv_completed(i)))
                 || (self.mode == Mode::A64
                     && !exclusive_memory
                     && i.kind == Kind::Load
@@ -744,6 +747,9 @@ impl Lifter<'_> {
             // A RISC-V prologue saves the return address and callee-saved registers on the stack,
             // and the epilogue restores them; like an AArch64 `stp x29, x30`, that isn't the code's.
             if self.mode.is_riscv() && entry_or_exit && rv_frame_save(i) {
+                continue;
+            }
+            if self.mode.is_mips() && entry_or_exit && crate::mips::frame_save(i) {
                 continue;
             }
             let d = i.ops.first().map(|o| self.op(o));
@@ -865,7 +871,7 @@ impl Lifter<'_> {
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {
                     if let Flow::Cond { target } = i.flow {
                         // A RISC-V branch compares its own two registers; there are no flags.
-                        cond = Some(if self.mode.is_riscv() {
+                        cond = Some(if self.mode.is_riscv() || self.mode.is_mips() {
                             self.rv_condition(i)
                         } else if self.mode == Mode::M68k && i.mnemonic.starts_with("db") {
                             // dbcc counts a register down and loops until it passes -1 (or until
@@ -970,7 +976,7 @@ impl Lifter<'_> {
                     let e = match i.ops.get(1) {
                         Some(Op::Addr(a)) if i.kind == Kind::Adr => self.address_of(*a),
                         // RISC-V: `lui` is a constant, `auipc` an address near the code.
-                        Some(Op::Addr(a)) if self.mode.is_riscv() && i.mnemonic.ends_with("lui") => format!("{a:#x}"),
+                        Some(Op::Addr(a)) if (self.mode.is_riscv() || self.mode.is_mips()) && i.mnemonic.ends_with("lui") => format!("{a:#x}"),
                         Some(Op::Addr(a)) if self.mode.is_riscv() => self.address_of(*a),
                         Some(Op::Addr(a)) => format!("{a:#x} /* page */"),
                         _ => s.clone().unwrap_or_default(),
@@ -1000,7 +1006,9 @@ impl Lifter<'_> {
                         stmt = Some(format!("{dd} = 0;"));
                     } else if self.mode.builds_addresses()
                         && i.kind == Kind::Add
-                        && i.refs.first().is_some_and(|r| self.prog.string_at(*r).is_some() || self.mode.is_riscv())
+                        && i.refs
+                            .first()
+                            .is_some_and(|r| self.prog.string_at(*r).is_some() || self.mode.is_riscv() || (self.mode.is_mips() && self.img.is_mapped(*r)))
                     {
                         // The address an `adrp`/`auipc` pair built: a string literal, or what's there.
                         let r = i.refs.first().copied().unwrap_or(0);
@@ -1183,6 +1191,7 @@ impl Lifter<'_> {
             Mode::A32 | Mode::T32 => "r0".into(),
             Mode::Rv32 | Mode::Rv64 => "a0".into(),
             Mode::M68k => "d0".into(),
+            m if m.is_mips() => "v0".into(),
             _ => "rax".into(),
         }
     }
@@ -1194,6 +1203,9 @@ impl Lifter<'_> {
     /// RISC-V instructions with no kind of their own, as statements: set-less-than, division and
     /// remainder, CSR reads and writes, system calls, fences. `None` for anything else.
     fn rv_statement(&self, i: &Insn, d: Option<&str>, s: Option<&str>, t: Option<&str>) -> Option<String> {
+        if self.mode.is_mips() {
+            return crate::mips::statement(i, d, s, t);
+        }
         if !self.mode.is_riscv() {
             return None;
         }
@@ -1753,6 +1765,8 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
         Mode::Rv32 | Mode::Rv64 => &crate::dataflow::RV_ARGS,
+        Mode::Mips32 | Mode::Mips32El => &crate::mips::O32_ARGS,
+        Mode::Mips64 | Mode::Mips64El => &crate::mips::N64_ARGS,
         _ => &[],
     };
     let mut limitations: Vec<(String, String)> = vec![
@@ -1762,9 +1776,14 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     ];
     // Decode every block.
     let mut per_block: Vec<Vec<Insn>> = Vec::new();
+    let mut likely_slots: Vec<Option<Insn>> = Vec::new();
+    let gp = mode.is_mips().then(|| crate::mips::global_pointer(&img.bin)).flatten();
     for b in &f.blocks {
         let mut v = Vec::new();
         let mut consts = ArmConsts::for_mode(mode);
+        if let Some(gp) = gp {
+            consts.set("gp", gp);
+        }
         let mut a = b.start;
         while a < b.end && v.len() < 20_000 {
             let Some(mut i) = img.decode(a, true) else { break };
@@ -1773,6 +1792,15 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
             }
             a = i.end();
             v.push(i);
+        }
+        if mode.delay_slots() {
+            let slot = |at: u64| img.read(at, 4).and_then(|w| crate::mips::delay_slot(mode.big_endian(), w));
+            crate::mips::slots_first(&mut v, slot);
+            // A likely branch's slot runs only when it branches: lifted on its own, under the
+            // branch's condition.
+            let n = v.len();
+            let likely = n >= 2 && v.get(n - 2).is_some_and(|b| slot(b.addr) == Some(true) && v.get(n - 1).is_some_and(|s| s.addr == b.end()));
+            likely_slots.push(if likely { v.pop() } else { None });
         }
         per_block.push(v);
     }
@@ -1783,6 +1811,8 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "r0"
     } else if mode.is_riscv() {
         "a0"
+    } else if mode.is_mips() {
+        "v0"
     } else if mode == Mode::M68k {
         "d0"
     } else {
@@ -1841,9 +1871,21 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
     let codes: Vec<BlockCode> = per_block
         .iter()
         .zip(&f.blocks)
-        .map(|(v, b)| {
+        .enumerate()
+        .map(|(k, (v, b))| {
             let edge = b.start == f.entry || b.succs.is_empty();
-            lifter.block(v, edge, stack_is_frame)
+            let mut code = lifter.block(v, edge, stack_is_frame);
+            if let Some(Some(slot)) = likely_slots.get(k) {
+                let work = lifter.block(std::slice::from_ref(slot), false, stack_is_frame).stmts;
+                if !work.is_empty() {
+                    let line = match &code.cond {
+                        Some(c) => format!("if ({c}) {{ {} }} /* the likely branch's delay slot */", work.join(" ")),
+                        None => work.join(" "),
+                    };
+                    code.stmts.push(line);
+                }
+            }
+            code
         })
         .collect();
     let structured_ok = n <= MAX_STRUCTURED_BLOCKS;

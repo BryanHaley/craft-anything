@@ -85,7 +85,14 @@ impl Mode {
     /// Whether addresses are built in registers over several instructions (AArch64's
     /// `adrp`/`add`, RISC-V's `auipc`/`addi`), so [`ArmConsts`] follows them.
     pub fn builds_addresses(self) -> bool {
-        matches!(self, Mode::A64 | Mode::Rv32 | Mode::Rv64)
+        matches!(self, Mode::A64 | Mode::Rv32 | Mode::Rv64) || self.is_mips()
+    }
+
+    /// Whether branches and jumps have a delay slot (MIPS): the instruction after one runs
+    /// before control moves, so it belongs to the branch's block. `crate::mips::delay_slot`
+    /// says which instructions have one.
+    pub fn delay_slots(self) -> bool {
+        self.is_mips()
     }
 
     /// Instruction alignment for prologue scans and pointer checks.
@@ -1350,6 +1357,8 @@ pub struct ArmConsts {
     slots: [Option<u64>; 32],
     /// RISC-V register names and calling convention, rather than AArch64's.
     riscv: bool,
+    /// MIPS code is followed by its own tracker (its delay slots run before a call clobbers).
+    mips: Option<crate::mips::Consts>,
 }
 
 fn arm_num(r: &str) -> Option<usize> {
@@ -1366,19 +1375,39 @@ fn reg_index(riscv: bool, r: &str) -> Option<usize> {
 impl ArmConsts {
     /// A tracker for `mode`'s registers (AArch64's unless it's RISC-V).
     pub fn for_mode(mode: Mode) -> ArmConsts {
-        ArmConsts { riscv: mode.is_riscv(), ..ArmConsts::default() }
+        let mips = mode.is_mips().then(|| crate::mips::Consts::new(!matches!(mode, Mode::Mips64 | Mode::Mips64El)));
+        ArmConsts { riscv: mode.is_riscv(), mips, ..ArmConsts::default() }
+    }
+
+    /// Give `reg` a known value (MIPS position-independent code finds its `$gp` from `t9`, which
+    /// holds the function's own address on entry). Only MIPS code keeps it.
+    pub fn set(&mut self, reg: &str, v: u64) {
+        if let Some(m) = &mut self.mips {
+            m.set(reg, v);
+        }
     }
 
     pub fn reset(&mut self) {
+        if let Some(m) = &mut self.mips {
+            m.reset();
+            return;
+        }
         *self = ArmConsts { riscv: self.riscv, ..ArmConsts::default() };
     }
 
     pub fn value(&self, reg: &str) -> Option<u64> {
+        if let Some(m) = &self.mips {
+            return m.value(reg);
+        }
         self.vals.get(reg_index(self.riscv, reg)?).copied().flatten()
     }
 
     /// Update state with `insn`, adding resolved references and slots to it.
     pub fn apply(&mut self, insn: &mut Insn) {
+        if let Some(m) = &mut self.mips {
+            m.apply(insn);
+            return;
+        }
         let riscv = self.riscv;
         let xnum = move |r: &str| reg_index(riscv, r);
         let dst = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
