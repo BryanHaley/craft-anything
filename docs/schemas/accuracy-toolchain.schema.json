@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolchainRecord",
+  "description": "What built the original, and the tells that say so.",
+  "type": "object",
+  "properties": {
+    "compiler": {
+      "description": "The compiler, when a tell names one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NamedTool"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "linker": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NamedTool"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "original": {
+      "description": "The original's file name.",
+      "type": "string"
+    },
+    "others": {
+      "description": "Other compilers the tells point to (a library built with another, a borrowed string).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/NamedTool"
+      }
+    },
+    "sha256": {
+      "description": "Its SHA-256, so a record for another build of it is noticed.",
+      "type": "string"
+    },
+    "tells": {
+      "description": "Every tell found.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ToolchainTell"
+      }
+    },
+    "unknown_because": {
+      "description": "When no compiler is named, why.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "default": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "original",
+    "sha256"
+  ],
+  "$defs": {
+    "NamedTool": {
+      "description": "A compiler or linker, as the tells name it.",
+      "type": "object",
+      "properties": {
+        "because": {
+          "description": "Indexes into `tells`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "confidence": {
+          "description": "high, medium or low.",
+          "type": "string"
+        },
+        "family": {
+          "description": "`msvc`, `gcc`, `clang`, `agbcc`, `codewarrior`, `ido`, `rustc`, `lld`, …",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "product": {
+          "description": "The release it ships in (`Visual Studio 2019 16.11`), when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "family",
+        "name",
+        "confidence"
+      ]
+    },
+    "ToolchainTell": {
+      "description": "One thing in the original that points at a toolchain.",
+      "type": "object",
+      "properties": {
+        "found": {
+          "description": "What was found, as found.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,\ncodewarrior_comment, section, prologue",
+          "type": "string"
+        },
+        "points_to": {
+          "type": "string"
+        },
+        "strength": {
+          "description": "strong or weak.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "found",
+        "points_to",
+        "strength"
+      ]
+    }
+  }
+}

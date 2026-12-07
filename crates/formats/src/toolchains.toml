@@ -1,0 +1,393 @@
+# Compilers and the tells that name them, read by `formats::toolchain` (include_str!). Each table
+# is one kind of tell; `toolchain::identify` says which tells it found and what they point to.
+# Facts only: build numbers, section contents and strings that compilers and linkers leave.
+
+version = 1
+
+# --------------------------------------------------------------------------------------------------
+# Microsoft: the linker version in a PE's optional header. Only Microsoft's linker (and tools that
+# copy its numbers) writes these; GNU ld writes 2.x, Borland's 2.25, Go's 3.0.
+[[msvc_linker]]
+version = "4.20"
+product = "Visual C++ 4.2"
+[[msvc_linker]]
+version = "5.0"
+product = "Visual C++ 5.0"
+[[msvc_linker]]
+version = "5.10"
+product = "Visual C++ 5.0 SP3"
+[[msvc_linker]]
+version = "6.0"
+product = "Visual C++ 6.0"
+[[msvc_linker]]
+version = "7.0"
+product = "Visual Studio .NET 2002"
+[[msvc_linker]]
+version = "7.10"
+product = "Visual Studio .NET 2003"
+[[msvc_linker]]
+version = "8.0"
+product = "Visual Studio 2005"
+[[msvc_linker]]
+version = "9.0"
+product = "Visual Studio 2008"
+[[msvc_linker]]
+version = "10.0"
+product = "Visual Studio 2010"
+[[msvc_linker]]
+version = "11.0"
+product = "Visual Studio 2012"
+[[msvc_linker]]
+version = "12.0"
+product = "Visual Studio 2013"
+[[msvc_linker]]
+version = "14.0"
+product = "Visual Studio 2015"
+[[msvc_linker]]
+version = "14.1"
+product = "Visual Studio 2017"
+[[msvc_linker]]
+version = "14.2"
+product = "Visual Studio 2019"
+[[msvc_linker]]
+version = "14.3"
+product = "Visual Studio 2022"
+[[msvc_linker]]
+version = "14.4"
+product = "Visual Studio 2022"
+
+# --------------------------------------------------------------------------------------------------
+# Microsoft: Rich header product ids (what each counted tool is). Unlisted ids are still counted,
+# as "a Microsoft tool".
+[[rich_product]]
+ids = [1]
+kind = "import"
+name = "imported functions"
+[[rich_product]]
+ids = [2, 4, 16, 19, 30, 32, 37, 40, 60, 61, 0x102]
+kind = "linker"
+name = "linker"
+[[rich_product]]
+ids = [3, 5, 17, 20, 26, 31, 33, 38, 41]
+kind = "converter"
+name = "object converter (cvtomf)"
+[[rich_product]]
+ids = [6, 56, 69]
+kind = "resource"
+name = "resource converter (cvtres)"
+[[rich_product]]
+ids = [14, 15, 18, 42, 45, 64, 0x103]
+kind = "assembler"
+name = "assembler (MASM)"
+[[rich_product]]
+ids = [8, 10, 21, 23, 28, 35, 48, 50, 52, 0x104]
+kind = "c"
+name = "C compiler"
+[[rich_product]]
+ids = [11, 22, 24, 29, 36, 49, 51, 53, 0x105]
+kind = "cpp"
+name = "C++ compiler"
+[[rich_product]]
+ids = [0x101]
+kind = "export"
+name = "export and import library builder"
+
+# Microsoft: build numbers of the tools in a Rich header, and the release they come from. A build
+# from 2015 on is shared by cl 19.xx and link 14.xx; the minor version comes from the linker.
+[[msvc_build]]
+builds = [1668, 1668]
+product = "Visual C++ 5.0 SP3"
+tool_version = "5.00"
+[[msvc_build]]
+builds = [7303, 7303]
+product = "Visual C++ 5.0 SP3"
+tool_version = "5.10"
+[[msvc_build]]
+builds = [8168, 8168]
+product = "Visual C++ 6.0"
+tool_version = "12.00"
+[[msvc_build]]
+builds = [8447, 8447]
+product = "Visual C++ 6.0 SP3 to SP6"
+tool_version = "6.00"
+[[msvc_build]]
+builds = [8799, 8804]
+product = "Visual C++ 6.0 SP5"
+tool_version = "12.00"
+[[msvc_build]]
+builds = [8966, 8966]
+product = "Visual C++ 6.0 SP6"
+tool_version = "12.00"
+[[msvc_build]]
+builds = [9044, 9049]
+product = "Visual C++ 6.0 SP5 Processor Pack"
+tool_version = "12.00"
+[[msvc_build]]
+builds = [9466, 9466]
+product = "Visual Studio .NET 2002"
+tool_version = "13.00"
+[[msvc_build]]
+builds = [3077, 3077]
+product = "Visual Studio .NET 2003"
+tool_version = "13.10"
+[[msvc_build]]
+builds = [6030, 6030]
+product = "Visual Studio .NET 2003 SP1"
+tool_version = "13.10"
+[[msvc_build]]
+builds = [21022, 21022]
+product = "Visual Studio 2008"
+tool_version = "15.00"
+[[msvc_build]]
+builds = [30729, 30729]
+product = "Visual Studio 2008 SP1"
+tool_version = "15.00"
+[[msvc_build]]
+builds = [30319, 30319]
+product = "Visual Studio 2010"
+tool_version = "16.00"
+[[msvc_build]]
+builds = [40219, 40219]
+product = "Visual Studio 2010 SP1"
+tool_version = "16.00"
+[[msvc_build]]
+builds = [61030, 61030]
+product = "Visual Studio 2012 Update 4"
+tool_version = "17.00"
+[[msvc_build]]
+builds = [21005, 21005]
+product = "Visual Studio 2013"
+tool_version = "18.00"
+[[msvc_build]]
+builds = [40629, 40629]
+product = "Visual Studio 2013 Update 5"
+tool_version = "18.00"
+[[msvc_build]]
+builds = [23026, 23026]
+product = "Visual Studio 2015"
+tool_version = "19.00"
+[[msvc_build]]
+builds = [24210, 24215]
+product = "Visual Studio 2015 Update 3"
+tool_version = "19.00"
+[[msvc_build]]
+builds = [25017, 25019]
+product = "Visual Studio 2017 15.0"
+tool_version = "19.10"
+[[msvc_build]]
+builds = [25506, 25508]
+product = "Visual Studio 2017 15.3"
+tool_version = "19.11"
+[[msvc_build]]
+builds = [25830, 25835]
+product = "Visual Studio 2017 15.5"
+tool_version = "19.12"
+[[msvc_build]]
+builds = [26128, 26132]
+product = "Visual Studio 2017 15.6"
+tool_version = "19.13"
+[[msvc_build]]
+builds = [26428, 26433]
+product = "Visual Studio 2017 15.7"
+tool_version = "19.14"
+[[msvc_build]]
+builds = [26726, 26732]
+product = "Visual Studio 2017 15.8"
+tool_version = "19.15"
+[[msvc_build]]
+builds = [27023, 27051]
+product = "Visual Studio 2017 15.9"
+tool_version = "19.16"
+[[msvc_build]]
+builds = [27508, 27508]
+product = "Visual Studio 2019 16.0"
+tool_version = "19.20"
+[[msvc_build]]
+builds = [27702, 27702]
+product = "Visual Studio 2019 16.1"
+tool_version = "19.21"
+[[msvc_build]]
+builds = [27905, 27905]
+product = "Visual Studio 2019 16.2"
+tool_version = "19.22"
+[[msvc_build]]
+builds = [28105, 28106]
+product = "Visual Studio 2019 16.3"
+tool_version = "19.23"
+[[msvc_build]]
+builds = [28314, 28319]
+product = "Visual Studio 2019 16.4"
+tool_version = "19.24"
+[[msvc_build]]
+builds = [28610, 28614]
+product = "Visual Studio 2019 16.5"
+tool_version = "19.25"
+[[msvc_build]]
+builds = [28805, 28806]
+product = "Visual Studio 2019 16.6"
+tool_version = "19.26"
+[[msvc_build]]
+builds = [29110, 29112]
+product = "Visual Studio 2019 16.7"
+tool_version = "19.27"
+[[msvc_build]]
+builds = [29333, 29337]
+product = "Visual Studio 2019 16.8"
+tool_version = "19.28"
+[[msvc_build]]
+builds = [29910, 29915]
+product = "Visual Studio 2019 16.9"
+tool_version = "19.28"
+[[msvc_build]]
+builds = [30037, 30040]
+product = "Visual Studio 2019 16.10"
+tool_version = "19.29"
+[[msvc_build]]
+builds = [30133, 30159]
+product = "Visual Studio 2019 16.11"
+tool_version = "19.29"
+[[msvc_build]]
+builds = [30705, 30709]
+product = "Visual Studio 2022 17.0"
+tool_version = "19.30"
+[[msvc_build]]
+builds = [31104, 31107]
+product = "Visual Studio 2022 17.1"
+tool_version = "19.31"
+[[msvc_build]]
+builds = [31328, 31332]
+product = "Visual Studio 2022 17.2"
+tool_version = "19.32"
+[[msvc_build]]
+builds = [31629, 31630]
+product = "Visual Studio 2022 17.3"
+tool_version = "19.33"
+[[msvc_build]]
+builds = [31933, 31948]
+product = "Visual Studio 2022 17.4"
+tool_version = "19.34"
+[[msvc_build]]
+builds = [32215, 32217]
+product = "Visual Studio 2022 17.5"
+tool_version = "19.35"
+[[msvc_build]]
+builds = [32532, 32545]
+product = "Visual Studio 2022 17.6"
+tool_version = "19.36"
+[[msvc_build]]
+builds = [32822, 32826]
+product = "Visual Studio 2022 17.7"
+tool_version = "19.37"
+[[msvc_build]]
+builds = [33130, 33145]
+product = "Visual Studio 2022 17.8"
+tool_version = "19.38"
+[[msvc_build]]
+builds = [33519, 33523]
+product = "Visual Studio 2022 17.9"
+tool_version = "19.39"
+[[msvc_build]]
+builds = [33808, 33813]
+product = "Visual Studio 2022 17.10"
+tool_version = "19.40"
+[[msvc_build]]
+builds = [34120, 34123]
+product = "Visual Studio 2022 17.11"
+tool_version = "19.41"
+
+# --------------------------------------------------------------------------------------------------
+# Strings a compiler, its runtime or its build leaves (an ELF's .comment, a PE's ident strings,
+# DWARF's producer). `pattern` is matched as written; `{version}` takes a version number
+# (digits, dots, and a vendor suffix such as -arm-000512).
+[[ident]]
+pattern = "clang version {version}"
+compiler = "clang"
+name = "Clang"
+[[ident]]
+pattern = "Apple clang version {version}"
+compiler = "clang"
+name = "Apple Clang"
+[[ident]]
+pattern = "GNU C 2.9-arm-000512"
+compiler = "agbcc"
+name = "agbcc (GCC 2.9 for the Game Boy Advance)"
+version = "2.9-arm-000512"
+[[ident]]
+pattern = "GCC: ({vendor}) {version}"
+compiler = "gcc"
+name = "GCC"
+[[ident]]
+pattern = "GNU C{std} {version}"
+compiler = "gcc"
+name = "GCC"
+[[ident]]
+pattern = "GNU C++{std} {version}"
+compiler = "gcc"
+name = "GCC"
+[[ident]]
+pattern = "rustc version {version}"
+compiler = "rustc"
+name = "Rust (rustc)"
+[[ident]]
+pattern = "Linker: LLD {version}"
+compiler = "lld"
+name = "LLD"
+linker = true
+
+# The runtime library's own strings: weak, since a program can carry another's message.
+[[runtime]]
+pattern = "Microsoft Visual C++ Runtime Library"
+compiler = "msvc"
+name = "Microsoft Visual C++ (its C runtime)"
+[[runtime]]
+pattern = "Visual C++ CRT:"
+compiler = "msvc"
+name = "Microsoft Visual C++ (its C runtime)"
+[[runtime]]
+pattern = "Borland C++ - Copyright"
+compiler = "borland"
+name = "Borland C++"
+[[runtime]]
+pattern = "WATCOM C/C++"
+compiler = "watcom"
+name = "Watcom C/C++"
+[[runtime]]
+pattern = "Open Watcom"
+compiler = "watcom"
+name = "Open Watcom C/C++"
+[[runtime]]
+pattern = "DJGPP"
+compiler = "djgpp"
+name = "DJGPP (GCC for DOS)"
+[[runtime]]
+pattern = "Mingw-w64 runtime failure"
+compiler = "gcc"
+name = "MinGW-w64 GCC"
+[[runtime]]
+pattern = "Metrowerks"
+compiler = "codewarrior"
+name = "Metrowerks CodeWarrior"
+[[runtime]]
+pattern = "THINK C"
+compiler = "think-c"
+name = "THINK C"
+
+# --------------------------------------------------------------------------------------------------
+# Metrowerks CodeWarrior writes "CodeWarrior" and its own version (four bytes) at the start of
+# each object's .comment. The toolchain names some of these versions differently.
+[[codewarrior]]
+internal = "2.3.0.1"
+name = "CodeWarrior for GameCube 1.2.5"
+
+# Sections only one compiler family writes.
+[[section]]
+name = ".mdebug"
+compiler = "ido"
+name_shown = "MIPS IDO or MIPSpro (SGI's IRIX compilers), or a GNU toolchain set to write ECOFF debug data"
+
+# Function start idioms: the bytes most functions begin with, as a weak tell.
+[[prologue]]
+bytes = "8bff558bec"
+compiler = "msvc"
+name = "Microsoft Visual C++ (hot-patchable prologue, /hotpatch or Windows' own builds, 2005 or later)"
+arch = "x86"

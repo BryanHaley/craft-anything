@@ -881,6 +881,39 @@ setting was still on and read back as set. Not checked live: switching it with t
 keyboard in the desktop app itself (screen control there resolves to another installed copy, and
 posted input doesn't reach the window); the UI test covers the switch.
 
+### Instruction matching: which compiler built it
+
+`native_toolchain_identify` (Deep only) names the compiler and linker that built a program, with
+versions, from a typed catalogue (`formats/src/toolchains.toml`, read by `formats::toolchain`):
+MSVC linker versions and Rich header product ids and builds (Visual C++ 5.0 SP3 to Visual Studio
+2022 17.11), ELF `.comment` and DWARF producers (GCC, clang, Apple clang, rustc, LLD, agbcc),
+CodeWarrior's object comment, runtime strings (MSVC, Borland, Watcom, DJGPP, MinGW, Metrowerks,
+THINK C), `.mdebug` for IDO, and the hot-patch prologue. Each answer lists its tells and says
+how sure it is (high: a structure names the build; medium: family sure, version from a weaker
+tell; low: a habit or a borrowed string); "unknown" comes with the reason. A Rich header's linker
+is the entry whose build matches the header's linker version, so libraries made by a newer
+lib.exe don't count; the program's code is the compiler build the linker is from, else the one
+with the most objects. `save` writes `app/accuracy/toolchain.json` (versioned; schema
+`docs/schemas/accuracy-toolchain.schema.json`) while a build runs.
+
+Checked live with the release CLI against what is known to have built each file:
+
+| Binaries | Result |
+|---|---|
+| All 158 tier 1 builds (clang 23.1.5 on 11 Linux targets, GCC 12.4.0/13.3.0, MinGW GCC 16.2.0, MSVC 19.29.30139 and 19.38.33134) | 158 right, family and exact version; MSVC also names Visual Studio 2019 16.11 / 2022 17.8 |
+| SM64 ELF (IDO 5.3) | unknown, as expected: it carries no tell |
+| pokeemerald ELF | agbcc 2.9-arm-000512 (high); the `.gba` ROM is refused as not a program |
+| Sunshine's 732 original objects (CodeWarrior) | 731 CodeWarrior 2.3.0.1 = GC/1.2.5 (high); `__exception.o` CodeWarrior from a string only (low) |
+| Sunshine's linked `mario.elf` | CodeWarrior, version unknown (low): the linked file keeps no compiler comment |
+| Lego Island `LEGO1.DLL`/`ISLE.EXE`, retail and PDB build (no Rich header) | Visual C++ 4.2 from linker 4.20 and the CRT's string (medium) |
+| Diablo `Diablo.exe`, `diabloui.dll` | compiler 12.00.9044, VC6 SP5 Processor Pack; linker 5.10.7303, VC5 SP3 (high) |
+| Diablo `Storm.dll` | compiler 12.00.8799 VC6 SP5; linker 6.00.8447 |
+| The tiny MSVC 2022 program | 19.38.33134, Visual Studio 2022 17.8 (high) |
+
+Not checked live: `save` (it needs a running build; a unit test reads a saved record back).
+Toolchains the catalogue doesn't list (Rich ids of Visual Studio 2008 to 2013, Go) are named only
+as far as their tells allow.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

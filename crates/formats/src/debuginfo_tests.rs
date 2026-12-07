@@ -104,6 +104,8 @@ fn elf_with_dwarf() -> Vec<u8> {
         gimli::DW_TAG_member,
         vec![(gimli::DW_AT_name, n), (gimli::DW_AT_type, AttributeValue::UnitRef(u64t)), (gimli::DW_AT_data_member_location, AttributeValue::Udata(0))],
     );
+    let producer = name(&mut dwarf, "GNU C17 13.3.0 -O2");
+    dwarf.unit.get_mut(root).set(gimli::DW_AT_producer, producer);
 
     let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
     dwarf.write(&mut sections).unwrap();
@@ -169,6 +171,14 @@ fn files_without_dwarf_say_so() {
     assert!(dwarf_types(&obj).unwrap().types.is_empty());
     assert!(pdb_types(b"not a pdb").is_err());
     assert!(pdb_reference(&obj).is_none());
+    assert!(dwarf_producers(&obj, 8).is_empty() && dwarf_producers(b"not an object file", 8).is_empty());
+}
+
+/// Each compile unit's producer names the compiler that built it (the toolchain tool's strongest tell).
+#[test]
+fn a_compile_units_producer_is_read() {
+    assert_eq!(dwarf_producers(&elf_with_dwarf(), 8), ["GNU C17 13.3.0 -O2"]);
+    assert!(dwarf_producers(&elf_with_dwarf(), 0).is_empty());
 }
 
 /// The test program's own debug information: DWARF in it on Linux, its PDB on Windows (MSVC).

@@ -524,9 +524,72 @@ pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[
     out
 }
 
+/// Instruction matching's record of the original's compiler (`app/accuracy/toolchain.json`),
+/// written by `native_toolchain_identify` with `save`.
+pub const TOOLCHAIN: &str = "toolchain.json";
+
+/// What built the original, and the tells that say so.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolchainRecord {
+    #[serde(default = "current_version")]
+    pub version: u32,
+    /// The original's file name.
+    pub original: String,
+    /// Its SHA-256, so a record for another build of it is noticed.
+    pub sha256: String,
+    /// The compiler, when a tell names one.
+    #[serde(default)]
+    pub compiler: Option<NamedTool>,
+    #[serde(default)]
+    pub linker: Option<NamedTool>,
+    /// Every tell found.
+    #[serde(default)]
+    pub tells: Vec<ToolchainTell>,
+    /// Other compilers the tells point to (a library built with another, a borrowed string).
+    #[serde(default)]
+    pub others: Vec<NamedTool>,
+    /// When no compiler is named, why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_because: Option<String>,
+}
+
+/// A compiler or linker, as the tells name it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NamedTool {
+    /// `msvc`, `gcc`, `clang`, `agbcc`, `codewarrior`, `ido`, `rustc`, `lld`, …
+    pub family: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The release it ships in (`Visual Studio 2019 16.11`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    /// high, medium or low.
+    pub confidence: String,
+    /// Indexes into `tells`.
+    #[serde(default)]
+    pub because: Vec<usize>,
+}
+
+/// One thing in the original that points at a toolchain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolchainTell {
+    /// rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,
+    /// codewarrior_comment, section, prologue
+    pub kind: String,
+    /// What was found, as found.
+    pub found: String,
+    pub points_to: String,
+    /// strong or weak.
+    pub strength: String,
+}
+
 /// The JSON schemas, for `cargo xtask schemas`.
 pub fn map_schema() -> String {
     schema::<FunctionMap>()
+}
+pub fn toolchain_schema() -> String {
+    schema::<ToolchainRecord>()
 }
 pub fn interfaces_schema() -> String {
     schema::<Interfaces>()

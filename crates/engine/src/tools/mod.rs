@@ -27,6 +27,7 @@ pub mod native_emulate;
 pub mod native_formats;
 pub mod native_function;
 pub mod native_listing;
+pub mod native_toolchain;
 pub mod native_workflows;
 pub mod report_tools;
 pub mod session_tools;
@@ -162,6 +163,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_workflows::specs());
     v.extend(native_formats::specs());
     v.extend(native_debuginfo::specs());
+    v.extend(native_toolchain::specs());
     v.extend(apple_tools::specs());
     v.extend(android_tools::specs());
     v.extend(java_tools::specs());

@@ -300,6 +300,37 @@ pub fn dwarf_types(bytes: &[u8]) -> Result<DebugTypes, String> {
 
 /// A member location given as an expression: `DW_OP_plus_uconst n` (or a constant), the forms
 /// compilers use for a fixed offset.
+/// The `DW_AT_producer` of up to `max_units` compile units (each unit's root entry): the
+/// compiler and version that built each one. Empty when there is no DWARF.
+pub fn dwarf_producers(bytes: &[u8], max_units: usize) -> Vec<String> {
+    use object::{Object, ObjectSection};
+    let Ok(file) = object::File::parse(bytes) else { return Vec::new() };
+    let endian = if file.is_little_endian() { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
+    let load = |id: gimli::SectionId| -> Result<gimli::EndianSlice<'_, gimli::RunTimeEndian>, gimli::Error> {
+        let data = match file.section_by_name(id.name()) {
+            Some(s) => match s.compressed_file_range() {
+                Ok(r) if r.format == object::CompressionFormat::None => s.data().unwrap_or(&[]),
+                _ => &[],
+            },
+            None => &[],
+        };
+        Ok(gimli::EndianSlice::new(data, endian))
+    };
+    let Ok(dwarf) = gimli::Dwarf::load(load) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut units = dwarf.units();
+    while out.len() < max_units {
+        let Ok(Some(header)) = units.next() else { break };
+        let Ok(unit) = dwarf.unit(header) else { continue };
+        let mut cursor = unit.entries();
+        let Ok(Some(root)) = cursor.next_dfs() else { continue };
+        if let Some(p) = root.attr_value(gimli::DW_AT_producer).and_then(|v| dwarf.attr_string(&unit, v).ok()) {
+            out.push(cut(&p.to_string_lossy()));
+        }
+    }
+    out
+}
+
 fn location_offset<R: gimli::Reader>(e: gimli::Expression<R>, encoding: gimli::Encoding) -> Option<u64> {
     let mut ops = e.operations(encoding);
     let mut found = None;
