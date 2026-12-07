@@ -93,7 +93,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             INSTRUCTIONS_COMPARE_TOOL,
             "How many instructions a rebuild matches",
-            "Score how far a rebuild compiles to the original's own instructions (instruction matching), with the built-in engine. Each function's instructions are compared as mnemonic and operands with addresses masked (fixed memory addresses, references, calls and jumps out of the function); a branch inside the function is compared by the instruction it lands on. A function's share is the longest common run of instructions over the longer side, so extra instructions count against it; the total is weighted by instruction count, a missing function counting 0. pairs names which function is which (original by address such as 0x401000 or FUN_00401000, or name; rebuild by name), as in app/accuracy/map.json; without pairs every function of the original is in scope, paired by name and then by app_builds_line_up's matcher. Rows are worst first and paged (offset/limit); function shows one function's instructions side by side. Nothing is executed.",
+            "Score how far a rebuild compiles to the original's own instructions (instruction matching), with the built-in engine. Each function's instructions are compared as mnemonic and operands with addresses masked (fixed memory addresses, references, calls and jumps out of the function); a branch inside the function is compared by the instruction it lands on. A function's share is the longest common run of instructions over the longer side, so extra instructions count against it; the total is weighted by instruction count, a missing function counting 0. pairs names which function is which (original by address such as 0x401000 or FUN_00401000, or name; rebuild by name), as in app/accuracy/map.json, and an address a pair names is analysed as a function even where discovery misses it; without pairs every function of the original is in scope, paired by name, then by app_builds_line_up's matcher, then by order. An MSVC program's names come from its PDB when it sits beside it; unlinked objects (.o) compare calls by the symbol they're relocated to; original_raw/rebuild_raw load a file with no headers (a cartridge) as raw code. Rows are worst first and paged (offset/limit); function shows one function's instructions side by side. Nothing is executed.",
             "See what share of the original's instructions a rebuild reproduces exactly, and where each function first differs.",
             Toolset::Native,
             e,
@@ -241,6 +241,12 @@ pub struct InstructionsParams {
     /// One function of the original (address or name): show its instructions side by side.
     #[serde(default)]
     pub function: Option<String>,
+    /// Load the original as raw code (a cartridge or firmware image with no program headers).
+    #[serde(default)]
+    pub original_raw: Option<RawLoad>,
+    /// Load the rebuild as raw code.
+    #[serde(default)]
+    pub rebuild_raw: Option<RawLoad>,
     /// Refuse files bigger than this (up to 2 GiB, default 512 MiB).
     #[serde(default = "d_match_bytes")]
     pub max_file_bytes: u64,
@@ -252,6 +258,18 @@ pub struct InstructionsParams {
     /// complete (default) returns the page; summary keeps every row for core_evidence_browse.
     #[serde(default)]
     pub detail: Detail,
+}
+
+/// How to read a file with no program headers: its processor and where it loads. Only the
+/// functions pairs name by address (and what they call) are found in it.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawLoad {
+    /// x86-16, x86, x86_64, arm, thumb, arm64, riscv32, riscv64, m68k, mips, mipsel, mips64,
+    /// mips64el, ppc, ppc64 or ppc64le.
+    pub processor: String,
+    /// The address its first byte loads at (0x8000000 for a Game Boy Advance cartridge).
+    pub base: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -272,9 +290,13 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     if p.max_file_bytes > MAX_PROGRAM {
         return Err(ToolError::invalid(format!("max_file_bytes can be at most {MAX_PROGRAM}")));
     }
-    let (orig, oimg, oprog) = analyse_side(ctx, &p.original, p.max_file_bytes, "original")?;
+    // The original's functions the pairs name by address are analysed even where discovery
+    // wouldn't reach them (called only through a vtable the engine can't follow).
+    let seeds: Vec<u64> = p.pairs.iter().filter_map(|w| named_address(&w.original)).collect();
+    let (orig, oimg, oprog, mut side_notes) = analyse_side(ctx, &p.original, p.max_file_bytes, "original", &seeds, p.original_raw.as_ref())?;
     ctx.cancel.check()?;
-    let (reb, rimg, rprog) = analyse_side(ctx, &p.rebuild, p.max_file_bytes, "rebuilt")?;
+    let seeds: Vec<u64> = p.pairs.iter().filter_map(|w| named_address(&w.rebuild)).collect();
+    let (reb, rimg, rprog, reb_notes) = analyse_side(ctx, &p.rebuild, p.max_file_bytes, "rebuilt", &seeds, p.rebuild_raw.as_ref())?;
     ctx.cancel.check()?;
     let wanted: Vec<Wanted> = p.pairs.iter().map(|w| Wanted { original: w.original.clone(), rebuild: w.rebuild.clone() }).collect();
     let score = insn_match::score_programs((&oimg, &oprog), (&rimg, &rprog), &wanted, &CtxControl::of(ctx)).map_err(disasm_err)?;
@@ -295,8 +317,8 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
             return Err(ToolError::invalid(format!("{name:?} isn't a function of the original")));
         };
         let rf = score.functions.iter().find(|f| f.original.entry == of.entry).and_then(|r| r.rebuild.as_ref()).and_then(|r| rprog.functions.get(&r.entry));
-        let a = insn_match::tokens(&oimg, &oprog, of, &score.callees.original);
-        let b = rf.map(|rf| insn_match::tokens(&rimg, &rprog, rf, &score.callees.rebuild)).unwrap_or_default();
+        let a = insn_match::tokens(&oimg, &oprog, of, &score.callees, insn_match::Which::Original);
+        let b = rf.map(|rf| insn_match::tokens(&rimg, &rprog, rf, &score.callees, insn_match::Which::Rebuild)).unwrap_or_default();
         let lines: Vec<Value> = (0..a.len().max(b.len()))
             .take(SIDE_BY_SIDE_LINES)
             .map(|i| {
@@ -343,7 +365,25 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     if wanted.is_empty() {
         lims.push(Limitation::new(
             "whole_program_scope",
-            "Without pairs, every function of the original is in scope, runtime and library code included, and pairs come from names and app_builds_line_up's matcher, which can be wrong.",
+            "Without pairs, every function of the original is in scope, runtime and library code included, and pairs come from names, app_builds_line_up's matcher and the functions' order between pairs found that way, which can be wrong; an unnamed original against a rebuild with symbols (or a PDB) leaves functions unpaired where one side found more. Give pairs (by address) for a real score.",
+        ));
+    }
+    if [oimg.bin.kind, rimg.bin.kind].contains(&"relocatable") {
+        lims.push(Limitation::new(
+            "object_files",
+            "An unlinked object's calls and references are compared by the symbol they're relocated to, without a compiler's numbering ($12, .3); a name a splitting tool made up on one side (dummy1 against @1490) differs though the code is the same.",
+        ));
+    }
+    if [oprog.mode, rprog.mode].iter().any(|m| matches!(m, craft_anything_disasm::Mode::A32 | craft_anything_disasm::Mode::T32)) {
+        lims.push(Limitation::new(
+            "one_arm_mode",
+            "An ARM program is decoded in one mode (Thumb when most of its named functions are Thumb, else ARM), so its functions in the other mode are compared as undecoded noise on both sides.",
+        ));
+    }
+    if p.original_raw.is_some() || p.rebuild_raw.is_some() {
+        lims.push(Limitation::new(
+            "raw_load",
+            "A file loaded as raw code has no symbols or entry list: only the functions pairs name by address, and what they call, are found in it.",
         ));
     }
     if score.different_processors {
@@ -374,7 +414,11 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
         .confidence(Confidence::Derived)
         .authority(Authority::OriginalFiles)
         .target_content(true)
-        .limitations(lims)
+        .limitations({
+            side_notes.extend(reb_notes);
+            lims.extend(side_notes);
+            lims
+        })
         .coverage(coverage)
         .location(Location::new("path", orig.path.display().to_string()).with_label("original"))
         .location(Location::new("path", reb.path.display().to_string()).with_label("rebuild"))
@@ -896,12 +940,99 @@ fn formats_ai_weights_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
 // ---------------------------------------------------------------------------------------------
 // Matching two builds
 
-fn analyse_side(ctx: &Ctx<'_>, path: &str, max: u64, side: &str) -> Result<(static_input::Input, Image, Program), ToolError> {
+/// An address as a pair names it: `0x401000`, `FUN_00401000` or `sub_401000`.
+fn named_address(what: &str) -> Option<u64> {
+    let hex = what.strip_prefix("0x").or_else(|| what.strip_prefix("FUN_")).or_else(|| what.strip_prefix("sub_"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Analyses one side; `seeds` are addresses to analyse as functions on top of what discovery
+/// finds (those in executable code with no function symbol there already).
+fn analyse_side(
+    ctx: &Ctx<'_>,
+    path: &str,
+    max: u64,
+    side: &str,
+    seeds: &[u64],
+    raw: Option<&RawLoad>,
+) -> Result<(static_input::Input, Image, Program, Vec<Limitation>), ToolError> {
+    use craft_anything_formats::{Symbol, SymbolKind};
     let input = static_input::load_path(path, max)?;
     ctx.report(None, format!("Analysing the {side} build, {}", input.name));
-    let img = Image::parse(input.bytes.clone()).map_err(disasm_err)?;
+    let mut img = match raw {
+        Some(r) => {
+            let mode = craft_anything_disasm::Mode::named(&r.processor)
+                .ok_or_else(|| ToolError::invalid(format!("{:?} isn't a processor the built-in decoder knows", r.processor)))?;
+            let base = named_address(&r.base).or_else(|| r.base.parse().ok()).ok_or_else(|| ToolError::invalid(format!("{:?} isn't an address", r.base)))?;
+            Image::raw_as(input.bytes.clone(), mode, base)
+        }
+        None => Image::parse(input.bytes.clone()).map_err(disasm_err)?,
+    };
+    let notes = pdb_function_names(&mut img, &input.path, max, side).into_iter().collect();
+    // An ARM symbol's address carries the Thumb bit.
+    let known: BTreeSet<u64> = img.bin.symbols.iter().filter(|s| s.kind == SymbolKind::Function).map(|s| s.addr & !1).collect();
+    let fresh: Vec<u64> = seeds
+        .iter()
+        .copied()
+        .filter(|a| !known.contains(&(a & !1)) && img.bin.sections.iter().any(|s| s.exec && *a >= s.addr && *a - s.addr < s.size))
+        .collect::<BTreeSet<u64>>()
+        .into_iter()
+        .collect();
+    img.bin.symbols.extend(fresh.into_iter().map(|addr| Symbol {
+        name: format!("sub_{addr:x}"),
+        demangled: None,
+        addr,
+        size: 0,
+        kind: SymbolKind::Function,
+        global: false,
+        weak: false,
+        defined: true,
+        dynamic: false,
+    }));
     let prog = Program::analyze(&img, &Limits::default(), &CtxControl::of(ctx)).map_err(disasm_err)?;
-    Ok((input, img, prog))
+    Ok((input, img, prog, notes))
+}
+
+/// An MSVC program keeps its function names in its PDB: when the PDB it names is beside it (or
+/// is its own name with `.pdb`) and is the one it was linked with, its functions become symbols,
+/// so the program's functions have names. Says what happened when there's something to say.
+fn pdb_function_names(img: &mut Image, program: &Path, max: u64, side: &str) -> Option<Limitation> {
+    use craft_anything_formats::{Symbol, SymbolKind, debuginfo};
+    if img.bin.format != Format::Pe || img.bin.symbols.iter().any(|s| s.defined && s.kind == SymbolKind::Function) {
+        return None;
+    }
+    let named = debuginfo::pdb_reference(&img.data)?;
+    let found = super::native_debuginfo::pdb_candidates(Some(program), &named.path).into_iter().find(|c| c.is_file())?;
+    let bytes = match read_file_capped(&found, max) {
+        Ok(b) => b,
+        Err(e) => return Some(Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) wasn't read: {e}", found.display()))),
+    };
+    let base = img.bin.image_base;
+    let sections: Vec<(u32, bool)> = img.bin.sections.iter().map(|s| (u32::try_from(s.addr.saturating_sub(base)).unwrap_or(u32::MAX), s.exec)).collect();
+    let (functions, id, capped) = match debuginfo::pdb_functions(&bytes, &sections) {
+        Ok(x) => x,
+        Err(e) => return Some(Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) can't be read: {e}", found.display()))),
+    };
+    // A PDB matches when its GUID (or older signature) is the program's and it is at least as
+    // new: incremental links bump the PDB's age.
+    if id.guid != named.guid || id.age < named.age {
+        return Some(Limitation::new(
+            "pdb_mismatch",
+            format!("{} isn't the PDB the {side} build was linked with, so its names weren't used: its functions have generated names.", found.display()),
+        ));
+    }
+    img.bin.symbols.extend(functions.into_iter().map(|f| Symbol {
+        name: f.name,
+        demangled: None,
+        addr: base.saturating_add(u64::from(f.rva)),
+        size: u64::from(f.size),
+        kind: SymbolKind::Function,
+        global: true,
+        weak: false,
+        defined: true,
+        dynamic: false,
+    }));
+    capped.then(|| Limitation::new("pdb_capped", format!("The {side} build's PDB names more functions than are read; the rest have generated names.")))
 }
 
 /// Functions under the size where a body says enough to pair on: small stubs often stay listed on
@@ -927,9 +1058,9 @@ fn app_builds_line_up(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if p.max_file_bytes > MAX_PROGRAM {
         return Err(ToolError::invalid(format!("max_file_bytes can be at most {MAX_PROGRAM}")));
     }
-    let (left, limg, lprog) = analyse_side(ctx, &p.left, p.max_file_bytes, "first")?;
+    let (left, limg, lprog, mut side_notes) = analyse_side(ctx, &p.left, p.max_file_bytes, "first", &[], None)?;
     ctx.cancel.check()?;
-    let (right, rimg, rprog) = analyse_side(ctx, &p.right, p.max_file_bytes, "second")?;
+    let (right, rimg, rprog, right_notes) = analyse_side(ctx, &p.right, p.max_file_bytes, "second", &[], None)?;
     ctx.cancel.check()?;
     let r = function_match::match_programs((&limg, &lprog), (&rimg, &rprog), &CtxControl::of(ctx)).map_err(disasm_err)?;
 
@@ -1054,7 +1185,11 @@ fn app_builds_line_up(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         .confidence(if weak > 0 { Confidence::Inferred } else { Confidence::Derived })
         .authority(Authority::OriginalFiles)
         .target_content(true)
-        .limitations(lims)
+        .limitations({
+            side_notes.extend(right_notes);
+            lims.extend(side_notes);
+            lims
+        })
         .coverage(coverage)
         .location(Location::new("path", left.path.display().to_string()).with_label("first build"))
         .location(Location::new("path", right.path.display().to_string()).with_label("second build"))
@@ -1887,6 +2022,28 @@ mod tests {
         let v = call(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "pairs": pairs, "limit": 1}));
         assert_eq!(v["coverage"]["next_offset"], 1);
         assert!(call_err(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "function": "nope"})).to_string().contains("nope"));
+    }
+
+    #[test]
+    fn a_raw_image_is_scored_at_the_addresses_pairs_name() {
+        // A cartridge-like file: code at 0x8000 with no headers. The entry returns at once; the
+        // function at 0x8010 is reached from nothing, so only the pair's address finds it.
+        let mut code = vec![0xc3; 16];
+        code.extend(pf::plain_body(4));
+        let mut edited = vec![0xc3; 16];
+        edited.extend(pf::plain_body(5));
+        let (lp, rp) = (temp_file("rom.bin", &code), temp_file("rebuilt.bin", &edited));
+        let raw = json!({"processor": "x86_64", "base": "0x8000"});
+        let pairs = json!([{"original": "0x8010", "rebuild": "0x8010"}]);
+        let e = engine();
+        let v = call(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": lp, "original_raw": raw, "rebuild_raw": raw, "pairs": pairs}));
+        let r = &v["result"];
+        assert_eq!((r["functions_in_scope"].as_u64(), r["unresolved"].as_array().map(Vec::len)), (Some(1), Some(0)), "{v}");
+        assert_eq!(r["matched"], r["out_of"], "{v}");
+        let v = call(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": rp, "original_raw": raw, "rebuild_raw": raw, "pairs": pairs}));
+        assert!(v["result"]["matched"].as_u64() < v["result"]["out_of"].as_u64(), "{v}");
+        let bad = json!({"processor": "z80", "base": "0x8000"});
+        assert!(call_err(&e, INSTRUCTIONS_COMPARE_TOOL, json!({"original": lp, "rebuild": lp, "original_raw": bad})).to_string().contains("z80"));
     }
 
     #[test]

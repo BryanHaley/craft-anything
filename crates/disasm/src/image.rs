@@ -18,6 +18,20 @@ pub struct Image {
     pub a5_calls: Arc<std::collections::BTreeMap<i64, u64>>,
 }
 
+/// Whether most of `bin`'s defined function symbols in code are Thumb (`addr & 1 == 1`); `None`
+/// when it has none.
+fn majority_thumb(bin: &Binary) -> Option<bool> {
+    let (mut thumb, mut arm) = (0usize, 0usize);
+    for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && s.addr != 0 && bin.is_exec(s.addr & !1)) {
+        if s.addr & 1 == 1 {
+            thumb += 1;
+        } else {
+            arm += 1;
+        }
+    }
+    (thumb + arm > 0).then_some(thumb > arm)
+}
+
 /// Select the built-in decoding mode for `bin`. Entryless ARM images (such as `.so` shared
 /// libraries) inspect distinct executable function symbols, exports, and function starts so Thumb
 /// libraries (`addr & 1 == 1`) are not decoded as 32-bit A32 code.
@@ -29,8 +43,10 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         Arch::Aarch64 => Some(Mode::A64),
         Arch::Arm => match bin.entry {
             Some(e) if e & 1 == 1 => Some(Mode::T32),
-            Some(_) => Some(Mode::A32),
-            None => {
+            // An ARM entry (a Game Boy Advance cartridge's start-up code) in a program whose named
+            // functions are mostly Thumb: the program is Thumb.
+            Some(_) if majority_thumb(bin) != Some(true) => Some(Mode::A32),
+            _ => {
                 let mut seen = BTreeMap::new();
                 let mut count = |addr: u64| {
                     let clean = addr & !1;
@@ -113,6 +129,31 @@ impl Image {
         Image::from_binary(data, bin)
     }
 
+    /// Raw machine code decoded as `mode` (Thumb, say, where the processor alone would pick ARM),
+    /// loaded at `base`.
+    pub fn raw_as(data: Arc<[u8]>, mode: Mode, base: u64) -> Image {
+        let arch = match mode {
+            Mode::X16 => Arch::X86_16,
+            Mode::X32 => Arch::X86,
+            Mode::X64 => Arch::X86_64,
+            Mode::A32 | Mode::T32 => Arch::Arm,
+            Mode::A64 => Arch::Aarch64,
+            Mode::Rv32 => Arch::RiscV32,
+            Mode::Rv64 => Arch::RiscV64,
+            Mode::M68k => Arch::M68k,
+            Mode::Mips32 => Arch::Mips,
+            Mode::Mips32El => Arch::MipsEl,
+            Mode::Mips64 => Arch::Mips64,
+            Mode::Mips64El => Arch::Mips64El,
+            Mode::Ppc32 => Arch::PowerPc,
+            Mode::Ppc64 => Arch::PowerPc64,
+            Mode::Ppc64El => Arch::PowerPc64El,
+        };
+        let mut img = Image::raw(data, arch, base);
+        img.mode = Some(mode);
+        img
+    }
+
     pub fn format(&self) -> Format {
         self.bin.format
     }
@@ -160,5 +201,39 @@ impl Image {
         } else {
             4
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_formats::Symbol;
+
+    fn arm(entry: u64, symbols: &[u64]) -> Binary {
+        let mut b = Binary::raw(Arch::Arm, 0x1000, 0x100, 0);
+        b.entry = Some(entry);
+        b.symbols = symbols
+            .iter()
+            .map(|&addr| Symbol {
+                name: format!("f{addr:x}"),
+                demangled: None,
+                addr,
+                size: 4,
+                kind: SymbolKind::Function,
+                global: true,
+                weak: false,
+                defined: true,
+                dynamic: false,
+            })
+            .collect();
+        b
+    }
+
+    #[test]
+    fn an_arm_entry_in_a_mostly_thumb_program_decodes_as_thumb() {
+        // A Game Boy Advance cartridge starts in ARM, but nearly all its functions are Thumb.
+        assert_eq!(mode_for(&arm(0x1000, &[0x1011, 0x1021, 0x1031, 0x1040])), Some(Mode::T32));
+        assert_eq!(mode_for(&arm(0x1000, &[0x1011, 0x1020, 0x1030])), Some(Mode::A32));
+        assert_eq!(mode_for(&arm(0x1000, &[])), Some(Mode::A32));
     }
 }

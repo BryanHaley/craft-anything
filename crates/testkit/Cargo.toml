@@ -19,3 +19,5 @@ p256 = { version = "0.13", features = ["ecdsa", "sha256", "pem"] }
 sha2 = "0.10"
 sha1 = "0.10"
 rand = "0.8"
+# Unlinked object files for instruction-matching tests.
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

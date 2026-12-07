@@ -449,3 +449,74 @@ pub fn safetensors_file(header_json: &str, data_len: usize) -> Vec<u8> {
 
 /// A header naming two tensors (24 + 8 bytes of data) and some metadata.
 pub const SAFETENSORS_HEADER: &str = r#"{"__metadata__":{"format":"pt","modelspec.architecture":"tiny-net"},"a.weight":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},"b.bias":{"dtype":"U8","shape":[8],"data_offsets":[24,32]}}"#;
+
+/// A call or reference in an object file's function: the offset of its 32-bit field in the
+/// function, and the symbol it is relocated to (defined in the object or not).
+pub struct ObjectReloc<'a> {
+    pub at: u64,
+    pub symbol: &'a str,
+    /// A call (`R_X86_64_PLT32`) rather than a reference to data (`R_X86_64_PC32`).
+    pub call: bool,
+}
+
+/// An unlinked x86-64 ELF object (`.o`): each function in `.text` (in order, 16-byte aligned) with
+/// its relocations, and each data symbol 8 bytes in `.data`. A relocation to a name not defined
+/// here is to an undefined (external) symbol.
+pub fn elf_object(funcs: &[(&str, Vec<u8>, Vec<ObjectReloc<'_>>)], data: &[&str]) -> Vec<u8> {
+    use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
+    use object::{Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind, SymbolFlags, SymbolKind, SymbolScope};
+    let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let text = obj.section_id(StandardSection::Text);
+    let data_section = obj.section_id(StandardSection::Data);
+    let mut ids = std::collections::HashMap::new();
+    let mut starts = Vec::new();
+    for (name, code, _) in funcs {
+        let at = obj.append_section_data(text, code, 16);
+        starts.push(at);
+        let id = obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: at,
+            size: code.len() as u64,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+        ids.insert(name.to_string(), id);
+    }
+    for name in data {
+        let at = obj.append_section_data(data_section, &[0; 8], 8);
+        let id = obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: at,
+            size: 8,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: SymbolSection::Section(data_section),
+            flags: SymbolFlags::None,
+        });
+        ids.insert(name.to_string(), id);
+    }
+    for ((_, _, relocs), start) in funcs.iter().zip(starts) {
+        for r in relocs {
+            let symbol = *ids.entry(r.symbol.to_string()).or_insert_with(|| {
+                obj.add_symbol(Symbol {
+                    name: r.symbol.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Linkage,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                })
+            });
+            let kind = if r.call { RelocationKind::PltRelative } else { RelocationKind::Relative };
+            let flags = RelocationFlags::Generic { kind, encoding: RelocationEncoding::Generic, size: 32 };
+            obj.add_relocation(text, Relocation { offset: start + r.at, symbol, addend: -4, flags }).expect("relocation");
+        }
+    }
+    obj.write().expect("object")
+}

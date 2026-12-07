@@ -1624,6 +1624,7 @@ name = "craft-anything-testkit"
 version = "0.6.1"
 dependencies = [
  "miniz_oxide 0.8.9",
+ "object 0.36.7",
  "p256 0.13.2",
  "rand 0.8.8",
  "rsa 0.9.10",

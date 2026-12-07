@@ -273,6 +273,21 @@ pub struct Relocation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     pub addend: i64,
+    /// In an unlinked object: the address of what it refers to (its symbol plus the addend), when
+    /// that is in the object (a function or data it defines). `None` for a symbol it only names
+    /// (defined elsewhere), or a section and an offset whose addend is in the instruction.
+    #[serde(with = "hex_addr::opt", skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
+    /// The name of what is at `target`: a global symbol there before a local one, never a
+    /// compiler's label ([`is_label`]). `None` when only labels (or nothing) are there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+}
+
+/// A compiler's or tool's label (`...bss.0`, `@123`, `.L5`, `$x`, `lbl_8000a0b4`): a name each
+/// build makes up, so two builds of the same code can call the same thing differently.
+pub fn is_label(name: &str) -> bool {
+    name.starts_with("...") || name.starts_with('@') || name.starts_with(".L") || name.starts_with('$') || name.starts_with("lbl_")
 }
 
 /// Exploit mitigations. `None` means "doesn't apply or couldn't tell".
@@ -435,6 +450,16 @@ impl Binary {
             .iter()
             .find(|s| off >= s.file_offset && off - s.file_offset < s.file_size.min(s.size))
             .and_then(|s| s.addr.checked_add(off - s.file_offset))
+    }
+
+    /// In an unlinked object: the relocation inside `len` bytes at `va` (an instruction's), if any.
+    /// What the instruction's address field holds there is a placeholder the linker fills in.
+    pub fn relocation_in(&self, va: u64, len: u64) -> Option<&Relocation> {
+        if self.kind != "relocatable" {
+            return None;
+        }
+        let i = self.relocations.partition_point(|r| r.addr < va);
+        self.relocations.get(i).filter(|r| r.addr < va.saturating_add(len))
     }
 
     /// Up to `len` file-backed bytes at `va`, never crossing the end of its section or segment.
@@ -747,6 +772,8 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
             e => Some(e),
         }
     };
+    let bases = object_layout(&file, format);
+    let base_of = |i: Option<object::SectionIndex>| i.and_then(|i| bases.get(&i)).copied().unwrap_or(0);
     for s in file.sections().take(MAX_SECTIONS) {
         let name = s.name().unwrap_or("").to_string();
         let k = s.kind();
@@ -777,7 +804,7 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
         b.sections.push(Section {
             name,
             segment: s.segment_name().ok().flatten().map(String::from),
-            addr: s.address(),
+            addr: s.address().saturating_add(base_of(Some(s.index()))),
             size: s.size(),
             file_offset,
             file_size,
@@ -818,7 +845,7 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
     if format == Format::Pe {
         b.segments.clear();
     }
-    collect_symbols(&file, &mut b);
+    collect_symbols(&file, &mut b, &bases);
     // Imports and exports.
     match file.imports() {
         Ok(list) => {
@@ -932,7 +959,50 @@ fn sym_kind(k: object::SymbolKind) -> SymbolKind {
     }
 }
 
-fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
+/// Where an unlinked ELF object's loaded sections are placed. In the file they all start at 0, so
+/// its code, data and relocations overlap; here they follow one another in file order, each at
+/// its alignment, from 0 (so the first one keeps its addresses). Empty for anything else.
+fn object_layout(file: &object::File<'_>, format: Format) -> std::collections::HashMap<object::SectionIndex, u64> {
+    let mut out = std::collections::HashMap::new();
+    if format != Format::Elf || file.kind() != object::ObjectKind::Relocatable {
+        return out;
+    }
+    let mut next = 0u64;
+    for s in file.sections().take(MAX_SECTIONS) {
+        let alloc = matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & 2 != 0);
+        if !alloc || s.address() != 0 {
+            continue;
+        }
+        let align = s.align().clamp(1, 1 << 16);
+        next = next.div_ceil(align).saturating_mul(align);
+        out.insert(s.index(), next);
+        next = next.saturating_add(s.size().min(1 << 32));
+    }
+    out
+}
+
+/// What an unlinked object's relocation refers to, when the object defines it: the symbol's placed
+/// address plus the addend (which x86's PC-relative fields hold less the 4 bytes to the
+/// instruction's end). Where the addend is in the instruction (REL relocations: MIPS, ARM, 32-bit
+/// x86), a named symbol is taken as is and a section and an offset isn't worked out.
+fn relocation_target(
+    file: &object::File<'_>,
+    s: &object::Symbol<'_, '_>,
+    r: &object::Relocation,
+    bases: &std::collections::HashMap<object::SectionIndex, u64>,
+) -> Option<u64> {
+    if s.is_undefined() {
+        return None;
+    }
+    let at = bases.get(&s.section_index()?).copied()?.checked_add(s.address())?;
+    if r.has_implicit_addend() {
+        return (s.kind() != object::SymbolKind::Section).then_some(at);
+    }
+    let pc = r.kind() == object::RelocationKind::Relative && matches!(file.architecture(), object::Architecture::I386 | object::Architecture::X86_64);
+    at.checked_add_signed(r.addend())?.checked_add(if pc { 4 } else { 0 })
+}
+
+fn collect_symbols(file: &object::File<'_>, b: &mut Binary, bases: &std::collections::HashMap<object::SectionIndex, u64>) {
     let mut seen: BTreeSet<(String, u64)> = BTreeSet::new();
     let mut push = |b: &mut Binary, s: &object::Symbol<'_, '_>, dynamic: bool| {
         let Ok(name) = s.name() else { return };
@@ -943,7 +1013,8 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
         if matches!(kind, SymbolKind::Section | SymbolKind::File) {
             return;
         }
-        if !seen.insert((name.to_string(), s.address())) {
+        let addr = s.address().saturating_add(s.section_index().and_then(|i| bases.get(&i)).copied().unwrap_or(0));
+        if !seen.insert((name.to_string(), addr)) {
             return;
         }
         if b.symbols.len() >= MAX_SYMBOLS {
@@ -953,7 +1024,7 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
         b.symbols.push(Symbol {
             name: name.to_string(),
             demangled: demangle(name),
-            addr: s.address(),
+            addr,
             size: s.size(),
             kind,
             global: s.is_global(),
@@ -990,26 +1061,40 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
                 b.import_slots.push(ImportSlot { addr, name: name.clone(), library: None, kind: "slot" });
             }
             if b.relocations.len() < MAX_RELOCATIONS {
-                b.relocations.push(Relocation { addr, kind: kind.to_string(), symbol, addend: r.addend() });
+                b.relocations.push(Relocation { addr, kind: kind.to_string(), symbol, addend: r.addend(), target: None, target_name: None });
             }
         }
         b.relocation_count += n;
     }
     // Section relocations (object files).
     if file.kind() == object::ObjectKind::Relocatable {
+        // The best name at each address: a global before a local, never a label.
+        let mut names: std::collections::HashMap<u64, (bool, String)> = std::collections::HashMap::new();
+        for s in b.symbols.iter().filter(|s| s.defined && !is_label(&s.name)) {
+            let e = names.entry(s.addr).or_insert_with(|| (s.global, s.name.clone()));
+            if s.global && !e.0 {
+                *e = (true, s.name.clone());
+            }
+        }
         for sec in file.sections() {
             for (off, r) in sec.relocations() {
                 b.relocation_count += 1;
                 if b.relocations.len() >= MAX_RELOCATIONS {
                     continue;
                 }
-                let symbol = match r.target() {
-                    object::RelocationTarget::Symbol(idx) => file.symbol_by_index(idx).ok().and_then(|s| s.name().ok().map(String::from)),
+                let sym = match r.target() {
+                    object::RelocationTarget::Symbol(idx) => file.symbol_by_index(idx).ok(),
                     _ => None,
                 };
-                b.relocations.push(Relocation { addr: sec.address().saturating_add(off), kind: format!("{:?}", r.kind()), symbol, addend: r.addend() });
+                let symbol = sym.as_ref().and_then(|s| s.name().ok().map(String::from)).filter(|n| !n.is_empty());
+                let target = sym.as_ref().and_then(|s| relocation_target(file, s, &r, bases));
+                let addr = sec.address().saturating_add(bases.get(&sec.index()).copied().unwrap_or(0)).saturating_add(off);
+                let target_name = target.and_then(|t| names.get(&t)).map(|(_, n)| n.clone());
+                b.relocations.push(Relocation { addr, kind: format!("{:?}", r.kind()), symbol, addend: r.addend(), target, target_name });
             }
         }
+        // In address order, for [`Binary::relocation_in`].
+        b.relocations.sort_by_key(|r| r.addr);
     }
 }
 

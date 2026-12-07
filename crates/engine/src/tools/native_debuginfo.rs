@@ -108,7 +108,7 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, ToolError> {
 
 /// The places to look for the PDB a program names: the path itself, its file name beside the
 /// program, and the program's own name with `.pdb`.
-fn pdb_candidates(program: Option<&Path>, named: &str) -> Vec<PathBuf> {
+pub(crate) fn pdb_candidates(program: Option<&Path>, named: &str) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from(named)];
     if let Some(dir) = program.and_then(Path::parent) {
         if let Some(file) = named.rsplit(['\\', '/']).next().filter(|f| !f.is_empty()) {

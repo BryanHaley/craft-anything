@@ -48,6 +48,7 @@ pub mod node_sea;
 pub mod packed;
 mod packed_carrier;
 pub mod pcap;
+pub mod pdb_small;
 pub mod pe;
 pub mod pixels;
 pub mod pkcs7;
@@ -77,7 +78,7 @@ pub mod zip;
 pub mod zip_file;
 
 // Native executable formats (ELF, PE, Mach-O, DOS) and their shared helpers.
-pub use binary::{Arch, Binary, Export, Format, Import, ImportSlot, Mitigations, Relocation, Section, Segment, Symbol, SymbolKind, parse_binary};
+pub use binary::{Arch, Binary, Export, Format, Import, ImportSlot, Mitigations, Relocation, Section, Segment, Symbol, SymbolKind, is_label, parse_binary};
 pub use common::{FormatError, entropy, find_bytes, hex_addr};
 
 use bytes::Reader;

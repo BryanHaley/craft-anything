@@ -827,6 +827,42 @@ the omitted marker is absent on the former renderer.
 Checked against the registered tool implementations and rebuild feed writer; no live install,
 launch or preview was run for this documentation correction.
 
+### Instruction matching: the score
+
+`native_instructions_compare` (Deep only) scores how far a rebuild compiles to the original's own
+instructions, function by function, with addresses masked and calls compared by the function they
+reach. Pairs come from the caller (by address or name), then exact names, `app_builds_line_up`'s
+matcher, and the functions' order between pairs found that way. An address a pair names is
+analysed even where discovery misses it. MSVC programs get their names from the PDB beside them,
+including the version 2.00 PDBs that MSVC 2 to 6 wrote (read by `formats::pdb_small`, matched by
+the `NB10` record's signature and age). Unlinked objects (`.o`) compare calls and data references
+by the symbol they're relocated to, without a compiler's `$N`/`.N` numbering. `original_raw` and
+`rebuild_raw` load a file with no headers (a cartridge) as raw code at a base address. A name an
+MSVC this-adjusting thunk shares with its method finds the method.
+
+Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with the release CLI:
+
+| Compared | Result |
+|---|---|
+| Each of 20 tier 1 builds (clang, GCC, MinGW, MSVC; 11 processors) against itself | 100% each |
+| SM64's ELF against itself (IDO 5.3, MIPS) | 100%, 5,668 of 5,668 functions |
+| clang x86-64 liblua `-O2` against `-Os` / `-O0` | 41.8% / 7.9% (inlining, tail stubs) |
+| MSVC 2019 against 2022, lua `/O2`, x64 / x86 | 91.3% / 90.2% |
+| MSVC 2019 lua `/O2` against `/O1`; sqlite `/O2` against `/Od` | 74.5%; 23.3% |
+| Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,866 of 12,905 functions agree on exact or not; 30 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
+| Lego Island (MSVC 4.20) retail `LEGO1.DLL` against the byte-identical build | 100%, 942 functions |
+| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 94.9%, 2,383 exact; the rest are register-allocation differences (the PDB build skips ReproBit's compiler patch); 80 pairs name functions the build inlined |
+| `ISLE.EXE` retail against the PDB build, 16 annotated pairs | 99.6%, 14 exact |
+| pokeemerald's ELF against its ROM (raw Thumb at `0x8000000`), 15,856 functions paired by address | 100% |
+| A 4-function C program (MSVC 2022 `/O2`) rebuilt through the test app (Claude Code, Opus 5.5 medium, High accuracy) | 100%, 402 of 402 functions; the rebuild is independently written C with different bytes |
+
+Without pairs, an unnamed original against a rebuild with a PDB scores lower than it should
+(Lego Island: 66.5% for `LEGO1.DLL`), because the PDB names functions discovery doesn't find in
+the original and pairing by order needs equal gaps; the tool says so and asks for pairs. An ARM
+program is decoded in one mode (Thumb when most named functions are Thumb). The test app's own
+after-build check didn't run on the tiny rebuild (the builder's `make` wasn't on the path); the
+score above was taken by hand with the CLI.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

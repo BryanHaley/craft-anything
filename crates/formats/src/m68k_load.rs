@@ -391,6 +391,8 @@ pub fn amiga_hunk(data: &[u8]) -> Result<Binary, FormatError> {
                                 kind: format!("hunk {target}"),
                                 symbol: None,
                                 addend: 0,
+                                target: None,
+                                target_name: None,
                             });
                         }
                     }

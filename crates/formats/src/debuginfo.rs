@@ -423,7 +423,8 @@ impl Names<'_> {
 pub struct PdbReference {
     /// The path the linker wrote (often on the build machine).
     pub path: String,
-    /// The GUID, in the usual `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` form.
+    /// The GUID, in the usual `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` form; for an older `NB10`
+    /// record (MSVC 6 and before), its 32-bit signature as eight hex digits.
     pub guid: String,
     pub age: u32,
 }
@@ -432,7 +433,7 @@ pub struct PdbReference {
 pub fn pdb_reference(bytes: &[u8]) -> Option<PdbReference> {
     use object::Object;
     let file = object::File::parse(bytes).ok()?;
-    let cv = file.pdb_info().ok()??;
+    let Some(cv) = file.pdb_info().ok()? else { return nb10_reference(bytes) };
     let g = cv.guid();
     // The CodeView GUID is stored as a little-endian u32, two little-endian u16s, then 8 bytes.
     let guid = format!(
@@ -445,6 +446,30 @@ pub fn pdb_reference(bytes: &[u8]) -> Option<PdbReference> {
         g[10..16].iter().map(|b| format!("{b:02X}")).collect::<String>()
     );
     Some(PdbReference { path: String::from_utf8_lossy(cv.path()).into_owned(), guid, age: cv.age() })
+}
+
+/// The `NB10` CodeView record older linkers wrote: the PDB's signature, age and path.
+fn nb10_reference(bytes: &[u8]) -> Option<PdbReference> {
+    let h = crate::pe::headers(bytes).ok()?;
+    let (rva, size) = h.dir(6)?;
+    let at = h.rva_to_offset(rva)?;
+    let u32_at = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(o..o.checked_add(4)?)?.try_into().ok()?)) };
+    // Each debug directory entry is 28 bytes: its type at 12, the data's file offset at 24.
+    for i in 0..(size as usize / 28).min(64) {
+        let e = at + i * 28;
+        if u32_at(e + 12)? != 2 {
+            continue;
+        }
+        let data = u32_at(e + 24)? as usize;
+        if bytes.get(data..data.checked_add(4)?)? != b"NB10" {
+            continue;
+        }
+        let (signature, age) = (u32_at(data + 8)?, u32_at(data + 12)?);
+        let name = bytes.get(data + 16..)?;
+        let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len()).min(1024)];
+        return Some(PdbReference { path: String::from_utf8_lossy(name).into_owned(), guid: format!("{signature:08X}"), age });
+    }
+    None
 }
 
 /// What a PDB says it is, to match against the program's [`PdbReference`].
@@ -570,6 +595,70 @@ pub fn pdb_types(bytes: &[u8]) -> Result<(DebugTypes, PdbIdentity), String> {
     }
     out.types = types;
     Ok((out, identity))
+}
+
+/// A function a PDB names: where it starts (relative to the image base) and how long it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PdbFunction {
+    /// The procedure's own name (`Class::Method`), else the public symbol's (decorated) name.
+    pub name: String,
+    pub rva: u32,
+    /// 0 when only a public symbol names it.
+    pub size: u32,
+}
+
+/// Most functions read from one PDB.
+pub const MAX_PDB_FUNCTIONS: usize = 1_000_000;
+
+/// The functions a PDB names, and its identity: each module's procedures (with their sizes), then
+/// the public symbols marked as functions at addresses no procedure covers (code linked from
+/// libraries built without full debug information). The bool is true when the cap was reached.
+/// `sections` (each section's RVA and whether it holds code, in the program's section order) places
+/// the symbols of an older, version 2.00 PDB, which has no address map of its own.
+pub fn pdb_functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbFunction>, PdbIdentity, bool), String> {
+    use pdb::FallibleIterator;
+    if crate::pdb_small::is_small(bytes) {
+        return crate::pdb_small::functions(bytes, sections);
+    }
+    let mut file = pdb::PDB::open(std::io::Cursor::new(bytes)).map_err(|e| format!("not a PDB this reader knows: {e}"))?;
+    let info = file.pdb_information().map_err(|e| format!("its header can't be read: {e}"))?;
+    let identity = PdbIdentity { guid: info.guid.to_string().to_uppercase(), age: info.age };
+    let map = file.address_map().map_err(|e| format!("its section map can't be read: {e}"))?;
+    let mut out: BTreeMap<u32, PdbFunction> = BTreeMap::new();
+    let mut capped = false;
+    let dbi = file.debug_information().map_err(|e| format!("its module list can't be read: {e}"))?;
+    let mut modules = dbi.modules().map_err(|e| format!("its module list can't be read: {e}"))?;
+    'modules: while let Ok(Some(module)) = modules.next() {
+        let Ok(Some(mi)) = file.module_info(&module) else { continue };
+        let Ok(mut symbols) = mi.symbols() else { continue };
+        while let Ok(Some(sym)) = symbols.next() {
+            if let Ok(pdb::SymbolData::Procedure(p)) = sym.parse()
+                && let Some(rva) = p.offset.to_rva(&map)
+            {
+                if out.len() >= MAX_PDB_FUNCTIONS {
+                    capped = true;
+                    break 'modules;
+                }
+                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: p.len });
+            }
+        }
+    }
+    if let Ok(globals) = file.global_symbols() {
+        let mut it = globals.iter();
+        while let Ok(Some(sym)) = it.next() {
+            if let Ok(pdb::SymbolData::Public(p)) = sym.parse()
+                && (p.function || p.code)
+                && let Some(rva) = p.offset.to_rva(&map)
+            {
+                if out.len() >= MAX_PDB_FUNCTIONS {
+                    capped = true;
+                    break;
+                }
+                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: 0 });
+            }
+        }
+    }
+    Ok((out.into_values().collect(), identity, capped))
 }
 
 struct PdbNames<'a, 't> {

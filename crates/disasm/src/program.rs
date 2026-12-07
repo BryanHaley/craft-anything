@@ -379,8 +379,12 @@ impl Program {
         if let Some(e) = bin.entry {
             seeds.push((clean(e), "entry_point"));
         }
+        // An unlinked object names every function it defines in its symbols, the first one at 0
+        // (in a linked program, 0 is no function's address); what its relocations lead to isn't
+        // seeded (exception tables point into the middle of functions).
+        let relocatable = bin.kind == "relocatable";
         for s in &bin.symbols {
-            if s.defined && s.kind == SymbolKind::Function && s.addr != 0 {
+            if s.defined && s.kind == SymbolKind::Function && (s.addr != 0 || relocatable) {
                 seeds.push((clean(s.addr), "symbol"));
             }
         }
@@ -472,7 +476,9 @@ impl Program {
                         queue.push_back((t, "call"));
                     }
                 }
-                for &raw_p in &scan.code_ptrs {
+                // An unlinked object's code starts at 0, so any small constant looks like a pointer
+                // into it; its symbols say where its functions are.
+                for &raw_p in scan.code_ptrs.iter().filter(|_| !relocatable) {
                     let p = clean(raw_p);
                     if !scan.insns.contains_key(&p) && p % mode.align() == 0 && known.insert(p) {
                         queue.push_back((p, "code_pointer"));
@@ -1067,6 +1073,28 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             if ctx.mode.builds_addresses() {
                 consts.apply(&mut ins);
             }
+            // In an unlinked object a branch's address field is a placeholder (often reaching
+            // the branch itself); its relocation says where it goes: into this object, or out of
+            // it to a symbol defined elsewhere (a call that returns, or a jump that leaves).
+            let mut leaves = false;
+            if let Some(r) = img.bin.relocation_in(a, u64::from(ins.len)) {
+                let to = r.target.filter(|t| img.is_exec(*t));
+                ins.flow = match (ins.flow, to) {
+                    (Flow::Call { .. }, Some(t)) => Flow::Call { target: t },
+                    (Flow::Jump { .. }, Some(t)) => Flow::Jump { target: t },
+                    (Flow::Cond { .. }, Some(t)) => Flow::Cond { target: t },
+                    (Flow::Call { .. }, None) => {
+                        sc.calls.push(CallSite { site: a, target: None, import: r.symbol.clone(), indirect: false });
+                        Flow::Next
+                    }
+                    (Flow::Jump { .. }, None) => {
+                        leaves = true;
+                        Flow::Next
+                    }
+                    (Flow::Cond { .. }, None) => Flow::Next,
+                    (other, _) => other,
+                };
+            }
             sc.insns.insert(a, (ins.len, ins.flow));
             note_refs(ctx, &mut sc, &ins);
             // A MIPS branch's delay slot runs before control moves: it joins the branch's block
@@ -1084,6 +1112,8 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             let next = if slotted { ins.end().wrapping_add(4) } else { ins.end() };
             match ins.flow {
+                // A relocated jump to a symbol defined elsewhere: a tail call out of the object.
+                Flow::Next if leaves => break,
                 Flow::Next => {}
                 Flow::Jump { target } => {
                     sc.xrefs.push(Xref { from: a, to: target, kind: XrefKind::Jump });

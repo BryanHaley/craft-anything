@@ -40,6 +40,31 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Every mode, in [`Mode::name`] order.
+    pub const ALL: [Mode; 16] = [
+        Mode::X16,
+        Mode::X32,
+        Mode::X64,
+        Mode::A32,
+        Mode::T32,
+        Mode::A64,
+        Mode::Rv32,
+        Mode::Rv64,
+        Mode::M68k,
+        Mode::Mips32,
+        Mode::Mips32El,
+        Mode::Mips64,
+        Mode::Mips64El,
+        Mode::Ppc32,
+        Mode::Ppc64,
+        Mode::Ppc64El,
+    ];
+
+    /// The mode a [`Mode::name`] names.
+    pub fn named(name: &str) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|m| m.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::X16 => "x86-16",

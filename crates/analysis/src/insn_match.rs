@@ -15,14 +15,18 @@
 
 use crate::function_match;
 use craft_anything_disasm::{Control, DisasmError, Flow, Function, Image, Insn, Op, Program};
+use craft_anything_formats::{Relocation, is_label};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Functions with more instructions than this are compared on their common start and end only.
 pub const MAX_INSNS: usize = 50_000;
-/// The diff stops looking past this many differences in one function and counts the rest as
-/// different (the Myers search is O((n+m)·d)).
+/// The diff always looks at least this far (this many differences in one function) before it
+/// counts the rest as different.
 pub const MAX_EDITS: usize = 4_000;
+/// The Myers search is O((n+m)·d): past [`MAX_EDITS`], a function may take as many differences
+/// as keep (n+m)·d under this, so a big function that differs a lot is still diffed exactly.
+pub const MAX_DIFF_WORK: usize = 200_000_000;
 /// Lines shown on each side of a function's first difference.
 pub const CONTEXT: usize = 6;
 
@@ -35,6 +39,10 @@ pub enum PairedBy {
     ExactName,
     /// `function_match` paired them on bytes or structure.
     Matcher,
+    /// Their place: between the same two paired functions, the same number left unpaired on each
+    /// side, taken in address order (unnamed static functions a linker keeps in order, and
+    /// duplicates no other way tells apart).
+    Order,
 }
 
 /// One side's function.
@@ -109,6 +117,16 @@ pub struct Callees {
     pub original: HashMap<u64, usize>,
     /// The rebuild's function entries, by pair id.
     pub rebuild: HashMap<u64, usize>,
+    /// Both sides' names for each pair, by pair id: an unlinked object calls a function by name,
+    /// and may only name one the other side defines (an inline function each unit can keep).
+    pub names: HashMap<String, usize>,
+}
+
+/// Which side's functions `tokens` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    Original,
+    Rebuild,
 }
 
 impl Callees {
@@ -123,10 +141,19 @@ impl Callees {
     }
 }
 
+/// Most instructions in a this-adjusting thunk.
+const ADJUSTOR_INSNS: u32 = 3;
+
 /// Find a function by address (`0x…`, `FUN_…`, `sub_…`, bare hex) or name.
 pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
     let w = what.trim();
     if let Some(f) = prog.function_by_name(w) {
+        // MSVC names a method's this-adjusting thunks (`sub ecx,…; jmp method`) after the method;
+        // when the name's first function is one, the method is another of that name that isn't.
+        let adjustor = |g: &Function| g.insn_count <= ADJUSTOR_INSNS && !g.tail_calls.is_empty();
+        if adjustor(f) {
+            return prog.functions.values().find(|g| g.name == f.name && !adjustor(g)).or(Some(f));
+        }
         return Some(f);
     }
     let hex = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).or_else(|| w.strip_prefix("FUN_")).or_else(|| w.strip_prefix("sub_")).unwrap_or(w);
@@ -161,28 +188,78 @@ fn mask_text(s: &str) -> String {
     out
 }
 
-/// One instruction as compared: mnemonic and operands, addresses masked.
-fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>) -> String {
-    let target = flow_target(&insn.flow);
-    let place = |a: u64| -> String {
-        if f.contains(a)
-            && let Some(i) = index_of.get(&a)
-        {
-            format!("@{i}")
-        } else if let Some(id) = callees.get(&a) {
-            format!("fn#{id}")
-        } else {
-            "far".into()
-        }
+/// Where an address leads, as compared: a place in this function (`@index`), a paired function
+/// (`fn#id`), or anywhere else (`far`).
+fn place_of(a: u64, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>) -> String {
+    if f.contains(a)
+        && let Some(i) = index_of.get(&a)
+    {
+        format!("@{i}")
+    } else if let Some(id) = callees.get(&a) {
+        format!("fn#{id}")
+    } else {
+        "far".into()
+    }
+}
+
+/// What a relocation in an unlinked object refers to, as compared. Objects name what they use, and
+/// the same thing can be defined in one object and only named in the other (an inline function or
+/// a vtable each unit may keep its own copy of), or reached by its own name in one and by a label
+/// and an offset in the other: so it is compared by name (the symbol's own, or for a section and an
+/// offset, the name of what is there), the paired function's `fn#id` when it is one, else
+/// `sym:<name>`. A compiler's label is compared by where it leads, like data in a linked program.
+/// (A tool that splits an original into objects names its data as best it can, so a label there
+/// may be a named static in the source: that reads as a difference.)
+fn reloc_token(r: &Relocation, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>, names: &HashMap<String, usize>) -> String {
+    // A section, or a compiler's label for one (`...bss.0`), and an offset: the name of what is
+    // there. A symbol of its own: its name; a label (`@123` for a string) has none worth comparing.
+    let name = match r.symbol.as_deref() {
+        None => r.target_name.as_deref(),
+        Some(s) if s.starts_with('.') && !s.starts_with(".L") => r.target_name.as_deref(),
+        Some(s) => Some(s).filter(|n| !is_label(n)),
     };
+    if let Some(n) = name {
+        if let Some(id) = names.get(n) {
+            return format!("fn#{id}");
+        }
+        if !r.target.is_some_and(|t| f.contains(t)) {
+            return format!("sym:{}", unnumbered(n));
+        }
+    }
+    r.target.map_or_else(|| "far".into(), |t| place_of(t, f, index_of, callees))
+}
+
+/// A name without the number a compiler adds to tell a function's local statics apart
+/// (CodeWarrior's `init$2002`, GCC's `buf.1234`): it counts up through the whole unit, so the same
+/// static gets another number when anything before it changes.
+fn unnumbered(name: &str) -> &str {
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    match name.get(..name.len() - digits) {
+        Some(head) if digits > 0 && (head.ends_with('$') || head.ends_with('.')) && head.len() > 1 => head,
+        _ => name,
+    }
+}
+
+/// One instruction as compared: mnemonic and operands, addresses masked. `relocated` is what the
+/// relocation inside it refers to ([`reloc_token`]), in an unlinked object: its address field is a
+/// placeholder, which that takes the place of. In an unlinked object (`linked` false) only a
+/// relocation makes an operand an address: what the decoder worked out from the placeholders
+/// (an address built from `lis` and `addi` of zeros) is a number like any other.
+fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>, relocated: Option<String>, linked: bool) -> String {
+    let target = flow_target(&insn.flow);
+    let place = |a: u64| place_of(a, f, index_of, callees);
+    // An address operand: what the relocation names, else its place.
+    let addr = |a: u64| relocated.clone().unwrap_or_else(|| place(a));
     if insn.ops.is_empty() {
-        let ops = match target {
-            Some(t) => place(t),
-            None => mask_text(&insn.operands),
+        let ops = match (target, &relocated) {
+            (_, Some(r)) => r.clone(),
+            (Some(t), None) => place(t),
+            (None, None) => mask_text(&insn.operands),
         };
         return if ops.is_empty() { insn.mnemonic.to_ascii_lowercase() } else { format!("{} {ops}", insn.mnemonic.to_ascii_lowercase()) };
     }
-    let ops: Vec<String> = insn
+    let mut replaced = false;
+    let mut ops: Vec<String> = insn
         .ops
         .iter()
         .map(|op| match op {
@@ -190,15 +267,23 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &Ha
             // A register shifted or extended before use: the shift and its amount are part of
             // the instruction.
             Op::Shifted { reg, shift, amount } => format!("{} {shift:?} #{amount}", reg.to_ascii_lowercase()).to_ascii_lowercase(),
-            Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| insn.refs.contains(&a) || target == Some(a)) => {
-                u64::try_from(*v).map(place).unwrap_or_else(|_| "addr".into())
+            Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| (linked && insn.refs.contains(&a)) || target == Some(a)) => {
+                replaced = true;
+                u64::try_from(*v).map(addr).unwrap_or_else(|_| "addr".into())
             }
             Op::Imm(v) => format!("{v:#x}"),
-            Op::Addr(a) => place(*a),
+            // In an unlinked object, an address the decoder built from a placeholder (PowerPC's
+            // `lis`) is a number unless a relocation or a branch makes it one.
+            Op::Addr(a) if !linked && relocated.is_none() && target != Some(*a) => format!("{a:#x}"),
+            Op::Addr(a) => {
+                replaced = true;
+                addr(*a)
+            }
             Op::Mem(m) => {
                 let seg = m.seg.as_deref().map(|s| format!("{s}:")).unwrap_or_default();
-                if m.addr.is_some() {
-                    format!("{seg}[addr]/{}", m.size)
+                if m.addr.is_some() && (linked || relocated.is_some()) {
+                    replaced = true;
+                    format!("{seg}[{}]/{}", relocated.as_deref().unwrap_or("addr"), m.size)
                 } else {
                     let base = m.base.as_deref().unwrap_or("");
                     let index = m.index.as_deref().map(|i| format!("+{i}*{}", m.scale)).unwrap_or_default();
@@ -208,18 +293,41 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &Ha
             }
         })
         .collect();
+    // No operand looked like an address (PowerPC's `lis r3,0`, a MIPS `lui`): the relocated field
+    // is the last immediate or displacement.
+    if let Some(r) = &relocated
+        && !replaced
+        && let Some(i) = insn.ops.iter().rposition(|op| matches!(op, Op::Imm(_) | Op::Mem(_)))
+        && let (Some(slot), Some(op)) = (ops.get_mut(i), insn.ops.get(i))
+    {
+        *slot = match op {
+            Op::Mem(m) => format!("[{}+{r}]/{}", m.base.as_deref().unwrap_or(""), m.size),
+            _ => r.clone(),
+        };
+    }
     format!("{} {}", insn.mnemonic.to_ascii_lowercase(), ops.join(","))
 }
 
-/// A function's instructions as tokens, in address order. `callees` is this side's map of
-/// `Callees` (`score.callees.original` or `.rebuild`); an empty map leaves every call `far`.
-pub fn tokens(img: &Image, prog: &Program, f: &Function, callees: &HashMap<u64, usize>) -> Vec<String> {
+/// A function's instructions as tokens, in address order, calls named by `pairs` (`score.callees`;
+/// an empty one leaves every call `far`) as `side` sees them.
+pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: Which) -> Vec<String> {
+    let callees = match side {
+        Which::Original => &pairs.original,
+        Which::Rebuild => &pairs.rebuild,
+    };
     let mut insns = prog.instructions(img, f, true);
     insns.sort_by_key(|i| i.addr);
     insns.dedup_by_key(|i| i.addr);
     insns.truncate(MAX_INSNS);
     let index_of: HashMap<u64, usize> = insns.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
-    insns.iter().map(|i| token(i, f, &index_of, callees)).collect()
+    let linked = img.bin.kind != "relocatable";
+    insns
+        .iter()
+        .map(|i| {
+            let relocated = img.bin.relocation_in(i.addr, u64::from(i.len)).map(|r| reloc_token(r, f, &index_of, callees, &pairs.names));
+            token(i, f, &index_of, callees, relocated, linked)
+        })
+        .collect()
 }
 
 /// The longest common subsequence's length, and whether it's exact (false: too many edits, and
@@ -235,7 +343,8 @@ pub fn common_length(a: &[String], b: &[String]) -> (usize, bool) {
     }
     // Myers: the fewest insertions and deletions d; the common part is (n + m - d) / 2.
     let (n, m) = (a.len() as isize, b.len() as isize);
-    let max = (n + m).min(MAX_EDITS as isize);
+    let budget = (MAX_DIFF_WORK / (a.len() + b.len())).max(MAX_EDITS);
+    let max = (n + m).min(budget as isize);
     let off = max + 1;
     let mut v = vec![0isize; (2 * max + 3) as usize];
     for d in 0..=max {
@@ -280,8 +389,8 @@ fn side(f: &Function, insns: usize) -> Side {
 
 /// Score one pair, calls named by `callees`.
 pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy, callees: &Callees) -> FunctionScore {
-    let a = tokens(original.0, original.1, original.2, &callees.original);
-    let b = tokens(rebuild.0, rebuild.1, rebuild.2, &callees.rebuild);
+    let a = tokens(original.0, original.1, original.2, callees, Which::Original);
+    let b = tokens(rebuild.0, rebuild.1, rebuild.2, callees, Which::Rebuild);
     let (matched, exact) = common_length(&a, &b);
     let out_of = a.len().max(b.len());
     FunctionScore {
@@ -296,23 +405,80 @@ pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Pr
     }
 }
 
+/// Pair what names and the matcher left unpaired by place. The pairs that keep their order on both
+/// sides (the longest run whose rebuild entries rise with the original's) are anchors; between two
+/// neighbouring anchors (and before the first, after the last), when each side has the same number
+/// of unpaired functions, they pair in address order. A gap with different counts stays unpaired.
+fn order_pairs(original: &Program, rebuild: &Program, paired: &BTreeMap<u64, (u64, PairedBy)>) -> Vec<(u64, u64)> {
+    // The longest increasing run of rebuild entries, by patience sorting, with predecessors.
+    let anchors: Vec<(u64, u64)> = paired.iter().map(|(o, (r, _))| (*o, *r)).collect();
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; anchors.len()];
+    for (i, (_, r)) in anchors.iter().enumerate() {
+        let at = tails.partition_point(|&t| anchors.get(t).is_some_and(|a| a.1 < *r));
+        if let Some(p) = prev.get_mut(i) {
+            *p = at.checked_sub(1).and_then(|p| tails.get(p).copied());
+        }
+        if at == tails.len() {
+            tails.push(i);
+        } else if let Some(t) = tails.get_mut(at) {
+            *t = i;
+        }
+    }
+    let mut kept = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied();
+    while let Some(i) = at {
+        if let Some(a) = anchors.get(i) {
+            kept.push(*a);
+        }
+        at = prev.get(i).copied().flatten();
+    }
+    kept.reverse();
+    let taken: BTreeSet<u64> = paired.values().map(|(r, _)| *r).collect();
+    let free_o: Vec<u64> = original.functions.values().filter(|f| f.thunk_of.is_none() && !paired.contains_key(&f.entry)).map(|f| f.entry).collect();
+    let free_r: Vec<u64> = rebuild.functions.values().filter(|f| f.thunk_of.is_none() && !taken.contains(&f.entry)).map(|f| f.entry).collect();
+    // Both lists are in address order (the functions map is), so a gap is a slice of each.
+    let between = |free: &[u64], lo: Option<u64>, hi: Option<u64>| -> Vec<u64> {
+        let from = lo.map_or(0, |l| free.partition_point(|e| *e <= l));
+        let to = hi.map_or(free.len(), |h| free.partition_point(|e| *e < h));
+        free.get(from..to.max(from)).unwrap_or(&[]).to_vec()
+    };
+    let mut out = Vec::new();
+    for g in 0..=kept.len() {
+        let lo = g.checked_sub(1).and_then(|i| kept.get(i));
+        let hi = kept.get(g);
+        let os = between(&free_o, lo.map(|a| a.0), hi.map(|a| a.0));
+        let rs = between(&free_r, lo.map(|a| a.1), hi.map(|a| a.1));
+        if !os.is_empty() && os.len() == rs.len() {
+            out.extend(os.into_iter().zip(rs));
+        }
+    }
+    out
+}
+
 fn percent(matched: u64, out_of: u64) -> f64 {
     if out_of == 0 { 100.0 } else { (matched as f64 * 1000.0 / out_of as f64).floor() / 10.0 }
 }
 
 /// Compare a rebuild with the original. With `wanted` pairs, the scope is the original's
 /// functions they name; without, it's every function of the original that isn't an import
-/// thunk, paired by exact name, then by `function_match`. Calls are named by the same pairing
-/// (the wanted pairs first, then names, then the matcher's), whatever the scope.
+/// thunk, paired by exact name, then by `function_match`, then by place ([`PairedBy::Order`]).
+/// Calls are named by the same pairing (the wanted pairs first, then names, the matcher's, and
+/// places), whatever the scope.
 pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program), wanted: &[Wanted], ctl: &dyn Control) -> Result<Score, DisasmError> {
     let mut out = Score { different_processors: original.1.mode != rebuild.1.mode, ..Score::default() };
     let mut pairs: Vec<(u64, Option<(u64, PairedBy)>)> = Vec::new();
     let m = function_match::match_programs(original, rebuild, ctl)?;
-    let by_left: BTreeMap<u64, (u64, PairedBy)> = m
+    let mut by_left: BTreeMap<u64, (u64, PairedBy)> = m
         .pairs
         .iter()
         .map(|p| (p.left.entry, (p.right.entry, if p.method == function_match::MatchMethod::ExactName { PairedBy::ExactName } else { PairedBy::Matcher })))
         .collect();
+    if original.1.mode == rebuild.1.mode {
+        for (o, r) in order_pairs(original.1, rebuild.1, &by_left) {
+            by_left.insert(o, (r, PairedBy::Order));
+        }
+    }
     if wanted.is_empty() {
         for f in original.1.functions.values().filter(|f| f.thunk_of.is_none()) {
             pairs.push((f.entry, by_left.get(&f.entry).copied()));
@@ -343,10 +509,17 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
             out.callees.add(*o, *r);
         }
     }
-    for by in [PairedBy::ExactName, PairedBy::Matcher] {
+    for by in [PairedBy::ExactName, PairedBy::Matcher, PairedBy::Order] {
         for (o, (r, b)) in &by_left {
             if *b == by {
                 out.callees.add(*o, *r);
+            }
+        }
+    }
+    for (side, prog) in [(&out.callees.original, original.1), (&out.callees.rebuild, rebuild.1)] {
+        for (entry, id) in side {
+            if let Some(f) = prog.functions.get(entry) {
+                out.callees.names.entry(f.name.clone()).or_insert(*id);
             }
         }
     }
@@ -362,7 +535,7 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
         let row = match r.and_then(|(r, by)| rebuild.1.functions.get(&r).map(|rf| (rf, by))) {
             Some((rf, by)) if !out.different_processors => score_pair((original.0, original.1, of), (rebuild.0, rebuild.1, rf), by, &out.callees),
             paired => {
-                let n = tokens(original.0, original.1, of, &out.callees.original).len();
+                let n = tokens(original.0, original.1, of, &out.callees, Which::Original).len();
                 FunctionScore {
                     original: side(of, n),
                     rebuild: paired.map(|(rf, _)| side(rf, 0)),
@@ -417,6 +590,14 @@ mod tests {
         assert_eq!(common_length(&s(&["a", "b"]), &s(&["c", "d"])), (0, true));
         assert_eq!(common_length(&s(&[]), &s(&["a"])), (0, true));
         assert_eq!(common_length(&s(&["x", "a", "b", "c"]), &s(&["a", "b", "c", "y"])), (3, true));
+    }
+
+    #[test]
+    fn a_long_function_with_many_differences_is_still_diffed_exactly() {
+        // 6000 differences: past the floor, but small enough to finish.
+        let a: Vec<String> = (0..6000).map(|i| format!("t{i}")).collect();
+        let b: Vec<String> = (0..6000).map(|i| if i % 2 == 0 { "y".into() } else { format!("t{i}") }).collect();
+        assert_eq!(common_length(&a, &b), (3000, true));
     }
 
     #[test]
@@ -482,20 +663,22 @@ mod tests {
 
     #[test]
     fn a_call_to_an_unpaired_function_is_far_on_both_sides() {
-        // The callee is renamed and its body changed, so nothing pairs it: the call stays `far`.
+        // The callee is renamed and its body changed, and a new function joins it before `two`, so
+        // neither names, bytes nor place pair it: the call stays `far`.
         let original = caller_and_two(1, 0, false);
         let mut rebuild = caller_and_two(1, 0, false);
         rebuild[1] = ("renamed", vec![0x31, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x90, 0xc3]);
+        rebuild.insert(2, ("added", vec![0x31, 0xc0, 0xff, 0xc0, 0x90, 0x90, 0xc3]));
         let (oi, op) = analyze(&original);
         let (ri, rp) = analyze(&rebuild);
         let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "caller".into(), rebuild: "caller".into() }], &NoControl).expect("score");
         let renamed = rp.function_by_name("renamed").expect("renamed").entry;
         assert!(!score.callees.rebuild.contains_key(&renamed), "the matcher paired it: {:?}", score.callees);
         let caller = rp.function_by_name("caller").expect("caller");
-        assert!(tokens(&ri, &rp, caller, &score.callees.rebuild).iter().any(|t| t == "call far"));
+        assert!(tokens(&ri, &rp, caller, &score.callees, Which::Rebuild).iter().any(|t| t == "call far"));
         // `one` has no partner either, so the original's call is `far` too, and they match.
         let ocaller = op.function_by_name("caller").expect("caller");
-        assert!(tokens(&oi, &op, ocaller, &score.callees.original).iter().any(|t| t == "call far"));
+        assert!(tokens(&oi, &op, ocaller, &score.callees, Which::Original).iter().any(|t| t == "call far"));
         let f = score.functions.iter().find(|f| f.original.name == "caller").expect("caller");
         assert_eq!(f.matched, f.out_of, "{:?}", f.first_difference);
     }
@@ -509,6 +692,40 @@ mod tests {
         let score = score_programs((&oi, &op), (&ri, &rp), &wanted, &NoControl).expect("score");
         let f = score.functions.iter().find(|f| f.original.name == "caller").expect("caller");
         assert_eq!(f.matched, f.out_of, "{:?}", f.first_difference);
+    }
+
+    // `a` calls `n` unnamed copies of `mov eax,1; ret`, which lie between `a` and `b`.
+    fn unnamed_copies(n: usize) -> Vec<(&'static str, Vec<u8>)> {
+        let mut funcs: Vec<(&'static str, Vec<u8>)> = vec![("a", vec![0; 5 * n + 1])];
+        funcs.extend((0..n).map(|_| ("", vec![0xb8, 1, 0, 0, 0, 0xc3])));
+        funcs.push(("b", add_one_two()));
+        let offsets = tk::program_facts::layout(funcs.iter().map(|f| f.1.len()));
+        let mut a = Vec::new();
+        for i in 0..n {
+            a.push(0xe8);
+            a.extend_from_slice(&(offsets[1 + i] as i32 - (5 * i as i32 + 5)).to_le_bytes());
+        }
+        a.push(0xc3);
+        funcs[0].1 = a;
+        funcs
+    }
+
+    #[test]
+    fn identical_unnamed_functions_pair_by_their_place() {
+        // Neither a name nor the bytes tell the copies apart; their place between `a` and `b` does.
+        let (i, p) = analyze(&unnamed_copies(2));
+        let score = score_programs((&i, &p), (&i, &p), &[], &NoControl).expect("score");
+        assert!(score.functions.iter().any(|f| f.paired_by == Some(PairedBy::Order)), "{:?}", score.functions);
+        assert!(score.functions.iter().all(|f| f.rebuild.is_some()), "{:?}", score.functions);
+        assert_eq!(score.percent, 100.0);
+    }
+
+    #[test]
+    fn a_gap_with_more_functions_on_one_side_isnt_paired_by_place() {
+        let (oi, op) = analyze(&unnamed_copies(2));
+        let (ri, rp) = analyze(&unnamed_copies(3));
+        let score = score_programs((&oi, &op), (&ri, &rp), &[], &NoControl).expect("score");
+        assert!(score.functions.iter().all(|f| f.paired_by != Some(PairedBy::Order)), "{:?}", score.functions);
     }
 
     #[test]
@@ -585,5 +802,72 @@ mod tests {
         assert_eq!(mask_text("d0,0x40812c(a5)"), "d0,addr(a5)");
         assert_eq!(mask_text("#0x10,d1"), "#0x10,d1");
         assert_eq!(mask_text("0x"), "0x");
+    }
+
+    fn object(funcs: &[(&str, Vec<u8>, Vec<tk::program_facts::ObjectReloc<'_>>)], data: &[&str]) -> (Image, Program) {
+        let bytes: Arc<[u8]> = tk::program_facts::elf_object(funcs, data).into();
+        let img = Image::parse(bytes).expect("image");
+        let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("program");
+        (img, prog)
+    }
+
+    fn score_of(a: &(Image, Program), b: &(Image, Program), name: &str) -> FunctionScore {
+        let score = score_programs((&a.0, &a.1), (&b.0, &b.1), &[], &NoControl).expect("score");
+        score.functions.into_iter().find(|f| f.original.name == name).unwrap_or_else(|| panic!("{name} isn't scored"))
+    }
+
+    fn call(symbol: &str) -> (Vec<u8>, Vec<tk::program_facts::ObjectReloc<'_>>) {
+        // call rel32 (relocated); ret
+        (vec![0xe8, 0, 0, 0, 0, 0xc3], vec![tk::program_facts::ObjectReloc { at: 1, symbol, call: true }])
+    }
+
+    #[test]
+    fn an_object_calls_compare_by_the_symbol_they_are_relocated_to() {
+        // Every call in an unlinked object is `e8 00000000`: only its relocation says where it goes.
+        // The caller is at address 0 in .text, so it's only found from its symbol.
+        let (code, relocs) = call("puts");
+        let original = object(&[("greet", code, relocs)], &[]);
+        let (code, relocs) = call("puts");
+        let same = object(&[("greet", code, relocs)], &[]);
+        let (code, relocs) = call("abort");
+        let other = object(&[("greet", code, relocs)], &[]);
+        let f = score_of(&original, &same, "greet");
+        assert_eq!((f.matched, f.out_of), (2, 2), "the same call");
+        let f = score_of(&original, &other, "greet");
+        assert!(f.rebuild.is_some() && f.matched < f.out_of, "a call to another function differs: {f:?}");
+    }
+
+    #[test]
+    fn an_object_data_reference_compares_by_name_without_the_compiler_numbering() {
+        // lea rax,[rip+symbol]; ret
+        let lea = |symbol| (vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3], vec![tk::program_facts::ObjectReloc { at: 3, symbol, call: false }]);
+        let (code, relocs) = lea("counter$1");
+        let original = object(&[("bump", code, relocs)], &["counter$1"]);
+        let (code, relocs) = lea("counter$7");
+        let renumbered = object(&[("bump", code, relocs)], &["counter$7"]);
+        let (code, relocs) = lea("total$1");
+        let other = object(&[("bump", code, relocs)], &["total$1"]);
+        let f = score_of(&original, &renumbered, "bump");
+        assert_eq!(f.matched, f.out_of, "a static renumbered by the compiler is the same one: {f:?}");
+        let f = score_of(&original, &other, "bump");
+        assert!(f.matched < f.out_of, "a reference to other data differs: {f:?}");
+    }
+
+    #[test]
+    fn a_small_constant_in_an_object_isnt_masked_as_an_address() {
+        // .text starts at 0 in an object, so 0x10 is inside it; only a relocation makes an address.
+        let original = object(&[("ten", vec![0xb8, 0x10, 0, 0, 0, 0xc3], Vec::new())], &[]);
+        let other = object(&[("ten", vec![0xb8, 0x20, 0, 0, 0, 0xc3], Vec::new())], &[]);
+        let f = score_of(&original, &other, "ten");
+        assert!(f.matched < f.out_of, "mov eax,0x10 isn't mov eax,0x20: {f:?}");
+    }
+
+    #[test]
+    fn a_name_shared_with_a_this_adjusting_thunk_finds_the_method() {
+        // MSVC names `sub ecx,4; jmp method` after the method; the thunk comes first.
+        let thunk = vec![0x83, 0xe9, 0x04, 0xe9, 0x08, 0, 0, 0]; // jmp to the method at 0x1010
+        let (_img, prog) = analyze(&[("Widget::Size", thunk), ("Widget::Size", add_one_two())]);
+        let f = resolve(&prog, "Widget::Size").expect("resolves");
+        assert!(f.insn_count > ADJUSTOR_INSNS, "{f:?}");
     }
 }
