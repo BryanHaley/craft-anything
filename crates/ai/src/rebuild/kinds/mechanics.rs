@@ -39,6 +39,12 @@ impl Check for MechanicsCheck {
         Self::ID
     }
 
+    /// Only a failed sheet asks the builder for another turn: a passed one that's short of the
+    /// bar has nothing a turn could change.
+    fn can_refine(&self, result: &CheckResult) -> bool {
+        !result.passed
+    }
+
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
         let round = cx.round;
         let sheet = match mechanics::read(&cx.ws.mechanics_path()) {

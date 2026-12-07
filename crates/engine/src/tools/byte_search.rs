@@ -15,7 +15,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "native_bytes_find",
         "Search for bytes",
-        "Find every place a byte signature or a piece of text occurs in a file (an absolute path, or the active target). `pattern` is hex byte pairs with `??` for any byte and `?` for any half byte (spaces optional, e.g. `48 8B ?? 24`, or `2?7C` for a 68k `movea.l #` to any register); `text` is searched as UTF-8 and/or UTF-16LE. Matches are ordered by file offset and paged (offset/limit); for ELF, PE and Mach-O programs each match also carries its virtual address and containing section when the bytes are mapped. Overlapping matches are all reported. Counting stops at 100000 matches.",
+        "Find every place a byte signature or a piece of text occurs in a file (an absolute path, or the active target). `pattern` is hex byte pairs with `??` for any byte and `?` for any half byte (spaces optional, e.g. `48 8B ?? 24`, or `2?7C` for a 68k `movea.l #` to any register); `text` is searched as UTF-8 and/or UTF-16LE. Matches are ordered by file offset and paged (offset/limit); for ELF, PE and Mach-O programs each match also carries its virtual address and containing section when the bytes are mapped. Overlapping matches are all reported. At most 100000 matches are retained, in file-offset order across all queries.",
         "Find where a byte pattern or a word appears inside a file.",
         Toolset::Native,
         Effects::EVIDENCE,
@@ -111,10 +111,11 @@ fn matches(window: &[u8], pat: &Pat) -> bool {
     window.len() == pat.len() && window.iter().zip(pat).all(|(b, (v, m))| b & m == *v)
 }
 
-/// Start offsets of every (overlapping) match of `pat` in `data`, up to `cap`. `None` when the
-/// cap stopped the scan. Anchors on the first whole concrete byte so the inner loop is a byte
-/// search; a pattern with none (only half bytes) is tried at every offset.
+/// Start offsets of every (overlapping) match of `pat` in `data`, up to `cap`. The flag is true
+/// when the cap or cancellation stopped the scan. Anchors on the first whole concrete byte so the
+/// inner loop is a byte search; a pattern with none (only half bytes) is tried at every offset.
 fn find_all(data: &[u8], pat: &Pat, cap: usize, cancelled: &dyn Fn() -> bool) -> (Vec<usize>, bool) {
+    const CHECK_WORK: usize = 8 << 20;
     let mut hits = Vec::new();
     let Some((anchor, first)) = pat.iter().position(|(_, m)| *m == 0xff).and_then(|i| pat.get(i).map(|(v, _)| (i, *v))) else {
         for start in 0..data.len().saturating_sub(pat.len().saturating_sub(1)) {
@@ -131,17 +132,28 @@ fn find_all(data: &[u8], pat: &Pat, cap: usize, cancelled: &dyn Fn() -> bool) ->
         return (hits, false);
     };
     let mut i = anchor;
-    let mut scanned_since_check = 0usize;
-    while let Some(p) = data.get(i..).and_then(|h| h.iter().position(|&b| b == first)) {
-        scanned_since_check += p + 1;
-        if scanned_since_check > (8 << 20) {
-            scanned_since_check = 0;
+    let mut work_until_check = 0usize;
+    while i < data.len() {
+        if work_until_check == 0 {
             if cancelled() {
                 return (hits, true);
             }
+            work_until_check = CHECK_WORK;
         }
+        // Bound anchor scans too: position() may otherwise traverse the rest
+        // of the file without finding a byte and reaching a cancellation check.
+        let end = i + (data.len() - i).min(work_until_check);
+        let Some(p) = data[i..end].iter().position(|&b| b == first) else {
+            work_until_check -= end - i;
+            i = end;
+            continue;
+        };
+        work_until_check -= p + 1;
         let at = i + p;
         let start = at - anchor;
+        // Each candidate costs up to pat.len() comparisons. Counting only
+        // anchor positions delays cancellation for long, repeated near matches.
+        work_until_check = work_until_check.saturating_sub(pat.len());
         let ok = data.get(start..start + pat.len()).is_some_and(|w| matches(w, pat));
         if ok {
             if hits.len() >= cap {
@@ -192,6 +204,17 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         select_document(ctx, &p.document)?;
     }
     let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    // An empty file has nothing to search: "0 matches" read as "not in it". A classic Mac file kept
+    // as NAME (its data fork, often empty) with NAME.rsrc beside it has its code and strings in the
+    // latter, and the System 6 builder searched the empty Finder for a string in its resources.
+    if input.bytes.is_empty() {
+        let fork = p.path.as_deref().map(std::path::Path::new).and_then(resource_fork_beside);
+        let err = ToolError::invalid(format!("{} is empty (0 bytes), so there is nothing in it to search.", input.name));
+        return Err(match fork {
+            Some(f) => err.with_remediation(format!("Its resource fork is beside it: search {} instead.", f.display())),
+            None => err.with_remediation("Search the file that holds the content, or check the path."),
+        });
+    }
     ctx.report(None, format!("Searching {} ({} bytes)", input.name, input.bytes.len()));
 
     // Address mapping for native programs: the cached image for the active target, a fresh parse for a path.
@@ -203,13 +226,16 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let mut hits: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut capped = false;
     for (what, pat) in &needles {
-        let room = MAX_MATCHES.saturating_sub(hits.len());
-        let (found, stopped) = find_all(&input.bytes, pat, room, &|| cancel.is_cancelled());
+        // A later query can have earlier matches even when the preceding query filled the cap.
+        // Its first MAX_MATCHES are sufficient to find the first MAX_MATCHES of the union.
+        let (found, stopped) = find_all(&input.bytes, pat, MAX_MATCHES, &|| cancel.is_cancelled());
         ctx.cancel.check()?;
         capped |= stopped;
         hits.extend(found.into_iter().map(|o| (o, pat.len(), *what)));
+        hits.sort_unstable();
+        capped |= hits.len() > MAX_MATCHES;
+        hits.truncate(MAX_MATCHES);
     }
-    hits.sort_unstable();
 
     let limit = p.limit.clamp(1, 1000);
     let rows: Vec<Hit> = hits
@@ -278,6 +304,12 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// A classic Mac file's resource fork kept beside its data fork, as `NAME.rsrc` or `NAME.rsrc.d`.
+fn resource_fork_beside(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    [".rsrc", ".rsrc.d"].iter().map(|ext| path.with_file_name(format!("{name}{ext}"))).find(|p| p.metadata().is_ok_and(|m| m.len() > 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::native_common::test_support::{call, call_err, engine_with};
@@ -285,6 +317,53 @@ mod tests {
     use crate::Engine;
     use craft_anything_testkit as tk;
     use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn cancellation_is_checked_when_no_anchor_matches() {
+        let data = vec![0; 16 << 20];
+        for stop_at in [1, 2] {
+            let checks = Cell::new(0);
+            let (hits, stopped) = find_all(&data, &vec![(1, 0xff)], 100, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= stop_at
+            });
+            assert!(stopped, "a cancelled search scanned the whole input without an anchor");
+            assert!(hits.is_empty());
+            assert_eq!(checks.get(), stop_at);
+        }
+    }
+
+    #[test]
+    fn cancellation_counts_near_match_comparisons() {
+        let data = vec![0; 32 << 10];
+        let mut pattern = vec![(0, 0xff); 1024];
+        pattern[1023] = (1, 0xff);
+        let checks = Cell::new(0);
+        let (hits, stopped) = find_all(&data, &pattern, 100, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 2
+        });
+        assert!(stopped, "long near matches completed without a cancellation check");
+        assert!(hits.is_empty());
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn scan_boundaries_preserve_wildcards_and_overlaps() {
+        let boundary = 8 << 20;
+        let mut data = vec![0; boundary + 8];
+        data[boundary - 1..boundary + 2].fill(0xaa);
+        let (hits, stopped) = find_all(&data, &parse_pattern("?? aa aa ??").unwrap(), 100, &|| false);
+        assert_eq!(hits, vec![boundary - 2, boundary - 1]);
+        assert!(!stopped);
+
+        data.fill(0);
+        data[boundary + 1..boundary + 3].fill(0xaa);
+        let (hits, stopped) = find_all(&data, &parse_pattern("?? aa aa ??").unwrap(), 100, &|| false);
+        assert_eq!(hits, vec![boundary]);
+        assert!(!stopped);
+    }
 
     #[test]
     fn pattern_parsing() {
@@ -354,5 +433,22 @@ mod tests {
         assert_eq!(v["result"]["matches"][0]["file_offset"], 2);
         call_err(&e, "native_bytes_find", json!({"path": p}));
         call_err(&e, "native_bytes_find", json!({"path": p, "pattern": "?? ??"}));
+    }
+
+    /// The System 6 builder searched source/system/Finder, the Finder's empty data fork, and was
+    /// told "0 match(es)": an empty file says it's empty, and names the resource fork beside it.
+    #[test]
+    fn an_empty_file_says_so_and_names_its_resource_fork() {
+        let d = tempfile::tempdir().unwrap();
+        let finder = d.path().join("Finder");
+        std::fs::write(&finder, b"").unwrap();
+        let e = Engine::new(crate::testing::session());
+        let alone = call_err(&e, "native_bytes_find", json!({"path": finder, "text": "Trash"}));
+        assert!(alone.message.contains("is empty (0 bytes)"), "{}", alone.message);
+        std::fs::write(d.path().join("Finder.rsrc"), b"..Trash..").unwrap();
+        let err = call_err(&e, "native_bytes_find", json!({"path": finder, "text": "Trash"}));
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Finder.rsrc")), "{:?}", err.remediation);
+        let v = call(&e, "native_bytes_find", json!({"path": d.path().join("Finder.rsrc"), "text": "Trash"}));
+        assert_eq!(v["result"]["total_matches"], 1);
     }
 }

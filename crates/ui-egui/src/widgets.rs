@@ -2,9 +2,9 @@
 
 use crate::i18n::tr;
 use crate::icons;
-use crate::theme::{self, Tokens, confidence_color, confidence_label};
+use crate::theme::{self, ControlSize, Tokens, confidence_color, confidence_label};
 use craft_anything_engine::evidence::Confidence;
-use egui::{Color32, Frame, Margin, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Frame, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 /// Lay out `text` in the label style ([`theme::label_text`]) for painting.
 pub fn label_galley(ui: &Ui, text: &str, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
@@ -21,14 +21,15 @@ pub fn hover_t(ui: &Ui, resp: &Response) -> f32 {
     ui.ctx().animate_bool_with_time(resp.id.with("hover-t"), resp.hovered() || resp.has_focus(), 0.12)
 }
 
-/// The frame every text field uses: a field-coloured box with a 3:1 border and roomy padding.
+/// The frame every text field uses: a field-coloured box with the edge every control has at
+/// rest, and roomy padding.
 pub fn text_field_frame(t: &Tokens) -> Frame {
-    Frame::new().fill(t.field).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.r()).inner_margin(Margin::symmetric(12, 10))
+    Frame::new().fill(t.field).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r()).inner_margin(theme::pad::FIELD)
 }
 
 /// The text-field frame for dense panels (filters, offsets, forms).
 pub fn text_field_frame_compact(t: &Tokens) -> Frame {
-    text_field_frame(t).inner_margin(Margin::symmetric(8, 6))
+    text_field_frame(t).inner_margin(theme::pad::FIELD_COMPACT)
 }
 
 /// A switch with a label, in place of a checkbox. Flips `on` when clicked.
@@ -38,7 +39,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let wrap = (ui.available_width() - 42.0).max(80.0);
     let g = (!label.is_empty()).then(|| ui.painter().layout(tr(label), egui::FontId::proportional(theme::SMALL), t.text, wrap));
     let w = 32.0 + g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-    let h = g.as_ref().map_or(24.0, |g| g.size().y.max(24.0));
+    let h = g.as_ref().map_or(ControlSize::Small.height(), |g| g.size().y.max(ControlSize::Small.height()));
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -48,7 +49,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let sw = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 3.0), Vec2::new(32.0, 18.0));
     ui.painter().rect(sw, 9.0, theme::mix(t.field, t.accent, how), Stroke::new(1.0, theme::mix(t.field_border, t.accent, how)), egui::StrokeKind::Inside);
     let knob = egui::pos2(egui::lerp(sw.left() + 9.0..=sw.right() - 9.0, how), sw.center().y);
-    ui.painter().circle_filled(knob, 6.0, theme::mix(t.text_dim, Color32::WHITE, how));
+    ui.painter().circle_filled(knob, 6.0, theme::mix(t.text_dim, t.on_accent, how));
     if let Some(g) = g {
         ui.painter().galley(egui::pos2(sw.right() + 10.0, rect.center().y - g.size().y / 2.0), g, t.text);
     }
@@ -58,16 +59,128 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Every dropdown field: egui's combo box with our arrow, and a list whose rows are
+/// [`menu_item`]s sitting close together.
+pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(id_salt).icon(combo_icon).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
+        s.spacing.item_spacing.y = theme::space::XXS;
+    }))
+}
+
+/// How long a dropdown's list takes to fade in.
+const POPUP_FADE: f64 = 0.12;
+
+/// How visible the list `ui` belongs to is as it fades in. The fade starts again when the list
+/// wasn't drawn on the frame before (by frame, not by the clock: frames can be far apart).
+fn popup_fade(ui: &Ui) -> f32 {
+    let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
+    let id = ui.id().with("popup-fade");
+    let (since, seen) = ui.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, frame));
+    let since = if frame.saturating_sub(seen) > 1 { now } else { since };
+    ui.data_mut(|d| d.insert_temp(id, (since, frame)));
+    let how = ((now - since) / POPUP_FADE).clamp(0.0, 1.0) as f32;
+    if how < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    // Never invisible: the first frame already shows where the list is.
+    0.35 + 0.65 * how
+}
+
+/// One row of a dropdown's list or of a menu: a soft fill eases in under the pointer, and the chosen row has a
+/// tick at its end (so it doesn't rely on colour alone). `text` is shown as given.
+pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    menu_item_layout(ui, selected, text.into(), false)
+}
+
+/// A dropdown row bounded to the list's width. Keep the full accessible name when its
+/// painted label needs an ellipsis (for example, a server's long model identifier).
+pub fn menu_item_truncated(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    menu_item_layout(ui, selected, text.into(), true)
+}
+
+fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -> Response {
+    let t = Tokens::get(ui.ctx());
+    ui.set_opacity(popup_fade(ui));
+    // Rows sit close together, whatever list they are in.
+    ui.spacing_mut().item_spacing.y = theme::space::XXS;
+    let size = ControlSize::Medium;
+    let tick = size.icon() + theme::space::SM;
+    let galley = if truncate {
+        egui::WidgetText::from(RichText::new(&text).font(egui::FontId::proportional(size.text())).color(t.text)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (ui.available_width() - theme::space::SM * 2.0 - tick).max(0.0),
+            egui::FontSelection::Default,
+        )
+    } else {
+        ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(size.text()), t.text)
+    };
+    let wanted = galley.size().x + theme::space::SM * 2.0 + tick;
+    // As wide as the list, which is as wide as its widest row: while the list is being measured
+    // a row asks only for what it needs, or a menu would open at its widest.
+    let width = if truncate {
+        ui.available_width()
+    } else if ui.is_sizing_pass() {
+        wanted
+    } else {
+        wanted.max(ui.available_width())
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, size.height()), Sense::click());
+    let h = hover_t(ui, &resp);
+    let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
+    ui.painter().rect_filled(rect, t.radius_sm, fill);
+    let ink = if selected { t.text } else { theme::mix(t.text_dim, t.text, h) };
+    ui.painter().galley_with_override_text_color(egui::pos2(rect.left() + theme::space::SM, rect.center().y - galley.size().y / 2.0), galley, ink);
+    if selected {
+        let at = egui::Rect::from_center_size(egui::pos2(rect.right() - theme::space::SM - size.icon() / 2.0, rect.center().y), Vec2::splat(size.icon()));
+        icons::paint(ui, at, "check", size.icon(), t.accent_ink);
+    }
+    focus_ring(ui, &resp, rect);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &text));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One of a list of things to do with what is shown (a panel's actions): an icon and a label on
+/// a row as wide as the list, with a soft fill under the pointer. `danger` letters it in the
+/// danger colour, for the one that deletes.
+pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let size = ControlSize::Medium;
+    let galley = ui.painter().layout_no_wrap(tr(label), egui::FontId::proportional(size.text()), t.text);
+    let wanted = galley.size().x + size.icon() + theme::space::SM * 3.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(wanted.max(ui.available_width()), size.height()), Sense::click());
+    let h = hover_t(ui, &resp);
+    let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
+    ui.painter().rect_filled(rect, t.radius_sm, fill);
+    let ink = if danger { t.danger } else { theme::mix(t.text_dim, t.text, h) };
+    let at = egui::Rect::from_min_size(egui::pos2(rect.left() + theme::space::SM, rect.center().y - size.icon() / 2.0), Vec2::splat(size.icon()));
+    icons::paint(ui, at, icon, size.icon(), if danger { t.danger } else { theme::mix(t.icon, t.text, h) });
+    ui.painter().galley_with_override_text_color(egui::pos2(at.right() + theme::space::SM, rect.center().y - galley.size().y / 2.0), galley, ink);
+    focus_ring(ui, &resp, rect);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(label)));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A [`menu_item`] that sets `current` to `value` when picked. True when that changed it.
+pub fn menu_choice<V: PartialEq>(ui: &mut Ui, current: &mut V, value: V, text: impl Into<String>) -> bool {
+    let on = *current == value;
+    let picked = menu_item(ui, on, text).clicked() && !on;
+    if picked {
+        *current = value;
+    }
+    picked
+}
+
 /// The dropdown arrow for every combo box: a Lucide chevron instead of egui's filled triangle.
 pub fn combo_icon(ui: &Ui, rect: egui::Rect, _visuals: &egui::style::WidgetVisuals, _open: bool) {
-    icons::paint(ui, rect.expand(2.0), "chevron-down", 14.0, Tokens::get(ui.ctx()).icon);
+    icons::paint(ui, rect.expand(2.0), "chevron-down", theme::icon::SM, Tokens::get(ui.ctx()).icon);
 }
 
 /// The disclosure arrow for every collapsing section: a Lucide chevron.
 pub fn disclosure_icon(ui: &mut Ui, openness: f32, resp: &Response) {
     let t = Tokens::get(ui.ctx());
     let r = egui::Rect::from_center_size(resp.rect.center(), Vec2::splat(12.0));
-    icons::paint(ui, r, if openness > 0.5 { "chevron-down" } else { "chevron-right" }, 12.0, t.text_faint);
+    icons::paint(ui, r, if openness > 0.5 { "chevron-down" } else { "chevron-right" }, theme::icon::XS, t.text_faint);
 }
 
 /// Give a field without a visible label a name for screen readers (WCAG 4.1.2); egui doesn't
@@ -89,7 +202,7 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
     ui.painter().rect(
         rect,
         t.radius,
-        theme::mix(Color32::TRANSPARENT, t.hover, h),
+        theme::mix(t.field, t.hover, h),
         Stroke::new(1.0, theme::mix(t.card_border, t.field_border, h)),
         egui::StrokeKind::Inside,
     );
@@ -114,11 +227,11 @@ pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str
     let (fill, stroke) = if on {
         (t.accent_soft, Stroke::new(2.0, t.accent))
     } else {
-        (theme::mix(Color32::TRANSPARENT, t.hover, h), Stroke::new(1.0, theme::mix(t.field_border, t.text_faint, h)))
+        (theme::mix(t.field, t.hover, h), Stroke::new(1.0, theme::mix(t.card_border, t.field_border, h)))
     };
     ui.painter().rect(rect, t.radius, fill, stroke, egui::StrokeKind::Inside);
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), Vec2::splat(24.0));
-    icons::paint(ui, icon_rect, icon, 22.0, if on { t.accent_ink } else { t.icon });
+    icons::paint(ui, icon_rect, icon, theme::icon::XL, if on { t.accent_ink } else { t.icon });
     let top = egui::pos2(icon_rect.right() + 12.0, rect.center().y - text_h / 2.0);
     let title_h = g.size().y;
     ui.painter().galley(top, g, t.text);
@@ -126,30 +239,167 @@ pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str
         ui.painter().galley(top + Vec2::new(0.0, title_h + 3.0), s, t.text_dim);
     }
     if on {
-        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(18.0)), "check", 18.0, t.accent_ink);
+        icons::paint(
+            ui,
+            egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(18.0)),
+            "check",
+            theme::icon::LG,
+            t.accent_ink,
+        );
     }
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, resp.enabled(), on, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A visible keyboard-focus ring around `rect` when `resp` has focus (2 px accent, outside).
+/// A visible keyboard-focus ring around `rect` when `resp` has focus: a hairline in the app
+/// colour on the control's edge and a soft 3 px halo outside it.
 pub fn focus_ring(ui: &Ui, resp: &Response, rect: egui::Rect) {
     if resp.has_focus() {
         let t = Tokens::get(ui.ctx());
-        ui.painter().rect_stroke(rect.expand(2.0), t.radius + 2.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect, t.radius, Stroke::new(3.0, t.accent_ink.gamma_multiply(0.45)), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect, t.radius, Stroke::new(1.0, t.accent_ink), egui::StrokeKind::Inside);
     }
+}
+
+/// How long a focus edge takes to fade in or out.
+pub const FOCUS_FADE: f32 = 0.12;
+
+/// A text field with no box of its own (it sits in a bigger one that shows focus itself): the
+/// ring [`text_focus_ring`] draws would hug its bare text, so it gets none.
+pub fn frameless_field(resp: &Response) {
+    resp.ctx.data_mut(|d| d.insert_temp(resp.id.with("frameless-field"), true));
+}
+
+/// The focus edge of whichever text field is being typed in: the same hairline and halo as
+/// [`focus_ring`], faded in and out. Drawn once a frame, after the screens, because a field's
+/// own frame can't know it has focus.
+pub fn text_focus_ring(ctx: &egui::Context) {
+    let key = egui::Id::new("text-focus-ring");
+    let focused =
+        ctx.memory(|m| m.focused()).filter(|id| ctx.text_edit_focused() && !ctx.data(|d| d.get_temp::<bool>(id.with("frameless-field")).unwrap_or(false)));
+    // The field that had it last fades out.
+    let Some(id) = focused.or_else(|| ctx.data(|d| d.get_temp::<egui::Id>(key))) else { return };
+    let how = ctx.animate_bool_with_time(id.with("focus-ring"), focused == Some(id), FOCUS_FADE);
+    match focused {
+        Some(now) => {
+            ctx.data_mut(|d| d.insert_temp(key, now));
+        }
+        None if how <= 0.0 => ctx.data_mut(|d| d.remove::<egui::Id>(key)),
+        None => {}
+    }
+    let Some(resp) = ctx.read_response(id).filter(|_| how > 0.0) else { return };
+    let t = Tokens::get(ctx);
+    // Clipped to what the field's own layer shows of it (a field half scrolled out of a list).
+    let painter = ctx.layer_painter(resp.layer_id).with_clip_rect(resp.interact_rect.expand(4.0));
+    painter.rect_stroke(resp.rect, t.radius, Stroke::new(3.0, t.accent_ink.gamma_multiply(0.45 * how)), egui::StrokeKind::Outside);
+    painter.rect_stroke(resp.rect, t.radius, Stroke::new(1.0, t.accent_ink.gamma_multiply(how)), egui::StrokeKind::Inside);
 }
 
 /// A card frame: a soft rounded box with a hairline edge.
 pub fn card(t: &Tokens) -> Frame {
-    Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r_lg()).inner_margin(Margin::same(16))
+    Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r_lg()).inner_margin(theme::pad::CARD)
 }
 
 /// A quieter, denser panel frame for the workbench.
 pub fn panel(t: &Tokens) -> Frame {
-    Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r()).inner_margin(Margin::same(10))
+    Frame::new().fill(t.card).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r()).inner_margin(theme::pad::PANEL)
 }
+
+/// What a button is for, which decides its fill and ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// The main action of a screen or card: ink-filled (light on dark in the dark theme).
+    Primary,
+    /// Any other action: a card-coloured box with a soft edge.
+    Secondary,
+    /// An action that stays quiet until it's wanted: no box until the pointer is on it.
+    Ghost,
+    /// An action that deletes or can't be undone: filled in the danger colour.
+    Danger,
+}
+
+/// Every button in the app: one of four kinds, at one of the control sizes, with an optional icon.
+#[must_use = "put it in a ui with `ui.add(widget);`"]
+pub struct Button<'a> {
+    kind: ButtonKind,
+    size: ControlSize,
+    icon: Option<&'a str>,
+    label: &'a str,
+    enabled: bool,
+    wide: bool,
+}
+
+impl<'a> Button<'a> {
+    /// `label` is translated here.
+    pub fn new(kind: ButtonKind, label: &'a str) -> Self {
+        Self { kind, size: ControlSize::Medium, icon: None, label, enabled: true, wide: false }
+    }
+
+    /// As wide as the room it has (the one action of a narrow panel).
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
+        self
+    }
+
+    pub fn icon(mut self, icon: Option<&'a str>) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn size(mut self, size: ControlSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+impl egui::Widget for Button<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let Button { kind, size, icon, label, enabled, wide } = self;
+        let t = Tokens::get(ui.ctx());
+        let galley = label_galley(ui, &tr(label), size.text(), t.text);
+        let icon_w = if icon.is_some() { size.icon() + ICON_GAP } else { 0.0 };
+        // Taller than its size only when the label is (a zoomed or fallback font).
+        let wanted = Vec2::new(galley.size().x + icon_w + size.pad_x() * 2.0, (galley.size().y + theme::space::SM).max(size.height()));
+        let wanted = if wide { Vec2::new(wanted.x.max(ui.available_width()), wanted.y) } else { wanted };
+        let (rect, resp) = ui.allocate_exact_size(wanted, if enabled { Sense::click() } else { Sense::hover() });
+        let h = if enabled { hover_t(ui, &resp) } else { 0.0 };
+        let down = enabled && resp.is_pointer_button_down_on();
+        let clear = Color32::TRANSPARENT;
+        // Fill, edge, label, icon.
+        let (fill, edge, fg, tint) = match kind {
+            ButtonKind::Primary if !enabled => (t.pressed, clear, t.text_faint, t.text_faint),
+            _ if !enabled => (clear, if kind == ButtonKind::Ghost { clear } else { t.card_border }, t.text_faint, t.text_faint),
+            ButtonKind::Primary => (theme::mix(t.text, t.canvas, if down { 0.25 } else { 0.14 * h }), clear, t.canvas, t.canvas),
+            ButtonKind::Secondary => {
+                (if down { t.pressed } else { theme::mix(t.field, t.hover, h) }, theme::mix(t.card_border, t.field_border, h), t.text, t.icon)
+            }
+            ButtonKind::Ghost => {
+                let ink = theme::mix(t.text_dim, t.text, h);
+                (if down { t.pressed } else { theme::mix(clear, t.hover, h) }, clear, ink, ink)
+            }
+            ButtonKind::Danger => (theme::mix(t.danger, t.canvas, if down { 0.2 } else { 0.1 * h }), clear, t.canvas, t.canvas),
+        };
+        ui.painter().rect(rect, t.radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let mut x = (rect.center().x - (icon_w + galley.size().x) / 2.0).round();
+        if let Some(i) = icon {
+            icons::paint(ui, egui::Rect::from_min_size(egui::pos2(x, rect.center().y - size.icon() / 2.0), Vec2::splat(size.icon())), i, size.icon(), tint);
+            x += icon_w;
+        }
+        ui.painter().galley_with_override_text_color(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+        focus_ring(ui, &resp, rect);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr(label)));
+        if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+    }
+}
+
+/// The gap between a button's icon and its label.
+const ICON_GAP: f32 = 6.0;
 
 /// The main action: an ink-filled button (light on dark in the dark theme).
 pub fn primary(ui: &mut Ui, label: &str) -> Response {
@@ -157,64 +407,23 @@ pub fn primary(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn primary_icon(ui: &mut Ui, icon: Option<&str>, label: &str, enabled: bool) -> Response {
-    primary_sized(ui, icon, label, enabled, 32.0, 12.5)
-}
-
-/// The main button at a given height and label size (Simple mode's Start is a big one).
-pub fn primary_sized(ui: &mut Ui, icon: Option<&str>, label: &str, enabled: bool, height: f32, text: f32) -> Response {
-    let t = Tokens::get(ui.ctx());
-    let galley = label_galley(ui, &tr(label), text, t.canvas);
-    let icon_w = if icon.is_some() { BUTTON_ICON_W } else { 0.0 };
-    let pad = ui.spacing().button_padding;
-    let size = Vec2::new(galley.size().x + icon_w + pad.x * 2.0 + 8.0 + (height - 32.0).max(0.0), (galley.size().y + pad.y * 2.0 + 8.0).max(height));
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let fill = if !enabled {
-        t.pressed
-    } else if resp.is_pointer_button_down_on() {
-        theme::mix(t.text, t.canvas, 0.25)
-    } else {
-        theme::mix(t.text, t.canvas, 0.14 * hover_t(ui, &resp))
-    };
-    ui.painter().rect_filled(rect, t.radius, fill);
-    let fg = if enabled { t.canvas } else { t.text_faint };
-    button_content(ui, rect, icon, galley, fg, fg);
-    focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr(label)));
-    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+    ui.add(Button::new(ButtonKind::Primary, label).icon(icon).enabled(enabled))
 }
 
 /// Secondary button: a card-coloured box with a soft edge and an optional icon.
 pub fn secondary(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
-    let t = Tokens::get(ui.ctx());
-    let galley = label_galley(ui, &tr(label), 12.0, t.text);
-    let icon_w = if icon.is_some() { BUTTON_ICON_W } else { 0.0 };
-    let pad = ui.spacing().button_padding;
-    let size = Vec2::new(galley.size().x + icon_w + pad.x * 2.0 + 6.0, (galley.size().y + pad.y * 2.0 + 6.0).max(30.0));
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let h = hover_t(ui, &resp);
-    let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(t.card, t.hover, h) };
-    let stroke = theme::mix(t.card_border, t.field_border, h);
-    ui.painter().rect(rect, t.radius, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-    button_content(ui, rect, icon, galley, t.text, t.icon);
-    focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(label)));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(Button::new(ButtonKind::Secondary, label).icon(icon))
 }
 
-/// A button's icon and label, centred together in `rect`.
-fn button_content(ui: &Ui, rect: egui::Rect, icon: Option<&str>, galley: std::sync::Arc<egui::Galley>, fg: Color32, icon_tint: Color32) {
-    let icon_w = if icon.is_some() { BUTTON_ICON_W } else { 0.0 };
-    let mut x = (rect.center().x - (icon_w + galley.size().x) / 2.0).round();
-    if let Some(i) = icon {
-        icons::paint(ui, egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0)), i, 15.0, icon_tint);
-        x += icon_w;
-    }
-    ui.painter().galley_with_override_text_color(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+/// A quiet button: no box until the pointer is on it.
+pub fn ghost(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
+    ui.add(Button::new(ButtonKind::Ghost, label).icon(icon))
 }
 
-/// A button icon (16 px) and the gap after it.
-const BUTTON_ICON_W: f32 = 22.0;
+/// A button for something that deletes or can't be undone.
+pub fn danger(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
+    ui.add(Button::new(ButtonKind::Danger, label).icon(icon))
+}
 
 /// A borderless text button in the accent colour.
 pub fn link(ui: &mut Ui, label: &str) -> Response {
@@ -228,76 +437,95 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     r
 }
 
+/// A [`link`] at the size of the caption it sits in.
+pub fn caption_link(ui: &mut Ui, label: &str) -> Response {
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(egui::FontId::proportional(theme::CAPTION));
+        link(ui, label)
+    })
+    .inner
+}
+
 /// A segmented switch; the selected segment is a raised card on a sunken track. Returns the newly
 /// picked index when it changes.
-pub fn segmented(ui: &mut Ui, options: &[&str], selected: usize, height: f32) -> Option<usize> {
-    segmented_sized(ui, options, selected, height, 12.0)
+pub fn segmented(ui: &mut Ui, options: &[&str], selected: usize, size: ControlSize) -> Option<usize> {
+    segmented_scaled(ui, options, selected, size.height(), size.text(), 1.0)
 }
 
-/// [`segmented`] with a given label size (in the [`label_galley`] style), for a bigger switch.
-pub fn segmented_sized(ui: &mut Ui, options: &[&str], selected: usize, height: f32, text: f32) -> Option<usize> {
-    segmented_scaled(ui, options, selected, height, text, 1.0)
-}
-
-/// [`segmented_sized`] with every size in it, padding too, multiplied by `scale` (the macOS
-/// title bar's, which keeps its size when the app zooms).
+/// [`segmented`] at a given height and label size, with every size in it, padding too, multiplied
+/// by `scale` (the macOS title bar's, which keeps its size when the app zooms).
 pub fn segmented_scaled(ui: &mut Ui, options: &[&str], selected: usize, height: f32, text: f32, scale: f32) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
-    // label_text adds a fixed 1.5 pt to the size it's given; scale that too.
-    let label = (text + 1.5) * scale - 1.5;
-    let (height, pad) = (height * scale, 2.0 * scale);
-    let galleys: Vec<_> = options.iter().map(|o| label_galley(ui, &tr(o), label, t.text)).collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + (text * 2.0 + 2.0) * scale).collect();
+    let (height, pad) = (height * scale, SEGMENT_INSET * scale);
+    let galleys: Vec<_> = options.iter().map(|o| label_galley(ui, &tr(o), text * scale, t.text)).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + segment_pad(text) * scale).collect();
     let total: f32 = widths.iter().sum::<f32>() + 2.0 * pad;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total, height), Sense::hover());
-    ui.painter().rect(rect, t.radius, t.raised, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
+    // A sunken track; the chosen segment is a lighter card on it.
+    ui.painter().rect(rect, t.radius, t.canvas, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
+    // The segments. One under the pointer only brightens its words: the card is what moves.
     let mut x = rect.left() + pad;
-    let mut picked = None;
-    for (i, (g, w)) in galleys.into_iter().zip(widths).enumerate() {
-        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + pad), Vec2::new(w, height - 2.0 * pad));
-        let resp = ui.interact(seg, ui.id().with(("seg", options.get(i).copied().unwrap_or_default())), Sense::click());
+    let mut segments = Vec::with_capacity(options.len());
+    for (i, w) in widths.iter().enumerate() {
+        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + pad), Vec2::new(*w, height - 2.0 * pad));
+        let name = options.get(i).copied().unwrap_or_default();
+        let resp = ui.interact(seg, ui.id().with(("seg", name)), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(options.get(i).copied().unwrap_or_default())));
-        if on {
-            ui.painter().rect(seg, t.radius_sm, t.card, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
-        } else {
-            ui.painter().rect_filled(seg, t.radius_sm, theme::mix(Color32::TRANSPARENT, t.hover, hover_t(ui, &resp)));
-        }
-        let color = if on { t.text } else { t.text_dim };
-        ui.painter().galley_with_override_text_color(seg.center() - g.size() / 2.0, g, color);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(name)));
+        segments.push((seg, resp));
+        x += w;
+    }
+    // The row scopes its controls with push_id. Keep the same animation as the layout moves,
+    // while letting rows with identical options slide independently.
+    let before: f32 = widths.iter().take(selected).sum();
+    let slide = |part: &str, to: f32| ui.ctx().animate_value_with_time(ui.id().with(("seg-slide", part, options)), to, SLIDE);
+    let (card_x, card_w) = (slide("x", before), slide("w", widths.get(selected).copied().unwrap_or_default()));
+    let card = egui::Rect::from_min_size(egui::pos2(rect.left() + pad + card_x, rect.top() + pad), Vec2::new(card_w, height - 2.0 * pad));
+    ui.painter().rect(card, t.radius_sm, t.field, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
+    let mut picked = None;
+    for (i, ((seg, resp), g)) in segments.into_iter().zip(galleys).enumerate() {
+        let on = i == selected;
+        let ink = if on { t.text } else { theme::mix(t.text_dim, t.text, hover_t(ui, &resp)) };
+        ui.painter().galley_with_override_text_color(seg.center() - g.size() / 2.0, g, ink);
         focus_ring(ui, &resp, seg);
         let resp = if on { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
         if resp.clicked() && !on {
             picked = Some(i);
         }
-        x += w;
     }
     picked
 }
 
-fn segment_width(label: f32, text: f32) -> f32 {
-    label + text * 2.0 + 2.0
+/// The room between the track's edge and the chosen segment's card.
+const SEGMENT_INSET: f32 = 4.0;
+
+/// How long the chosen segment's card takes to slide to another segment.
+const SLIDE: f32 = 0.2;
+
+/// The room around a segment's label, both sides together.
+fn segment_pad(text: f32) -> f32 {
+    text * 2.0
 }
 
-/// How wide [`segmented`] draws `options`, for a row that needs to know before drawing them.
-pub fn segmented_width(ui: &Ui, options: &[&str]) -> f32 {
+/// How wide [`segmented`] draws `options` at `size`, for a row that needs to know before drawing them.
+pub fn segmented_width(ui: &Ui, options: &[&str], size: ControlSize) -> f32 {
     let t = Tokens::get(ui.ctx());
-    options.iter().map(|o| segment_width(label_galley(ui, &tr(o), 12.0, t.text).size().x, 12.0)).sum::<f32>() + 4.0
+    options.iter().map(|o| label_galley(ui, &tr(o), size.text(), t.text).size().x + segment_pad(size.text())).sum::<f32>() + 2.0 * SEGMENT_INSET
 }
 
 /// A small status label on a tint.
 pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
-    pill_sized(ui, text, fg, bg, 11.0)
+    pill_sized(ui, text, fg, bg, theme::CAPTION)
 }
 
 /// [`pill`] with a given label size, its padding scaled to match.
 pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: f32) -> Response {
-    let t = Tokens::get(ui.ctx());
     let label = tr(text);
     let g = label_galley(ui, &label, text_size, fg);
-    let size = Vec2::new(g.size().x + text_size * 14.0 / 11.0, g.size().y + text_size * 8.0 / 11.0);
+    let size = Vec2::new(g.size().x + text_size * 18.0 / 11.0, g.size().y + text_size * 6.0 / 11.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, t.r_sm(), bg);
+    // A full pill, whatever its size.
+    ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
     // Painted text: say it to screen readers too.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
@@ -306,14 +534,13 @@ pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: 
 
 /// The "how sure are we" badge: a coloured dot and the plain label.
 pub fn confidence_badge(ui: &mut Ui, c: Option<Confidence>) -> Response {
-    let t = Tokens::get(ui.ctx());
     let col = confidence_color(c);
     let font = theme::medium(theme::CAPTION);
     let g = ui.painter().layout_no_wrap(tr(confidence_label(c)), font, col);
     let size = Vec2::new(g.size().x + 26.0, g.size().y + 7.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34);
-    ui.painter().rect(rect, t.r_sm(), bg, Stroke::new(1.0, col.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    let bg = col.gamma_multiply(0.13);
+    ui.painter().rect(rect, rect.height() / 2.0, bg, Stroke::new(1.0, col.gamma_multiply(0.45)), egui::StrokeKind::Inside);
     ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.5, col);
     ui.painter().galley_with_override_text_color(egui::pos2(rect.left() + 18.0, rect.center().y - g.size().y / 2.0), g, col);
     let tip = match c {
@@ -328,23 +555,46 @@ pub fn confidence_badge(ui: &mut Ui, c: Option<Confidence>) -> Response {
 /// A section caption in the label style, faint.
 pub fn caption(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.label(theme::label_text(&tr(text), 12.0).color(t.text_faint));
+    ui.label(theme::label_text(&tr(text), theme::LABEL).color(t.text_faint));
+}
+
+/// A caption on the left and its value on the right, or the value on a line of its own when the
+/// two would overlap: a right-to-left layout doesn't make room for what's already on the row.
+pub fn stat_row(ui: &mut Ui, label: &str, value: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let text = RichText::new(value).font(theme::mono(theme::CODE)).color(t.text);
+    let value_width =
+        egui::WidgetText::from(text.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+    let caption_width = label_galley(ui, &tr(label), theme::LABEL, t.text_faint).size().x;
+    if caption_width + ui.spacing().item_spacing.x + value_width <= ui.available_width() {
+        ui.horizontal(|ui| {
+            caption(ui, label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text));
+        })
+        .response
+    } else {
+        ui.vertical(|ui| {
+            caption(ui, label);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| ui.label(text));
+        })
+        .response
+    }
 }
 
 /// A centred, calm empty state.
 pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
     let t = Tokens::get(ui.ctx());
     ui.vertical_centered(|ui| {
-        ui.add_space(18.0);
+        ui.add_space(theme::space::LG);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 22.0, t.raised);
-        icons::paint(ui, rect, icon, 22.0, t.text_faint);
-        ui.add_space(6.0);
+        icons::paint(ui, rect, icon, theme::icon::XL, t.text_faint);
+        ui.add_space(theme::space::SM);
         ui.label(RichText::new(tr(title)).font(theme::medium(theme::SMALL)).color(t.text_dim));
         if !body.is_empty() {
             ui.label(RichText::new(tr(body)).color(t.text_faint).size(theme::CAPTION));
         }
-        ui.add_space(12.0);
+        ui.add_space(theme::space::MD);
     });
 }
 
@@ -361,7 +611,7 @@ pub fn big_card(ui: &mut Ui, size: Vec2, icon: &str, title: &str, blurb: &str, b
     ui.painter().rect(rect, t.radius_lg, fill, stroke, egui::StrokeKind::Inside);
     let icon_rect = egui::Rect::from_min_size(rect.min + Vec2::new(22.0, 22.0), Vec2::splat(52.0));
     ui.painter().rect_filled(icon_rect, t.radius, t.accent_soft);
-    icons::paint(ui, icon_rect, icon, 28.0, t.accent_ink);
+    icons::paint(ui, icon_rect, icon, theme::icon::XL, t.accent_ink);
     if let Some(b) = badge {
         let g = ui.painter().layout_no_wrap(tr(b), theme::medium(theme::TINY), t.text_dim);
         let br = egui::Rect::from_min_size(egui::pos2(rect.right() - g.size().x - 34.0, rect.top() + 22.0), g.size() + Vec2::new(16.0, 8.0));
@@ -587,7 +837,12 @@ pub fn working_since(ui: &mut Ui, title: &str, detail: Option<&str>, began: Opti
     let secs = began.map_or((now - since) as u64, |b| b.elapsed().as_secs());
     let note = wait_note(secs, quiet);
     let sub = [detail.map(str::to_string), note].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    card(&t).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+    let clock = RichText::new(crate::usage::duration_words(std::time::Duration::from_secs(secs))).font(theme::mono(theme::CODE)).color(t.text_faint);
+    // The words wrap before the clock, never under it: a right-to-left layout doesn't make room
+    // for what's already on the row.
+    let clock_width =
+        egui::WidgetText::from(clock.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+    card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
@@ -597,20 +852,20 @@ pub fn working_since(ui: &mut Ui, title: &str, detail: Option<&str>, began: Opti
             let sweep = std::f32::consts::PI * (0.9 + 0.5 * (now * 1.7).sin() as f32);
             let arc = (0..=20).map(|i| c + radius * Vec2::angled(start + sweep * i as f32 / 20.0)).collect();
             ui.painter().add(egui::Shape::line(arc, Stroke::new(2.5, t.accent)));
-            ui.add_space(4.0);
+            ui.add_space(theme::space::XS);
             ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - clock_width - ui.spacing().item_spacing.x).max(0.0));
                 ui.label(RichText::new(tr(title)).font(theme::semibold(theme::BODY)).color(t.text));
                 if !sub.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(sub).color(t.text_dim).size(theme::SMALL)).wrap());
+                    ui.add(egui::Label::new(RichText::new(sub).color(t.text_dim).size(theme::SMALL).line_height(Some(theme::leading(theme::SMALL)))).wrap());
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let clock = crate::usage::duration_words(std::time::Duration::from_secs(secs));
-                ui.label(RichText::new(clock).font(theme::mono(12.5)).color(t.text_faint));
+                ui.label(clock);
             });
         });
         // An indeterminate sweep along the bottom: movement even when nothing new has arrived.
-        ui.add_space(10.0);
+        ui.add_space(theme::space::MD);
         let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
         sweep(ui.painter(), bar, now, t.separator, t.accent);
     });
@@ -619,7 +874,7 @@ pub fn working_since(ui: &mut Ui, title: &str, detail: Option<&str>, began: Opti
 
 /// The button that opens a failure's log; hovering shows where the log is. True when clicked.
 pub fn open_log_button(ui: &mut Ui, path: &std::path::Path) -> bool {
-    ui.add_space(6.0);
+    ui.add_space(theme::space::SM);
     secondary(ui, None, "Open log").on_hover_text(path.display().to_string()).clicked()
 }
 
@@ -648,6 +903,31 @@ mod tests {
         wait <= every && wait + Duration::from_millis(17) >= every
     }
 
+    #[test]
+    fn identical_switches_draw_their_own_selected_cards() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (row, selected) in [0, 2].into_iter().enumerate() {
+                ui.push_id(row, |ui| {
+                    segmented(ui, &["Allow", "Ask", "Refuse"], selected, ControlSize::Small);
+                });
+            }
+        });
+        output.textures_delta.clear();
+        let field = Tokens::get(&ctx).field;
+        let cards: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == field => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let [first, second] = cards.as_slice() else { panic!("expected two selection cards, got {cards:?}") };
+        assert!(first.right() < second.left(), "each card should sit on its own choice: {cards:?}");
+    }
+
     /// #579: egui's `Spinner` asks to be redrawn at once, every frame, for as long as it shows;
     /// ours waits for the animation's own pace, so an hour-long build isn't drawn at the display's
     /// rate. Both are drawn here for comparison.
@@ -658,7 +938,7 @@ mod tests {
         });
         assert!(egui_spinner < Duration::from_millis(10), "egui's own asks for the next frame at once: {egui_spinner:?}");
         let ours = wait_after(true, &|ui| {
-            ui.add(Spinner::new().size(16.0));
+            ui.add(Spinner::new().size(theme::icon::MD));
         });
         assert!(paced(ours, FRAME), "ours waits for the animation's pace: {ours:?}");
         let background = wait_after(false, &|ui| drop(ui.add(Spinner::new())));
@@ -706,5 +986,32 @@ mod tests {
         assert!(quiet.contains("Nothing new for") && !quiet.contains("big one"), "{quiet}");
         assert_eq!(wait_note(4000, Some(Duration::from_secs(5))), None, "it's visibly moving: nothing to add");
         assert!(wait_note(4000, None).unwrap().contains("big one"), "without news to go on, the old note");
+    }
+
+    /// The working card's clock keeps its own space: the words wrap before it instead of running
+    /// under it, the way `stat_row`'s value does.
+    #[test]
+    fn the_works_clock_never_paints_over_the_words() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let began = std::time::Instant::now() - Duration::from_secs(42);
+        let mut h = Harness::new_ui_state(
+            move |ui, first: &mut bool| {
+                crate::theme::install_fonts(ui.ctx());
+                // Installed fonts become active at the next pass, and the card's title is set in
+                // the "semibold" family: draw it once they are.
+                if std::mem::replace(first, false) {
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                ui.set_width(300.0);
+                working_since(ui, "Working on it", Some("Now: Running a long command (42s)  ·  12 actions done so far"), Some(began), None);
+            },
+            true,
+        );
+        h.run_steps(3);
+        let clock = h.get_by_label("42s").rect();
+        let words = h.get_by_label_contains("Now: Running a long command").rect();
+        assert!(!clock.intersects(words), "the clock paints over the words: {clock:?} vs {words:?}");
+        assert!(clock.left() > words.right(), "the clock sits beside the words: {clock:?} vs {words:?}");
     }
 }

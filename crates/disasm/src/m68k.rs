@@ -113,7 +113,7 @@ impl Ea {
 }
 
 fn mem_op(base: Option<&str>, index: Option<&str>, scale: u8, disp: i64, size: u8, addr: Option<u64>) -> MemOp {
-    MemOp { base: base.map(str::to_string), index: index.map(str::to_string), scale, disp, size, addr, seg: None, step: 0 }
+    MemOp { index_shift: None, base: base.map(str::to_string), index: index.map(str::to_string), scale, disp, size, addr, seg: None, step: 0 }
 }
 
 /// How far `(An)+` and `-(An)` move An for an access of `bytes`: a byte access through the

@@ -85,6 +85,7 @@ pub const TOOLS: &[&str] = &[
     "rebuild_stop",
     // The builder's own project.
     "build_files_list",
+    "build_files_search",
     "build_file_read",
     "build_file_write",
     "build_file_edit",
@@ -103,6 +104,7 @@ pub const TOOLS: &[&str] = &[
     "engines_list",
     "engines_install",
     "engines_app_open",
+    "engines_analysis_stop",
     "engines_adb_check",
     "engines_apktool_check",
     "engines_jeb_check",
@@ -110,6 +112,7 @@ pub const TOOLS: &[&str] = &[
     "plugins_list",
     "plugins_refresh",
     "plugins_add",
+    "plugins_test",
     "plugins_remove",
     "setup_plan",
     "setup_apply",
@@ -122,6 +125,10 @@ pub const TOOLS: &[&str] = &[
     "web_page_screenshot_take",
     "web_pixels_compare",
     "web_site_close",
+    // Signing in as yourself in a visible window, and forgetting that sign-in: still a user's view
+    // from outside (a policy call; drop these two lines to make them Deep-only).
+    "web_site_sign_in",
+    "web_site_sign_out",
     // Checks a script's form; it touches no target and starts no browser.
     "web_walkthrough_check",
     // A program watched from outside: its window, the controls on its screen, a recorded run.

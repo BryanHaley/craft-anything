@@ -63,6 +63,41 @@ pub(super) fn first_stack(kinds: &KindRegistry, ws: &Workspace, deep: bool) -> O
     found.map(|s| s.name.as_str()).or_else(|| kinds.choose(&m.request, &m.target, deep).map(|(_, stack)| stack))
 }
 
+/// Whether `folder` already holds a project (its `craft.json` is there).
+pub fn has_project(folder: &Path) -> bool {
+    folder.join(craft_anything_engine::workspace::MANIFEST).is_file()
+}
+
+/// What a run says after opening a folder: a request typed for one that already held a project
+/// is a follow-up, not a new project's request.
+pub fn attached_request(attached: bool, request: &str) -> Option<String> {
+    attached.then(|| request.to_string())
+}
+
+/// What a created project starts with: its stack, the asset budget from settings, whether its
+/// pictures and models may be generated, and its builder. A folder that already held a project
+/// keeps all of them; attaching never rewrites what the person set.
+pub fn apply_new_project_fields(
+    ws: &mut Workspace,
+    attached: bool,
+    stack: Option<&str>,
+    budget: f64,
+    generate_assets: bool,
+    builder: Option<&str>,
+) -> Result<(), ToolError> {
+    if attached {
+        return Ok(());
+    }
+    if let Some(name) = stack {
+        ws.manifest.stack = name.to_string();
+    }
+    ws.set_person(|m| {
+        m.asset_budget_usd = budget;
+        m.generate_assets = generate_assets;
+        m.builder = builder.map(str::to_string);
+    })
+}
+
 /// A new project for `request` about `target` (a web address, an absolute path, or `-` for none),
 /// at `place`, with the stack the person
 /// picked (`build_with`), the asset budget from settings, and `generate_assets`: the person lets the
@@ -87,16 +122,11 @@ pub fn new_project(
         stack_fits(s, &target_ref, request)?;
     }
     let name = suggest_name(request, &target_ref);
+    // A folder that already holds a project is attached, not recreated: its saved stack and the
+    // fields the person owns stay as they are.
+    let attached = matches!(&place, Place::At(folder, _) if has_project(folder));
     let mut ws = create_workspace(&settings.projects_dir(), &name, request, target_ref, place, false)?;
-    if let Some(s) = stack {
-        ws.manifest.stack = s.name.clone();
-    }
-    let budget = settings.assets.budget();
-    ws.set_person(|m| {
-        m.asset_budget_usd = budget;
-        m.generate_assets = generate_assets;
-        m.builder = builder.map(str::to_string);
-    })?;
+    apply_new_project_fields(&mut ws, attached, stack.map(|s| s.name.as_str()), settings.assets.budget(), generate_assets, builder)?;
     Ok(ws)
 }
 

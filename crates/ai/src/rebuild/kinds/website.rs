@@ -20,6 +20,8 @@ pub const ROUTES_FILE: &str = "routes.json";
 /// desktop width; [`phone_states_dir`] holds them at the phone width (a menu button often only
 /// shows there).
 pub const STATES_DIR: &str = "states";
+/// What a new site's builder is told to leave for running it outside Craft Anything.
+pub const HOW_TO_RUN: &str = "Craft Anything serves your built folder itself, so the site needs no dev or start script here. For anyone running it without Craft Anything, write app/README.md saying how: the commands that build it (such as `npm install` and `npm run build`, or none for plain files) and the folder to serve with any static web server (for example `npx serve dist`), since opening index.html straight from the disk may not work.";
 
 /// The folder for the states opened at a phone `width`: `states-390`.
 pub fn phone_states_dir(width: u32) -> String {
@@ -206,6 +208,10 @@ impl TargetKind for WebsiteKind {
                 "Its menus, pop-ups and tabs were opened one at a time and photographed in capture/ (on a computer, and on a phone where its controls differ, such as a menu button): {}. Make them open and look the same way at each width.",
                 states.join(", ")
             ));
+        }
+        // Craft Anything serves the built folder itself, so outside it there was nothing to run (#1590).
+        if !cx.ws.manifest.own_project() {
+            out.push(HOW_TO_RUN.into());
         }
         out
     }
@@ -414,7 +420,8 @@ impl StructureLikeness {
 /// What the build gets wrong that the original doesn't, from both captures' `health` and `a11y`:
 /// script and console errors, requests that fail (compared by path, since the build is served
 /// from elsewhere), and controls without a name, pictures without alt text or a missing page
-/// language. Problems the original has too aren't the build's to fix.
+/// language. Problems the original has too aren't the build's to fix (the accessibility floor,
+/// [`super::a11y_floor`], is how the person holds the build to more).
 pub fn health_notes(original: &Value, built: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let new_errors = new_errors(original, built);
@@ -516,7 +523,7 @@ pub fn page_claims(page: &str, original: &Value, built: &Value) -> Vec<Claim> {
 /// A `#rrggbb` or `#rrggbbaa` colour as (r, g, b, a).
 fn rgba(c: &str) -> Option<[u8; 4]> {
     let h = c.strip_prefix('#')?;
-    let byte = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
+    let byte = |i: usize| h.get(i..i + 2).filter(|x| x.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|x| u8::from_str_radix(x, 16).ok());
     match h.len() {
         6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
         8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
@@ -678,6 +685,15 @@ pub fn pair_states<'a>(original: &'a Value, built: &'a Value) -> Vec<(&'a Value,
     rows(original).map(|o| (o, rows(built).find(|b| key(b) == key(o)))).collect()
 }
 
+/// The study used a saved profile and detected no password page (`capture.json`'s typed
+/// `signed_in` and `sign_in_page`, #1178). This does not establish authentication: a rejected
+/// session may lead to a public page or a passwordless sign-in step instead.
+pub fn captured_signed_in(ws: &Workspace) -> bool {
+    let Some(c) = read_json(&ws.capture_dir().join("capture.json")) else { return false };
+    let yes = |k: &str| c.get(k).and_then(Value::as_bool).unwrap_or(false);
+    yes("signed_in") && !yes("sign_in_page")
+}
+
 /// Read a JSON file, or None.
 fn read_json(path: &Path) -> Option<Value> {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
@@ -721,7 +737,7 @@ fn states_note(cx: &CheckCx, base: &str, out: &Path, dir: &str, unknowns: &mut V
         return Ok(None);
     }
     let ours = out.join(dir);
-    cx.call("web_site_open", json!({"url": base, "settle_ms": 1200}))?;
+    cx.call("web_site_open", json!({"url": base, "settle_ms": 1200, "signed_in": false}))?;
     // More than the study opened, so the same controls are found even when the build orders them differently.
     let width = original.get("width").and_then(Value::as_u64).unwrap_or(1440);
     if let Err(e) = cx.call("web_page_states_capture", json!({"output_directory": ours.display().to_string(), "max_states": 8, "width": width})) {
@@ -777,7 +793,8 @@ impl Check for WebVisualCheck {
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
         let (ws, round) = (cx.ws, cx.round);
-        let widths = cx.build_settings().widths();
+        let settings = cx.build_settings();
+        let widths = settings.widths();
         let Some(site) = site_dir(&ws.app_dir()) else {
             return Ok(CheckResult::new(self.id(), round, false, missing_site_note(ws.app_place(), app_is_empty(ws))));
         };
@@ -806,8 +823,12 @@ impl Check for WebVisualCheck {
             if let Some(parent) = built.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
             }
-            cx.call("web_site_open", json!({"url": url, "settle_ms": 1200}))?;
+            cx.call("web_site_open", json!({"url": url, "settle_ms": 1200, "signed_in": false}))?;
             cx.call("web_site_capture", json!({"output_directory": built.display().to_string(), "include_html": false, "widths": widths}))?;
+            // The floor judges the build alone, so it holds even where the original can't be compared.
+            let page = if dir.is_empty() { "The start page".to_string() } else { name.clone() };
+            let built_capture = read_json(&built.join("capture.json"));
+            claims.extend(built_capture.as_ref().and_then(|b| super::a11y_floor::floor_claim(&page, b, &settings)));
             let mut per_width = Vec::new();
             for &w in &widths {
                 let (a, b) = (original.join(format!("screenshot-{w}.png")), built.join(format!("screenshot-{w}.png")));
@@ -836,8 +857,7 @@ impl Check for WebVisualCheck {
                 .join("; ");
             // The page's words, parts and measured design too: a build can look alike and still
             // miss words, or get the padding, colours and fonts wrong at some width.
-            let page = if dir.is_empty() { "The start page".to_string() } else { name.clone() };
-            let text = match (read_json(&original.join("capture.json")), read_json(&built.join("capture.json"))) {
+            let text = match (read_json(&original.join("capture.json")), built_capture) {
                 (Some(o), Some(b)) => {
                     claims.extend(page_claims(&page, &o, &b));
                     [text_likeness(&o, &b).map(|t| t.note()), structure_likeness(&o, &b).map(|s| s.note())]
@@ -875,6 +895,14 @@ impl Check for WebVisualCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_rejects_non_hex_digits() {
+        for bad in ["#+1+2+3", "#-1-2-3", "#+1+2+3ff", "#12345g"] {
+            assert_eq!(rgba(bad), None, "{bad}");
+        }
+        assert_eq!(rgba("#0a0B0c"), Some([10, 11, 12, 255]));
+    }
 
     /// #736: an empty app/ is said to be empty, so a builder that claims a build can't hide it; a
     /// folder with files, or a project folder (which always holds the workspace's own), isn't.

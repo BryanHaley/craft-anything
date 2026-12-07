@@ -1,190 +1,17 @@
-//! Turning game textures' stored pixels into RGBA: uncompressed layouts and the 4×4 block formats
-//! (DXT1/BC1, DXT5/BC3, BC4, BC5, BC6H and BC7). Shared by the Unity and Unreal readers; rows come out in the
-//! order they're stored (Unity stores the bottom row first, Unreal the top).
+//! Turning game textures' stored pixels into RGBA: delegates decoding to [`craft_dds::pixels`]
+//! while keeping per-engine layout lookup in `unity_texture` and `unreal_texture`.
 
-use crate::bptc;
 use crate::common::FormatError;
 
-/// Default RGBA output budget: 256 MiB, matching the texture exporters' 8192×8192 pixel limit.
-pub const DEFAULT_MAX_RGBA_BYTES: u64 = 256 << 20;
+pub use craft_dds::pixels::{DEFAULT_MAX_RGBA_BYTES, PixelLayout as Layout, flip_rows, size};
 
-/// How a texture's pixels are laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layout {
-    /// Alpha only (shown as white with that alpha).
-    Alpha8,
-    /// One grey channel.
-    R8,
-    /// One unsigned 16-bit channel, shown as grey.
-    R16,
-    /// Two unsigned 8-bit channels; blue is zero and alpha is opaque.
-    Rg8,
-    RHalf,
-    RgHalf,
-    RgbaHalf,
-    RFloat,
-    RgFloat,
-    RgbaFloat,
-    Rgb24,
-    Rgba32,
-    Argb32,
-    Bgra32,
-    Rgb565,
-    Rgba4444,
-    Argb4444,
-    Dxt1,
-    Dxt5,
-    /// One channel in blocks (shown as grey).
-    Bc4,
-    /// Two channels in blocks, usually a normal map (blue is rebuilt from red and green).
-    Bc5,
-    /// High dynamic range RGB in blocks (unsigned half floats), tone-mapped to 8-bit sRGB.
-    Bc6h,
-    /// BC6H with signed half floats.
-    Bc6hSigned,
-    Bc7,
-}
-
-/// Bytes of a `width`×`height` picture in `layout`.
-pub fn size(layout: Layout, width: u32, height: u32) -> Option<usize> {
-    let (w, h) = (width as usize, height as usize);
-    let blocks = w.div_ceil(4).checked_mul(h.div_ceil(4))?;
-    match layout {
-        Layout::Alpha8 | Layout::R8 => w.checked_mul(h),
-        Layout::Rgb565 | Layout::Rgba4444 | Layout::Argb4444 | Layout::RHalf | Layout::R16 | Layout::Rg8 => w.checked_mul(h)?.checked_mul(2),
-        Layout::Rgb24 => w.checked_mul(h)?.checked_mul(3),
-        Layout::Rgba32 | Layout::Argb32 | Layout::Bgra32 | Layout::RgHalf | Layout::RFloat => w.checked_mul(h)?.checked_mul(4),
-        Layout::RgbaHalf | Layout::RgFloat => w.checked_mul(h)?.checked_mul(8),
-        Layout::RgbaFloat => w.checked_mul(h)?.checked_mul(16),
-        Layout::Dxt1 | Layout::Bc4 => blocks.checked_mul(8),
-        Layout::Dxt5 | Layout::Bc5 | Layout::Bc6h | Layout::Bc6hSigned | Layout::Bc7 => blocks.checked_mul(16),
-    }
-}
-
-/// Treat RGB as linear light, alpha as coverage, and show a scalar texture in grey.
-fn float_pixels(mut samples: impl Iterator<Item = f32>, channels: usize) -> impl Iterator<Item = [u8; 4]> {
-    std::iter::from_fn(move || {
-        let r = bptc::srgb8(samples.next()?);
-        if channels == 1 {
-            return Some([r, r, r, 255]);
-        }
-        let g = bptc::srgb8(samples.next()?);
-        if channels == 2 {
-            return Some([r, g, 0, 255]);
-        }
-        let b = bptc::srgb8(samples.next()?);
-        let a = (samples.next()?.clamp(0.0, 1.0) * 255.0).round() as u8;
-        Some([r, g, b, a])
-    })
-}
-
-fn expand5(v: u16) -> u8 {
-    let v = (v & 31) as u8;
-    (v << 3) | (v >> 2)
-}
-
-fn expand6(v: u16) -> u8 {
-    let v = (v & 63) as u8;
-    (v << 2) | (v >> 4)
-}
-
-fn rgb565(v: u16) -> [u8; 4] {
-    [expand5(v >> 11), expand6(v >> 5), expand5(v), 255]
-}
-
-fn nibbles(v: u16, order: [u32; 4]) -> [u8; 4] {
-    order.map(|shift| ((v >> shift) & 15) as u8 * 17)
-}
-
-/// The four colours of a DXT colour block; `punch` allows the transparent fourth (DXT1 only).
-fn dxt_colours(b: &[u8; 8], punch: bool) -> [[u8; 4]; 4] {
-    let (c0, c1) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
-    let (p, q) = (rgb565(c0), rgb565(c1));
-    let mix = |a: u8, b: u8, wa: u16, wb: u16| ((u16::from(a) * wa + u16::from(b) * wb) / (wa + wb)) as u8;
-    let blend = |wa: u16, wb: u16| [mix(p[0], q[0], wa, wb), mix(p[1], q[1], wa, wb), mix(p[2], q[2], wa, wb), 255];
-    if c0 > c1 || !punch { [p, q, blend(2, 1), blend(1, 2)] } else { [p, q, blend(1, 1), [0, 0, 0, 0]] }
-}
-
-/// The 16 texels of a DXT colour block, row by row.
-fn dxt_texels(b: &[u8; 8], punch: bool) -> [[u8; 4]; 16] {
-    let colours = dxt_colours(b, punch);
-    let bits = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-    std::array::from_fn(|k| colours[((bits >> (2 * k)) & 3) as usize])
-}
-
-/// The 16 values of an 8-byte single-channel block (DXT5's alpha, BC4, each half of BC5).
-fn channel_block(b: &[u8; 8]) -> [u8; 16] {
-    let (a0, a1) = (u16::from(b[0]), u16::from(b[1]));
-    let values: [u8; 8] = if a0 > a1 {
-        std::array::from_fn(|i| match i {
-            0 => a0 as u8,
-            1 => a1 as u8,
-            i => (((8 - i as u16) * a0 + (i as u16 - 1) * a1) / 7) as u8,
-        })
-    } else {
-        std::array::from_fn(|i| match i {
-            0 => a0 as u8,
-            1 => a1 as u8,
-            6 => 0,
-            7 => 255,
-            i => (((6 - i as u16) * a0 + (i as u16 - 1) * a1) / 5) as u8,
-        })
-    };
-    let bits = b.iter().skip(2).rev().fold(0u64, |n, x| (n << 8) | u64::from(*x));
-    std::array::from_fn(|k| values[((bits >> (3 * k)) & 7) as usize])
-}
-
-fn halves(b: &[u8; 16]) -> ([u8; 8], [u8; 8]) {
-    let mut first = [0u8; 8];
-    let mut second = [0u8; 8];
-    for (i, x) in b.iter().enumerate() {
-        if i < 8 {
-            first[i] = *x;
-        } else {
-            second[i - 8] = *x;
-        }
-    }
-    (first, second)
-}
-
-fn dxt5(b: &[u8; 16]) -> [[u8; 4]; 16] {
-    let (alpha, colour) = halves(b);
-    let mut texels = dxt_texels(&colour, false);
-    for (t, a) in texels.iter_mut().zip(channel_block(&alpha)) {
-        t[3] = a;
-    }
-    texels
-}
-
-fn bc4(b: &[u8; 8]) -> [[u8; 4]; 16] {
-    channel_block(b).map(|r| [r, r, r, 255])
-}
-
-fn bc5(b: &[u8; 16]) -> [[u8; 4]; 16] {
-    let (red, green) = halves(b);
-    let (r, g) = (channel_block(&red), channel_block(&green));
-    std::array::from_fn(|k| {
-        // A unit normal's z from its x and y, each stored as 0..255 for -1..1.
-        let (x, y) = (f32::from(r[k]) / 127.5 - 1.0, f32::from(g[k]) / 127.5 - 1.0);
-        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-        [r[k], g[k], ((z + 1.0) * 127.5) as u8, 255]
-    })
-}
-
-/// Place 4×4 blocks (left to right, then row by row) into a `w`×`h` RGBA picture.
-fn blocks(out: &mut [u8], w: usize, h: usize, texels: impl Iterator<Item = [[u8; 4]; 16]>) {
-    let across = w.div_ceil(4);
-    for (i, block) in texels.enumerate() {
-        let (bx, by) = (i % across, i / across);
-        for (k, p) in block.iter().enumerate() {
-            let (x, y) = (bx * 4 + k % 4, by * 4 + k / 4);
-            if x < w && y < h {
-                let at = (y * w + x) * 4;
-                if let Some(dst) = out.get_mut(at..at + 4) {
-                    dst.copy_from_slice(p);
-                }
-            }
-        }
+fn map_error(error: craft_dds::DdsError, width: u32, height: u32) -> FormatError {
+    match error {
+        craft_dds::DdsError::Truncated(msg) => FormatError::Truncated(msg),
+        craft_dds::DdsError::Alloc(_) | craft_dds::DdsError::LimitExceeded { .. } => FormatError::TooLarge(format!("a {width}×{height} RGBA picture")),
+        craft_dds::DdsError::Malformed(msg) | craft_dds::DdsError::Encode(msg) => FormatError::Malformed(msg),
+        craft_dds::DdsError::Unsupported(msg) => FormatError::Unsupported(msg),
+        _ => FormatError::Malformed("pixel decode failed".into()),
     }
 }
 
@@ -200,66 +27,7 @@ pub fn decode(layout: Layout, width: u32, height: u32, data: &[u8]) -> Result<Ve
 /// The budget applies to RGBA bytes, not the encoded input, and is checked before reading pixels
 /// or reserving the output. Output reservation failures are reported as [`FormatError::TooLarge`].
 pub fn decode_with_limit(layout: Layout, width: u32, height: u32, data: &[u8], max_bytes: u64) -> Result<Vec<u8>, FormatError> {
-    let need = size(layout, width, height).ok_or_else(|| FormatError::TooLarge(format!("a {width}×{height} picture")))?;
-    let (w, h) = (width as usize, height as usize);
-    let out_len = w
-        .checked_mul(h)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .filter(|bytes| *bytes <= isize::MAX as usize)
-        .ok_or_else(|| FormatError::TooLarge(format!("a {width}×{height} RGBA picture")))?;
-    if out_len as u64 > max_bytes {
-        return Err(FormatError::TooLarge(format!("a {width}×{height} RGBA picture exceeds {max_bytes} bytes")));
-    }
-    let data = data.get(..need).ok_or_else(|| FormatError::Truncated(format!("{} bytes of pixels, {need} needed", data.len())))?;
-    if w == 0 || h == 0 {
-        return Err(FormatError::Malformed("an empty picture".into()));
-    }
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(out_len).map_err(|_| FormatError::TooLarge(format!("a {width}×{height} RGBA picture")))?;
-    out.resize(out_len, 0);
-    let mut put = |px: &mut dyn Iterator<Item = [u8; 4]>| {
-        for (dst, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(px) {
-            *dst = p;
-        }
-    };
-    let u16s = data.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
-    let floats = data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
-    match layout {
-        Layout::RHalf => put(&mut float_pixels(u16s.map(bptc::half), 1)),
-        Layout::RgHalf => put(&mut float_pixels(u16s.map(bptc::half), 2)),
-        Layout::RgbaHalf => put(&mut float_pixels(u16s.map(bptc::half), 4)),
-        Layout::RFloat => put(&mut float_pixels(floats, 1)),
-        Layout::RgFloat => put(&mut float_pixels(floats, 2)),
-        Layout::RgbaFloat => put(&mut float_pixels(floats, 4)),
-        Layout::Alpha8 => put(&mut data.iter().map(|a| [255, 255, 255, *a])),
-        Layout::R8 => put(&mut data.iter().map(|r| [*r, *r, *r, 255])),
-        Layout::R16 => put(&mut u16s.map(|value| {
-            let grey = ((u32::from(value) * 255 + 32767) / 65535) as u8;
-            [grey, grey, grey, 255]
-        })),
-        Layout::Rg8 => put(&mut data.as_chunks::<2>().0.iter().map(|[r, g]| [*r, *g, 0, 255])),
-        Layout::Rgb24 => put(&mut data.as_chunks::<3>().0.iter().map(|[r, g, b]| [*r, *g, *b, 255])),
-        Layout::Rgba32 => put(&mut data.as_chunks::<4>().0.iter().copied()),
-        Layout::Argb32 => put(&mut data.as_chunks::<4>().0.iter().map(|[a, r, g, b]| [*r, *g, *b, *a])),
-        Layout::Bgra32 => put(&mut data.as_chunks::<4>().0.iter().map(|[b, g, r, a]| [*r, *g, *b, *a])),
-        Layout::Rgb565 => put(&mut u16s.map(rgb565)),
-        Layout::Rgba4444 => put(&mut u16s.map(|v| nibbles(v, [12, 8, 4, 0]))),
-        Layout::Argb4444 => put(&mut u16s.map(|v| nibbles(v, [8, 4, 0, 12]))),
-        Layout::Dxt1 => blocks(&mut out, w, h, data.as_chunks::<8>().0.iter().map(|b| dxt_texels(b, true))),
-        Layout::Dxt5 => blocks(&mut out, w, h, data.as_chunks::<16>().0.iter().map(dxt5)),
-        Layout::Bc4 => blocks(&mut out, w, h, data.as_chunks::<8>().0.iter().map(bc4)),
-        Layout::Bc5 => blocks(&mut out, w, h, data.as_chunks::<16>().0.iter().map(bc5)),
-        Layout::Bc6h => blocks(&mut out, w, h, data.as_chunks::<16>().0.iter().map(|b| bptc::bc6h(b, false))),
-        Layout::Bc6hSigned => blocks(&mut out, w, h, data.as_chunks::<16>().0.iter().map(|b| bptc::bc6h(b, true))),
-        Layout::Bc7 => blocks(&mut out, w, h, data.as_chunks::<16>().0.iter().map(bptc::bc7)),
-    }
-    Ok(out)
-}
-
-/// Flip a `width`-wide RGBA picture upside down (Unity stores the bottom row first).
-pub fn flip_rows(rgba: &[u8], width: u32) -> Vec<u8> {
-    let row = (width as usize).saturating_mul(4).max(1);
-    rgba.chunks(row).rev().flatten().copied().collect()
+    craft_dds::pixels::decode_with_limit(layout, width, height, data, max_bytes).map_err(|err| map_error(err, width, height))
 }
 
 #[cfg(test)]
@@ -299,5 +67,37 @@ mod tests {
         assert_eq!(&decode(Layout::Bc5, 4, 4, &n).unwrap()[..4], &[128, 128, 254, 255]);
         // 5×5 needs 4 blocks and is cropped.
         assert_eq!(decode(Layout::Dxt1, 5, 5, &[0; 32]).unwrap().len(), 5 * 5 * 4);
+    }
+
+    #[test]
+    fn bptc_eac_and_packed_layout_parity() {
+        for layout in [
+            Layout::Dxt3,
+            Layout::Bc6h,
+            Layout::Bc6hSigned,
+            Layout::Bc7,
+            Layout::Etc1,
+            Layout::EacR,
+            Layout::EacRSigned,
+            Layout::EacRg,
+            Layout::EacRgSigned,
+            Layout::Rgb9e5,
+            Layout::Rgba1010102,
+            Layout::Rgb111110Float,
+        ] {
+            let block_bytes = size(layout, 4, 4).unwrap();
+            assert_eq!(Some(block_bytes), craft_dds::pixels::size(layout, 4, 4));
+            let block_input = vec![0u8; block_bytes];
+            assert_eq!(
+                decode(layout, 4, 4, &block_input).unwrap(),
+                craft_dds::pixels::decode_with_limit(layout, 4, 4, &block_input, DEFAULT_MAX_RGBA_BYTES).unwrap()
+            );
+
+            let partial_bytes = size(layout, 5, 3).unwrap();
+            let partial_input = vec![0u8; partial_bytes];
+            assert_eq!(decode(layout, 5, 3, &partial_input).unwrap().len(), 5 * 3 * 4);
+            assert!(matches!(decode(layout, 4, 4, &block_input[..block_bytes - 1]), Err(FormatError::Truncated(_))));
+            assert!(matches!(decode_with_limit(layout, 4, 4, &block_input, 4 * 4 * 4 - 1), Err(FormatError::TooLarge(_))));
+        }
     }
 }

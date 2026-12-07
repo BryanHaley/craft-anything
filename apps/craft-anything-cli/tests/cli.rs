@@ -33,6 +33,22 @@ fn opencode_cli_lists_supported_depths_and_rejects_unsupported_choices() {
     assert_eq!(cli(&["ai", "model", "OpenCode", "test/model", "--default"], cfg.path()).code, Some(2));
 }
 
+/// `ai model <Claude Code> --default` clears an explicit model through the same path as the
+/// positional `default`, with no model-discovery run (Claude Code has no catalogue).
+#[test]
+fn claude_code_default_clears_the_model_without_discovery() {
+    let cfg = tempfile::tempdir().unwrap();
+    for (name, agent) in [("Claude Code", "claude-code"), ("Claude", "claude")] {
+        assert!(cli(&["ai", "add", name, "--kind", "agent_cli", "--model", agent], cfg.path()).success);
+        assert!(cli(&["ai", "model", name, "my-custom-model"], cfg.path()).success);
+        let saved = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
+        assert!(saved.contains("my-custom-model"), "{saved}");
+        assert!(cli(&["ai", "model", name, "--default"], cfg.path()).success);
+        let saved = std::fs::read_to_string(cfg.path().join("config.toml")).unwrap();
+        assert!(!saved.contains("cli_model"), "{saved}");
+    }
+}
+
 #[test]
 fn commands_and_exit_codes() {
     let cfg = tempfile::tempdir().unwrap();
@@ -46,6 +62,105 @@ fn commands_and_exit_codes() {
     assert_eq!(fail.code, Some(1));
     let e: Value = serde_json::from_slice(&fail.stdout).unwrap();
     assert_eq!(e["error"]["code"], "bad_input");
+}
+
+#[test]
+fn ai_request_rate_reads_changes_and_clears_an_api_backends_limit() {
+    let config = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(args, config.path());
+    assert!(run(&["ai", "add", "Local", "--kind", "openai_compatible", "--model", "test"]).success);
+    assert!(run(&["ai", "add", "Claude Code", "--kind", "agent_cli", "--model", "claude-code"]).success);
+    let read_rate = || {
+        let output = run(&["ai", "request-rate", "Local", "--format", "json"]);
+        assert!(output.success);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["requests_per_minute"].clone()
+    };
+    assert_eq!(read_rate(), Value::Null);
+    assert!(run(&["ai", "request-rate", "Local", "120"]).success);
+    assert_eq!(read_rate(), 120);
+    assert!(!run(&["ai", "request-rate", "Local", "4294967296"]).success);
+    assert!(!run(&["ai", "request-rate", "Claude Code", "120"]).success);
+    assert!(!run(&["ai", "request-rate", "Unknown", "120"]).success);
+    assert_eq!(read_rate(), 120);
+    assert!(run(&["ai", "request-rate", "Local", "0"]).success);
+    assert_eq!(read_rate(), Value::Null);
+    assert!(!std::fs::read_to_string(config.path().join("config.toml")).unwrap().contains("requests_per_minute"));
+}
+
+/// R5.4: an API backend's tool list is shown beside what Auto works out to there, changed, and
+/// cleared back to Auto; agent apps and unknown lists are refused.
+#[test]
+fn ai_tools_reads_changes_and_clears_an_api_backends_tool_list() {
+    let config = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(args, config.path());
+    assert!(run(&["ai", "add", "Local", "--kind", "openai_compatible", "--model", "test"]).success);
+    assert!(run(&["ai", "add", "Paid", "--kind", "anthropic", "--model", "test"]).success);
+    assert!(run(&["ai", "add", "Claude Code", "--kind", "agent_cli", "--model", "claude-code"]).success);
+    let read = |name: &str| {
+        let output = run(&["ai", "tools", name, "--format", "json"]);
+        assert!(output.success, "{}", String::from_utf8_lossy(&output.stdout));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let local = read("Local");
+    assert_eq!(local["tools"], "auto");
+    assert!(local["auto"].as_str().unwrap().contains("64k"), "a local model's Auto depends on its window: {local}");
+    assert_eq!(read("Paid")["auto"], "full", "a paid service always gets every tool");
+    assert!(run(&["ai", "tools", "Local", "full"]).success);
+    assert_eq!(read("Local")["tools"], "full");
+    assert!(std::fs::read_to_string(config.path().join("config.toml")).unwrap().contains("tools = \"full\""));
+    assert!(!run(&["ai", "tools", "Local", "some"]).success);
+    assert!(!run(&["ai", "tools", "Claude Code", "lean"]).success);
+    assert!(!run(&["ai", "tools", "Unknown", "lean"]).success);
+    assert_eq!(read("Local")["tools"], "full");
+    assert!(run(&["ai", "tools", "Local", "auto"]).success);
+    assert_eq!(read("Local")["tools"], "auto");
+    assert!(!std::fs::read_to_string(config.path().join("config.toml")).unwrap().contains("tools ="), "Auto is saved as no setting");
+}
+
+/// #1358: the saved key can be reported, replaced and forgotten headlessly, and is never printed.
+#[test]
+fn ai_key_reports_replaces_and_forgets_without_printing_the_key() {
+    let cfg = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], input: &str| {
+        Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(args)
+            .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+            .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+            .stdin_bytes(input.as_bytes().to_vec())
+            .timeout(Duration::from_secs(60))
+            .run()
+            .unwrap()
+    };
+
+    assert!(run(&["ai", "add", "OpenAI", "--kind", "openai", "--model", "gpt-test", "--key-stdin"], "sk-old").success);
+    let status = run(&["ai", "key", "OpenAI", "--format", "json"], "");
+    let v: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(v["key_saved"], true, "{v}");
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("sk-old"));
+
+    let replaced = run(&["ai", "key", "OpenAI", "--key-stdin", "--format", "json"], "sk-new");
+    let v: Value = serde_json::from_slice(&replaced.stdout).unwrap();
+    assert_eq!((v["key_saved"].as_bool(), v["changed"].as_str()), (Some(true), Some("replaced")), "{v}");
+    assert!(!String::from_utf8_lossy(&replaced.stdout).contains("sk-old") && !String::from_utf8_lossy(&replaced.stdout).contains("sk-new"));
+
+    let forgotten = run(&["ai", "key", "OpenAI", "--forget", "--format", "json"], "");
+    let v: Value = serde_json::from_slice(&forgotten.stdout).unwrap();
+    assert_eq!((v["key_saved"].as_bool(), v["changed"].as_str()), (Some(false), Some("forgotten")), "{v}");
+    let status = run(&["ai", "key", "OpenAI", "--format", "json"], "");
+    let v: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(v["key_saved"], false, "{v}");
+
+    let from_env = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(["ai", "key", "OpenAI", "--key-env", "CRAFT_TEST_KEY", "--format", "json"])
+        .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+        .env("CRAFT_TEST_KEY", "sk-env")
+        .timeout(Duration::from_secs(60))
+        .run()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&from_env.stdout).unwrap();
+    assert_eq!((v["key_saved"].as_bool(), v["changed"].as_str()), (Some(true), Some("replaced")), "{v}");
+    assert_eq!(run(&["ai", "key", "No such backend"], "").code, Some(1));
 }
 
 /// #249: in Clean room a target tool the mode refuses was listed as available, because nothing
@@ -358,4 +473,30 @@ fn a_project_made_in_another_folder_is_listed_in_the_app() {
     let project = made[0].file_name().unwrap().to_string_lossy().into_owned();
     let listed = saved.lines().skip_while(|l| !l.starts_with("project_folders")).take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
     assert!(listed.contains(&project), "{project} in the app's project folders:\n{saved}");
+}
+
+/// Uninstall's text output says why a client blocked it and how to fix that, not just the client's name.
+#[test]
+fn uninstall_text_shows_why_a_client_blocks_it_and_the_fix() {
+    let home = tempfile::tempdir().unwrap();
+    let cursor = home.path().join(".cursor");
+    std::fs::create_dir_all(&cursor).unwrap();
+    std::fs::write(cursor.join("mcp.json"), [0xffu8, 0xfe, 0x00]).unwrap();
+    for format in ["text", "md"] {
+        let mut p = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(["--format", format, "uninstall"])
+            .env("CRAFT_ANYTHING_CONFIG_DIR", home.path().join("config"))
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path());
+        // Every client location the host reads from the environment stays inside the temporary home.
+        for k in craft_anything_setup::clients::ENV_KEYS {
+            p = p.env(k, home.path().join(k));
+        }
+        let out = p.timeout(Duration::from_secs(60)).run().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.code, Some(1), "{format}: {text}");
+        assert!(text.contains("blocked by Cursor: Can't read ") && text.contains("the file is not valid UTF-8"), "{format}: {text}");
+        assert!(text.contains("save it as UTF-8 where it is, then run uninstall again."), "{format}: {text}");
+    }
+    assert_eq!(std::fs::read(cursor.join("mcp.json")).unwrap(), [0xffu8, 0xfe, 0x00]);
 }

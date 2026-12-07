@@ -14,7 +14,7 @@ pub mod config;
 pub mod context;
 pub mod detect;
 mod failure;
-pub mod failure_log;
+pub use craft_anything_engine::failure_log;
 pub mod http;
 pub mod key_tools;
 pub mod keys;
@@ -32,9 +32,11 @@ pub mod rebuild;
 pub mod ssh;
 pub mod tool_alias;
 pub mod tool_pick;
+pub mod window;
 
+pub use agent::FULL_TOOLS_BUDGET;
 pub use cli_agents::models::{AgentModel, ModelContext};
-pub use config::{AiConfig, BackendEntry, BackendOptions, Price};
+pub use config::{AiConfig, BackendEntry, BackendOptions, Price, ToolList};
 pub use failure::{FailureKind, TurnFailure};
 pub use keys::KeyStore;
 pub use model::Effort;
@@ -43,8 +45,9 @@ use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
 use crate::model::{ChatModel, Delta, Msg, Stop, TurnRequest, TurnResult};
 use craft_anything_engine::{CancelToken, Engine, Settings};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::sync::Mutex;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,87 @@ pub const SERVER_CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How long adding a server by its address waits for its models once it's reached: one still
 /// starting, or loading a model before it answers, took longer than the 10 seconds it had (#1429).
 pub const SERVER_ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// How long an SSH host has to say whether it has an agent's program: ssh's own connect timeout
+/// is 10 seconds, and this is the wall clock for the whole check.
+const SSH_AGENT_CHECK_WAIT: Duration = Duration::from_secs(15);
+
+/// The chat models a server listed when [`AiHub::add_server`] refused to guess between them
+/// (#1434): empty for any other error.
+pub fn models_to_choose(e: &ToolError) -> Vec<String> {
+    e.details
+        .as_ref()
+        .and_then(|d| d.get("choose_model"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Check that `program` is installed on `host` before an agent for it is saved. A host from
+/// `~/.ssh/config` is only a suggestion (#62).
+fn verify_remote_agent(host: &str, program: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+    verify_remote_agent_with(Path::new("ssh"), host, program, cancel)
+}
+
+/// [`verify_remote_agent`] with the ssh program named, so a test can stand in for it.
+fn verify_remote_agent_with(ssh: &Path, host: &str, program: &str, cancel: &CancelToken) -> Result<(), ToolError> {
+    let ask = [program.to_string(), "--version".to_string()];
+    let stop = cancel.clone();
+    let process = craft_anything_platform::process::Process::new(ssh)
+        .args(crate::ssh::ssh_args(host, &ask))
+        .timeout(SSH_AGENT_CHECK_WAIT)
+        .stdout_cap(64 * 1024)
+        .stderr_cap(64 * 1024)
+        .cancel_when(move || stop.is_cancelled());
+    remote_check_outcome(host, program, process.run())
+}
+
+/// The error a person can act on for a diagnosed ssh failure.
+fn ssh_failure(failure: crate::ssh::SshFailure) -> ToolError {
+    ToolError::new(ErrorCode::EngineMissing, failure.what).with_remediation(failure.fix)
+}
+
+/// Turn the remote check's run into the error a person can act on.
+fn remote_check_outcome(host: &str, program: &str, out: Result<craft_anything_platform::Output, ToolError>) -> Result<(), ToolError> {
+    let check = crate::ssh::check_command(host, program);
+    match out {
+        Ok(o) if o.code == Some(0) => Ok(()),
+        Ok(o) => {
+            let said = o.stderr_end_text();
+            // ssh's own exit codes and messages: a connection that didn't happen isn't a missing
+            // agent, and a refused key or untrusted host key says what to fix.
+            if let Some(failure) = crate::ssh::diagnose(host, program, crate::ssh::is_git_server(host), o.code, &said) {
+                return Err(ssh_failure(failure));
+            }
+            // ssh's own exit for a connection that didn't happen: "not installed" would be a
+            // guess. Show what it said when it said anything.
+            if o.code == Some(255) {
+                let reason = said.lines().rev().find(|line| !line.trim().is_empty()).map(str::trim).unwrap_or("");
+                let message = if reason.is_empty() {
+                    format!("Couldn't reach {host} to check for {program}.")
+                } else {
+                    format!("Couldn't reach {host} to check for {program}: {reason}")
+                };
+                return Err(ToolError::new(ErrorCode::EngineMissing, message).with_remediation(format!(
+                    "Check that this computer can ssh to {host}, then run `{check}`. Pick another host, or add an AI from this computer."
+                )));
+            }
+            // The program ran, so it is installed: a `--version` that exits 1 or 126 is not a
+            // missing program.
+            Ok(())
+        }
+        Err(e) if e.code == ErrorCode::Cancelled => Err(e),
+        Err(e) if e.code == ErrorCode::TimedOut => Err(e.with_remediation(format!(
+            "The check `{check}` didn't answer within {} seconds. Check that this computer can reach {host}, then try again.",
+            SSH_AGENT_CHECK_WAIT.as_secs()
+        ))),
+        // A missing ssh on this computer keeps the platform's "isn't installed" remediation: the
+        // remote host isn't the problem.
+        Err(e) if e.code == ErrorCode::EngineMissing => Err(e),
+        Err(e) => {
+            Err(e.with_remediation(format!("The check `{check}` failed. Check that this computer can reach {host} and that {program} is installed there.")))
+        }
+    }
+}
 
 /// Kinds of backend. See `plan/05-ai-backends.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,7 +174,7 @@ impl BackendKind {
             BackendKind::Gemini => openai::GEMINI_MODELS,
             BackendKind::OpenaiCompatible => &[],
             BackendKind::AgentCli => {
-                &["claude-code", "codex", "copilot", "grok", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "dsh", "devin"]
+                &["claude-code", "codex", "copilot", "grok", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "dsh", "devin", "kimi-code"]
             }
         }
     }
@@ -197,6 +281,14 @@ fn until_cancelled<T: Send + 'static>(cancel: &CancelToken, ask: impl FnOnce() -
     }
 }
 
+/// A server on this computer or its network (Ollama, LM Studio, one reached over ssh): it costs
+/// nothing and gets the small context budget, and Auto trims its builder's tools by its window. A
+/// remote OpenAI-compatible service has a large context and a bill, as any other cloud API (#374).
+pub fn runs_here(c: &BackendConfig) -> bool {
+    let over_ssh = c.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty());
+    c.kind == BackendKind::OpenaiCompatible && (over_ssh || c.base_url.as_deref().filter(|b| !b.trim().is_empty()).is_none_or(detect::on_this_network))
+}
+
 fn opencode_go_models_base(base: &str) -> String {
     let base = base.trim_end_matches('/');
     match base.strip_suffix("/openai/v1") {
@@ -205,15 +297,38 @@ fn opencode_go_models_base(base: &str) -> String {
     }
 }
 
-/// The effort an AI thinks at, when it can be chosen (Settings → AI): the Claude API and Claude
-/// Code, which take every level in [`Effort::ALL`]. `None` for the others, which don't use it.
+/// The reasoning levels OpenAI's API takes, which OpenAI-compatible services follow.
+pub const OPENAI_EFFORTS: [Effort; 6] = [Effort::None, Effort::Minimal, Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh];
+
+/// The levels every Gemini model takes through its OpenAI-compatible API: `xhigh` is for one
+/// model only, and `none` can't turn reasoning off on 2.5 Pro, 3 or 4 (Google's OpenAI
+/// compatibility page). shortcut: not per model, so a model's extra level isn't offered;
+/// add a per-model table if someone needs `none` or `xhigh` on Gemini.
+pub const GEMINI_EFFORTS: [Effort; 4] = [Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
+
+/// The effort levels an AI can be set to (Settings → AI): every Claude level for the Claude API
+/// and Claude Code, OpenAI's for the OpenAI-style APIs (#1813), none for the others.
+pub fn effort_levels(config: &BackendConfig) -> &'static [Effort] {
+    match config.kind {
+        BackendKind::Anthropic => &Effort::ALL,
+        // By adapter, not id: Claude Code is also saved as `claude`.
+        BackendKind::AgentCli if cli_agents::adapter_for(&config.model).ids().contains(&"claude-code") => &Effort::ALL,
+        BackendKind::Gemini => &GEMINI_EFFORTS,
+        BackendKind::Openai | BackendKind::Openrouter | BackendKind::OpenaiCompatible => &OPENAI_EFFORTS,
+        BackendKind::AgentCli => &[],
+    }
+}
+
+/// The effort an AI thinks at: for Claude, the chosen level or high; for an OpenAI-style API,
+/// the chosen level, since not every model there takes one, so nothing is sent until it's
+/// chosen. `None` when no level is sent.
 pub fn effort_in_use(config: &BackendConfig, options: Option<&BackendOptions>) -> Option<Effort> {
-    let claude = match config.kind {
-        BackendKind::Anthropic => true,
-        BackendKind::AgentCli => config.model == "claude-code",
-        _ => false,
-    };
-    claude.then(|| prompt::choose_effort(options.and_then(|o| o.effort)))
+    let chosen = options.and_then(|o| o.effort);
+    match effort_levels(config) {
+        [] => None,
+        levels if levels == Effort::ALL => Some(prompt::choose_effort(chosen)),
+        levels => chosen.filter(|e| levels.contains(e)),
+    }
 }
 
 /// How hard an AI behind an OpenAI-style API thinks, when it can be chosen (Settings → AI, `ai
@@ -330,6 +445,9 @@ pub enum AgentEvent {
         /// Every prompt token, cached ones included, as agent apps report them.
         input_tokens: u64,
         output_tokens: u64,
+        /// The backend didn't report token counts attributable to this turn.
+        #[serde(default)]
+        tokens_unknown: bool,
         cost_usd: Option<f64>,
         /// `cost_usd` is the agent's own guess at API prices, not what a key was charged: a
         /// subscription may cover the whole of it.
@@ -380,6 +498,11 @@ pub trait Conversation: Send {
     /// Drain new events (non-blocking).
     fn poll(&mut self) -> Vec<AgentEvent>;
     fn answer_consent(&mut self, call_id: &str, allow: bool);
+    /// Refuse a tool without asking anyone: the model is told `why`, not that the person said no.
+    fn refuse_consent(&mut self, call_id: &str, why: &str) {
+        let _ = why;
+        self.answer_consent(call_id, false);
+    }
     fn stop(&mut self);
     fn is_busy(&self) -> bool;
 }
@@ -425,6 +548,10 @@ impl ChatModel for Tunneled {
 
     fn model(&self) -> String {
         self.inner.model()
+    }
+
+    fn context_window(&self) -> Option<window::Window> {
+        self.inner.context_window()
     }
 }
 
@@ -498,16 +625,33 @@ pub struct AiHub {
     pub engine: Arc<Engine>,
     settings_path: Option<PathBuf>,
     keys: KeyStore,
+    /// Serializes a backend's key and configuration changes, so a save can't land after a remove
+    /// has deleted the key and the backend. Held across a keychain call or a settings save, so a
+    /// waiter is a job, not a stuck lock.
+    backend_edits: Mutex<()>,
 }
 
 impl AiHub {
     pub fn new(engine: Arc<Engine>) -> Self {
-        AiHub { engine, settings_path: None, keys: KeyStore::system() }
+        AiHub { engine, settings_path: None, keys: KeyStore::system(), backend_edits: Mutex::new(()) }
     }
 
     /// A hub with explicit settings file and key store (tests, portable installs).
     pub fn with_stores(engine: Arc<Engine>, settings_path: PathBuf, keys: KeyStore) -> Self {
-        AiHub { engine, settings_path: Some(settings_path), keys }
+        AiHub { engine, settings_path: Some(settings_path), keys, backend_edits: Mutex::new(()) }
+    }
+
+    /// This hub with an engine of its own for one run (see [`Engine::for_a_run`]). While the
+    /// session is busy it starts from the saved settings. It stays in `deep` (Deep mode or Clean
+    /// room) whatever the app changes to meanwhile.
+    pub(crate) fn for_a_run(&self, deep: bool) -> Self {
+        let busy = || {
+            let config_dir = self.settings_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+            craft_anything_engine::Session::for_a_run_from(Settings::load_from(&self.settings_path()), config_dir, Some(deep))
+        };
+        let engine = self.engine.for_a_run(busy);
+        engine.session().deep_for_run = Some(deep);
+        AiHub { engine, settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -516,7 +660,13 @@ impl AiHub {
 
     /// Another handle on the same engine, settings file and keys (for work that outlives a call).
     pub(crate) fn share(&self) -> AiHub {
-        AiHub { engine: self.engine.clone(), settings_path: self.settings_path.clone(), keys: self.keys.clone() }
+        AiHub { engine: self.engine.clone(), settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
+    }
+
+    /// Where a failed model turn writes its log: `logs/` beside the settings file, as an agent
+    /// CLI's failures do (see [`failure_log`]).
+    fn failure_logs(&self) -> Option<PathBuf> {
+        self.settings_path().parent().map(failure_log::dir_in)
     }
 
     /// The current AI configuration. Never blocks on a running tool: if the session is busy the
@@ -599,13 +749,20 @@ impl AiHub {
 
     /// Add (or replace) a backend, storing its key in the keychain when given.
     pub fn add_backend(&self, cfg: BackendConfig, key: Option<String>) -> Result<(), ToolError> {
-        self.add_backend_with(BackendEntry { config: cfg, options: BackendOptions::default() }, key)
+        self.add_backend_until(cfg, key, &CancelToken::default())
+    }
+
+    /// [`AiHub::add_backend`], given up as soon as `cancel` is set, including while an SSH host
+    /// is being checked for the agent.
+    pub fn add_backend_until(&self, cfg: BackendConfig, key: Option<String>, cancel: &CancelToken) -> Result<(), ToolError> {
+        self.add_backend_with_until(BackendEntry { config: cfg, options: BackendOptions::default() }, key, cancel)
     }
 
     /// Add an OpenAI-compatible server by its address: Ollama or LM Studio on another computer, or
     /// a hosted service with its key. It's added only when it answers with its models; without a
-    /// model, a chat model it says is loaded (`/api/ps`) is used, else the first one it lists that
-    /// can chat. Returns the model. Anthropic's own
+    /// model, a chat model it says is loaded (`/api/ps`) is used, else the only one it lists that
+    /// can chat; when it lists several, the person chooses ([`models_to_choose`] reads them from
+    /// the error). Returns the model. Anthropic's own
     /// address is added as an Anthropic backend, as its API isn't OpenAI's.
     pub fn add_server(&self, name: &str, address: &str, model: Option<&str>, key: Option<String>) -> Result<String, ToolError> {
         self.add_server_within(name, address, model, key, SERVER_ANSWER_WAIT, &CancelToken::default())
@@ -649,7 +806,7 @@ impl AiHub {
             }
         });
         let models = listed.map_err(|e| {
-            if e.code == ErrorCode::Cancelled {
+            if e.code == ErrorCode::Cancelled || http::interrupted(&e) {
                 return e;
             }
             // A server that took the request has the right address: it may still be starting, or
@@ -675,9 +832,25 @@ impl AiHub {
             }
             detect::chat_model(&openai::OpenAi::compatible(name, address, key.clone(), "").loaded_models(Duration::from_secs(5)))
         };
+        // Several chat models and none known to be loaded: which one is in use can't be told, and
+        // the first may be one the server would download (#1434). The person picks; the list
+        // goes in `details.choose_model` for the form to offer.
+        let several = || {
+            let chats = detect::chat_models(&models);
+            if kind == BackendKind::Anthropic || chats.len() < 2 {
+                return Ok(None);
+            }
+            let some = chats.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = if chats.len() > 5 { ", …" } else { "" };
+            Err(ToolError::new(ErrorCode::BadInput, format!("{address} lists {} chat models and doesn't say which one is loaded.", chats.len()))
+                .with_remediation(format!(
+                    "Choose the model to use ({some}{more}), then add it again: asking for one the server hasn't got may start a download."
+                ))
+                .with_details(serde_json::json!({ "choose_model": chats })))
+        };
         let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
-            None => loaded().or_else(|| detect::chat_model(&models)).ok_or_else(|| {
+            None => loaded().map_or_else(several, |m| Ok(Some(m)))?.or_else(|| detect::chat_model(&models)).ok_or_else(|| {
                 let reason = if models.is_empty() { "has no models yet" } else { "doesn't list a model that can chat" };
                 ToolError::new(ErrorCode::NotFound, format!("{address} {reason}."))
                     .with_remediation("Load a chat model on the server first, or enter the name of a chat model you know is available.")
@@ -690,10 +863,61 @@ impl AiHub {
 
     /// Like [`AiHub::add_backend`], with options.
     pub fn add_backend_with(&self, entry: BackendEntry, key: Option<String>) -> Result<(), ToolError> {
+        self.add_backend_with_until(entry, key, &CancelToken::default())
+    }
+
+    /// [`AiHub::add_backend_with`], given up as soon as `cancel` is set, including while an SSH
+    /// host is being checked for the agent.
+    pub fn add_backend_with_until(&self, entry: BackendEntry, key: Option<String>, cancel: &CancelToken) -> Result<(), ToolError> {
+        self.add_backend_with_check(entry, key, cancel, verify_remote_agent)
+    }
+
+    /// [`AiHub::add_backend_with_until`], with the remote-agent check passed in so tests can
+    /// stand in for ssh.
+    fn add_backend_with_check(
+        &self,
+        mut entry: BackendEntry,
+        key: Option<String>,
+        cancel: &CancelToken,
+        mut check: impl FnMut(&str, &str, &CancelToken) -> Result<(), ToolError>,
+    ) -> Result<(), ToolError> {
+        cancel.check()?;
         if entry.config.name.trim().is_empty() {
             return Err(ToolError::invalid("A backend needs a name."));
         }
+        // The host is saved as it is checked: surrounding spaces would make two names for one
+        // host, and a blank one means this computer.
+        if let Some(host) = entry.config.ssh_host.as_deref() {
+            let host = host.trim();
+            entry.config.ssh_host = (!host.is_empty()).then(|| host.to_string());
+        }
+        // A host from ~/.ssh/config is a suggestion, not proof that it has the agent (#62): an
+        // agent added for one is checked there first, and nothing is saved when it's absent.
+        // `options.command` (a remote path or wrapper) is the program checked when one is given.
+        if entry.config.kind == BackendKind::AgentCli
+            && let Some(host) = entry.config.ssh_host.as_deref()
+        {
+            // ssh reads the host before `--`, so a leading `-` would be one of its options.
+            if host.starts_with('-') {
+                return Err(ToolError::invalid("An SSH host can't begin with a '-'.")
+                    .with_remediation("Enter the computer's name or address as it is in ~/.ssh/config."));
+            }
+            let program = crate::cli_agents::program_of(&entry.config, &entry.options)?;
+            // A git server alias is never a computer that can run the agent, even when it is
+            // typed rather than picked from the detected list.
+            if crate::ssh::is_git_server(host)
+                && let Some(failure) = crate::ssh::diagnose(host, &program, true, None, "")
+            {
+                return Err(ssh_failure(failure));
+            }
+            check(host, &program, cancel)?;
+        }
+        // A Connect job cancelled during the check leaves nothing behind. After this, the save is
+        // completed even if the job is cancelled meanwhile: a key and its configuration go
+        // together, never one without the other.
+        cancel.check()?;
         let mut cfg = self.config_to_change()?;
+        cancel.check()?;
         if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
             self.keys.set(&entry.config.name, k.trim())?;
         }
@@ -776,6 +1000,21 @@ impl AiHub {
         self.config().backends.into_iter().map(|b| (b.config.name, b.options)).collect()
     }
 
+    /// For each agent app on this computer whose saved program can't be used (an update moved it,
+    /// #721), the program that runs in its place. It looks at the disk and PATH: call it on a worker.
+    pub fn replaced_programs(&self) -> std::collections::BTreeMap<String, String> {
+        self.config()
+            .backends
+            .into_iter()
+            .filter(|b| b.config.kind == BackendKind::AgentCli && b.config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()))
+            .filter_map(|b| {
+                let program = cli_agents::program_of(&b.config, &b.options).ok()?;
+                cli_agents::replaced_program(&b.options, &program)?;
+                Some((b.config.name, program))
+            })
+            .collect()
+    }
+
     /// The model a backend uses: an API's model, or the one its agent is asked for. Returns
     /// false when there was no such backend.
     pub fn set_model(&self, name: &str, model: &str) -> Result<bool, ToolError> {
@@ -790,12 +1029,16 @@ impl AiHub {
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
         match b.config.kind {
             BackendKind::AgentCli => {
-                if model_options::supported(&b.config) && b.options.cli_model.as_deref() != Some(model) {
+                // Ask the adapter, not the id: Claude Code is also saved as `claude`, and both, like
+                // Codex, must mean "no model passed" when the choice is the default.
+                let own_default = cli_agents::adapter_for(&b.config.model).offers_own_default();
+                let clear = own_default && model == crate::anthropic::CLAUDE_CODE_DEFAULT;
+                if model_options::supported(&b.config) && (clear || b.options.cli_model.as_deref() != Some(model)) {
                     b.options.cli_context = None;
                     b.options.cli_reasoning_effort = None;
                     b.options.effort = None;
                 }
-                b.options.cli_model = Some(model.to_string());
+                b.options.cli_model = if clear { None } else { Some(model.to_string()) };
             }
             _ => b.config.model = model.to_string(),
         }
@@ -803,24 +1046,18 @@ impl AiHub {
         Ok(true)
     }
 
-    /// How hard a backend thinks (`None`: the usual level again). Only the Claude API and Claude
-    /// Code take one ([`effort_in_use`]). Returns false when there was no such backend.
+    /// How hard a backend thinks (`None`: the usual level again). Only the levels in
+    /// [`effort_levels`] are taken. Returns false when there was no such backend.
     pub fn set_effort(&self, name: &str, effort: Option<Effort>) -> Result<bool, ToolError> {
         let mut cfg = self.config_to_change()?;
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
-        if let Some(level) = effort {
-            let claude = effort_in_use(&b.config, Some(&b.options)).is_some();
-            let api = api_effort(&b.config, Some(&b.options)).is_some();
-            if !claude && !api {
-                return Err(ToolError::invalid(format!("{name} doesn't take an effort level."))
-                    .with_remediation("Effort is for the Claude API, Claude Code and AIs behind an OpenAI-style API."));
-            }
-            let levels: &[Effort] = if claude { &Effort::ALL } else { &openai::REASONING_EFFORTS };
-            if !levels.contains(&level) {
-                let names = levels.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ");
-                return Err(ToolError::invalid(format!("{name} doesn't take the effort level {}.", level.as_str()))
-                    .with_remediation(format!("Use {names}, or default.")));
-            }
+        let levels = effort_levels(&b.config);
+        if let Some(e) = effort.filter(|e| !levels.contains(e)) {
+            let fix = match levels {
+                [] => "Effort is for the Claude API, Claude Code and OpenAI-style APIs.".to_string(),
+                levels => format!("Use one of: {}.", levels.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")),
+            };
+            return Err(ToolError::invalid(format!("{name} doesn't take the effort level {}.", e.as_str())).with_remediation(fix));
         }
         b.options.effort = effort;
         self.save_config(&cfg)?;
@@ -840,6 +1077,63 @@ impl AiHub {
         change.apply(&mut b.options);
         self.save_config(&cfg)?;
         Ok(true)
+    }
+
+    /// The request rate for a configured API backend. No rate means requests are not paced.
+    pub fn requests_per_minute(&self, name: &str) -> Result<Option<u32>, ToolError> {
+        Self::api_request_rate(&self.entry(name)?)
+    }
+
+    /// Change the rate for future conversations. Zero removes the pacing setting.
+    pub fn set_requests_per_minute(&self, name: &str, rate: u32) -> Result<Option<u32>, ToolError> {
+        let mut config = self.config_to_change()?;
+        let entry = config.backends.iter_mut().find(|entry| entry.config.name == name).ok_or_else(|| {
+            ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`, or add one in Settings → AI.")
+        })?;
+        Self::api_request_rate(entry)?;
+        let requested = Some(rate).filter(|rate| *rate != 0);
+        if entry.options.requests_per_minute != requested {
+            entry.options.requests_per_minute = requested;
+            self.save_config(&config)?;
+        }
+        Ok(requested)
+    }
+
+    /// The tools a builder on this API backend is offered, and whether Auto here depends on the
+    /// model's window (a local model) rather than offering every tool (a paid service).
+    pub fn tool_list(&self, name: &str) -> Result<(ToolList, bool), ToolError> {
+        let entry = self.entry(name)?;
+        Self::api_only(&entry, "tool list")?;
+        Ok((entry.options.tools.unwrap_or_default(), runs_here(&entry.config)))
+    }
+
+    /// Change the tools future builders on this backend are offered. Auto is saved as no setting.
+    pub fn set_tool_list(&self, name: &str, list: ToolList) -> Result<ToolList, ToolError> {
+        let mut config = self.config_to_change()?;
+        let entry = config.backends.iter_mut().find(|entry| entry.config.name == name).ok_or_else(|| {
+            ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`, or add one in Settings → AI.")
+        })?;
+        Self::api_only(entry, "tool list")?;
+        let requested = Some(list).filter(|l| *l != ToolList::Auto);
+        if entry.options.tools != requested {
+            entry.options.tools = requested;
+            self.save_config(&config)?;
+        }
+        Ok(list)
+    }
+
+    fn api_only(entry: &BackendEntry, what: &str) -> Result<(), ToolError> {
+        if entry.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid(format!("Agent apps choose their own tools. Set a {what} on an API backend.")));
+        }
+        Ok(())
+    }
+
+    fn api_request_rate(entry: &BackendEntry) -> Result<Option<u32>, ToolError> {
+        if entry.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("Agent apps send their own requests. Set a request rate on an API backend."));
+        }
+        Ok(entry.options.requests_per_minute.filter(|rate| *rate != 0))
     }
 
     /// The models a backend can be set to: the API's or registered agent's list.
@@ -909,6 +1203,8 @@ impl AiHub {
 
     /// Remove a backend and its stored key. Returns false when there was no such backend.
     pub fn remove_backend(&self, name: &str) -> Result<bool, ToolError> {
+        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edit.label("Backend key or removal");
         if self.config_to_change()?.get(name).is_none() {
             return Ok(false);
         }
@@ -941,7 +1237,7 @@ impl AiHub {
     /// See [`keys::refresh_loaded`]: for callers that don't hold the session. It can wait for a
     /// running tool, so never call it from the UI thread or a tool.
     pub fn refresh_loaded_asset_keys(&self) {
-        keys::refresh_loaded(&mut self.engine.session(), &self.keys);
+        keys::refresh_loaded(&mut self.engine.session(), &self.engine, &self.keys);
     }
 
     /// A key is stored under `slot` (`image:<id>` for one of the person's image APIs).
@@ -969,6 +1265,59 @@ impl AiHub {
         })
     }
 
+    /// Which backends have a key saved in the app, rather than only in the environment. The
+    /// keychain can be slow, so the app reads this on a worker.
+    pub fn stored_backend_keys(&self) -> std::collections::BTreeMap<String, bool> {
+        self.config()
+            .backends
+            .iter()
+            .filter(|b| b.config.kind != BackendKind::AgentCli)
+            .map(|b| (b.config.name.clone(), self.keys.get(&b.config.name).is_some()))
+            .collect()
+    }
+
+    /// Whether an API backend has a key saved in the app (not the environment); never the key.
+    pub fn saved_backend_key(&self, name: &str) -> Result<bool, ToolError> {
+        if self.entry(name)?.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to report here."));
+        }
+        Ok(self.keys.get(name).is_some())
+    }
+
+    /// Replace the key saved for an API backend (#1358). The backend and its options stay as they
+    /// are; an older key in the system keychain must not keep winning, so the new one is read back.
+    pub fn set_backend_key(&self, name: &str, key: &str) -> Result<(), ToolError> {
+        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edit.label("Backend key or removal");
+        if self.entry(name)?.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no key to save for it here."));
+        }
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ToolError::invalid("The key is empty."));
+        }
+        self.keys.set(name, key)?;
+        // A keychain that refused the write can leave the fallback file holding the new key while
+        // the keychain still wins with the old one. Reading back makes that a loud failure; trying
+        // again after unlocking the keychain is safe.
+        if self.keys.get(name).as_deref() != Some(key) {
+            return Err(ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
+                .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."));
+        }
+        Ok(())
+    }
+
+    /// Forget the key saved for an API backend, so the one in the environment is used again. The
+    /// backend itself stays.
+    pub fn remove_backend_key(&self, name: &str) -> Result<(), ToolError> {
+        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edit.label("Backend key or removal");
+        if self.entry(name)?.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to forget here."));
+        }
+        self.keys.delete(name)
+    }
+
     /// This installation's OpenCode Go session id. A backend added before one was made, or found
     /// from an environment key, has none saved: it gets one for the life of this process, as
     /// OpenCode Go refuses a request without the header (#1225). Reading never writes:
@@ -980,9 +1329,25 @@ impl AiHub {
     }
 
     fn entry(&self, name: &str) -> Result<BackendEntry, ToolError> {
-        self.config().get(name).cloned().ok_or_else(|| {
-            ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`, or add one in Settings → AI.")
-        })
+        let cfg = self.config();
+        cfg.get(name).cloned().ok_or_else(|| Self::no_backend(name))
+    }
+
+    fn no_backend(name: &str) -> ToolError {
+        ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`, or add one in Settings → AI.")
+    }
+
+    /// A backend that is named for a conversation must be on: `ai off` says nothing uses it, and
+    /// Settings treats an off AI as unusable. Listing models and testing a saved backend still
+    /// reach it through `entry`, so it can be configured before it is turned on. `cfg` is the
+    /// same snapshot the conversation is started from.
+    fn entry_on(cfg: &AiConfig, name: &str) -> Result<BackendEntry, ToolError> {
+        let e = cfg.get(name).cloned().ok_or_else(|| Self::no_backend(name))?;
+        if !e.config.enabled {
+            return Err(ToolError::new(ErrorCode::BadSettings, format!("{} is turned off.", e.config.name))
+                .with_remediation("Turn it on in Settings → AI, or run `craft-anything-cli ai on` with its name, then try again."));
+        }
+        Ok(e)
     }
 
     fn key_for(&self, e: &BackendEntry) -> Result<String, ToolError> {
@@ -1022,10 +1387,7 @@ impl AiHub {
             _ => None,
         };
         let base = tunneled_base.as_deref().or(base);
-        // A server on this computer or its network (Ollama, LM Studio, one reached over ssh) costs
-        // nothing and gets the small context budget; a remote OpenAI-compatible service has a
-        // large context and a bill, as any other cloud API (#374).
-        let local = c.kind == BackendKind::OpenaiCompatible && base.is_none_or(detect::on_this_network);
+        let local = runs_here(c);
         let limit = stream_limit(&e.options);
         let reasoning = api_effort(c, Some(&e.options)).flatten();
         let with_limit = |mut o: openai::OpenAi| {
@@ -1049,6 +1411,8 @@ impl AiHub {
                 let mut o = compatible_client(&c.name, base, key, &c.model, &self.session_id());
                 o.react = e.options.react_fallback.unwrap_or(false);
                 o.thinking_switch = true;
+                o.asks_window = true;
+                o.on_this_network = local;
                 with_limit(o)
             }
             BackendKind::AgentCli => return Err(ToolError::invalid(format!("{} is an agent app, not an API backend.", c.name))),
@@ -1070,6 +1434,7 @@ impl AiHub {
             context_tokens: e.options.context_tokens.unwrap_or(0),
             compact: compact::Compaction::from_options(&e.options),
             stall: e.options.stall_secs.filter(|&s| s > 0).map(Duration::from_secs),
+            tools: e.options.tools.unwrap_or_default(),
         })
     }
 
@@ -1077,16 +1442,18 @@ impl AiHub {
     pub fn start(&self, backend: Option<&str>, beginner: bool) -> Result<Box<dyn Conversation>, ToolError> {
         let cfg = self.config();
         let first = match backend {
-            Some(n) => self.entry(n)?,
+            Some(n) => Self::entry_on(&cfg, n)?,
             None => cfg
                 .backend_for(Role::Lead)
                 .cloned()
                 .ok_or_else(|| ToolError::unavailable("No AI is set up yet.").with_remediation("Add one in Settings → AI."))?,
         };
-        if !first.config.enabled {
-            return Err(ToolError::new(ErrorCode::BadSettings, format!("{} is turned off.", first.config.name))
-                .with_remediation("Turn it on in Settings → AI, or choose another backend for this conversation."));
-        }
+        self.start_selected(first, &cfg, beginner)
+    }
+
+    /// Start on an entry already chosen (and, when named, checked to be on), using the same
+    /// configuration snapshot for its fallback chain.
+    fn start_selected(&self, first: BackendEntry, cfg: &AiConfig, beginner: bool) -> Result<Box<dyn Conversation>, ToolError> {
         if first.config.kind == BackendKind::AgentCli {
             return Ok(Box::new(cli_agents::SharedConversation::new(self.engine.clone(), self.keys.clone(), first, beginner)?));
         }
@@ -1100,7 +1467,8 @@ impl AiHub {
             }
         }
         let host = Arc::new(EngineHost(self.engine.clone()));
-        let conv = ApiConversation::start(host, chain, LoopConfig { beginner, prices: cfg.prices.clone(), ..LoopConfig::default() })?;
+        let conv =
+            ApiConversation::start(host, chain, LoopConfig { beginner, prices: cfg.prices.clone(), logs: self.failure_logs(), ..LoopConfig::default() })?;
         Ok(Box::new(conv))
     }
 
@@ -1134,6 +1502,8 @@ impl AiHub {
             picked_tools: picked.clone(),
             notes,
             plan_nudge: Some(agent::PLAN_NUDGE_AFTER),
+            commit_to: project.as_deref().and_then(agent::builder_repo),
+            code_dir: project.as_deref().and_then(agent::builder_code_dir),
             pictures: project.filter(|_| entry.sees_pictures()),
             required_tools: Some(tool_pick::RequiredTools::default()),
             ..LoopConfig::default()
@@ -1158,7 +1528,8 @@ impl AiHub {
         let mut slot = self.build_model(entry)?;
         slot.max_turns = slot.max_turns.max(agent::BUILDER_MAX_TURNS);
         let host = Arc::new(EngineHost(self.engine.clone()));
-        ApiConversation::start_with(host, vec![slot], LoopConfig { prices: self.config().prices.clone(), ..cfg }, toolsets.iter().copied().collect())
+        let cfg = LoopConfig { prices: self.config().prices.clone(), logs: self.failure_logs(), ..cfg };
+        ApiConversation::start_with(host, vec![slot], cfg, toolsets.iter().copied().collect())
     }
 
     /// Start a conversation with whichever backend fills `role` in the crew.
@@ -1177,7 +1548,12 @@ impl AiHub {
         if a == b {
             return Err(ToolError::invalid("Pick two different backends to compare."));
         }
-        Ok(vec![(a.to_string(), self.start(Some(a), beginner)?), (b.to_string(), self.start(Some(b), beginner)?)])
+        // Check both before the first conversation starts, and start from those checked entries,
+        // so an off or unknown second name cannot leave a comparison half-started.
+        let cfg = self.config();
+        let a_entry = Self::entry_on(&cfg, a)?;
+        let b_entry = Self::entry_on(&cfg, b)?;
+        Ok(vec![(a.to_string(), self.start_selected(a_entry, &cfg, beginner)?), (b.to_string(), self.start_selected(b_entry, &cfg, beginner)?)])
     }
 
     /// Live model list for a backend. Blocking (bounded); run it off the UI thread.
@@ -1248,7 +1624,9 @@ impl AiHub {
             .name("ai-test".into())
             .spawn(move || {
                 let msgs = req_parts();
-                let r = slot.model.turn(&req_owned(&msgs), &mut |_| {}, &stop).map(|r| (r, slot.model.model()));
+                // The level the AI is set to, so the test sends what its conversations will.
+                let req = TurnRequest { effort: prompt::choose_effort(slot.effort), ..req_owned(&msgs) };
+                let r = slot.model.turn(&req, &mut |_| {}, &stop).map(|r| (r, slot.model.model()));
                 let _ = tx.send(r);
             })
             .map_err(|e| ToolError::internal(e.to_string()))?;

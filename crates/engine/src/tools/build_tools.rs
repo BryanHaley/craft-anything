@@ -20,12 +20,20 @@ use std::time::Duration;
 
 /// Largest file one read returns (the rest is paged with offset/limit).
 const MAX_READ: usize = 256 * 1024;
+/// Largest project file a read holds in memory at once (16 MiB); larger files are refused.
+const MAX_READ_FILE: u64 = 16 * 1024 * 1024;
 /// Largest file a write may create.
 const MAX_WRITE: usize = 8 * 1024 * 1024;
 /// Most entries one listing returns.
 const MAX_ENTRIES: usize = 2_000;
 /// Output kept from a command (its tail, where errors are).
 const OUTPUT_TAIL: usize = 24 * 1024;
+/// Folders of build output and dependencies that listings and searches don't go into.
+const SKIP: [&str; 9] = ["node_modules", "target", "vendor", "dist", "build", ".git", "Library", "Temp", "Intermediate"];
+/// Most folder entries one search reads (skipped and failed ones too).
+const MAX_SEARCHED: usize = 20_000;
+/// Longest piece of a matching line a search returns.
+const MATCH_LINE: usize = 300;
 
 pub fn specs() -> Vec<ToolSpec> {
     let spec = |id, title, summary, beginner, effects, schema, run| ToolSpec {
@@ -57,6 +65,15 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
             schema_of::<ReadParams>,
             build_file_read,
+        ),
+        spec(
+            "build_files_search",
+            "Search project files",
+            "Find text in the project's files (app/ by default, or a folder or file you name): each match's path, its line as build_file_read's offset, and the line itself. Exact, case-sensitive text; build output and dependencies are skipped.",
+            "Finds text in the files being built.",
+            Effects::READ_ONLY,
+            schema_of::<SearchParams>,
+            build_files_search,
         ),
         spec(
             "build_file_write",
@@ -231,6 +248,36 @@ fn tool_named(program: &str) -> Option<&'static str> {
     crate::tools::all().into_iter().map(|s| s.id).find(|id| *id == name)
 }
 
+/// A note for a failed run whose relative paths name files that aren't in the folder it ran in
+/// but are in the project folder: the System 6 builder ran `python -I scratch/x.py bin/probe/…`
+/// from rebuild/ (and was told it ran in app/), and Python couldn't find the script. Paths are
+/// also read inside an argument: its `python -I -c "…sys.path.insert(0,'tools/macfiles')…"` named
+/// them in quotes inside the script.
+fn paths_from_elsewhere(cwd: &std::path::Path, root: &std::path::Path, ran_in: &str, program: &str, args: &[String]) -> Option<String> {
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-');
+    let mut misplaced: Vec<&str> = Vec::new();
+    for arg in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        // The whole argument, then each path-like piece of it (split at quotes, commas, brackets…).
+        for piece in std::iter::once(arg).chain(arg.split(|c: char| !path_char(c))) {
+            let piece = piece.trim();
+            let looks = piece.contains(['/', '\\']) && !std::path::Path::new(piece).is_absolute() && !piece.starts_with('-');
+            if looks && !misplaced.contains(&piece) && !cwd.join(piece).exists() && root.join(piece).exists() {
+                misplaced.push(piece);
+            }
+        }
+    }
+    misplaced.truncate(5);
+    let first = misplaced.first()?;
+    let up = if ran_in == "the project folder" { String::new() } else { "../".repeat(ran_in.trim_end_matches('/').split('/').count()) };
+    Some(format!(
+        "It ran in {ran_in}, but {} {} in the project folder, not there: give {} from {ran_in} (like {up}{}), or use build_command_run with `cd` to the project folder first.",
+        misplaced.join(", "),
+        if misplaced.len() == 1 { "is" } else { "are" },
+        if misplaced.len() == 1 { "its path" } else { "their paths" },
+        first.replace('\\', "/"),
+    ))
+}
+
 fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ProgramParams = parse_params(params)?;
     if let Some(id) = tool_named(&p.program) {
@@ -239,10 +286,10 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let ws = workspace(ctx)?;
     let program = program_path(ctx, &ws, &p.program)?;
-    let cwd = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
-        ("app" | "rebuild", _) => ws.app_dir(),
-        ("scratch", _) => ws.scratch_dir(),
-        ("bin", Some(bin)) => bin,
+    let (cwd, ran_in) = match (p.cwd.as_deref().unwrap_or("app"), ws.bin_dir()) {
+        ("app" | "rebuild", _) => (ws.app_dir(), ws.app_place()),
+        ("scratch", _) => (ws.scratch_dir(), "scratch/"),
+        ("bin", Some(bin)) => (bin, "bin/"),
         (other, None) => return Err(ToolError::invalid(format!("cwd is \"app\" or \"scratch\", not {other:?}"))),
         (other, Some(_)) => return Err(ToolError::invalid(format!("cwd is \"rebuild\", \"bin\" or \"scratch\", not {other:?}"))),
     };
@@ -327,7 +374,7 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let text = as_text(&stdout);
     let mut v = json!({
         "program": shown,
-        "ran_in": if p.cwd.as_deref() == Some("scratch") { "scratch/" } else { "app/" },
+        "ran_in": ran_in,
         "exit_code": out.code,
         "succeeded": out.success,
         "stdout": text.clone().unwrap_or_default(),
@@ -335,6 +382,11 @@ fn build_program_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "stderr": String::from_utf8_lossy(&tail(&out.stderr)),
         "files": files,
     });
+    if !out.success
+        && let Some(note) = paths_from_elsewhere(&cwd, &ws.root, ran_in, &p.program, &p.args)
+    {
+        v["note"] = json!(note);
+    }
     if text.is_none() || p.hex {
         v["stdout_hex"] = json!(hex::encode(stdout.get(..4096).unwrap_or(&stdout)));
     }
@@ -367,6 +419,20 @@ pub struct ReadParams {
     #[serde(default)]
     pub offset: Option<usize>,
     /// How many lines (default: up to 256 KB).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchParams {
+    /// The exact text to find (case-sensitive).
+    pub text: String,
+    /// A folder or file relative to the project (default: the app folder; for a project edited
+    /// in place, the project folder itself).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Most matches to return (default 50, at most 200).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -536,7 +602,7 @@ fn readable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<(PathBuf, bool),
     let outside = match (&base, inner) {
         // Deep mode: original/ names the original's folder, whatever the project holds.
         (Some(_), Some(_)) => ToolError::invalid(format!("{rel} is outside the original's folder.")),
-        _ => match in_project(ws, rel) {
+        _ => match in_project_or_app(ws, rel, false) {
             // An OS project's source/ is the original: Clean room never looks inside it.
             Ok(p) if ctx.session.clean_room() && ws.source_dir().is_some_and(|s| really_inside(&s, &p)) => {
                 return Err(ToolError::new(ErrorCode::FeatureMissing, format!("{rel} is in source/, the original, which Clean room never looks inside."))
@@ -567,7 +633,7 @@ pub(super) fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathB
         return Err(ToolError::invalid(format!("{rel} is in the original's folder, which is read-only."))
             .with_remediation("Write the app's files in app/, and your own scripts and notes in scratch/."));
     }
-    let path = in_project(ws, rel)?;
+    let path = in_project_or_app(ws, rel, true)?;
     // An OS project's source/, supporting/ and tools/ are read (and the tools run), never written.
     if let Some((_, what)) = ws.read_only_dirs().iter().find(|(d, _)| really_inside(d, &path)) {
         return Err(ToolError::invalid(format!("{rel} is in {what}, which is read-only."))
@@ -586,6 +652,34 @@ fn shown_original(base: &Path, p: &Path) -> String {
 
 fn real_path_or(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Resolve `rel` inside `ws`, falling back to `ws.app_dir()` when `rel` is missing at `ws.root`
+/// and doesn't already start with `app/`. Commands via `build_command_run` execute inside `app/`,
+/// so compiler diagnostics report paths relative to `app/` rather than the workspace root.
+fn in_project_or_app(ws: &Workspace, rel: &str, for_write: bool) -> Result<PathBuf, ToolError> {
+    let path = in_project(ws, rel)?;
+    if ws.manifest.app_in_root || path.exists() || rel.starts_with(['/', '\\']) {
+        return Ok(path);
+    }
+    let starts_with_app = inside(&ws.app_dir(), &path) || rel.split(['/', '\\']).find(|c| !c.is_empty() && *c != ".").is_none_or(|first| first == "app");
+    if starts_with_app {
+        return Ok(path);
+    }
+    let Some(app_path) = resolve(&ws.app_dir(), rel).filter(|p| really_inside(&ws.app_dir(), p) && really_inside(&ws.root, p)) else {
+        return Ok(path);
+    };
+    if app_path.exists() {
+        return Ok(app_path);
+    }
+    if for_write {
+        let app_parent_exists = app_path.parent().is_some_and(|parent| parent != ws.app_dir() && parent.is_dir());
+        let root_parent_exists = path.parent().is_some_and(|parent| parent != ws.root && parent.is_dir());
+        if app_parent_exists && !root_parent_exists {
+            return Ok(app_path);
+        }
+    }
+    Ok(path)
 }
 
 pub(super) fn shown(ws: &Workspace, p: &Path) -> String {
@@ -612,7 +706,6 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     // builder is told to read capture/ and reference/) shows what is in it.
     let listing_own = in_original || ws.is_own_record(&root);
     let depth = p.depth.unwrap_or(4).min(8);
-    const SKIP: [&str; 9] = ["node_modules", "target", "vendor", "dist", "build", ".git", "Library", "Temp", "Intermediate"];
     let mut entries = Vec::new();
     let mut stack = vec![(root.clone(), 0usize)];
     let mut truncated = false;
@@ -647,11 +740,153 @@ fn build_files_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     Ok(ToolOutput::Value(json!({"root": show(&root), "entries": entries, "truncated": truncated})))
 }
 
+/// Without this a builder searched its project with `native_bytes_find`, which gives byte offsets,
+/// not lines, and reread the same page of a file until it ran out of steps (#2251).
+fn build_files_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: SearchParams = parse_params(params)?;
+    if p.text.is_empty() || p.text.contains('\n') {
+        return Err(ToolError::invalid("Give the text to find, on one line."));
+    }
+    let ws = workspace(ctx)?;
+    let default = if ws.manifest.app_in_root { "." } else { "app" };
+    let root = in_project_or_app(&ws, p.path.as_deref().unwrap_or(default), false)?;
+    // Missing, not outside: "isn't in the project" read as a refusal, and the System 6 builder
+    // took a header the toolchain generates elsewhere for one it wasn't allowed to search.
+    if !root.exists() {
+        return Err(ToolError::new(ErrorCode::NotFound, format!("Nothing is at {} in the project.", shown(&ws, &root)))
+            .with_remediation("List the folder it should be in with build_files_list; a file made by a build may be somewhere else."));
+    }
+    let searching_own = ws.is_own_record(&root);
+    let limit = p.limit.unwrap_or(50).clamp(1, 200);
+    let mut matches = Vec::new();
+    let mut more = false;
+    let mut left = MAX_SEARCHED;
+    // Folders that couldn't be listed in full: the search didn't see what's in them.
+    let mut unreadable = Vec::new();
+    let mut stack = vec![root.clone()];
+    'walk: while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            // Out of budget: a queued folder isn't opened, only said to be unsearched.
+            if left == 0 {
+                more = true;
+                continue;
+            }
+            let Ok(dir) = std::fs::read_dir(&path) else {
+                unreadable.push(shown(&ws, &path));
+                continue;
+            };
+            let (mut items, failed, cut) = take_entries(dir, &mut left);
+            if failed {
+                unreadable.push(shown(&ws, &path));
+            }
+            more |= cut;
+            // Popped from the end, so reversed to search in name order (a cut folder keeps the
+            // entries the system listed first).
+            items.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+            for e in items {
+                let name = e.file_name();
+                // A link is never followed: it may lead out of the project.
+                let skip = e.file_type().map_or(true, |t| t.is_symlink() || (t.is_dir() && SKIP.contains(&name.to_string_lossy().as_ref())));
+                if !skip && (searching_own || !ws.is_own_record(&e.path())) {
+                    stack.push(e.path());
+                }
+            }
+            continue;
+        }
+        // Too big for a builder to read, or binary: not text it can edit.
+        let Ok(bytes) = craft_anything_platform::fs::read_file_capped(&path, MAX_READ_FILE) else { continue };
+        if bytes.iter().take(8000).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (offset, line) in text.lines().enumerate().filter(|(_, l)| l.contains(&p.text)) {
+            if matches.len() == limit {
+                more = true;
+                break 'walk;
+            }
+            let line = line.trim();
+            let at = line.find(&p.text).unwrap_or(0);
+            // A minified file's line can be huge: show the part around the match.
+            let start = line.floor_char_boundary(at.saturating_sub(MATCH_LINE / 2));
+            let shown_line = line.get(start..line.floor_char_boundary(start + MATCH_LINE)).unwrap_or(line);
+            matches.push(json!({"path": shown(&ws, &path), "offset": offset, "text": shown_line}));
+        }
+    }
+    let mut v = json!({"root": shown(&ws, &root), "matches": matches, "more": more});
+    if !unreadable.is_empty() {
+        v["unreadable"] = json!(unreadable);
+    }
+    Ok(ToolOutput::Value(v))
+}
+
+/// Take a folder's entries while `left` allows, each read (a failed one too) counting against it.
+/// Returns them, whether any read failed, and whether entries were left unread.
+fn take_entries<T>(mut entries: impl Iterator<Item = std::io::Result<T>>, left: &mut usize) -> (Vec<T>, bool, bool) {
+    let (mut taken, mut failed) = (Vec::new(), false);
+    loop {
+        if *left == 0 {
+            // One more read says whether there was more.
+            return match entries.next() {
+                Some(e) => (taken, failed || e.is_err(), true),
+                None => (taken, failed, false),
+            };
+        }
+        let Some(e) = entries.next() else { return (taken, failed, false) };
+        *left -= 1;
+        match e {
+            Ok(e) => taken.push(e),
+            Err(_) => failed = true,
+        }
+    }
+}
+
+/// Read a project file a builder can hold in memory, with a plain error for one over the cap.
+fn read_file_for_builder(path: &Path, shown: &str) -> Result<Vec<u8>, ToolError> {
+    capped_for_builder(path, shown, "read", "Read a smaller file, or use a build command to print the part you need.")
+}
+
+/// Read a project file as text for an edit, refusing one over the same cap before it is loaded.
+pub(super) fn read_text_for_edit(path: &Path, shown: &str) -> Result<String, ToolError> {
+    let bytes = capped_for_builder(path, shown, "edit", "Edit a smaller file, or use a build command to change it.")?;
+    String::from_utf8(bytes).map_err(|e| ToolError::io(path.display(), std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+/// Read a whole project file with the builder's memory cap, so no path loads an oversized file.
+fn capped_for_builder(path: &Path, shown: &str, action: &str, remedy: &str) -> Result<Vec<u8>, ToolError> {
+    craft_anything_platform::fs::read_file_capped(path, MAX_READ_FILE).map_err(|e| {
+        if e.code == ErrorCode::OverLimit {
+            ToolError::new(ErrorCode::OverLimit, format!("{shown} is larger than the {} MB a builder can {action} at once.", MAX_READ_FILE / (1024 * 1024)))
+                .with_remediation(remedy)
+        } else {
+            e
+        }
+    })
+}
+
 fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ReadParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let (path, _) = readable(ctx, &ws, &p.path)?;
-    let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    // A file the builder remembers in the wrong folder: the System 6 builder read
+    // rebuild/src/finder/src/placement.rs twice, and "cannot find the file" didn't say it was in
+    // rebuild/src/system/s6-support/src/.
+    if !path.exists()
+        && let Some(name) = path.file_name()
+    {
+        let mut found = same_name_in_project(&ws.root, name);
+        // Clean room never looks inside the original, not even at its file names.
+        if ctx.session.clean_room()
+            && let Some(source) = ws.source_dir()
+        {
+            found.retain(|f| !really_inside(&source, f));
+        }
+        if !found.is_empty() {
+            let at = found.iter().map(|f| shown(&ws, f)).collect::<Vec<_>>().join(", ");
+            return Err(ToolError::new(ErrorCode::NotFound, format!("There's no {}.", p.path))
+                .with_remediation(format!("A file named {} is at {at}.", name.to_string_lossy())));
+        }
+    }
+    let bytes = read_file_for_builder(&path, &p.path)?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return Err(ToolError::invalid(format!("{} is a binary file.", p.path)).with_remediation("Read text files; look at pictures with your own viewer."));
     }
@@ -672,11 +907,38 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         out.push('\n');
         n += 1;
     }
-    let mut v = json!({"path": p.path, "offset": start, "lines": n, "total_lines": lines.len(), "more": start + n < lines.len(), "text": out});
+    let mut v = json!({"path": shown(&ws, &path), "offset": start, "lines": n, "total_lines": lines.len(), "more": start + n < lines.len(), "text": out});
     if cut {
         v["note"] = json!(format!("Line {} is longer than {} KiB, so only its start is shown.", start + 1, MAX_READ / 1024));
     }
     Ok(ToolOutput::Value(v))
+}
+
+/// Up to three files called `name` in the project, outside build output and dependencies, looked
+/// for in at most 20,000 entries so a large project answers at once.
+fn same_name_in_project(root: &Path, name: &std::ffi::OsStr) -> Vec<PathBuf> {
+    const SKIP: &[&str] = &["target", "node_modules", ".git", "dist", "out", "obj"];
+    let (mut found, mut seen, mut stack) = (Vec::new(), 0usize, vec![root.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 20_000 || found.len() >= 3 {
+                return found;
+            }
+            let p = e.path();
+            let file_name = e.file_name();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !SKIP.iter().any(|s| file_name == *s) {
+                    stack.push(p);
+                }
+            } else if file_name == name {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
@@ -821,32 +1083,37 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let path = writable(ctx, &ws, &p.path)?;
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     let before = std::fs::read_to_string(&path).ok();
-    let content = match (&before, p.append) {
-        (Some(old), true) if !old.is_empty() && !old.ends_with('\n') => format!("{old}\n{}", p.content),
-        (Some(old), true) => format!("{old}{}", p.content),
+    let appended = |old: &str| if !old.is_empty() && !old.ends_with('\n') { format!("{old}\n{}", p.content) } else { format!("{old}{}", p.content) };
+    let mut content = match (&before, p.append) {
+        (Some(old), true) => appended(old),
         _ => p.content.clone(),
     };
+    // Replacing a long scratch/FACTS.md with a short text would drop most of its facts. Refusing
+    // kept them, but the System 6 builder then went on without its new ones (four times), so
+    // they're added at the end instead, and the result says so.
+    let mut appended_instead = None;
     if path == ws.scratch_dir().join("FACTS.md")
         && let Some(old) = &before
         && old.len() >= FACTS_GUARD
         && content.len() < old.len() / 2
     {
-        return Err(ToolError::invalid(format!(
-            "This would replace scratch/FACTS.md ({} bytes) with {} bytes, dropping most of the facts in it: that file is what survives compaction.",
-            old.len(),
-            content.len()
-        ))
-        .with_remediation(
-            "Add new facts with append: true, correct one with build_file_edit, or write the whole file again with every fact that still holds.",
-        ));
+        appended_instead = Some(old.len());
+        content = appended(old);
     }
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
+    if let Some(old) = appended_instead {
+        out["appended_instead"] = json!(true);
+        out["note"] = json!(format!(
+            "scratch/FACTS.md holds {old} bytes, and replacing it with {} would have dropped most of its facts, so these were added at its end instead. Add facts with append: true, and correct one with build_file_edit.",
+            p.content.len()
+        ));
+    }
     if let Some(kept) = kept {
         out["kept_earlier"] = json!(kept);
     }
-    if let Some(note) = place_note(&ws, &path) {
+    if let Some(note) = place_note(&ws, &path).filter(|_| appended_instead.is_none()) {
         out["note"] = json!(note);
     }
     if path.parent() == Some(ws.app_dir().as_path()) {
@@ -948,8 +1215,9 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let ws = workspace(ctx)?;
     let path = writable(ctx, &ws, &p.path)?;
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
-    let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
+    let text = read_text_for_edit(&path, &p.path)?;
+    let (old, new_text) = super::build_edits::as_meant(&text, &p.old_text, &p.new_text);
+    let count = if old.is_empty() { 0 } else { text.matches(old.as_ref()).count() };
     let new = match (count, p.replace_all) {
         (0, _) => {
             let near =
@@ -957,7 +1225,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             return Err(ToolError::invalid(format!("old_text isn't in {}.{near}", p.path))
                 .with_remediation("Copy the text from the file exactly (read it again if the closest line isn't it)."));
         }
-        (1, _) | (_, true) => text.replace(p.old_text.as_str(), &p.new_text),
+        (1, _) | (_, true) => text.replace(old.as_ref(), &new_text),
         (n, false) => {
             return Err(ToolError::invalid(format!("old_text appears {n} times in {}.", p.path))
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
@@ -1184,9 +1452,39 @@ pub fn multi_line_refusal(command: &str, windows: bool) -> Option<ToolError> {
     })
 }
 
+/// Why a `find` from the file system's root is refused: under WSL `/` holds every Windows drive
+/// (`/mnt/c`, `/mnt/d`…), so the System 6 builder's `find / -name LowMem.h` walked them all and was
+/// stopped at its time limit, twice (10 and 5 minutes). One that stays on the root's own file
+/// system (`-xdev`, `-mount`) goes ahead, as does a find from any folder.
+pub fn whole_disk_find_refusal(command: &str) -> Option<ToolError> {
+    // A `find` that starts a command: at the beginning, after a separator, or first in a quoted
+    // script (`wsl … bash -lc "find / …"`), and given `/` as where to start. Words mentioning it
+    // (`echo find / is slow`) don't count.
+    let starts = command.match_indices("find").any(|(at, _)| {
+        let before = command.get(..at).unwrap_or("").trim_end();
+        let starts_command = before.is_empty() || before.ends_with([';', '&', '|', '(', '`', '"', '\'']);
+        let rest = command.get(at + 4..).unwrap_or("");
+        let root = rest.trim_start().strip_prefix('/').is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '\''));
+        starts_command && rest.starts_with(char::is_whitespace) && root
+    });
+    let stays = command.split_whitespace().any(|w| w.trim_matches(['"', '\'']) == "-xdev" || w.trim_matches(['"', '\'']) == "-mount");
+    (starts && !stays).then(|| {
+        ToolError::invalid(
+            "`find /` searches the whole file system, and under WSL that includes every Windows drive (/mnt/c, /mnt/d…): it runs until its time limit.",
+        )
+        .with_remediation(
+            "Start it from the folder the file should be in (a toolchain's include folder, the project), or keep it to one file system with -xdev.",
+        )
+        .with_details(json!({"reason": "whole_disk_find"}))
+    })
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CommandParams = parse_params(params)?;
     if let Some(e) = multi_line_refusal(&p.command, cfg!(windows)) {
+        return Err(e);
+    }
+    if let Some(e) = whole_disk_find_refusal(&p.command) {
         return Err(e);
     }
     let ws = workspace(ctx)?;
@@ -1315,6 +1613,39 @@ mod tests {
         (dir, ws, Engine::new(s))
     }
 
+    /// The System 6 builder ran `python -I scratch/x.py bin/probe/…` with build_program_run; it ran
+    /// in rebuild/, was told it ran in app/ (a folder the project doesn't have), and the script
+    /// wasn't found, 54 times over the build. A run says the folder it really ran in, and a failed
+    /// one whose paths are in the project folder instead says so and how to give them.
+    #[test]
+    fn a_program_says_where_it_ran_and_which_paths_are_from_the_project_folder() {
+        let (dir, _ws, e) = os_project(true);
+        e.session().settings.auto_mode = true;
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch").join("x.txt"), "notes\n").unwrap();
+        let (program, args): (&str, Vec<&str>) = if cfg!(windows) { ("cmd", vec!["/C", "type", "scratch\\x.txt"]) } else { ("cat", vec!["scratch/x.txt"]) };
+        let ran = call(&e, "build_program_run", json!({"program": program, "args": args})).unwrap();
+        assert_eq!((ran["ran_in"].as_str(), ran["succeeded"].as_bool()), (Some("rebuild/"), Some(false)), "{ran}");
+        let note = ran["note"].as_str().unwrap_or_default();
+        assert!(note.contains("It ran in rebuild/") && note.contains("../scratch/x.txt"), "{ran}");
+        let bin = call(&e, "build_program_run", json!({"program": program, "args": args, "cwd": "bin"})).unwrap();
+        assert_eq!(bin["ran_in"], "bin/", "{bin}");
+        let scratch_args: Vec<&str> = if cfg!(windows) { vec!["/C", "type", "x.txt"] } else { vec!["x.txt"] };
+        let found = call(&e, "build_program_run", json!({"program": program, "args": scratch_args, "cwd": "scratch"})).unwrap();
+        assert_eq!((found["ran_in"].as_str(), found["succeeded"].as_bool(), found.get("note")), (Some("scratch/"), Some(true), None), "{found}");
+        // Only paths: a flag or a word is left alone, and a path that's nowhere gets no note.
+        let root = dir.path();
+        let rebuild = root.join("rebuild");
+        assert_eq!(paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-I".into(), "scratch/gone.py".into()]), None);
+        let two = paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["scratch/x.txt".into(), "source/rom.txt".into()]).unwrap();
+        assert!(two.contains("scratch/x.txt, source/rom.txt are in the project folder"), "{two}");
+        // Inside a script given with -c: `sys.path.insert(0,'tools/bin')` and a quoted file.
+        let script = "import sys,pathlib; sys.path.insert(0,'tools/bin'); import cc; print(pathlib.Path('source/rom.txt').read_bytes())";
+        let inside = paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-I".into(), "-c".into(), script.into()]).unwrap();
+        assert!(inside.contains("tools/bin, source/rom.txt are in the project folder") && inside.contains("../tools/bin"), "{inside}");
+        assert_eq!(paths_from_elsewhere(&rebuild, root, "rebuild/", "python", &["-c".into(), "print('a/b', 1/2)".into()]), None);
+    }
+
     #[test]
     fn an_os_project_writes_only_its_own_three_folders() {
         let (dir, _ws, e) = os_project(true);
@@ -1376,6 +1707,45 @@ mod tests {
         assert!(list.map_or(true, |l| !l.to_string().contains("start.scm")));
     }
 
+    /// A search's folder reads stop at its entry budget, failed reads included.
+    #[test]
+    fn a_folder_listing_stops_reading_at_the_budget() {
+        let reads = std::cell::Cell::new(0);
+        let entries = std::iter::repeat_with(|| {
+            reads.set(reads.get() + 1);
+            Err::<(), _>(std::io::Error::other("unreadable"))
+        });
+        let mut left = 5;
+        let (taken, failed, cut) = take_entries(entries.take(100_000), &mut left);
+        assert!(taken.is_empty() && failed && cut && left == 0);
+        assert!(reads.get() < 10, "{} reads for a budget of 5", reads.get());
+    }
+
+    /// #2251: a builder that can only find byte offsets rereads the same page until it runs out
+    /// of steps. A search gives the line, and reading at it shows the match.
+    #[test]
+    fn a_search_finds_the_line_a_read_then_opens() {
+        let (_d, ws, e) = building();
+        let body: String =
+            (0..500).map(|i| if i == 420 { "ipcMain.handle('form-popup:set-db', setDb);\n".to_string() } else { format!("// line {i}\n") }).collect();
+        call(&e, "build_file_write", json!({"path": "app/electron/main.cjs", "content": body})).unwrap();
+        std::fs::create_dir_all(ws.app_dir().join("node_modules/dep")).unwrap();
+        std::fs::write(ws.app_dir().join("node_modules/dep/index.js"), "form-popup:set-db").unwrap();
+        let found = call(&e, "build_files_search", json!({"text": "form-popup:set-db"})).unwrap();
+        let m = found["matches"].as_array().unwrap();
+        assert_eq!(m.len(), 1, "dependencies aren't searched: {found}");
+        assert_eq!(m[0]["path"], "app/electron/main.cjs");
+        let page = call(&e, "build_file_read", json!({"path": m[0]["path"], "offset": m[0]["offset"], "limit": 1})).unwrap();
+        assert!(page["text"].as_str().unwrap().contains("form-popup:set-db"), "{page}");
+        let capped = call(&e, "build_files_search", json!({"text": "// line", "limit": 3})).unwrap();
+        assert!(capped["matches"].as_array().unwrap().len() == 3 && capped["more"] == true, "{capped}");
+        // A path that isn't there is missing, not outside the project (a builder read "isn't in the
+        // project" as a refusal).
+        let missing = call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound, "{}", missing.message);
+        assert!(missing.message.contains("Nothing is at app/missing") && !missing.message.contains("isn't in the project"), "{}", missing.message);
+    }
+
     #[test]
     fn a_builder_reads_writes_and_edits_inside_its_project() {
         let (_d, ws, e) = building();
@@ -1398,8 +1768,38 @@ mod tests {
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
     }
 
+    /// A read comes back inside JSON, where a backslash in the file shows as two; the System 6
+    /// builder copied `tools\\Retro68` from one into old_text three times and every edit failed. An
+    /// edit whose old_text is there only with its doubled backslashes made single goes ahead, its new
+    /// text read the same way, in both edit tools; text that really holds two backslashes still
+    /// matches as written.
+    #[test]
+    fn an_edit_copied_from_a_read_with_its_backslashes_doubled_still_applies() {
+        let (_d, ws, e) = building();
+        let file = ws.app_dir().join("src/toolbox.c");
+        call(&e, "build_file_write", json!({"path": "app/src/toolbox.c", "content": "/* see tools\\Retro68\\defs */\nconst char *esc = \"a\\\\b\";\n"}))
+            .unwrap();
+        call(&e, "build_file_edit", json!({"path": "app/src/toolbox.c", "old_text": "tools\\\\Retro68\\\\defs", "new_text": "tools\\\\Retro68\\\\include"}))
+            .unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.starts_with("/* see tools\\Retro68\\include */"), "{after:?}");
+        call(
+            &e,
+            "build_files_edit",
+            json!({"edits": [{"path": "app/src/toolbox.c", "old_text": "tools\\\\Retro68\\\\include", "new_text": "tools\\\\multiversal"}]}),
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.starts_with("/* see tools\\multiversal */"), "{after:?}");
+        // The file's own `a\\b` matches as written, and its replacement keeps its backslashes.
+        call(&e, "build_file_edit", json!({"path": "app/src/toolbox.c", "old_text": "\"a\\\\b\"", "new_text": "\"c\\\\d\""})).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"c\\\\d\""));
+    }
+
     /// The xv6 build replaced its 24 KB FACTS.md with 5.7 KB of new facts, then rebuilt it from
-    /// memory: facts are appended, and a write that drops most of them is refused.
+    /// memory: facts are appended, and a write that would drop most of them adds its text at the
+    /// end instead. Refusing it kept the old facts, but the System 6 builder then went on without
+    /// its new ones, four times.
     #[test]
     fn facts_are_appended_and_never_wiped_by_one_write() {
         let (_dir, ws, e) = building();
@@ -1409,20 +1809,35 @@ mod tests {
         call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- NOFILE is 16 (fdalloc)", "append": true})).unwrap();
         let text = std::fs::read_to_string(&facts).unwrap();
         assert!(text.starts_with("- fact 0:") && text.ends_with("- fact 59: offset 0x3b\n- NOFILE is 16 (fdalloc)"), "{text}");
-        let err = e
-            .call(
-                "build_file_write",
-                json!({"path": "scratch/FACTS.md", "content": "- only the new facts\n"}),
-                CallOptions::new(Caller::Mcp).with_consent(Consent::Granted),
-            )
-            .unwrap_err();
-        assert!(err.message.contains("dropping most of the facts") && err.remediation.as_deref().unwrap_or("").contains("append: true"), "{err:?}");
-        assert_eq!(std::fs::read_to_string(&facts).unwrap(), text, "the refused write changed nothing");
+        let out = call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": "- only the new facts\n"})).unwrap();
+        assert_eq!(out["appended_instead"], true, "{out}");
+        assert!(out["note"].as_str().unwrap_or("").contains("added at its end instead"), "{out}");
+        let text = std::fs::read_to_string(&facts).unwrap();
+        assert!(
+            text.starts_with("- fact 0:") && text.ends_with("- NOFILE is 16 (fdalloc)\n- only the new facts\n"),
+            "nothing dropped, the new fact kept: {text}"
+        );
         // A correction in place, and a rewrite that keeps the facts, go ahead.
         call(&e, "build_file_edit", json!({"path": "scratch/FACTS.md", "old_text": "NOFILE is 16", "new_text": "NOFILE is 16 (argfd too)"})).unwrap();
         call(&e, "build_file_write", json!({"path": "scratch/FACTS.md", "content": format!("# Facts\n{text}")})).unwrap();
         // Other files are written as before.
         call(&e, "build_file_write", json!({"path": "app/notes.txt", "content": "x"})).unwrap();
+    }
+
+    /// The System 6 builder read rebuild/src/finder/src/placement.rs twice; the file is in
+    /// rebuild/src/system/s6-support/src/. A read of a missing file names where one of that name is.
+    #[test]
+    fn a_missing_file_says_where_one_of_that_name_is() {
+        let (_dir, _ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/src/system/support/src/placement.rs", "content": "pub fn place() {}\n"})).unwrap();
+        let err = e
+            .call("build_file_read", json!({"path": "app/src/finder/src/placement.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("app/src/system/support/src/placement.rs")), "{err:?}");
+        // A name found nowhere still says the file can't be found.
+        let none = e.call("build_file_read", json!({"path": "app/nowhere.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err();
+        assert!(!none.remediation.as_deref().unwrap_or("").contains("is at"), "{none:?}");
     }
 
     /// Asked to keep its 1.3 MB facts file consistent, the System 6 builder would correct and drop
@@ -1493,6 +1908,57 @@ mod tests {
         let e2 = Engine::new(s);
         let ran = call(&e2, "build_command_run", json!({"command": "echo hi"})).unwrap();
         assert!(ran.get("snapshot_before").is_none() && !ws2.root.join(".git").exists(), "{ran}");
+    }
+
+    /// A project file over the read cap is refused instead of being read whole; a file exactly at
+    /// the cap still reads, with only its first page returned.
+    #[test]
+    fn a_file_over_the_read_cap_is_refused() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let cap = MAX_READ_FILE as usize;
+        std::fs::write(ws.app_dir().join("over-cap.txt"), "a".repeat(cap + 1)).unwrap();
+        let err = call(&e, "build_file_read", json!({"path": "app/over-cap.txt"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("16 MB"), "{err:?}");
+        std::fs::write(ws.app_dir().join("at-cap.txt"), "a".repeat(cap)).unwrap();
+        let ok = call(&e, "build_file_read", json!({"path": "app/at-cap.txt"})).unwrap();
+        assert_eq!((ok["lines"].as_u64(), ok["text"].as_str().map(str::len)), (Some(1), Some(MAX_READ + 1)));
+    }
+
+    /// An edit refuses a project file over the 16 MiB cap before reading it, and changes nothing.
+    #[test]
+    fn a_file_over_the_edit_cap_is_refused_and_left_unchanged() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let original = format!("old{}", "a".repeat(MAX_READ_FILE as usize));
+        let path = ws.app_dir().join("over-cap.txt");
+        std::fs::write(&path, &original).unwrap();
+        let err = call(&e, "build_file_edit", json!({"path": "app/over-cap.txt", "old_text": "old", "new_text": "new"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("16 MB"), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes(), "a refused edit must not change the file");
+    }
+
+    /// A file exactly at the edit cap still reads, and an edit that fits the write cap is saved.
+    #[test]
+    fn a_file_at_the_edit_cap_can_be_edited() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let cap = MAX_READ_FILE as usize;
+        let head = "start\n";
+        let mut original = String::with_capacity(cap);
+        original.push_str(head);
+        original.push_str(&"a".repeat(cap - head.len()));
+        let path = ws.app_dir().join("at-cap.txt");
+        std::fs::write(&path, &original).unwrap();
+        // Long enough that replacing it brings the file under the 8 MB a write may hold.
+        let old = "a".repeat(9 * 1024 * 1024);
+        let out = call(&e, "build_file_edit", json!({"path": "app/at-cap.txt", "old_text": old, "new_text": "b"})).unwrap();
+        assert_eq!(out["replaced"], 1);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("start\nb"), "{:.20}", saved);
+        assert_eq!(saved.len(), cap - old.len() + 1);
     }
 
     /// "Work on my project" keeps the app in the project root: the default listing must be that
@@ -1681,6 +2147,26 @@ mod tests {
         } else {
             assert!(got.is_ok());
         }
+    }
+
+    /// The System 6 builder's `find / -name LowMem.h` inside WSL walked every Windows drive under
+    /// /mnt and was stopped at its time limit, twice. A find from the root is refused before it runs;
+    /// one from a folder, or kept to one file system, goes ahead.
+    #[test]
+    fn a_find_from_the_root_is_refused() {
+        let refused = |c: &str| whole_disk_find_refusal(c).is_some();
+        assert!(refused(r#"wsl -d Ubuntu-24.04 bash -lc "find / -name 'LowMem.h' -path '*m68k*' 2>/dev/null | head""#));
+        assert!(refused("find / -name x"));
+        assert!(refused("ls x; find / -iname '*.h'"));
+        assert!(!refused("find /home/bryan/Retro68-build -name Multiverse.h"));
+        assert!(!refused("find / -xdev -name x"), "kept to one file system");
+        assert!(!refused("find . -name '*.rs'"));
+        assert!(!refused("echo find / is slow"), "words about find aren't a find");
+        assert!(!refused("findstr /n /c:x file.txt"), "findstr isn't find");
+        // Through the tool, before anything runs.
+        let (_d, _ws, e) = building();
+        let err = call(&e, "build_command_run", json!({"command": "find / -name nothing-here"})).unwrap_err();
+        assert!(err.message.contains("whole file system") && err.remediation.as_deref().unwrap_or("").contains("-xdev"), "{err:?}");
     }
 
     /// The lz4 run: `cargo build 2>&1 | grep … | head` exited 0 with nothing printed while the
@@ -2005,5 +2491,50 @@ mod tests {
         let e = Engine::new(crate::testing::session());
         let err = call(&e, "build_files_list", json!({})).unwrap_err();
         assert_eq!(err.code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn app_relative_paths_fall_back_to_app_dir() {
+        let (_d, ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/crates/example/src/board.rs", "content": "pub struct Board;\n"})).unwrap();
+
+        // Compiler errors from build_command_run emit paths relative to app/ (without app/ prefix).
+        let r = call(&e, "build_file_read", json!({"path": "crates/example/src/board.rs"})).unwrap();
+        assert_eq!(r["path"], "app/crates/example/src/board.rs");
+        assert_eq!(r["text"], "pub struct Board;\n");
+
+        // build_file_edit falls back to the existing file in app/.
+        let ed = call(&e, "build_file_edit", json!({"path": "crates/example/src/board.rs", "old_text": "Board", "new_text": "CanvasBoard"})).unwrap();
+        assert_eq!(ed["edited"], "app/crates/example/src/board.rs");
+        assert!(std::fs::read_to_string(ws.app_dir().join("crates/example/src/board.rs")).unwrap().contains("CanvasBoard"));
+
+        // build_files_list falls back when listing an app-relative subdirectory.
+        let list = call(&e, "build_files_list", json!({"path": "crates/example"})).unwrap();
+        assert_eq!(list["root"], "app/crates/example");
+        assert!(list["entries"].to_string().contains("app/crates/example/src/board.rs"), "{list}");
+
+        // build_file_write writes inside app/ when the parent folder already exists in app/ and not at root.
+        let wr = call(&e, "build_file_write", json!({"path": "crates/example/src/new_mod.rs", "content": "pub struct NewMod;\n"})).unwrap();
+        assert_eq!((wr["written"].as_str(), wr.get("note")), (Some("app/crates/example/src/new_mod.rs"), None));
+        assert!(ws.app_dir().join("crates/example/src/new_mod.rs").is_file());
+        assert!(!ws.root.join("crates/example/src/new_mod.rs").exists());
+
+        // Overwriting an existing file via build_file_write without app/ also targets app/.
+        let ov = call(&e, "build_file_write", json!({"path": "crates/example/src/board.rs", "content": "pub struct Updated;\n"})).unwrap();
+        assert_eq!(ov["written"], "app/crates/example/src/board.rs");
+
+        // Root-level stray file without an app-specific parent still writes to root with the note.
+        let stray = call(&e, "build_file_write", json!({"path": "README.md", "content": "hi"})).unwrap();
+        assert!(stray["note"].as_str().unwrap().contains("outside app/"), "{stray}");
+
+        // Explicit app/ paths (including ./app/...) must never fall back into a nested app/app/.
+        call(&e, "build_file_write", json!({"path": "app/app/page.tsx", "content": "nested"})).unwrap();
+        let err_plain = call(&e, "build_file_read", json!({"path": "app/page.tsx"})).unwrap_err();
+        let err_dot = call(&e, "build_file_read", json!({"path": "./app/page.tsx"})).unwrap_err();
+        assert_eq!(err_plain.code, err_dot.code);
+        let written = call(&e, "build_file_write", json!({"path": "./app/page.tsx", "content": "top"})).unwrap();
+        assert_eq!(written["written"], "app/page.tsx");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("app/page.tsx")).unwrap(), "nested");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("page.tsx")).unwrap(), "top");
     }
 }

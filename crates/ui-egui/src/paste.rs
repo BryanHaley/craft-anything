@@ -198,6 +198,7 @@ mod tests {
                     name: "Ask for a change",
                     hint: String::new(),
                     rows: (1, 4),
+                    share: crate::prompt_box::SHARE,
                     attach: attach.then_some("Attach pictures"),
                     previews: &[],
                     stop_button: None,

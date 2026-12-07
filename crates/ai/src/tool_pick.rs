@@ -813,6 +813,7 @@ impl ToolPicking {
                 // Busy ends before the turn says it's done (see `cli_agents::end_turn`).
                 picking.store(false, Ordering::SeqCst);
                 let _ = tx.send(AgentEvent::TurnDone {
+                    tokens_unknown: false,
                     backend: picker.backend.clone(),
                     input_tokens: 0,
                     output_tokens: 0,
@@ -825,6 +826,7 @@ impl ToolPicking {
             self.picking.store(false, Ordering::SeqCst);
             let _ = self.tx.send(AgentEvent::Error { message: "Couldn't start choosing the tools.".into(), remediation: None, log: None });
             let _ = self.tx.send(AgentEvent::TurnDone {
+                tokens_unknown: false,
                 backend: self.picker.backend.clone(),
                 input_tokens: 0,
                 output_tokens: 0,

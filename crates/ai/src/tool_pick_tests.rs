@@ -38,7 +38,14 @@ impl Conversation for FakeB {
             self.queued.push(AgentEvent::TextDelta { text: y.into() });
         }
         if self.answer.is_some() || self.error.is_some() {
-            self.queued.push(AgentEvent::TurnDone { backend: "B".into(), input_tokens: 1, output_tokens: 1, cost_usd: None, cost_is_estimate: false });
+            self.queued.push(AgentEvent::TurnDone {
+                tokens_unknown: false,
+                backend: "B".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
         }
     }
     fn poll(&mut self) -> Vec<AgentEvent> {
@@ -250,11 +257,25 @@ impl Conversation for FakeA {
         if text.contains("plan") {
             self.queued.push(AgentEvent::ToolStarted { call_id: "p".into(), tool: "build_checklist".into(), input: Value::Null });
         }
-        self.queued.push(AgentEvent::TurnDone { backend: "A".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
+        self.queued.push(AgentEvent::TurnDone {
+            tokens_unknown: false,
+            backend: "A".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+            cost_is_estimate: false,
+        });
     }
     fn retry(&mut self, text: &str) {
         self.sent.lock().unwrap().push(format!("retry:{text}"));
-        self.queued.push(AgentEvent::TurnDone { backend: "A".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
+        self.queued.push(AgentEvent::TurnDone {
+            tokens_unknown: false,
+            backend: "A".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+            cost_is_estimate: false,
+        });
     }
     fn session_id(&self) -> Option<String> {
         Some("a-1".into())
