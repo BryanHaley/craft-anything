@@ -23,6 +23,20 @@ pub enum Mode {
     Rv64,
     /// Motorola 68000 family (to the 68040 and its FPU), big-endian.
     M68k,
+    /// MIPS with 32-bit registers (MIPS I and II), big-endian.
+    Mips32,
+    /// MIPS with 32-bit registers, little-endian.
+    Mips32El,
+    /// MIPS with 64-bit registers (MIPS III and IV), big-endian.
+    Mips64,
+    /// MIPS with 64-bit registers, little-endian.
+    Mips64El,
+    /// 32-bit PowerPC, big-endian (with the Gekko's paired singles).
+    Ppc32,
+    /// 64-bit PowerPC, big-endian.
+    Ppc64,
+    /// 64-bit PowerPC, little-endian.
+    Ppc64El,
 }
 
 impl Mode {
@@ -37,6 +51,13 @@ impl Mode {
             Mode::Rv32 => "riscv32",
             Mode::Rv64 => "riscv64",
             Mode::M68k => "m68k",
+            Mode::Mips32 => "mips",
+            Mode::Mips32El => "mipsel",
+            Mode::Mips64 => "mips64",
+            Mode::Mips64El => "mips64el",
+            Mode::Ppc32 => "ppc",
+            Mode::Ppc64 => "ppc64",
+            Mode::Ppc64El => "ppc64le",
         }
     }
 
@@ -46,6 +67,19 @@ impl Mode {
 
     pub fn is_riscv(self) -> bool {
         matches!(self, Mode::Rv32 | Mode::Rv64)
+    }
+
+    pub fn is_mips(self) -> bool {
+        matches!(self, Mode::Mips32 | Mode::Mips32El | Mode::Mips64 | Mode::Mips64El)
+    }
+
+    pub fn is_ppc(self) -> bool {
+        matches!(self, Mode::Ppc32 | Mode::Ppc64 | Mode::Ppc64El)
+    }
+
+    /// Whether instruction words are stored big-endian.
+    pub fn big_endian(self) -> bool {
+        matches!(self, Mode::M68k | Mode::Mips32 | Mode::Mips64 | Mode::Ppc32 | Mode::Ppc64)
     }
 
     /// Whether addresses are built in registers over several instructions (AArch64's
@@ -58,6 +92,7 @@ impl Mode {
     pub fn align(self) -> u64 {
         match self {
             Mode::A64 | Mode::A32 => 4,
+            m if m.is_mips() || m.is_ppc() => 4,
             Mode::T32 | Mode::Rv32 | Mode::Rv64 | Mode::M68k => 2,
             _ => 1,
         }
@@ -336,6 +371,13 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Mode::Rv32 => crate::riscv::decode(32, bytes, addr, fmt),
         Mode::Rv64 => crate::riscv::decode(64, bytes, addr, fmt),
         Mode::M68k => crate::m68k::decode(bytes, addr, fmt),
+        Mode::Mips32 => crate::mips::decode(32, true, bytes, addr, fmt),
+        Mode::Mips32El => crate::mips::decode(32, false, bytes, addr, fmt),
+        Mode::Mips64 => crate::mips::decode(64, true, bytes, addr, fmt),
+        Mode::Mips64El => crate::mips::decode(64, false, bytes, addr, fmt),
+        Mode::Ppc32 => crate::ppc::decode(32, true, bytes, addr, fmt),
+        Mode::Ppc64 => crate::ppc::decode(64, true, bytes, addr, fmt),
+        Mode::Ppc64El => crate::ppc::decode(64, false, bytes, addr, fmt),
     }
 }
 

@@ -13,6 +13,8 @@ pub mod dataflow;
 pub mod decode;
 pub mod image;
 pub mod m68k;
+pub mod mips;
+pub mod ppc;
 pub mod program;
 pub mod pseudo;
 pub mod riscv;
