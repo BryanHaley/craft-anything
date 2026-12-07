@@ -863,6 +863,24 @@ program is decoded in one mode (Thumb when most named functions are Thumb). The 
 after-build check didn't run on the tiny rebuild (the builder's `make` wasn't on the path); the
 score above was taken by hand with the CLI.
 
+### Instruction matching: the setting
+
+`matching_mode` (off) and `match_goal` (percent, 100) are in `config.toml` from version 4 (an older
+file is brought forward with both at their defaults; a migration test covers it). Matching mode
+implies High accuracy and Deep: `Session::matching()` is on only outside Clean room, and
+`Session::accurate()` is on with it. The CLI's `--matching` turns it on for one run (with
+`--accurate` and Deep). In Settings, Engines, an "Instruction matching" switch sits under High
+accuracy with a "Match goal" field; switching it on turns High accuracy and Deep on, and High
+accuracy off turns it off. Both are named for screen readers and reached by keyboard (a UI test
+switches it with Space); `settings_set` changes either from the automation interface.
+
+Checked live with the release build in the test app: `capabilities` reports `matching: true`,
+`high_accuracy: true` with `--matching` and false without; `settings_set` saved both settings
+(the file moved from version 3 to 4); the desktop app then started and closed twice and the
+setting was still on and read back as set. Not checked live: switching it with the mouse or
+keyboard in the desktop app itself (screen control there resolves to another installed copy, and
+posted input doesn't reach the window); the UI test covers the switch.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

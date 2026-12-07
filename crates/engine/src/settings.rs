@@ -124,6 +124,12 @@ pub struct Settings {
     /// cases from the original's, and its interfaces compared with the original's exactly
     /// ([`crate::accuracy`]). On means Deep mode is on too.
     pub accurate_mode: bool,
+    /// Instruction matching mode: High accuracy, and a rebuild that compiles, with the original's
+    /// own compiler and flags, to the same instructions as the original, function by function
+    /// (scored by `native_instructions_compare`). On means High accuracy and Deep mode are on too.
+    pub matching_mode: bool,
+    /// The share of the original's instructions matching mode aims for, in percent (0 to 100).
+    pub match_goal: f64,
     /// `system` (follow the system's light or dark appearance, the default), `studio` (dark) or
     /// `studio-light`.
     pub theme: String,
@@ -346,6 +352,8 @@ impl Default for Settings {
             mode: Mode::Beginner,
             deep_mode: false,
             accurate_mode: false,
+            matching_mode: false,
+            match_goal: DEFAULT_MATCH_GOAL,
             theme: "system".into(),
             language: String::new(),
             first_run_done: false,
@@ -410,10 +418,13 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The current `config.toml` format version. Bumping it means appending a step to [`SETTINGS_STEPS`].
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
+
+/// Matching mode's goal unless set: every instruction.
+pub const DEFAULT_MATCH_GOAL: f64 = 100.0;
 
 /// The steps that bring an older `config.toml` forward; step `i` goes from version `i` to `i + 1`.
-const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3];
+const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3, settings_v3_to_v4];
 const _: () = assert!(SETTINGS_STEPS.len() == SETTINGS_VERSION as usize, "one step per config.toml version");
 
 /// Version 0 (no `version` key) has the same shape as version 1; only the number is new.
@@ -440,6 +451,14 @@ fn settings_v1_to_v2(table: &mut toml::Table) -> Result<(), String> {
 /// Version 3 adds more project folders and the answer about a picked folder's files; both start
 /// empty. The number is new so an older build doesn't save over the list (and lose it).
 fn settings_v2_to_v3(_: &mut toml::Table) -> Result<(), String> {
+    Ok(())
+}
+
+/// Version 4 adds instruction matching mode (off) and its goal (100%). The number is new so an
+/// older build doesn't save over them.
+fn settings_v3_to_v4(table: &mut toml::Table) -> Result<(), String> {
+    table.entry("matching_mode").or_insert(toml::Value::Boolean(false));
+    table.entry("match_goal").or_insert(toml::Value::Float(DEFAULT_MATCH_GOAL));
     Ok(())
 }
 
@@ -473,6 +492,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 impl Settings {
+    /// Matching mode's goal in percent, kept between 0 and 100 (the default when it isn't a number).
+    pub fn match_goal(&self) -> f64 {
+        if self.match_goal.is_finite() { self.match_goal.clamp(0.0, 100.0) } else { DEFAULT_MATCH_GOAL }
+    }
+
     /// The folder new projects go in.
     pub fn projects_dir(&self) -> PathBuf {
         self.projects_dir.clone().unwrap_or_else(crate::workspace::default_projects_dir)
@@ -1350,6 +1374,21 @@ default = "Claude Code"
         assert_eq!(gone.assets.picture_model_or_default().map(|m| m.id), Some("nano-banana-pro".to_string()));
         let negative = ImageApi { id: "x".into(), base_url: "http://localhost:7860".into(), usd_per_image: -1.0, ..ImageApi::default() };
         assert!(negative.problem().is_some());
+    }
+
+    #[test]
+    fn a_version_3_config_reads_with_matching_mode_off_and_a_goal_of_100() {
+        let v3 = read_settings("version = 3\naccurate_mode = true\n").unwrap();
+        assert_eq!(v3.version, SETTINGS_VERSION);
+        assert!(v3.accurate_mode && !v3.matching_mode);
+        assert_eq!(v3.match_goal(), DEFAULT_MATCH_GOAL);
+        // Set, saved and read back; a goal out of range is kept in range.
+        let s = Settings { matching_mode: true, match_goal: 97.5, ..v3 };
+        let back = read_settings(&toml::to_string(&s).unwrap()).unwrap();
+        assert!(back.matching_mode);
+        assert_eq!(back.match_goal(), 97.5);
+        assert_eq!(Settings { match_goal: 250.0, ..back.clone() }.match_goal(), 100.0);
+        assert_eq!(Settings { match_goal: f64::NAN, ..back }.match_goal(), DEFAULT_MATCH_GOAL);
     }
 
     #[test]

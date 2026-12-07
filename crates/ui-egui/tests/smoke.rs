@@ -4344,6 +4344,32 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
     assert!(start.left() >= 0.0 && start.right() <= content.right(), "Start ({start:?}) stays inside the window ({content:?})");
 }
 
+/// Instruction matching is a switch beside High accuracy, reached by keyboard: on, it brings High
+/// accuracy and Deep; High accuracy off turns it off again.
+#[test]
+fn instruction_matching_is_switched_on_by_keyboard_and_brings_high_accuracy() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        a.settings.deep_mode = false;
+        a.engine.session().settings.deep_mode = false;
+        a.state.settings_open = true;
+        a.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Engines;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Match goal");
+    // The switch is the last node named for the row (its title comes first).
+    h.get_all_by_label("Instruction matching").last().unwrap().focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let s = &h.state().settings;
+    assert!(s.matching_mode && s.accurate_mode && s.deep_mode, "matching brings High accuracy and Deep");
+    assert!(h.state().engine.session().matching() && h.state().engine.session().accurate());
+    h.state_mut().set_accurate(false);
+    assert!(!h.state().settings.matching_mode, "High accuracy off turns matching off");
+}
+
 /// High accuracy is a Settings row beside Deep mode: turning it on also turns on Deep, which it
 /// needs, and turning Deep off (Clean room) leaves it on but not in effect.
 #[test]

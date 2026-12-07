@@ -395,6 +395,23 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
+    row(
+        ui,
+        "Instruction matching",
+        "High accuracy, and a rebuild that compiles with the original's own compiler and flags to the same instructions, function by function. The goal is the share of the original's instructions it must match.",
+        |ui| {
+            let mut on = app.settings.matching_mode;
+            if widgets::named(widgets::toggle(ui, &mut on, ""), "Instruction matching").changed() {
+                app.set_matching(on);
+            }
+            let mut goal = app.settings.match_goal();
+            let resp = widgets::named(ui.add(egui::DragValue::new(&mut goal).range(0.0..=100.0).suffix(" %")), "Match goal");
+            if resp.changed() {
+                app.settings.match_goal = goal;
+                app.settings_changed();
+            }
+        },
+    );
     ui.add_space(theme::space::MD);
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);

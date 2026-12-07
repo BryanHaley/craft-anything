@@ -160,6 +160,9 @@ pub struct Session {
     /// High accuracy mode for this process only (the CLI's `--accurate`), over
     /// `settings.accurate_mode` and never saved.
     pub accurate_for_run: Option<bool>,
+    /// Instruction matching mode for this process only (the CLI's `--matching`), over
+    /// `settings.matching_mode` and never saved.
+    pub matching_for_run: Option<bool>,
     /// Where Cargo builds, as the environment says, for finding a Rust build by its files; `None`
     /// reads this process's environment. Tests give one ([`crate::testing::session`]) so they
     /// don't depend on this computer's Cargo home or `CARGO_TARGET_DIR`.
@@ -242,14 +245,20 @@ impl Session {
         // High accuracy mode implies Deep mode; an explicit Clean room for this run still wins.
         match self.deep_for_run {
             Some(deep) => !deep,
-            None => !(self.settings.deep_mode || self.settings.accurate_mode),
+            None => !(self.settings.deep_mode || self.settings.accurate_mode || self.settings.matching_mode),
         }
     }
 
     /// High accuracy mode ([`crate::settings::Settings::accurate_mode`]), for this run or as set;
     /// never in Clean room.
     pub fn accurate(&self) -> bool {
-        self.accurate_for_run.unwrap_or(self.settings.accurate_mode) && !self.clean_room()
+        (self.accurate_for_run.unwrap_or(self.settings.accurate_mode) || self.matching()) && !self.clean_room()
+    }
+
+    /// Instruction matching mode ([`crate::settings::Settings::matching_mode`]), for this run or as
+    /// set; it implies High accuracy, and never runs in Clean room.
+    pub fn matching(&self) -> bool {
+        self.matching_for_run.unwrap_or(self.settings.matching_mode) && !self.clean_room()
     }
 
     // ---- targets ----

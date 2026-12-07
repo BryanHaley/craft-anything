@@ -1012,6 +1012,21 @@ impl CraftApp {
             self.log(false, if on { "High accuracy mode on" } else { "High accuracy mode off" });
             if on {
                 self.set_deep(true);
+            } else {
+                self.set_matching(false);
+            }
+        }
+    }
+
+    /// Instruction matching mode, which is High accuracy and more: turning it on turns High
+    /// accuracy (and so Deep) on too; turning High accuracy off turns it off.
+    pub fn set_matching(&mut self, on: bool) {
+        if self.settings.matching_mode != on {
+            self.settings.matching_mode = on;
+            self.settings_changed();
+            self.log(false, if on { "Instruction matching on" } else { "Instruction matching off" });
+            if on {
+                self.set_accurate(true);
             }
         }
     }

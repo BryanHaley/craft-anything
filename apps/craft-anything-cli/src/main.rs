@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// `--accurate` was given: every engine this run makes is in high accuracy mode.
 static ACCURATE_FOR_RUN: AtomicBool = AtomicBool::new(false);
+/// `--matching` was given: every engine this run makes is in instruction matching mode.
+static MATCHING_FOR_RUN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(name = "craft-anything-cli", version, about = "Craft Anything on the command line: every tool, the MCP server, setup and doctor.")]
@@ -54,6 +56,10 @@ pub struct Cli {
     /// and routines first, and proves its routines and interfaces match the original's.
     #[arg(long, global = true, conflicts_with = "clean_room")]
     pub accurate: bool,
+    /// Instruction matching mode for this run only (implies --accurate): a rebuild that compiles,
+    /// with the original's compiler and flags, to the original's own instructions.
+    #[arg(long, global = true, conflicts_with = "clean_room")]
+    pub matching: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -140,12 +146,17 @@ impl Cli {
         if self.json { Format::Json } else { self.format }
     }
 
-    /// The mode `--deep`, `--accurate` or `--clean-room` asks for, if any (`--accurate` is Deep).
+    /// The mode `--deep`, `--accurate`, `--matching` or `--clean-room` asks for, if any
+    /// (`--accurate` and `--matching` are Deep).
     pub fn deep_for_run(&self) -> Option<bool> {
-        if self.accurate {
+        if self.accurate || self.matching {
             ACCURATE_FOR_RUN.store(true, Ordering::SeqCst);
         }
-        (self.deep || self.accurate || self.clean_room).then_some(self.deep || self.accurate)
+        if self.matching {
+            MATCHING_FOR_RUN.store(true, Ordering::SeqCst);
+        }
+        let deep = self.deep || self.accurate || self.matching;
+        (deep || self.clean_room).then_some(deep)
     }
 }
 
@@ -229,6 +240,9 @@ pub fn make_engine(project: Option<&Path>, deep_for_run: Option<bool>) -> Result
     session.deep_for_run = deep_for_run;
     if ACCURATE_FOR_RUN.load(Ordering::SeqCst) {
         session.accurate_for_run = Some(true);
+    }
+    if MATCHING_FOR_RUN.load(Ordering::SeqCst) {
+        session.matching_for_run = Some(true);
     }
     if let Some(dir) = project {
         session.open_project(open_or_create_project(dir)?)?;
@@ -445,6 +459,9 @@ fn capabilities(cli: &Cli, f: Format) -> u8 {
         &json!({
             "version": env!("CARGO_PKG_VERSION"),
             "analysis_mode": if session.clean_room() { "clean-room" } else { "deep" },
+            "high_accuracy": session.accurate(),
+            "matching": session.matching(),
+            "match_goal": session.settings.match_goal(),
             "tools": engine.registry().len(),
             "toolsets": toolsets,
             "engines": engines,
@@ -547,7 +564,7 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     let Some((name, rest)) = args.split_first() else { return usage("missing command") };
     // Global flags written after the tool name land here; pick them out.
     let mut f = f;
-    let (mut allow_run, mut deep, mut clean_room, mut accurate) = (cli.allow_run, cli.deep, cli.clean_room, cli.accurate);
+    let (mut allow_run, mut deep, mut clean_room, mut accurate, mut matching) = (cli.allow_run, cli.deep, cli.clean_room, cli.accurate, cli.matching);
     let mut rest_args = Vec::new();
     let mut it = rest.iter().peekable();
     // `--format` and `--project` are left to tool_args when the tool has an option of that name
@@ -558,17 +575,27 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
             "--deep" => deep = true,
             "--clean-room" => clean_room = true,
             "--accurate" => accurate = true,
+            "--matching" => matching = true,
             "--json" if it.peek().is_none_or(|n| !(n.starts_with('{') || n.starts_with('@') || n.as_str() == "-")) => f = Format::Json,
             _ => rest_args.push(a.clone()),
         }
     }
     // The engine first (tools from higher layers are only known through it), with the project
     // given before the tool name.
-    if (deep || accurate) && clean_room {
-        return usage("--deep (or --accurate) and --clean-room can't be used together");
+    if (deep || accurate || matching) && clean_room {
+        return usage("--deep (or --accurate, --matching) and --clean-room can't be used together");
     }
-    let mut cli =
-        Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, accurate, command: Command::Commands { words: Vec::new() } };
+    let mut cli = Cli {
+        format: f,
+        json: false,
+        project: cli.project.clone(),
+        allow_run,
+        deep,
+        clean_room,
+        accurate,
+        matching,
+        command: Command::Commands { words: Vec::new() },
+    };
     let mut engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(&e, f),
