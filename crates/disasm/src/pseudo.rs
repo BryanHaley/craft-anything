@@ -493,7 +493,11 @@ impl Lifter<'_> {
 
     fn call_name(&self, i: &Insn) -> String {
         match i.flow {
-            Flow::Call { target } => self.addr_name(target).unwrap_or_else(|| format!("sub_{target:x}")),
+            Flow::Call { target } => {
+                // A PowerPC ELFv2 call names the function by its global entry.
+                let target = crate::program::ppc_global_entry(self.img, self.mode, target);
+                self.addr_name(target).unwrap_or_else(|| format!("sub_{target:x}"))
+            }
             Flow::IndirectCall { slot: Some(s) } => {
                 self.prog.import_slots.get(&s).map(|x| x.name.clone()).or_else(|| self.addr_name(s)).unwrap_or_else(|| format!("(*{s:#x})"))
             }
@@ -715,16 +719,23 @@ impl Lifter<'_> {
             // AArch64 page loads and import-slot loads are shown through what uses them. RISC-V's
             // `lui`/`auipc` too, when the next instruction completes the address; one nothing
             // completes is a value of its own (`lui s3, 0x1` is the page size, 0x1000).
+            // PowerPC compilers schedule the completing instruction a few later.
+            let window = if self.mode.is_ppc() { 4 } else { 1 };
             let rv_completed = |i: &Insn| {
                 let r = i.writes.first();
-                insns.get(k + 1).is_some_and(|n| {
+                insns.iter().skip(k + 1).take(window).any(|n| {
                     r.is_some_and(|r| n.reads.contains(r))
-                        && matches!(n.kind, Kind::Add | Kind::Load | Kind::Store | Kind::Call | Kind::Branch)
+                        && (matches!(n.kind, Kind::Add | Kind::Load | Kind::Store | Kind::Call | Kind::Branch) || (self.mode.is_ppc() && n.kind == Kind::Or))
                         // A MIPS `lui` is completed only into an address the tracker resolved.
                         && (!self.mode.is_mips() || !n.refs.is_empty())
                 })
             };
-            if (i.kind == Kind::Adrp && (!(self.mode.is_riscv() || self.mode.is_mips()) || rv_completed(i)))
+            // 64-bit PowerPC's high half of a TOC-relative address, `addis rD, r2, hi`.
+            let toc_high = self.mode.is_ppc()
+                && i.kind == Kind::Add
+                && matches!(i.ops.as_slice(), [Op::Reg(_), Op::Reg(base), Op::Imm(v)] if base == "r2" && v % 0x1_0000 == 0);
+            if (i.kind == Kind::Adrp && (!(self.mode.is_riscv() || self.mode.is_mips() || self.mode.is_ppc()) || rv_completed(i)))
+                || (toc_high && rv_completed(i))
                 || (self.mode == Mode::A64
                     && !exclusive_memory
                     && i.kind == Kind::Load
@@ -749,7 +760,9 @@ impl Lifter<'_> {
             if self.mode.is_riscv() && entry_or_exit && rv_frame_save(i) {
                 continue;
             }
-            if self.mode.is_mips() && entry_or_exit && crate::mips::frame_save(i) {
+            // PowerPC's frame: `stwu r1, -N(r1)`, `mflr r0` and the saves of r0 and the callee-saved
+            // registers, and the restores and `addi r1, r1, N` before the return. MIPS's own saves.
+            if entry_or_exit && ((self.mode.is_mips() && crate::mips::frame_save(i)) || (self.mode.is_ppc() && ppc_frame_save(i))) {
                 continue;
             }
             let d = i.ops.first().map(|o| self.op(o));
@@ -977,6 +990,8 @@ impl Lifter<'_> {
                         Some(Op::Addr(a)) if i.kind == Kind::Adr => self.address_of(*a),
                         // RISC-V: `lui` is a constant, `auipc` an address near the code.
                         Some(Op::Addr(a)) if (self.mode.is_riscv() || self.mode.is_mips()) && i.mnemonic.ends_with("lui") => format!("{a:#x}"),
+                        // PowerPC: a `lis` nothing completes is a constant.
+                        Some(Op::Addr(a)) if self.mode.is_ppc() && i.kind == Kind::Adrp => format!("{a:#x}"),
                         Some(Op::Addr(a)) if self.mode.is_riscv() => self.address_of(*a),
                         Some(Op::Addr(a)) => format!("{a:#x} /* page */"),
                         _ => s.clone().unwrap_or_default(),
@@ -1005,10 +1020,10 @@ impl Lifter<'_> {
                     } else if i.kind == Kind::Xor && i.ops.len() == 2 && i.ops.first() == i.ops.get(1) {
                         stmt = Some(format!("{dd} = 0;"));
                     } else if self.mode.builds_addresses()
-                        && i.kind == Kind::Add
-                        && i.refs
-                            .first()
-                            .is_some_and(|r| self.prog.string_at(*r).is_some() || self.mode.is_riscv() || (self.mode.is_mips() && self.img.is_mapped(*r)))
+                        && (i.kind == Kind::Add || (self.mode.is_ppc() && i.kind == Kind::Or))
+                        && i.refs.first().is_some_and(|r| {
+                            self.prog.string_at(*r).is_some() || self.mode.is_riscv() || self.mode.is_ppc() || (self.mode.is_mips() && self.img.is_mapped(*r))
+                        })
                     {
                         // The address an `adrp`/`auipc` pair built: a string literal, or what's there.
                         let r = i.refs.first().copied().unwrap_or(0);
@@ -1094,7 +1109,7 @@ impl Lifter<'_> {
                     if self.mode == Mode::M68k && i.mnemonic.starts_with('_') {
                         stmt = Some(format!("{}();", i.mnemonic));
                     } else {
-                        match self.rv_statement(i, d.as_deref(), s.as_deref(), t.as_deref()) {
+                        match self.rv_statement(i, d.as_deref(), s.as_deref(), t.as_deref()).or_else(|| self.ppc_statement(i, flag_src)) {
                             Some(st) => stmt = Some(st),
                             None => {
                                 self.asm_fallbacks += 1;
@@ -1190,6 +1205,7 @@ impl Lifter<'_> {
             Mode::A64 => "x0".into(),
             Mode::A32 | Mode::T32 => "r0".into(),
             Mode::Rv32 | Mode::Rv64 => "a0".into(),
+            m if m.is_ppc() => "r3".into(),
             Mode::M68k => "d0".into(),
             m if m.is_mips() => "v0".into(),
             _ => "rax".into(),
@@ -1198,6 +1214,49 @@ impl Lifter<'_> {
 
     fn ret_reg_name(&self) -> String {
         if self.ret_reg.is_empty() { self.ret_canon() } else { self.ret_reg.clone() }
+    }
+
+    /// PowerPC instructions with no kind of their own, as statements: a conditional return or jump
+    /// through CTR (they continue their block when not taken), a system call, division, the
+    /// floating-point multiply-adds, roundings and conversions. `None` for anything else.
+    fn ppc_statement(&mut self, i: &Insn, flag_src: Option<&Insn>) -> Option<String> {
+        if !self.mode.is_ppc() {
+            return None;
+        }
+        if i.kind == Kind::Other && i.flow == Flow::Next && i.cond.is_some() {
+            let through = i.ops.first().and_then(|o| if let Op::Reg(r) = o { Some(r.as_str()) } else { None });
+            let c = self.condition(i.cond.as_ref(), flag_src);
+            return match through {
+                Some("lr") => Some(format!("if ({c}) return {};", self.ret_reg_name())),
+                Some("ctr") => Some(format!("if ({c}) goto *ctr; /* computed jump */")),
+                _ => None,
+            };
+        }
+        let o: Vec<String> = i.ops.iter().map(|o| self.op(o)).collect();
+        let m = i.mnemonic.trim_end_matches('.');
+        let one = |cast: &str| Some(format!("{} = ({cast}){};", o.first()?, o.get(1)?));
+        match (i.kind, m) {
+            (Kind::Div, _) => {
+                let (d, a, b) = (o.first()?, o.get(1)?, o.get(2)?);
+                let unsigned = if m.contains("du") || m.contains("wu") { " /* unsigned */" } else { "" };
+                Some(format!("{d} = {a} / {b};{unsigned}"))
+            }
+            (_, "fmadd" | "fmadds" | "fmsub" | "fmsubs" | "fnmadd" | "fnmadds" | "fnmsub" | "fnmsubs") => {
+                // frD, frA, frC, frB: frA × frC ± frB, negated for the n forms.
+                let (d, a, c, b) = (o.first()?, o.get(1)?, o.get(2)?, o.get(3)?);
+                let sum = if m.contains("add") { format!("{a} * {c} + {b}") } else { format!("{a} * {c} - {b}") };
+                Some(if m.starts_with("fn") { format!("{d} = -({sum});") } else { format!("{d} = {sum};") })
+            }
+            (_, "frsp") => one("float"),
+            (_, "fctiw" | "fctiwz") => one("int32_t"),
+            (_, "fctiwu" | "fctiwuz") => one("uint32_t"),
+            (_, "fctid" | "fctidz") => one("int64_t"),
+            (_, "fctidu" | "fctiduz") => one("uint64_t"),
+            (_, "fcfid" | "fcfidu") => one("double"),
+            (_, "fcfids" | "fcfidus") => one("float"),
+            (_, "sc") => Some("__syscall(r0, r3, r4, r5, r6, r7, r8);".to_string()),
+            _ => None,
+        }
     }
 
     /// RISC-V instructions with no kind of their own, as statements: set-less-than, division and
@@ -1291,7 +1350,8 @@ impl Lifter<'_> {
             (a, src.ops.get(1).map(|o| self.op(o)).unwrap_or_default())
         };
         let Some(op) = opstr else { return format!("/* {c:?} after {} */ flags", src.mnemonic) };
-        let unsigned = if c.unsigned() { " /* unsigned */" } else { "" };
+        // PowerPC's compare says the signedness, not the branch (`cmplw` then `blt`).
+        let unsigned = if c.unsigned() || (self.mode.is_ppc() && src.mnemonic.starts_with("cmpl")) { " /* unsigned */" } else { "" };
         match src.kind {
             Kind::Cmp => {
                 if matches!(c, Cond::Sign | Cond::NotSign) {
@@ -1321,6 +1381,24 @@ fn rv_frame_save(i: &Insn) -> bool {
     match (i.kind, i.ops.first(), i.ops.get(1)) {
         (Kind::Store | Kind::Load, Some(Op::Reg(r)), Some(Op::Mem(m))) => saved(r) && m.base.as_deref() == Some("sp"),
         (Kind::Add, Some(Op::Reg(d)), Some(Op::Reg(s))) => d == "s0" && s == "sp",
+        _ => false,
+    }
+}
+
+/// A PowerPC frame instruction: the stack-pointer update (`stwu`/`stdu r1, -N(r1)`, `addi r1, r1, N`),
+/// moving LR through r0, saves and restores of r0, the TOC pointer r2 or the callee-saved registers
+/// (r14–r31, f14–f31) at r1, and ELFv2's TOC set-up.
+fn ppc_frame_save(i: &Insn) -> bool {
+    let saved = |r: &str| {
+        r == "r0" || r == "r2" || r.strip_prefix('r').or_else(|| r.strip_prefix('f')).and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (14..=31).contains(&n))
+    };
+    let at_sp = |m: &MemOp| m.base.as_deref() == Some("r1") && m.index.is_none();
+    match (i.kind, i.ops.first(), i.ops.get(1), i.ops.get(2)) {
+        (Kind::Store, Some(Op::Reg(r)), Some(Op::Mem(m)), _) => at_sp(m) && (r == "r1" || saved(r)),
+        (Kind::Load, Some(Op::Reg(r)), Some(Op::Mem(m)), _) => at_sp(m) && saved(r),
+        (Kind::Mov, Some(Op::Reg(d)), Some(Op::Reg(s)), _) => (d == "r0" && s == "lr") || (d == "lr" && s == "r0") || (d == "r31" && s == "r1"),
+        // ELFv2's global entry sets up the TOC pointer: `addis r2, r12, hi; addi r2, r2, lo`.
+        (Kind::Add, Some(Op::Reg(d)), Some(Op::Reg(s)), Some(Op::Imm(_))) => (d == "r1" && s == "r1") || (d == "r2" && (s == "r12" || s == "r2")),
         _ => false,
     }
 }
@@ -1767,6 +1845,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         Mode::Rv32 | Mode::Rv64 => &crate::dataflow::RV_ARGS,
         Mode::Mips32 | Mode::Mips32El => &crate::mips::O32_ARGS,
         Mode::Mips64 | Mode::Mips64El => &crate::mips::N64_ARGS,
+        m if m.is_ppc() => &crate::ppc::ARGS,
         _ => &[],
     };
     let mut limitations: Vec<(String, String)> = vec![
@@ -1783,6 +1862,9 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         let mut consts = ArmConsts::for_mode(mode);
         if let Some(gp) = gp {
             consts.set("gp", gp);
+        }
+        if let Some(toc) = crate::program::ppc_toc(img, mode, f.entry) {
+            consts.keep("r2", toc);
         }
         let mut a = b.start;
         while a < b.end && v.len() < 20_000 {
@@ -1813,6 +1895,8 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "a0"
     } else if mode.is_mips() {
         "v0"
+    } else if mode.is_ppc() {
+        "r3"
     } else if mode == Mode::M68k {
         "d0"
     } else {

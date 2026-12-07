@@ -1,0 +1,2503 @@
+       0:      	bdnzf	0, 0xffffffffffffffc0 <.text+0xffffffffffffffc0>
+       4:      	bdnzfl	0, 0xffffffffffffffc4 <.text+0xffffffffffffffc4>
+       8:      	bdnzfa	0, 0x40
+       c:      	bdnzfla	0, 0x40
+      10:      	bdnzf	1, 0xffffffffffffffd0 <.text+0xffffffffffffffd0>
+      14:      	bdnzfl	1, 0xffffffffffffffd4 <.text+0xffffffffffffffd4>
+      18:      	bdnzfa	1, 0x40
+      1c:      	bdnzfla	1, 0x40
+      20:      	bdnzf	2, 0xffffffffffffffe0 <.text+0xffffffffffffffe0>
+      24:      	bdnzfl	2, 0xffffffffffffffe4 <.text+0xffffffffffffffe4>
+      28:      	bdnzfa	2, 0x40
+      2c:      	bdnzfla	2, 0x40
+      30:      	bdnzf	5, 0xfffffffffffffff0 <.text+0xfffffffffffffff0>
+      34:      	bdnzfl	5, 0xfffffffffffffff4 <.text+0xfffffffffffffff4>
+      38:      	bdnzfa	5, 0x40
+      3c:      	bdnzfla	5, 0x40
+      40:      	bdnzf	31, 0x0 <.text>
+      44:      	bdnzfl	31, 0x4 <.text+0x4>
+      48:      	bdnzfa	31, 0x40
+      4c:      	bdnzfla	31, 0x40
+      50:      	bc 1, 0, 0x10 <.text+0x10>
+      54:      	bcl 1, 0, 0x14 <.text+0x14>
+      58:      	bca 1, 0, 0x40
+      5c:      	bcla 1, 0, 0x40
+      60:      	bc 1, 1, 0x20 <.text+0x20>
+      64:      	bcl 1, 1, 0x24 <.text+0x24>
+      68:      	bca 1, 1, 0x40
+      6c:      	bcla 1, 1, 0x40
+      70:      	bc 1, 2, 0x30 <.text+0x30>
+      74:      	bcl 1, 2, 0x34 <.text+0x34>
+      78:      	bca 1, 2, 0x40
+      7c:      	bcla 1, 2, 0x40
+      80:      	bc 1, 5, 0x40 <.text+0x40>
+      84:      	bcl 1, 5, 0x44 <.text+0x44>
+      88:      	bca 1, 5, 0x40
+      8c:      	bcla 1, 5, 0x40
+      90:      	bc 1, 31, 0x50 <.text+0x50>
+      94:      	bcl 1, 31, 0x54 <.text+0x54>
+      98:      	bca 1, 31, 0x40
+      9c:      	bcla 1, 31, 0x40
+      a0:      	bdzf	0, 0x60 <.text+0x60>
+      a4:      	bdzfl	0, 0x64 <.text+0x64>
+      a8:      	bdzfa	0, 0x40
+      ac:      	bdzfla	0, 0x40
+      b0:      	bdzf	1, 0x70 <.text+0x70>
+      b4:      	bdzfl	1, 0x74 <.text+0x74>
+      b8:      	bdzfa	1, 0x40
+      bc:      	bdzfla	1, 0x40
+      c0:      	bdzf	2, 0x80 <.text+0x80>
+      c4:      	bdzfl	2, 0x84 <.text+0x84>
+      c8:      	bdzfa	2, 0x40
+      cc:      	bdzfla	2, 0x40
+      d0:      	bdzf	5, 0x90 <.text+0x90>
+      d4:      	bdzfl	5, 0x94 <.text+0x94>
+      d8:      	bdzfa	5, 0x40
+      dc:      	bdzfla	5, 0x40
+      e0:      	bdzf	31, 0xa0 <.text+0xa0>
+      e4:      	bdzfl	31, 0xa4 <.text+0xa4>
+      e8:      	bdzfa	31, 0x40
+      ec:      	bdzfla	31, 0x40
+      f0:      	bc 3, 0, 0xb0 <.text+0xb0>
+      f4:      	bcl 3, 0, 0xb4 <.text+0xb4>
+      f8:      	bca 3, 0, 0x40
+      fc:      	bcla 3, 0, 0x40
+     100:      	bc 3, 1, 0xc0 <.text+0xc0>
+     104:      	bcl 3, 1, 0xc4 <.text+0xc4>
+     108:      	bca 3, 1, 0x40
+     10c:      	bcla 3, 1, 0x40
+     110:      	bc 3, 2, 0xd0 <.text+0xd0>
+     114:      	bcl 3, 2, 0xd4 <.text+0xd4>
+     118:      	bca 3, 2, 0x40
+     11c:      	bcla 3, 2, 0x40
+     120:      	bc 3, 5, 0xe0 <.text+0xe0>
+     124:      	bcl 3, 5, 0xe4 <.text+0xe4>
+     128:      	bca 3, 5, 0x40
+     12c:      	bcla 3, 5, 0x40
+     130:      	bc 3, 31, 0xf0 <.text+0xf0>
+     134:      	bcl 3, 31, 0xf4 <.text+0xf4>
+     138:      	bca 3, 31, 0x40
+     13c:      	bcla 3, 31, 0x40
+     140:      	bf	0, 0x100 <.text+0x100>
+     144:      	bfl	0, 0x104 <.text+0x104>
+     148:      	bfa	0, 0x40
+     14c:      	bfla	0, 0x40
+     150:      	bf	1, 0x110 <.text+0x110>
+     154:      	bfl	1, 0x114 <.text+0x114>
+     158:      	bfa	1, 0x40
+     15c:      	bfla	1, 0x40
+     160:      	bf	2, 0x120 <.text+0x120>
+     164:      	bfl	2, 0x124 <.text+0x124>
+     168:      	bfa	2, 0x40
+     16c:      	bfla	2, 0x40
+     170:      	bf	5, 0x130 <.text+0x130>
+     174:      	bfl	5, 0x134 <.text+0x134>
+     178:      	bfa	5, 0x40
+     17c:      	bfla	5, 0x40
+     180:      	bf	31, 0x140 <.text+0x140>
+     184:      	bfl	31, 0x144 <.text+0x144>
+     188:      	bfa	31, 0x40
+     18c:      	bfla	31, 0x40
+     190:      	bc 5, 0, 0x150 <.text+0x150>
+     194:      	bcl 5, 0, 0x154 <.text+0x154>
+     198:      	bca 5, 0, 0x40
+     19c:      	bcla 5, 0, 0x40
+     1a0:      	bc 5, 1, 0x160 <.text+0x160>
+     1a4:      	bcl 5, 1, 0x164 <.text+0x164>
+     1a8:      	bca 5, 1, 0x40
+     1ac:      	bcla 5, 1, 0x40
+     1b0:      	bc 5, 2, 0x170 <.text+0x170>
+     1b4:      	bcl 5, 2, 0x174 <.text+0x174>
+     1b8:      	bca 5, 2, 0x40
+     1bc:      	bcla 5, 2, 0x40
+     1c0:      	bc 5, 5, 0x180 <.text+0x180>
+     1c4:      	bcl 5, 5, 0x184 <.text+0x184>
+     1c8:      	bca 5, 5, 0x40
+     1cc:      	bcla 5, 5, 0x40
+     1d0:      	bc 5, 31, 0x190 <.text+0x190>
+     1d4:      	bcl 5, 31, 0x194 <.text+0x194>
+     1d8:      	bca 5, 31, 0x40
+     1dc:      	bcla 5, 31, 0x40
+     1e0:      	bf-	0, 0x1a0 <.text+0x1a0>
+     1e4:      	bfl-	0, 0x1a4 <.text+0x1a4>
+     1e8:      	bfa-	0, 0x40
+     1ec:      	bfla-	0, 0x40
+     1f0:      	bf-	1, 0x1b0 <.text+0x1b0>
+     1f4:      	bfl-	1, 0x1b4 <.text+0x1b4>
+     1f8:      	bfa-	1, 0x40
+     1fc:      	bfla-	1, 0x40
+     200:      	bf-	2, 0x1c0 <.text+0x1c0>
+     204:      	bfl-	2, 0x1c4 <.text+0x1c4>
+     208:      	bfa-	2, 0x40
+     20c:      	bfla-	2, 0x40
+     210:      	bf-	5, 0x1d0 <.text+0x1d0>
+     214:      	bfl-	5, 0x1d4 <.text+0x1d4>
+     218:      	bfa-	5, 0x40
+     21c:      	bfla-	5, 0x40
+     220:      	bf-	31, 0x1e0 <.text+0x1e0>
+     224:      	bfl-	31, 0x1e4 <.text+0x1e4>
+     228:      	bfa-	31, 0x40
+     22c:      	bfla-	31, 0x40
+     230:      	bf+	0, 0x1f0 <.text+0x1f0>
+     234:      	bfl+	0, 0x1f4 <.text+0x1f4>
+     238:      	bfa+	0, 0x40
+     23c:      	bfla+	0, 0x40
+     240:      	bf+	1, 0x200 <.text+0x200>
+     244:      	bfl+	1, 0x204 <.text+0x204>
+     248:      	bfa+	1, 0x40
+     24c:      	bfla+	1, 0x40
+     250:      	bf+	2, 0x210 <.text+0x210>
+     254:      	bfl+	2, 0x214 <.text+0x214>
+     258:      	bfa+	2, 0x40
+     25c:      	bfla+	2, 0x40
+     260:      	bf+	5, 0x220 <.text+0x220>
+     264:      	bfl+	5, 0x224 <.text+0x224>
+     268:      	bfa+	5, 0x40
+     26c:      	bfla+	5, 0x40
+     270:      	bf+	31, 0x230 <.text+0x230>
+     274:      	bfl+	31, 0x234 <.text+0x234>
+     278:      	bfa+	31, 0x40
+     27c:      	bfla+	31, 0x40
+     280:      	bdnzt	0, 0x240 <.text+0x240>
+     284:      	bdnztl	0, 0x244 <.text+0x244>
+     288:      	bdnzta	0, 0x40
+     28c:      	bdnztla	0, 0x40
+     290:      	bdnzt	1, 0x250 <.text+0x250>
+     294:      	bdnztl	1, 0x254 <.text+0x254>
+     298:      	bdnzta	1, 0x40
+     29c:      	bdnztla	1, 0x40
+     2a0:      	bdnzt	2, 0x260 <.text+0x260>
+     2a4:      	bdnztl	2, 0x264 <.text+0x264>
+     2a8:      	bdnzta	2, 0x40
+     2ac:      	bdnztla	2, 0x40
+     2b0:      	bdnzt	5, 0x270 <.text+0x270>
+     2b4:      	bdnztl	5, 0x274 <.text+0x274>
+     2b8:      	bdnzta	5, 0x40
+     2bc:      	bdnztla	5, 0x40
+     2c0:      	bdnzt	31, 0x280 <.text+0x280>
+     2c4:      	bdnztl	31, 0x284 <.text+0x284>
+     2c8:      	bdnzta	31, 0x40
+     2cc:      	bdnztla	31, 0x40
+     2d0:      	bc 9, 0, 0x290 <.text+0x290>
+     2d4:      	bcl 9, 0, 0x294 <.text+0x294>
+     2d8:      	bca 9, 0, 0x40
+     2dc:      	bcla 9, 0, 0x40
+     2e0:      	bc 9, 1, 0x2a0 <.text+0x2a0>
+     2e4:      	bcl 9, 1, 0x2a4 <.text+0x2a4>
+     2e8:      	bca 9, 1, 0x40
+     2ec:      	bcla 9, 1, 0x40
+     2f0:      	bc 9, 2, 0x2b0 <.text+0x2b0>
+     2f4:      	bcl 9, 2, 0x2b4 <.text+0x2b4>
+     2f8:      	bca 9, 2, 0x40
+     2fc:      	bcla 9, 2, 0x40
+     300:      	bc 9, 5, 0x2c0 <.text+0x2c0>
+     304:      	bcl 9, 5, 0x2c4 <.text+0x2c4>
+     308:      	bca 9, 5, 0x40
+     30c:      	bcla 9, 5, 0x40
+     310:      	bc 9, 31, 0x2d0 <.text+0x2d0>
+     314:      	bcl 9, 31, 0x2d4 <.text+0x2d4>
+     318:      	bca 9, 31, 0x40
+     31c:      	bcla 9, 31, 0x40
+     320:      	bdzt	0, 0x2e0 <.text+0x2e0>
+     324:      	bdztl	0, 0x2e4 <.text+0x2e4>
+     328:      	bdzta	0, 0x40
+     32c:      	bdztla	0, 0x40
+     330:      	bdzt	1, 0x2f0 <.text+0x2f0>
+     334:      	bdztl	1, 0x2f4 <.text+0x2f4>
+     338:      	bdzta	1, 0x40
+     33c:      	bdztla	1, 0x40
+     340:      	bdzt	2, 0x300 <.text+0x300>
+     344:      	bdztl	2, 0x304 <.text+0x304>
+     348:      	bdzta	2, 0x40
+     34c:      	bdztla	2, 0x40
+     350:      	bdzt	5, 0x310 <.text+0x310>
+     354:      	bdztl	5, 0x314 <.text+0x314>
+     358:      	bdzta	5, 0x40
+     35c:      	bdztla	5, 0x40
+     360:      	bdzt	31, 0x320 <.text+0x320>
+     364:      	bdztl	31, 0x324 <.text+0x324>
+     368:      	bdzta	31, 0x40
+     36c:      	bdztla	31, 0x40
+     370:      	bc 11, 0, 0x330 <.text+0x330>
+     374:      	bcl 11, 0, 0x334 <.text+0x334>
+     378:      	bca 11, 0, 0x40
+     37c:      	bcla 11, 0, 0x40
+     380:      	bc 11, 1, 0x340 <.text+0x340>
+     384:      	bcl 11, 1, 0x344 <.text+0x344>
+     388:      	bca 11, 1, 0x40
+     38c:      	bcla 11, 1, 0x40
+     390:      	bc 11, 2, 0x350 <.text+0x350>
+     394:      	bcl 11, 2, 0x354 <.text+0x354>
+     398:      	bca 11, 2, 0x40
+     39c:      	bcla 11, 2, 0x40
+     3a0:      	bc 11, 5, 0x360 <.text+0x360>
+     3a4:      	bcl 11, 5, 0x364 <.text+0x364>
+     3a8:      	bca 11, 5, 0x40
+     3ac:      	bcla 11, 5, 0x40
+     3b0:      	bc 11, 31, 0x370 <.text+0x370>
+     3b4:      	bcl 11, 31, 0x374 <.text+0x374>
+     3b8:      	bca 11, 31, 0x40
+     3bc:      	bcla 11, 31, 0x40
+     3c0:      	bt	0, 0x380 <.text+0x380>
+     3c4:      	btl	0, 0x384 <.text+0x384>
+     3c8:      	bta	0, 0x40
+     3cc:      	btla	0, 0x40
+     3d0:      	bt	1, 0x390 <.text+0x390>
+     3d4:      	btl	1, 0x394 <.text+0x394>
+     3d8:      	bta	1, 0x40
+     3dc:      	btla	1, 0x40
+     3e0:      	bt	2, 0x3a0 <.text+0x3a0>
+     3e4:      	btl	2, 0x3a4 <.text+0x3a4>
+     3e8:      	bta	2, 0x40
+     3ec:      	btla	2, 0x40
+     3f0:      	bt	5, 0x3b0 <.text+0x3b0>
+     3f4:      	btl	5, 0x3b4 <.text+0x3b4>
+     3f8:      	bta	5, 0x40
+     3fc:      	btla	5, 0x40
+     400:      	bt	31, 0x3c0 <.text+0x3c0>
+     404:      	btl	31, 0x3c4 <.text+0x3c4>
+     408:      	bta	31, 0x40
+     40c:      	btla	31, 0x40
+     410:      	bc 13, 0, 0x3d0 <.text+0x3d0>
+     414:      	bcl 13, 0, 0x3d4 <.text+0x3d4>
+     418:      	bca 13, 0, 0x40
+     41c:      	bcla 13, 0, 0x40
+     420:      	bc 13, 1, 0x3e0 <.text+0x3e0>
+     424:      	bcl 13, 1, 0x3e4 <.text+0x3e4>
+     428:      	bca 13, 1, 0x40
+     42c:      	bcla 13, 1, 0x40
+     430:      	bc 13, 2, 0x3f0 <.text+0x3f0>
+     434:      	bcl 13, 2, 0x3f4 <.text+0x3f4>
+     438:      	bca 13, 2, 0x40
+     43c:      	bcla 13, 2, 0x40
+     440:      	bc 13, 5, 0x400 <.text+0x400>
+     444:      	bcl 13, 5, 0x404 <.text+0x404>
+     448:      	bca 13, 5, 0x40
+     44c:      	bcla 13, 5, 0x40
+     450:      	bc 13, 31, 0x410 <.text+0x410>
+     454:      	bcl 13, 31, 0x414 <.text+0x414>
+     458:      	bca 13, 31, 0x40
+     45c:      	bcla 13, 31, 0x40
+     460:      	bt-	0, 0x420 <.text+0x420>
+     464:      	btl-	0, 0x424 <.text+0x424>
+     468:      	bta-	0, 0x40
+     46c:      	btla-	0, 0x40
+     470:      	bt-	1, 0x430 <.text+0x430>
+     474:      	btl-	1, 0x434 <.text+0x434>
+     478:      	bta-	1, 0x40
+     47c:      	btla-	1, 0x40
+     480:      	bt-	2, 0x440 <.text+0x440>
+     484:      	btl-	2, 0x444 <.text+0x444>
+     488:      	bta-	2, 0x40
+     48c:      	btla-	2, 0x40
+     490:      	bt-	5, 0x450 <.text+0x450>
+     494:      	btl-	5, 0x454 <.text+0x454>
+     498:      	bta-	5, 0x40
+     49c:      	btla-	5, 0x40
+     4a0:      	bt-	31, 0x460 <.text+0x460>
+     4a4:      	btl-	31, 0x464 <.text+0x464>
+     4a8:      	bta-	31, 0x40
+     4ac:      	btla-	31, 0x40
+     4b0:      	bt+	0, 0x470 <.text+0x470>
+     4b4:      	btl+	0, 0x474 <.text+0x474>
+     4b8:      	bta+	0, 0x40
+     4bc:      	btla+	0, 0x40
+     4c0:      	bt+	1, 0x480 <.text+0x480>
+     4c4:      	btl+	1, 0x484 <.text+0x484>
+     4c8:      	bta+	1, 0x40
+     4cc:      	btla+	1, 0x40
+     4d0:      	bt+	2, 0x490 <.text+0x490>
+     4d4:      	btl+	2, 0x494 <.text+0x494>
+     4d8:      	bta+	2, 0x40
+     4dc:      	btla+	2, 0x40
+     4e0:      	bt+	5, 0x4a0 <.text+0x4a0>
+     4e4:      	btl+	5, 0x4a4 <.text+0x4a4>
+     4e8:      	bta+	5, 0x40
+     4ec:      	btla+	5, 0x40
+     4f0:      	bt+	31, 0x4b0 <.text+0x4b0>
+     4f4:      	btl+	31, 0x4b4 <.text+0x4b4>
+     4f8:      	bta+	31, 0x40
+     4fc:      	btla+	31, 0x40
+     500:      	bdnz 0x4c0 <.text+0x4c0>
+     504:      	bdnzl 0x4c4 <.text+0x4c4>
+     508:      	bdnza 0x40
+     50c:      	bdnzla 0x40
+     510:      	bc 16, 1, 0x4d0 <.text+0x4d0>
+     514:      	bcl 16, 1, 0x4d4 <.text+0x4d4>
+     518:      	bca 16, 1, 0x40
+     51c:      	bcla 16, 1, 0x40
+     520:      	bc 16, 2, 0x4e0 <.text+0x4e0>
+     524:      	bcl 16, 2, 0x4e4 <.text+0x4e4>
+     528:      	bca 16, 2, 0x40
+     52c:      	bcla 16, 2, 0x40
+     530:      	bc 16, 5, 0x4f0 <.text+0x4f0>
+     534:      	bcl 16, 5, 0x4f4 <.text+0x4f4>
+     538:      	bca 16, 5, 0x40
+     53c:      	bcla 16, 5, 0x40
+     540:      	bc 16, 31, 0x500 <.text+0x500>
+     544:      	bcl 16, 31, 0x504 <.text+0x504>
+     548:      	bca 16, 31, 0x40
+     54c:      	bcla 16, 31, 0x40
+     550:      	bc 17, 0, 0x510 <.text+0x510>
+     554:      	bcl 17, 0, 0x514 <.text+0x514>
+     558:      	bca 17, 0, 0x40
+     55c:      	bcla 17, 0, 0x40
+     560:      	bc 17, 1, 0x520 <.text+0x520>
+     564:      	bcl 17, 1, 0x524 <.text+0x524>
+     568:      	bca 17, 1, 0x40
+     56c:      	bcla 17, 1, 0x40
+     570:      	bc 17, 2, 0x530 <.text+0x530>
+     574:      	bcl 17, 2, 0x534 <.text+0x534>
+     578:      	bca 17, 2, 0x40
+     57c:      	bcla 17, 2, 0x40
+     580:      	bc 17, 5, 0x540 <.text+0x540>
+     584:      	bcl 17, 5, 0x544 <.text+0x544>
+     588:      	bca 17, 5, 0x40
+     58c:      	bcla 17, 5, 0x40
+     590:      	bc 17, 31, 0x550 <.text+0x550>
+     594:      	bcl 17, 31, 0x554 <.text+0x554>
+     598:      	bca 17, 31, 0x40
+     59c:      	bcla 17, 31, 0x40
+     5a0:      	bdz 0x560 <.text+0x560>
+     5a4:      	bdzl 0x564 <.text+0x564>
+     5a8:      	bdza 0x40
+     5ac:      	bdzla 0x40
+     5b0:      	bc 18, 1, 0x570 <.text+0x570>
+     5b4:      	bcl 18, 1, 0x574 <.text+0x574>
+     5b8:      	bca 18, 1, 0x40
+     5bc:      	bcla 18, 1, 0x40
+     5c0:      	bc 18, 2, 0x580 <.text+0x580>
+     5c4:      	bcl 18, 2, 0x584 <.text+0x584>
+     5c8:      	bca 18, 2, 0x40
+     5cc:      	bcla 18, 2, 0x40
+     5d0:      	bc 18, 5, 0x590 <.text+0x590>
+     5d4:      	bcl 18, 5, 0x594 <.text+0x594>
+     5d8:      	bca 18, 5, 0x40
+     5dc:      	bcla 18, 5, 0x40
+     5e0:      	bc 18, 31, 0x5a0 <.text+0x5a0>
+     5e4:      	bcl 18, 31, 0x5a4 <.text+0x5a4>
+     5e8:      	bca 18, 31, 0x40
+     5ec:      	bcla 18, 31, 0x40
+     5f0:      	bc 19, 0, 0x5b0 <.text+0x5b0>
+     5f4:      	bcl 19, 0, 0x5b4 <.text+0x5b4>
+     5f8:      	bca 19, 0, 0x40
+     5fc:      	bcla 19, 0, 0x40
+     600:      	bc 19, 1, 0x5c0 <.text+0x5c0>
+     604:      	bcl 19, 1, 0x5c4 <.text+0x5c4>
+     608:      	bca 19, 1, 0x40
+     60c:      	bcla 19, 1, 0x40
+     610:      	bc 19, 2, 0x5d0 <.text+0x5d0>
+     614:      	bcl 19, 2, 0x5d4 <.text+0x5d4>
+     618:      	bca 19, 2, 0x40
+     61c:      	bcla 19, 2, 0x40
+     620:      	bc 19, 5, 0x5e0 <.text+0x5e0>
+     624:      	bcl 19, 5, 0x5e4 <.text+0x5e4>
+     628:      	bca 19, 5, 0x40
+     62c:      	bcla 19, 5, 0x40
+     630:      	bc 19, 31, 0x5f0 <.text+0x5f0>
+     634:      	bcl 19, 31, 0x5f4 <.text+0x5f4>
+     638:      	bca 19, 31, 0x40
+     63c:      	bcla 19, 31, 0x40
+     640:      	bc 20, 0, 0x600 <.text+0x600>
+     644:      	bcl 20, 0, 0x604 <.text+0x604>
+     648:      	bca 20, 0, 0x40
+     64c:      	bcla 20, 0, 0x40
+     650:      	bc 20, 1, 0x610 <.text+0x610>
+     654:      	bcl 20, 1, 0x614 <.text+0x614>
+     658:      	bca 20, 1, 0x40
+     65c:      	bcla 20, 1, 0x40
+     660:      	bc 20, 2, 0x620 <.text+0x620>
+     664:      	bcl 20, 2, 0x624 <.text+0x624>
+     668:      	bca 20, 2, 0x40
+     66c:      	bcla 20, 2, 0x40
+     670:      	bc 20, 5, 0x630 <.text+0x630>
+     674:      	bcl 20, 5, 0x634 <.text+0x634>
+     678:      	bca 20, 5, 0x40
+     67c:      	bcla 20, 5, 0x40
+     680:      	bc 20, 31, 0x640 <.text+0x640>
+     684:      	bcl 20, 31, 0x644 <.text+0x644>
+     688:      	bca 20, 31, 0x40
+     68c:      	bcla 20, 31, 0x40
+     690:      	bc 21, 0, 0x650 <.text+0x650>
+     694:      	bcl 21, 0, 0x654 <.text+0x654>
+     698:      	bca 21, 0, 0x40
+     69c:      	bcla 21, 0, 0x40
+     6a0:      	bc 21, 1, 0x660 <.text+0x660>
+     6a4:      	bcl 21, 1, 0x664 <.text+0x664>
+     6a8:      	bca 21, 1, 0x40
+     6ac:      	bcla 21, 1, 0x40
+     6b0:      	bc 21, 2, 0x670 <.text+0x670>
+     6b4:      	bcl 21, 2, 0x674 <.text+0x674>
+     6b8:      	bca 21, 2, 0x40
+     6bc:      	bcla 21, 2, 0x40
+     6c0:      	bc 21, 5, 0x680 <.text+0x680>
+     6c4:      	bcl 21, 5, 0x684 <.text+0x684>
+     6c8:      	bca 21, 5, 0x40
+     6cc:      	bcla 21, 5, 0x40
+     6d0:      	bc 21, 31, 0x690 <.text+0x690>
+     6d4:      	bcl 21, 31, 0x694 <.text+0x694>
+     6d8:      	bca 21, 31, 0x40
+     6dc:      	bcla 21, 31, 0x40
+     6e0:      	bc 22, 0, 0x6a0 <.text+0x6a0>
+     6e4:      	bcl 22, 0, 0x6a4 <.text+0x6a4>
+     6e8:      	bca 22, 0, 0x40
+     6ec:      	bcla 22, 0, 0x40
+     6f0:      	bc 22, 1, 0x6b0 <.text+0x6b0>
+     6f4:      	bcl 22, 1, 0x6b4 <.text+0x6b4>
+     6f8:      	bca 22, 1, 0x40
+     6fc:      	bcla 22, 1, 0x40
+     700:      	bc 22, 2, 0x6c0 <.text+0x6c0>
+     704:      	bcl 22, 2, 0x6c4 <.text+0x6c4>
+     708:      	bca 22, 2, 0x40
+     70c:      	bcla 22, 2, 0x40
+     710:      	bc 22, 5, 0x6d0 <.text+0x6d0>
+     714:      	bcl 22, 5, 0x6d4 <.text+0x6d4>
+     718:      	bca 22, 5, 0x40
+     71c:      	bcla 22, 5, 0x40
+     720:      	bc 22, 31, 0x6e0 <.text+0x6e0>
+     724:      	bcl 22, 31, 0x6e4 <.text+0x6e4>
+     728:      	bca 22, 31, 0x40
+     72c:      	bcla 22, 31, 0x40
+     730:      	bc 23, 0, 0x6f0 <.text+0x6f0>
+     734:      	bcl 23, 0, 0x6f4 <.text+0x6f4>
+     738:      	bca 23, 0, 0x40
+     73c:      	bcla 23, 0, 0x40
+     740:      	bc 23, 1, 0x700 <.text+0x700>
+     744:      	bcl 23, 1, 0x704 <.text+0x704>
+     748:      	bca 23, 1, 0x40
+     74c:      	bcla 23, 1, 0x40
+     750:      	bc 23, 2, 0x710 <.text+0x710>
+     754:      	bcl 23, 2, 0x714 <.text+0x714>
+     758:      	bca 23, 2, 0x40
+     75c:      	bcla 23, 2, 0x40
+     760:      	bc 23, 5, 0x720 <.text+0x720>
+     764:      	bcl 23, 5, 0x724 <.text+0x724>
+     768:      	bca 23, 5, 0x40
+     76c:      	bcla 23, 5, 0x40
+     770:      	bc 23, 31, 0x730 <.text+0x730>
+     774:      	bcl 23, 31, 0x734 <.text+0x734>
+     778:      	bca 23, 31, 0x40
+     77c:      	bcla 23, 31, 0x40
+     780:      	bdnz- 0x740 <.text+0x740>
+     784:      	bdnzl- 0x744 <.text+0x744>
+     788:      	bdnza- 0x40
+     78c:      	bdnzla- 0x40
+     790:      	bc 24, 1, 0x750 <.text+0x750>
+     794:      	bcl 24, 1, 0x754 <.text+0x754>
+     798:      	bca 24, 1, 0x40
+     79c:      	bcla 24, 1, 0x40
+     7a0:      	bc 24, 2, 0x760 <.text+0x760>
+     7a4:      	bcl 24, 2, 0x764 <.text+0x764>
+     7a8:      	bca 24, 2, 0x40
+     7ac:      	bcla 24, 2, 0x40
+     7b0:      	bc 24, 5, 0x770 <.text+0x770>
+     7b4:      	bcl 24, 5, 0x774 <.text+0x774>
+     7b8:      	bca 24, 5, 0x40
+     7bc:      	bcla 24, 5, 0x40
+     7c0:      	bc 24, 31, 0x780 <.text+0x780>
+     7c4:      	bcl 24, 31, 0x784 <.text+0x784>
+     7c8:      	bca 24, 31, 0x40
+     7cc:      	bcla 24, 31, 0x40
+     7d0:      	bdnz+ 0x790 <.text+0x790>
+     7d4:      	bdnzl+ 0x794 <.text+0x794>
+     7d8:      	bdnza+ 0x40
+     7dc:      	bdnzla+ 0x40
+     7e0:      	bc 25, 1, 0x7a0 <.text+0x7a0>
+     7e4:      	bcl 25, 1, 0x7a4 <.text+0x7a4>
+     7e8:      	bca 25, 1, 0x40
+     7ec:      	bcla 25, 1, 0x40
+     7f0:      	bc 25, 2, 0x7b0 <.text+0x7b0>
+     7f4:      	bcl 25, 2, 0x7b4 <.text+0x7b4>
+     7f8:      	bca 25, 2, 0x40
+     7fc:      	bcla 25, 2, 0x40
+     800:      	bc 25, 5, 0x7c0 <.text+0x7c0>
+     804:      	bcl 25, 5, 0x7c4 <.text+0x7c4>
+     808:      	bca 25, 5, 0x40
+     80c:      	bcla 25, 5, 0x40
+     810:      	bc 25, 31, 0x7d0 <.text+0x7d0>
+     814:      	bcl 25, 31, 0x7d4 <.text+0x7d4>
+     818:      	bca 25, 31, 0x40
+     81c:      	bcla 25, 31, 0x40
+     820:      	bdz- 0x7e0 <.text+0x7e0>
+     824:      	bdzl- 0x7e4 <.text+0x7e4>
+     828:      	bdza- 0x40
+     82c:      	bdzla- 0x40
+     830:      	bc 26, 1, 0x7f0 <.text+0x7f0>
+     834:      	bcl 26, 1, 0x7f4 <.text+0x7f4>
+     838:      	bca 26, 1, 0x40
+     83c:      	bcla 26, 1, 0x40
+     840:      	bc 26, 2, 0x800 <.text+0x800>
+     844:      	bcl 26, 2, 0x804 <.text+0x804>
+     848:      	bca 26, 2, 0x40
+     84c:      	bcla 26, 2, 0x40
+     850:      	bc 26, 5, 0x810 <.text+0x810>
+     854:      	bcl 26, 5, 0x814 <.text+0x814>
+     858:      	bca 26, 5, 0x40
+     85c:      	bcla 26, 5, 0x40
+     860:      	bc 26, 31, 0x820 <.text+0x820>
+     864:      	bcl 26, 31, 0x824 <.text+0x824>
+     868:      	bca 26, 31, 0x40
+     86c:      	bcla 26, 31, 0x40
+     870:      	bdz+ 0x830 <.text+0x830>
+     874:      	bdzl+ 0x834 <.text+0x834>
+     878:      	bdza+ 0x40
+     87c:      	bdzla+ 0x40
+     880:      	bc 27, 1, 0x840 <.text+0x840>
+     884:      	bcl 27, 1, 0x844 <.text+0x844>
+     888:      	bca 27, 1, 0x40
+     88c:      	bcla 27, 1, 0x40
+     890:      	bc 27, 2, 0x850 <.text+0x850>
+     894:      	bcl 27, 2, 0x854 <.text+0x854>
+     898:      	bca 27, 2, 0x40
+     89c:      	bcla 27, 2, 0x40
+     8a0:      	bc 27, 5, 0x860 <.text+0x860>
+     8a4:      	bcl 27, 5, 0x864 <.text+0x864>
+     8a8:      	bca 27, 5, 0x40
+     8ac:      	bcla 27, 5, 0x40
+     8b0:      	bc 27, 31, 0x870 <.text+0x870>
+     8b4:      	bcl 27, 31, 0x874 <.text+0x874>
+     8b8:      	bca 27, 31, 0x40
+     8bc:      	bcla 27, 31, 0x40
+     8c0:      	bc 28, 0, 0x880 <.text+0x880>
+     8c4:      	bcl 28, 0, 0x884 <.text+0x884>
+     8c8:      	bca 28, 0, 0x40
+     8cc:      	bcla 28, 0, 0x40
+     8d0:      	bc 28, 1, 0x890 <.text+0x890>
+     8d4:      	bcl 28, 1, 0x894 <.text+0x894>
+     8d8:      	bca 28, 1, 0x40
+     8dc:      	bcla 28, 1, 0x40
+     8e0:      	bc 28, 2, 0x8a0 <.text+0x8a0>
+     8e4:      	bcl 28, 2, 0x8a4 <.text+0x8a4>
+     8e8:      	bca 28, 2, 0x40
+     8ec:      	bcla 28, 2, 0x40
+     8f0:      	bc 28, 5, 0x8b0 <.text+0x8b0>
+     8f4:      	bcl 28, 5, 0x8b4 <.text+0x8b4>
+     8f8:      	bca 28, 5, 0x40
+     8fc:      	bcla 28, 5, 0x40
+     900:      	bc 28, 31, 0x8c0 <.text+0x8c0>
+     904:      	bcl 28, 31, 0x8c4 <.text+0x8c4>
+     908:      	bca 28, 31, 0x40
+     90c:      	bcla 28, 31, 0x40
+     910:      	bc 29, 0, 0x8d0 <.text+0x8d0>
+     914:      	bcl 29, 0, 0x8d4 <.text+0x8d4>
+     918:      	bca 29, 0, 0x40
+     91c:      	bcla 29, 0, 0x40
+     920:      	bc 29, 1, 0x8e0 <.text+0x8e0>
+     924:      	bcl 29, 1, 0x8e4 <.text+0x8e4>
+     928:      	bca 29, 1, 0x40
+     92c:      	bcla 29, 1, 0x40
+     930:      	bc 29, 2, 0x8f0 <.text+0x8f0>
+     934:      	bcl 29, 2, 0x8f4 <.text+0x8f4>
+     938:      	bca 29, 2, 0x40
+     93c:      	bcla 29, 2, 0x40
+     940:      	bc 29, 5, 0x900 <.text+0x900>
+     944:      	bcl 29, 5, 0x904 <.text+0x904>
+     948:      	bca 29, 5, 0x40
+     94c:      	bcla 29, 5, 0x40
+     950:      	bc 29, 31, 0x910 <.text+0x910>
+     954:      	bcl 29, 31, 0x914 <.text+0x914>
+     958:      	bca 29, 31, 0x40
+     95c:      	bcla 29, 31, 0x40
+     960:      	bc 30, 0, 0x920 <.text+0x920>
+     964:      	bcl 30, 0, 0x924 <.text+0x924>
+     968:      	bca 30, 0, 0x40
+     96c:      	bcla 30, 0, 0x40
+     970:      	bc 30, 1, 0x930 <.text+0x930>
+     974:      	bcl 30, 1, 0x934 <.text+0x934>
+     978:      	bca 30, 1, 0x40
+     97c:      	bcla 30, 1, 0x40
+     980:      	bc 30, 2, 0x940 <.text+0x940>
+     984:      	bcl 30, 2, 0x944 <.text+0x944>
+     988:      	bca 30, 2, 0x40
+     98c:      	bcla 30, 2, 0x40
+     990:      	bc 30, 5, 0x950 <.text+0x950>
+     994:      	bcl 30, 5, 0x954 <.text+0x954>
+     998:      	bca 30, 5, 0x40
+     99c:      	bcla 30, 5, 0x40
+     9a0:      	bc 30, 31, 0x960 <.text+0x960>
+     9a4:      	bcl 30, 31, 0x964 <.text+0x964>
+     9a8:      	bca 30, 31, 0x40
+     9ac:      	bcla 30, 31, 0x40
+     9b0:      	bc 31, 0, 0x970 <.text+0x970>
+     9b4:      	bcl 31, 0, 0x974 <.text+0x974>
+     9b8:      	bca 31, 0, 0x40
+     9bc:      	bcla 31, 0, 0x40
+     9c0:      	bc 31, 1, 0x980 <.text+0x980>
+     9c4:      	bcl 31, 1, 0x984 <.text+0x984>
+     9c8:      	bca 31, 1, 0x40
+     9cc:      	bcla 31, 1, 0x40
+     9d0:      	bc 31, 2, 0x990 <.text+0x990>
+     9d4:      	bcl 31, 2, 0x994 <.text+0x994>
+     9d8:      	bca 31, 2, 0x40
+     9dc:      	bcla 31, 2, 0x40
+     9e0:      	bc 31, 5, 0x9a0 <.text+0x9a0>
+     9e4:      	bcl 31, 5, 0x9a4 <.text+0x9a4>
+     9e8:      	bca 31, 5, 0x40
+     9ec:      	bcla 31, 5, 0x40
+     9f0:      	bc 31, 31, 0x9b0 <.text+0x9b0>
+     9f4:      	bcl 31, 31, 0x9b4 <.text+0x9b4>
+     9f8:      	bca 31, 31, 0x40
+     9fc:      	bcla 31, 31, 0x40
+     a00:      	bclr	0, 0
+     a04:      	bclr 0, 0, 1
+     a08:      	bclrl	0, 0
+     a0c:      	bclrl 0, 0, 1
+     a10:      	bcctr	0, 0
+     a14:      	bcctr 0, 0, 1
+     a18:      	bcctrl	0, 0
+     a1c:      	bcctrl 0, 0, 1
+     a20:      	bclr	0, 2
+     a24:      	bclr 0, 2, 1
+     a28:      	bclrl	0, 2
+     a2c:      	bclrl 0, 2, 1
+     a30:      	bcctr	0, 2
+     a34:      	bcctr 0, 2, 1
+     a38:      	bcctrl	0, 2
+     a3c:      	bcctrl 0, 2, 1
+     a40:      	bclr	1, 0
+     a44:      	bclr 1, 0, 1
+     a48:      	bclrl	1, 0
+     a4c:      	bclrl 1, 0, 1
+     a50:      	bcctr	1, 0
+     a54:      	bcctr 1, 0, 1
+     a58:      	bcctrl	1, 0
+     a5c:      	bcctrl 1, 0, 1
+     a60:      	bclr	1, 2
+     a64:      	bclr 1, 2, 1
+     a68:      	bclrl	1, 2
+     a6c:      	bclrl 1, 2, 1
+     a70:      	bcctr	1, 2
+     a74:      	bcctr 1, 2, 1
+     a78:      	bcctrl	1, 2
+     a7c:      	bcctrl 1, 2, 1
+     a80:      	bclr	2, 0
+     a84:      	bclr 2, 0, 1
+     a88:      	bclrl	2, 0
+     a8c:      	bclrl 2, 0, 1
+     a90:      	bcctr	2, 0
+     a94:      	bcctr 2, 0, 1
+     a98:      	bcctrl	2, 0
+     a9c:      	bcctrl 2, 0, 1
+     aa0:      	bclr	2, 2
+     aa4:      	bclr 2, 2, 1
+     aa8:      	bclrl	2, 2
+     aac:      	bclrl 2, 2, 1
+     ab0:      	bcctr	2, 2
+     ab4:      	bcctr 2, 2, 1
+     ab8:      	bcctrl	2, 2
+     abc:      	bcctrl 2, 2, 1
+     ac0:      	bclr	3, 0
+     ac4:      	bclr 3, 0, 1
+     ac8:      	bclrl	3, 0
+     acc:      	bclrl 3, 0, 1
+     ad0:      	bcctr	3, 0
+     ad4:      	bcctr 3, 0, 1
+     ad8:      	bcctrl	3, 0
+     adc:      	bcctrl 3, 0, 1
+     ae0:      	bclr	3, 2
+     ae4:      	bclr 3, 2, 1
+     ae8:      	bclrl	3, 2
+     aec:      	bclrl 3, 2, 1
+     af0:      	bcctr	3, 2
+     af4:      	bcctr 3, 2, 1
+     af8:      	bcctrl	3, 2
+     afc:      	bcctrl 3, 2, 1
+     b00:      	bclr	4, 0
+     b04:      	bclr 4, 0, 1
+     b08:      	bclrl	4, 0
+     b0c:      	bclrl 4, 0, 1
+     b10:      	bcctr	4, 0
+     b14:      	bcctr 4, 0, 1
+     b18:      	bcctrl	4, 0
+     b1c:      	bcctrl 4, 0, 1
+     b20:      	bclr	4, 2
+     b24:      	bclr 4, 2, 1
+     b28:      	bclrl	4, 2
+     b2c:      	bclrl 4, 2, 1
+     b30:      	bcctr	4, 2
+     b34:      	bcctr 4, 2, 1
+     b38:      	bcctrl	4, 2
+     b3c:      	bcctrl 4, 2, 1
+     b40:      	bclr	5, 0
+     b44:      	bclr 5, 0, 1
+     b48:      	bclrl	5, 0
+     b4c:      	bclrl 5, 0, 1
+     b50:      	bcctr	5, 0
+     b54:      	bcctr 5, 0, 1
+     b58:      	bcctrl	5, 0
+     b5c:      	bcctrl 5, 0, 1
+     b60:      	bclr	5, 2
+     b64:      	bclr 5, 2, 1
+     b68:      	bclrl	5, 2
+     b6c:      	bclrl 5, 2, 1
+     b70:      	bcctr	5, 2
+     b74:      	bcctr 5, 2, 1
+     b78:      	bcctrl	5, 2
+     b7c:      	bcctrl 5, 2, 1
+     b80:      	bclr	6, 0
+     b84:      	bclr 6, 0, 1
+     b88:      	bclrl	6, 0
+     b8c:      	bclrl 6, 0, 1
+     b90:      	bcctr	6, 0
+     b94:      	bcctr 6, 0, 1
+     b98:      	bcctrl	6, 0
+     b9c:      	bcctrl 6, 0, 1
+     ba0:      	bclr	6, 2
+     ba4:      	bclr 6, 2, 1
+     ba8:      	bclrl	6, 2
+     bac:      	bclrl 6, 2, 1
+     bb0:      	bcctr	6, 2
+     bb4:      	bcctr 6, 2, 1
+     bb8:      	bcctrl	6, 2
+     bbc:      	bcctrl 6, 2, 1
+     bc0:      	bclr	7, 0
+     bc4:      	bclr 7, 0, 1
+     bc8:      	bclrl	7, 0
+     bcc:      	bclrl 7, 0, 1
+     bd0:      	bcctr	7, 0
+     bd4:      	bcctr 7, 0, 1
+     bd8:      	bcctrl	7, 0
+     bdc:      	bcctrl 7, 0, 1
+     be0:      	bclr	7, 2
+     be4:      	bclr 7, 2, 1
+     be8:      	bclrl	7, 2
+     bec:      	bclrl 7, 2, 1
+     bf0:      	bcctr	7, 2
+     bf4:      	bcctr 7, 2, 1
+     bf8:      	bcctrl	7, 2
+     bfc:      	bcctrl 7, 2, 1
+     c00:      	bclr	8, 0
+     c04:      	bclr 8, 0, 1
+     c08:      	bclrl	8, 0
+     c0c:      	bclrl 8, 0, 1
+     c10:      	bcctr	8, 0
+     c14:      	bcctr 8, 0, 1
+     c18:      	bcctrl	8, 0
+     c1c:      	bcctrl 8, 0, 1
+     c20:      	bclr	8, 2
+     c24:      	bclr 8, 2, 1
+     c28:      	bclrl	8, 2
+     c2c:      	bclrl 8, 2, 1
+     c30:      	bcctr	8, 2
+     c34:      	bcctr 8, 2, 1
+     c38:      	bcctrl	8, 2
+     c3c:      	bcctrl 8, 2, 1
+     c40:      	bclr	9, 0
+     c44:      	bclr 9, 0, 1
+     c48:      	bclrl	9, 0
+     c4c:      	bclrl 9, 0, 1
+     c50:      	bcctr	9, 0
+     c54:      	bcctr 9, 0, 1
+     c58:      	bcctrl	9, 0
+     c5c:      	bcctrl 9, 0, 1
+     c60:      	bclr	9, 2
+     c64:      	bclr 9, 2, 1
+     c68:      	bclrl	9, 2
+     c6c:      	bclrl 9, 2, 1
+     c70:      	bcctr	9, 2
+     c74:      	bcctr 9, 2, 1
+     c78:      	bcctrl	9, 2
+     c7c:      	bcctrl 9, 2, 1
+     c80:      	bclr	10, 0
+     c84:      	bclr 10, 0, 1
+     c88:      	bclrl	10, 0
+     c8c:      	bclrl 10, 0, 1
+     c90:      	bcctr	10, 0
+     c94:      	bcctr 10, 0, 1
+     c98:      	bcctrl	10, 0
+     c9c:      	bcctrl 10, 0, 1
+     ca0:      	bclr	10, 2
+     ca4:      	bclr 10, 2, 1
+     ca8:      	bclrl	10, 2
+     cac:      	bclrl 10, 2, 1
+     cb0:      	bcctr	10, 2
+     cb4:      	bcctr 10, 2, 1
+     cb8:      	bcctrl	10, 2
+     cbc:      	bcctrl 10, 2, 1
+     cc0:      	bclr	11, 0
+     cc4:      	bclr 11, 0, 1
+     cc8:      	bclrl	11, 0
+     ccc:      	bclrl 11, 0, 1
+     cd0:      	bcctr	11, 0
+     cd4:      	bcctr 11, 0, 1
+     cd8:      	bcctrl	11, 0
+     cdc:      	bcctrl 11, 0, 1
+     ce0:      	bclr	11, 2
+     ce4:      	bclr 11, 2, 1
+     ce8:      	bclrl	11, 2
+     cec:      	bclrl 11, 2, 1
+     cf0:      	bcctr	11, 2
+     cf4:      	bcctr 11, 2, 1
+     cf8:      	bcctrl	11, 2
+     cfc:      	bcctrl 11, 2, 1
+     d00:      	bclr	12, 0
+     d04:      	bclr 12, 0, 1
+     d08:      	bclrl	12, 0
+     d0c:      	bclrl 12, 0, 1
+     d10:      	bcctr	12, 0
+     d14:      	bcctr 12, 0, 1
+     d18:      	bcctrl	12, 0
+     d1c:      	bcctrl 12, 0, 1
+     d20:      	bclr	12, 2
+     d24:      	bclr 12, 2, 1
+     d28:      	bclrl	12, 2
+     d2c:      	bclrl 12, 2, 1
+     d30:      	bcctr	12, 2
+     d34:      	bcctr 12, 2, 1
+     d38:      	bcctrl	12, 2
+     d3c:      	bcctrl 12, 2, 1
+     d40:      	bclr	13, 0
+     d44:      	bclr 13, 0, 1
+     d48:      	bclrl	13, 0
+     d4c:      	bclrl 13, 0, 1
+     d50:      	bcctr	13, 0
+     d54:      	bcctr 13, 0, 1
+     d58:      	bcctrl	13, 0
+     d5c:      	bcctrl 13, 0, 1
+     d60:      	bclr	13, 2
+     d64:      	bclr 13, 2, 1
+     d68:      	bclrl	13, 2
+     d6c:      	bclrl 13, 2, 1
+     d70:      	bcctr	13, 2
+     d74:      	bcctr 13, 2, 1
+     d78:      	bcctrl	13, 2
+     d7c:      	bcctrl 13, 2, 1
+     d80:      	bclr	14, 0
+     d84:      	bclr 14, 0, 1
+     d88:      	bclrl	14, 0
+     d8c:      	bclrl 14, 0, 1
+     d90:      	bcctr	14, 0
+     d94:      	bcctr 14, 0, 1
+     d98:      	bcctrl	14, 0
+     d9c:      	bcctrl 14, 0, 1
+     da0:      	bclr	14, 2
+     da4:      	bclr 14, 2, 1
+     da8:      	bclrl	14, 2
+     dac:      	bclrl 14, 2, 1
+     db0:      	bcctr	14, 2
+     db4:      	bcctr 14, 2, 1
+     db8:      	bcctrl	14, 2
+     dbc:      	bcctrl 14, 2, 1
+     dc0:      	bclr	15, 0
+     dc4:      	bclr 15, 0, 1
+     dc8:      	bclrl	15, 0
+     dcc:      	bclrl 15, 0, 1
+     dd0:      	bcctr	15, 0
+     dd4:      	bcctr 15, 0, 1
+     dd8:      	bcctrl	15, 0
+     ddc:      	bcctrl 15, 0, 1
+     de0:      	bclr	15, 2
+     de4:      	bclr 15, 2, 1
+     de8:      	bclrl	15, 2
+     dec:      	bclrl 15, 2, 1
+     df0:      	bcctr	15, 2
+     df4:      	bcctr 15, 2, 1
+     df8:      	bcctrl	15, 2
+     dfc:      	bcctrl 15, 2, 1
+     e00:      	bdnzlr
+     e04:      	bclr 16, 0, 1
+     e08:      	bdnzlrl
+     e0c:      	bclrl 16, 0, 1
+     e10:      	bcctr	16, 0
+     e14:      	bcctr 16, 0, 1
+     e18:      	bcctrl	16, 0
+     e1c:      	bcctrl 16, 0, 1
+     e20:      	bclr	16, 2
+     e24:      	bclr 16, 2, 1
+     e28:      	bclrl	16, 2
+     e2c:      	bclrl 16, 2, 1
+     e30:      	bcctr	16, 2
+     e34:      	bcctr 16, 2, 1
+     e38:      	bcctrl	16, 2
+     e3c:      	bcctrl 16, 2, 1
+     e40:      	bclr	17, 0
+     e44:      	bclr 17, 0, 1
+     e48:      	bclrl	17, 0
+     e4c:      	bclrl 17, 0, 1
+     e50:      	bcctr	17, 0
+     e54:      	bcctr 17, 0, 1
+     e58:      	bcctrl	17, 0
+     e5c:      	bcctrl 17, 0, 1
+     e60:      	bclr	17, 2
+     e64:      	bclr 17, 2, 1
+     e68:      	bclrl	17, 2
+     e6c:      	bclrl 17, 2, 1
+     e70:      	bcctr	17, 2
+     e74:      	bcctr 17, 2, 1
+     e78:      	bcctrl	17, 2
+     e7c:      	bcctrl 17, 2, 1
+     e80:      	bdzlr
+     e84:      	bclr 18, 0, 1
+     e88:      	bdzlrl
+     e8c:      	bclrl 18, 0, 1
+     e90:      	bcctr	18, 0
+     e94:      	bcctr 18, 0, 1
+     e98:      	bcctrl	18, 0
+     e9c:      	bcctrl 18, 0, 1
+     ea0:      	bclr	18, 2
+     ea4:      	bclr 18, 2, 1
+     ea8:      	bclrl	18, 2
+     eac:      	bclrl 18, 2, 1
+     eb0:      	bcctr	18, 2
+     eb4:      	bcctr 18, 2, 1
+     eb8:      	bcctrl	18, 2
+     ebc:      	bcctrl 18, 2, 1
+     ec0:      	bclr	19, 0
+     ec4:      	bclr 19, 0, 1
+     ec8:      	bclrl	19, 0
+     ecc:      	bclrl 19, 0, 1
+     ed0:      	bcctr	19, 0
+     ed4:      	bcctr 19, 0, 1
+     ed8:      	bcctrl	19, 0
+     edc:      	bcctrl 19, 0, 1
+     ee0:      	bclr	19, 2
+     ee4:      	bclr 19, 2, 1
+     ee8:      	bclrl	19, 2
+     eec:      	bclrl 19, 2, 1
+     ef0:      	bcctr	19, 2
+     ef4:      	bcctr 19, 2, 1
+     ef8:      	bcctrl	19, 2
+     efc:      	bcctrl 19, 2, 1
+     f00:      	blr
+     f04:      	bclr 20, 0, 1
+     f08:      	blrl
+     f0c:      	bclrl 20, 0, 1
+     f10:      	bctr
+     f14:      	bcctr 20, 0, 1
+     f18:      	bctrl
+     f1c:      	bcctrl 20, 0, 1
+     f20:      	bclr	20, 2
+     f24:      	bclr 20, 2, 1
+     f28:      	bclrl	20, 2
+     f2c:      	bclrl 20, 2, 1
+     f30:      	bcctr	20, 2
+     f34:      	bcctr 20, 2, 1
+     f38:      	bcctrl	20, 2
+     f3c:      	bcctrl 20, 2, 1
+     f40:      	bclr	21, 0
+     f44:      	bclr 21, 0, 1
+     f48:      	bclrl	21, 0
+     f4c:      	bclrl 21, 0, 1
+     f50:      	bcctr	21, 0
+     f54:      	bcctr 21, 0, 1
+     f58:      	bcctrl	21, 0
+     f5c:      	bcctrl 21, 0, 1
+     f60:      	bclr	21, 2
+     f64:      	bclr 21, 2, 1
+     f68:      	bclrl	21, 2
+     f6c:      	bclrl 21, 2, 1
+     f70:      	bcctr	21, 2
+     f74:      	bcctr 21, 2, 1
+     f78:      	bcctrl	21, 2
+     f7c:      	bcctrl 21, 2, 1
+     f80:      	bclr	22, 0
+     f84:      	bclr 22, 0, 1
+     f88:      	bclrl	22, 0
+     f8c:      	bclrl 22, 0, 1
+     f90:      	bcctr	22, 0
+     f94:      	bcctr 22, 0, 1
+     f98:      	bcctrl	22, 0
+     f9c:      	bcctrl 22, 0, 1
+     fa0:      	bclr	22, 2
+     fa4:      	bclr 22, 2, 1
+     fa8:      	bclrl	22, 2
+     fac:      	bclrl 22, 2, 1
+     fb0:      	bcctr	22, 2
+     fb4:      	bcctr 22, 2, 1
+     fb8:      	bcctrl	22, 2
+     fbc:      	bcctrl 22, 2, 1
+     fc0:      	bclr	23, 0
+     fc4:      	bclr 23, 0, 1
+     fc8:      	bclrl	23, 0
+     fcc:      	bclrl 23, 0, 1
+     fd0:      	bcctr	23, 0
+     fd4:      	bcctr 23, 0, 1
+     fd8:      	bcctrl	23, 0
+     fdc:      	bcctrl 23, 0, 1
+     fe0:      	bclr	23, 2
+     fe4:      	bclr 23, 2, 1
+     fe8:      	bclrl	23, 2
+     fec:      	bclrl 23, 2, 1
+     ff0:      	bcctr	23, 2
+     ff4:      	bcctr 23, 2, 1
+     ff8:      	bcctrl	23, 2
+     ffc:      	bcctrl 23, 2, 1
+    1000:      	bdnzlr-
+    1004:      	bclr 24, 0, 1
+    1008:      	bdnzlrl-
+    100c:      	bclrl 24, 0, 1
+    1010:      	bcctr	24, 0
+    1014:      	bcctr 24, 0, 1
+    1018:      	bcctrl	24, 0
+    101c:      	bcctrl 24, 0, 1
+    1020:      	bclr	24, 2
+    1024:      	bclr 24, 2, 1
+    1028:      	bclrl	24, 2
+    102c:      	bclrl 24, 2, 1
+    1030:      	bcctr	24, 2
+    1034:      	bcctr 24, 2, 1
+    1038:      	bcctrl	24, 2
+    103c:      	bcctrl 24, 2, 1
+    1040:      	bdnzlr+
+    1044:      	bclr 25, 0, 1
+    1048:      	bdnzlrl+
+    104c:      	bclrl 25, 0, 1
+    1050:      	bcctr	25, 0
+    1054:      	bcctr 25, 0, 1
+    1058:      	bcctrl	25, 0
+    105c:      	bcctrl 25, 0, 1
+    1060:      	bclr	25, 2
+    1064:      	bclr 25, 2, 1
+    1068:      	bclrl	25, 2
+    106c:      	bclrl 25, 2, 1
+    1070:      	bcctr	25, 2
+    1074:      	bcctr 25, 2, 1
+    1078:      	bcctrl	25, 2
+    107c:      	bcctrl 25, 2, 1
+    1080:      	bdzlr-
+    1084:      	bclr 26, 0, 1
+    1088:      	bdzlrl-
+    108c:      	bclrl 26, 0, 1
+    1090:      	bcctr	26, 0
+    1094:      	bcctr 26, 0, 1
+    1098:      	bcctrl	26, 0
+    109c:      	bcctrl 26, 0, 1
+    10a0:      	bclr	26, 2
+    10a4:      	bclr 26, 2, 1
+    10a8:      	bclrl	26, 2
+    10ac:      	bclrl 26, 2, 1
+    10b0:      	bcctr	26, 2
+    10b4:      	bcctr 26, 2, 1
+    10b8:      	bcctrl	26, 2
+    10bc:      	bcctrl 26, 2, 1
+    10c0:      	bdzlr+
+    10c4:      	bclr 27, 0, 1
+    10c8:      	bdzlrl+
+    10cc:      	bclrl 27, 0, 1
+    10d0:      	bcctr	27, 0
+    10d4:      	bcctr 27, 0, 1
+    10d8:      	bcctrl	27, 0
+    10dc:      	bcctrl 27, 0, 1
+    10e0:      	bclr	27, 2
+    10e4:      	bclr 27, 2, 1
+    10e8:      	bclrl	27, 2
+    10ec:      	bclrl 27, 2, 1
+    10f0:      	bcctr	27, 2
+    10f4:      	bcctr 27, 2, 1
+    10f8:      	bcctrl	27, 2
+    10fc:      	bcctrl 27, 2, 1
+    1100:      	bclr	28, 0
+    1104:      	bclr 28, 0, 1
+    1108:      	bclrl	28, 0
+    110c:      	bclrl 28, 0, 1
+    1110:      	bcctr	28, 0
+    1114:      	bcctr 28, 0, 1
+    1118:      	bcctrl	28, 0
+    111c:      	bcctrl 28, 0, 1
+    1120:      	bclr	28, 2
+    1124:      	bclr 28, 2, 1
+    1128:      	bclrl	28, 2
+    112c:      	bclrl 28, 2, 1
+    1130:      	bcctr	28, 2
+    1134:      	bcctr 28, 2, 1
+    1138:      	bcctrl	28, 2
+    113c:      	bcctrl 28, 2, 1
+    1140:      	bclr	29, 0
+    1144:      	bclr 29, 0, 1
+    1148:      	bclrl	29, 0
+    114c:      	bclrl 29, 0, 1
+    1150:      	bcctr	29, 0
+    1154:      	bcctr 29, 0, 1
+    1158:      	bcctrl	29, 0
+    115c:      	bcctrl 29, 0, 1
+    1160:      	bclr	29, 2
+    1164:      	bclr 29, 2, 1
+    1168:      	bclrl	29, 2
+    116c:      	bclrl 29, 2, 1
+    1170:      	bcctr	29, 2
+    1174:      	bcctr 29, 2, 1
+    1178:      	bcctrl	29, 2
+    117c:      	bcctrl 29, 2, 1
+    1180:      	bclr	30, 0
+    1184:      	bclr 30, 0, 1
+    1188:      	bclrl	30, 0
+    118c:      	bclrl 30, 0, 1
+    1190:      	bcctr	30, 0
+    1194:      	bcctr 30, 0, 1
+    1198:      	bcctrl	30, 0
+    119c:      	bcctrl 30, 0, 1
+    11a0:      	bclr	30, 2
+    11a4:      	bclr 30, 2, 1
+    11a8:      	bclrl	30, 2
+    11ac:      	bclrl 30, 2, 1
+    11b0:      	bcctr	30, 2
+    11b4:      	bcctr 30, 2, 1
+    11b8:      	bcctrl	30, 2
+    11bc:      	bcctrl 30, 2, 1
+    11c0:      	bclr	31, 0
+    11c4:      	bclr 31, 0, 1
+    11c8:      	bclrl	31, 0
+    11cc:      	bclrl 31, 0, 1
+    11d0:      	bcctr	31, 0
+    11d4:      	bcctr 31, 0, 1
+    11d8:      	bcctrl	31, 0
+    11dc:      	bcctrl 31, 0, 1
+    11e0:      	bclr	31, 2
+    11e4:      	bclr 31, 2, 1
+    11e8:      	bclrl	31, 2
+    11ec:      	bclrl 31, 2, 1
+    11f0:      	bcctr	31, 2
+    11f4:      	bcctr 31, 2, 1
+    11f8:      	bcctrl	31, 2
+    11fc:      	bcctrl 31, 2, 1
+    1200:      	tw 0, 3, 4
+    1204:      	twi 0, 3, -100
+    1208:      	twlgt	3, 4
+    120c:      	twlgti	3, -100
+    1210:      	twllt	3, 4
+    1214:      	twllti	3, -100
+    1218:      	tw 3, 3, 4
+    121c:      	twi 3, 3, -100
+    1220:      	tweq	3, 4
+    1224:      	tweqi	3, -100
+    1228:      	tw 5, 3, 4
+    122c:      	twi 5, 3, -100
+    1230:      	tw 6, 3, 4
+    1234:      	twi 6, 3, -100
+    1238:      	tw 7, 3, 4
+    123c:      	twi 7, 3, -100
+    1240:      	twgt	3, 4
+    1244:      	twgti	3, -100
+    1248:      	tw 9, 3, 4
+    124c:      	twi 9, 3, -100
+    1250:      	tw 10, 3, 4
+    1254:      	twi 10, 3, -100
+    1258:      	tw 11, 3, 4
+    125c:      	twi 11, 3, -100
+    1260:      	tw 12, 3, 4
+    1264:      	twi 12, 3, -100
+    1268:      	tw 13, 3, 4
+    126c:      	twi 13, 3, -100
+    1270:      	tw 14, 3, 4
+    1274:      	twi 14, 3, -100
+    1278:      	tw 15, 3, 4
+    127c:      	twi 15, 3, -100
+    1280:      	twlt	3, 4
+    1284:      	twlti	3, -100
+    1288:      	tw 17, 3, 4
+    128c:      	twi 17, 3, -100
+    1290:      	tw 18, 3, 4
+    1294:      	twi 18, 3, -100
+    1298:      	tw 19, 3, 4
+    129c:      	twi 19, 3, -100
+    12a0:      	tw 20, 3, 4
+    12a4:      	twi 20, 3, -100
+    12a8:      	tw 21, 3, 4
+    12ac:      	twi 21, 3, -100
+    12b0:      	tw 22, 3, 4
+    12b4:      	twi 22, 3, -100
+    12b8:      	tw 23, 3, 4
+    12bc:      	twi 23, 3, -100
+    12c0:      	twne	3, 4
+    12c4:      	twnei	3, -100
+    12c8:      	tw 25, 3, 4
+    12cc:      	twi 25, 3, -100
+    12d0:      	tw 26, 3, 4
+    12d4:      	twi 26, 3, -100
+    12d8:      	tw 27, 3, 4
+    12dc:      	twi 27, 3, -100
+    12e0:      	tw 28, 3, 4
+    12e4:      	twi 28, 3, -100
+    12e8:      	tw 29, 3, 4
+    12ec:      	twi 29, 3, -100
+    12f0:      	tw 30, 3, 4
+    12f4:      	twi 30, 3, -100
+    12f8:      	twu	3, 4
+    12fc:      	twui	3, -100
+    1300:      	trap
+    1304:      	twui	0, 0
+    1308:      	rlwinm 3, 4, 0, 0, 0
+    130c:      	rlwinm 3, 4, 0, 0, 7
+    1310:      	rlwinm 3, 4, 0, 0, 15
+    1314:      	rlwinm 3, 4, 0, 0, 23
+    1318:      	rlwinm 3, 4, 0, 0, 30
+    131c:      	slwi 3, 4, 0
+    1320:      	rlwinm 3, 4, 0, 1, 0
+    1324:      	rlwinm 3, 4, 0, 1, 7
+    1328:      	rlwinm 3, 4, 0, 1, 15
+    132c:      	rlwinm 3, 4, 0, 1, 23
+    1330:      	rlwinm 3, 4, 0, 1, 30
+    1334:      	clrlwi	3, 4, 1
+    1338:      	rlwinm 3, 4, 0, 8, 0
+    133c:      	rlwinm 3, 4, 0, 8, 7
+    1340:      	rlwinm 3, 4, 0, 8, 15
+    1344:      	rlwinm 3, 4, 0, 8, 23
+    1348:      	rlwinm 3, 4, 0, 8, 30
+    134c:      	clrlwi	3, 4, 8
+    1350:      	rlwinm 3, 4, 0, 16, 0
+    1354:      	rlwinm 3, 4, 0, 16, 7
+    1358:      	rlwinm 3, 4, 0, 16, 15
+    135c:      	rlwinm 3, 4, 0, 16, 23
+    1360:      	rlwinm 3, 4, 0, 16, 30
+    1364:      	clrlwi	3, 4, 16
+    1368:      	rlwinm 3, 4, 0, 24, 0
+    136c:      	rlwinm 3, 4, 0, 24, 7
+    1370:      	rlwinm 3, 4, 0, 24, 15
+    1374:      	rlwinm 3, 4, 0, 24, 23
+    1378:      	rlwinm 3, 4, 0, 24, 30
+    137c:      	clrlwi	3, 4, 24
+    1380:      	rlwinm 3, 4, 0, 31, 0
+    1384:      	rlwinm 3, 4, 0, 31, 7
+    1388:      	rlwinm 3, 4, 0, 31, 15
+    138c:      	rlwinm 3, 4, 0, 31, 23
+    1390:      	rlwinm 3, 4, 0, 31, 30
+    1394:      	clrlwi	3, 4, 31
+    1398:      	rlwinm 3, 4, 1, 0, 0
+    139c:      	rlwinm 3, 4, 1, 0, 7
+    13a0:      	rlwinm 3, 4, 1, 0, 15
+    13a4:      	rlwinm 3, 4, 1, 0, 23
+    13a8:      	slwi 3, 4, 1
+    13ac:      	rotlwi	3, 4, 1
+    13b0:      	rlwinm 3, 4, 1, 1, 0
+    13b4:      	rlwinm 3, 4, 1, 1, 7
+    13b8:      	rlwinm 3, 4, 1, 1, 15
+    13bc:      	rlwinm 3, 4, 1, 1, 23
+    13c0:      	rlwinm 3, 4, 1, 1, 30
+    13c4:      	rlwinm 3, 4, 1, 1, 31
+    13c8:      	rlwinm 3, 4, 1, 8, 0
+    13cc:      	rlwinm 3, 4, 1, 8, 7
+    13d0:      	rlwinm 3, 4, 1, 8, 15
+    13d4:      	rlwinm 3, 4, 1, 8, 23
+    13d8:      	rlwinm 3, 4, 1, 8, 30
+    13dc:      	rlwinm 3, 4, 1, 8, 31
+    13e0:      	rlwinm 3, 4, 1, 16, 0
+    13e4:      	rlwinm 3, 4, 1, 16, 7
+    13e8:      	rlwinm 3, 4, 1, 16, 15
+    13ec:      	rlwinm 3, 4, 1, 16, 23
+    13f0:      	rlwinm 3, 4, 1, 16, 30
+    13f4:      	rlwinm 3, 4, 1, 16, 31
+    13f8:      	rlwinm 3, 4, 1, 24, 0
+    13fc:      	rlwinm 3, 4, 1, 24, 7
+    1400:      	rlwinm 3, 4, 1, 24, 15
+    1404:      	rlwinm 3, 4, 1, 24, 23
+    1408:      	rlwinm 3, 4, 1, 24, 30
+    140c:      	rlwinm 3, 4, 1, 24, 31
+    1410:      	rlwinm 3, 4, 1, 31, 0
+    1414:      	rlwinm 3, 4, 1, 31, 7
+    1418:      	rlwinm 3, 4, 1, 31, 15
+    141c:      	rlwinm 3, 4, 1, 31, 23
+    1420:      	rlwinm 3, 4, 1, 31, 30
+    1424:      	srwi 3, 4, 31
+    1428:      	rlwinm 3, 4, 8, 0, 0
+    142c:      	rlwinm 3, 4, 8, 0, 7
+    1430:      	rlwinm 3, 4, 8, 0, 15
+    1434:      	slwi 3, 4, 8
+    1438:      	rlwinm 3, 4, 8, 0, 30
+    143c:      	rotlwi	3, 4, 8
+    1440:      	rlwinm 3, 4, 8, 1, 0
+    1444:      	rlwinm 3, 4, 8, 1, 7
+    1448:      	rlwinm 3, 4, 8, 1, 15
+    144c:      	rlwinm 3, 4, 8, 1, 23
+    1450:      	rlwinm 3, 4, 8, 1, 30
+    1454:      	rlwinm 3, 4, 8, 1, 31
+    1458:      	rlwinm 3, 4, 8, 8, 0
+    145c:      	rlwinm 3, 4, 8, 8, 7
+    1460:      	rlwinm 3, 4, 8, 8, 15
+    1464:      	rlwinm 3, 4, 8, 8, 23
+    1468:      	rlwinm 3, 4, 8, 8, 30
+    146c:      	rlwinm 3, 4, 8, 8, 31
+    1470:      	rlwinm 3, 4, 8, 16, 0
+    1474:      	rlwinm 3, 4, 8, 16, 7
+    1478:      	rlwinm 3, 4, 8, 16, 15
+    147c:      	rlwinm 3, 4, 8, 16, 23
+    1480:      	rlwinm 3, 4, 8, 16, 30
+    1484:      	rlwinm 3, 4, 8, 16, 31
+    1488:      	rlwinm 3, 4, 8, 24, 0
+    148c:      	rlwinm 3, 4, 8, 24, 7
+    1490:      	rlwinm 3, 4, 8, 24, 15
+    1494:      	rlwinm 3, 4, 8, 24, 23
+    1498:      	rlwinm 3, 4, 8, 24, 30
+    149c:      	srwi 3, 4, 24
+    14a0:      	rlwinm 3, 4, 8, 31, 0
+    14a4:      	rlwinm 3, 4, 8, 31, 7
+    14a8:      	rlwinm 3, 4, 8, 31, 15
+    14ac:      	rlwinm 3, 4, 8, 31, 23
+    14b0:      	rlwinm 3, 4, 8, 31, 30
+    14b4:      	rlwinm 3, 4, 8, 31, 31
+    14b8:      	rlwinm 3, 4, 16, 0, 0
+    14bc:      	rlwinm 3, 4, 16, 0, 7
+    14c0:      	slwi 3, 4, 16
+    14c4:      	rlwinm 3, 4, 16, 0, 23
+    14c8:      	rlwinm 3, 4, 16, 0, 30
+    14cc:      	rotlwi	3, 4, 16
+    14d0:      	rlwinm 3, 4, 16, 1, 0
+    14d4:      	rlwinm 3, 4, 16, 1, 7
+    14d8:      	rlwinm 3, 4, 16, 1, 15
+    14dc:      	rlwinm 3, 4, 16, 1, 23
+    14e0:      	rlwinm 3, 4, 16, 1, 30
+    14e4:      	rlwinm 3, 4, 16, 1, 31
+    14e8:      	rlwinm 3, 4, 16, 8, 0
+    14ec:      	rlwinm 3, 4, 16, 8, 7
+    14f0:      	rlwinm 3, 4, 16, 8, 15
+    14f4:      	rlwinm 3, 4, 16, 8, 23
+    14f8:      	rlwinm 3, 4, 16, 8, 30
+    14fc:      	rlwinm 3, 4, 16, 8, 31
+    1500:      	rlwinm 3, 4, 16, 16, 0
+    1504:      	rlwinm 3, 4, 16, 16, 7
+    1508:      	rlwinm 3, 4, 16, 16, 15
+    150c:      	rlwinm 3, 4, 16, 16, 23
+    1510:      	rlwinm 3, 4, 16, 16, 30
+    1514:      	srwi 3, 4, 16
+    1518:      	rlwinm 3, 4, 16, 24, 0
+    151c:      	rlwinm 3, 4, 16, 24, 7
+    1520:      	rlwinm 3, 4, 16, 24, 15
+    1524:      	rlwinm 3, 4, 16, 24, 23
+    1528:      	rlwinm 3, 4, 16, 24, 30
+    152c:      	rlwinm 3, 4, 16, 24, 31
+    1530:      	rlwinm 3, 4, 16, 31, 0
+    1534:      	rlwinm 3, 4, 16, 31, 7
+    1538:      	rlwinm 3, 4, 16, 31, 15
+    153c:      	rlwinm 3, 4, 16, 31, 23
+    1540:      	rlwinm 3, 4, 16, 31, 30
+    1544:      	rlwinm 3, 4, 16, 31, 31
+    1548:      	rlwinm 3, 4, 24, 0, 0
+    154c:      	slwi 3, 4, 24
+    1550:      	rlwinm 3, 4, 24, 0, 15
+    1554:      	rlwinm 3, 4, 24, 0, 23
+    1558:      	rlwinm 3, 4, 24, 0, 30
+    155c:      	rotlwi	3, 4, 24
+    1560:      	rlwinm 3, 4, 24, 1, 0
+    1564:      	rlwinm 3, 4, 24, 1, 7
+    1568:      	rlwinm 3, 4, 24, 1, 15
+    156c:      	rlwinm 3, 4, 24, 1, 23
+    1570:      	rlwinm 3, 4, 24, 1, 30
+    1574:      	rlwinm 3, 4, 24, 1, 31
+    1578:      	rlwinm 3, 4, 24, 8, 0
+    157c:      	rlwinm 3, 4, 24, 8, 7
+    1580:      	rlwinm 3, 4, 24, 8, 15
+    1584:      	rlwinm 3, 4, 24, 8, 23
+    1588:      	rlwinm 3, 4, 24, 8, 30
+    158c:      	srwi 3, 4, 8
+    1590:      	rlwinm 3, 4, 24, 16, 0
+    1594:      	rlwinm 3, 4, 24, 16, 7
+    1598:      	rlwinm 3, 4, 24, 16, 15
+    159c:      	rlwinm 3, 4, 24, 16, 23
+    15a0:      	rlwinm 3, 4, 24, 16, 30
+    15a4:      	rlwinm 3, 4, 24, 16, 31
+    15a8:      	rlwinm 3, 4, 24, 24, 0
+    15ac:      	rlwinm 3, 4, 24, 24, 7
+    15b0:      	rlwinm 3, 4, 24, 24, 15
+    15b4:      	rlwinm 3, 4, 24, 24, 23
+    15b8:      	rlwinm 3, 4, 24, 24, 30
+    15bc:      	rlwinm 3, 4, 24, 24, 31
+    15c0:      	rlwinm 3, 4, 24, 31, 0
+    15c4:      	rlwinm 3, 4, 24, 31, 7
+    15c8:      	rlwinm 3, 4, 24, 31, 15
+    15cc:      	rlwinm 3, 4, 24, 31, 23
+    15d0:      	rlwinm 3, 4, 24, 31, 30
+    15d4:      	rlwinm 3, 4, 24, 31, 31
+    15d8:      	slwi 3, 4, 31
+    15dc:      	rlwinm 3, 4, 31, 0, 7
+    15e0:      	rlwinm 3, 4, 31, 0, 15
+    15e4:      	rlwinm 3, 4, 31, 0, 23
+    15e8:      	rlwinm 3, 4, 31, 0, 30
+    15ec:      	rotlwi	3, 4, 31
+    15f0:      	rlwinm 3, 4, 31, 1, 0
+    15f4:      	rlwinm 3, 4, 31, 1, 7
+    15f8:      	rlwinm 3, 4, 31, 1, 15
+    15fc:      	rlwinm 3, 4, 31, 1, 23
+    1600:      	rlwinm 3, 4, 31, 1, 30
+    1604:      	srwi 3, 4, 1
+    1608:      	rlwinm 3, 4, 31, 8, 0
+    160c:      	rlwinm 3, 4, 31, 8, 7
+    1610:      	rlwinm 3, 4, 31, 8, 15
+    1614:      	rlwinm 3, 4, 31, 8, 23
+    1618:      	rlwinm 3, 4, 31, 8, 30
+    161c:      	rlwinm 3, 4, 31, 8, 31
+    1620:      	rlwinm 3, 4, 31, 16, 0
+    1624:      	rlwinm 3, 4, 31, 16, 7
+    1628:      	rlwinm 3, 4, 31, 16, 15
+    162c:      	rlwinm 3, 4, 31, 16, 23
+    1630:      	rlwinm 3, 4, 31, 16, 30
+    1634:      	rlwinm 3, 4, 31, 16, 31
+    1638:      	rlwinm 3, 4, 31, 24, 0
+    163c:      	rlwinm 3, 4, 31, 24, 7
+    1640:      	rlwinm 3, 4, 31, 24, 15
+    1644:      	rlwinm 3, 4, 31, 24, 23
+    1648:      	rlwinm 3, 4, 31, 24, 30
+    164c:      	rlwinm 3, 4, 31, 24, 31
+    1650:      	rlwinm 3, 4, 31, 31, 0
+    1654:      	rlwinm 3, 4, 31, 31, 7
+    1658:      	rlwinm 3, 4, 31, 31, 15
+    165c:      	rlwinm 3, 4, 31, 31, 23
+    1660:      	rlwinm 3, 4, 31, 31, 30
+    1664:      	rlwinm 3, 4, 31, 31, 31
+    1668:      	rlwnm 3, 4, 5, 0, 0
+    166c:      	rlwimi 3, 4, 9, 0, 0
+    1670:      	rlwnm 3, 4, 5, 0, 30
+    1674:      	rlwimi 3, 4, 9, 0, 30
+    1678:      	rotlw	3, 4, 5
+    167c:      	rlwimi 3, 4, 9, 0, 31
+    1680:      	rlwnm 3, 4, 5, 1, 0
+    1684:      	rlwimi 3, 4, 9, 1, 0
+    1688:      	rlwnm 3, 4, 5, 1, 30
+    168c:      	rlwimi 3, 4, 9, 1, 30
+    1690:      	rlwnm 3, 4, 5, 1, 31
+    1694:      	rlwimi 3, 4, 9, 1, 31
+    1698:      	rlwnm 3, 4, 5, 31, 0
+    169c:      	rlwimi 3, 4, 9, 31, 0
+    16a0:      	rlwnm 3, 4, 5, 31, 30
+    16a4:      	rlwimi 3, 4, 9, 31, 30
+    16a8:      	rlwnm 3, 4, 5, 31, 31
+    16ac:      	rlwimi 3, 4, 9, 31, 31
+    16b0:      	rlwinm. 3, 4, 0, 0, 0
+    16b4:      	rlwinm. 3, 4, 0, 0, 7
+    16b8:      	rlwinm. 3, 4, 0, 0, 15
+    16bc:      	rlwinm. 3, 4, 0, 0, 23
+    16c0:      	rlwinm. 3, 4, 0, 0, 30
+    16c4:      	rotlwi.	3, 4, 0
+    16c8:      	rlwinm. 3, 4, 0, 1, 0
+    16cc:      	rlwinm. 3, 4, 0, 1, 7
+    16d0:      	rlwinm. 3, 4, 0, 1, 15
+    16d4:      	rlwinm. 3, 4, 0, 1, 23
+    16d8:      	rlwinm. 3, 4, 0, 1, 30
+    16dc:      	clrlwi.	3, 4, 1
+    16e0:      	rlwinm. 3, 4, 0, 8, 0
+    16e4:      	rlwinm. 3, 4, 0, 8, 7
+    16e8:      	rlwinm. 3, 4, 0, 8, 15
+    16ec:      	rlwinm. 3, 4, 0, 8, 23
+    16f0:      	rlwinm. 3, 4, 0, 8, 30
+    16f4:      	clrlwi.	3, 4, 8
+    16f8:      	rlwinm. 3, 4, 0, 16, 0
+    16fc:      	rlwinm. 3, 4, 0, 16, 7
+    1700:      	rlwinm. 3, 4, 0, 16, 15
+    1704:      	rlwinm. 3, 4, 0, 16, 23
+    1708:      	rlwinm. 3, 4, 0, 16, 30
+    170c:      	clrlwi.	3, 4, 16
+    1710:      	rlwinm. 3, 4, 0, 24, 0
+    1714:      	rlwinm. 3, 4, 0, 24, 7
+    1718:      	rlwinm. 3, 4, 0, 24, 15
+    171c:      	rlwinm. 3, 4, 0, 24, 23
+    1720:      	rlwinm. 3, 4, 0, 24, 30
+    1724:      	clrlwi.	3, 4, 24
+    1728:      	rlwinm. 3, 4, 0, 31, 0
+    172c:      	rlwinm. 3, 4, 0, 31, 7
+    1730:      	rlwinm. 3, 4, 0, 31, 15
+    1734:      	rlwinm. 3, 4, 0, 31, 23
+    1738:      	rlwinm. 3, 4, 0, 31, 30
+    173c:      	clrlwi.	3, 4, 31
+    1740:      	rlwinm. 3, 4, 1, 0, 0
+    1744:      	rlwinm. 3, 4, 1, 0, 7
+    1748:      	rlwinm. 3, 4, 1, 0, 15
+    174c:      	rlwinm. 3, 4, 1, 0, 23
+    1750:      	rlwinm. 3, 4, 1, 0, 30
+    1754:      	rotlwi.	3, 4, 1
+    1758:      	rlwinm. 3, 4, 1, 1, 0
+    175c:      	rlwinm. 3, 4, 1, 1, 7
+    1760:      	rlwinm. 3, 4, 1, 1, 15
+    1764:      	rlwinm. 3, 4, 1, 1, 23
+    1768:      	rlwinm. 3, 4, 1, 1, 30
+    176c:      	rlwinm. 3, 4, 1, 1, 31
+    1770:      	rlwinm. 3, 4, 1, 8, 0
+    1774:      	rlwinm. 3, 4, 1, 8, 7
+    1778:      	rlwinm. 3, 4, 1, 8, 15
+    177c:      	rlwinm. 3, 4, 1, 8, 23
+    1780:      	rlwinm. 3, 4, 1, 8, 30
+    1784:      	rlwinm. 3, 4, 1, 8, 31
+    1788:      	rlwinm. 3, 4, 1, 16, 0
+    178c:      	rlwinm. 3, 4, 1, 16, 7
+    1790:      	rlwinm. 3, 4, 1, 16, 15
+    1794:      	rlwinm. 3, 4, 1, 16, 23
+    1798:      	rlwinm. 3, 4, 1, 16, 30
+    179c:      	rlwinm. 3, 4, 1, 16, 31
+    17a0:      	rlwinm. 3, 4, 1, 24, 0
+    17a4:      	rlwinm. 3, 4, 1, 24, 7
+    17a8:      	rlwinm. 3, 4, 1, 24, 15
+    17ac:      	rlwinm. 3, 4, 1, 24, 23
+    17b0:      	rlwinm. 3, 4, 1, 24, 30
+    17b4:      	rlwinm. 3, 4, 1, 24, 31
+    17b8:      	rlwinm. 3, 4, 1, 31, 0
+    17bc:      	rlwinm. 3, 4, 1, 31, 7
+    17c0:      	rlwinm. 3, 4, 1, 31, 15
+    17c4:      	rlwinm. 3, 4, 1, 31, 23
+    17c8:      	rlwinm. 3, 4, 1, 31, 30
+    17cc:      	rlwinm. 3, 4, 1, 31, 31
+    17d0:      	rlwinm. 3, 4, 8, 0, 0
+    17d4:      	rlwinm. 3, 4, 8, 0, 7
+    17d8:      	rlwinm. 3, 4, 8, 0, 15
+    17dc:      	rlwinm. 3, 4, 8, 0, 23
+    17e0:      	rlwinm. 3, 4, 8, 0, 30
+    17e4:      	rotlwi.	3, 4, 8
+    17e8:      	rlwinm. 3, 4, 8, 1, 0
+    17ec:      	rlwinm. 3, 4, 8, 1, 7
+    17f0:      	rlwinm. 3, 4, 8, 1, 15
+    17f4:      	rlwinm. 3, 4, 8, 1, 23
+    17f8:      	rlwinm. 3, 4, 8, 1, 30
+    17fc:      	rlwinm. 3, 4, 8, 1, 31
+    1800:      	rlwinm. 3, 4, 8, 8, 0
+    1804:      	rlwinm. 3, 4, 8, 8, 7
+    1808:      	rlwinm. 3, 4, 8, 8, 15
+    180c:      	rlwinm. 3, 4, 8, 8, 23
+    1810:      	rlwinm. 3, 4, 8, 8, 30
+    1814:      	rlwinm. 3, 4, 8, 8, 31
+    1818:      	rlwinm. 3, 4, 8, 16, 0
+    181c:      	rlwinm. 3, 4, 8, 16, 7
+    1820:      	rlwinm. 3, 4, 8, 16, 15
+    1824:      	rlwinm. 3, 4, 8, 16, 23
+    1828:      	rlwinm. 3, 4, 8, 16, 30
+    182c:      	rlwinm. 3, 4, 8, 16, 31
+    1830:      	rlwinm. 3, 4, 8, 24, 0
+    1834:      	rlwinm. 3, 4, 8, 24, 7
+    1838:      	rlwinm. 3, 4, 8, 24, 15
+    183c:      	rlwinm. 3, 4, 8, 24, 23
+    1840:      	rlwinm. 3, 4, 8, 24, 30
+    1844:      	rlwinm. 3, 4, 8, 24, 31
+    1848:      	rlwinm. 3, 4, 8, 31, 0
+    184c:      	rlwinm. 3, 4, 8, 31, 7
+    1850:      	rlwinm. 3, 4, 8, 31, 15
+    1854:      	rlwinm. 3, 4, 8, 31, 23
+    1858:      	rlwinm. 3, 4, 8, 31, 30
+    185c:      	rlwinm. 3, 4, 8, 31, 31
+    1860:      	rlwinm. 3, 4, 16, 0, 0
+    1864:      	rlwinm. 3, 4, 16, 0, 7
+    1868:      	rlwinm. 3, 4, 16, 0, 15
+    186c:      	rlwinm. 3, 4, 16, 0, 23
+    1870:      	rlwinm. 3, 4, 16, 0, 30
+    1874:      	rotlwi.	3, 4, 16
+    1878:      	rlwinm. 3, 4, 16, 1, 0
+    187c:      	rlwinm. 3, 4, 16, 1, 7
+    1880:      	rlwinm. 3, 4, 16, 1, 15
+    1884:      	rlwinm. 3, 4, 16, 1, 23
+    1888:      	rlwinm. 3, 4, 16, 1, 30
+    188c:      	rlwinm. 3, 4, 16, 1, 31
+    1890:      	rlwinm. 3, 4, 16, 8, 0
+    1894:      	rlwinm. 3, 4, 16, 8, 7
+    1898:      	rlwinm. 3, 4, 16, 8, 15
+    189c:      	rlwinm. 3, 4, 16, 8, 23
+    18a0:      	rlwinm. 3, 4, 16, 8, 30
+    18a4:      	rlwinm. 3, 4, 16, 8, 31
+    18a8:      	rlwinm. 3, 4, 16, 16, 0
+    18ac:      	rlwinm. 3, 4, 16, 16, 7
+    18b0:      	rlwinm. 3, 4, 16, 16, 15
+    18b4:      	rlwinm. 3, 4, 16, 16, 23
+    18b8:      	rlwinm. 3, 4, 16, 16, 30
+    18bc:      	rlwinm. 3, 4, 16, 16, 31
+    18c0:      	rlwinm. 3, 4, 16, 24, 0
+    18c4:      	rlwinm. 3, 4, 16, 24, 7
+    18c8:      	rlwinm. 3, 4, 16, 24, 15
+    18cc:      	rlwinm. 3, 4, 16, 24, 23
+    18d0:      	rlwinm. 3, 4, 16, 24, 30
+    18d4:      	rlwinm. 3, 4, 16, 24, 31
+    18d8:      	rlwinm. 3, 4, 16, 31, 0
+    18dc:      	rlwinm. 3, 4, 16, 31, 7
+    18e0:      	rlwinm. 3, 4, 16, 31, 15
+    18e4:      	rlwinm. 3, 4, 16, 31, 23
+    18e8:      	rlwinm. 3, 4, 16, 31, 30
+    18ec:      	rlwinm. 3, 4, 16, 31, 31
+    18f0:      	rlwinm. 3, 4, 24, 0, 0
+    18f4:      	rlwinm. 3, 4, 24, 0, 7
+    18f8:      	rlwinm. 3, 4, 24, 0, 15
+    18fc:      	rlwinm. 3, 4, 24, 0, 23
+    1900:      	rlwinm. 3, 4, 24, 0, 30
+    1904:      	rotlwi.	3, 4, 24
+    1908:      	rlwinm. 3, 4, 24, 1, 0
+    190c:      	rlwinm. 3, 4, 24, 1, 7
+    1910:      	rlwinm. 3, 4, 24, 1, 15
+    1914:      	rlwinm. 3, 4, 24, 1, 23
+    1918:      	rlwinm. 3, 4, 24, 1, 30
+    191c:      	rlwinm. 3, 4, 24, 1, 31
+    1920:      	rlwinm. 3, 4, 24, 8, 0
+    1924:      	rlwinm. 3, 4, 24, 8, 7
+    1928:      	rlwinm. 3, 4, 24, 8, 15
+    192c:      	rlwinm. 3, 4, 24, 8, 23
+    1930:      	rlwinm. 3, 4, 24, 8, 30
+    1934:      	rlwinm. 3, 4, 24, 8, 31
+    1938:      	rlwinm. 3, 4, 24, 16, 0
+    193c:      	rlwinm. 3, 4, 24, 16, 7
+    1940:      	rlwinm. 3, 4, 24, 16, 15
+    1944:      	rlwinm. 3, 4, 24, 16, 23
+    1948:      	rlwinm. 3, 4, 24, 16, 30
+    194c:      	rlwinm. 3, 4, 24, 16, 31
+    1950:      	rlwinm. 3, 4, 24, 24, 0
+    1954:      	rlwinm. 3, 4, 24, 24, 7
+    1958:      	rlwinm. 3, 4, 24, 24, 15
+    195c:      	rlwinm. 3, 4, 24, 24, 23
+    1960:      	rlwinm. 3, 4, 24, 24, 30
+    1964:      	rlwinm. 3, 4, 24, 24, 31
+    1968:      	rlwinm. 3, 4, 24, 31, 0
+    196c:      	rlwinm. 3, 4, 24, 31, 7
+    1970:      	rlwinm. 3, 4, 24, 31, 15
+    1974:      	rlwinm. 3, 4, 24, 31, 23
+    1978:      	rlwinm. 3, 4, 24, 31, 30
+    197c:      	rlwinm. 3, 4, 24, 31, 31
+    1980:      	rlwinm. 3, 4, 31, 0, 0
+    1984:      	rlwinm. 3, 4, 31, 0, 7
+    1988:      	rlwinm. 3, 4, 31, 0, 15
+    198c:      	rlwinm. 3, 4, 31, 0, 23
+    1990:      	rlwinm. 3, 4, 31, 0, 30
+    1994:      	rotlwi.	3, 4, 31
+    1998:      	rlwinm. 3, 4, 31, 1, 0
+    199c:      	rlwinm. 3, 4, 31, 1, 7
+    19a0:      	rlwinm. 3, 4, 31, 1, 15
+    19a4:      	rlwinm. 3, 4, 31, 1, 23
+    19a8:      	rlwinm. 3, 4, 31, 1, 30
+    19ac:      	rlwinm. 3, 4, 31, 1, 31
+    19b0:      	rlwinm. 3, 4, 31, 8, 0
+    19b4:      	rlwinm. 3, 4, 31, 8, 7
+    19b8:      	rlwinm. 3, 4, 31, 8, 15
+    19bc:      	rlwinm. 3, 4, 31, 8, 23
+    19c0:      	rlwinm. 3, 4, 31, 8, 30
+    19c4:      	rlwinm. 3, 4, 31, 8, 31
+    19c8:      	rlwinm. 3, 4, 31, 16, 0
+    19cc:      	rlwinm. 3, 4, 31, 16, 7
+    19d0:      	rlwinm. 3, 4, 31, 16, 15
+    19d4:      	rlwinm. 3, 4, 31, 16, 23
+    19d8:      	rlwinm. 3, 4, 31, 16, 30
+    19dc:      	rlwinm. 3, 4, 31, 16, 31
+    19e0:      	rlwinm. 3, 4, 31, 24, 0
+    19e4:      	rlwinm. 3, 4, 31, 24, 7
+    19e8:      	rlwinm. 3, 4, 31, 24, 15
+    19ec:      	rlwinm. 3, 4, 31, 24, 23
+    19f0:      	rlwinm. 3, 4, 31, 24, 30
+    19f4:      	rlwinm. 3, 4, 31, 24, 31
+    19f8:      	rlwinm. 3, 4, 31, 31, 0
+    19fc:      	rlwinm. 3, 4, 31, 31, 7
+    1a00:      	rlwinm. 3, 4, 31, 31, 15
+    1a04:      	rlwinm. 3, 4, 31, 31, 23
+    1a08:      	rlwinm. 3, 4, 31, 31, 30
+    1a0c:      	rlwinm. 3, 4, 31, 31, 31
+    1a10:      	rlwnm. 3, 4, 5, 0, 0
+    1a14:      	rlwimi. 3, 4, 9, 0, 0
+    1a18:      	rlwnm. 3, 4, 5, 0, 30
+    1a1c:      	rlwimi. 3, 4, 9, 0, 30
+    1a20:      	rotlw.	3, 4, 5
+    1a24:      	rlwimi. 3, 4, 9, 0, 31
+    1a28:      	rlwnm. 3, 4, 5, 1, 0
+    1a2c:      	rlwimi. 3, 4, 9, 1, 0
+    1a30:      	rlwnm. 3, 4, 5, 1, 30
+    1a34:      	rlwimi. 3, 4, 9, 1, 30
+    1a38:      	rlwnm. 3, 4, 5, 1, 31
+    1a3c:      	rlwimi. 3, 4, 9, 1, 31
+    1a40:      	rlwnm. 3, 4, 5, 31, 0
+    1a44:      	rlwimi. 3, 4, 9, 31, 0
+    1a48:      	rlwnm. 3, 4, 5, 31, 30
+    1a4c:      	rlwimi. 3, 4, 9, 31, 30
+    1a50:      	rlwnm. 3, 4, 5, 31, 31
+    1a54:      	rlwimi. 3, 4, 9, 31, 31
+    1a58:      	mfspr 3, 0
+    1a5c:      	mtspr 0, 3
+    1a60:      	mfxer	3
+    1a64:      	mtxer	3
+    1a68:      	mfspr 3, 2
+    1a6c:      	mtspr 2, 3
+    1a70:      	mfudscr	3
+    1a74:      	mtudscr	3
+    1a78:      	mfrtcu	3
+    1a7c:      	mtspr 4, 3
+    1a80:      	mfrtcl	3
+    1a84:      	mtspr 5, 3
+    1a88:      	mfspr 3, 6
+    1a8c:      	mtspr 6, 3
+    1a90:      	mfspr 3, 7
+    1a94:      	mtspr 7, 3
+    1a98:      	mflr 3
+    1a9c:      	mtlr 3
+    1aa0:      	mfctr 3
+    1aa4:      	mtctr 3
+    1aa8:      	mfspr 3, 10
+    1aac:      	mtspr 10, 3
+    1ab0:      	mfspr 3, 11
+    1ab4:      	mtspr 11, 3
+    1ab8:      	mfspr 3, 12
+    1abc:      	mtspr 12, 3
+    1ac0:      	mfuamr	3
+    1ac4:      	mtuamr	3
+    1ac8:      	mfspr 3, 14
+    1acc:      	mtspr 14, 3
+    1ad0:      	mfspr 3, 15
+    1ad4:      	mtspr 15, 3
+    1ad8:      	mfspr 3, 16
+    1adc:      	mtspr 16, 3
+    1ae0:      	mfdscr	3
+    1ae4:      	mtdscr	3
+    1ae8:      	mfdsisr	3
+    1aec:      	mtdsisr	3
+    1af0:      	mfdar	3
+    1af4:      	mtdar	3
+    1af8:      	mfspr 3, 20
+    1afc:      	mtspr 20, 3
+    1b00:      	mfspr 3, 21
+    1b04:      	mtspr 21, 3
+    1b08:      	mfdec	3
+    1b0c:      	mtdec	3
+    1b10:      	mfspr 3, 23
+    1b14:      	mtspr 23, 3
+    1b18:      	mfspr 3, 24
+    1b1c:      	mtspr 24, 3
+    1b20:      	mfsdr1	3
+    1b24:      	mtsdr1	3
+    1b28:      	mfsrr0	3
+    1b2c:      	mtsrr0	3
+    1b30:      	mfsrr1	3
+    1b34:      	mtsrr1	3
+    1b38:      	mfcfar	3
+    1b3c:      	mtcfar	3
+    1b40:      	mfamr	3
+    1b44:      	mtamr	3
+    1b48:      	mfspr 3, 30
+    1b4c:      	mtspr 30, 3
+    1b50:      	mfspr 3, 31
+    1b54:      	mtspr 31, 3
+    1b58:      	mfspr 3, 272
+    1b5c:      	mtspr 272, 3
+    1b60:      	mfspr 3, 273
+    1b64:      	mtspr 273, 3
+    1b68:      	mfspr 3, 274
+    1b6c:      	mtspr 274, 3
+    1b70:      	mfspr 3, 275
+    1b74:      	mtspr 275, 3
+    1b78:      	mfasr	3
+    1b7c:      	mtasr	3
+    1b80:      	mfspr 3, 284
+    1b84:      	mttbl	3
+    1b88:      	mfspr 3, 285
+    1b8c:      	mttbu	3
+    1b90:      	mfpvr	3
+    1b94:      	mtspr 287, 3
+    1b98:      	mfspefscr	3
+    1b9c:      	mtspefscr	3
+    1ba0:      	mfibatu	3, 0
+    1ba4:      	mtibatu	0, 3
+    1ba8:      	mfibatl	3, 0
+    1bac:      	mtibatl	0, 3
+    1bb0:      	mfibatu	3, 1
+    1bb4:      	mtibatu	1, 3
+    1bb8:      	mfibatl	3, 1
+    1bbc:      	mtibatl	1, 3
+    1bc0:      	mfibatu	3, 2
+    1bc4:      	mtibatu	2, 3
+    1bc8:      	mfibatl	3, 2
+    1bcc:      	mtibatl	2, 3
+    1bd0:      	mfibatu	3, 3
+    1bd4:      	mtibatu	3, 3
+    1bd8:      	mfibatl	3, 3
+    1bdc:      	mtibatl	3, 3
+    1be0:      	mfdbatu	3, 0
+    1be4:      	mtdbatu	0, 3
+    1be8:      	mfdbatl	3, 0
+    1bec:      	mtdbatl	0, 3
+    1bf0:      	mfdbatu	3, 1
+    1bf4:      	mtdbatu	1, 3
+    1bf8:      	mfdbatl	3, 1
+    1bfc:      	mtdbatl	1, 3
+    1c00:      	mfdbatu	3, 2
+    1c04:      	mtdbatu	2, 3
+    1c08:      	mfdbatl	3, 2
+    1c0c:      	mtdbatl	2, 3
+    1c10:      	mfdbatu	3, 3
+    1c14:      	mtdbatu	3, 3
+    1c18:      	mfdbatl	3, 3
+    1c1c:      	mtdbatl	3, 3
+    1c20:      	mfppr	3
+    1c24:      	mtppr	3
+    1c28:      	mfspr 3, 920
+    1c2c:      	mtspr 920, 3
+    1c30:      	mfspr 3, 921
+    1c34:      	mtspr 921, 3
+    1c38:      	mfesr	3
+    1c3c:      	mtesr	3
+    1c40:      	mfdear	3
+    1c44:      	mtdear	3
+    1c48:      	mftcr	3
+    1c4c:      	mttcr	3
+    1c50:      	mftbhi	3
+    1c54:      	mttbhi	3
+    1c58:      	mftblo	3
+    1c5c:      	mttblo	3
+    1c60:      	mfsrr2	3
+    1c64:      	mtsrr2	3
+    1c68:      	mfsrr3	3
+    1c6c:      	mtsrr3	3
+    1c70:      	mfspr 3, 1008
+    1c74:      	mtspr 1008, 3
+    1c78:      	mfspr 3, 1009
+    1c7c:      	mtspr 1009, 3
+    1c80:      	mfspr 3, 1017
+    1c84:      	mtspr 1017, 3
+    1c88:      	mfdccr	3
+    1c8c:      	mtdccr	3
+    1c90:      	mficcr	3
+    1c94:      	mticcr	3
+    1c98:      	mftb 3, 268
+    1c9c:      	mftbu	3
+    1ca0:      	mftb 3, 0
+    1ca4:      	mftb 3, 5
+    1ca8:      	crnor 1, 2, 3
+    1cac:      	crnot	1, 1
+    1cb0:      	crnot	1, 2
+    1cb4:      	crnor 3, 3, 4
+    1cb8:      	crnor 5, 6, 5
+    1cbc:      	crandc 1, 2, 3
+    1cc0:      	crandc 1, 1, 1
+    1cc4:      	crandc 1, 2, 2
+    1cc8:      	crandc 3, 3, 4
+    1ccc:      	crandc 5, 6, 5
+    1cd0:      	crxor 1, 2, 3
+    1cd4:      	crclr	1
+    1cd8:      	crxor 1, 2, 2
+    1cdc:      	crxor 3, 3, 4
+    1ce0:      	crxor 5, 6, 5
+    1ce4:      	crnand 1, 2, 3
+    1ce8:      	crnand 1, 1, 1
+    1cec:      	crnand 1, 2, 2
+    1cf0:      	crnand 3, 3, 4
+    1cf4:      	crnand 5, 6, 5
+    1cf8:      	crand 1, 2, 3
+    1cfc:      	crand 1, 1, 1
+    1d00:      	crand 1, 2, 2
+    1d04:      	crand 3, 3, 4
+    1d08:      	crand 5, 6, 5
+    1d0c:      	creqv 1, 2, 3
+    1d10:      	crset	1
+    1d14:      	creqv 1, 2, 2
+    1d18:      	creqv 3, 3, 4
+    1d1c:      	creqv 5, 6, 5
+    1d20:      	crorc 1, 2, 3
+    1d24:      	crorc 1, 1, 1
+    1d28:      	crorc 1, 2, 2
+    1d2c:      	crorc 3, 3, 4
+    1d30:      	crorc 5, 6, 5
+    1d34:      	cror 1, 2, 3
+    1d38:      	crmove	1, 1
+    1d3c:      	crmove	1, 2
+    1d40:      	cror 3, 3, 4
+    1d44:      	cror 5, 6, 5
+    1d48:      	mtcrf 0, 3
+    1d4c:      	mtcrf 1, 3
+    1d50:      	mtcrf 128, 3
+    1d54:      	mtcrf 129, 3
+    1d58:      	mtcr	3
+    1d5c:      	rotldi	3, 4, 0
+    1d60:      	clrldi	3, 4, 1
+    1d64:      	clrldi	3, 4, 7
+    1d68:      	clrldi	3, 4, 8
+    1d6c:      	clrldi	3, 4, 32
+    1d70:      	clrldi	3, 4, 55
+    1d74:      	clrldi	3, 4, 56
+    1d78:      	clrldi	3, 4, 63
+    1d7c:      	rotldi	3, 4, 1
+    1d80:      	rldicl 3, 4, 1, 1
+    1d84:      	rldicl 3, 4, 1, 7
+    1d88:      	rldicl 3, 4, 1, 8
+    1d8c:      	rldicl 3, 4, 1, 32
+    1d90:      	rldicl 3, 4, 1, 55
+    1d94:      	rldicl 3, 4, 1, 56
+    1d98:      	rldicl 3, 4, 1, 63
+    1d9c:      	rotldi	3, 4, 8
+    1da0:      	rldicl 3, 4, 8, 1
+    1da4:      	rldicl 3, 4, 8, 7
+    1da8:      	rldicl 3, 4, 8, 8
+    1dac:      	rldicl 3, 4, 8, 32
+    1db0:      	rldicl 3, 4, 8, 55
+    1db4:      	rldicl 3, 4, 8, 56
+    1db8:      	rldicl 3, 4, 8, 63
+    1dbc:      	rotldi	3, 4, 32
+    1dc0:      	rldicl 3, 4, 32, 1
+    1dc4:      	rldicl 3, 4, 32, 7
+    1dc8:      	rldicl 3, 4, 32, 8
+    1dcc:      	rldicl 3, 4, 32, 32
+    1dd0:      	rldicl 3, 4, 32, 55
+    1dd4:      	rldicl 3, 4, 32, 56
+    1dd8:      	rldicl 3, 4, 32, 63
+    1ddc:      	rotldi	3, 4, 48
+    1de0:      	rldicl 3, 4, 48, 1
+    1de4:      	rldicl 3, 4, 48, 7
+    1de8:      	rldicl 3, 4, 48, 8
+    1dec:      	rldicl 3, 4, 48, 32
+    1df0:      	rldicl 3, 4, 48, 55
+    1df4:      	rldicl 3, 4, 48, 56
+    1df8:      	rldicl 3, 4, 48, 63
+    1dfc:      	rotldi	3, 4, 56
+    1e00:      	rldicl 3, 4, 56, 1
+    1e04:      	rldicl 3, 4, 56, 7
+    1e08:      	rldicl 3, 4, 56, 8
+    1e0c:      	rldicl 3, 4, 56, 32
+    1e10:      	rldicl 3, 4, 56, 55
+    1e14:      	rldicl 3, 4, 56, 56
+    1e18:      	rldicl 3, 4, 56, 63
+    1e1c:      	rotldi	3, 4, 63
+    1e20:      	rldicl 3, 4, 63, 1
+    1e24:      	rldicl 3, 4, 63, 7
+    1e28:      	rldicl 3, 4, 63, 8
+    1e2c:      	rldicl 3, 4, 63, 32
+    1e30:      	rldicl 3, 4, 63, 55
+    1e34:      	rldicl 3, 4, 63, 56
+    1e38:      	rldicl 3, 4, 63, 63
+    1e3c:      	rotldi.	3, 4, 0
+    1e40:      	clrldi.	3, 4, 1
+    1e44:      	clrldi.	3, 4, 7
+    1e48:      	clrldi.	3, 4, 8
+    1e4c:      	clrldi.	3, 4, 32
+    1e50:      	clrldi.	3, 4, 55
+    1e54:      	clrldi.	3, 4, 56
+    1e58:      	clrldi.	3, 4, 63
+    1e5c:      	rotldi.	3, 4, 1
+    1e60:      	rldicl. 3, 4, 1, 1
+    1e64:      	rldicl. 3, 4, 1, 7
+    1e68:      	rldicl. 3, 4, 1, 8
+    1e6c:      	rldicl. 3, 4, 1, 32
+    1e70:      	rldicl. 3, 4, 1, 55
+    1e74:      	rldicl. 3, 4, 1, 56
+    1e78:      	rldicl. 3, 4, 1, 63
+    1e7c:      	rotldi.	3, 4, 8
+    1e80:      	rldicl. 3, 4, 8, 1
+    1e84:      	rldicl. 3, 4, 8, 7
+    1e88:      	rldicl. 3, 4, 8, 8
+    1e8c:      	rldicl. 3, 4, 8, 32
+    1e90:      	rldicl. 3, 4, 8, 55
+    1e94:      	rldicl. 3, 4, 8, 56
+    1e98:      	rldicl. 3, 4, 8, 63
+    1e9c:      	rotldi.	3, 4, 32
+    1ea0:      	rldicl. 3, 4, 32, 1
+    1ea4:      	rldicl. 3, 4, 32, 7
+    1ea8:      	rldicl. 3, 4, 32, 8
+    1eac:      	rldicl. 3, 4, 32, 32
+    1eb0:      	rldicl. 3, 4, 32, 55
+    1eb4:      	rldicl. 3, 4, 32, 56
+    1eb8:      	rldicl. 3, 4, 32, 63
+    1ebc:      	rotldi.	3, 4, 48
+    1ec0:      	rldicl. 3, 4, 48, 1
+    1ec4:      	rldicl. 3, 4, 48, 7
+    1ec8:      	rldicl. 3, 4, 48, 8
+    1ecc:      	rldicl. 3, 4, 48, 32
+    1ed0:      	rldicl. 3, 4, 48, 55
+    1ed4:      	rldicl. 3, 4, 48, 56
+    1ed8:      	rldicl. 3, 4, 48, 63
+    1edc:      	rotldi.	3, 4, 56
+    1ee0:      	rldicl. 3, 4, 56, 1
+    1ee4:      	rldicl. 3, 4, 56, 7
+    1ee8:      	rldicl. 3, 4, 56, 8
+    1eec:      	rldicl. 3, 4, 56, 32
+    1ef0:      	rldicl. 3, 4, 56, 55
+    1ef4:      	rldicl. 3, 4, 56, 56
+    1ef8:      	rldicl. 3, 4, 56, 63
+    1efc:      	rotldi.	3, 4, 63
+    1f00:      	rldicl. 3, 4, 63, 1
+    1f04:      	rldicl. 3, 4, 63, 7
+    1f08:      	rldicl. 3, 4, 63, 8
+    1f0c:      	rldicl. 3, 4, 63, 32
+    1f10:      	rldicl. 3, 4, 63, 55
+    1f14:      	rldicl. 3, 4, 63, 56
+    1f18:      	rldicl. 3, 4, 63, 63
+    1f1c:      	rldicr 3, 4, 0, 0
+    1f20:      	rldicr 3, 4, 0, 1
+    1f24:      	rldicr 3, 4, 0, 7
+    1f28:      	rldicr 3, 4, 0, 8
+    1f2c:      	rldicr 3, 4, 0, 32
+    1f30:      	rldicr 3, 4, 0, 55
+    1f34:      	rldicr 3, 4, 0, 56
+    1f38:      	sldi 3, 4, 0
+    1f3c:      	rldicr 3, 4, 1, 0
+    1f40:      	rldicr 3, 4, 1, 1
+    1f44:      	rldicr 3, 4, 1, 7
+    1f48:      	rldicr 3, 4, 1, 8
+    1f4c:      	rldicr 3, 4, 1, 32
+    1f50:      	rldicr 3, 4, 1, 55
+    1f54:      	rldicr 3, 4, 1, 56
+    1f58:      	rldicr 3, 4, 1, 63
+    1f5c:      	rldicr 3, 4, 8, 0
+    1f60:      	rldicr 3, 4, 8, 1
+    1f64:      	rldicr 3, 4, 8, 7
+    1f68:      	rldicr 3, 4, 8, 8
+    1f6c:      	rldicr 3, 4, 8, 32
+    1f70:      	sldi 3, 4, 8
+    1f74:      	rldicr 3, 4, 8, 56
+    1f78:      	rldicr 3, 4, 8, 63
+    1f7c:      	rldicr 3, 4, 32, 0
+    1f80:      	rldicr 3, 4, 32, 1
+    1f84:      	rldicr 3, 4, 32, 7
+    1f88:      	rldicr 3, 4, 32, 8
+    1f8c:      	rldicr 3, 4, 32, 32
+    1f90:      	rldicr 3, 4, 32, 55
+    1f94:      	rldicr 3, 4, 32, 56
+    1f98:      	rldicr 3, 4, 32, 63
+    1f9c:      	rldicr 3, 4, 48, 0
+    1fa0:      	rldicr 3, 4, 48, 1
+    1fa4:      	rldicr 3, 4, 48, 7
+    1fa8:      	rldicr 3, 4, 48, 8
+    1fac:      	rldicr 3, 4, 48, 32
+    1fb0:      	rldicr 3, 4, 48, 55
+    1fb4:      	rldicr 3, 4, 48, 56
+    1fb8:      	rldicr 3, 4, 48, 63
+    1fbc:      	rldicr 3, 4, 56, 0
+    1fc0:      	rldicr 3, 4, 56, 1
+    1fc4:      	sldi 3, 4, 56
+    1fc8:      	rldicr 3, 4, 56, 8
+    1fcc:      	rldicr 3, 4, 56, 32
+    1fd0:      	rldicr 3, 4, 56, 55
+    1fd4:      	rldicr 3, 4, 56, 56
+    1fd8:      	rldicr 3, 4, 56, 63
+    1fdc:      	sldi 3, 4, 63
+    1fe0:      	rldicr 3, 4, 63, 1
+    1fe4:      	rldicr 3, 4, 63, 7
+    1fe8:      	rldicr 3, 4, 63, 8
+    1fec:      	rldicr 3, 4, 63, 32
+    1ff0:      	rldicr 3, 4, 63, 55
+    1ff4:      	rldicr 3, 4, 63, 56
+    1ff8:      	rldicr 3, 4, 63, 63
+    1ffc:      	rldicr. 3, 4, 0, 0
+    2000:      	rldicr. 3, 4, 0, 1
+    2004:      	rldicr. 3, 4, 0, 7
+    2008:      	rldicr. 3, 4, 0, 8
+    200c:      	rldicr. 3, 4, 0, 32
+    2010:      	rldicr. 3, 4, 0, 55
+    2014:      	rldicr. 3, 4, 0, 56
+    2018:      	rldicr. 3, 4, 0, 63
+    201c:      	rldicr. 3, 4, 1, 0
+    2020:      	rldicr. 3, 4, 1, 1
+    2024:      	rldicr. 3, 4, 1, 7
+    2028:      	rldicr. 3, 4, 1, 8
+    202c:      	rldicr. 3, 4, 1, 32
+    2030:      	rldicr. 3, 4, 1, 55
+    2034:      	rldicr. 3, 4, 1, 56
+    2038:      	rldicr. 3, 4, 1, 63
+    203c:      	rldicr. 3, 4, 8, 0
+    2040:      	rldicr. 3, 4, 8, 1
+    2044:      	rldicr. 3, 4, 8, 7
+    2048:      	rldicr. 3, 4, 8, 8
+    204c:      	rldicr. 3, 4, 8, 32
+    2050:      	rldicr. 3, 4, 8, 55
+    2054:      	rldicr. 3, 4, 8, 56
+    2058:      	rldicr. 3, 4, 8, 63
+    205c:      	rldicr. 3, 4, 32, 0
+    2060:      	rldicr. 3, 4, 32, 1
+    2064:      	rldicr. 3, 4, 32, 7
+    2068:      	rldicr. 3, 4, 32, 8
+    206c:      	rldicr. 3, 4, 32, 32
+    2070:      	rldicr. 3, 4, 32, 55
+    2074:      	rldicr. 3, 4, 32, 56
+    2078:      	rldicr. 3, 4, 32, 63
+    207c:      	rldicr. 3, 4, 48, 0
+    2080:      	rldicr. 3, 4, 48, 1
+    2084:      	rldicr. 3, 4, 48, 7
+    2088:      	rldicr. 3, 4, 48, 8
+    208c:      	rldicr. 3, 4, 48, 32
+    2090:      	rldicr. 3, 4, 48, 55
+    2094:      	rldicr. 3, 4, 48, 56
+    2098:      	rldicr. 3, 4, 48, 63
+    209c:      	rldicr. 3, 4, 56, 0
+    20a0:      	rldicr. 3, 4, 56, 1
+    20a4:      	rldicr. 3, 4, 56, 7
+    20a8:      	rldicr. 3, 4, 56, 8
+    20ac:      	rldicr. 3, 4, 56, 32
+    20b0:      	rldicr. 3, 4, 56, 55
+    20b4:      	rldicr. 3, 4, 56, 56
+    20b8:      	rldicr. 3, 4, 56, 63
+    20bc:      	rldicr. 3, 4, 63, 0
+    20c0:      	rldicr. 3, 4, 63, 1
+    20c4:      	rldicr. 3, 4, 63, 7
+    20c8:      	rldicr. 3, 4, 63, 8
+    20cc:      	rldicr. 3, 4, 63, 32
+    20d0:      	rldicr. 3, 4, 63, 55
+    20d4:      	rldicr. 3, 4, 63, 56
+    20d8:      	rldicr. 3, 4, 63, 63
+    20dc:      	rldic 3, 4, 0, 0
+    20e0:      	rldic 3, 4, 0, 1
+    20e4:      	rldic 3, 4, 0, 7
+    20e8:      	rldic 3, 4, 0, 8
+    20ec:      	rldic 3, 4, 0, 32
+    20f0:      	rldic 3, 4, 0, 55
+    20f4:      	rldic 3, 4, 0, 56
+    20f8:      	rldic 3, 4, 0, 63
+    20fc:      	rldic 3, 4, 1, 0
+    2100:      	rldic 3, 4, 1, 1
+    2104:      	rldic 3, 4, 1, 7
+    2108:      	rldic 3, 4, 1, 8
+    210c:      	rldic 3, 4, 1, 32
+    2110:      	rldic 3, 4, 1, 55
+    2114:      	rldic 3, 4, 1, 56
+    2118:      	rldic 3, 4, 1, 63
+    211c:      	rldic 3, 4, 8, 0
+    2120:      	rldic 3, 4, 8, 1
+    2124:      	rldic 3, 4, 8, 7
+    2128:      	rldic 3, 4, 8, 8
+    212c:      	rldic 3, 4, 8, 32
+    2130:      	rldic 3, 4, 8, 55
+    2134:      	rldic 3, 4, 8, 56
+    2138:      	rldic 3, 4, 8, 63
+    213c:      	rldic 3, 4, 32, 0
+    2140:      	rldic 3, 4, 32, 1
+    2144:      	rldic 3, 4, 32, 7
+    2148:      	rldic 3, 4, 32, 8
+    214c:      	rldic 3, 4, 32, 32
+    2150:      	rldic 3, 4, 32, 55
+    2154:      	rldic 3, 4, 32, 56
+    2158:      	rldic 3, 4, 32, 63
+    215c:      	rldic 3, 4, 48, 0
+    2160:      	rldic 3, 4, 48, 1
+    2164:      	rldic 3, 4, 48, 7
+    2168:      	rldic 3, 4, 48, 8
+    216c:      	rldic 3, 4, 48, 32
+    2170:      	rldic 3, 4, 48, 55
+    2174:      	rldic 3, 4, 48, 56
+    2178:      	rldic 3, 4, 48, 63
+    217c:      	rldic 3, 4, 56, 0
+    2180:      	rldic 3, 4, 56, 1
+    2184:      	rldic 3, 4, 56, 7
+    2188:      	rldic 3, 4, 56, 8
+    218c:      	rldic 3, 4, 56, 32
+    2190:      	rldic 3, 4, 56, 55
+    2194:      	rldic 3, 4, 56, 56
+    2198:      	rldic 3, 4, 56, 63
+    219c:      	rldic 3, 4, 63, 0
+    21a0:      	rldic 3, 4, 63, 1
+    21a4:      	rldic 3, 4, 63, 7
+    21a8:      	rldic 3, 4, 63, 8
+    21ac:      	rldic 3, 4, 63, 32
+    21b0:      	rldic 3, 4, 63, 55
+    21b4:      	rldic 3, 4, 63, 56
+    21b8:      	rldic 3, 4, 63, 63
+    21bc:      	rldic. 3, 4, 0, 0
+    21c0:      	rldic. 3, 4, 0, 1
+    21c4:      	rldic. 3, 4, 0, 7
+    21c8:      	rldic. 3, 4, 0, 8
+    21cc:      	rldic. 3, 4, 0, 32
+    21d0:      	rldic. 3, 4, 0, 55
+    21d4:      	rldic. 3, 4, 0, 56
+    21d8:      	rldic. 3, 4, 0, 63
+    21dc:      	rldic. 3, 4, 1, 0
+    21e0:      	rldic. 3, 4, 1, 1
+    21e4:      	rldic. 3, 4, 1, 7
+    21e8:      	rldic. 3, 4, 1, 8
+    21ec:      	rldic. 3, 4, 1, 32
+    21f0:      	rldic. 3, 4, 1, 55
+    21f4:      	rldic. 3, 4, 1, 56
+    21f8:      	rldic. 3, 4, 1, 63
+    21fc:      	rldic. 3, 4, 8, 0
+    2200:      	rldic. 3, 4, 8, 1
+    2204:      	rldic. 3, 4, 8, 7
+    2208:      	rldic. 3, 4, 8, 8
+    220c:      	rldic. 3, 4, 8, 32
+    2210:      	rldic. 3, 4, 8, 55
+    2214:      	rldic. 3, 4, 8, 56
+    2218:      	rldic. 3, 4, 8, 63
+    221c:      	rldic. 3, 4, 32, 0
+    2220:      	rldic. 3, 4, 32, 1
+    2224:      	rldic. 3, 4, 32, 7
+    2228:      	rldic. 3, 4, 32, 8
+    222c:      	rldic. 3, 4, 32, 32
+    2230:      	rldic. 3, 4, 32, 55
+    2234:      	rldic. 3, 4, 32, 56
+    2238:      	rldic. 3, 4, 32, 63
+    223c:      	rldic. 3, 4, 48, 0
+    2240:      	rldic. 3, 4, 48, 1
+    2244:      	rldic. 3, 4, 48, 7
+    2248:      	rldic. 3, 4, 48, 8
+    224c:      	rldic. 3, 4, 48, 32
+    2250:      	rldic. 3, 4, 48, 55
+    2254:      	rldic. 3, 4, 48, 56
+    2258:      	rldic. 3, 4, 48, 63
+    225c:      	rldic. 3, 4, 56, 0
+    2260:      	rldic. 3, 4, 56, 1
+    2264:      	rldic. 3, 4, 56, 7
+    2268:      	rldic. 3, 4, 56, 8
+    226c:      	rldic. 3, 4, 56, 32
+    2270:      	rldic. 3, 4, 56, 55
+    2274:      	rldic. 3, 4, 56, 56
+    2278:      	rldic. 3, 4, 56, 63
+    227c:      	rldic. 3, 4, 63, 0
+    2280:      	rldic. 3, 4, 63, 1
+    2284:      	rldic. 3, 4, 63, 7
+    2288:      	rldic. 3, 4, 63, 8
+    228c:      	rldic. 3, 4, 63, 32
+    2290:      	rldic. 3, 4, 63, 55
+    2294:      	rldic. 3, 4, 63, 56
+    2298:      	rldic. 3, 4, 63, 63
+    229c:      	rldimi 3, 4, 0, 0
+    22a0:      	rldimi 3, 4, 0, 1
+    22a4:      	rldimi 3, 4, 0, 7
+    22a8:      	rldimi 3, 4, 0, 8
+    22ac:      	rldimi 3, 4, 0, 32
+    22b0:      	rldimi 3, 4, 0, 55
+    22b4:      	rldimi 3, 4, 0, 56
+    22b8:      	rldimi 3, 4, 0, 63
+    22bc:      	rldimi 3, 4, 1, 0
+    22c0:      	rldimi 3, 4, 1, 1
+    22c4:      	rldimi 3, 4, 1, 7
+    22c8:      	rldimi 3, 4, 1, 8
+    22cc:      	rldimi 3, 4, 1, 32
+    22d0:      	rldimi 3, 4, 1, 55
+    22d4:      	rldimi 3, 4, 1, 56
+    22d8:      	rldimi 3, 4, 1, 63
+    22dc:      	rldimi 3, 4, 8, 0
+    22e0:      	rldimi 3, 4, 8, 1
+    22e4:      	rldimi 3, 4, 8, 7
+    22e8:      	rldimi 3, 4, 8, 8
+    22ec:      	rldimi 3, 4, 8, 32
+    22f0:      	rldimi 3, 4, 8, 55
+    22f4:      	rldimi 3, 4, 8, 56
+    22f8:      	rldimi 3, 4, 8, 63
+    22fc:      	rldimi 3, 4, 32, 0
+    2300:      	rldimi 3, 4, 32, 1
+    2304:      	rldimi 3, 4, 32, 7
+    2308:      	rldimi 3, 4, 32, 8
+    230c:      	rldimi 3, 4, 32, 32
+    2310:      	rldimi 3, 4, 32, 55
+    2314:      	rldimi 3, 4, 32, 56
+    2318:      	rldimi 3, 4, 32, 63
+    231c:      	rldimi 3, 4, 48, 0
+    2320:      	rldimi 3, 4, 48, 1
+    2324:      	rldimi 3, 4, 48, 7
+    2328:      	rldimi 3, 4, 48, 8
+    232c:      	rldimi 3, 4, 48, 32
+    2330:      	rldimi 3, 4, 48, 55
+    2334:      	rldimi 3, 4, 48, 56
+    2338:      	rldimi 3, 4, 48, 63
+    233c:      	rldimi 3, 4, 56, 0
+    2340:      	rldimi 3, 4, 56, 1
+    2344:      	rldimi 3, 4, 56, 7
+    2348:      	rldimi 3, 4, 56, 8
+    234c:      	rldimi 3, 4, 56, 32
+    2350:      	rldimi 3, 4, 56, 55
+    2354:      	rldimi 3, 4, 56, 56
+    2358:      	rldimi 3, 4, 56, 63
+    235c:      	rldimi 3, 4, 63, 0
+    2360:      	rldimi 3, 4, 63, 1
+    2364:      	rldimi 3, 4, 63, 7
+    2368:      	rldimi 3, 4, 63, 8
+    236c:      	rldimi 3, 4, 63, 32
+    2370:      	rldimi 3, 4, 63, 55
+    2374:      	rldimi 3, 4, 63, 56
+    2378:      	rldimi 3, 4, 63, 63
+    237c:      	rldimi. 3, 4, 0, 0
+    2380:      	rldimi. 3, 4, 0, 1
+    2384:      	rldimi. 3, 4, 0, 7
+    2388:      	rldimi. 3, 4, 0, 8
+    238c:      	rldimi. 3, 4, 0, 32
+    2390:      	rldimi. 3, 4, 0, 55
+    2394:      	rldimi. 3, 4, 0, 56
+    2398:      	rldimi. 3, 4, 0, 63
+    239c:      	rldimi. 3, 4, 1, 0
+    23a0:      	rldimi. 3, 4, 1, 1
+    23a4:      	rldimi. 3, 4, 1, 7
+    23a8:      	rldimi. 3, 4, 1, 8
+    23ac:      	rldimi. 3, 4, 1, 32
+    23b0:      	rldimi. 3, 4, 1, 55
+    23b4:      	rldimi. 3, 4, 1, 56
+    23b8:      	rldimi. 3, 4, 1, 63
+    23bc:      	rldimi. 3, 4, 8, 0
+    23c0:      	rldimi. 3, 4, 8, 1
+    23c4:      	rldimi. 3, 4, 8, 7
+    23c8:      	rldimi. 3, 4, 8, 8
+    23cc:      	rldimi. 3, 4, 8, 32
+    23d0:      	rldimi. 3, 4, 8, 55
+    23d4:      	rldimi. 3, 4, 8, 56
+    23d8:      	rldimi. 3, 4, 8, 63
+    23dc:      	rldimi. 3, 4, 32, 0
+    23e0:      	rldimi. 3, 4, 32, 1
+    23e4:      	rldimi. 3, 4, 32, 7
+    23e8:      	rldimi. 3, 4, 32, 8
+    23ec:      	rldimi. 3, 4, 32, 32
+    23f0:      	rldimi. 3, 4, 32, 55
+    23f4:      	rldimi. 3, 4, 32, 56
+    23f8:      	rldimi. 3, 4, 32, 63
+    23fc:      	rldimi. 3, 4, 48, 0
+    2400:      	rldimi. 3, 4, 48, 1
+    2404:      	rldimi. 3, 4, 48, 7
+    2408:      	rldimi. 3, 4, 48, 8
+    240c:      	rldimi. 3, 4, 48, 32
+    2410:      	rldimi. 3, 4, 48, 55
+    2414:      	rldimi. 3, 4, 48, 56
+    2418:      	rldimi. 3, 4, 48, 63
+    241c:      	rldimi. 3, 4, 56, 0
+    2420:      	rldimi. 3, 4, 56, 1
+    2424:      	rldimi. 3, 4, 56, 7
+    2428:      	rldimi. 3, 4, 56, 8
+    242c:      	rldimi. 3, 4, 56, 32
+    2430:      	rldimi. 3, 4, 56, 55
+    2434:      	rldimi. 3, 4, 56, 56
+    2438:      	rldimi. 3, 4, 56, 63
+    243c:      	rldimi. 3, 4, 63, 0
+    2440:      	rldimi. 3, 4, 63, 1
+    2444:      	rldimi. 3, 4, 63, 7
+    2448:      	rldimi. 3, 4, 63, 8
+    244c:      	rldimi. 3, 4, 63, 32
+    2450:      	rldimi. 3, 4, 63, 55
+    2454:      	rldimi. 3, 4, 63, 56
+    2458:      	rldimi. 3, 4, 63, 63
+    245c:      	rotld	3, 4, 5
+    2460:      	rldcl 3, 4, 5, 1
+    2464:      	rldcl 3, 4, 5, 32
+    2468:      	rldcl 3, 4, 5, 63
+    246c:      	rotld.	3, 4, 5
+    2470:      	rldcl. 3, 4, 5, 1
+    2474:      	rldcl. 3, 4, 5, 32
+    2478:      	rldcl. 3, 4, 5, 63
+    247c:      	rldcr 3, 4, 5, 0
+    2480:      	rldcr 3, 4, 5, 1
+    2484:      	rldcr 3, 4, 5, 32
+    2488:      	rldcr 3, 4, 5, 63
+    248c:      	rldcr. 3, 4, 5, 0
+    2490:      	rldcr. 3, 4, 5, 1
+    2494:      	rldcr. 3, 4, 5, 32
+    2498:      	rldcr. 3, 4, 5, 63
+    249c:      	td 0, 3, 4
+    24a0:      	tdi 0, 3, 100
+    24a4:      	tdlgt	3, 4
+    24a8:      	tdlgti	3, 100
+    24ac:      	tdllt	3, 4
+    24b0:      	tdllti	3, 100
+    24b4:      	td 3, 3, 4
+    24b8:      	tdi 3, 3, 100
+    24bc:      	tdeq	3, 4
+    24c0:      	tdeqi	3, 100
+    24c4:      	td 5, 3, 4
+    24c8:      	tdi 5, 3, 100
+    24cc:      	td 6, 3, 4
+    24d0:      	tdi 6, 3, 100
+    24d4:      	td 7, 3, 4
+    24d8:      	tdi 7, 3, 100
+    24dc:      	tdgt	3, 4
+    24e0:      	tdgti	3, 100
+    24e4:      	td 9, 3, 4
+    24e8:      	tdi 9, 3, 100
+    24ec:      	td 10, 3, 4
+    24f0:      	tdi 10, 3, 100
+    24f4:      	td 11, 3, 4
+    24f8:      	tdi 11, 3, 100
+    24fc:      	td 12, 3, 4
+    2500:      	tdi 12, 3, 100
+    2504:      	td 13, 3, 4
+    2508:      	tdi 13, 3, 100
+    250c:      	td 14, 3, 4
+    2510:      	tdi 14, 3, 100
+    2514:      	td 15, 3, 4
+    2518:      	tdi 15, 3, 100
+    251c:      	tdlt	3, 4
+    2520:      	tdlti	3, 100
+    2524:      	td 17, 3, 4
+    2528:      	tdi 17, 3, 100
+    252c:      	td 18, 3, 4
+    2530:      	tdi 18, 3, 100
+    2534:      	td 19, 3, 4
+    2538:      	tdi 19, 3, 100
+    253c:      	td 20, 3, 4
+    2540:      	tdi 20, 3, 100
+    2544:      	td 21, 3, 4
+    2548:      	tdi 21, 3, 100
+    254c:      	td 22, 3, 4
+    2550:      	tdi 22, 3, 100
+    2554:      	td 23, 3, 4
+    2558:      	tdi 23, 3, 100
+    255c:      	tdne	3, 4
+    2560:      	tdnei	3, 100
+    2564:      	td 25, 3, 4
+    2568:      	tdi 25, 3, 100
+    256c:      	td 26, 3, 4
+    2570:      	tdi 26, 3, 100
+    2574:      	td 27, 3, 4
+    2578:      	tdi 27, 3, 100
+    257c:      	td 28, 3, 4
+    2580:      	tdi 28, 3, 100
+    2584:      	td 29, 3, 4
+    2588:      	tdi 29, 3, 100
+    258c:      	td 30, 3, 4
+    2590:      	tdi 30, 3, 100
+    2594:      	tdu	3, 4
+    2598:      	tdui	3, 100
+    259c:      	isellt	3, 4, 5
+    25a0:      	iselgt	3, 4, 5
+    25a4:      	iseleq	3, 4, 5
+    25a8:      	isel 3, 4, 5, 3
+    25ac:      	isel 3, 4, 5, 4
+    25b0:      	isel 3, 4, 5, 5
+    25b4:      	isel 3, 4, 5, 6
+    25b8:      	isel 3, 4, 5, 7
+    25bc:      	isel 3, 4, 5, 8
+    25c0:      	isel 3, 4, 5, 9
+    25c4:      	isel 3, 4, 5, 10
+    25c8:      	isel 3, 4, 5, 11
+    25cc:      	isel 3, 4, 5, 12
+    25d0:      	isel 3, 4, 5, 13
+    25d4:      	isel 3, 4, 5, 14
+    25d8:      	isel 3, 4, 5, 15
+    25dc:      	isel 3, 4, 5, 16
+    25e0:      	isel 3, 4, 5, 17
+    25e4:      	isel 3, 4, 5, 18
+    25e8:      	isel 3, 4, 5, 19
+    25ec:      	isel 3, 4, 5, 20
+    25f0:      	isel 3, 4, 5, 21
+    25f4:      	isel 3, 4, 5, 22
+    25f8:      	isel 3, 4, 5, 23
+    25fc:      	isel 3, 4, 5, 24
+    2600:      	isel 3, 4, 5, 25
+    2604:      	isel 3, 4, 5, 26
+    2608:      	isel 3, 4, 5, 27
+    260c:      	isel 3, 4, 5, 28
+    2610:      	isel 3, 4, 5, 29
+    2614:      	isel 3, 4, 5, 30
+    2618:      	isel 3, 4, 5, 31
+    261c:      	cmpw	3, 4
+    2620:      	cmplw	3, 4
+    2624:      	cmpwi	3, -32768
+    2628:      	cmplwi	3, 32768
+    262c:      	cmpd	3, 4
+    2630:      	cmpld	3, 4
+    2634:      	cmpdi	3, -32768
+    2638:      	cmpldi	3, 32768
+    263c:      	cmpw 1, 3, 4
+    2640:      	cmplw 1, 3, 4
+    2644:      	cmpwi 1, 3, -32768
+    2648:      	cmplwi 1, 3, 32768
+    264c:      	cmpd 1, 3, 4
+    2650:      	cmpld 1, 3, 4
+    2654:      	cmpdi 1, 3, -32768
+    2658:      	cmpldi 1, 3, 32768
+    265c:      	cmpw 2, 3, 4
+    2660:      	cmplw 2, 3, 4
+    2664:      	cmpwi 2, 3, -32768
+    2668:      	cmplwi 2, 3, 32768
+    266c:      	cmpd 2, 3, 4
+    2670:      	cmpld 2, 3, 4
+    2674:      	cmpdi 2, 3, -32768
+    2678:      	cmpldi 2, 3, 32768
+    267c:      	cmpw 3, 3, 4
+    2680:      	cmplw 3, 3, 4
+    2684:      	cmpwi 3, 3, -32768
+    2688:      	cmplwi 3, 3, 32768
+    268c:      	cmpd 3, 3, 4
+    2690:      	cmpld 3, 3, 4
+    2694:      	cmpdi 3, 3, -32768
+    2698:      	cmpldi 3, 3, 32768
+    269c:      	cmpw 4, 3, 4
+    26a0:      	cmplw 4, 3, 4
+    26a4:      	cmpwi 4, 3, -32768
+    26a8:      	cmplwi 4, 3, 32768
+    26ac:      	cmpd 4, 3, 4
+    26b0:      	cmpld 4, 3, 4
+    26b4:      	cmpdi 4, 3, -32768
+    26b8:      	cmpldi 4, 3, 32768
+    26bc:      	cmpw 5, 3, 4
+    26c0:      	cmplw 5, 3, 4
+    26c4:      	cmpwi 5, 3, -32768
+    26c8:      	cmplwi 5, 3, 32768
+    26cc:      	cmpd 5, 3, 4
+    26d0:      	cmpld 5, 3, 4
+    26d4:      	cmpdi 5, 3, -32768
+    26d8:      	cmpldi 5, 3, 32768
+    26dc:      	cmpw 6, 3, 4
+    26e0:      	cmplw 6, 3, 4
+    26e4:      	cmpwi 6, 3, -32768
+    26e8:      	cmplwi 6, 3, 32768
+    26ec:      	cmpd 6, 3, 4
+    26f0:      	cmpld 6, 3, 4
+    26f4:      	cmpdi 6, 3, -32768
+    26f8:      	cmpldi 6, 3, 32768
+    26fc:      	cmpw 7, 3, 4
+    2700:      	cmplw 7, 3, 4
+    2704:      	cmpwi 7, 3, -32768
+    2708:      	cmplwi 7, 3, 32768
+    270c:      	cmpd 7, 3, 4
+    2710:      	cmpld 7, 3, 4
+    2714:      	cmpdi 7, 3, -32768
+    2718:      	cmpldi 7, 3, 32768
