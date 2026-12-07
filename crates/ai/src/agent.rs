@@ -62,6 +62,10 @@ pub fn announces_a_step(text: &str) -> bool {
 /// How full a builder's conversation is, in percent of the limit that compacts it, when it's
 /// asked to write its findings down first ([`FACTS_BEFORE_COMPACTION`]).
 pub const FACTS_NUDGE_PERCENT: u64 = 85;
+
+/// A conversation over this fraction of its limit keeps its tools until the next compaction
+/// ([`AgentLoop::new_pick_waits`]); a shorter one is cheap to read again.
+pub const PICK_WAITS_DIVISOR: u64 = 8;
 /// What a builder is told shortly before its conversation is compacted.
 pub const FACTS_BEFORE_COMPACTION: &str = "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail; scratch/FACTS.md comes back word for word. Before you carry on, write into scratch/FACTS.md everything you've worked out that isn't there yet: addresses, offsets, layouts, measured results, and what's verified and how.";
 /// Characters of the facts file past which the reminder also asks for it to be kept consistent.
@@ -807,6 +811,11 @@ pub struct AgentLoop {
     step_told: Option<Instant>,
     /// The note that a set `context_tokens` holds the model well under its own window was said.
     said_window_cap: bool,
+    /// The picked tools the requests offer ([`LoopConfig::picked_tools`]): a newer pick waits for
+    /// the next compaction while the conversation is long ([`AgentLoop::new_pick_waits`]).
+    offered_pick: Option<BTreeSet<String>>,
+    /// A newer pick is waiting, and the feed was told.
+    pick_waiting: bool,
     /// What each backend's server said its window is when asked ahead of time, by chain position:
     /// how many times it was asked and the window it named (see [`AgentLoop::ask_window`]).
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
@@ -892,9 +901,45 @@ impl AgentLoop {
         self.history.iter().rev().filter(|m| m.role == Speaker::User).map(Msg::text).find(|t| !t.trim().is_empty()).unwrap_or_default()
     }
 
-    /// This step's picked tools, once a pick was made ([`LoopConfig::picked_tools`]).
+    /// The picked tools the requests offer, once a pick was made ([`LoopConfig::picked_tools`]).
     fn picked(&self) -> Option<BTreeSet<String>> {
+        self.offered_pick.clone()
+    }
+
+    /// The latest pick ([`LoopConfig::picked_tools`]), which may not be offered yet.
+    fn latest_pick(&self) -> Option<BTreeSet<String>> {
         self.cfg.picked_tools.as_ref().and_then(|p| p.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    /// Whether a newer pick waits for the next compaction: the tools come before the conversation
+    /// in a request, so another list has the server read all of it again. The System 6 builder's
+    /// first request of a new step read 206,000 tokens afresh (4 minutes) when its tools were
+    /// picked again. A loop that doesn't compact, or a short conversation, takes it at once.
+    fn new_pick_waits(&self) -> bool {
+        let compacts = self.chain.get(self.current).is_some_and(|s| s.compact.is_some());
+        compacts && context::estimate_tokens(&self.history) > self.context_budget() / PICK_WAITS_DIVISOR
+    }
+
+    /// Offer the latest pick, unless it waits for the next compaction (`compacted`: one just ran).
+    /// True when the tools offered changed.
+    fn take_pick(&mut self, compacted: bool) -> bool {
+        let latest = self.latest_pick();
+        if latest == self.offered_pick {
+            return false;
+        }
+        if !compacted && self.offered_pick.is_some() && latest.is_some() && self.new_pick_waits() {
+            if !self.pick_waiting {
+                self.pick_waiting = true;
+                self.emit(AgentEvent::Status {
+                    text: "Keeping the tools this conversation has: a new list would have the server read all of it again, so the new one comes in at the next compaction. Tool search still reaches the others.".into(),
+                });
+                self.host.journal("tool_pick_waits", json!({"offered": self.offered_pick, "waiting": latest}));
+            }
+            return false;
+        }
+        self.offered_pick = latest;
+        self.pick_waiting = false;
+        true
     }
 
     fn all_tool_defs(&self) -> Vec<ToolDef> {
@@ -1751,6 +1796,7 @@ impl AgentLoop {
     /// The system prompt and tools for the backend now in use, its tool list chosen afresh.
     fn offer(&mut self) -> (String, Vec<ToolDef>) {
         self.fit_system();
+        self.take_pick(false);
         (self.system.clone().unwrap_or_default(), self.tool_defs())
     }
 
@@ -1789,6 +1835,10 @@ impl AgentLoop {
                         (Some(a), Some(b)) => Some(a + b),
                         _ => None,
                     };
+                    // The server reads this request afresh anyway: a pick that waited comes in now.
+                    if self.take_pick(true) {
+                        continue;
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => return self.room_failed(e),
@@ -2227,6 +2277,8 @@ impl ApiConversation {
             step_since: None,
             step_told: None,
             said_window_cap: false,
+            offered_pick: None,
+            pick_waiting: false,
             read_windows: BTreeMap::new(),
         };
         let busy2 = busy.clone();
@@ -3878,6 +3930,8 @@ pub(crate) mod tests {
             step_since: None,
             step_told: None,
             said_window_cap: false,
+            offered_pick: None,
+            pick_waiting: false,
         };
         (agent, received, host)
     }
@@ -3983,6 +4037,51 @@ pub(crate) mod tests {
     /// Compaction starts just before the limit, so the request at the end of the conversation fits:
     /// started only past it, the System 6 builder's first request at 256,000 tokens would have been
     /// 257,791 and wasn't sent. Further below the limit, nothing happens.
+    /// A long conversation keeps the tools it was offered when a new pick comes (another list has
+    /// the server read all of it again), and offers the new pick from the next compaction on, in
+    /// the request right after it; a short one takes the new pick at once.
+    #[test]
+    fn a_new_tool_pick_waits_for_the_next_compaction_in_a_long_conversation() {
+        let history = long_build(30);
+        let size = context::estimate_tokens(&history) + context::estimate_overhead("A system prompt.", &[]);
+        let ok = || turn(vec![Block::Text { text: "ok".into() }], StopReason::EndTurn);
+        let notes = turn(vec![Block::Text { text: "Where things stand: notes.".into() }], StopReason::EndTurn);
+        let (mut agent, events, host) = compacting_loop(history.clone(), size * 2, 1, vec![]);
+        let seen: Requests = Arc::default();
+        agent.chain[0].model = Box::new(RequestLog { turns: VecDeque::from([ok(), ok(), notes, ok()]), seen: seen.clone() });
+        let pick: crate::tool_pick::SharedSelection = Arc::new(Mutex::new(Some(BTreeSet::from(["look".to_string()]))));
+        agent.cfg.picked_tools = Some(pick.clone());
+        let offered = |i: usize| seen.lock().unwrap()[i].1.clone();
+        let (mut usage, mut cost) = (Usage::default(), None);
+
+        agent.one_turn(&mut usage, &mut cost).unwrap();
+        assert!(offered(0).contains(&"look".to_string()), "{:?}", offered(0));
+        *pick.lock().unwrap() = Some(BTreeSet::from(["danger".to_string()]));
+        agent.one_turn(&mut usage, &mut cost).unwrap();
+        assert_eq!(offered(1), offered(0), "the same tools, so the server's cache still matches");
+        assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("next compaction"))));
+        assert!(host.journal.lock().unwrap().iter().any(|(kind, _)| kind == "tool_pick_waits"));
+
+        // Over the limit: the compaction's own request keeps the old tools, the next has the new.
+        agent.chain[0].context_tokens = size - 100;
+        agent.one_turn(&mut usage, &mut cost).unwrap();
+        let seen_now = seen.lock().unwrap().clone();
+        let last = &seen_now.last().unwrap().1;
+        assert!(last.contains(&"danger".to_string()) && !last.contains(&"look".to_string()), "{seen_now:?}");
+        assert_eq!(seen_now.len(), 4, "the notes, then one request with the new tools");
+
+        // A short conversation takes a new pick at once.
+        let (mut agent, _events, _host) = compacting_loop(vec![Msg::user_text("Hi")], 1_000_000, 1, vec![]);
+        let seen: Requests = Arc::default();
+        agent.chain[0].model = Box::new(RequestLog { turns: VecDeque::from([ok(), ok()]), seen: seen.clone() });
+        let pick: crate::tool_pick::SharedSelection = Arc::new(Mutex::new(Some(BTreeSet::from(["look".to_string()]))));
+        agent.cfg.picked_tools = Some(pick.clone());
+        agent.one_turn(&mut usage, &mut cost).unwrap();
+        *pick.lock().unwrap() = Some(BTreeSet::from(["danger".to_string()]));
+        agent.one_turn(&mut usage, &mut cost).unwrap();
+        assert!(seen.lock().unwrap()[1].1.contains(&"danger".to_string()));
+    }
+
     #[test]
     fn compaction_starts_before_the_limit_with_room_for_the_request_at_the_end() {
         let notes = "Where things stand: app/src/big.rs next.";
@@ -4420,6 +4519,8 @@ pub(crate) mod tests {
             step_since: None,
             step_told: None,
             said_window_cap: false,
+            offered_pick: None,
+            pick_waiting: false,
             read_windows: BTreeMap::new(),
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
@@ -4486,6 +4587,8 @@ pub(crate) mod tests {
             step_since: None,
             step_told: None,
             said_window_cap: false,
+            offered_pick: None,
+            pick_waiting: false,
             host,
             chain: vec![ModelSlot {
                 stall: None,
