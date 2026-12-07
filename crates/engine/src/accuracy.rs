@@ -508,7 +508,7 @@ pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[
     for m in &map.functions {
         if !defined.iter().any(|(n, _)| n == &m.name || n == plain_name(&m.name)) {
             out.push(format!(
-                "{} is in map.json but isn't a function in the source (the check reads `fn` definitions, a method as Type::method, and assembly routines by their .globl)",
+                "{} is in map.json but isn't a function in the source (the check reads definitions by `fn`, `func`, `def` or `function` in .rs, .go, .py, .js, .ts and .gd files, a method as Type::method, and assembly routines by their .globl)",
                 m.name
             ));
         }

@@ -43,6 +43,10 @@ pub enum AiCommand {
         base_url: Option<String>,
         #[arg(long)]
         ssh_host: Option<String>,
+        /// The agent's program or path (on that SSH host, or on this computer), instead of its
+        /// usual name. It is checked before the backend is saved.
+        #[arg(long)]
+        program: Option<String>,
         /// Read the API key from this environment variable (keys are never taken on the command line).
         #[arg(long)]
         key_env: Option<String>,
@@ -55,6 +59,19 @@ pub enum AiCommand {
     },
     /// Remove a backend.
     Remove { name: String },
+    /// Show, replace or forget the key saved in the app for an API backend (the key is never printed).
+    Key {
+        name: String,
+        /// Read the new key from this environment variable.
+        #[arg(long, conflicts_with_all = ["key_stdin", "forget"])]
+        key_env: Option<String>,
+        /// Read the new key from stdin.
+        #[arg(long, conflicts_with_all = ["key_env", "forget"])]
+        key_stdin: bool,
+        /// Forget the saved key; the backend stays and the environment key is used again.
+        #[arg(long, conflicts_with_all = ["key_env", "key_stdin"])]
+        forget: bool,
+    },
     /// Turn a backend on again.
     On { name: String },
     /// Turn a backend off: nothing uses it, and it keeps its settings and key.
@@ -66,21 +83,30 @@ pub enum AiCommand {
     /// CLAUDE_CONFIG_DIR), so this AI uses another account: a full path or one under `~/`, on the
     /// computer it runs on. Leave the path out for its usual folder.
     Folder { name: String, path: Option<String> },
-    /// Set the model an AI uses (Claude Code: the model it's asked for); leave it out to list the
-    /// ones it can use.
+    /// Set the model an AI uses (Claude Code, Codex: the model it's asked for); leave it out to list
+    /// the ones it can use. `default` for Claude Code or Codex passes no model, so it uses the model
+    /// its own settings name (which may be a custom model), rather than a built-in default.
     Model {
         name: String,
         model: Option<String>,
         /// OpenCode thinking variant; only those offered by the selected model are accepted.
         #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max"])]
         thinking: Option<String>,
-        /// Use OpenCode's default model and thinking depth.
+        /// Use the agent's own default model (OpenCode's default; Claude Code's own settings).
         #[arg(long, conflicts_with_all = ["model", "thinking"])]
         default: bool,
     },
-    /// Set how hard a Claude backend thinks (the Claude API or Claude Code): low, medium, high,
-    /// xhigh or max, or `default` for the usual level; leave it out to see the level and choices.
+    /// Set how hard a backend thinks: low, medium, high, xhigh or max for the Claude API or Claude
+    /// Code; none, minimal, low, medium, high or xhigh for an OpenAI-style API (Gemini: minimal
+    /// to high), which is sent no
+    /// level until one is set. `default` goes back to the usual; leave it out to see the choices.
     Effort { name: String, level: Option<String> },
+    /// Show or change an API backend's requests per minute. Zero removes the limit.
+    RequestRate { name: String, requests_per_minute: Option<u32> },
+    /// Show or choose the tools a builder on an API backend is offered: auto, lean (building only)
+    /// or full (every tool). Auto gives a local model the lean list below a 64k window and every
+    /// tool from there; a paid service always gets every tool.
+    Tools { name: String, list: Option<String> },
     /// Send a tiny request and report latency.
     Test { name: String },
     /// Choose the backend that builds (leave the name out to go back to automatic).
@@ -231,13 +257,14 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
                         }
                     }
                 }
-                AgentEvent::TurnDone { backend, input_tokens, output_tokens, cost_usd, cost_is_estimate } => {
+                AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate } => {
                     if !jsonl {
                         let cost = cost_usd
                             .map(|c| if *cost_is_estimate { format!(", about ${c:.4} at API prices (an estimate, not a bill)") } else { format!(", ${c:.4}") })
                             .unwrap_or_default();
                         write_raw("\n");
-                        eprintln!("[{backend}: {input_tokens} in / {output_tokens} out{cost}]");
+                        let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} in / {output_tokens} out") };
+                        eprintln!("[{backend}: {usage}{cost}]");
                     }
                     done = true;
                 }
@@ -296,7 +323,7 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             }
             0
         }
-        AiCommand::Add { name, kind, model, base_url, ssh_host, key_env, key_stdin, acp } => {
+        AiCommand::Add { name, kind, model, base_url, ssh_host, program, key_env, key_stdin, acp } => {
             let kind: BackendKind = match serde_json::from_value(json!(kind)) {
                 Ok(k) => k,
                 Err(_) => return crate::usage_error("--kind must be one of anthropic, openai, openrouter, openai_compatible, agent_cli"),
@@ -317,7 +344,8 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             }
             let model = model.clone().or_else(|| kind.suggested_models().first().map(|m| m.to_string())).unwrap_or_default();
             let cfg = BackendConfig { name: name.clone(), kind, model, base_url: base_url.clone(), ssh_host: ssh_host.clone(), enabled: true };
-            let entry = BackendEntry { config: cfg.clone(), options: BackendOptions { acp: acp.then_some(true), ..Default::default() } };
+            let entry =
+                BackendEntry { config: cfg.clone(), options: BackendOptions { acp: acp.then_some(true), command: program.clone(), ..Default::default() } };
             match hub.add_backend_with(entry, key) {
                 Ok(()) => {
                     emit(&json!({"added": cfg}), f);
@@ -333,6 +361,38 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             }
             Err(e) => fail(&e, f),
         },
+        AiCommand::Key { name, key_env, key_stdin, forget } => {
+            if *forget {
+                return match hub.remove_backend_key(name) {
+                    Ok(()) => {
+                        emit(&json!({"name": name, "key_saved": false, "changed": "forgotten"}), f);
+                        0
+                    }
+                    Err(e) => fail(&e, f),
+                };
+            }
+            if key_env.is_some() || *key_stdin {
+                let key = match read_key(key_env, *key_stdin) {
+                    Ok(Some(k)) => k,
+                    Ok(None) => return crate::usage_error("--key-env or --key-stdin is needed to replace a key"),
+                    Err(m) => return crate::usage_error(&m),
+                };
+                return match hub.set_backend_key(name, &key) {
+                    Ok(()) => {
+                        emit(&json!({"name": name, "key_saved": true, "changed": "replaced"}), f);
+                        0
+                    }
+                    Err(e) => fail(&e, f),
+                };
+            }
+            match hub.saved_backend_key(name) {
+                Ok(saved) => {
+                    emit(&json!({"name": name, "key_saved": saved}), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
         AiCommand::On { name } | AiCommand::Off { name } => {
             let on = matches!(c, AiCommand::On { .. });
             match hub.set_enabled(name, on) {
@@ -346,6 +406,21 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
         AiCommand::Model { name, model, thinking, default } if *default || thinking.is_some() => {
             let depth = thinking.as_deref().and_then(craft_anything_ai::Effort::parse);
             let model = if *default { None } else { model.clone().or_else(|| hub.options().get(name).and_then(|o| o.cli_model.clone())) };
+            // Claude Code keeps no live catalogue, so `--default` is its "no --model" choice:
+            // `set_model` clears the override directly instead of a catalogue selection.
+            let claude_code = *default
+                && hub.backends().iter().any(|b| {
+                    b.name == *name && b.kind == BackendKind::AgentCli && craft_anything_ai::cli_agents::adapter_for(&b.model).ids().contains(&"claude-code")
+                });
+            if claude_code {
+                return match hub.set_model(name, craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT) {
+                    Ok(found) => {
+                        emit(&json!({"name": name, "model": craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT, "found": found}), f);
+                        if found { 0 } else { 1 }
+                    }
+                    Err(e) => fail(&e, f),
+                };
+            }
             match hub.set_agent_model(name, model.as_deref(), depth) {
                 Ok(found) => {
                     emit(&json!({"name": name, "model": model, "thinking": depth, "found": found}), f);
@@ -386,24 +461,18 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 return fail(&ToolError::invalid(format!("No AI backend named {name:?}")).with_remediation("See `craft-anything-cli ai list`."), f);
             };
             let options = hub.options();
-            let api = craft_anything_ai::api_effort(&b, options.get(name));
-            match (craft_anything_ai::effort_in_use(&b, options.get(name)), api) {
-                (Some(effort), _) => {
-                    let levels: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
-                    emit(&json!({"name": name, "effort": effort.as_str(), "levels": levels}), f);
-                    0
-                }
-                // An API's own default sends nothing: shown as "default".
-                (None, Some(effort)) => {
-                    let levels: Vec<&str> = craft_anything_ai::openai::REASONING_EFFORTS.iter().map(|e| e.as_str()).collect();
-                    emit(&json!({"name": name, "effort": effort.map_or("default", Effort::as_str), "levels": levels}), f);
-                    0
-                }
-                (None, None) => fail(
+            match craft_anything_ai::effort_levels(&b) {
+                [] => fail(
                     &ToolError::invalid(format!("{name} doesn't take an effort level."))
-                        .with_remediation("Effort is for the Claude API, Claude Code and AIs behind an OpenAI-style API."),
+                        .with_remediation("Effort is for the Claude API, Claude Code and OpenAI-style APIs."),
                     f,
                 ),
+                levels => {
+                    let effort = craft_anything_ai::effort_in_use(&b, options.get(name)).map_or("default", Effort::as_str);
+                    let levels: Vec<&str> = levels.iter().map(|e| e.as_str()).collect();
+                    emit(&json!({"name": name, "effort": effort, "levels": levels}), f);
+                    0
+                }
             }
         }
         AiCommand::Effort { name, level: Some(level) } => {
@@ -483,6 +552,37 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                 f,
             );
             0
+        }
+        AiCommand::RequestRate { name, requests_per_minute } => {
+            let result = match requests_per_minute {
+                Some(rate) => hub.set_requests_per_minute(name, *rate),
+                None => hub.requests_per_minute(name),
+            };
+            match result {
+                Ok(rate) => {
+                    emit(&json!({"name": name, "requests_per_minute": rate}), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
+        }
+        AiCommand::Tools { name, list } => {
+            let result = match list.as_deref() {
+                Some(text) => match craft_anything_ai::ToolList::parse(text) {
+                    Some(list) => hub.set_tool_list(name, list).and_then(|_| hub.tool_list(name)),
+                    None => Err(ToolError::invalid(format!("{text:?} isn't a tool list.")).with_remediation("Use auto, lean or full.")),
+                },
+                None => hub.tool_list(name),
+            };
+            match result {
+                Ok((list, by_window)) => {
+                    // What Auto works out to here, so the choice can be made beside it.
+                    let auto = if by_window { "lean below a 64k window, full from there" } else { "full" };
+                    emit(&json!({"name": name, "tools": list.as_str(), "auto": auto}), f);
+                    0
+                }
+                Err(e) => fail(&e, f),
+            }
         }
         AiCommand::Program { name, path } => match hub.set_command(name, path.as_deref()) {
             Ok(found) => {

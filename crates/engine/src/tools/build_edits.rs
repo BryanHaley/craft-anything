@@ -15,6 +15,8 @@ use std::path::PathBuf;
 
 /// Where the record of hypotheses is shown to the builder, and kept through compaction.
 pub const HYPOTHESES_FILE: &str = "scratch/HYPOTHESES.md";
+/// The tool that keeps the record; its answer is the whole record.
+pub const HYPOTHESIS_TOOL: &str = "build_hypothesis_note";
 /// The record's data, versioned.
 const HYPOTHESES_DATA: &str = "scratch/hypotheses.json";
 const HYPOTHESES_VERSION: u32 = 1;
@@ -47,7 +49,7 @@ pub fn specs() -> Vec<ToolSpec> {
             build_files_edit,
         ),
         spec(
-            "build_hypothesis_note",
+            HYPOTHESIS_TOOL,
             "Note a hypothesis",
             "Keep a record of the ideas you test while debugging (scratch/HYPOTHESES.md, kept word for word through compaction): open one, rule it out or confirm it with the evidence (the probe and what it showed), or reopen one. Returns the whole record. The record is working notes, not facts: an idea ruled out by a probe that measured the wrong thing was ruled out wrongly, so reopen one when something contradicts it.",
             "Keeps track of what the builder has tried while debugging.",
@@ -90,6 +92,53 @@ pub struct EditsParams {
     pub dry_run: bool,
 }
 
+/// A regex edit's new text with only its references to the pattern's own groups kept (`$1`,
+/// `${1}`, `$name`, `${name}` for a group that exists); every other `$` is written as it is. The
+/// regex crate reads any `$word` as a group, empty when there's none, so the System 6 builder's
+/// edit of build.sh lost `$OBJDIR` and `$ROOT`; and it reads `$1abc` as a group named `1abc`,
+/// which is written here as `${1}abc`, the group followed by the text.
+fn groups_only(re: &regex::Regex, new: &str) -> String {
+    let named = |n: &str| re.capture_names().flatten().any(|g| g == n);
+    let numbered = |n: &str| n.parse::<usize>().is_ok_and(|i| i < re.captures_len());
+    let mut out = String::with_capacity(new.len());
+    let mut rest = new;
+    while let Some(at) = rest.find('$') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let after = rest.get(at + 1..).unwrap_or_default();
+        if let Some(tail) = after.strip_prefix('$') {
+            out.push_str("$$");
+            rest = tail;
+            continue;
+        }
+        if let Some(inner) = after.strip_prefix('{')
+            && let Some(close) = inner.find('}')
+        {
+            let name = inner.get(..close).unwrap_or_default();
+            out.push_str(if named(name) || numbered(name) { "$" } else { "$$" });
+            out.push('{');
+            rest = inner;
+            continue;
+        }
+        let word_len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+        let word = after.get(..word_len).unwrap_or_default();
+        let digits = word.find(|c: char| !c.is_ascii_digit()).unwrap_or(word.len());
+        if named(word) || numbered(word) {
+            out.push('$');
+        } else if digits > 0 && numbered(word.get(..digits).unwrap_or_default()) {
+            out.push_str("${");
+            out.push_str(word.get(..digits).unwrap_or_default());
+            out.push('}');
+            rest = after.get(digits..).unwrap_or_default();
+            continue;
+        } else {
+            out.push_str("$$");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One edit applied to `text`: the new text and how many places changed, or why it can't apply.
 fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
     if e.old_text.is_empty() {
@@ -100,19 +149,36 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
         let count = re.find_iter(text).count();
         return match (count, e.replace_all) {
             (0, _) => Err("the pattern matches nothing".into()),
-            (1, _) | (_, true) => Ok((re.replace_all(text, e.new_text.as_str()).into_owned(), count)),
+            (1, _) | (_, true) => Ok((re.replace_all(text, groups_only(&re, &e.new_text).as_str()).into_owned(), count)),
             (n, false) => Err(format!("the pattern matches {n} places; set replace_all, or make it match one")),
         };
     }
-    let count = text.matches(e.old_text.as_str()).count();
+    let (old, new) = as_meant(text, &e.old_text, &e.new_text);
+    let count = text.matches(old.as_ref()).count();
     match (count, e.replace_all) {
         (0, _) => Err(match nearest(text, &e.old_text) {
             Some((line, near)) => format!("old_text isn't there; the closest line is {line}: {near:?} (copy the text from the file exactly)"),
             None => "old_text isn't there (read the file again and copy it exactly)".into(),
         }),
-        (1, _) | (_, true) => Ok((text.replace(e.old_text.as_str(), &e.new_text), count)),
+        (1, _) | (_, true) => Ok((text.replace(old.as_ref(), &new), count)),
         (n, false) => Err(format!("old_text appears {n} times; include more around it, or set replace_all")),
     }
+}
+
+/// An edit's old and new text as the model meant them. A file read comes back inside JSON, where each
+/// backslash in the file shows as two, and a model that copies from it asks for `\\` where the file
+/// has `\`: the System 6 builder's edits of a comment naming `tools\Retro68\multiversal\…` failed three
+/// times in a row so. When old_text isn't in the file as written but is with each doubled backslash
+/// made single, that's what was meant, and new_text was copied the same way.
+pub fn as_meant<'a>(text: &str, old: &'a str, new: &'a str) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    if old.contains("\\\\") && !text.contains(old) {
+        let single = old.replace("\\\\", "\\");
+        if text.contains(&single) {
+            return (Cow::Owned(single), Cow::Owned(new.replace("\\\\", "\\")));
+        }
+    }
+    (Cow::Borrowed(old), Cow::Borrowed(new))
 }
 
 /// The file's line most like the first line of `wanted` that has words in it, with its number: so
@@ -157,7 +223,7 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                 return Err(ToolError::invalid(format!("{given} is a folder; each edit names one file in it."))
                     .with_remediation("Give the file's path, e.g. app/src/main.rs."));
             }
-            let text = std::fs::read_to_string(&path).map_err(|err| ToolError::io(path.display(), err))?;
+            let text = super::build_tools::read_text_for_edit(&path, given)?;
             files.insert(path.clone(), text);
         }
         let Some(text) = files.get_mut(&path) else { continue };
@@ -293,7 +359,12 @@ fn build_hypothesis_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     // handling shifts the bytes", then confirmed the same cause as a new entry, leaving the first
     // marked ruled out).
     let mut close: Vec<(u32, String, HypothesisAction)> = Vec::new();
-    let id = match p.id {
+    // A new idea with a number of its own: the record numbers entries. The System 6 builder opened
+    // "step 10's extra pixels are rows the window can't show" as H194, the record's H194 was
+    // another idea, it was told to reopen that, and its finding was never written down.
+    let fresh = p.action == HypothesisAction::Open && p.hypothesis.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let asked_for = p.id.filter(|_| fresh);
+    let id = match p.id.filter(|_| !fresh) {
         Some(id) => {
             if !record.items.iter().any(|h| h.id == id) {
                 // After a compaction the builder's own notes may number ideas the record never had
@@ -371,6 +442,9 @@ fn build_hypothesis_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             _ => format!(" H{id} looks close to H{other} (\"{other_text}\", {}). If they're the same idea, keep one entry.", word(*status)),
         });
     }
+    if let Some(asked) = asked_for.filter(|asked| *asked != id) {
+        note.push_str(&format!(" A new idea gets the record's next number: this one is H{id}, not H{asked} (the record numbers its entries)."));
+    }
     let close: Vec<String> = close.iter().map(|(other, _, _)| format!("H{other}")).collect();
     Ok(ToolOutput::Value(json!({"noted": format!("H{id}"), "record": text, "note": note, "close_to": close})))
 }
@@ -427,6 +501,26 @@ mod tests {
 
     fn call(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
         e.call(id, p, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
+    }
+
+    /// The System 6 builder's regex edit of build.sh wrote `cc -o $OBJDIR/x.o $ROOT/x.c` and got
+    /// `cc -o /x.o /x.c`: the regex crate read each `$word` as a group. Only the pattern's own groups
+    /// are filled in; every other `$` stays as written.
+    #[test]
+    fn a_regex_edit_keeps_dollars_that_name_no_group() {
+        let (ws, e) = building();
+        let sh = ws.app_dir().join("build.sh");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(&sh, "\tcc -o old.o old.c\n").unwrap();
+        let edit = |old: &str, new: &str| {
+            call(&e, "build_files_edit", json!({"edits": [{"path": "app/build.sh", "old_text": old, "new_text": new, "regex": true}]})).unwrap();
+            std::fs::read_to_string(&sh).unwrap()
+        };
+        assert_eq!(edit(r"\tcc -o (\w+)\.o (\w+)\.c", "\tcc -o $OBJDIR/$1.o ${ROOT}/$2.c $$HOME $"), "\tcc -o $OBJDIR/old.o ${ROOT}/old.c $HOME $\n");
+        // A group by number or name, and `$1abc` (to the crate, a group named `1abc`) as group 1 then text.
+        assert_eq!(edit(r"\$OBJDIR/(?P<stem>\w+)\.o", "${stem}_$1abc.o"), "\tcc -o old_oldabc.o ${ROOT}/old.c $HOME $\n");
+        let re = regex::Regex::new("(a)(?P<b>b)").unwrap();
+        assert_eq!(groups_only(&re, "$1 $2 $b ${b} $3 $c ${c} $10x $$ $"), "$1 $2 $b ${b} $$3 $$c $${c} $$10x $$ $$");
     }
 
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes
@@ -527,6 +621,30 @@ mod tests {
         let other =
             call(&e, "build_hypothesis_note", json!({"action": "open", "hypothesis": "the UART transmit interrupt is never enabled in uartinit"})).unwrap();
         assert_eq!(other["close_to"], json!([]), "{other}");
+    }
+
+    /// The System 6 builder opened a new idea as H194, the record's H194 was another, and it was
+    /// told to reopen that one; it moved on and the idea was never written down. A new idea with
+    /// its own text is added with the record's next number, which the result says.
+    #[test]
+    fn a_new_idea_given_a_number_of_its_own_is_added_under_the_records_next() {
+        let (_ws, e) = building();
+        call(&e, "build_hypothesis_note", json!({"action": "open", "hypothesis": "our startup code can live inside Easy Access"})).unwrap();
+        let taken =
+            call(&e, "build_hypothesis_note", json!({"action": "open", "id": 1, "hypothesis": "step 10's extra pixels are rows drawn below the window"}))
+                .unwrap();
+        assert_eq!(taken["noted"], "H2", "{taken}");
+        assert!(taken["note"].as_str().unwrap().contains("this one is H2, not H1"), "{taken}");
+        let text = taken["record"].as_str().unwrap();
+        assert!(text.contains("H1 [open] our startup code") && text.contains("H2 [open] step 10's extra pixels"), "{text}");
+        // A number the record hasn't reached yet is the record's to give too.
+        let ahead = call(&e, "build_hypothesis_note", json!({"action": "open", "id": 9, "hypothesis": "the scroll bar clips the third row"})).unwrap();
+        assert_eq!(ahead["noted"], "H3", "{ahead}");
+        // Its own number, when the record would give it that anyway: no note about numbers.
+        let same = call(&e, "build_hypothesis_note", json!({"action": "open", "id": 4, "hypothesis": "the grid pitch is 64 points"})).unwrap();
+        assert!(!same["note"].as_str().unwrap().contains("next number"), "{same}");
+        // `open` with only a number still means an entry already there.
+        assert!(call(&e, "build_hypothesis_note", json!({"action": "open", "id": 1})).is_err());
     }
 
     /// The xv6 builder went back to a cause it had ruled out 11 minutes before. The record keeps

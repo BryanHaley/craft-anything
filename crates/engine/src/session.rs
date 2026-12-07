@@ -145,6 +145,10 @@ pub struct Session {
     /// Project records left on disk because the project holds more than [`MAX_LOADED_EVIDENCE`].
     /// They still resolve by id through [`Session::resolve_evidence`].
     unloaded_evidence: usize,
+    /// Raw-file digests for the last refresh's verified, budgeted records. They refer to the
+    /// corresponding ledger values, so replacing one locally invalidates its digest.
+    project_evidence_digests: HashMap<String, String>,
+    project_evidence_root: Option<std::path::PathBuf>,
     /// Session-wide caches not tied to a target (device lists, browser connections…).
     pub ext: Extensions,
     /// Where this session keeps config.toml and plugin caches, when not the usual folder
@@ -156,11 +160,20 @@ pub struct Session {
     /// High accuracy mode for this process only (the CLI's `--accurate`), over
     /// `settings.accurate_mode` and never saved.
     pub accurate_for_run: Option<bool>,
+    /// Where Cargo builds, as the environment says, for finding a Rust build by its files; `None`
+    /// reads this process's environment. Tests give one ([`crate::testing::session`]) so they
+    /// don't depend on this computer's Cargo home or `CARGO_TARGET_DIR`.
+    pub cargo_env: Option<crate::outputs::CargoEnv>,
 }
 
 impl Session {
     pub fn new(settings: Settings) -> Self {
         Session { settings, ..Default::default() }
+    }
+
+    /// [`Session::cargo_env`], or this process's environment when none was given.
+    pub fn cargo(&self) -> crate::outputs::CargoEnv {
+        self.cargo_env.clone().unwrap_or_else(crate::outputs::CargoEnv::of_process)
     }
 
     /// A session that keeps everything under `dir` (config.toml, plugin caches, the engine store,
@@ -171,6 +184,41 @@ impl Session {
         settings.engines.store_dir = Some(dir.join("engines"));
         settings.projects_dir = Some(dir.join("projects"));
         Session { settings, config_dir: Some(dir.to_path_buf()), ..Default::default() }
+    }
+
+    /// A session for one piece of work beside this one ([`crate::Engine::for_a_run`]): the same
+    /// settings, plugins and asset providers, nothing open, and this session's mode, kept for the
+    /// whole run.
+    pub fn for_a_run(&self) -> Session {
+        let mut run = Session { config_dir: self.config_dir.clone(), deep_for_run: Some(!self.clean_room()), ..Default::default() };
+        run.follow(self);
+        run
+    }
+
+    /// A session for one piece of work from the saved settings, for when the session it works
+    /// beside is busy ([`crate::Engine::for_a_run`]); `config_dir` is where they were read from.
+    pub fn for_a_run_from(settings: Settings, config_dir: Option<std::path::PathBuf>, deep_for_run: Option<bool>) -> Session {
+        Session { settings, config_dir, deep_for_run, ..Default::default() }
+    }
+
+    /// Take on what the person changes in the app while this session works: settings and what
+    /// they've allowed for this project. Asset keys are shared by the engines themselves
+    /// ([`crate::Engine::load_asset_keys`]). Not the mode: a Clean room run that took on Deep mode
+    /// would read inside the original for a build recorded as Clean room.
+    pub fn follow(&mut self, app: &Session) {
+        use craft_anything_engines::assets::AssetProviders;
+        self.settings.clone_from(&app.settings);
+        if let Some(plugins) = app.ext.get::<crate::plugins::Plugins>() {
+            self.ext.insert(plugins);
+        }
+        if let Some(providers) = app.ext.get::<AssetProviders>() {
+            self.ext.insert(providers);
+        }
+        if let (Some(mine), Some(theirs)) = (self.project.as_mut(), app.project.as_ref())
+            && mine.root == theirs.root
+        {
+            mine.meta.allowed_tools.clone_from(&theirs.meta.allowed_tools);
+        }
     }
 
     /// Keep a project started in a folder the person picked in the project list
@@ -323,6 +371,9 @@ impl Session {
         if let Some(project) = &self.project {
             project.store_evidence(&ev)?;
         }
+        // An existing content-addressed file is not overwritten by store_evidence. The new
+        // in-memory record may have different display fields and is not that disk snapshot.
+        self.project_evidence_digests.remove(&ev.id);
         if !self.ledger.contains_key(&ev.id) {
             self.order.push(ev.id.clone());
         }
@@ -366,6 +417,8 @@ impl Session {
         self.order.clear();
         self.unknowns.clear();
         self.unloaded_evidence = 0;
+        self.project_evidence_digests.clear();
+        self.project_evidence_root = None;
     }
 
     // ---- unknowns ----
@@ -392,27 +445,58 @@ impl Session {
 
     /// Open a project: its evidence and unknowns become available.
     ///
-    /// The newest stored records (by write time) are loaded into the ledger, up to
-    /// [`MAX_LOADED_EVIDENCE`] records and a byte budget; the rest stay on disk and resolve by id.
-    /// Every loaded record passes its integrity check; tampered or unreadable ones are skipped.
+    /// Opening a different project while one is already open replaces the session's ledger and
+    /// open questions with the new project's and closes the previous project's open targets, so a
+    /// report can't name them and an annotation can't be saved into the new project's store.
+    /// Opening the same project again refreshes its stored records and keeps its targets in
+    /// place. The newest stored records (by write time) are loaded into the ledger, up
+    /// to [`MAX_LOADED_EVIDENCE`] records and a byte budget; the rest stay on disk and resolve by
+    /// id. New or changed records pass their integrity check; tampered or unreadable ones are
+    /// skipped. Unchanged records reuse the verified ledger value after checking a digest of the
+    /// entire file, including display fields. Refresh still scans and reads the stored files.
     pub fn open_project(&mut self, project: Project) -> Result<(), ToolError> {
-        for u in project.load_unknowns()? {
+        // Read the new project's questions first: a failed read leaves the current project as it was.
+        let unknowns = project.load_unknowns()?;
+        let switched = self.project.as_ref().is_some_and(|open| crate::workspace::normalized(&open.root) != crate::workspace::normalized(&project.root));
+        if switched {
+            self.clear_ledger();
+            // The old project's targets aren't this one's: a report would name them, and
+            // save_annotations would write their annotations into this project's store.
+            self.targets.clear();
+            self.active = None;
+        }
+        let root = crate::workspace::normalized(&project.root);
+        if self.project_evidence_root.as_ref() != Some(&root) {
+            self.project_evidence_digests.clear();
+        }
+        // Recomputed below; an old count from a larger open must not survive this one.
+        self.unloaded_evidence = 0;
+        for u in unknowns {
             self.unknowns.insert(u.id.clone(), u);
         }
         let mut stored = project.evidence_files();
         // Newest first, so the budget keeps the most recent work.
         stored.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
         let mut loaded = Vec::new();
+        let mut loaded_count = 0usize;
+        let mut digests = HashMap::new();
         let mut bytes = 0u64;
         for (i, f) in stored.iter().enumerate() {
-            if loaded.len() >= MAX_LOADED_EVIDENCE || bytes.saturating_add(f.bytes) > MAX_LOADED_EVIDENCE_BYTES {
+            if loaded_count >= MAX_LOADED_EVIDENCE || bytes.saturating_add(f.bytes) > MAX_LOADED_EVIDENCE_BYTES {
                 self.unloaded_evidence = stored.len().saturating_sub(i);
                 break;
             }
-            match project.load_evidence(&f.id) {
-                Ok(ev) => {
+            let previous = self.project_evidence_digests.get(&f.id).filter(|_| self.ledger.contains_key(&f.id)).map(String::as_str);
+            match project.refresh_evidence(&f.id, previous) {
+                Ok((evidence, digest)) => {
+                    // Reusing an allocation does not make the record free: it consumes the same
+                    // count and byte budgets as a fresh load, and only selected digests survive.
+                    loaded_count += 1;
                     bytes = bytes.saturating_add(f.bytes);
-                    loaded.push(ev);
+                    digests.insert(f.id.clone(), digest);
+                    if let Some(ev) = evidence {
+                        loaded.push(ev);
+                    }
                 }
                 Err(e) => log::warn!("skipping project evidence {}: {}", f.id, e.message),
             }
@@ -424,9 +508,131 @@ impl Session {
             }
             self.ledger.insert(ev.id.clone(), ev);
         }
+        self.project_evidence_digests = digests;
+        self.project_evidence_root = Some(root);
         self.project = Some(project);
-        let investigation = crate::tools::investigation_tools::load(self);
-        crate::tools::investigation_tools::cache(self, investigation);
+        crate::tools::investigation_tools::refresh(self);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Project, Purpose};
+    use craft_anything_evidence::{Environment, Evidence, EvidenceBuilder, Severity, Subject, Unknown};
+
+    /// A record that differs by `tag`, and so gets its own id.
+    fn evidence(tag: &str) -> Evidence {
+        EvidenceBuilder::new("test", Subject::default(), Environment::builtin(true)).result(serde_json::json!({"tag": tag})).build().unwrap()
+    }
+
+    fn ledger_ids(session: &Session) -> Vec<String> {
+        session.ledger().map(|e| e.id.clone()).collect()
+    }
+
+    /// A session that opens a second project must not carry the first project's ledger or open
+    /// questions into it; reopening the same project still refreshes it without clearing it.
+    #[test]
+    fn opening_another_project_starts_from_its_own_evidence() {
+        let dir = crate::testing::temp_dir();
+        let a = Project::create(&dir.join("a.cany"), "A", Purpose::Education).unwrap();
+        let b = Project::create(&dir.join("b.cany"), "B", Purpose::Education).unwrap();
+        let ev_a = evidence("a");
+        let ev_b = evidence("b");
+        let q_a = Unknown::new("A's question", "native", Severity::Medium);
+        a.store_evidence(&ev_a).unwrap();
+        b.store_evidence(&ev_b).unwrap();
+        a.store_unknown(&q_a).unwrap();
+
+        let mut session = crate::testing::session();
+        session.open_project(a.clone()).unwrap();
+        assert_eq!(ledger_ids(&session), vec![ev_a.id.clone()]);
+        assert!(session.unknown(&q_a.id).is_some());
+        session.unloaded_evidence = 9;
+
+        session.open_project(b.clone()).unwrap();
+        assert_eq!(ledger_ids(&session), vec![ev_b.id.clone()], "B starts from its own store");
+        assert_eq!(session.unknowns().count(), 0, "A's open question is gone");
+        assert_eq!(session.unloaded_evidence(), 0, "A's unloaded count is gone");
+
+        // Reopening the same project keeps its ledger and doesn't add the record twice.
+        session.open_project(b).unwrap();
+        assert_eq!(ledger_ids(&session), vec![ev_b.id.clone()]);
+
+        // A's records are still in its own store and come back when it is opened again.
+        session.open_project(a).unwrap();
+        assert_eq!(ledger_ids(&session), vec![ev_a.id.clone()]);
+        assert!(session.unknown(&q_a.id).is_some());
+
+        // A new, empty project starts empty rather than inheriting A's records.
+        let empty = Project::create(&dir.join("empty.cany"), "Empty", Purpose::Education).unwrap();
+        session.open_project(empty).unwrap();
+        assert!(ledger_ids(&session).is_empty(), "a new project starts without evidence");
+        assert_eq!(session.unknowns().count(), 0, "and without open questions");
+    }
+
+    /// A project switch must close the first project's open targets: a report for the new project
+    /// would name them, and an annotation saved afterwards would go to the new project's store
+    /// under the old target. Reopening the same project keeps its targets.
+    #[test]
+    fn opening_another_project_closes_its_targets_and_keeps_annotations_apart() {
+        let dir = crate::testing::temp_dir();
+        let a = Project::create(&dir.join("a.cany"), "A", Purpose::Education).unwrap();
+        let b = Project::create(&dir.join("b.cany"), "B", Purpose::Education).unwrap();
+        let target = Target::from_bytes(dir.join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+        let mut session = crate::testing::session();
+
+        session.open_project(a.clone()).unwrap();
+        let id = session.add_target(target.clone());
+        session.active_mut().unwrap().annotations.comments.insert(0x1000, "from A".into());
+        session.save_annotations().unwrap();
+        assert_eq!(a.load_annotations(&target.sha256).unwrap().comments.get(&0x1000).map(String::as_str), Some("from A"), "A keeps its own annotation");
+
+        // Another project starts without the first project's target, and a save writes nothing to it.
+        session.open_project(b.clone()).unwrap();
+        assert_eq!(session.targets().count(), 0, "A's target is closed");
+        assert!(session.active().is_err(), "and nothing is active");
+        session.save_annotations().unwrap();
+        assert!(b.load_annotations(&target.sha256).is_err(), "no annotation reached B's store");
+
+        // Reopening the same project keeps a target opened for it, and its selection.
+        session.open_project(b.clone()).unwrap();
+        session.add_target(target.clone());
+        session.open_project(b).unwrap();
+        assert_eq!(session.targets().count(), 1, "reopening the same project keeps its target");
+        assert_eq!(session.active().map(|t| t.target.id.clone()).ok(), Some(id.clone()), "and its selection");
+
+        // Coming back to A doesn't reopen a target that was closed, and A's annotation is intact.
+        session.open_project(a.clone()).unwrap();
+        assert_eq!(session.targets().count(), 0, "returning to A doesn't reopen what was closed");
+        assert_eq!(a.load_annotations(&target.sha256).unwrap().comments.get(&0x1000).map(String::as_str), Some("from A"));
+    }
+
+    /// A project that can't be read doesn't open, so the current project and its target stay as
+    /// they were. A project whose unknowns folder is simply gone still opens, with none.
+    #[test]
+    fn an_unreadable_project_leaves_the_current_project_and_its_targets_alone() {
+        let dir = crate::testing::temp_dir();
+        let a = Project::create(&dir.join("a.cany"), "A", Purpose::Education).unwrap();
+        let b = Project::create(&dir.join("b.cany"), "B", Purpose::Education).unwrap();
+        let target = Target::from_bytes(dir.join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+        let mut session = crate::testing::session();
+        session.open_project(a.clone()).unwrap();
+        let id = session.add_target(target);
+
+        let Some(closed) = crate::tools::artifact_tools::walk_testing::close(&b.root.join("unknowns")) else { return };
+        let refused = session.open_project(b);
+        drop(closed);
+        assert!(refused.is_err(), "an unreadable unknowns folder fails the open");
+        assert_eq!(session.project.as_ref().map(|p| p.root.clone()), Some(a.root.clone()), "A is still open");
+        assert_eq!(session.targets().count(), 1, "A's target is still open");
+        assert_eq!(session.active_id(), Some(&id), "and still selected");
+
+        // A project whose unknowns folder is missing still opens, with no questions.
+        let c = Project::create(&dir.join("c.cany"), "C", Purpose::Education).unwrap();
+        std::fs::remove_dir_all(c.root.join("unknowns")).unwrap();
+        session.open_project(c).unwrap();
+        assert_eq!(session.unknowns().count(), 0);
     }
 }

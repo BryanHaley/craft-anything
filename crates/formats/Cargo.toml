@@ -10,6 +10,25 @@ publish = false
 workspace = true
 
 [dependencies]
+craft-evm = { workspace = true }
+craft-java-class = { workspace = true }
+craft-android-res = { workspace = true }
+craft-pcap = { workspace = true }
+craft-wasm = { workspace = true }
+craft-dex = { workspace = true }
+craft-har = { workspace = true }
+craft-jsonc = { workspace = true }
+craft-sourcemap = { workspace = true }
+craft-pe = { workspace = true }
+craft-elf = { workspace = true }
+craft-macho = { workspace = true }
+craft-mime = { workspace = true }
+craft-plist = { workspace = true }
+craft-zip = { workspace = true }
+craft-tar = { workspace = true }
+craft-pkcs7 = { workspace = true }
+craft-sqlite = { workspace = true }
+craft-dds = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,8 +37,6 @@ object = { workspace = true }
 rustc-demangle = { workspace = true }
 semver = "1"
 sha2 = { workspace = true }
-wasmparser = { workspace = true }
-wasmprinter = { workspace = true }
 # Signature verification (pure Rust, verified wasm32-unknown-unknown-safe).
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
@@ -34,6 +51,8 @@ gimli = { version = "0.33", default-features = false, features = ["read", "std"]
 pdb = "0.8"
 
 [dev-dependencies]
+wasmparser = { workspace = true }
+wasmprinter = { workspace = true }
 craft-anything-testkit = { workspace = true }
 # Writing synthetic DWARF into a small ELF for the debug-info tests.
 gimli = { version = "0.33", default-features = false, features = ["read", "write", "std"] }

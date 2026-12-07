@@ -26,6 +26,9 @@ pub struct PromptBox<'a> {
     pub hint: String,
     /// Visible text rows: (at least, at most before it scrolls).
     pub rows: (usize, usize),
+    /// The share of a taller window the text may grow to before it scrolls, when that's more
+    /// than `rows` allows (#473). The console's is smaller: its panel stops growing at 600 points.
+    pub share: f32,
     /// The paperclip's tooltip; `None` hides it (no attachments here).
     pub attach: Option<&'a str>,
     /// A small picture of each attachment, in order, once it's decoded (`CraftApp::previews`).
@@ -136,9 +139,11 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
     let mut out = PromptOut::default();
     let id = ui.make_persistent_id(("prompt-box", b.name));
     let focused = ui.memory(|m| m.has_focus(id));
-    let stroke = egui::Stroke::new(1.0, if focused { t.text_faint } else { t.field_border });
+    // The edge firms up as the box is typed in, eased like every other state.
+    let how = ui.ctx().animate_bool_with_time(id.with("focus-edge"), focused, widgets::FOCUS_FADE);
+    let stroke = egui::Stroke::new(1.0, crate::theme::mix(t.card_border, t.field_border, how));
     let frame = egui::Frame::new()
-        .fill(t.card)
+        .fill(t.field)
         .stroke(stroke)
         .corner_radius(t.r_lg())
         .shadow(egui::Shadow { offset: [0, 2], blur: 12, spread: 0, color: t.shadow })
@@ -167,7 +172,9 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                                 let x = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-26.0, 4.0), egui::Vec2::splat(22.0));
                                 ui.painter().circle_filled(x.center(), 10.0, t.card);
                                 // A child of its own, so the row's next tile isn't placed after it.
-                                if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(x)), "x", 22.0, false, &remove).clicked() {
+                                if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(x)), "x", theme::ControlSize::Small, false, &remove)
+                                    .clicked()
+                                {
                                     out.remove = Some(i);
                                 }
                             }
@@ -180,9 +187,9 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                                     .inner_margin(Margin { left: 8, right: 2, top: 2, bottom: 2 })
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            icons::show(ui, "paperclip", 13.0, t.icon);
+                                            icons::show(ui, "paperclip", theme::icon::SM, t.icon);
                                             ui.add(egui::Label::new(RichText::new(&name).size(theme::SMALL)).truncate()).on_hover_text(p.display().to_string());
-                                            if icons::button(ui, "x", 24.0, false, &remove).clicked() {
+                                            if icons::button(ui, "x", theme::ControlSize::Small, false, &remove).clicked() {
                                                 out.remove = Some(i);
                                             }
                                         });
@@ -191,7 +198,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                         }
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(theme::space::SM);
             }
             let line = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(b.font_size)));
             // Up at the very start (or in an empty box) takes back the last waiting message; it's
@@ -225,7 +232,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
             let taller_key = id.with("taller");
             let taller = ui.data(|d| d.get_temp::<bool>(taller_key)).unwrap_or(false);
             let window = ui.ctx().content_rect().height();
-            let usual = tallest_text(line, b.rows.1, window);
+            let usual = tallest_text(line, b.rows.1, window, b.share);
             // Taller fills the window down to its bottom, leaving the box's own row (and this
             // button) in view: a share of the window would push them off it below a heading.
             let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - FOOTER;
@@ -259,6 +266,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                             ..egui::EventFilter::default()
                         }),
                 );
+                widgets::frameless_field(&r);
                 widgets::named(r.clone(), b.name);
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && !text.trim().is_empty() {
                     out.send = true;
@@ -274,10 +282,10 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
             if text.trim_start().starts_with('/') && !text.trim().contains(' ') {
                 ui.label(RichText::new(format!("{} {}", tr("Commands:"), crate::slash::names())).size(theme::CAPTION).color(t.text_faint));
             }
-            ui.add_space(4.0);
+            ui.add_space(theme::space::XS);
             ui.horizontal(|ui| {
                 if let Some(tip) = b.attach
-                    && icons::button(ui, "paperclip", 30.0, false, tip).clicked()
+                    && icons::button(ui, "paperclip", theme::ControlSize::Medium, false, tip).clicked()
                 {
                     out.attach = true;
                 }
@@ -297,7 +305,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                         }
                     }
                     let (icon, tip) = if taller { ("chevron-down", "Make the box smaller") } else { ("chevron-up", "Make the box taller") };
-                    if icons::button(ui, icon, 22.0, taller, tip).clicked() {
+                    if icons::button(ui, icon, theme::ControlSize::Small, taller, tip).clicked() {
                         ui.data_mut(|d| {
                             d.insert_temp(taller_key, !taller);
                             if !taller {
@@ -343,11 +351,14 @@ fn fit(size: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
     size * (max.x / size.x).min(max.y / size.y)
 }
 
-/// How tall the text may grow before it scrolls: the box's own limit of `rows` lines, or
-/// two-fifths of a taller window, so a long prompt shows more of itself there (#473).
-fn tallest_text(line: f32, rows: usize, window: f32) -> f32 {
-    (line * rows as f32).max(window * 0.4)
+/// How tall the text may grow before it scrolls: the box's own limit of `rows` lines, or its
+/// `share` of a taller window, so a long prompt shows more of itself there (#473).
+fn tallest_text(line: f32, rows: usize, window: f32, share: f32) -> f32 {
+    (line * rows as f32).max(window * share)
 }
+
+/// Most boxes may grow to two-fifths of the window.
+pub const SHARE: f32 = 0.4;
 
 /// What Tab would complete the box to, when it starts with a partial command name. Only the
 /// name is replaced, so a question after it is kept; `None` when there is nothing to complete.
@@ -397,7 +408,7 @@ fn send_button(ui: &mut Ui, ready: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::click());
     let fill = if ready { crate::theme::mix(t.accent, t.accent_hover, widgets::hover_t(ui, &resp)) } else { t.raised };
     ui.painter().rect_filled(rect, t.radius, fill);
-    icons::paint(ui, rect, "send", 16.0, if ready { t.on_accent } else { t.text_faint });
+    icons::paint(ui, rect, "send", theme::icon::MD, if ready { t.on_accent } else { t.text_faint });
     widgets::focus_ring(ui, &resp, rect);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr("Send (Enter)")));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Send (Enter)"))
@@ -454,9 +465,10 @@ mod tests {
     /// #473: eight lines at most, whatever the window, left most of a detailed prompt out of view.
     #[test]
     fn a_long_prompt_shows_more_of_itself_in_a_tall_window() {
-        assert_eq!(tallest_text(20.0, 8, 300.0), 160.0, "a small window keeps the box's own limit");
-        assert_eq!(tallest_text(20.0, 8, 1400.0), 560.0, "a tall one shows up to two-fifths of it");
-        assert_eq!(tallest_text(20.0, 30, 1000.0), 600.0, "a box allowed more keeps it");
+        assert_eq!(tallest_text(20.0, 8, 300.0, SHARE), 160.0, "a small window keeps the box's own limit");
+        assert_eq!(tallest_text(20.0, 8, 1400.0, SHARE), 560.0, "a tall one shows up to two-fifths of it");
+        assert_eq!(tallest_text(20.0, 30, 1000.0, SHARE), 600.0, "a box allowed more keeps it");
+        assert_eq!(tallest_text(20.0, 4, 1000.0, 0.3), 300.0, "a box given a smaller share stops sooner");
     }
 
     #[test]
@@ -503,6 +515,7 @@ mod tests {
                     name: "Box",
                     hint: String::new(),
                     rows: (1, 4),
+                    share: SHARE,
                     attach: Some("Attach"),
                     previews: &previews,
                     stop_button: None,
@@ -577,6 +590,7 @@ mod tests {
                         name: "Ask for a change",
                         hint: String::new(),
                         rows: (1, 8),
+                        share: SHARE,
                         attach: None,
                         previews: &[],
                         stop_button: Some("Pause"),

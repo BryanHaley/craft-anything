@@ -98,6 +98,13 @@
         "null"
       ]
     },
+    "capture_deep": {
+      "description": "The mode the current `capture/` was studied in (`true`: Deep); none: no study by this\nbuild recorded it (a failed study, or a capture copied in), so a run studies again.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "check": {
       "description": "The person's own check ([`ProjectCheck`]): a command every check round runs, which passes\nwhen it exits 0. The person's, like the budget: a build never changes it.",
       "anyOf": [
@@ -186,6 +193,13 @@
     },
     "target": {
       "$ref": "#/$defs/TargetRef"
+    },
+    "toolchain": {
+      "description": "The toolchain a move to `stack` was confirmed with (\"Gradle\", for a Java port that wrote\nbuild.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "updated_ms": {
       "type": "integer",
@@ -553,6 +567,11 @@
           "description": "Raw bytes with a user-declared architecture (firmware, shellcode).",
           "type": "string",
           "const": "raw-binary"
+        },
+        {
+          "description": "Plain text, such as notes, source files and settings.",
+          "type": "string",
+          "const": "text"
         }
       ]
     },

@@ -597,7 +597,7 @@ impl Check for KernelBuildCheck {
             if !dir.join("Cargo.toml").is_file() {
                 continue;
             }
-            match super::super::check::run_in(&dir, Path::new("cargo"), &args, 10, &stop) {
+            match super::super::check::run_in(&dir, Path::new("cargo"), &args, 10, &stop, &[]) {
                 Ok((true, _)) => {}
                 Ok((false, out)) => {
                     passed = false;

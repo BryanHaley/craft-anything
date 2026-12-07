@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Protocol versions we speak, newest first.
-pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSIONS: &[&str] = craft_mcp_server::SUPPORTED_VERSIONS;
 pub const SERVER_NAME: &str = "craft-anything";
 /// Default response budget (bytes of one JSON-RPC response line).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -43,6 +43,8 @@ pub const MIN_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const CLAUDE_CODE_RESPONSE_BYTES: usize = 80 * 1024;
 /// Longest accepted request line.
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const RPC_LIMITS: craft_jsonrpc::Limits =
+    craft_jsonrpc::Limits { max_message_bytes: MAX_REQUEST_BYTES, max_batch_items: 0, integer_ids_only: false, allow_null_ids: true };
 
 const INSTRUCTIONS: &str = "Craft Anything shows how software works, with evidence. Start with core_investigation_show and core_session_show. \
 Open a target with core_target_open (absolute path), then use focused tools; ask for summaries first and page for detail. \
@@ -75,10 +77,20 @@ pub struct ServerOptions {
     /// Lower the budget for a client known to take less (Claude Code), from its name in
     /// `initialize`. Off when the budget was set explicitly.
     pub budget_for_client: bool,
+    /// How long a call waits for the person to answer its approval card.
+    pub consent_wait: Duration,
 }
 
 /// Tools that change the machine without an effect that says so.
 const ACTS_ON_MACHINE: [&str; 3] = ["plugins_add", "engines_install", "native_cutter_command_run"];
+
+/// Web tools that act on the person's own desktop and saved sign-ins (a window opens, a sign-in is
+/// kept or deleted): off in restricted mode even with --allow-web.
+const ACTS_ON_DESKTOP: [&str; 2] = ["web_site_sign_in", "web_site_sign_out"];
+
+/// The web tool that starts from a saved sign-in unless told not to: always fresh in restricted
+/// mode (see `Server::restricted_args`).
+const SAVED_SIGN_IN_READER: &str = "web_site_open";
 
 impl Default for ServerOptions {
     fn default() -> Self {
@@ -91,6 +103,7 @@ impl Default for ServerOptions {
             allow_capture: false,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             budget_for_client: true,
+            consent_wait: CONSENT_WAIT,
         }
     }
 }
@@ -143,40 +156,49 @@ pub struct Server {
     out: Writer,
 }
 
+/// A line for the log when the server's consent boundary is off: a client configuration that adds
+/// `--allow-run` otherwise turns every code-running call into an allowed one without a word.
+pub fn startup_notice(opts: &ServerOptions) -> Option<String> {
+    if !opts.allow_run {
+        return None;
+    }
+    Some(
+        "craft-anything mcp: --allow-run is set: tools that run code or change this computer are allowed without asking. Remove --allow-run to restore the approval step."
+            .to_string(),
+    )
+}
+
 /// Serve on this process's stdin/stdout until stdin closes.
 pub fn serve_stdio(engine: Arc<Engine>, opts: ServerOptions) -> std::io::Result<()> {
+    // stdout carries the JSON-RPC protocol, so a warning belongs on stderr.
+    if let Some(notice) = startup_notice(&opts) {
+        eprintln!("{notice}");
+    }
     let stdin = std::io::stdin();
     serve(engine, opts, stdin.lock(), Box::new(std::io::stdout()))
 }
 
 /// Serve on any line reader / writer pair until the reader ends. In-flight calls are finished
 /// before this returns.
-pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, reader: R, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
+pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, mut reader: R, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
     let server = Arc::new(Server::new(engine, opts, writer));
     let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let watcher = server.opts.tool_selection.clone().and_then(|path| watch_selection(Arc::downgrade(&server), path, watching.clone()));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    let mut reader = reader;
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = read_line_capped(&mut reader, &mut buf)?;
-        if n == 0 {
-            break;
+    while let Some(incoming) = craft_mcp_server::read_message(&mut reader, MAX_REQUEST_BYTES)? {
+        match incoming {
+            craft_mcp_server::Incoming::Refused(reply) => server.send_raw(&reply),
+            craft_mcp_server::Incoming::Line(line) => {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(h) = server.clone().handle_line(line) {
+                    workers.push(h);
+                }
+                workers.retain(|h| !h.is_finished());
+            }
         }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if buf.len() > MAX_REQUEST_BYTES {
-            server.send(&error_response(Value::Null, -32600, "Request too large"));
-            continue;
-        }
-        if let Some(h) = server.clone().handle_line(line) {
-            workers.push(h);
-        }
-        workers.retain(|h| !h.is_finished());
     }
     for h in workers {
         let _ = h.join();
@@ -186,34 +208,6 @@ pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, reader: R, wr
         let _ = h.join();
     }
     Ok(())
-}
-
-/// Read one line, keeping at most MAX_REQUEST_BYTES + 1 bytes of it (the rest is discarded).
-fn read_line_capped<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-    let mut total = 0usize;
-    loop {
-        let chunk = match r.fill_buf() {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if chunk.is_empty() {
-            return Ok(total);
-        }
-        let (part, done) = match chunk.iter().position(|&b| b == b'\n') {
-            Some(i) => (chunk.get(..=i).unwrap_or(chunk), true),
-            None => (chunk, false),
-        };
-        let take = part.len();
-        if buf.len() <= MAX_REQUEST_BYTES {
-            buf.extend_from_slice(part);
-        }
-        total = total.saturating_add(take);
-        r.consume(take);
-        if done {
-            return Ok(total);
-        }
-    }
 }
 
 /// How often the selection file is looked at for a change.
@@ -242,11 +236,11 @@ fn watch_selection(server: std::sync::Weak<Server>, path: std::path::PathBuf, ru
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    craft_jsonrpc::error_response(id, craft_jsonrpc::RpcError::new(code, message))
 }
 
 fn ok_response(id: Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+    craft_mcp_server::response(id, result)
 }
 
 fn id_key(id: &Value) -> String {
@@ -275,16 +269,24 @@ impl Server {
         send_to(&self.out, msg);
     }
 
+    fn send_raw(&self, line: &str) {
+        send_raw_to(&self.out, line);
+    }
+
     fn notify(&self, method: &str, params: Value) {
         self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
     /// Handle one incoming line. Tool calls run on a worker thread whose handle is returned.
     fn handle_line(self: Arc<Self>, line: &str) -> Option<JoinHandle<()>> {
-        let msg: Value = match serde_json::from_str(line) {
+        let msg = match craft_jsonrpc::parse_json(line.as_bytes(), RPC_LIMITS) {
             Ok(v) => v,
-            Err(_) => {
-                self.send(&error_response(Value::Null, -32700, "Parse error"));
+            Err(craft_jsonrpc::ParseError::MessageTooLarge) => {
+                self.send(&error_response(Value::Null, -32600, "Request too large"));
+                return None;
+            }
+            Err(craft_jsonrpc::ParseError::InvalidJson | craft_jsonrpc::ParseError::BatchTooLarge) => {
+                self.send(&craft_jsonrpc::parse_error_response());
                 return None;
             }
         };
@@ -292,25 +294,32 @@ impl Server {
             self.send(&error_response(Value::Null, -32600, "Batches are not supported"));
             return None;
         }
-        let Some(method) = msg.get("method").and_then(Value::as_str).map(str::to_string) else {
+        let Some(req) = craft_jsonrpc::request(&msg, RPC_LIMITS) else {
             // A response to something we sent, or garbage without an id: nothing to answer.
             if let Some(id) = msg.get("id").filter(|_| msg.get("result").is_none() && msg.get("error").is_none()) {
                 self.send(&error_response(id.clone(), -32600, "Invalid request"));
             }
             return None;
         };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let Some(id) = msg.get("id").cloned() else {
-            self.handle_notification(&method, &params);
+        if req.params.is_some_and(|v| !v.is_object() && !v.is_array()) {
+            if let Some(id) = req.id {
+                self.send(&error_response(id.clone(), -32602, "Invalid params"));
+            }
+            return None;
+        }
+        let params = req.params.cloned().unwrap_or(Value::Null);
+        let Some(id) = req.id.cloned() else {
+            self.handle_notification(req.method, &params);
             return None;
         };
-        if method == "tools/call" {
+        if req.method == "tools/call" {
             let token = CancelToken::default();
             self.inflight.lock().unwrap_or_else(PoisonError::into_inner).insert(id_key(&id), token.clone());
             let me = self.clone();
+            let thread_id = id.clone();
             let spawned = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
-                let resp = me.tools_call(&id, &params, &token);
-                me.inflight.lock().unwrap_or_else(PoisonError::into_inner).remove(&id_key(&id));
+                let resp = me.tools_call(&thread_id, &params, &token);
+                me.inflight.lock().unwrap_or_else(PoisonError::into_inner).remove(&id_key(&thread_id));
                 if !token.is_cancelled() {
                     me.send(&resp);
                 }
@@ -318,12 +327,12 @@ impl Server {
             return match spawned {
                 Ok(h) => Some(h),
                 Err(_) => {
-                    self.send(&error_response(msg.get("id").cloned().unwrap_or(Value::Null), -32603, "Could not start a worker"));
+                    self.send(&error_response(id, -32603, "Could not start a worker"));
                     None
                 }
             };
         }
-        let resp = match self.handle_request(&method, &params) {
+        let resp = match self.handle_request(req.method, &params) {
             Ok(result) => ok_response(id, result),
             Err((code, message)) => error_response(id, code, &message),
         };
@@ -398,7 +407,9 @@ impl Server {
         let effects = spec.effects;
         let web = spec.id.starts_with("web_") && effects.intersects(Effects::ACCESSES_NETWORK | Effects::LAUNCHES_PROCESS);
         let capture = web && spec.id.contains("capture");
-        let (off, way_back) = if capture {
+        let (off, way_back) = if ACTS_ON_DESKTOP.contains(&spec.id) {
+            (true, "Start the MCP server without --restricted to sign in to websites.")
+        } else if capture {
             (!self.opts.allow_capture, "Start the MCP server with --allow-capture to turn capture tools on.")
         } else if web {
             (!self.opts.allow_web, "Start the MCP server with --allow-web to turn web tools on.")
@@ -412,6 +423,39 @@ impl Server {
                 .with_remediation(way_back)
                 .with_details(json!({"reason": "restricted_mode", "tool": spec.id}))
         })
+    }
+
+    /// In restricted mode, `args` for `name` with saved sign-ins kept out: network access
+    /// (`--allow-web`) is not access to the person's accounts, so `web_site_open` always starts a
+    /// fresh browser here (`signed_in` becomes false) and asking for a saved sign-in is refused, as
+    /// is opening the page in the person's own browser (`cdp_endpoint`), which holds their sign-ins.
+    fn restricted_args(&self, name: &str, mut args: Value) -> Result<Value, ToolError> {
+        let registry = self.engine.registry();
+        if !self.opts.restricted || registry.canonical(name).unwrap_or(name) != SAVED_SIGN_IN_READER {
+            return Ok(args);
+        }
+        if args.get("signed_in").is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
+            return Err(ToolError::new(
+                craft_anything_evidence::ErrorCode::FeatureMissing,
+                format!("{SAVED_SIGN_IN_READER} can't use a saved sign-in in restricted mode."),
+            )
+            .with_remediation("Open the site with signed_in: false, or start the MCP server without --restricted to use saved sign-ins.")
+            .with_details(json!({"reason": "restricted_mode", "tool": SAVED_SIGN_IN_READER, "param": "signed_in"})));
+        }
+        if args.get("cdp_endpoint").is_some_and(|v| !v.is_null()) {
+            return Err(ToolError::new(
+                craft_anything_evidence::ErrorCode::FeatureMissing,
+                format!("{SAVED_SIGN_IN_READER} can't open pages in your own browser in restricted mode."),
+            )
+            .with_remediation("Leave out cdp_endpoint, or start the MCP server without --restricted to use your own browser.")
+            .with_details(json!({"reason": "restricted_mode", "tool": SAVED_SIGN_IN_READER, "param": "cdp_endpoint"})));
+        }
+        if let Value::Object(m) = &mut args {
+            m.insert("signed_in".into(), json!(false));
+        } else if args.is_null() {
+            args = json!({"signed_in": false});
+        }
+        Ok(args)
     }
 
     fn visible(&self, set: Toolset) -> bool {
@@ -530,7 +574,8 @@ impl Server {
             (asked.to_string(), given)
         };
         let name = name.as_str();
-        let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).cloned();
+        // MCP's ProgressToken is a string or a number; a null or structured value is not a token.
+        let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).filter(|t| t.is_string() || t.is_number()).cloned();
         let seq = Arc::new(AtomicU64::new(0));
         let result = match name {
             "list_toolsets" => Ok(ToolOutput::Value(self.toolsets_json())),
@@ -613,13 +658,14 @@ impl Server {
         if let Some(err) = self.restricted_refusal(name) {
             return Err(err);
         }
+        let args = self.restricted_args(name, args)?;
         // A tool from a toolset that isn't enabled yet: enable it rather than refusing.
         if let Some(spec) = self.engine.registry().get(name)
             && !self.visible(spec.toolset)
         {
             self.enable(spec.toolset);
         }
-        let consent = if self.opts.allow_run { Consent::Granted } else { Consent::NotAsked };
+        let consent = if self.opts.allow_run || self.builds_with(name) { Consent::Granted } else { Consent::NotAsked };
         let out = self.out.clone();
         let pt = progress_token.cloned();
         let last = Mutex::new(None::<Instant>);
@@ -642,36 +688,56 @@ impl Server {
         match self.engine.call(name, args.clone(), opts(consent)) {
             // With an inbox, the person approves in the app instead of the call failing.
             Err(e) if e.code == craft_anything_evidence::ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token) {
-                Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
-                Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
+                Some(Some(true)) => self.engine.call(name, args, opts(Consent::Granted)),
+                Some(Some(false)) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
                     .with_remediation("Continue without it, or explain why it's needed and ask again.")),
+                // SCZ's builder told the person they had declined a comparison nobody had answered.
+                Some(None) => Err(ToolError::new(
+                    craft_anything_evidence::ErrorCode::ConsentRequired,
+                    format!(
+                        "nobody answered the approval request in {} minutes, so this didn't run; the person hasn't said no",
+                        self.opts.consent_wait.as_secs().div_ceil(60)
+                    ),
+                )
+                .with_remediation("Carry on with the rest, and ask again later; when you report, say it's waiting for their OK, never that they declined.")),
                 None => Err(e),
             },
             r => r,
         }
     }
 
+    /// A build's own server (started with `--inbox`) and one of the Build tools: building is what
+    /// the person started it for, so it's allowed, as the built-in builder's are. An approval card
+    /// for every build command left a build waiting on someone to press Allow.
+    fn builds_with(&self, name: &str) -> bool {
+        self.engine.registry().get(name).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build)
+            && self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>().is_some()
+    }
+
     /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
-    /// there is no inbox.
+    /// there is no inbox; `Some(None)` when nobody answered in time.
     ///
     /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
     /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
     /// about again (#563: it was asked every time, whatever was chosen).
-    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<bool> {
+    fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Option<Option<bool>> {
         let dir = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>()?;
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
         let kind = format!("tool:{name}");
         let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
-        if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
-            return Some(true);
+        if project.as_ref().is_some_and(|p| always_allowed(self.engine.registry(), &p.manifest.allowed_actions, name)) {
+            return Some(Some(true));
         }
         let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
         let id =
             inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone())).ok()?;
-        let answer = inbox.wait(&id, Duration::from_secs(30 * 60), &|| token.is_cancelled());
-        let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
+        let Some(answer) = inbox.wait(&id, self.opts.consent_wait, &|| token.is_cancelled()) else {
+            // Not a no: the card went unanswered (or the call was stopped).
+            return Some(None);
+        };
+        let allowed = answer.allow.unwrap_or(false);
         if allowed
-            && answer.is_some_and(|a| a.always)
+            && answer.always
             && let Some(p) = project.as_mut()
         {
             let _ = p.set_person(|m| {
@@ -680,7 +746,7 @@ impl Server {
                 }
             });
         }
-        Some(allowed)
+        Some(Some(allowed))
     }
 
     fn success_body(&self, name: &str, out: &ToolOutput) -> Value {
@@ -891,13 +957,27 @@ impl Server {
 const INVESTIGATION_FILES: &[(&str, &str)] =
     &[("brief", "Investigation brief"), ("plan", "Investigation plan"), ("hypotheses", "Hypotheses"), ("findings", "Findings"), ("handoff", "Handoff note")];
 
-fn send_to(out: &Writer, msg: &Value) {
-    let Ok(mut line) = serde_json::to_string(msg) else { return };
-    line.push('\n');
+fn send_raw_to(out: &Writer, line: &str) {
     let mut w = out.lock().unwrap_or_else(PoisonError::into_inner);
-    if w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_err() {
+    if w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).is_err() {
         log::warn!("MCP client went away while writing");
     }
+}
+
+fn send_to(out: &Writer, msg: &Value) {
+    let Ok(line) = serde_json::to_string(msg) else { return };
+    send_raw_to(out, &line);
+}
+
+/// Whether the person chose "Always for this project" for `name`, or for another tool of its
+/// toolset (`tool:<id>` in `allowed_actions`): one capability is often several tools (a Frida
+/// session is begin, run, call, continue), and SCZ's person was asked about each in turn.
+/// How long a tool call waits for the person to answer its approval card.
+const CONSENT_WAIT: Duration = Duration::from_secs(30 * 60);
+
+fn always_allowed(registry: &craft_anything_engine::Registry, allowed: &[String], name: &str) -> bool {
+    let toolset = registry.get(name).map(|s| s.toolset);
+    allowed.iter().filter_map(|k| k.strip_prefix("tool:")).any(|id| id == name || (toolset.is_some() && registry.get(id).map(|s| s.toolset) == toolset))
 }
 
 fn tool_error_body(e: &ToolError) -> Value {

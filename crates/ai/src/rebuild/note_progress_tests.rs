@@ -3,8 +3,15 @@ use craft_anything_engine::workspace::progress::BUILD_PROGRESS_FILE;
 
 fn consumed_notes(notes: &Mutex<Vec<Note>>, dir: &Path) {
     for (id, text) in [(71, "Keep the header blue"), (72, "Use larger text")] {
-        notes.lock().unwrap().push(Note { id, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new() });
-        notes::hand_over(dir, id, text).unwrap();
+        notes.lock().unwrap().push(Note {
+            id,
+            text: text.into(),
+            shown: text.into(),
+            pictures: Vec::new(),
+            questions: Vec::new(),
+            added: std::time::SystemTime::now(),
+        });
+        notes::hand_over(dir, id, text, None).unwrap();
     }
     assert_eq!(notes::claim(dir).len(), 2);
 }
@@ -34,7 +41,14 @@ impl Conversation for NotesDuringPoll {
             }
             return vec![AgentEvent::TextDelta { text: "Finished the edit".into() }];
         }
-        vec![AgentEvent::TurnDone { backend: "scripted".into(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false }]
+        vec![AgentEvent::TurnDone {
+            backend: "scripted".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: false,
+            cost_usd: None,
+            cost_is_estimate: false,
+        }]
     }
 
     fn answer_consent(&mut self, _: &str, _: bool) {}
@@ -123,6 +137,7 @@ fn consumed_note_progress_errors_preserve_the_completed_turn() {
             directory,
         };
         let slot = ModelSlot {
+            tools: Default::default(),
             name: "Scripted".into(),
             model: Box::new(model),
             local: true,
@@ -175,8 +190,15 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
     impl ChatModel for InterruptedNote {
         fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.notes.lock().unwrap().push(Note { id: 73, text: self.text.into(), shown: self.text.into(), pictures: Vec::new(), questions: Vec::new() });
-            notes::hand_over(&self.notes_dir, 73, self.text).unwrap();
+            self.notes.lock().unwrap().push(Note {
+                id: 73,
+                text: self.text.into(),
+                shown: self.text.into(),
+                pictures: Vec::new(),
+                questions: Vec::new(),
+                added: std::time::SystemTime::now(),
+            });
+            notes::hand_over(&self.notes_dir, 73, self.text, None).unwrap();
             assert_eq!(notes::claim(&self.notes_dir), [self.text]);
             if !self.record.is_empty() {
                 std::fs::write(&self.progress, self.record).unwrap();
@@ -224,6 +246,7 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                     calls: calls.clone(),
                 };
                 let slot = ModelSlot {
+                    tools: Default::default(),
                     name: "Scripted".into(),
                     model: Box::new(model),
                     local: true,
@@ -273,6 +296,240 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                         .any(|event| matches!(event, RunEvent::Agent(AgentEvent::Status { text }) if text.contains("couldn't reset the unchanged-turn count")));
                     assert_eq!(reported, !text.trim().is_empty(), "report a failed reset separately from the original failure");
                 }
+            }
+        }
+    }
+}
+
+/// #1660 review: an earlier run's notes start the limits again, as a message does, so a run that
+/// carries on a build stopped by either limit reaches its builder.
+#[test]
+fn notes_left_waiting_start_the_limits_again() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "y", TargetRef::None).unwrap();
+    let mut progress = BuildProgress::default();
+    for _ in 0..3 {
+        progress.after_turn("same".into());
+    }
+    assert!(progress.stalled());
+    progress.save(&ws.root).unwrap();
+    ws.manifest.not_working_checks = NOT_WORKING_CHECK_LIMIT;
+    ws.save().unwrap();
+    // The run ahead of a queued one saves its session after the queued run's copy was opened.
+    let mut ahead = Workspace::open(&ws.root).unwrap();
+    ahead.manifest.agent_session = Some("session-ahead".into());
+    ahead.save().unwrap();
+    left_notes_are_a_request(&mut ws);
+    assert!(!BuildProgress::load(&ws.root).unwrap().stalled());
+    assert_eq!(ws.manifest.not_working_checks, 0, "the run itself starts from zero too");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.not_working_checks, 0);
+    assert_eq!(saved.agent_session.as_deref(), Some("session-ahead"), "an older copy doesn't undo the newer session");
+}
+
+/// #1714: a decompile's waiting line joins the feed once per change, from every wait.
+#[test]
+fn what_a_tool_waits_on_joins_the_feed_once_per_change() {
+    let d = tempfile::tempdir().unwrap();
+    let mut said = HashMap::new();
+    assert!(newly_said(d.path(), &mut said).is_empty());
+    let decompile = craft_anything_engine::inbox::Activity::start(d.path());
+    decompile.say("Ghidra is decompiling this function (1 min so far; it gives up at 15 min)");
+    assert_eq!(newly_said(d.path(), &mut said), ["Ghidra is decompiling this function (1 min so far; it gives up at 15 min)"]);
+    assert!(newly_said(d.path(), &mut said).is_empty(), "said once");
+    decompile.say("Ghidra is decompiling this function (2 min so far; it gives up at 15 min)");
+    let queued = craft_anything_engine::inbox::Activity::start(d.path());
+    queued.say("Waiting for Ghidra to finish decompiling another function (1 min so far)");
+    assert_eq!(newly_said(d.path(), &mut said).len(), 2, "each wait's new line");
+}
+
+/// #1722 review: with an API builder, the next tool (a decompile) can hold the session when the
+/// last one finishes. The feed still gets what that tool says while it waits.
+#[test]
+fn what_a_tool_says_reaches_the_feed_while_it_holds_the_session() {
+    struct WhileHeld {
+        polls: usize,
+        events: std::sync::mpsc::Receiver<RunEvent>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        inbox: PathBuf,
+        waiting: Option<craft_anything_engine::inbox::Activity>,
+        seen: bool,
+    }
+
+    impl Conversation for WhileHeld {
+        fn send(&mut self, _: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            self.polls += 1;
+            if self.polls == 1 {
+                let waiting = craft_anything_engine::inbox::Activity::start(&self.inbox);
+                waiting.say("Ghidra is decompiling this function (1 min so far; it gives up at 15 min)");
+                self.waiting = Some(waiting);
+                return vec![AgentEvent::ToolFinished {
+                    call_id: "1".into(),
+                    tool: "build_file_write".into(),
+                    ok: true,
+                    summary: String::new(),
+                    evidence_id: None,
+                }];
+            }
+            self.seen |= self.events.try_iter().any(|e| matches!(e, RunEvent::Step { text, .. } if text.starts_with("Ghidra is decompiling")));
+            if self.seen || self.polls > 100 {
+                self.release.take().map(|r| r.send(()));
+                return vec![AgentEvent::TurnDone {
+                    backend: "scripted".into(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                }];
+            }
+            Vec::new()
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.seen && self.polls <= 100
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Held session", "Build an app", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    // The decompile: holds the session until the turn ends, or for a few seconds at most.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let engine = worker.engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = engine.session();
+        held.send(()).unwrap();
+        // Told to let go: the line reached the feed while the session was held.
+        released.recv_timeout(Duration::from_secs(5)).is_ok()
+    });
+    holding.recv().unwrap();
+    let mut agent = WhileHeld { polls: 0, events: rx, release: Some(release), inbox: ws.inbox_dir(), waiting: None, seen: false };
+    let result = worker.turn_with_wait(&mut ws, &mut agent, "Carry on", true, None, |_, _| panic!("no retry"));
+    let in_time = holder.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(agent.seen && in_time, "the waiting line reached the feed while the tool held the session");
+}
+
+/// A builder whose hook takes a note during its first turn. A turn listed in `lost` ends with its
+/// conversation lost, one in `retryable` with a failure worth trying again; any other answers.
+struct LostAfterTakingANote {
+    notes: Arc<Mutex<Vec<Note>>>,
+    notes_dir: PathBuf,
+    note_questions: Vec<AskedQuestion>,
+    sent: Vec<String>,
+    polls: usize,
+    failed: bool,
+    lost: &'static [usize],
+    retryable: &'static [usize],
+}
+
+impl Conversation for LostAfterTakingANote {
+    fn send(&mut self, text: &str) {
+        self.sent.push(text.into());
+        self.polls = 0;
+        self.failed = false;
+    }
+
+    fn session_lost(&self) -> bool {
+        self.failed && self.lost.contains(&self.sent.len())
+    }
+
+    fn last_failure(&self) -> Option<crate::TurnFailure> {
+        (self.failed && self.retryable.contains(&self.sent.len())).then(|| crate::TurnFailure::new(crate::FailureKind::RateLimited))
+    }
+
+    fn poll(&mut self) -> Vec<AgentEvent> {
+        self.polls += 1;
+        let done = AgentEvent::TurnDone {
+            backend: "scripted".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: false,
+            cost_usd: None,
+            cost_is_estimate: false,
+        };
+        let turn = self.sent.len();
+        if (turn, self.polls) == (1, 1) {
+            let text = "Make the header red";
+            let note = Note {
+                id: 81,
+                text: text.into(),
+                shown: text.into(),
+                pictures: Vec::new(),
+                questions: self.note_questions.clone(),
+                added: std::time::SystemTime::now(),
+            };
+            self.notes.lock().unwrap().push(note);
+            notes::hand_over(&self.notes_dir, 81, text, None).unwrap();
+            assert_eq!(notes::claim(&self.notes_dir).len(), 1);
+            return Vec::new();
+        }
+        if self.lost.contains(&turn) || self.retryable.contains(&turn) {
+            self.failed = true;
+            return vec![AgentEvent::Error { message: "No conversation found".into(), remediation: None, log: None }, done];
+        }
+        vec![AgentEvent::TextDelta { text: "Started again".into() }, done]
+    }
+
+    fn answer_consent(&mut self, _: &str, _: bool) {}
+    fn stop(&mut self) {}
+    fn is_busy(&self) -> bool {
+        false
+    }
+}
+
+/// Review of #2043: a note the builder's hook took in a turn whose conversation was then lost (not
+/// on this computer, or too long) reaches the new conversation, not only the feed, also when the
+/// turn was retried before it was lost. With nothing to start a new one from, or when the new one
+/// is lost too, it waits for the next run, and the Just-ask answer it carried is untold again,
+/// since that run is sent the note's text alone.
+#[test]
+fn a_note_taken_by_a_lost_conversation_goes_to_the_new_one() {
+    // (a fresh start, lost turns, retryable turns, the message that carries the note)
+    type Turns = &'static [usize];
+    let cases: [(bool, Turns, Turns, Option<usize>); 4] =
+        [(true, &[1], &[], Some(1)), (false, &[1], &[], None), (true, &[1, 2], &[], None), (true, &[2], &[1], Some(2))];
+    for (fresh, lost, retryable, carried_by) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Lost notes", "Build an app", TargetRef::None).unwrap();
+        let asked = AskedQuestion::new("Which header?".into(), "The top one".into(), false, "scripted".into(), None, 0);
+        craft_anything_engine::questions::add(&ws, asked.clone()).unwrap();
+        let mut worker = check_worker(&ws, false);
+        let notes_dir = notes::notes_dir(&ws.inbox_dir());
+        let mut agent = LostAfterTakingANote {
+            notes: worker.notes.clone(),
+            notes_dir,
+            note_questions: vec![asked],
+            sent: Vec::new(),
+            polls: 0,
+            failed: false,
+            lost,
+            retryable,
+        };
+        let start = fresh.then(|| "THE FRESH START".to_string());
+        let result = worker.turn_with_wait(&mut ws, &mut agent, "Carry on", true, start, |_, _| Ok(()));
+        let case = format!("fresh {fresh}, lost {lost:?}, retryable {retryable:?}");
+        let waiting: Vec<String> = worker.notes.lock().unwrap().iter().map(|n| n.text.clone()).collect();
+        let untold = craft_anything_engine::questions::untold(&ws, true).len();
+        match carried_by {
+            Some(i) => {
+                assert_eq!(result.unwrap(), "Started again", "{case}");
+                let message = agent.sent.get(i).expect("a new conversation was started");
+                assert!(message.starts_with("THE FRESH START") && message.contains("- Make the header red"), "{case}: {message}");
+                assert!(message.contains("The top one"), "{case}: the answer goes with it: {message}");
+                assert!(waiting.is_empty(), "{case}: sent, so not waiting");
+                assert_eq!(untold, 0, "{case}: told in the new conversation");
+            }
+            None => {
+                assert!(result.is_err(), "{case}");
+                assert_eq!(waiting, ["Make the header red"], "{case}: kept for the next run");
+                assert_eq!(untold, 1, "{case}: the next run tells the answer again");
             }
         }
     }

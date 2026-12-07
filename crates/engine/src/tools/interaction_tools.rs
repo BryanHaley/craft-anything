@@ -176,8 +176,6 @@ const SAFE_COMMANDS: &[&str] = &[
     "npx prettier",
     "node --version",
     "cargo build",
-    // Runs the builder's own game (e.g. `cargo run -- --screenshot …`).
-    "cargo run",
     "cargo check",
     "cargo test",
     "cargo fmt",
@@ -195,14 +193,8 @@ const SAFE_COMMANDS: &[&str] = &[
     "git diff",
     "git log",
     "git branch",
-    "ls",
-    "dir",
     "pwd",
     "mkdir",
-    "cat ",
-    "head ",
-    "tail ",
-    "wc ",
     "echo ",
 ];
 
@@ -306,15 +298,6 @@ fn engine_build(part: &str) -> bool {
     }
 }
 
-/// A program the builder made inside app/ (to try its build, e.g. `--screenshot`). It must exist
-/// there: a bare name such as `rm` would otherwise look like `app/rm`.
-fn own_program(part: &str, app: &Path) -> bool {
-    let (prog, _) = program_of(part);
-    // The agent works from the workspace (app/'s parent) or from inside app/.
-    let bases = [app.parent().unwrap_or(app), app];
-    !prog.is_empty() && bases.iter().any(|b| resolve(b, prog).is_some_and(|p| inside(app, &p) && p != app && p.is_file()))
-}
-
 /// Decide a Bash command: every `&&`-joined part must be a safe build command, the game engine's
 /// own build, the builder's own program in app/, or a `cd` that stays inside the project, with
 /// no other shell control characters.
@@ -341,7 +324,7 @@ fn decide_command(cmd: &str, app: &Path) -> Decision {
                 _ => return ask(),
             }
         }
-        if !(safe_command(part) || engine_build(part) || own_program(part, app)) {
+        if !(safe_command(part) || engine_build(part)) {
             return ask();
         }
     }
@@ -372,7 +355,18 @@ pub fn decide(ws: Option<&Workspace>, tool: &str, input: &Value) -> Decision {
     };
     let app = ws.map(Workspace::app_dir);
     match tool {
-        "Read" | "Glob" | "Grep" | "LS" | "TodoWrite" => Decision::Allow,
+        "Read" | "Glob" | "Grep" | "LS" => {
+            // Reading is harmless only inside the project: the agent may inspect what it is
+            // building, not `~/.ssh`, `~/.aws` or the rest of the user's home.
+            let target = match tool {
+                "Read" => s("file_path"),
+                "Glob" if s("path").is_empty() => s("pattern"),
+                _ => s("path"),
+            };
+            let contained = target.is_empty() || opened_at(ws, &target).iter().all(|p| p.as_deref().zip(ws).is_some_and(|(p, w)| really_inside(&w.root, p)));
+            if contained { Decision::Allow } else { Decision::Ask { title: format!("Read outside the project: {target}"), kind } }
+        }
+        "TodoWrite" => Decision::Allow,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let target = if tool == "NotebookEdit" { s("notebook_path") } else { s("file_path") };
             // app/ is what it builds; checks/ holds its own notes and screenshots. The inbox (where
@@ -471,6 +465,12 @@ pub fn approve_with(
     match outcome(ws.as_ref(), auto_mode, tool, input) {
         Outcome::Allow => Ok(Ok(())),
         Outcome::Refuse(why) => Ok(Err(why)),
+        Outcome::RefuseKind { why, kind } => {
+            if let Some(inbox) = inbox {
+                crate::inbox::Activity::approval_refused(inbox.dir(), kind);
+            }
+            Ok(Err(why))
+        }
         Outcome::Ask { title, remember } => {
             let Some(inbox) = inbox else {
                 return Ok(Err("Nobody is available to approve this. Stay inside the project folder and use the build commands.".into()));
@@ -494,6 +494,10 @@ enum Outcome {
     Allow,
     /// Not done; the builder is told why and keeps going.
     Refuse(String),
+    RefuseKind {
+        why: String,
+        kind: ActionKind,
+    },
     /// A card for the person, and what "always for this project" on it keeps.
     Ask {
         title: String,
@@ -529,7 +533,7 @@ fn outcome(ws: Option<&Workspace>, auto_mode: bool, tool: &str, input: &Value) -
     }
     match approval {
         Approval::Allow => Outcome::Allow,
-        Approval::Refuse => Outcome::Refuse(refusal(kind, chosen.is_some())),
+        Approval::Refuse => Outcome::RefuseKind { why: refusal(kind, chosen.is_some()), kind },
         Approval::Ask => Outcome::Ask { title, remember: if remembers_actions(kind) { Remember::Action(action) } else { Remember::Kind(kind) } },
     }
 }
@@ -640,7 +644,7 @@ pub fn kinds_of(ws: Option<&Workspace>, tool: &str, input: &Value) -> Vec<Action
     if publishes(&c) {
         kinds.push(ActionKind::Publish);
     }
-    if SYSTEM_COMMANDS.iter().any(|k| c.contains(k)) || names_records(&c, ws) || stops_by_name(&c) {
+    if changes_system(&c) || names_records(&c, ws) || stops_by_name(&c) {
         kinds.push(ActionKind::System);
     }
     // Paths keep their case: on a Mac or Linux `/Users/x` isn't `/users/x`.
@@ -1062,6 +1066,50 @@ const SYSTEM_COMMANDS: &[&str] = &[
     "set-mppreference",
     "disable-netadapter",
 ];
+/// Whether a (lower-cased) command line runs one of [`SYSTEM_COMMANDS`]. A keyword counts outside
+/// quotes, or inside a quoted script a shell is handed to run (`bash -c "…"`, `cmd /c "…"`,
+/// `powershell -Command "…"`); quoted words given to a program are its data. The System 6 builder's
+/// `git commit -m "… calls _ShutDown …"` was refused four times as shutting the computer down, and it
+/// reworded its own history to get past. Keywords that name their own quote (`-path 'hk`) are read
+/// in the whole line.
+fn changes_system(c: &str) -> bool {
+    let run = run_text(c, 0);
+    SYSTEM_COMMANDS.iter().any(|k| if k.contains(['\'', '"']) { c.contains(k) } else { run.contains(k) })
+}
+
+/// The text of a command line that runs as commands: everything outside quotes, with a quoted
+/// script given to a shell (after `-c`, `-lc`, `-ic`, `-command`, `/c`, `/k`) read the same way.
+fn run_text(c: &str, depth: usize) -> String {
+    if depth > 8 {
+        return c.to_string();
+    }
+    let mut out = String::new();
+    let mut quoted = String::new();
+    let mut quote: Option<char> = None;
+    for ch in c.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                let flag = out.split_whitespace().last().unwrap_or_default();
+                // Where a command starts, a quoted word is the program (`"C:/…/shutdown.exe" /s`,
+                // PowerShell's `& 'shutdown' /s`).
+                let program = out.trim_end().is_empty() || flag == "&" || out.trim_end().ends_with(['&', '|', ';', '(', '\n']);
+                if matches!(flag, "-c" | "-lc" | "-ic" | "-command" | "/c" | "/k") || program {
+                    out.push_str(&run_text(&quoted, depth + 1));
+                }
+                out.push(' ');
+                quoted.clear();
+            }
+            Some(_) => quoted.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    // An unclosed quote: read the rest as written, as refusing too much is the safe side.
+    out.push_str(&quoted);
+    out
+}
+
 /// Programs that delete, by name as typed (lower-cased, without folder or extension).
 const DELETES: &[&str] = &["rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "unlink"];
 
@@ -1296,7 +1344,10 @@ mod tests {
         assert!(refused("Bash", &json!({"command": format!("strings \"{shown}/Game.exe\" | head")})));
         assert!(refused("Bash", &json!({"command": format!("cat {}", shown.replace('\\', "/").to_uppercase())})), "any spelling of its folder");
         assert!(!refused("Read", &file(&w.app_dir())), "the project stays open");
-        assert_eq!(approve_with(inbox(), true, false, "Read", &file(&game), &|| false, &mut || {}).unwrap(), Ok(()), "Deep mode may read it");
+        assert!(
+            approve_with(inbox(), true, false, "Read", &file(&game), &|| false, &mut || {}).unwrap().is_err(),
+            "Deep mode no longer reads outside the workspace"
+        );
 
         let site =
             Workspace::create(&dir.path().join("projects"), "s", "Recreate this website", TargetRef::Website { url: "https://www.Example.com/pricing".into() })
@@ -1342,6 +1393,24 @@ mod tests {
         assert!(deletes_outside("rm -rf /mnt/z/elsewhere", Some(&w)));
         assert!(deletes_outside("rm -rf /mnt/z", Some(&w)), "a whole drive");
         assert_eq!(drive_path("/tmp/x"), None, "a folder, not a drive");
+    }
+
+    #[test]
+    fn reads_inside_the_project_are_allowed_outside_asked() {
+        let (_d, w) = ws();
+        assert_eq!(decide(Some(&w), "Read", &json!({"file_path": "app/src/main.rs"})), Decision::Allow);
+        assert_eq!(decide(Some(&w), "Glob", &json!({"path": w.app_dir().display().to_string(), "pattern": "**/*.tsx"})), Decision::Allow);
+        assert_eq!(decide(Some(&w), "Grep", &json!({"pattern": "fn main"})), Decision::Allow);
+        for (tool, input) in [
+            ("Read", json!({"file_path": "/etc/passwd"})),
+            ("Read", json!({"file_path": "../../.ssh/id_rsa"})),
+            ("Glob", json!({"path": "/home"})),
+            ("Grep", json!({"path": "/etc"})),
+            ("LS", json!({"path": "/home"})),
+        ] {
+            assert!(matches!(decide(Some(&w), tool, &input), Decision::Ask { .. }), "{tool} {input}");
+        }
+        assert!(matches!(decide(None, "Read", &json!({"file_path": "/etc/passwd"})), Decision::Ask { .. }));
     }
 
     #[test]
@@ -1527,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_builds_and_its_own_program_go_ahead() {
+    fn engine_builds_go_ahead_but_running_the_game_asks() {
         let (_d, w) = ws();
         let app = w.app_dir();
         for built in ["target/debug/game.exe", "Build/Game.exe"] {
@@ -1541,9 +1610,6 @@ mod tests {
             "\"C:\\Program Files\\Unity\\Hub\\Editor\\6000.0.23f1\\Editor\\Unity.exe\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log",
             "\"D:/Engines/Godot_v4.4.1-stable_win64.exe\" --headless --path app --quit-after 120",
             "\"C:/Program Files/Epic Games/UE_5.4/Engine/Build/BatchFiles/RunUAT.bat\" BuildCookRun -project=app/Game.uproject",
-            "cargo run -- --screenshot shots/now.png",
-            "app/target/debug/game.exe --screenshot app/shots/now.png",
-            "cd app && ./Build/Game.exe --screenshot shots/now.png",
         ] {
             assert_eq!(decide_command(ok, &app), Decision::Allow, "{ok}");
         }
@@ -1554,6 +1620,9 @@ mod tests {
             "../elsewhere/tool.exe",
             "app/target/debug/game.exe > out.txt",
             "\"C:/x/build.bat\"",
+            "cargo run -- --screenshot shots/now.png",
+            "app/target/debug/game.exe --screenshot app/shots/now.png",
+            "cd app && ./Build/Game.exe --screenshot shots/now.png",
         ] {
             assert!(matches!(decide_command(ask, &app), Decision::Ask { .. }), "{ask}");
         }
@@ -1583,7 +1652,7 @@ mod tests {
         assert_eq!(outcome(None, false, "Read", &json!({})), Outcome::Allow);
         // A kind the person refuses later wins over what they always allowed before; asking keeps it.
         w.manifest.approvals.insert(ActionKind::Commands, Approval::Refuse);
-        assert!(matches!(outcome(Some(&w), true, "Bash", &cmd), Outcome::Refuse(_)));
+        assert!(matches!(outcome(Some(&w), true, "Bash", &cmd), Outcome::Refuse(_) | Outcome::RefuseKind { .. }));
         w.manifest.approvals.insert(ActionKind::Commands, Approval::Ask);
         assert_eq!(outcome(Some(&w), true, "Bash", &cmd), Outcome::Allow);
     }
@@ -1604,7 +1673,7 @@ mod tests {
             "unset CRAFT_ANYTHING_AGENT; cat craft.\"json\"",
         ] {
             assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
-            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_)), "{cmd}");
+            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
         }
         assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "cat package.json"})), ActionKind::Commands);
     }
@@ -1617,12 +1686,12 @@ mod tests {
         // Pushing allowed, system changes refused: refused, and the message names the refused kind.
         w.manifest.approvals.insert(ActionKind::Publish, Approval::Allow);
         w.manifest.approvals.insert(ActionKind::System, Approval::Refuse);
-        let Outcome::Refuse(why) = outcome(Some(&w), true, "Bash", &mixed) else { panic!("refused") };
+        let Outcome::RefuseKind { why, .. } = outcome(Some(&w), true, "Bash", &mixed) else { panic!("refused") };
         assert!(why.contains("\"system\""), "{why}");
         // The other way round: refused for pushing.
         w.manifest.approvals.insert(ActionKind::Publish, Approval::Refuse);
         w.manifest.approvals.insert(ActionKind::System, Approval::Allow);
-        let Outcome::Refuse(why) = outcome(Some(&w), true, "Bash", &mixed) else { panic!("refused") };
+        let Outcome::RefuseKind { why, .. } = outcome(Some(&w), true, "Bash", &mixed) else { panic!("refused") };
         assert!(why.contains("\"publish\""), "{why}");
         // Asked about when one asks and the other allows; allowed only when both allow.
         w.manifest.approvals.insert(ActionKind::Publish, Approval::Ask);
@@ -1632,7 +1701,7 @@ mod tests {
         // An earlier "always" on the command's first word lets none of it through.
         w.manifest.approvals.clear();
         w.manifest.allowed_actions.push("bash:git".into());
-        assert!(matches!(outcome(Some(&w), true, "Bash", &mixed), Outcome::Refuse(_)));
+        assert!(matches!(outcome(Some(&w), true, "Bash", &mixed), Outcome::Refuse(_) | Outcome::RefuseKind { .. }));
     }
 
     #[test]
@@ -1657,7 +1726,7 @@ mod tests {
             "Set-Content -Path:..\\inbox\\1.answer.json -Value yes",
         ] {
             assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
-            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_)), "{cmd}");
+            assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
         }
         // An app's own inbox folder is the builder's work.
         for cmd in ["mkdir -p src/inbox", "cat app/src/inbox/view.rs"] {
@@ -1673,7 +1742,7 @@ mod tests {
         for record in ["craft.json", "inbox/1.answer.json", "./craft.json"] {
             assert!(matches!(decide(Some(&w), "Write", &write(record)), Decision::Ask { .. }), "{record}");
             assert_eq!(kind_of(Some(&w), "Write", &write(record)), ActionKind::System, "{record}");
-            assert!(matches!(outcome(Some(&w), true, "Write", &write(record)), Outcome::Refuse(_)), "{record}");
+            assert!(matches!(outcome(Some(&w), true, "Write", &write(record)), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{record}");
         }
         // Inside app/ from either folder, or written in full, it's the builder's own work.
         assert_eq!(decide(Some(&w), "Write", &write("app/src/main.rs")), Decision::Allow);
@@ -1691,9 +1760,26 @@ mod tests {
         let (_d, mut w) = ws();
         w.manifest.allowed_actions.push("bash:cd".into());
         let push = json!({"command": "cd app && git push origin main"});
-        assert!(matches!(outcome(Some(&w), true, "Bash", &push), Outcome::Refuse(_)), "Auto mode still refuses it");
+        assert!(matches!(outcome(Some(&w), true, "Bash", &push), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "Auto mode still refuses it");
         assert!(matches!(outcome(Some(&w), false, "Bash", &push), Outcome::Ask { remember: Remember::Kind(ActionKind::Publish), .. }));
         assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": "cd app && lsblk"})), Outcome::Allow);
+    }
+
+    #[test]
+    fn a_refused_publish_tells_the_person_how_to_ask_next_time() {
+        let (_directory, workspace) = ws();
+        let inbox = workspace.inbox_dir();
+        let input = json!({"command": "git push origin main"});
+        for _ in 0..2 {
+            let result = approve_with(Some(Inbox::new(&inbox)), true, false, "Bash", &input, &|| false, &mut || {}).unwrap();
+            assert!(result.is_err());
+        }
+        let lines = crate::inbox::activity(&inbox);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].1.contains("/approvals publish ask"));
+        assert!(Inbox::new(&inbox).pending().is_empty());
+        crate::inbox::clear_activity(&inbox);
+        assert!(crate::inbox::activity(&inbox).is_empty());
     }
 
     #[test]
@@ -1702,7 +1788,7 @@ mod tests {
         let push = json!({"command": "git push origin main"});
         let fetch = json!({"url": "https://example.com/"});
         // Nothing chosen: Auto mode refuses a push and asks nobody; without it, the person is asked.
-        let Outcome::Refuse(why) = outcome(Some(&w), true, "Bash", &push) else { panic!("refused") };
+        let Outcome::RefuseKind { why, .. } = outcome(Some(&w), true, "Bash", &push) else { panic!("refused") };
         assert!(why.contains("Auto mode never") && why.contains("\"publish\""), "{why}");
         assert!(matches!(outcome(Some(&w), false, "Bash", &push), Outcome::Ask { .. }));
         // Pushes asked about, even in Auto mode: the card it was missing.
@@ -1715,13 +1801,13 @@ mod tests {
         assert_eq!(outcome(Some(&w), true, "Bash", &push), Outcome::Allow);
         // Each kind on its own: the web can be refused while pushing is allowed.
         w.manifest.approvals.insert(ActionKind::Web, Approval::Refuse);
-        let Outcome::Refuse(why) = outcome(Some(&w), true, "WebFetch", &fetch) else { panic!("refused") };
+        let Outcome::RefuseKind { why, .. } = outcome(Some(&w), true, "WebFetch", &fetch) else { panic!("refused") };
         assert!(why.contains("This project refuses reading the web"), "{why}");
         assert_eq!(outcome(Some(&w), true, "Bash", &push), Outcome::Allow);
         // Commands the build list allows aren't asked about, whatever "commands" gets.
         w.manifest.approvals.insert(ActionKind::Commands, Approval::Refuse);
         assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": "npm run build"})), Outcome::Allow);
-        assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": "lsblk"})), Outcome::Refuse(_)));
+        assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": "lsblk"})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }));
     }
 
     #[test]
@@ -1905,6 +1991,37 @@ mod tests {
         assert_eq!(ask()["answered"], false);
         let back = call("project_questions_set", json!({"project": w.root, "mode": "default"}));
         assert_eq!((back["questions"].as_str(), back["chosen"].is_null(), back["app_default"].as_str()), (Some("ask"), true, Some("ask")));
+    }
+
+    /// The System 6 builder's commits of its Shut Down item were refused four times as shutting the
+    /// computer down: the word was in the quoted message. A system command counts where it runs
+    /// (outside quotes, a quoted program, a script a shell is handed), not in a program's data.
+    #[test]
+    fn a_system_command_counts_where_it_runs_not_in_a_quoted_message() {
+        let system = |cmd: &str| kinds_of(None, "Bash", &json!({"command": cmd})).contains(&ActionKind::System);
+        for cmd in [
+            "cd /d D:\\p\\rebuild && git add -A && git commit -q -m \"Shut Down and Restart: flush the volumes then call _ShutDown, so the System draws Apple's own box\" && git log --oneline -3",
+            "git commit -m \"finder: menu item 7 flushes the volumes and calls ShutDown\"",
+            "python -I scratch/find.py 'shutdown' 'reg add'",
+            "findstr /n /c:\"ShutDown\" src\\finder\\toolbox.c",
+        ] {
+            assert!(!system(cmd), "{cmd}");
+        }
+        for cmd in [
+            "shutdown /s /t 0",
+            "echo done & shutdown /r",
+            "cmd /c \"shutdown /s\"",
+            "bash -lc 'sudo reboot'",
+            "powershell -NoProfile -Command \"Stop-Computer -Force\"",
+            "wsl bash -c \"sh -c 'shutdown now'\"",
+            "\"C:/Windows/System32/shutdown.exe\" /s",
+            "& 'shutdown' /r",
+            "cd x && \"shutdown\" /s",
+            "Remove-Item -Path 'HKCU:\\Software\\x'",
+            "git commit -m \"unclosed shutdown /s",
+        ] {
+            assert!(system(cmd), "{cmd}");
+        }
     }
 
     #[test]
