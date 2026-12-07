@@ -187,6 +187,9 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &Ha
         .iter()
         .map(|op| match op {
             Op::Reg(r) => r.to_ascii_lowercase(),
+            // A register shifted or extended before use: the shift and its amount are part of
+            // the instruction.
+            Op::Shifted { reg, shift, amount } => format!("{} {shift:?} #{amount}", reg.to_ascii_lowercase()).to_ascii_lowercase(),
             Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| insn.refs.contains(&a) || target == Some(a)) => {
                 u64::try_from(*v).map(place).unwrap_or_else(|_| "addr".into())
             }
