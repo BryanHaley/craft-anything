@@ -1407,10 +1407,14 @@ impl AgentLoop {
         if size > budget && self.learn_window() {
             budget = self.context_budget();
         }
-        if size <= budget {
+        let compacts = self.chain.get(self.current).is_some_and(|slot| slot.compact.is_some());
+        // A loop that compacts starts a little before the limit, with room for the notes to be asked
+        // for after the conversation as it was sent (`compact::in_place_room`); at most a sixteenth of
+        // the limit, which leaves the reminder below (at 85%) before it.
+        let room = if compacts { scaled(crate::compact::in_place_room(budget)).min(budget / 16) } else { 0 };
+        if size <= budget.saturating_sub(room) {
             // Nearly full: a builder that compacts is asked once to write its findings down first.
             // After the System 6 builder's compactions it redid work it had done but not written.
-            let compacts = self.chain.get(self.current).is_some_and(|slot| slot.compact.is_some());
             if compacts
                 && self.cfg.plan_nudge.is_some()
                 && !self.facts_nudged
@@ -1585,10 +1589,13 @@ impl AgentLoop {
         }
         let name = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
         let local = self.chain.get(self.current).is_some_and(|s| s.local);
+        let against = if size > budget {
+            format!("over its {budget}-token limit")
+        } else {
+            format!("nearly its {budget}-token limit, with room left to write the notes")
+        };
         self.emit(AgentEvent::Status {
-            text: format!(
-                "A request is about {size} tokens with the instructions and tools, over its {budget}-token limit; compacting the conversation's messages…"
-            ),
+            text: format!("A request is about {size} tokens with the instructions and tools, {against}; compacting the conversation's messages…"),
         });
         let mut total = Usage::default();
         let mut total_cost = Some(0.0);
@@ -3967,6 +3974,33 @@ pub(crate) mod tests {
         assert!(!agent.history.iter().any(|m| m.text().contains("This conversation is being compacted")), "the request isn't kept");
         let journal = host.journal.lock().unwrap();
         assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["purpose"] == "compaction" && e["in_place"] == true), "{journal:?}");
+    }
+
+    /// Compaction starts just before the limit, so the request at the end of the conversation fits:
+    /// started only past it, the System 6 builder's first request at 256,000 tokens would have been
+    /// 257,791 and wasn't sent. Further below the limit, nothing happens.
+    #[test]
+    fn compaction_starts_before_the_limit_with_room_for_the_request_at_the_end() {
+        let notes = "Where things stand: app/src/big.rs next.";
+        let answer = || vec![turn(vec![Block::Text { text: notes.into() }], StopReason::EndTurn)];
+        let (history, tools, mut agent, host, seen) = recorded_compaction(answer());
+        let size = context::estimate_tokens(&history) + context::estimate_overhead("A system prompt.", &tools);
+        // Just under the limit, within the room the request needs.
+        let budget = size + 100;
+        agent.chain[0].context_tokens = budget;
+        assert!(crate::compact::in_place_room(budget) > 100);
+        agent.fit_context("A system prompt.", &tools).unwrap().expect("compacted before the limit");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the request at the end of the conversation, and nothing else");
+        assert!(agent.history.iter().any(|m| m.text().contains(notes)));
+        let journal = host.journal.lock().unwrap();
+        assert!(journal.iter().any(|(kind, e)| kind == "model_turn" && e["in_place"] == true), "{journal:?}");
+        assert!(!journal.iter().any(|(kind, _)| kind == "compaction_in_place"), "sent, not refused: {journal:?}");
+        drop(journal);
+        // Below the room: not yet.
+        let (_history, tools, mut agent, _host, seen) = recorded_compaction(answer());
+        agent.chain[0].context_tokens = size + size / 15;
+        assert!(agent.fit_context("A system prompt.", &tools).unwrap().is_none());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// A model that carries on with the task instead (a tool call) has its call ignored, and the

@@ -578,6 +578,17 @@ fn sent_end(history: &[Msg], clean: &[Msg], tail: usize) -> usize {
     history.iter().enumerate().rev().filter(|(_, m)| m.role == Speaker::Assistant).nth(replies - 1).map_or(history.len(), |(i, _)| i)
 }
 
+/// What an [`InPlace`] request takes beyond the conversation it repeats, for a conversation limited
+/// to `limit` tokens: its instructions and the most its answer may take, in our estimate's tokens.
+/// A loop that compacts starts this much before the limit, or the request wouldn't fit: the System
+/// 6 builder's first one at 256,000 tokens would have been 257,791, so the chunked requests ran
+/// instead, 7 minutes with nothing read from the cache.
+pub fn in_place_room(limit: u64) -> u64 {
+    let notes = tokens_for_limit(MAX_NEW_NOTES_TOKENS, limit);
+    let instructions = text_tokens(&in_place_prompt(true, DEFAULT_KEEP, words(notes)));
+    u64::from(notes_max_tokens(notes)).saturating_add(instructions)
+}
+
 /// About `tokens` tokens in words (three words to four tokens).
 fn words(tokens: u64) -> u64 {
     tokens.saturating_mul(3) / 4
