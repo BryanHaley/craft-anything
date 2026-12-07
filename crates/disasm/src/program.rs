@@ -261,6 +261,61 @@ fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
     if mode == Mode::T32 { addr & !1 } else { addr }
 }
 
+/// Where a symbol's or the entry point's code starts. In 64-bit big-endian PowerPC's ELFv1,
+/// functions are named by descriptors in `.opd` (code address, TOC, environment); the first
+/// doubleword is the code.
+fn code_entry(img: &Image, mode: Mode, addr: u64) -> u64 {
+    if mode == Mode::Ppc64
+        && img.bin.sections.iter().any(|s| s.name == ".opd" && addr >= s.addr && addr - s.addr < s.size)
+        && let Some(b) = img.read(addr, 8).and_then(|b| <[u8; 8]>::try_from(b).ok())
+    {
+        return u64::from_be_bytes(b);
+    }
+    clean_code_addr(mode, addr)
+}
+
+/// The TOC pointer (r2) a 64-bit PowerPC function at `entry` uses: what its ELFv2 global entry
+/// computes from its own address (`addis r2, r12, hi; addi r2, r2, lo`), or the second doubleword
+/// of its ELFv1 descriptor in `.opd`.
+pub(crate) fn ppc_toc(img: &Image, mode: Mode, entry: u64) -> Option<u64> {
+    if !matches!(mode, Mode::Ppc64 | Mode::Ppc64El) {
+        return None;
+    }
+    let word = |a: u64| {
+        let b = <[u8; 4]>::try_from(img.read(a, 4)?).ok()?;
+        Some(if mode.big_endian() { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    if let (Some(hi), Some(lo)) = (word(entry), word(entry.wrapping_add(4)))
+        && hi & 0xffff_0000 == 0x3c4c_0000
+        && lo & 0xffff_0000 == 0x3842_0000
+    {
+        let hi = i64::from(hi as u16 as i16) << 16;
+        let lo = i64::from(lo as u16 as i16);
+        return Some(entry.wrapping_add_signed(hi).wrapping_add_signed(lo));
+    }
+    let opd = img.bin.sections.iter().find(|s| s.name == ".opd")?;
+    let dword = |a: u64| img.read(a, 8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_be_bytes);
+    (0..opd.size / 24).map(|k| opd.addr.wrapping_add(k * 24)).find(|&d| dword(d) == Some(entry)).and_then(|d| dword(d.wrapping_add(8)))
+}
+
+/// A 64-bit PowerPC ELFv2 call goes to a function's local entry, past the two instructions that
+/// set up r2 (`addis r2, r12, hi; addi r2, r2, lo`) from its global entry 8 bytes before; the
+/// function is the global entry.
+pub(crate) fn ppc_global_entry(img: &Image, mode: Mode, target: u64) -> u64 {
+    if !matches!(mode, Mode::Ppc64 | Mode::Ppc64El) {
+        return target;
+    }
+    let Some(start) = target.checked_sub(8) else { return target };
+    let word = |a: u64| {
+        let b = <[u8; 4]>::try_from(img.read(a, 4)?).ok()?;
+        Some(if mode.big_endian() { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    match (word(start), word(target - 4)) {
+        (Some(hi), Some(lo)) if hi & 0xffff_0000 == 0x3c4c_0000 && lo & 0xffff_0000 == 0x3842_0000 && img.is_exec(start) => start,
+        _ => target,
+    }
+}
+
 struct Scan {
     insns: BTreeMap<u64, (u8, Flow)>,
     leaders: BTreeSet<u64>,
@@ -308,7 +363,7 @@ impl Program {
             }
         }
         scan_plt(img, mode, &slots, &mut stubs);
-        let clean = |a: u64| clean_code_addr(mode, a);
+        let clean = |a: u64| code_entry(img, mode, a);
         let mut sym_noreturn = BTreeSet::new();
         for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function) {
             if is_noreturn(&s.name) {
@@ -959,6 +1014,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     sc.leaders.insert(entry);
     let mut work = vec![entry];
     let mut consts = ArmConsts::for_mode(ctx.mode);
+    if let Some(toc) = ppc_toc(img, ctx.mode, entry) {
+        consts.keep("r2", toc);
+    }
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let first = first_real(img, entry);
     while let Some(start) = work.pop() {
@@ -1028,6 +1086,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     }
                 }
                 Flow::Call { target } => {
+                    let target = ppc_global_entry(img, ctx.mode, target);
                     sc.xrefs.push(Xref { from: a, to: target, kind: XrefKind::Call });
                     let import = ctx.stubs.get(&target).cloned();
                     let noreturn = import.as_deref().is_some_and(is_noreturn) || ctx.sym_noreturn.contains(&target);
@@ -1265,6 +1324,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     let step = match mode {
         Mode::X64 | Mode::X32 => 16,
         Mode::A64 | Mode::A32 => 4,
+        m if m.is_ppc() => 4,
         _ => return out,
     };
     let is_covered = |a: u64| covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end);
@@ -1280,6 +1340,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     if img.bin.sections.is_empty() {
         ranges.extend(img.bin.segments.iter().filter(|s| s.exec && s.file_size > 0).map(|s| (s.addr, s.file_size)));
     }
+    let mut last_hit: Option<u64> = None;
     for (start, size) in ranges {
         let Some(mut a) = start.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
         let end = start.saturating_add(size);
@@ -1320,10 +1381,22 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
                         ]);
                         (w & 0xffff_4000) == 0xe92d_4000 // push {…, lr}
                     }
+                    m if m.is_ppc() => {
+                        let b4 =
+                            [b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0), b.get(2).copied().unwrap_or(0), b.get(3).copied().unwrap_or(0)];
+                        let w = if m.big_endian() { u32::from_be_bytes(b4) } else { u32::from_le_bytes(b4) };
+                        // stwu r1, -N(r1); stdu r1, -N(r1); mflr r0; ELFv2's addis r2, r12, hi
+                        (w & 0xffff_8000) == 0x9421_8000 || (w & 0xffff_8003) == 0xf821_8001 || w == 0x7c08_02a6 || (w & 0xffff_0000) == 0x3c4c_0000
+                    }
                     _ => false,
                 };
+                // A PowerPC prologue has several of these words close together: the first starts it.
+                let same_prologue = mode.is_ppc() && last_hit.is_some_and(|p| a.wrapping_sub(p) <= 16);
                 if hit {
-                    out.push(a);
+                    if !same_prologue {
+                        out.push(a);
+                    }
+                    last_hit = Some(a);
                 }
             }
             // At the top of the address space the step would wrap to 0 and walk it all again.
@@ -1381,13 +1454,14 @@ fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u
 
 /// `_start` passes `main` to `__libc_start_main` in the first argument register.
 fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slots: &BTreeMap<u64, SlotInfo>) -> Option<u64> {
-    let entry = clean_code_addr(mode, img.bin.entry?);
+    let entry = code_entry(img, mode, img.bin.entry?);
     let f = functions.get(&entry)?;
     let call = f.calls.iter().find(|c| c.import.as_deref().map(bare) == Some("__libc_start_main"))?;
     let arg = match mode {
         Mode::X64 => "rdi",
         Mode::A64 => "x0",
         Mode::Rv32 | Mode::Rv64 => "a0",
+        m if m.is_ppc() => "r3",
         _ => return None,
     };
     let _ = slots;
@@ -1417,12 +1491,12 @@ fn function_name(
 ) -> (String, &'static str) {
     let bin = &img.bin;
     let mut syms: Vec<&craft_anything_formats::Symbol> =
-        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && clean_code_addr(mode, s.addr) == f.entry).collect();
+        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && code_entry(img, mode, s.addr) == f.entry).collect();
     syms.sort_by_key(|s| (!s.global, s.name.starts_with('$'), s.name.len()));
     if let Some(s) = syms.first() {
         return (s.name.clone(), "symbol");
     }
-    if let Some(e) = bin.exports.iter().find(|e| clean_code_addr(mode, e.addr) == f.entry) {
+    if let Some(e) = bin.exports.iter().find(|e| code_entry(img, mode, e.addr) == f.entry) {
         return (e.name.clone(), "export");
     }
     if let Some((n, source)) = meta.get(&f.entry) {
