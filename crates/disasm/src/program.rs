@@ -261,6 +261,61 @@ fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
     if mode == Mode::T32 { addr & !1 } else { addr }
 }
 
+/// Where a symbol's or the entry point's code starts. In 64-bit big-endian PowerPC's ELFv1,
+/// functions are named by descriptors in `.opd` (code address, TOC, environment); the first
+/// doubleword is the code.
+fn code_entry(img: &Image, mode: Mode, addr: u64) -> u64 {
+    if mode == Mode::Ppc64
+        && img.bin.sections.iter().any(|s| s.name == ".opd" && addr >= s.addr && addr - s.addr < s.size)
+        && let Some(b) = img.read(addr, 8).and_then(|b| <[u8; 8]>::try_from(b).ok())
+    {
+        return u64::from_be_bytes(b);
+    }
+    clean_code_addr(mode, addr)
+}
+
+/// The TOC pointer (r2) a 64-bit PowerPC function at `entry` uses: what its ELFv2 global entry
+/// computes from its own address (`addis r2, r12, hi; addi r2, r2, lo`), or the second doubleword
+/// of its ELFv1 descriptor in `.opd`.
+pub(crate) fn ppc_toc(img: &Image, mode: Mode, entry: u64) -> Option<u64> {
+    if !matches!(mode, Mode::Ppc64 | Mode::Ppc64El) {
+        return None;
+    }
+    let word = |a: u64| {
+        let b = <[u8; 4]>::try_from(img.read(a, 4)?).ok()?;
+        Some(if mode.big_endian() { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    if let (Some(hi), Some(lo)) = (word(entry), word(entry.wrapping_add(4)))
+        && hi & 0xffff_0000 == 0x3c4c_0000
+        && lo & 0xffff_0000 == 0x3842_0000
+    {
+        let hi = i64::from(hi as u16 as i16) << 16;
+        let lo = i64::from(lo as u16 as i16);
+        return Some(entry.wrapping_add_signed(hi).wrapping_add_signed(lo));
+    }
+    let opd = img.bin.sections.iter().find(|s| s.name == ".opd")?;
+    let dword = |a: u64| img.read(a, 8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_be_bytes);
+    (0..opd.size / 24).map(|k| opd.addr.wrapping_add(k * 24)).find(|&d| dword(d) == Some(entry)).and_then(|d| dword(d.wrapping_add(8)))
+}
+
+/// A 64-bit PowerPC ELFv2 call goes to a function's local entry, past the two instructions that
+/// set up r2 (`addis r2, r12, hi; addi r2, r2, lo`) from its global entry 8 bytes before; the
+/// function is the global entry.
+pub(crate) fn ppc_global_entry(img: &Image, mode: Mode, target: u64) -> u64 {
+    if !matches!(mode, Mode::Ppc64 | Mode::Ppc64El) {
+        return target;
+    }
+    let Some(start) = target.checked_sub(8) else { return target };
+    let word = |a: u64| {
+        let b = <[u8; 4]>::try_from(img.read(a, 4)?).ok()?;
+        Some(if mode.big_endian() { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    match (word(start), word(target - 4)) {
+        (Some(hi), Some(lo)) if hi & 0xffff_0000 == 0x3c4c_0000 && lo & 0xffff_0000 == 0x3842_0000 && img.is_exec(start) => start,
+        _ => target,
+    }
+}
+
 struct Scan {
     insns: BTreeMap<u64, (u8, Flow)>,
     leaders: BTreeSet<u64>,
@@ -273,6 +328,8 @@ struct Scan {
     unresolved: u32,
     thunk_of: Option<String>,
     returns: bool,
+    /// MIPS delay slots kept with their branch (the instruction after it, which runs first).
+    delay_slots: BTreeSet<u64>,
 }
 
 struct Ctx<'a> {
@@ -282,6 +339,8 @@ struct Ctx<'a> {
     slots: &'a BTreeMap<u64, SlotInfo>,
     stubs: &'a BTreeMap<u64, String>,
     sym_noreturn: &'a BTreeSet<u64>,
+    /// MIPS: the global pointer every function addresses small data from (`_gp`).
+    gp: Option<u64>,
 }
 
 impl Program {
@@ -308,7 +367,7 @@ impl Program {
             }
         }
         scan_plt(img, mode, &slots, &mut stubs);
-        let clean = |a: u64| clean_code_addr(mode, a);
+        let clean = |a: u64| code_entry(img, mode, a);
         let mut sym_noreturn = BTreeSet::new();
         for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function) {
             if is_noreturn(&s.name) {
@@ -359,7 +418,8 @@ impl Program {
                 }
             }
         }
-        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn };
+        let gp = mode.is_mips().then(|| crate::mips::global_pointer(&img.bin)).flatten();
+        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn, gp };
         let mut known: BTreeSet<u64> = BTreeSet::new();
         let mut queue: VecDeque<(u64, &'static str)> = VecDeque::new();
         for (a, src) in seeds {
@@ -784,8 +844,12 @@ impl Program {
         if !self.decoded {
             return out;
         }
+        let gp = self.mode.is_mips().then(|| crate::mips::global_pointer(&img.bin)).flatten();
         for b in &f.blocks {
             let mut consts = ArmConsts::for_mode(self.mode);
+            if let Some(gp) = gp {
+                consts.set("gp", gp);
+            }
             let mut a = b.start;
             while a < b.end && out.len() < 200_000 {
                 let Some(mut i) = img.decode(a, fmt) else { break };
@@ -930,15 +994,22 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
                     let start = if s.name.starts_with(".plt") && mode.is_x86() { a & !0xf } else { stub_start };
                     stubs.entry(start.max(s.addr)).or_insert_with(|| si.name.clone());
                 }
-                stub_start = i.end();
+                stub_start = after_slot(img, &i);
                 consts.reset();
             } else if i.flow.ends_block() {
-                stub_start = i.end();
+                stub_start = after_slot(img, &i);
                 consts.reset();
             }
             a = i.end().max(a + 1);
         }
     }
+}
+
+/// Where the code after a branch or jump starts: past its delay slot on MIPS.
+fn after_slot(img: &Image, i: &Insn) -> u64 {
+    let slotted = img.mode.is_some_and(Mode::delay_slots)
+        && img.read(i.addr, 4).and_then(|b| crate::mips::delay_slot(img.mode.is_some_and(Mode::big_endian), b)).is_some();
+    if slotted { i.end().wrapping_add(4) } else { i.end() }
 }
 
 fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
@@ -955,16 +1026,27 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         unresolved: 0,
         thunk_of: None,
         returns: false,
+        delay_slots: BTreeSet::new(),
     };
     sc.leaders.insert(entry);
     let mut work = vec![entry];
     let mut consts = ArmConsts::for_mode(ctx.mode);
+    if let Some(toc) = ppc_toc(img, ctx.mode, entry) {
+        consts.keep("r2", toc);
+    }
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let first = first_real(img, entry);
     while let Some(start) = work.pop() {
         let mut a = start;
         recent.clear();
         consts.reset();
+        if start == entry {
+            // MIPS position-independent code finds its `$gp` from `t9`, its own address.
+            consts.set("t9", entry);
+        }
+        if let Some(gp) = ctx.gp {
+            consts.set("gp", gp);
+        }
         loop {
             if sc.insns.contains_key(&a) {
                 break;
@@ -986,16 +1068,21 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 consts.apply(&mut ins);
             }
             sc.insns.insert(a, (ins.len, ins.flow));
-            for &r in &ins.refs {
-                if img.is_mapped(r) {
-                    let kind = if ctx.slots.contains_key(&r) { XrefKind::Import } else { XrefKind::Data };
-                    sc.xrefs.push(Xref { from: a, to: r, kind });
-                    if matches!(ins.kind, Kind::Lea | Kind::Mov | Kind::Push | Kind::Adr | Kind::Add) && img.is_exec(r) && !ctx.slots.contains_key(&r) {
-                        sc.code_ptrs.push(r);
-                    }
-                }
+            note_refs(ctx, &mut sc, &ins);
+            // A MIPS branch's delay slot runs before control moves: it joins the branch's block
+            // (as a plain instruction), and the branch falls through, or returns, past it.
+            let slotted = ctx.mode.delay_slots() && img.read(a, 4).and_then(|b| crate::mips::delay_slot(ctx.mode.big_endian(), b)).is_some();
+            if slotted
+                && !sc.insns.contains_key(&ins.end())
+                && img.is_exec(ins.end())
+                && let Some(mut slot) = img.decode(ins.end(), false)
+            {
+                consts.apply(&mut slot);
+                sc.insns.insert(slot.addr, (slot.len, Flow::Next));
+                sc.delay_slots.insert(slot.addr);
+                note_refs(ctx, &mut sc, &slot);
             }
-            let next = ins.end();
+            let next = if slotted { ins.end().wrapping_add(4) } else { ins.end() };
             match ins.flow {
                 Flow::Next => {}
                 Flow::Jump { target } => {
@@ -1028,6 +1115,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     }
                 }
                 Flow::Call { target } => {
+                    let target = ppc_global_entry(img, ctx.mode, target);
                     sc.xrefs.push(Xref { from: a, to: target, kind: XrefKind::Call });
                     let import = ctx.stubs.get(&target).cloned();
                     let noreturn = import.as_deref().is_some_and(is_noreturn) || ctx.sym_noreturn.contains(&target);
@@ -1099,6 +1187,20 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     sc
 }
 
+/// Record the data an instruction refers to, and the code addresses it computes.
+fn note_refs(ctx: &Ctx<'_>, sc: &mut Scan, ins: &Insn) {
+    let img = ctx.img;
+    for &r in &ins.refs {
+        if img.is_mapped(r) {
+            let kind = if ctx.slots.contains_key(&r) { XrefKind::Import } else { XrefKind::Data };
+            sc.xrefs.push(Xref { from: ins.addr, to: r, kind });
+            if matches!(ins.kind, Kind::Lea | Kind::Mov | Kind::Push | Kind::Adr | Kind::Add) && img.is_exec(r) && !ctx.slots.contains_key(&r) {
+                sc.code_ptrs.push(r);
+            }
+        }
+    }
+}
+
 /// The first instruction of the function that isn't a landing pad (`endbr64`, `bti`).
 fn first_real(img: &Image, entry: u64) -> u64 {
     match img.decode(entry, false) {
@@ -1109,6 +1211,9 @@ fn first_real(img: &Image, entry: u64) -> u64 {
 
 /// Recover a jump table for an indirect jump, from the instructions just before it.
 fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTable> {
+    if let Some(mode) = img.mode.filter(|m| m.is_mips()) {
+        return mips_jump_table(img, mode, recent, jmp);
+    }
     let bound = recent
         .iter()
         .rev()
@@ -1145,6 +1250,20 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         return None;
     }
     read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64))
+}
+
+/// A MIPS switch: `sltiu` bounds the index, and the jump goes through the entry the address
+/// tracker found it loaded from (`lui at, %hi(T); addu at, at, i; lw t, %lo(T)(at); jr t`).
+fn mips_jump_table(img: &Image, mode: Mode, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTable> {
+    let Flow::IndirectJump { slot: Some(entry) } = jmp.flow else { return None };
+    let big = mode.big_endian();
+    let bound = crate::mips::switch_bound(recent.iter().rev().filter_map(|i| crate::mips::word(big, img.read(i.addr, 4)?))).unwrap_or(256);
+    let size = img.pointer_size() as u8;
+    read_table(img, jmp.addr, entry, size, bound, move |v| match (big, size) {
+        (true, 8) => v.swap_bytes(),
+        (true, _) => u64::from((v as u32).swap_bytes()),
+        _ => v,
+    })
 }
 
 fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode: impl Fn(u64) -> u64) -> Option<JumpTable> {
@@ -1214,7 +1333,9 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
     };
     let contains = |a: u64| sc.insns.contains_key(&a);
     for (&a, &(len, flow)) in &sc.insns {
-        let new_block = cur.is_none() || sc.leaders.contains(&a) || prev_end != Some(a) || prev_flow.ends_block();
+        // A delay slot stays in its branch's block, which ends after it as the branch does.
+        let in_slot = cur.is_some() && prev_end == Some(a) && sc.delay_slots.contains(&a);
+        let new_block = !in_slot && (cur.is_none() || sc.leaders.contains(&a) || prev_end != Some(a) || prev_flow.ends_block());
         if new_block {
             if let Some(mut b) = cur.take() {
                 finish(&mut b, prev_flow, prev_addr, &contains);
@@ -1229,8 +1350,10 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
             b.insns += 1;
         }
         prev_end = Some(end);
-        prev_flow = flow;
-        prev_addr = a;
+        if !in_slot {
+            prev_flow = flow;
+            prev_addr = a;
+        }
     }
     if let Some(mut b) = cur.take() {
         finish(&mut b, prev_flow, prev_addr, &contains);
@@ -1265,6 +1388,8 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     let step = match mode {
         Mode::X64 | Mode::X32 => 16,
         Mode::A64 | Mode::A32 => 4,
+        m if m.is_mips() => 4,
+        m if m.is_ppc() => 4,
         _ => return out,
     };
     let is_covered = |a: u64| covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end);
@@ -1280,6 +1405,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     if img.bin.sections.is_empty() {
         ranges.extend(img.bin.segments.iter().filter(|s| s.exec && s.file_size > 0).map(|s| (s.addr, s.file_size)));
     }
+    let mut last_hit: Option<u64> = None;
     for (start, size) in ranges {
         let Some(mut a) = start.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
         let end = start.saturating_add(size);
@@ -1320,10 +1446,24 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
                         ]);
                         (w & 0xffff_4000) == 0xe92d_4000 // push {…, lr}
                     }
+                    // addiu/daddiu sp, sp, -N
+                    m if m.is_mips() => crate::mips::word(m.big_endian(), b).is_some_and(|w| matches!(w & 0xffff_8000, 0x27bd_8000 | 0x67bd_8000)),
+                    m if m.is_ppc() => {
+                        let b4 =
+                            [b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0), b.get(2).copied().unwrap_or(0), b.get(3).copied().unwrap_or(0)];
+                        let w = if m.big_endian() { u32::from_be_bytes(b4) } else { u32::from_le_bytes(b4) };
+                        // stwu r1, -N(r1); stdu r1, -N(r1); mflr r0; ELFv2's addis r2, r12, hi
+                        (w & 0xffff_8000) == 0x9421_8000 || (w & 0xffff_8003) == 0xf821_8001 || w == 0x7c08_02a6 || (w & 0xffff_0000) == 0x3c4c_0000
+                    }
                     _ => false,
                 };
+                // A PowerPC prologue has several of these words close together: the first starts it.
+                let same_prologue = mode.is_ppc() && last_hit.is_some_and(|p| a.wrapping_sub(p) <= 16);
                 if hit {
-                    out.push(a);
+                    if !same_prologue {
+                        out.push(a);
+                    }
+                    last_hit = Some(a);
                 }
             }
             // At the top of the address space the step would wrap to 0 and walk it all again.
@@ -1381,13 +1521,15 @@ fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u
 
 /// `_start` passes `main` to `__libc_start_main` in the first argument register.
 fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slots: &BTreeMap<u64, SlotInfo>) -> Option<u64> {
-    let entry = clean_code_addr(mode, img.bin.entry?);
+    let entry = code_entry(img, mode, img.bin.entry?);
     let f = functions.get(&entry)?;
     let call = f.calls.iter().find(|c| c.import.as_deref().map(bare) == Some("__libc_start_main"))?;
     let arg = match mode {
         Mode::X64 => "rdi",
         Mode::A64 => "x0",
         Mode::Rv32 | Mode::Rv64 => "a0",
+        m if m.is_mips() => "a0",
+        m if m.is_ppc() => "r3",
         _ => return None,
     };
     let _ = slots;
@@ -1417,12 +1559,12 @@ fn function_name(
 ) -> (String, &'static str) {
     let bin = &img.bin;
     let mut syms: Vec<&craft_anything_formats::Symbol> =
-        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && clean_code_addr(mode, s.addr) == f.entry).collect();
+        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && code_entry(img, mode, s.addr) == f.entry).collect();
     syms.sort_by_key(|s| (!s.global, s.name.starts_with('$'), s.name.len()));
     if let Some(s) = syms.first() {
         return (s.name.clone(), "symbol");
     }
-    if let Some(e) = bin.exports.iter().find(|e| clean_code_addr(mode, e.addr) == f.entry) {
+    if let Some(e) = bin.exports.iter().find(|e| code_entry(img, mode, e.addr) == f.entry) {
         return (e.name.clone(), "export");
     }
     if let Some((n, source)) = meta.get(&f.entry) {
@@ -1800,6 +1942,7 @@ mod tests {
             unresolved: 0,
             thunk_of: None,
             returns: true,
+            delay_slots: BTreeSet::new(),
         };
         let (_, empty, clipped0) = build_function(0x1000, "test", make_scan(4096), 0);
         assert!(clipped0);

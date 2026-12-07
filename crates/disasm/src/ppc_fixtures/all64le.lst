@@ -1,0 +1,450 @@
+       0:      	addi 3, 4, -16
+       4:      	lis 3, -32768
+       8:      	addis 3, 2, -1
+       c:      	cmpd	3, 4
+      10:      	cmpd 7, 3, 4
+      14:      	cmpld	3, 4
+      18:      	cmpld 1, 3, 4
+      1c:      	cmpdi	3, -5
+      20:      	cmpdi 2, 3, 100
+      24:      	cmpldi	3, 65535
+      28:      	cmpldi 5, 3, 0
+      2c:      	cmpw	3, 4
+      30:      	cmplwi	3, 5
+      34:      	mulld 3, 4, 5
+      38:      	mulld. 3, 4, 5
+      3c:      	mulldo 3, 4, 5
+      40:      	mulhd 3, 4, 5
+      44:      	mulhdu 3, 4, 5
+      48:      	mulhdu. 3, 4, 5
+      4c:      	divd 3, 4, 5
+      50:      	divdu 3, 4, 5
+      54:      	divdo. 3, 4, 5
+      58:      	divde 3, 4, 5
+      5c:      	divdeu 3, 4, 5
+      60:      	divwe 3, 4, 5
+      64:      	divweu 3, 4, 5
+      68:      	modsd 3, 4, 5
+      6c:      	modud 3, 4, 5
+      70:      	modsw 3, 4, 5
+      74:      	moduw 3, 4, 5
+      78:      	sld 3, 4, 5
+      7c:      	sld. 3, 4, 5
+      80:      	srd 3, 4, 5
+      84:      	srad 3, 4, 5
+      88:      	srad. 3, 4, 5
+      8c:      	sradi 3, 4, 0
+      90:      	sradi 3, 4, 31
+      94:      	sradi 3, 4, 32
+      98:      	sradi. 3, 4, 63
+      9c:      	cntlzd 3, 4
+      a0:      	cntlzd. 3, 4
+      a4:      	cnttzd 3, 4
+      a8:      	cnttzw 3, 4
+      ac:      	extsw 3, 4
+      b0:      	extsw. 3, 4
+      b4:      	popcntb 3, 4
+      b8:      	popcntw 3, 4
+      bc:      	popcntd 3, 4
+      c0:      	cmpb 3, 4, 5
+      c4:      	isellt	3, 4, 5
+      c8:      	iselgt	3, 4, 5
+      cc:      	iseleq	3, 4, 5
+      d0:      	isel 3, 4, 5, 3
+      d4:      	isel 3, 0, 5, 30
+      d8:      	rotldi	3, 4, 0
+      dc:      	rotldi	3, 4, 8
+      e0:      	clrldi	3, 4, 32
+      e4:      	rldicl 3, 4, 56, 8
+      e8:      	rldicl 3, 4, 1, 1
+      ec:      	rotldi.	3, 4, 0
+      f0:      	clrldi.	3, 4, 48
+      f4:      	rldicl. 3, 4, 3, 7
+      f8:      	sldi 3, 4, 0
+      fc:      	sldi 3, 4, 8
+     100:      	sldi 3, 4, 63
+     104:      	rldicr 3, 4, 1, 1
+     108:      	rldicr. 3, 4, 8, 55
+     10c:      	rldic 3, 4, 2, 30
+     110:      	rldic. 3, 4, 0, 0
+     114:      	rldimi 3, 4, 32, 0
+     118:      	rldimi. 3, 4, 63, 63
+     11c:      	rotld	3, 4, 5
+     120:      	rldcl 3, 4, 5, 32
+     124:      	rotld.	3, 4, 5
+     128:      	rldcr 3, 4, 5, 63
+     12c:      	rldcr. 3, 4, 5, 0
+     130:      	ld 3, 8(4)
+     134:      	ld 3, -8(1)
+     138:      	ld 2, 24(1)
+     13c:      	ld 3, 0(0)
+     140:      	ldu 3, 8(4)
+     144:      	lwa 3, 8(4)
+     148:      	lwa 3, -4(4)
+     14c:      	std 3, 8(4)
+     150:      	std 0, 16(1)
+     154:      	stdu 1, -128(1)
+     158:      	stdu 1, -32768(1)
+     15c:      	ldx 3, 4, 5
+     160:      	ldux 3, 4, 5
+     164:      	stdx 3, 4, 5
+     168:      	stdux 3, 4, 5
+     16c:      	lwax 3, 4, 5
+     170:      	lwaux 3, 4, 5
+     174:      	ldarx 3, 4, 5
+     178:      	ldarx 3, 4, 5, 1
+     17c:      	stdcx. 3, 4, 5
+     180:      	ldbrx 3, 4, 5
+     184:      	stdbrx 3, 4, 5
+     188:      	lwzx 3, 0, 5
+     18c:      	tdeq	3, 4
+     190:      	tdu	0, 0
+     194:      	td 12, 3, 4
+     198:      	tdlti	3, -100
+     19c:      	tdui	0, 0
+     1a0:      	tdi 5, 3, 7
+     1a4:      	mtmsrd	3
+     1a8:      	mtmsrd 3, 1
+     1ac:      	mfmsr 3
+     1b0:      	mtmsr	3
+     1b4:      	rfid
+     1b8:      	tlbiel 3
+     1bc:      	slbie 3
+     1c0:      	slbia
+     1c4:      	mfocrf 3, 128
+     1c8:      	mfocrf 3, 1
+     1cc:      	mtocrf 128, 3
+     1d0:      	mtocrf 4, 3
+     1d4:      	mtcr	3
+     1d8:      	fcfid 1, 2
+     1dc:      	fcfid. 1, 2
+     1e0:      	fcfidu 1, 2
+     1e4:      	fcfids 1, 2
+     1e8:      	fcfidus 1, 2
+     1ec:      	fctid 1, 2
+     1f0:      	fctidz 1, 2
+     1f4:      	fctidu 1, 2
+     1f8:      	fctiduz 1, 2
+     1fc:      	lvx 2, 3, 4
+     200:      	lvx 2, 0, 4
+     204:      	lvxl 2, 3, 4
+     208:      	lvebx 2, 3, 4
+     20c:      	lvehx 2, 3, 4
+     210:      	lvewx 2, 3, 4
+     214:      	lvsl 2, 3, 4
+     218:      	lvsr 2, 3, 4
+     21c:      	stvx 2, 3, 4
+     220:      	stvxl 2, 3, 4
+     224:      	stvebx 2, 3, 4
+     228:      	stvehx 2, 3, 4
+     22c:      	stvewx 2, 3, 4
+     230:      	vaddubm 1, 2, 3
+     234:      	vadduhm 1, 2, 3
+     238:      	vadduwm 1, 2, 3
+     23c:      	vaddudm 1, 2, 3
+     240:      	vaddcuw 1, 2, 3
+     244:      	vaddubs 1, 2, 3
+     248:      	vadduhs 1, 2, 3
+     24c:      	vadduws 1, 2, 3
+     250:      	vaddsbs 1, 2, 3
+     254:      	vaddshs 1, 2, 3
+     258:      	vaddsws 1, 2, 3
+     25c:      	vsububm 1, 2, 3
+     260:      	vsubuhm 1, 2, 3
+     264:      	vsubuwm 1, 2, 3
+     268:      	vsubudm 1, 2, 3
+     26c:      	vsubcuw 1, 2, 3
+     270:      	vsububs 1, 2, 3
+     274:      	vsubuhs 1, 2, 3
+     278:      	vsubuws 1, 2, 3
+     27c:      	vsubsbs 1, 2, 3
+     280:      	vsubshs 1, 2, 3
+     284:      	vsubsws 1, 2, 3
+     288:      	vmaxub 1, 2, 3
+     28c:      	vmaxuh 1, 2, 3
+     290:      	vmaxuw 1, 2, 3
+     294:      	vmaxsb 1, 2, 3
+     298:      	vmaxsh 1, 2, 3
+     29c:      	vmaxsw 1, 2, 3
+     2a0:      	vminub 1, 2, 3
+     2a4:      	vminuh 1, 2, 3
+     2a8:      	vminuw 1, 2, 3
+     2ac:      	vminsb 1, 2, 3
+     2b0:      	vminsh 1, 2, 3
+     2b4:      	vminsw 1, 2, 3
+     2b8:      	vavgub 1, 2, 3
+     2bc:      	vavguh 1, 2, 3
+     2c0:      	vavguw 1, 2, 3
+     2c4:      	vavgsb 1, 2, 3
+     2c8:      	vavgsh 1, 2, 3
+     2cc:      	vavgsw 1, 2, 3
+     2d0:      	vrlb 1, 2, 3
+     2d4:      	vrlh 1, 2, 3
+     2d8:      	vrlw 1, 2, 3
+     2dc:      	vslb 1, 2, 3
+     2e0:      	vslh 1, 2, 3
+     2e4:      	vslw 1, 2, 3
+     2e8:      	vsl 1, 2, 3
+     2ec:      	vsrb 1, 2, 3
+     2f0:      	vsrh 1, 2, 3
+     2f4:      	vsrw 1, 2, 3
+     2f8:      	vsr 1, 2, 3
+     2fc:      	vsrab 1, 2, 3
+     300:      	vsrah 1, 2, 3
+     304:      	vsraw 1, 2, 3
+     308:      	vslo 1, 2, 3
+     30c:      	vsro 1, 2, 3
+     310:      	vand 1, 2, 3
+     314:      	vandc 1, 2, 3
+     318:      	vor 1, 2, 3
+     31c:      	vmr	1, 2
+     320:      	vxor 1, 2, 3
+     324:      	vxor 1, 1, 1
+     328:      	vnor 1, 2, 3
+     32c:      	vnot	1, 2
+     330:      	vmrghb 1, 2, 3
+     334:      	vmrghh 1, 2, 3
+     338:      	vmrghw 1, 2, 3
+     33c:      	vmrglb 1, 2, 3
+     340:      	vmrglh 1, 2, 3
+     344:      	vmrglw 1, 2, 3
+     348:      	vmuloub 1, 2, 3
+     34c:      	vmulouh 1, 2, 3
+     350:      	vmulosb 1, 2, 3
+     354:      	vmulosh 1, 2, 3
+     358:      	vmuleub 1, 2, 3
+     35c:      	vmuleuh 1, 2, 3
+     360:      	vmulesb 1, 2, 3
+     364:      	vmulesh 1, 2, 3
+     368:      	vmuluwm 1, 2, 3
+     36c:      	vpkuhum 1, 2, 3
+     370:      	vpkuwum 1, 2, 3
+     374:      	vpkuhus 1, 2, 3
+     378:      	vpkuwus 1, 2, 3
+     37c:      	vpkshus 1, 2, 3
+     380:      	vpkswus 1, 2, 3
+     384:      	vpkshss 1, 2, 3
+     388:      	vpkswss 1, 2, 3
+     38c:      	vpkpx 1, 2, 3
+     390:      	vupkhsb 1, 2
+     394:      	vupkhsh 1, 2
+     398:      	vupklsb 1, 2
+     39c:      	vupklsh 1, 2
+     3a0:      	vaddfp 1, 2, 3
+     3a4:      	vsubfp 1, 2, 3
+     3a8:      	vmaxfp 1, 2, 3
+     3ac:      	vminfp 1, 2, 3
+     3b0:      	vmaddfp 1, 2, 3, 4
+     3b4:      	vnmsubfp 1, 2, 3, 4
+     3b8:      	vrefp 1, 2
+     3bc:      	vrsqrtefp 1, 2
+     3c0:      	vexptefp 1, 2
+     3c4:      	vlogefp 1, 2
+     3c8:      	vrfin 1, 2
+     3cc:      	vrfiz 1, 2
+     3d0:      	vrfip 1, 2
+     3d4:      	vrfim 1, 2
+     3d8:      	vcfux 1, 2, 3
+     3dc:      	vcfsx 1, 2, 0
+     3e0:      	vctuxs 1, 2, 31
+     3e4:      	vctsxs 1, 2, 1
+     3e8:      	vspltb 1, 2, 15
+     3ec:      	vsplth 1, 2, 7
+     3f0:      	vspltw 1, 2, 3
+     3f4:      	vspltisb 1, -16
+     3f8:      	vspltish 1, 15
+     3fc:      	vspltisw 1, -1
+     400:      	vspltisw 2, 0
+     404:      	vperm 1, 2, 3, 4
+     408:      	vsel 1, 2, 3, 4
+     40c:      	vsldoi 1, 2, 3, 8
+     410:      	vsldoi 1, 2, 3, 0
+     414:      	vmhaddshs 1, 2, 3, 4
+     418:      	vmhraddshs 1, 2, 3, 4
+     41c:      	vmladduhm 1, 2, 3, 4
+     420:      	vmsumubm 1, 2, 3, 4
+     424:      	vmsummbm 1, 2, 3, 4
+     428:      	vmsumuhm 1, 2, 3, 4
+     42c:      	vmsumuhs 1, 2, 3, 4
+     430:      	vmsumshm 1, 2, 3, 4
+     434:      	vmsumshs 1, 2, 3, 4
+     438:      	vsum4ubs 1, 2, 3
+     43c:      	vsum4sbs 1, 2, 3
+     440:      	vsum4shs 1, 2, 3
+     444:      	vsum2sws 1, 2, 3
+     448:      	vsumsws 1, 2, 3
+     44c:      	vcmpequb 1, 2, 3
+     450:      	vcmpequb. 1, 2, 3
+     454:      	vcmpequh 1, 2, 3
+     458:      	vcmpequw. 1, 2, 3
+     45c:      	vcmpeqfp 1, 2, 3
+     460:      	vcmpgefp. 1, 2, 3
+     464:      	vcmpgtub 1, 2, 3
+     468:      	vcmpgtuh 1, 2, 3
+     46c:      	vcmpgtuw 1, 2, 3
+     470:      	vcmpgtfp 1, 2, 3
+     474:      	vcmpgtsb 1, 2, 3
+     478:      	vcmpgtsh. 1, 2, 3
+     47c:      	vcmpgtsw 1, 2, 3
+     480:      	vcmpbfp 1, 2, 3
+     484:      	mfvscr 1
+     488:      	mtvscr 2
+     48c:      	lxvd2x 1, 3, 4
+     490:      	lxvd2x 33, 0, 4
+     494:      	stxvd2x 1, 3, 4
+     498:      	stxvd2x 63, 3, 4
+     49c:      	lxvw4x 1, 3, 4
+     4a0:      	stxvw4x 34, 3, 4
+     4a4:      	lxvdsx 1, 3, 4
+     4a8:      	lxsdx 1, 3, 4
+     4ac:      	stxsdx 35, 3, 4
+     4b0:      	lxsspx 1, 3, 4
+     4b4:      	stxsspx 1, 3, 4
+     4b8:      	lxsiwzx 1, 3, 4
+     4bc:      	lxsiwax 40, 3, 4
+     4c0:      	stxsiwx 1, 3, 4
+     4c4:      	mffprd	3, 1
+     4c8:      	mfvsrd 3, 33
+     4cc:      	mffprwz	3, 2
+     4d0:      	mfvsrwz 3, 34
+     4d4:      	mtfprd	1, 3
+     4d8:      	mtvsrd 33, 3
+     4dc:      	mtfprwa	2, 3
+     4e0:      	mtvsrwa 40, 3
+     4e4:      	mtfprwz	5, 3
+     4e8:      	mtvsrwz 63, 3
+     4ec:      	xsadddp 1, 2, 3
+     4f0:      	xsadddp 33, 34, 35
+     4f4:      	xssubdp 1, 2, 3
+     4f8:      	xsmuldp 1, 2, 3
+     4fc:      	xsdivdp 1, 2, 3
+     500:      	xsaddsp 1, 2, 3
+     504:      	xssubsp 1, 2, 3
+     508:      	xsmulsp 1, 2, 3
+     50c:      	xsdivsp 1, 2, 3
+     510:      	xsmaddadp 1, 2, 3
+     514:      	xsmaddmdp 1, 2, 3
+     518:      	xsmsubadp 1, 2, 3
+     51c:      	xsmsubmdp 1, 2, 3
+     520:      	xsnmaddadp 1, 2, 3
+     524:      	xsnmaddmdp 1, 2, 3
+     528:      	xsnmsubadp 1, 2, 3
+     52c:      	xsnmsubmdp 1, 2, 3
+     530:      	xsmaddasp 1, 2, 3
+     534:      	xsmaddmsp 1, 2, 3
+     538:      	xsmsubasp 1, 2, 3
+     53c:      	xsmsubmsp 1, 2, 3
+     540:      	xsnmaddasp 1, 2, 3
+     544:      	xsnmaddmsp 1, 2, 3
+     548:      	xsnmsubasp 1, 2, 3
+     54c:      	xsnmsubmsp 1, 2, 3
+     550:      	xsmaxdp 1, 2, 3
+     554:      	xsmindp 1, 2, 3
+     558:      	xscpsgndp 1, 2, 3
+     55c:      	xscmpudp 0, 1, 2
+     560:      	xscmpudp 7, 33, 2
+     564:      	xscmpodp 1, 1, 2
+     568:      	xvadddp 1, 2, 3
+     56c:      	xvsubdp 1, 2, 3
+     570:      	xvmuldp 1, 2, 3
+     574:      	xvdivdp 1, 2, 3
+     578:      	xvaddsp 1, 2, 3
+     57c:      	xvsubsp 1, 2, 3
+     580:      	xvmulsp 1, 2, 3
+     584:      	xvdivsp 1, 2, 3
+     588:      	xvmaddadp 1, 2, 3
+     58c:      	xvmaddmdp 1, 2, 3
+     590:      	xvmsubadp 1, 2, 3
+     594:      	xvmsubmdp 1, 2, 3
+     598:      	xvmaddasp 1, 2, 3
+     59c:      	xvmaddmsp 1, 2, 3
+     5a0:      	xvmsubasp 1, 2, 3
+     5a4:      	xvmsubmsp 1, 2, 3
+     5a8:      	xvmaxdp 1, 2, 3
+     5ac:      	xvmindp 1, 2, 3
+     5b0:      	xvmaxsp 1, 2, 3
+     5b4:      	xvminsp 1, 2, 3
+     5b8:      	xvcpsgndp 1, 2, 3
+     5bc:      	xvcpsgnsp 1, 2, 3
+     5c0:      	xxland 1, 2, 3
+     5c4:      	xxlandc 1, 2, 3
+     5c8:      	xxlor 1, 2, 3
+     5cc:      	xxlor 1, 2, 2
+     5d0:      	xxlor 34, 35, 35
+     5d4:      	xxlxor 1, 1, 1
+     5d8:      	xxlxor 34, 2, 3
+     5dc:      	xxlnor 1, 2, 3
+     5e0:      	xxlorc 1, 2, 3
+     5e4:      	xxlnand 1, 2, 3
+     5e8:      	xxleqv 1, 2, 3
+     5ec:      	xxmrghw 1, 2, 3
+     5f0:      	xxmrglw 1, 2, 3
+     5f4:      	xxmrghd	1, 2, 3
+     5f8:      	xxpermdi 1, 2, 3, 1
+     5fc:      	xxpermdi 1, 2, 3, 2
+     600:      	xxswapd	1, 2
+     604:      	xxmrgld	1, 2, 3
+     608:      	xxspltd	1, 2, 0
+     60c:      	xxspltd	1, 2, 1
+     610:      	xxsldwi 1, 2, 3, 0
+     614:      	xxsldwi 1, 2, 3, 3
+     618:      	xxspltw 1, 2, 0
+     61c:      	xxspltw 33, 34, 3
+     620:      	xxsel 1, 2, 3, 4
+     624:      	xxsel 33, 34, 35, 36
+     628:      	xscvdpuxws 1, 2
+     62c:      	xscvdpsxws 1, 2
+     630:      	xscvdpuxds 1, 2
+     634:      	xscvdpsxds 1, 2
+     638:      	xscvuxddp 1, 2
+     63c:      	xscvsxddp 1, 2
+     640:      	xscvdpsp 1, 2
+     644:      	xscvdpspn 1, 2
+     648:      	xscvspdp 1, 2
+     64c:      	xscvspdpn 1, 2
+     650:      	xscvuxdsp 1, 2
+     654:      	xscvsxdsp 1, 2
+     658:      	xssqrtdp 1, 2
+     65c:      	xssqrtsp 1, 2
+     660:      	xsabsdp 1, 2
+     664:      	xsnabsdp 1, 2
+     668:      	xsnegdp 1, 2
+     66c:      	xsrdpi 1, 2
+     670:      	xsrdpiz 1, 2
+     674:      	xsrdpip 1, 2
+     678:      	xsrdpim 1, 2
+     67c:      	xsrdpic 1, 2
+     680:      	xsredp 1, 2
+     684:      	xsrsqrtedp 1, 2
+     688:      	xsrsp 1, 2
+     68c:      	xvcvuxddp 1, 2
+     690:      	xvcvsxddp 1, 2
+     694:      	xvcvuxwdp 1, 2
+     698:      	xvcvsxwdp 3, 34
+     69c:      	xvcvspuxws 1, 2
+     6a0:      	xvcvspsxws 1, 2
+     6a4:      	xvcvdpuxds 1, 2
+     6a8:      	xvcvdpsxds 1, 2
+     6ac:      	xvcvdpuxws 1, 2
+     6b0:      	xvcvdpsxws 1, 2
+     6b4:      	xvcvuxwsp 1, 2
+     6b8:      	xvcvsxwsp 1, 2
+     6bc:      	xvcvdpsp 1, 2
+     6c0:      	xvcvspdp 1, 2
+     6c4:      	xvsqrtdp 1, 2
+     6c8:      	xvsqrtsp 1, 2
+     6cc:      	xvabsdp 1, 2
+     6d0:      	xvnegdp 1, 2
+     6d4:      	xvabssp 1, 2
+     6d8:      	xvnegsp 1, 2
+     6dc:      	mflr 0
+     6e0:      	stw 31, -4(1)
+     6e4:      	lfd 1, 8(3)
+     6e8:      	bl 0x0 <start>
+     6ec:      	bdnz 0x0 <start>
+     6f0:      	bt	2, 0x0 <start>
+     6f4:      	blr
+     6f8:      	bctrl
+     6fc:      	sc
+     700:      	ptesync
+     704:      	nop

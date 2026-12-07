@@ -54,6 +54,7 @@ pub struct DefUse {
 fn ignored(mode: Mode, r: &str) -> bool {
     matches!(r, "rsp" | "esp" | "sp" | "rip" | "rflags" | "eflags" | "flags" | "x30" | "x29" | "rbp")
         || (matches!(mode, Mode::A32 | Mode::T32) && matches!(r, "r13" | "r15"))
+        || (mode.is_ppc() && r == "r1")
 }
 
 /// RISC-V's argument registers, in order (the standard calling convention).
@@ -70,6 +71,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
         Mode::Rv32 | Mode::Rv64 => &RV_ARGS,
+        Mode::Mips32 | Mode::Mips32El => &crate::mips::O32_ARGS,
+        Mode::Mips64 | Mode::Mips64El => &crate::mips::N64_ARGS,
+        m if m.is_ppc() => &crate::ppc::ARGS,
         _ => &[],
     };
     let clobbered: &[&str] = match mode {
@@ -78,6 +82,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3", "r12"],
         Mode::Rv32 | Mode::Rv64 => &RV_CLOBBERED,
+        Mode::Mips32 | Mode::Mips32El => &crate::mips::O32_CLOBBERED,
+        Mode::Mips64 | Mode::Mips64El => &crate::mips::N64_CLOBBERED,
+        m if m.is_ppc() => &crate::ppc::CLOBBERED,
         // 68k code passes arguments on the stack; d0-d2, a0 and a1 are scratch.
         Mode::M68k => &["d0", "d1", "d2", "a0", "a1"],
         _ => &["rax", "rcx", "rdx"],
@@ -87,6 +94,8 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         Mode::A32 | Mode::T32 => "r0",
         Mode::M68k => "d0",
         Mode::Rv32 | Mode::Rv64 => "a0",
+        m if m.is_mips() => "v0",
+        m if m.is_ppc() => "r3",
         _ => "rax",
     };
     let mut out = DefUse::default();
@@ -102,6 +111,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     let mut complete_blocks = Vec::new();
+    let gp = mode.is_mips().then(|| crate::mips::global_pointer(&img.bin)).flatten();
     for b in &f.blocks {
         if remaining == 0 {
             out.truncated = true;
@@ -109,6 +119,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         }
         let mut v = Vec::new();
         let mut consts = ArmConsts::for_mode(mode);
+        if let Some(gp) = gp {
+            consts.set("gp", gp);
+        }
         let mut a = b.start;
         while a < b.end && v.len() < 20_000 && remaining > 0 {
             let Some(mut i) = img.decode(a, true) else { break };
@@ -138,6 +151,10 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             a = next;
             remaining -= 1;
             v.push(i);
+        }
+        // A MIPS delay slot runs before its branch: its definitions reach the branch's uses.
+        if mode.delay_slots() {
+            crate::mips::slots_first(&mut v, |at| img.read(at, 4).and_then(|w| crate::mips::delay_slot(mode.big_endian(), w)));
         }
         let complete = a >= b.end;
         out.truncated |= !complete;
@@ -408,6 +425,19 @@ mod tests {
         let add = flow.nodes.iter().find(|n| n.addr == Some(0x1000)).unwrap();
         let ret = flow.nodes.iter().find(|n| n.addr == Some(0x1004)).unwrap();
         assert!(flow.edges.iter().any(|e| e.from == add.id && e.to == ret.id && e.register == "a0"), "{flow:?}");
+    }
+
+    /// PowerPC's arguments are r3..r10 and the result returns in r3; the stack pointer r1 is
+    /// bookkeeping, not a parameter.
+    #[test]
+    fn powerpc_arguments_are_parameters_and_the_result_returns_in_r3() {
+        // stwu r1, -16(r1) ; add r3, r3, r4 ; addi r1, r1, 16 ; blr
+        let ppc = [0x9421_fff0u32, 0x7c63_2214, 0x3821_0010, 0x4e80_0020].into_iter().flat_map(u32::to_be_bytes).collect();
+        let flow = raw_flow(ppc, craft_anything_formats::Arch::PowerPc, false);
+        assert_eq!(flow.parameters, ["r3", "r4"], "{flow:?}");
+        let add = flow.nodes.iter().find(|n| n.addr == Some(0x1004)).unwrap();
+        let ret = flow.nodes.iter().find(|n| n.addr == Some(0x100c)).unwrap();
+        assert!(flow.edges.iter().any(|e| e.from == add.id && e.to == ret.id && e.register == "r3"), "{flow:?}");
     }
 
     #[test]

@@ -1,0 +1,384 @@
+       0:      	li 3, 100
+       4:      	addi 0, 3, 1
+       8:      	addi 3, 1, 0
+       c:      	addi 3, 4, -32768
+      10:      	addis 3, 3, -1
+      14:      	lis 3, -32768
+      18:      	lis 3, 4660
+      1c:      	addic 3, 4, 1
+      20:      	addic. 3, 4, -1
+      24:      	subfic 3, 4, 10
+      28:      	mulli 3, 4, -7
+      2c:      	cmpwi 7, 3, -5
+      30:      	cmpwi	3, 0
+      34:      	cmplwi 7, 3, 65535
+      38:      	cmplwi	3, 5
+      3c:      	cmpw 1, 3, 4
+      40:      	cmpw	3, 4
+      44:      	cmplw	3, 4
+      48:      	cmplw 6, 3, 4
+      4c:      	andi. 3, 4, 255
+      50:      	andis. 3, 4, 32768
+      54:      	ori 3, 4, 32768
+      58:      	nop
+      5c:      	ori 3, 3, 0
+      60:      	oris 3, 4, 1
+      64:      	xori 3, 4, 1
+      68:      	xnop
+      6c:      	xoris 3, 4, 65535
+      70:      	add 3, 4, 5
+      74:      	add. 3, 4, 5
+      78:      	addo 3, 4, 5
+      7c:      	addo. 3, 4, 5
+      80:      	addc 3, 4, 5
+      84:      	addco. 3, 4, 5
+      88:      	adde 3, 4, 5
+      8c:      	addeo 3, 4, 5
+      90:      	addze 3, 4
+      94:      	addze. 3, 4
+      98:      	addme 3, 4
+      9c:      	addmeo 3, 4
+      a0:      	sub	3, 5, 4
+      a4:      	sub.	3, 5, 4
+      a8:      	subfo 3, 4, 5
+      ac:      	subfo. 3, 4, 5
+      b0:      	subc	3, 5, 4
+      b4:      	subc.	3, 5, 4
+      b8:      	subfco 3, 4, 5
+      bc:      	subfe 3, 4, 5
+      c0:      	subfe. 3, 4, 5
+      c4:      	subfze 3, 4
+      c8:      	subfme 3, 4
+      cc:      	neg 3, 4
+      d0:      	neg. 3, 4
+      d4:      	nego 3, 4
+      d8:      	mullw 3, 4, 5
+      dc:      	mullw. 3, 4, 5
+      e0:      	mullwo 3, 4, 5
+      e4:      	mulhw 3, 4, 5
+      e8:      	mulhw. 3, 4, 5
+      ec:      	mulhwu 3, 4, 5
+      f0:      	divw 3, 4, 5
+      f4:      	divwu 3, 4, 5
+      f8:      	divwo. 3, 4, 5
+      fc:      	divwuo 3, 4, 5
+     100:      	and 3, 4, 5
+     104:      	and. 3, 4, 5
+     108:      	andc 3, 4, 5
+     10c:      	or 3, 4, 5
+     110:      	mr	3, 4
+     114:      	mr.	3, 4
+     118:      	mr	1, 1
+     11c:      	orc 3, 4, 5
+     120:      	xor 3, 4, 5
+     124:      	xor. 3, 3, 3
+     128:      	nand 3, 4, 5
+     12c:      	nor 3, 4, 5
+     130:      	not	3, 4
+     134:      	not.	3, 4
+     138:      	eqv 3, 4, 5
+     13c:      	slw 3, 4, 5
+     140:      	slw. 3, 4, 5
+     144:      	srw 3, 4, 5
+     148:      	sraw 3, 4, 5
+     14c:      	srawi 3, 4, 31
+     150:      	srawi. 3, 4, 0
+     154:      	cntlzw	3, 4
+     158:      	cntlzw.	3, 4
+     15c:      	extsb 3, 4
+     160:      	extsb. 3, 4
+     164:      	extsh 3, 4
+     168:      	extsh. 3, 4
+     16c:      	slwi 3, 4, 0
+     170:      	rotlwi	3, 4, 5
+     174:      	slwi 3, 4, 3
+     178:      	srwi 3, 4, 3
+     17c:      	srwi 3, 4, 31
+     180:      	clrlwi	3, 4, 24
+     184:      	rlwinm 3, 4, 0, 0, 23
+     188:      	rlwinm 3, 4, 8, 0, 15
+     18c:      	rlwinm 3, 4, 24, 8, 15
+     190:      	rlwinm 3, 4, 0, 5, 9
+     194:      	rlwinm 3, 4, 0, 28, 3
+     198:      	rlwinm. 3, 4, 2, 0, 29
+     19c:      	rotlwi.	3, 4, 0
+     1a0:      	rotlwi.	3, 4, 7
+     1a4:      	clrlwi.	3, 4, 16
+     1a8:      	rlwinm. 3, 4, 31, 1, 31
+     1ac:      	rlwinm 3, 4, 31, 31, 31
+     1b0:      	rlwimi 3, 4, 8, 16, 23
+     1b4:      	rlwimi 3, 4, 0, 0, 31
+     1b8:      	rlwimi. 3, 4, 24, 0, 7
+     1bc:      	rotlw	3, 4, 5
+     1c0:      	rotlw.	3, 4, 5
+     1c4:      	rlwnm 3, 4, 5, 1, 31
+     1c8:      	rlwnm. 3, 4, 5, 16, 23
+     1cc:      	lbz 3, 0(4)
+     1d0:      	lbzu 3, 1(4)
+     1d4:      	lbzx 3, 4, 5
+     1d8:      	lbzux 3, 4, 5
+     1dc:      	lhz 3, 2(4)
+     1e0:      	lhzu 3, 2(4)
+     1e4:      	lhzx 3, 4, 5
+     1e8:      	lhzux 3, 4, 5
+     1ec:      	lha 3, -2(4)
+     1f0:      	lhau 3, 2(4)
+     1f4:      	lhax 3, 4, 5
+     1f8:      	lhaux 3, 4, 5
+     1fc:      	lwz 3, -32768(0)
+     200:      	lwz 0, 4(1)
+     204:      	lwzu 3, 4(4)
+     208:      	lwzx 3, 0, 5
+     20c:      	lwzx 3, 4, 5
+     210:      	lwzux 3, 4, 5
+     214:      	stb 3, 1(4)
+     218:      	stbu 3, 1(4)
+     21c:      	stbx 3, 4, 5
+     220:      	stbux 3, 4, 5
+     224:      	sth 3, 1(4)
+     228:      	sthu 3, 1(4)
+     22c:      	sthx 3, 4, 5
+     230:      	sthux 3, 4, 5
+     234:      	stw 3, 32767(4)
+     238:      	stw 0, 20(1)
+     23c:      	stwu 1, -16(1)
+     240:      	stwx 3, 4, 5
+     244:      	stwux 1, 1, 0
+     248:      	lhbrx 3, 4, 5
+     24c:      	lwbrx 3, 4, 5
+     250:      	sthbrx 3, 4, 5
+     254:      	stwbrx 3, 4, 5
+     258:      	lmw 13, -76(1)
+     25c:      	stmw 29, -12(1)
+     260:      	lswi 3, 4, 8
+     264:      	lswi 5, 0, 0
+     268:      	stswi 3, 4, 0
+     26c:      	lwarx 3, 4, 5
+     270:      	lwarx 3, 4, 5, 1
+     274:      	stwcx. 3, 4, 5
+     278:      	lfs 1, 4(3)
+     27c:      	lfsu 1, 4(3)
+     280:      	lfsx 1, 3, 4
+     284:      	lfsux 1, 3, 4
+     288:      	lfd 31, -8(1)
+     28c:      	lfdu 1, 8(3)
+     290:      	lfdx 1, 3, 4
+     294:      	lfdux 1, 3, 4
+     298:      	stfs 1, 4(3)
+     29c:      	stfsu 1, 4(3)
+     2a0:      	stfsx 1, 3, 4
+     2a4:      	stfsux 1, 3, 4
+     2a8:      	stfd 1, 8(3)
+     2ac:      	stfdu 1, 8(3)
+     2b0:      	stfdx 1, 3, 4
+     2b4:      	stfdux 1, 3, 4
+     2b8:      	stfiwx 1, 3, 4
+     2bc:      	lfiwax 1, 3, 4
+     2c0:      	lfiwzx 1, 3, 4
+     2c4:      	crand 1, 2, 3
+     2c8:      	crandc 1, 2, 3
+     2cc:      	cror 1, 2, 3
+     2d0:      	crmove	1, 2
+     2d4:      	crmove	6, 6
+     2d8:      	crxor 1, 2, 3
+     2dc:      	crclr	1
+     2e0:      	crxor 1, 2, 2
+     2e4:      	crnand 1, 2, 3
+     2e8:      	crnor 1, 2, 3
+     2ec:      	crnot	1, 2
+     2f0:      	creqv 1, 2, 3
+     2f4:      	crset	1
+     2f8:      	crorc 1, 2, 3
+     2fc:      	mcrf 1, 7
+     300:      	mcrf 0, 0
+     304:      	mfcr 3
+     308:      	mtcrf 128, 3
+     30c:      	mtcrf 1, 3
+     310:      	mtcr	3
+     314:      	mfxer	3
+     318:      	mflr 3
+     31c:      	mfctr 3
+     320:      	mfsrr0	3
+     324:      	mfsrr1	3
+     328:      	mfpvr	3
+     32c:      	mfspr 3, 272
+     330:      	mfibatu	3, 0
+     334:      	mfdbatl	3, 3
+     338:      	mfspr 3, 1008
+     33c:      	mfspr 3, 920
+     340:      	mtxer	3
+     344:      	mtlr 0
+     348:      	mtctr 12
+     34c:      	mtdec	3
+     350:      	mttbl	3
+     354:      	mtspr 272, 3
+     358:      	mtibatl	1, 3
+     35c:      	mtspr 1008, 3
+     360:      	mtspr 912, 3
+     364:      	mfspr 3, 268
+     368:      	mfspr 3, 268
+     36c:      	mfspr 3, 269
+     370:      	mfmsr 3
+     374:      	mtmsr	3
+     378:      	mtmsr 3, 1
+     37c:      	mfsr 3, 1
+     380:      	mtsr 15, 3
+     384:      	mfsrin 3, 4
+     388:      	mtsrin 3, 4
+     38c:      	tlbie	3
+     390:      	tlbsync
+     394:      	rfi
+     398:      	sync
+     39c:      	lwsync
+     3a0:      	isync
+     3a4:      	eieio
+     3a8:      	dcbf 3, 4
+     3ac:      	dcbf 0, 4
+     3b0:      	dcbi 3, 4
+     3b4:      	dcbst 3, 4
+     3b8:      	dcbt 3, 4
+     3bc:      	dcbtst 3, 4
+     3c0:      	dcbz 0, 4
+     3c4:      	dcbz 3, 4
+     3c8:      	dcba 3, 4
+     3cc:      	icbi 3, 4
+     3d0:      	tweq	3, 4
+     3d4:      	tw 12, 3, 4
+     3d8:      	trap
+     3dc:      	twu	3, 4
+     3e0:      	twne	3, 4
+     3e4:      	twlt	3, 4
+     3e8:      	twllti	3, 100
+     3ec:      	twgti	3, -1
+     3f0:      	twui	0, 0
+     3f4:      	twi 6, 3, 0
+     3f8:      	sc
+     3fc:      	b 0x0 <start>
+     400:      	ba 0x1000
+     404:      	bl 0x0 <start>
+     408:      	bla 0x1000
+     40c:      	bl 0x410 <start+0x410>
+     410:      	mflr 30
+     414:      	bcl 20, 31, 0x418 <start+0x418>
+     418:      	mflr 31
+     41c:      	blr
+     420:      	blrl
+     424:      	bctr
+     428:      	bctrl
+     42c:      	bt	2, 0x0 <start>
+     430:      	bf	2, 0x0 <start>
+     434:      	bt	28, 0x0 <start>
+     438:      	bf	30, 0x0 <start>
+     43c:      	bt	0, 0x0 <start>
+     440:      	bt	1, 0x0 <start>
+     444:      	bf	1, 0x0 <start>
+     448:      	bf	0, 0x0 <start>
+     44c:      	bt	3, 0x0 <start>
+     450:      	bf	3, 0x0 <start>
+     454:      	bdnz 0x0 <start>
+     458:      	bdz 0x0 <start>
+     45c:      	bc 16, 2, 0x0 <start>
+     460:      	bc 20, 0, 0x0 <start>
+     464:      	bdnzt	2, 0x0 <start>
+     468:      	bdnzf	2, 0x0 <start>
+     46c:      	bdzt	2, 0x0 <start>
+     470:      	bdzf	2, 0x0 <start>
+     474:      	bc 13, 2, 0x0 <start>
+     478:      	bt+	2, 0x0 <start>
+     47c:      	bt-	2, 0x0 <start>
+     480:      	bc 5, 2, 0x0 <start>
+     484:      	bf+	2, 0x0 <start>
+     488:      	bf-	2, 0x0 <start>
+     48c:      	bc 17, 0, 0x0 <start>
+     490:      	bc 19, 0, 0x0 <start>
+     494:      	bdnz- 0x0 <start>
+     498:      	bdnz+ 0x0 <start>
+     49c:      	bdz- 0x0 <start>
+     4a0:      	bdz+ 0x0 <start>
+     4a4:      	bcl 20, 31, 0x0 <start>
+     4a8:      	btl	2, 0x0 <start>
+     4ac:      	bdnzl 0x0 <start>
+     4b0:      	bta	2, 0x100
+     4b4:      	btla	2, 0x100
+     4b8:      	bdnza 0x200
+     4bc:      	bclr	12, 2
+     4c0:      	bclr	4, 2
+     4c4:      	blr
+     4c8:      	bdnzlr
+     4cc:      	bdzlr
+     4d0:      	bdnzlr-
+     4d4:      	bdzlr+
+     4d8:      	bclrl	12, 2
+     4dc:      	bdnzlrl
+     4e0:      	bclr 12, 2, 1
+     4e4:      	bclr	20, 2
+     4e8:      	bcctr	12, 2
+     4ec:      	bcctr	4, 28
+     4f0:      	bcctrl	12, 2
+     4f4:      	bcctr 20, 0, 1
+     4f8:      	bcctr	20, 1
+     4fc:      	bclr	13, 2
+     500:      	bclr	15, 2
+     504:      	bclr 20, 0, 3
+     508:      	fadd 1, 2, 3
+     50c:      	fadd. 1, 2, 3
+     510:      	fadds 1, 2, 3
+     514:      	fadds. 1, 2, 3
+     518:      	fsub 1, 2, 3
+     51c:      	fsubs 1, 2, 3
+     520:      	fmul 1, 2, 3
+     524:      	fmuls 1, 2, 3
+     528:      	fmuls. 1, 2, 3
+     52c:      	fdiv 1, 2, 3
+     530:      	fdivs 1, 2, 3
+     534:      	fmadd 1, 2, 3, 4
+     538:      	fmadd. 1, 2, 3, 4
+     53c:      	fmadds 1, 2, 3, 4
+     540:      	fmsub 1, 2, 3, 4
+     544:      	fmsubs 1, 2, 3, 4
+     548:      	fnmadd 1, 2, 3, 4
+     54c:      	fnmadds 1, 2, 3, 4
+     550:      	fnmsub 1, 2, 3, 4
+     554:      	fnmsubs 1, 2, 3, 4
+     558:      	fsel 1, 2, 3, 4
+     55c:      	fsel. 1, 2, 3, 4
+     560:      	fres 1, 2
+     564:      	fres. 1, 2
+     568:      	fre 1, 2
+     56c:      	frsqrte 1, 2
+     570:      	frsqrtes 1, 2
+     574:      	fsqrt 1, 2
+     578:      	fsqrts 1, 2
+     57c:      	fmr 1, 2
+     580:      	fmr. 1, 2
+     584:      	fneg 1, 2
+     588:      	fneg. 1, 2
+     58c:      	fabs 1, 2
+     590:      	fnabs 1, 2
+     594:      	frsp 1, 2
+     598:      	frsp. 1, 2
+     59c:      	fctiw 1, 2
+     5a0:      	fctiwz 1, 2
+     5a4:      	fctiwz. 1, 2
+     5a8:      	fctiwu 1, 2
+     5ac:      	fctiwuz 1, 2
+     5b0:      	frin 1, 2
+     5b4:      	friz 1, 2
+     5b8:      	frip 1, 2
+     5bc:      	frim 1, 2
+     5c0:      	fcpsgn 1, 2, 3
+     5c4:      	fcmpu 0, 1, 2
+     5c8:      	fcmpu 7, 1, 2
+     5cc:      	fcmpo 1, 1, 2
+     5d0:      	mffs 1
+     5d4:      	mffs. 1
+     5d8:      	mtfsf	255, 1
+     5dc:      	mtfsf	1, 1
+     5e0:      	mtfsf.	3, 1
+     5e4:      	mtfsfi	7, 0
+     5e8:      	mtfsfi	0, 15
+     5ec:      	mtfsfi.	1, 3
+     5f0:      	mtfsb0 31
+     5f4:      	mtfsb1 30
+     5f8:      	mcrfs 1, 2
+     5fc:      	trap

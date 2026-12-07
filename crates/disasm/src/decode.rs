@@ -23,6 +23,20 @@ pub enum Mode {
     Rv64,
     /// Motorola 68000 family (to the 68040 and its FPU), big-endian.
     M68k,
+    /// MIPS with 32-bit registers (MIPS I and II), big-endian.
+    Mips32,
+    /// MIPS with 32-bit registers, little-endian.
+    Mips32El,
+    /// MIPS with 64-bit registers (MIPS III and IV), big-endian.
+    Mips64,
+    /// MIPS with 64-bit registers, little-endian.
+    Mips64El,
+    /// 32-bit PowerPC, big-endian (with the Gekko's paired singles).
+    Ppc32,
+    /// 64-bit PowerPC, big-endian.
+    Ppc64,
+    /// 64-bit PowerPC, little-endian.
+    Ppc64El,
 }
 
 impl Mode {
@@ -37,6 +51,13 @@ impl Mode {
             Mode::Rv32 => "riscv32",
             Mode::Rv64 => "riscv64",
             Mode::M68k => "m68k",
+            Mode::Mips32 => "mips",
+            Mode::Mips32El => "mipsel",
+            Mode::Mips64 => "mips64",
+            Mode::Mips64El => "mips64el",
+            Mode::Ppc32 => "ppc",
+            Mode::Ppc64 => "ppc64",
+            Mode::Ppc64El => "ppc64le",
         }
     }
 
@@ -48,16 +69,37 @@ impl Mode {
         matches!(self, Mode::Rv32 | Mode::Rv64)
     }
 
+    pub fn is_mips(self) -> bool {
+        matches!(self, Mode::Mips32 | Mode::Mips32El | Mode::Mips64 | Mode::Mips64El)
+    }
+
+    pub fn is_ppc(self) -> bool {
+        matches!(self, Mode::Ppc32 | Mode::Ppc64 | Mode::Ppc64El)
+    }
+
+    /// Whether instruction words are stored big-endian.
+    pub fn big_endian(self) -> bool {
+        matches!(self, Mode::M68k | Mode::Mips32 | Mode::Mips64 | Mode::Ppc32 | Mode::Ppc64)
+    }
+
     /// Whether addresses are built in registers over several instructions (AArch64's
-    /// `adrp`/`add`, RISC-V's `auipc`/`addi`), so [`ArmConsts`] follows them.
+    /// `adrp`/`add`, RISC-V's `auipc`/`addi`, PowerPC's `lis`/`addi`), so [`ArmConsts`] follows them.
     pub fn builds_addresses(self) -> bool {
-        matches!(self, Mode::A64 | Mode::Rv32 | Mode::Rv64)
+        matches!(self, Mode::A64 | Mode::Rv32 | Mode::Rv64) || self.is_mips() || self.is_ppc()
+    }
+
+    /// Whether branches and jumps have a delay slot (MIPS): the instruction after one runs
+    /// before control moves, so it belongs to the branch's block. `crate::mips::delay_slot`
+    /// says which instructions have one.
+    pub fn delay_slots(self) -> bool {
+        self.is_mips()
     }
 
     /// Instruction alignment for prologue scans and pointer checks.
     pub fn align(self) -> u64 {
         match self {
             Mode::A64 | Mode::A32 => 4,
+            m if m.is_mips() || m.is_ppc() => 4,
             Mode::T32 | Mode::Rv32 | Mode::Rv64 | Mode::M68k => 2,
             _ => 1,
         }
@@ -336,6 +378,13 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Mode::Rv32 => crate::riscv::decode(32, bytes, addr, fmt),
         Mode::Rv64 => crate::riscv::decode(64, bytes, addr, fmt),
         Mode::M68k => crate::m68k::decode(bytes, addr, fmt),
+        Mode::Mips32 => crate::mips::decode(32, true, bytes, addr, fmt),
+        Mode::Mips32El => crate::mips::decode(32, false, bytes, addr, fmt),
+        Mode::Mips64 => crate::mips::decode(64, true, bytes, addr, fmt),
+        Mode::Mips64El => crate::mips::decode(64, false, bytes, addr, fmt),
+        Mode::Ppc32 => crate::ppc::decode(32, true, bytes, addr, fmt),
+        Mode::Ppc64 => crate::ppc::decode(64, true, bytes, addr, fmt),
+        Mode::Ppc64El => crate::ppc::decode(64, false, bytes, addr, fmt),
     }
 }
 
@@ -1308,6 +1357,12 @@ pub struct ArmConsts {
     slots: [Option<u64>; 32],
     /// RISC-V register names and calling convention, rather than AArch64's.
     riscv: bool,
+    /// MIPS code is followed by its own tracker (its delay slots run before a call clobbers).
+    mips: Option<crate::mips::Consts>,
+    /// PowerPC's calling convention and `ori`/`mtctr`, with its word size (32 or 64).
+    ppc: Option<u32>,
+    /// A register whose value holds for the whole function (PowerPC's TOC pointer in r2).
+    fixed: Option<(usize, u64)>,
 }
 
 fn arm_num(r: &str) -> Option<usize> {
@@ -1317,26 +1372,85 @@ fn arm_num(r: &str) -> Option<usize> {
 }
 
 /// A register's index for the tracker; RISC-V's `zero` is never one (it always reads 0).
+/// PowerPC's `r1`..`r31` and `ctr` (index 0) are never AArch64 names, so they share its branch.
 fn reg_index(riscv: bool, r: &str) -> Option<usize> {
-    if riscv { crate::riscv::reg_number(r).filter(|n| *n != 0) } else { arm_num(r) }
+    if riscv { crate::riscv::reg_number(r).filter(|n| *n != 0) } else { arm_num(r).or_else(|| crate::ppc::reg_number(r)) }
 }
 
 impl ArmConsts {
     /// A tracker for `mode`'s registers (AArch64's unless it's RISC-V).
     pub fn for_mode(mode: Mode) -> ArmConsts {
-        ArmConsts { riscv: mode.is_riscv(), ..ArmConsts::default() }
+        let mips = mode.is_mips().then(|| crate::mips::Consts::new(!matches!(mode, Mode::Mips64 | Mode::Mips64El)));
+        let ppc = match mode {
+            Mode::Ppc32 => Some(32),
+            Mode::Ppc64 | Mode::Ppc64El => Some(64),
+            _ => None,
+        };
+        ArmConsts { riscv: mode.is_riscv(), mips, ppc, ..ArmConsts::default() }
+    }
+
+    /// Give `reg` a known value (MIPS position-independent code finds its `$gp` from `t9`, which
+    /// holds the function's own address on entry). Only MIPS code keeps it.
+    pub fn set(&mut self, reg: &str, v: u64) {
+        if let Some(m) = &mut self.mips {
+            m.set(reg, v);
+        }
     }
 
     pub fn reset(&mut self) {
-        *self = ArmConsts { riscv: self.riscv, ..ArmConsts::default() };
+        if let Some(m) = &mut self.mips {
+            m.reset();
+            return;
+        }
+        *self = ArmConsts { riscv: self.riscv, ppc: self.ppc, fixed: self.fixed, ..ArmConsts::default() };
+        if let Some((n, v)) = self.fixed
+            && let Some(x) = self.vals.get_mut(n)
+        {
+            *x = Some(v);
+        }
+    }
+
+    /// Hold `reg` at `value` for the whole function, through resets and writes: what the ABI keeps
+    /// there (PowerPC's TOC pointer in r2, which code saves and restores around calls).
+    pub fn keep(&mut self, reg: &str, value: u64) {
+        self.fixed = reg_index(self.riscv, reg).map(|n| (n, value));
+        self.reset();
+    }
+
+    /// An address as 32-bit PowerPC code computes it.
+    fn wrap(&self, v: u64) -> u64 {
+        if self.ppc == Some(32) { v & 0xffff_ffff } else { v }
     }
 
     pub fn value(&self, reg: &str) -> Option<u64> {
+        if let Some(m) = &self.mips {
+            return m.value(reg);
+        }
         self.vals.get(reg_index(self.riscv, reg)?).copied().flatten()
     }
 
     /// Update state with `insn`, adding resolved references and slots to it.
     pub fn apply(&mut self, insn: &mut Insn) {
+        if let Some(m) = &mut self.mips {
+            m.apply(insn);
+            return;
+        }
+        let Some((n, v)) = self.fixed else { return self.track(insn) };
+        // Setting up the kept register (ELFv2's `addis r2, r12, hi; addi r2, r2, lo`) computes what
+        // it already holds; it refers to nothing.
+        let sets_fixed = insn.writes.iter().any(|w| reg_index(self.riscv, w) == Some(n));
+        if !(sets_fixed && matches!(insn.kind, Kind::Add | Kind::Adrp | Kind::Mov | Kind::Or)) {
+            self.track(insn);
+        }
+        if let Some(x) = self.vals.get_mut(n) {
+            *x = Some(v);
+        }
+        if let Some(x) = self.slots.get_mut(n) {
+            *x = None;
+        }
+    }
+
+    fn track(&mut self, insn: &mut Insn) {
         let riscv = self.riscv;
         let xnum = move |r: &str| reg_index(riscv, r);
         let dst = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
@@ -1363,9 +1477,36 @@ impl ArmConsts {
                 if let (Some(d), Some(s), Some(offset)) = (dst, src, offset)
                     && let Some(base) = self.vals.get(s).copied().flatten()
                 {
-                    let sum = base.wrapping_add(offset as u64);
+                    let sum = self.wrap(base.wrapping_add(offset as u64));
                     let word = matches!(insn.ops.first(), Some(Op::Reg(r)) if r.starts_with('w'));
                     let v = if word { u64::from(sum as u32) } else { sum };
+                    insn.refs.push(v);
+                    if let Some(x) = self.vals.get_mut(d) {
+                        *x = Some(v);
+                    }
+                    if let Some(x) = self.slots.get_mut(d) {
+                        *x = None;
+                    }
+                    return;
+                }
+                // PowerPC's `mtctr` (or `mr`) of a loaded function pointer: CTR goes through its slot.
+                if let (Some(_), Some(d), Some(s), Some(0)) = (self.ppc, dst, src, offset)
+                    && let Some(slot) = self.slots.get(s).copied().flatten()
+                {
+                    self.forget_writes(insn);
+                    if let Some(x) = self.slots.get_mut(d) {
+                        *x = Some(slot);
+                    }
+                    return;
+                }
+            }
+            // PowerPC completes a `lis` with `ori` as often as with `addi`.
+            Kind::Or if self.ppc.is_some() => {
+                let src = insn.ops.get(1).and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
+                if let (Some(d), Some(s), Some(Op::Imm(v))) = (dst, src, insn.ops.get(2))
+                    && let Some(base) = self.vals.get(s).copied().flatten()
+                {
+                    let v = base | (*v as u64);
                     insn.refs.push(v);
                     if let Some(x) = self.vals.get_mut(d) {
                         *x = Some(v);
@@ -1392,7 +1533,7 @@ impl ArmConsts {
                     && let Some(b) = m.base.as_deref().and_then(xnum)
                     && let Some(base) = self.vals.get(b).copied().flatten()
                 {
-                    let a = base.wrapping_add(m.disp as u64);
+                    let a = self.wrap(base.wrapping_add(m.disp as u64));
                     insn.refs.push(a);
                     if insn.kind == Kind::Load
                         && let Some(d) = dst
@@ -1426,7 +1567,11 @@ impl ArmConsts {
             }
             Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None } => {
                 let r = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
-                if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
+                let call = matches!(insn.flow, Flow::IndirectCall { .. });
+                // PowerPC's `lis`/`addi`/`mtctr`/`bctrl`: a known CTR is a direct call or jump.
+                if let (Some(_), Some(target)) = (self.ppc, r.and_then(|r| self.vals.get(r).copied().flatten())) {
+                    insn.flow = if call { Flow::Call { target } } else { Flow::Jump { target } };
+                } else if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
                     insn.flow = match insn.flow {
                         Flow::IndirectCall { .. } => Flow::IndirectCall { slot: Some(s) },
                         _ => Flow::IndirectJump { slot: Some(s) },
@@ -1439,6 +1584,17 @@ impl ArmConsts {
             // Calls clobber argument/temporary registers and replace the link register.
             if riscv {
                 for i in crate::riscv::CALLER_SAVED {
+                    if let Some(v) = self.vals.get_mut(i) {
+                        *v = None;
+                    }
+                    if let Some(v) = self.slots.get_mut(i) {
+                        *v = None;
+                    }
+                }
+                return;
+            }
+            if self.ppc.is_some() {
+                for i in crate::ppc::CALLER_SAVED {
                     if let Some(v) = self.vals.get_mut(i) {
                         *v = None;
                     }

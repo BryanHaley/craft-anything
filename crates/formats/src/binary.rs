@@ -70,6 +70,25 @@ pub enum Arch {
     RiscV64,
     /// Motorola 68000 family (classic Mac OS, Amiga, Atari ST, Mega Drive): big-endian.
     M68k,
+    /// 32-bit MIPS, big-endian (Nintendo 64, SGI, most routers' firmware).
+    Mips,
+    /// 32-bit MIPS, little-endian (PlayStation, PlayStation 2's IOP).
+    #[serde(rename = "mipsel")]
+    MipsEl,
+    /// 64-bit MIPS, big-endian.
+    Mips64,
+    /// 64-bit MIPS, little-endian (PlayStation 2's Emotion Engine).
+    #[serde(rename = "mips64el")]
+    Mips64El,
+    /// 32-bit PowerPC, big-endian (GameCube, Wii, PowerPC Macs).
+    #[serde(rename = "ppc")]
+    PowerPc,
+    /// 64-bit PowerPC, big-endian (Xbox 360, PlayStation 3, POWER).
+    #[serde(rename = "ppc64")]
+    PowerPc64,
+    /// 64-bit PowerPC, little-endian (POWER8 and later Linux).
+    #[serde(rename = "ppc64le")]
+    PowerPc64El,
     Other,
 }
 
@@ -84,6 +103,13 @@ impl Arch {
             Arch::RiscV32 => "riscv32",
             Arch::RiscV64 => "riscv64",
             Arch::M68k => "m68k",
+            Arch::Mips => "mips",
+            Arch::MipsEl => "mipsel",
+            Arch::Mips64 => "mips64",
+            Arch::Mips64El => "mips64el",
+            Arch::PowerPc => "ppc",
+            Arch::PowerPc64 => "ppc64",
+            Arch::PowerPc64El => "ppc64le",
             Arch::Other => "other",
         }
     }
@@ -98,6 +124,13 @@ impl Arch {
             "riscv32" | "rv32" | "risc-v32" => Some(Arch::RiscV32),
             "riscv64" | "rv64" | "risc-v" | "riscv" | "risc-v64" => Some(Arch::RiscV64),
             "m68k" | "68k" | "68000" | "mc68000" | "m68000" => Some(Arch::M68k),
+            "mips" | "mips32" | "mipsbe" | "mipseb" | "n64" | "r4300" | "vr4300" => Some(Arch::Mips),
+            "mipsel" | "mipsle" | "mips32el" | "psx" | "ps1" | "r3000" => Some(Arch::MipsEl),
+            "mips64" | "mips64be" | "mips64eb" => Some(Arch::Mips64),
+            "mips64el" | "mips64le" | "ps2" | "r5900" => Some(Arch::Mips64El),
+            "ppc" | "powerpc" | "ppc32" | "powerpc32" | "gekko" | "broadway" | "gamecube" | "wii" => Some(Arch::PowerPc),
+            "ppc64" | "powerpc64" | "ppc64be" | "xenon" | "cell" => Some(Arch::PowerPc64),
+            "ppc64le" | "ppc64el" | "powerpc64le" => Some(Arch::PowerPc64El),
             _ => None,
         }
     }
@@ -105,14 +138,25 @@ impl Arch {
     pub fn pointer_size(self) -> u64 {
         match self {
             Arch::X86_16 => 2,
-            Arch::X86 | Arch::Arm | Arch::RiscV32 | Arch::M68k => 4,
-            Arch::X86_64 | Arch::Aarch64 | Arch::RiscV64 | Arch::Other => 8,
+            Arch::X86 | Arch::Arm | Arch::RiscV32 | Arch::M68k | Arch::Mips | Arch::MipsEl | Arch::PowerPc => 4,
+            Arch::X86_64 | Arch::Aarch64 | Arch::RiscV64 | Arch::Mips64 | Arch::Mips64El | Arch::PowerPc64 | Arch::PowerPc64El | Arch::Other => 8,
         }
     }
 
-    /// Whether multi-byte values are big-endian (68k); the others here are little-endian.
+    /// Whether multi-byte values are big-endian (68k, big-endian MIPS and PowerPC); the others
+    /// here are little-endian.
     pub fn big_endian(self) -> bool {
-        matches!(self, Arch::M68k)
+        matches!(self, Arch::M68k | Arch::Mips | Arch::Mips64 | Arch::PowerPc | Arch::PowerPc64)
+    }
+
+    /// MIPS, either width or byte order.
+    pub fn is_mips(self) -> bool {
+        matches!(self, Arch::Mips | Arch::MipsEl | Arch::Mips64 | Arch::Mips64El)
+    }
+
+    /// PowerPC, either width or byte order.
+    pub fn is_powerpc(self) -> bool {
+        matches!(self, Arch::PowerPc | Arch::PowerPc64 | Arch::PowerPc64El)
     }
 }
 
@@ -646,7 +690,7 @@ fn section_perms(s: &object::Section<'_, '_>, k: object::SectionKind) -> (bool, 
     }
 }
 
-fn arch_of(a: object::Architecture) -> (Arch, String) {
+fn arch_of(a: object::Architecture, big: bool) -> (Arch, String) {
     use object::Architecture as A;
     let arch = match a {
         A::I386 => Arch::X86,
@@ -656,6 +700,13 @@ fn arch_of(a: object::Architecture) -> (Arch, String) {
         A::Riscv32 => Arch::RiscV32,
         A::Riscv64 => Arch::RiscV64,
         A::M68k => Arch::M68k,
+        A::Mips if big => Arch::Mips,
+        A::Mips => Arch::MipsEl,
+        A::Mips64 | A::Mips64_N32 if big => Arch::Mips64,
+        A::Mips64 | A::Mips64_N32 => Arch::Mips64El,
+        A::PowerPc => Arch::PowerPc,
+        A::PowerPc64 if big => Arch::PowerPc64,
+        A::PowerPc64 => Arch::PowerPc64El,
         _ => Arch::Other,
     };
     (arch, format!("{a:?}").to_ascii_lowercase())
@@ -663,7 +714,7 @@ fn arch_of(a: object::Architecture) -> (Arch, String) {
 
 fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
     let file = object::File::parse(data).map_err(|e| FormatError::Malformed(e.to_string()))?;
-    let (arch, arch_name) = arch_of(file.architecture());
+    let (arch, arch_name) = arch_of(file.architecture(), file.endianness() == object::Endianness::Big);
     let format = match file.format() {
         object::BinaryFormat::Elf => Format::Elf,
         object::BinaryFormat::Pe => Format::Pe,
@@ -969,11 +1020,20 @@ mod arch_tests {
     /// RISC-V and 68k programs say what they are, instead of `other`: the xv6 kernel read as
     /// `other`, so every tool could only say "the built-in decoder doesn't read it".
     #[test]
-    fn riscv_and_68k_programs_are_named() {
+    fn riscv_68k_mips_and_powerpc_programs_are_named() {
         use object::{Architecture as A, BinaryFormat, Endianness};
-        for (arch, end, want, ptr) in
-            [(A::Riscv64, Endianness::Little, Arch::RiscV64, 8), (A::Riscv32, Endianness::Little, Arch::RiscV32, 4), (A::M68k, Endianness::Big, Arch::M68k, 4)]
-        {
+        for (arch, end, want, ptr) in [
+            (A::Riscv64, Endianness::Little, Arch::RiscV64, 8),
+            (A::Riscv32, Endianness::Little, Arch::RiscV32, 4),
+            (A::M68k, Endianness::Big, Arch::M68k, 4),
+            (A::Mips, Endianness::Big, Arch::Mips, 4),
+            (A::Mips, Endianness::Little, Arch::MipsEl, 4),
+            (A::Mips64, Endianness::Big, Arch::Mips64, 8),
+            (A::Mips64, Endianness::Little, Arch::Mips64El, 8),
+            (A::PowerPc, Endianness::Big, Arch::PowerPc, 4),
+            (A::PowerPc64, Endianness::Big, Arch::PowerPc64, 8),
+            (A::PowerPc64, Endianness::Little, Arch::PowerPc64El, 8),
+        ] {
             let mut obj = object::write::Object::new(BinaryFormat::Elf, arch, end);
             let text = obj.section_id(object::write::StandardSection::Text);
             obj.append_section_data(text, &[0u8; 8], 4);
@@ -982,7 +1042,7 @@ mod arch_tests {
             assert_eq!(bin.arch, want, "{arch:?}");
             assert_eq!(want.pointer_size(), ptr);
             assert_eq!(Arch::from_name(want.name()), Some(want), "the name reads back");
-            assert_eq!(want.big_endian(), want == Arch::M68k);
+            assert_eq!(want.big_endian(), end == Endianness::Big);
             assert_eq!(serde_json::to_value(want).unwrap(), want.name(), "serialized by its name");
         }
     }

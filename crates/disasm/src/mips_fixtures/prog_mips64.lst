@@ -1,0 +1,187 @@
+
+prog_mips64.elf:	file format elf64-mips
+
+Disassembly of section .text:
+
+0000000000011280 <put_str>:
+   11280:      	lbu	$2, 0x0($4)
+   11284:      	beqz	$2, 0x112a8 <put_str+0x28>
+   11288:      	nop
+   1128c:      	daddiu	$3, $4, 0x1
+   11290:      	seb	$1, $2
+   11294:      	sw	$1, -0x7fa0($gp)
+   11298:      	daddiu	$1, $3, 0x1
+   1129c:      	lbu	$2, 0x0($3)
+   112a0:      	bnez	$2, 0x11290 <put_str+0x10>
+   112a4:      	move	$3, $1
+   112a8:      	jr	$ra
+   112ac:      	nop
+
+00000000000112b0 <sum_to>:
+   112b0:      	blez	$4, 0x112ec <sum_to+0x3c>
+   112b4:      	nop
+   112b8:      	addiu	$1, $4, -0x2 <counter+0xfffffffffffeda7a>
+   112bc:      	dext	$1, $1, 0x0, 0x20
+   112c0:      	addiu	$2, $4, -0x1 <counter+0xfffffffffffeda7b>
+   112c4:      	dext	$3, $2, 0x0, 0x20
+   112c8:      	dmult	$3, $1
+   112cc:      	mflo	$1
+   112d0:      	dsrl	$1, $1, 0x1
+   112d4:      	lw	$3, -0x7f9c($gp)
+   112d8:      	sll	$1, $1, 0x0
+   112dc:      	addu	$1, $2, $1
+   112e0:      	mul	$2, $3, $1
+   112e4:      	jr	$ra
+   112e8:      	sll	$2, $2, 0x0
+   112ec:      	addiu	$2, $zero, 0x0
+   112f0:      	jr	$ra
+   112f4:      	sll	$2, $2, 0x0
+
+00000000000112f8 <step>:
+   112f8:      	daddiu	$sp, $sp, -0x10 <counter+0xfffffffffffeda6c>
+   112fc:      	sd	$ra, 0x8($sp)
+   11300:      	sltiu	$1, $4, 0x8
+   11304:      	beqz	$1, 0x113e8 <step+0xf0>
+   11308:      	nop
+   1130c:      	dext	$1, $4, 0x0, 0x20
+   11310:      	dsll	$1, $1, 0x3
+   11314:      	lui	$2, 0x0
+   11318:      	daddiu	$2, $2, 0x0
+   1131c:      	dsll	$2, $2, 0x10
+   11320:      	daddiu	$2, $2, 0x1
+   11324:      	dsll	$2, $2, 0x10
+   11328:      	daddu	$1, $1, $2
+   1132c:      	ld	$1, 0x208($1)
+   11330:      	jr	$1
+   11334:      	nop
+   11338:      	jal	0x11280 <put_str>
+   1133c:      	daddiu	$4, $gp, -0x7fd0 <counter+0xfffffffffffe5aac>
+   11340:      	j	0x113ec <step+0xf4>
+   11344:      	nop
+   11348:      	jal	0x112b0 <sum_to>
+   1134c:      	lw	$4, -0x7f9c($gp)
+   11350:      	j	0x113ec <step+0xf4>
+   11354:      	sw	$2, -0x7f9c($gp)
+   11358:      	lw	$1, -0x7f9c($gp)
+   1135c:      	sll	$2, $1, 0x1
+   11360:      	addu	$1, $2, $1
+   11364:      	j	0x113ec <step+0xf4>
+   11368:      	sw	$1, -0x7f9c($gp)
+   1136c:      	lw	$1, -0x7f9c($gp)
+   11370:      	j	0x113ec <step+0xf4>
+   11374:      	sw	$1, -0x7fa0($gp)
+   11378:      	lw	$1, -0x7f9c($gp)
+   1137c:      	andi	$1, $1, 0x3
+   11380:      	sll	$1, $1, 0x0
+   11384:      	dsll	$1, $1, 0x3
+   11388:      	lui	$2, 0x0
+   1138c:      	daddiu	$2, $2, 0x0
+   11390:      	dsll	$2, $2, 0x10
+   11394:      	daddiu	$2, $2, 0x1
+   11398:      	dsll	$2, $2, 0x10
+   1139c:      	daddiu	$2, $2, 0x248
+   113a0:      	daddu	$1, $2, $1
+   113a4:      	ld	$4, 0x0($1)
+   113a8:      	jal	0x11280 <put_str>
+   113ac:      	nop
+   113b0:      	j	0x113ec <step+0xf4>
+   113b4:      	nop
+   113b8:      	lw	$1, -0x7f9c($gp)
+   113bc:      	addiu	$1, $1, 0x5
+   113c0:      	j	0x113ec <step+0xf4>
+   113c4:      	sw	$1, -0x7f9c($gp)
+   113c8:      	lw	$1, -0x7f9c($gp)
+   113cc:      	xori	$1, $1, 0x55
+   113d0:      	j	0x113ec <step+0xf4>
+   113d4:      	sw	$1, -0x7f9c($gp)
+   113d8:      	lw	$1, -0x7f9c($gp)
+   113dc:      	addiu	$1, $1, -0x9 <counter+0xfffffffffffeda73>
+   113e0:      	j	0x113ec <step+0xf4>
+   113e4:      	sw	$1, -0x7f9c($gp)
+   113e8:      	sw	$zero, -0x7f9c($gp)
+   113ec:      	ld	$ra, 0x8($sp)
+   113f0:      	jr	$ra
+   113f4:      	daddiu	$sp, $sp, 0x10
+
+00000000000113f8 <scale>:
+   113f8:      	mtc1	$5, $f0
+   113fc:      	cvt.d.w	$f0, $f0
+   11400:      	ldc1	$f1, -0x7fe0($gp)
+   11404:      	jr	$ra
+   11408:      	madd.d	$f0, $f1, $f12, $f0
+   1140c:      	nop
+
+0000000000011410 <main>:
+   11410:      	daddiu	$sp, $sp, -0x20 <counter+0xfffffffffffeda5c>
+   11414:      	sd	$ra, 0x18($sp)
+   11418:      	sd	$17, 0x10($sp)
+   1141c:      	sd	$16, 0x8($sp)
+   11420:      	move	$16, $4
+   11424:      	jal	0x11280 <put_str>
+   11428:      	daddiu	$4, $gp, -0x7fcb <counter+0xfffffffffffe5ab1>
+   1142c:      	sw	$16, -0x7f9c($gp)
+   11430:      	jal	0x112f8 <step>
+   11434:      	daddiu	$4, $zero, 0x0
+   11438:      	jal	0x112f8 <step>
+   1143c:      	daddiu	$4, $zero, 0x1
+   11440:      	jal	0x112f8 <step>
+   11444:      	daddiu	$4, $zero, 0x2
+   11448:      	jal	0x112f8 <step>
+   1144c:      	daddiu	$4, $zero, 0x3
+   11450:      	jal	0x112f8 <step>
+   11454:      	daddiu	$4, $zero, 0x4
+   11458:      	jal	0x112f8 <step>
+   1145c:      	daddiu	$4, $zero, 0x5
+   11460:      	jal	0x112f8 <step>
+   11464:      	daddiu	$4, $zero, 0x6
+   11468:      	jal	0x112f8 <step>
+   1146c:      	daddiu	$4, $zero, 0x7
+   11470:      	jal	0x112f8 <step>
+   11474:      	daddiu	$4, $zero, 0x8
+   11478:      	lui	$1, 0x9249
+   1147c:      	ori	$1, $1, 0x2493
+   11480:      	mult	$16, $1
+   11484:      	mfhi	$1
+   11488:      	addu	$1, $1, $16
+   1148c:      	srl	$2, $1, 0x1f
+   11490:      	sra	$1, $1, 0x2
+   11494:      	addu	$1, $1, $2
+   11498:      	lui	$2, 0x0
+   1149c:      	daddiu	$2, $2, 0x0
+   114a0:      	dsll	$2, $2, 0x10
+   114a4:      	daddiu	$2, $2, 0x1
+   114a8:      	sll	$3, $1, 0x3
+   114ac:      	subu	$1, $1, $3
+   114b0:      	addu	$1, $16, $1
+   114b4:      	dsll	$2, $2, 0x10
+   114b8:      	dsll	$1, $1, 0x3
+   114bc:      	daddiu	$2, $2, 0x248
+   114c0:      	daddu	$1, $2, $1
+   114c4:      	ld	$4, 0x0($1)
+   114c8:      	jal	0x11280 <put_str>
+   114cc:      	nop
+   114d0:      	lw	$17, -0x7f9c($gp)
+   114d4:      	jal	0x112b0 <sum_to>
+   114d8:      	move	$4, $16
+   114dc:      	ldc1	$f12, -0x7fd8($gp)
+   114e0:      	addu	$17, $2, $17
+   114e4:      	jal	0x113f8 <scale>
+   114e8:      	move	$5, $16
+   114ec:      	trunc.w.d	$f0, $f0
+   114f0:      	mfc1	$1, $f0
+   114f4:      	addu	$2, $17, $1
+   114f8:      	ld	$16, 0x8($sp)
+   114fc:      	ld	$17, 0x10($sp)
+   11500:      	ld	$ra, 0x18($sp)
+   11504:      	jr	$ra
+   11508:      	daddiu	$sp, $sp, 0x20
+   1150c:      	nop
+
+0000000000011510 <_start>:
+   11510:      	daddiu	$sp, $sp, -0x10 <counter+0xfffffffffffeda6c>
+   11514:      	sd	$ra, 0x8($sp)
+   11518:      	jal	0x11410 <main>
+   1151c:      	daddiu	$4, $zero, 0x1
+   11520:      	sw	$2, -0x7fa0($gp)
+   11524:      	j	0x11524 <_start+0x14>
+   11528:      	nop

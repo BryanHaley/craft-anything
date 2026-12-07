@@ -61,6 +61,13 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         Arch::RiscV32 => Some(Mode::Rv32),
         Arch::RiscV64 => Some(Mode::Rv64),
         Arch::M68k => Some(Mode::M68k),
+        Arch::Mips => Some(Mode::Mips32),
+        Arch::MipsEl => Some(Mode::Mips32El),
+        Arch::Mips64 => Some(Mode::Mips64),
+        Arch::Mips64El => Some(Mode::Mips64El),
+        Arch::PowerPc => Some(Mode::Ppc32),
+        Arch::PowerPc64 => Some(Mode::Ppc64),
+        Arch::PowerPc64El => Some(Mode::Ppc64El),
         Arch::Other => None,
     }
 }
