@@ -42,6 +42,9 @@ pub mod activity;
 mod brief;
 mod check;
 pub mod feed;
+pub mod gates;
+#[cfg(test)]
+mod gates_tests;
 mod kept_check;
 pub mod kinds;
 mod locate;

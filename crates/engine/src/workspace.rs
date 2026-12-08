@@ -319,6 +319,57 @@ pub struct CheckResult {
     /// and the note says why. `passed` stays true so it doesn't count as not working.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
+    /// Numbers the check measured, each with which way is better: High accuracy keeps each one's
+    /// best and holds a round worse than it (`craft_anything_ai::rebuild::gates`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<Score>,
+    /// Where the build first parts from the original, when the check can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<Divergence>,
+}
+
+/// A number a check measured ("15-list-view: pixels that differ").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Score {
+    pub name: String,
+    pub value: f64,
+    /// Lower is better (pixels that differ, a time); otherwise higher is (a likeness).
+    #[serde(default)]
+    pub lower_is_better: bool,
+    /// How far it moves between two runs of the same build, when the check measured that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<f64>,
+}
+
+impl Score {
+    pub fn higher(name: &str, value: f64) -> Score {
+        Score { name: name.to_string(), value, lower_is_better: false, noise: None }
+    }
+
+    pub fn lower(name: &str, value: f64) -> Score {
+        Score { name: name.to_string(), value, lower_is_better: true, noise: None }
+    }
+
+    /// Worse than `best` by more than `noise`.
+    pub fn worse_than(&self, best: f64, noise: f64) -> bool {
+        if self.lower_is_better { self.value > best + noise } else { self.value < best - noise }
+    }
+
+    /// Better than `best` by more than `noise`.
+    pub fn better_than(&self, best: f64, noise: f64) -> bool {
+        if self.lower_is_better { self.value < best - noise } else { self.value > best + noise }
+    }
+}
+
+/// Where a build first parts from the original: a line of output, a trap, a tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Divergence {
+    /// Where, in the check's own terms ("line 12", "trap $A11E", "tick 3,402").
+    pub at: String,
+    /// What the original has there.
+    pub expected: String,
+    /// What the build has there.
+    pub got: String,
 }
 
 /// One thing a build must do, checked on its own ("The start page doesn't scroll sideways at
@@ -372,6 +423,8 @@ impl CheckResult {
             unknowns: Vec::new(),
             claims: Vec::new(),
             inconclusive: false,
+            scores: Vec::new(),
+            divergence: None,
         }
     }
 
@@ -419,6 +472,10 @@ struct CheckRecord {
     claims: Vec<Claim>,
     #[serde(default)]
     inconclusive: bool,
+    #[serde(default)]
+    scores: Vec<Score>,
+    #[serde(default)]
+    divergence: Option<Divergence>,
 }
 
 impl From<CheckRecord> for CheckResult {
@@ -438,6 +495,8 @@ impl From<CheckRecord> for CheckResult {
             unknowns: r.unknowns,
             claims: r.claims,
             inconclusive: r.inconclusive,
+            scores: r.scores,
+            divergence: r.divergence,
         }
     }
 }
@@ -1347,6 +1406,9 @@ pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
 
 /// The names Craft Anything keeps in a project folder beside app/. A folder the person picks
 /// mustn't already have any of them.
+/// High accuracy's record of each check's best scores, noise and proofs (`rebuild::gates`).
+pub const GATES_FILE: &str = "gates.json";
+
 pub const OWN_NAMES: &[&str] = &[
     MANIFEST,
     GHIDRA_STOPPED,
@@ -1354,6 +1416,7 @@ pub const OWN_NAMES: &[&str] = &[
     crate::feed::FEED_FILE,
     crate::questions::QUESTIONS_FILE,
     USAGE_FILE,
+    GATES_FILE,
     CODE_STANDARDS,
     ACTIVITY_LOG,
     ACTIVITY_LOG_OLD,

@@ -174,6 +174,9 @@ pub struct CheckCx<'a> {
     pub round: u32,
     /// When this round must stop, when it has a time limit (the builder's own checks do).
     until: Option<Instant>,
+    /// This run is High accuracy's sabotage ([`crate::rebuild::gates::Sabotage`]): the check
+    /// should fail.
+    pub sabotage: bool,
 }
 
 /// Refuses once a round's time limit has passed. A check still running then gets this error from
@@ -266,6 +269,14 @@ impl CheckCx<'_> {
     /// stopped by a pause or its limit left behind; their names.
     pub fn stop_machines_since(&self, command: &str, began: std::time::SystemTime) -> Vec<String> {
         craft_anything_engine::tools::build_tools::stop_machines_started_since(&self.worker.engine.session().settings, self.ws, command, began)
+    }
+
+    /// Where the person's own check may keep what it measured for held-out cases: outside the
+    /// project, where the builder can't read it. `None` unless held-out cases are on.
+    pub fn holdout_dir(&self) -> Option<PathBuf> {
+        let s = self.worker.engine.session();
+        (s.accurate() && s.settings.build.holdout)
+            .then(|| crate::rebuild::gates::holdout_file(&s.settings.engine_store_dir(), &self.ws.root).with_extension("files"))
     }
 
     /// A line in the feed about what the check is doing now.
@@ -389,7 +400,8 @@ impl Worker {
         // The check reads a stand-in backend from the start of its recording, whatever the builder
         // wrote to it before, and says how many writes it refused, since those changed nothing.
         let refused_before = standin_tools::start_of_check(&self.engine.session());
-        let mut cx = CheckCx { worker: self, ws, round, until };
+        let mut cx = CheckCx { worker: self, ws, round, until, sabotage: false };
+        let mut gates = cx.accurate().then(|| Gates::open(self, ws, until));
         let from_plugins = craft_anything_engine::wasm_plugins::checks(&self.engine.session());
         let plugin_checks = from_plugins
             .into_iter()
@@ -417,12 +429,18 @@ impl Worker {
             // the CLI and the progress panel show.
             let (step, doing) = if round == self_check::SELF_CHECK_ROUND { (Step::Build, "Checking its work") } else { (Step::Check, "Checking the build") };
             self.emit(RunEvent::Step { step, text: format!("{doing} ({} of {}): {}…", i + 1, checks.len(), c.id()) });
-            let r = c.run(&mut cx)?;
+            let mut r = c.run(&mut cx)?;
+            if let Some(g) = gates.as_mut() {
+                g.judge(self, ws, c.as_ref(), &mut r)?;
+            }
             let failed = !r.passed;
             out.push(r);
             if failed {
                 break;
             }
+        }
+        if let Some(g) = gates {
+            g.save();
         }
         let refused = standin_tools::writes_refused(&self.engine.session()).saturating_sub(refused_before);
         if let (true, Some(last)) = (refused > 0, out.last_mut()) {
@@ -431,6 +449,178 @@ impl Worker {
             last.note = if last.note.is_empty() { said } else { format!("{} {said}", last.note) };
         }
         Ok(out)
+    }
+}
+
+/// High accuracy's gates for one round ([`crate::rebuild::gates`]): opened before its first
+/// check (stopping the build's running machines), consulted after each, saved at the end.
+struct Gates {
+    record: gates::GateRecord,
+    held: gates::GateRecord,
+    record_path: PathBuf,
+    held_path: PathBuf,
+    holdout: bool,
+    /// The person's own check's command, which names its version.
+    command: Option<String>,
+    /// A round of the builder's own checks (`rebuild_check`): compared and ratcheted, but the
+    /// extra runs (sabotage, twin) wait for a real round, which has no time limit.
+    own_round: bool,
+    /// When the round must end.
+    until: Option<Instant>,
+}
+
+use crate::rebuild::gates;
+
+impl Gates {
+    fn open(worker: &Worker, ws: &Workspace, until: Option<Instant>) -> Gates {
+        let (store, holdout) = {
+            let s = worker.engine.session();
+            (s.settings.engine_store_dir(), s.settings.build.holdout)
+        };
+        let stopped = worker.quiet_machines(ws);
+        if !stopped.is_empty() {
+            worker.emit(RunEvent::Agent(crate::AgentEvent::Status {
+                text: format!("High accuracy checks on a quiet machine: stopped the build's emulated machines still running ({}).", stopped.join(", ")),
+            }));
+        }
+        let record_path = ws.root.join(gates::GATES_FILE);
+        let held_path = gates::holdout_file(&store, &ws.root);
+        Gates {
+            record: gates::GateRecord::load(&record_path),
+            held: if holdout { gates::GateRecord::load(&held_path) } else { gates::GateRecord::default() },
+            record_path,
+            held_path,
+            holdout,
+            command: ws.manifest.check.as_ref().map(|c| c.command.clone()),
+            own_round: false,
+            until,
+        }
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.record.save(&self.record_path) {
+            log::warn!("couldn't keep High accuracy's gate record: {e}");
+        }
+        if self.holdout
+            && let Err(e) = self.held.save(&self.held_path)
+        {
+            log::warn!("couldn't keep the held-out cases' record: {e}");
+        }
+    }
+
+    /// Hold `r` to the gates: where it first diverges leads its note; a pass counts once the
+    /// check has been seen to fail; a first pass with scores runs twice for their noise; each
+    /// score is held to its best; held-out scores are hidden.
+    fn judge(&mut self, worker: &Worker, ws: &Workspace, c: &dyn Check, r: &mut CheckResult) -> Result<(), ToolError> {
+        let until = self.until;
+        self.own_round = r.round == self_check::SELF_CHECK_ROUND;
+        gates::lead_with_divergence(r);
+        let command = if r.check == project_check::ProjectCommandCheck::ID { self.command.clone() } else { None };
+        let fp = gates::fingerprint(r, command.as_deref());
+        if r.passed && !r.inconclusive {
+            self.prove(worker, ws, c, r, &fp, command.as_deref())?;
+            if !self.own_round && !gates::scores_of(r).is_empty() && !self.record.twinned.contains(&fp) {
+                worker.emit(RunEvent::Agent(crate::AgentEvent::Status {
+                    text: format!("High accuracy: running {} again on the same build, once, to measure how much its scores move by themselves…", r.check),
+                }));
+                let mut cx = CheckCx { worker, ws, round: r.round, until, sabotage: false };
+                let again = c.run(&mut cx)?;
+                for (key, moved) in gates::noise_between(r, &again) {
+                    let name = key.split_once('/').map_or(key.as_str(), |(_, n)| n).to_string();
+                    let rec = if self.holdout && gates::held_out(&r.check, &name) { &mut self.held } else { &mut self.record };
+                    let n = rec.noise.entry(key).or_insert(0.0);
+                    *n = n.max(moved);
+                }
+                self.record.twinned.insert(fp.clone());
+            }
+        }
+        let (shown, hidden) = gates::ratchet(r, &mut self.record, &mut self.held, self.holdout);
+        gates::mark_regressions(r, &shown, hidden);
+        if self.holdout {
+            gates::hide_held_out(r);
+        }
+        Ok(())
+    }
+
+    /// Whether the check has been seen to fail: before, in this project, or now on a sabotaged
+    /// build. A pass that hasn't carries a failed claim saying so.
+    fn prove(&mut self, worker: &Worker, ws: &Workspace, c: &dyn Check, r: &mut CheckResult, fp: &str, command: Option<&str>) -> Result<(), ToolError> {
+        if let Some(how) = self.record.proven.get(fp) {
+            if let Some(why) = how.strip_prefix(gates::UNTRIED) {
+                r.note = format!("{}\n(High accuracy couldn't show this check can fail: {why})", r.note);
+            }
+            return Ok(());
+        }
+        if gates::failed_before(ws, r, command) {
+            self.record.proven.insert(fp.to_string(), "failed in an earlier round of this project".into());
+            return Ok(());
+        }
+        if self.own_round {
+            r.claims.push(gates::unproven("Not yet: the next check round tries it on a sabotaged build."));
+            return Ok(());
+        }
+        worker.emit(RunEvent::Agent(crate::AgentEvent::Status { text: format!("High accuracy: checking that {} can fail, on a sabotaged build…", r.check) }));
+        match worker.sabotaged(c, ws, r.round, self.until) {
+            Ok(s) if !s.passed && !s.inconclusive => {
+                self.record.proven.insert(fp.to_string(), "failed on a sabotaged build".into());
+            }
+            Ok(s) if s.inconclusive => {
+                let why = format!("the sabotaged build couldn't be checked ({})", s.note.lines().next().unwrap_or_default());
+                r.note = format!("{}\n(High accuracy couldn't show this check can fail: {why})", r.note);
+                self.record.proven.insert(fp.to_string(), format!("{}{why}", gates::UNTRIED));
+            }
+            Ok(_) => r.claims.push(gates::unproven(&if c.id() == project_check::ProjectCommandCheck::ID {
+                "It passed with CRAFT_SABOTAGE=1 too. A check High accuracy can count must fail when that is set (break what it checks: an empty ROM, a missing file)."
+                    .to_string()
+            } else {
+                format!("It passed on a sabotaged build too (an empty {}), so it can't tell a broken build from a working one.", ws.app_place())
+            })),
+            Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled => return Err(e),
+            Err(e) => r.claims.push(gates::unproven(&format!("The sabotaged run couldn't be made: {}", e.message))),
+        }
+        Ok(())
+    }
+}
+
+impl Worker {
+    /// Stop the emulated machines this build started that are still running, before High
+    /// accuracy's checks: the build's own, named in its activity log, made since the project was.
+    fn quiet_machines(&self, ws: &Workspace) -> Vec<String> {
+        let (program, own_home, roms) = {
+            let s = self.engine.session();
+            (s.settings.engine_path(craft_anything_engines::qvm::ID), s.settings.qvm_home(), s.settings.engines.mame_roms.clone())
+        };
+        let Some(program) = program else { return Vec::new() };
+        let Ok(log) = std::fs::read_to_string(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return Vec::new() };
+        let mut homes = craft_anything_engines::qvm::homes_named(&log);
+        if !homes.contains(&own_home) {
+            homes.push(own_home);
+        }
+        let since = std::time::UNIX_EPOCH + Duration::from_millis(ws.manifest.created_ms);
+        let named = |name: &str| super::vm_named_in(&log, name);
+        let never: craft_anything_engines::qvm::Cancel = Arc::new(|| false);
+        let mut stopped = Vec::new();
+        for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
+            let q = craft_anything_engines::qvm::Qvm { program: program.clone(), home, rompath: roms.clone() };
+            stopped.extend(craft_anything_engines::qvm::stop_idle_running(&q, &named, since, Duration::ZERO, &never));
+        }
+        stopped
+    }
+
+    /// Run `c` so that it should fail: the person's own check told `CRAFT_SABOTAGE=1`, any other
+    /// on an empty copy of the project's app ([`gates::Sabotage`]).
+    fn sabotaged(&self, c: &dyn Check, ws: &Workspace, round: u32, until: Option<Instant>) -> Result<CheckResult, ToolError> {
+        if c.id() == project_check::ProjectCommandCheck::ID {
+            let mut cx = CheckCx { worker: self, ws, round, until, sabotage: true };
+            return c.run(&mut cx);
+        }
+        let store = self.engine.session().settings.engine_store_dir();
+        let dir = store.join("sabotage").join(format!("{}-{round}", std::process::id()));
+        let copy = gates::empty_project(ws, &dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let mut cx = CheckCx { worker: self, ws: &copy, round, until, sabotage: true };
+        let result = c.run(&mut cx);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 }
 

@@ -1522,6 +1522,11 @@ fn run_details(app: &mut CraftApp, ui: &mut Ui, status_row: bool) {
     }
 }
 
+/// How many of a conversation's latest items are drawn at first, and how many more each "Show
+/// earlier" adds. The System 6 build's feed had 9,879 items, and drawing them all (as a screen
+/// reader's frames do) took 170 ms a frame, so scrolling ran at six frames a second.
+pub const FEED_WINDOW: usize = 300;
+
 /// How tall each item of a conversation was last drawn, while what decides that (the project, the
 /// column's width, the scale, the font, the mode and the language) stays the same.
 #[derive(Default)]
@@ -1582,7 +1587,12 @@ fn draw_items(
     let t = Tokens::get(ui.ctx());
     let advanced = !app.beginner();
     // Questions about the build, among the items they were asked after.
-    let mut next_asked = 0;
+    // Only the latest items, with a button for earlier ones: what's drawn each frame stays
+    // bounded however long the conversation grows. Questions asked among the items not drawn
+    // wait with them.
+    let shown = app.feed_shown.get(&ws.root).copied().unwrap_or(FEED_WINDOW);
+    let first = items.len().saturating_sub(shown);
+    let mut next_asked = app.asked.get(&ws.root).map_or(0, |l| l.iter().take_while(|a| a.after < first).count());
     let mut questions_up_to = |app: &mut CraftApp, ui: &mut Ui, end: usize| {
         while let Some(a) = app.asked.get_mut(&ws.root).and_then(|l| l.get_mut(next_asked)).filter(|a| a.after <= end) {
             ui.push_id(("asked", next_asked), |ui| crate::just_ask::card(ui, a, !advanced));
@@ -1598,7 +1608,16 @@ fn draw_items(
     }
     heights.heights.resize(items.len(), None);
     let whole = needs_whole_feed(ui);
-    for (i, item) in items.iter().enumerate() {
+    if first > 0 {
+        let n = first.min(FEED_WINDOW).to_string();
+        let more = first.to_string();
+        let label = trf("Show {n} earlier messages ({more} in all)", &[("n", &n), ("more", &more)]);
+        if widgets::secondary(ui, Some("chevron-up"), &label).clicked() {
+            app.feed_shown.insert(ws.root.clone(), shown.saturating_add(FEED_WINDOW));
+        }
+        ui.add_space(chat::MESSAGE_GAP);
+    }
+    for (i, item) in items.iter().enumerate().skip(first) {
         questions_up_to(app, ui, i);
         // The last item may still be growing.
         let mark = size_mark(item).filter(|_| i + 1 < items.len());

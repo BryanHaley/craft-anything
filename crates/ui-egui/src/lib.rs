@@ -577,6 +577,9 @@ pub struct CraftApp {
     pub thumbs: std::collections::HashMap<PathBuf, project::Thumb>,
     /// How tall each item of the open conversation was last drawn.
     feed_heights: project::FeedHeights,
+    /// How many of each project's latest feed items are drawn ([`project::FEED_WINDOW`] until
+    /// the person asks for earlier ones).
+    pub feed_shown: std::collections::HashMap<PathBuf, usize>,
     /// Pictures of the attachments in the prompt boxes (`CraftApp::previews`).
     pub previews: std::collections::HashMap<PathBuf, project::Thumb>,
     /// The kinds of thing this app can make; a fork registers its own here.
@@ -732,6 +735,7 @@ impl CraftApp {
             open_url: None,
             thumbs: Default::default(),
             feed_heights: Default::default(),
+            feed_shown: Default::default(),
             previews: Default::default(),
             kinds: craft_anything_ai::rebuild::KindRegistry::built_in(),
             game_engines: None,

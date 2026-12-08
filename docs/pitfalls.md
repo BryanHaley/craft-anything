@@ -417,6 +417,14 @@ back the end of a file that grows at its end, with where its parts start. And a 
 summary ("gates: 238 tests, 1,388 replays") is a claim: carry what the harness itself saw (the
 check round, each command's exit code) beside it, so the two can be compared.
 
+**A check that can't fail looks like one that passes.** A check round only counts if each check
+could have said no, and a noisy score can drift lower one round at a time without any single round
+failing. In High accuracy, keep each score's best and fail a round that falls below it by more than
+the score's measured noise (twin runs on the same build). Count a pass only from a check seen to
+fail: before in the project, or on a sabotaged build. Start each round with none of the build's
+machines running, since a leftover machine held the System 6 ROM file and took the CPU the
+stillness window needed. Lead with where the build first parts from the original.
+
 **A tool a brief recommends that the build refuses.** The High accuracy brief told builders to take
 routine cases by calling the original's functions with Frida, but a build answers its API
 builder's consent itself and allowed only the Build and Runtime tools, so every Frida call would
@@ -879,6 +887,12 @@ anything. A test gated on `unix` must only need what every Unix build has; FreeB
 through pipes, as Windows does.
 
 ## Design
+
+**A conversation drawn whole every frame.** The System 6 project's feed reached 9,879 items, and
+the app laid every one out each frame whenever it drew the whole feed (accesskit on, focus in the
+feed, text selected): 170 ms a frame, so scrolling was choppy. Draw only the latest items, with a
+button for the earlier ones, and measure a real long project
+(`a_long_feed_scrolls_in_short_frames`): 9 ms after.
 
 **A readiness flag outlived the provider it described.** A Deep export cached success after a
 bridge failure removed its provider. The next function restarted the bridge after the startup

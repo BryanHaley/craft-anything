@@ -272,6 +272,17 @@
             "$ref": "#/$defs/Claim"
           }
         },
+        "divergence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Divergence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "good_enough": {
           "type": [
             "number",
@@ -305,6 +316,13 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "scores": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Score"
+          }
         },
         "similarity": {
           "type": [
@@ -345,6 +363,29 @@
       "required": [
         "title",
         "passed"
+      ]
+    },
+    "Divergence": {
+      "description": "Where a build first parts from the original: a line of output, a trap, a tick.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "Where, in the check's own terms (\"line 12\", \"trap $A11E\", \"tick 3,402\").",
+          "type": "string"
+        },
+        "expected": {
+          "description": "What the original has there.",
+          "type": "string"
+        },
+        "got": {
+          "description": "What the build has there.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "expected",
+        "got"
       ]
     },
     "Layout": {
@@ -445,6 +486,36 @@
       "required": [
         "architecture",
         "entry_point"
+      ]
+    },
+    "Score": {
+      "description": "A number a check measured (\"15-list-view: pixels that differ\").",
+      "type": "object",
+      "properties": {
+        "lower_is_better": {
+          "description": "Lower is better (pixels that differ, a time); otherwise higher is (a likeness).",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "noise": {
+          "description": "How far it moves between two runs of the same build, when the check measured that.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "name",
+        "value"
       ]
     },
     "Status": {

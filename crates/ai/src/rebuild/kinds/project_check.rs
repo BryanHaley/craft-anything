@@ -5,6 +5,7 @@
 //! tool that sets it, so it can't lower the bar it's held to.
 
 use super::*;
+use craft_anything_engine::workspace::{Divergence, Score};
 
 /// The most lines of the command's output the builder is shown (the end, where a test run sums up).
 const SHOWN_LINES: usize = 80;
@@ -38,7 +39,22 @@ impl Check for ProjectCommandCheck {
         use craft_anything_engine::tools::build_tools::{utf8_output, with_tool_homes};
         let homes = cx.tool_homes();
         let began = std::time::SystemTime::now();
-        let ran = with_tool_homes(utf8_output(craft_anything_platform::process::shell(&check.command)), &homes)
+        // What the check may report besides its exit status (scores, where it first parts from
+        // the original), read after it ends: High accuracy's gates use them.
+        let report = cx.ws.checks_dir().join(format!("round-{round}")).join(REPORT_FILE);
+        let _ = std::fs::remove_file(&report);
+        if let Some(dir) = report.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut process = with_tool_homes(utf8_output(craft_anything_platform::process::shell(&check.command)), &homes).env("CRAFT_CHECK_REPORT", &report);
+        if cx.sabotage {
+            process = process.env("CRAFT_SABOTAGE", "1");
+        }
+        if let Some(dir) = cx.holdout_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            process = process.env("CRAFT_HOLDOUT_DIR", dir);
+        }
+        let ran = process
             .cwd(&cx.ws.root)
             .timeout(timeout)
             // A test program may say nothing for a long while (an emulator booting): only the
@@ -69,7 +85,17 @@ impl Check for ProjectCommandCheck {
                     (false, Some(code)) => format!("failed (exit status {code})"),
                     (false, None) => "failed (it was stopped)".to_string(),
                 };
-                CheckResult::new(Self::ID, round, o.success, format!("The person's own check `{}` {how}. The end of what it printed:\n{tail}", check.command))
+                let (scores, divergence) = read_report(&report);
+                CheckResult {
+                    scores,
+                    divergence,
+                    ..CheckResult::new(
+                        Self::ID,
+                        round,
+                        o.success,
+                        format!("The person's own check `{}` {how}. The end of what it printed:\n{tail}", check.command),
+                    )
+                }
             }
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             // A command that couldn't run, or ran past its limit, is a failed check with its
@@ -87,6 +113,36 @@ impl Check for ProjectCommandCheck {
             ),
         })
     }
+}
+
+/// The file a person's check may write what it measured to, in its round's checks folder; its
+/// path is in the check's `CRAFT_CHECK_REPORT`. JSON: `{"scores": [{"name", "value",
+/// "better": "lower" | "higher", "noise"}], "first_divergence": {"at", "expected", "got"}}`, every
+/// part optional.
+pub const REPORT_FILE: &str = "check-report.json";
+
+/// The scores and first divergence in a check's report; none when it wrote none or it can't be read.
+pub fn read_report(path: &std::path::Path) -> (Vec<Score>, Option<Divergence>) {
+    let Some(v) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return (Vec::new(), None) };
+    let scores = v
+        .get("scores")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let name = s.get("name")?.as_str()?.trim();
+            let value = s.get("value")?.as_f64()?;
+            (!name.is_empty() && value.is_finite()).then(|| Score {
+                name: name.to_string(),
+                value,
+                lower_is_better: s.get("better").and_then(Value::as_str) == Some("lower"),
+                noise: s.get("noise").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0),
+            })
+        })
+        .collect();
+    let text = |d: &Value, k: &str| d.get(k).map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string));
+    let divergence = v.get("first_divergence").and_then(|d| Some(Divergence { at: text(d, "at")?, expected: text(d, "expected")?, got: text(d, "got")? }));
+    (scores, divergence)
 }
 
 /// The last `n` lines of `out` that have something on them.

@@ -495,7 +495,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let worker = crate::rebuild::tests::check_worker(&ws, false);
-        let cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None };
+        let cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None, sabotage: false };
         let file = ws.checks_dir().join("round-1/screenshot.bin");
         match run_with(&cx, "--screenshot", &file).unwrap() {
             OwnRun::Saved { bytes, .. } => assert_eq!(bytes, b"saved"),
