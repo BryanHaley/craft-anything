@@ -838,7 +838,10 @@ including the version 2.00 PDBs that MSVC 2 to 6 wrote (read by `formats::pdb_sm
 the `NB10` record's signature and age). Unlinked objects (`.o`) compare calls and data references
 by the symbol they're relocated to, without a compiler's `$N`/`.N` numbering. `original_raw` and
 `rebuild_raw` load a file with no headers (a cartridge) as raw code at a base address. A name an
-MSVC this-adjusting thunk shares with its method finds the method.
+MSVC this-adjusting thunk shares with its method finds the method. In a linked program an
+immediate, or a displacement read through a register (a jump table), is masked as an address only
+where the program maps something (a displacement from 64 KiB up): a changed hash multiplier is a
+difference, a table that moved is not.
 
 Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with the release CLI:
 
@@ -847,13 +850,14 @@ Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with th
 | Each of 20 tier 1 builds (clang, GCC, MinGW, MSVC; 11 processors) against itself | 100% each |
 | SM64's ELF against itself (IDO 5.3, MIPS) | 100%, 5,668 of 5,668 functions |
 | clang x86-64 liblua `-O2` against `-Os` / `-O0` | 41.8% / 7.9% (inlining, tail stubs) |
-| MSVC 2019 against 2022, lua `/O2`, x64 / x86 | 91.3% / 90.2% |
+| MSVC 2019 against 2022, lua `/O2`, x64 / x86 | 91.3% / 90.5% |
 | MSVC 2019 lua `/O2` against `/O1`; sqlite `/O2` against `/Od` | 74.5%; 23.3% |
 | Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,866 of 12,905 functions agree on exact or not; 30 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
 | Lego Island (MSVC 4.20) retail `LEGO1.DLL` against the byte-identical build | 100%, 942 functions |
-| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 94.9%, 2,383 exact; the rest are register-allocation differences (the PDB build skips ReproBit's compiler patch); 80 pairs name functions the build inlined |
+| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,456 exact; the rest are register-allocation differences (the PDB build skips ReproBit's compiler patch); 80 pairs name functions the build inlined |
 | `ISLE.EXE` retail against the PDB build, 16 annotated pairs | 99.6%, 14 exact |
 | pokeemerald's ELF against its ROM (raw Thumb at `0x8000000`), 15,856 functions paired by address | 100% |
+| The tiny program built with MSVC 2022 `/O2` and its helpers kept out of line, against itself / with `checksum`'s multiplier changed / with `score_word` calling a copy of `clamp` while `main` still calls `clamp` | 100% / 99.9%, `checksum` 94.4% with its first difference at the `imul` / 99.9%, `score_word` 96.7% with its first difference at the call (`call fn#2` against `call far`). Before the fix the changed multiplier scored 100%: it was masked as an address |
 | A 4-function C program (MSVC 2022 `/O2`) rebuilt through the test app (Claude Code, Opus 5.5 medium, High accuracy) | 100%, 402 of 402 functions; the rebuild is independently written C with different bytes |
 
 Without pairs, an unnamed original against a rebuild with a PDB scores lower than it should
@@ -880,8 +884,9 @@ Checked live with the release build in the test app: `capabilities` reports `mat
 setting was still on and read back as set. In the desktop app itself (a copy of the release
 build run from the test app's folder), clicking the switch in Settings, Engines turned it and High
 accuracy on; the app wrote both to `config.toml` on closing and showed the switch on after starting
-again. Not checked live: switching it by keyboard in the desktop app (a UI test switches it with
-Space).
+again. By keyboard: Shift+Tab from the goal field put the focus ring on the switch and Space turned
+it on, with High accuracy, saved on closing. The accessible name was not read from a screen reader
+live; a UI test checks it.
 
 ### Instruction matching: which compiler built it
 

@@ -244,8 +244,18 @@ fn unnumbered(name: &str) -> &str {
 /// relocation inside it refers to ([`reloc_token`]), in an unlinked object: its address field is a
 /// placeholder, which that takes the place of. In an unlinked object (`linked` false) only a
 /// relocation makes an operand an address: what the decoder worked out from the placeholders
-/// (an address built from `lis` and `addi` of zeros) is a number like any other.
-fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>, relocated: Option<String>, linked: bool) -> String {
+/// (an address built from `lis` and `addi` of zeros) is a number like any other. In a linked
+/// program an immediate is an address only where `mapped` says the program has something there:
+/// a large constant (a hash's multiplier) that changed is a difference, not an address that moved.
+fn token(
+    insn: &Insn,
+    f: &Function,
+    index_of: &HashMap<u64, usize>,
+    callees: &HashMap<u64, usize>,
+    relocated: Option<String>,
+    linked: bool,
+    mapped: &dyn Fn(u64) -> bool,
+) -> String {
     let target = flow_target(&insn.flow);
     let place = |a: u64| place_of(a, f, index_of, callees);
     // An address operand: what the relocation names, else its place.
@@ -267,7 +277,7 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &Ha
             // A register shifted or extended before use: the shift and its amount are part of
             // the instruction.
             Op::Shifted { reg, shift, amount } => format!("{} {shift:?} #{amount}", reg.to_ascii_lowercase()).to_ascii_lowercase(),
-            Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| (linked && insn.refs.contains(&a)) || target == Some(a)) => {
+            Op::Imm(v) if u64::try_from(*v).is_ok_and(|a| (linked && insn.refs.contains(&a) && mapped(a)) || target == Some(a)) => {
                 replaced = true;
                 u64::try_from(*v).map(addr).unwrap_or_else(|_| "addr".into())
             }
@@ -288,7 +298,14 @@ fn token(insn: &Insn, f: &Function, index_of: &HashMap<u64, usize>, callees: &Ha
                     let base = m.base.as_deref().unwrap_or("");
                     let index = m.index.as_deref().map(|i| format!("+{i}*{}", m.scale)).unwrap_or_default();
                     let step = if m.step != 0 { format!("{:+}", m.step) } else { String::new() };
-                    format!("{seg}[{base}{index}{:+#x}]/{}{step}", m.disp, m.size)
+                    // A table in the program indexed by a register (`[eax*4+0x403edc]`): its
+                    // address moves with the layout, like an absolute one. A small one is an offset
+                    // into a frame or a structure even where the program maps low addresses.
+                    let disp = match u64::try_from(m.disp) {
+                        Ok(a) if linked && a >= 0x1_0000 && mapped(a) => "+addr".to_string(),
+                        _ => format!("{:+#x}", m.disp),
+                    };
+                    format!("{seg}[{base}{index}{disp}]/{}{step}", m.size)
                 }
             }
         })
@@ -325,7 +342,7 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
         .iter()
         .map(|i| {
             let relocated = img.bin.relocation_in(i.addr, u64::from(i.len)).map(|r| reloc_token(r, f, &index_of, callees, &pairs.names));
-            token(i, f, &index_of, callees, relocated, linked)
+            token(i, f, &index_of, callees, relocated, linked, &|a| img.is_mapped(a))
         })
         .collect()
 }
@@ -742,6 +759,68 @@ mod tests {
         let d = f.first_difference.as_ref().expect("difference");
         assert_eq!(d.index, 3);
         assert_ne!(d.original.get(1), d.rebuild.get(1));
+    }
+
+    // imul eax,eax,imm32; ret
+    fn imul_by(k: u32) -> Vec<u8> {
+        let mut v = vec![0x69, 0xc0];
+        v.extend_from_slice(&k.to_le_bytes());
+        v.push(0xc3);
+        v
+    }
+
+    #[test]
+    fn a_large_constant_that_changed_is_a_difference_and_an_address_that_moved_is_not() {
+        // A hash's multiplier is no address in the program, so a changed one isn't masked.
+        let (oi, op) = analyze(&[("f", imul_by(0x0100_0193))]);
+        let (ri, rp) = analyze(&[("f", imul_by(0x0100_0195))]);
+        let score = score_programs((&oi, &op), (&ri, &rp), &[], &NoControl).expect("score");
+        let f = score.functions.iter().find(|f| f.original.name == "f").expect("f");
+        assert!(f.matched < f.out_of, "{f:?}");
+        assert_eq!(f.first_difference.as_ref().map(|d| d.index), Some(0));
+        // `mov eax,<g's address>` where g moved between the builds still matches.
+        let mov_addr = |a: u32| {
+            let mut v = vec![0xb8];
+            v.extend_from_slice(&a.to_le_bytes());
+            v.push(0xc3);
+            v
+        };
+        let layout = |pad: usize, a: u32| vec![("p", vec![0xc3; pad + 1]), ("f", mov_addr(a)), ("g", add_one_two())];
+        let at = |pad: usize| {
+            let (_, p) = analyze(&layout(pad, 0));
+            let g = p.functions.values().find(|f| f.name == "g").map(|f| f.entry).expect("g");
+            u32::try_from(g).expect("32-bit address")
+        };
+        let (oi, op) = analyze(&layout(0, at(0)));
+        let (ri, rp) = analyze(&layout(16, at(16)));
+        assert_ne!(at(0), at(16));
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "f".into(), rebuild: "f".into() }], &NoControl).expect("score");
+        let f = &score.functions[0];
+        assert_eq!(f.matched, f.out_of, "{f:?}");
+        // A table read through a register, `movzx eax,byte [rax+<g's address>]`, likewise.
+        let table = |a: u32| {
+            let mut v = vec![0x0f, 0xb6, 0x80];
+            v.extend_from_slice(&a.to_le_bytes());
+            v.push(0xc3);
+            v
+        };
+        // Small displacements are frame and structure offsets, so the table sits above 64 KiB.
+        let layout = |pad: usize, a: u32| {
+            let mut p = vec![0xc3];
+            p.resize(0x1_0000 + pad, 0xcc);
+            vec![("p", p), ("f", table(a)), ("g", add_one_two())]
+        };
+        let at = |pad: usize| {
+            let (_, p) = analyze(&layout(pad, 0));
+            let g = p.functions.values().find(|f| f.name == "g").map(|f| f.entry).expect("g");
+            u32::try_from(g).expect("32-bit address")
+        };
+        assert!(at(0) >= 0x1_0000);
+        let (oi, op) = analyze(&layout(0, at(0)));
+        let (ri, rp) = analyze(&layout(16, at(16)));
+        let score = score_programs((&oi, &op), (&ri, &rp), &[Wanted { original: "f".into(), rebuild: "f".into() }], &NoControl).expect("score");
+        let f = &score.functions[0];
+        assert_eq!(f.matched, f.out_of, "{f:?}");
     }
 
     #[test]
