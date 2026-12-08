@@ -39,6 +39,9 @@ const MAX_SECONDS: u64 = 7_200;
 /// One program run's longest time.
 const STEP_SECONDS: u64 = 900;
 const DEFAULT_ROUNDS: u32 = 8;
+/// Padding after every function in the moved build, by default and at most.
+const DEFAULT_PAD: u64 = 16;
+const MAX_PAD: u64 = 4096;
 /// Analyses again with the gaps' starts, at most.
 const SEED_ROUNDS: usize = 8;
 /// Most gap starts taken in one round.
@@ -98,6 +101,13 @@ pub struct SplitParams {
     /// Time for the whole split, building included (at most 7200 seconds, default 1800).
     #[serde(default = "default_seconds")]
     pub seconds: u64,
+    /// Write every proven address as a symbol, so the code can move, and build the program
+    /// once more with its code moved and padded (default true).
+    #[serde(default = "yes")]
+    pub portable: bool,
+    /// Bytes of padding after every function in the moved build (at most 4096, default 16).
+    #[serde(default = "default_pad")]
+    pub pad: u64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -105,6 +115,11 @@ pub struct SplitParams {
 pub struct BuildParams {
     /// Absolute path of a folder native_reasm_split wrote.
     pub folder: String,
+    /// Which build: "original" (every piece at its address, compared with the original) or
+    /// "moved" (the code in a new place, padded after every function; portable splits of PE and
+    /// ELF programs). Default "original".
+    #[serde(default)]
+    pub layout: Option<String>,
     /// Time for the build (at most 7200 seconds, default 1800).
     #[serde(default = "default_seconds")]
     pub seconds: u64,
@@ -112,6 +127,9 @@ pub struct BuildParams {
 
 fn yes() -> bool {
     true
+}
+fn default_pad() -> u64 {
+    DEFAULT_PAD
 }
 fn default_rounds() -> u32 {
     DEFAULT_ROUNDS
@@ -150,6 +168,9 @@ pub struct Manifest {
     pub sections: Vec<String>,
     /// The assembler runs: each a source in build/ and its object.
     pub units: Vec<String>,
+    /// The moved build's assembler runs (in build-moved/); empty when there is none.
+    #[serde(default)]
+    pub moved_units: Vec<String>,
     pub functions: Vec<ManifestFunction>,
     /// Instructions written as bytes, by address.
     pub as_bytes: Vec<u64>,
@@ -296,11 +317,11 @@ fn run(argv: &[String], runs: &Runs, cwd: &Path, deadline: Instant, cancel: &Can
 }
 
 /// The units: assembler sources in build/ that include the split's files, a few hundred each.
-fn write_units(folder: &Path, split: &Split) -> Result<Vec<String>, ToolError> {
-    let files: Vec<&String> = split.files.iter().map(|(n, _)| n).collect();
+fn write_units(folder: &Path, split: &Split, layout: Layout) -> Result<Vec<String>, ToolError> {
+    let files: Vec<&String> = split.files.iter().map(|(n, _)| n).filter(|n| layout == Layout::Moved || n.as_str() != reasm::MOVED_FILE).collect();
     let mut units = Vec::new();
     for (i, chunk) in files.chunks(FILES_PER_UNIT).enumerate() {
-        let name = format!("build/u{i:03}");
+        let name = format!("{}/u{i:03}", layout.dir());
         let mut text = String::from("/* Assembles these files together */\n");
         for f in chunk {
             text.push_str(&format!("\t.include \"{f}\"\n"));
@@ -311,24 +332,69 @@ fn write_units(folder: &Path, split: &Split) -> Result<Vec<String>, ToolError> {
     Ok(units)
 }
 
-fn assemble_argv(asm: &Assembler, unit: &str) -> Vec<String> {
-    std::iter::once(asm.program.clone()).chain(asm.args.iter().cloned()).chain(["-o".to_string(), format!("{unit}.o"), format!("{unit}.s")]).collect()
+fn assemble_argv(asm: &Assembler, unit: &str, layout: Layout) -> Vec<String> {
+    // The moved build's files say what differs with `.ifdef MOVED`.
+    let moved: Vec<String> = match (layout, asm.kind.as_str()) {
+        (Layout::Original, _) => Vec::new(),
+        (Layout::Moved, "clang") => vec!["-Wa,--defsym,MOVED=1".into()],
+        (Layout::Moved, _) => vec!["--defsym".into(), "MOVED=1".into()],
+    };
+    std::iter::once(asm.program.clone())
+        .chain(asm.args.iter().cloned())
+        .chain(moved)
+        .chain(["-o".to_string(), format!("{unit}.o"), format!("{unit}.s")])
+        .collect()
 }
 
-fn link_argv(m: &Manifest) -> Vec<String> {
-    let mut v = vec![m.linker.clone(), "-T".into(), "link.ld".into(), "--no-check-sections".into(), "-o".into(), "build/out.elf".into()];
-    v.extend(m.units.iter().map(|u| format!("{u}.o")));
-    v
-}
-
-fn objcopy_argv(m: &Manifest) -> Vec<String> {
-    let mut v = vec![m.objcopy.clone(), "-O".into(), "binary".into()];
-    for s in &m.sections {
-        v.push("-j".into());
-        v.push(s.clone());
+/// `lenient`: write the output even when a reference doesn't fit (a branch out of range), as
+/// the rounds that find instructions assembled to another length need it to see where each landed.
+fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
+    let mut v = vec![m.linker.clone(), "-T".into(), layout.script().into(), "--no-check-sections".into(), "-o".into(), format!("{}/out.elf", layout.dir())];
+    if lenient {
+        v.push("--noinhibit-exec".into());
     }
-    v.extend(["build/out.elf".into(), "build/out.bin".into()]);
+    v.extend(layout.units(m).iter().map(|u| format!("{u}.o")));
     v
+}
+
+fn objcopy_argv(m: &Manifest, layout: Layout) -> Vec<String> {
+    let mut v = vec![m.objcopy.clone(), "-O".into(), "binary".into()];
+    for s in m.sections.iter().map(String::as_str).chain((layout == Layout::Moved).then_some(".moved")) {
+        v.push("-j".into());
+        v.push(s.to_string());
+    }
+    v.extend([format!("{}/out.elf", layout.dir()), format!("{}/out.bin", layout.dir())]);
+    v
+}
+
+/// Which build: every piece where it was, or the code moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Original,
+    Moved,
+}
+
+impl Layout {
+    fn dir(self) -> &'static str {
+        match self {
+            Layout::Original => "build",
+            Layout::Moved => "build-moved",
+        }
+    }
+
+    fn script(self) -> &'static str {
+        match self {
+            Layout::Original => "link.ld",
+            Layout::Moved => "link-moved.ld",
+        }
+    }
+
+    fn units(self, m: &Manifest) -> &[String] {
+        match self {
+            Layout::Original => &m.units,
+            Layout::Moved => &m.moved_units,
+        }
+    }
 }
 
 /// What an assembler said was wrong where: (file, line).
@@ -359,23 +425,24 @@ struct Built {
     commands: Vec<String>,
 }
 
-fn build(folder: &Path, m: &Manifest, deadline: Instant, cancel: &Cancel) -> Result<Built, ToolError> {
+fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: Instant, cancel: &Cancel) -> Result<Built, ToolError> {
     let runs = Runs::parse(&m.assembler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", m.assembler.runs_in)))?;
-    for u in &m.units {
+    let units = layout.units(m);
+    for u in units {
         let _ = std::fs::remove_file(folder.join(format!("{u}.o")));
     }
-    let _ = std::fs::remove_file(folder.join("build/out.elf"));
-    let _ = std::fs::remove_file(folder.join("build/out.bin"));
+    let _ = std::fs::remove_file(folder.join(format!("{}/out.elf", layout.dir())));
+    let _ = std::fs::remove_file(folder.join(format!("{}/out.bin", layout.dir())));
     let next = AtomicUsize::new(0);
     let results: Vec<Result<Ran, ToolError>> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..WORKERS.min(m.units.len().max(1)))
+        let workers: Vec<_> = (0..WORKERS.min(units.len().max(1)))
             .map(|_| {
                 s.spawn(|| {
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::SeqCst);
-                        let Some(u) = m.units.get(i) else { break };
-                        mine.push((i, run(&assemble_argv(&m.assembler, u), &runs, folder, deadline, cancel)));
+                        let Some(u) = units.get(i) else { break };
+                        mine.push((i, run(&assemble_argv(&m.assembler, u, layout), &runs, folder, deadline, cancel)));
                     }
                     mine
                 })
@@ -398,7 +465,7 @@ fn build(folder: &Path, m: &Manifest, deadline: Instant, cancel: &Cancel) -> Res
     if !out.errors.is_empty() || out.failed.is_some() {
         return Ok(out);
     }
-    for argv in [link_argv(m), objcopy_argv(m)] {
+    for argv in [link_argv(m, layout, lenient), objcopy_argv(m, layout)] {
         let r = run(&argv, &Runs::Host, folder, deadline, cancel)?;
         out.commands.push(r.line.clone());
         if let Some(f) = r.failed {
@@ -477,6 +544,7 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
         objcopy: objcopy.to_string(),
         sections: split.sections.iter().map(|s| s.name.clone()).collect(),
         units,
+        moved_units: Vec::new(),
         functions: split
             .functions
             .iter()
@@ -496,26 +564,33 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
 }
 
 /// A script that runs the recorded commands, for building without Craft Anything.
-fn script(m: &Manifest) -> (String, String) {
+fn script(m: &Manifest, layout: Layout) -> (String, String) {
     let runs = Runs::parse(&m.assembler.runs_in).unwrap_or(Runs::Host);
-    let mut lines: Vec<Vec<String>> = m.units.iter().map(|u| runs.command(&assemble_argv(&m.assembler, u)[0], &assemble_argv(&m.assembler, u)[1..])).collect();
-    lines.push(link_argv(m));
-    lines.push(objcopy_argv(m));
+    let mut lines: Vec<Vec<String>> = layout
+        .units(m)
+        .iter()
+        .map(|u| {
+            let argv = assemble_argv(&m.assembler, u, layout);
+            runs.command(&argv[0], &argv[1..])
+        })
+        .collect();
+    lines.push(link_argv(m, layout, false));
+    lines.push(objcopy_argv(m, layout));
     let quote = |a: &String| if a.contains([' ', '"', '&', '(', ')']) { format!("\"{a}\"") } else { a.clone() };
     if cfg!(windows) {
-        let mut s = String::from("@echo off\r\nrem Builds the split back into the program: build\\out.bin\r\ncd /d \"%~dp0\"\r\n");
+        let mut s = format!("@echo off\r\nrem Builds the split back into the program: {}\\out.bin\r\ncd /d \"%~dp0\"\r\n", layout.dir());
         for l in lines {
             s.push_str(&l.iter().map(quote).collect::<Vec<_>>().join(" "));
             s.push_str(" || exit /b 1\r\n");
         }
-        ("build.cmd".into(), s)
+        (format!("{}.cmd", layout.dir()), s)
     } else {
-        let mut s = String::from("#!/bin/sh\n# Builds the split back into the program: build/out.bin\nset -e\ncd \"$(dirname \"$0\")\"\n");
+        let mut s = format!("#!/bin/sh\n# Builds the split back into the program: {}/out.bin\nset -e\ncd \"$(dirname \"$0\")\"\n", layout.dir());
         for l in lines {
             s.push_str(&l.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" "));
             s.push('\n');
         }
-        ("build.sh".into(), s)
+        (format!("{}.sh", layout.dir()), s)
     }
 }
 
@@ -523,7 +598,84 @@ fn write_split(folder: &Path, split: &Split) -> Result<(), ToolError> {
     for (name, text) in &split.files {
         write(&folder.join(name), text.as_bytes())?;
     }
+    if let Some(moved) = &split.moved_script {
+        write(&folder.join(Layout::Moved.script()), moved.as_bytes())?;
+    }
     write(&folder.join("link.ld"), split.link_script.as_bytes())
+}
+
+/// The moved build against the original: where each function went, whether every byte that
+/// differs in moved code is an address field written as a symbol, whether the code's old place
+/// is filled, and what else differs (only the fields the moved build rewrites should).
+fn moved_check(folder: &Path, split: &Split, original: &[u8], port: &reasm::Portable) -> Result<Value, ToolError> {
+    let Some((mvma, mlma)) = port.facts.moved_at else { return Ok(json!({"built": false})) };
+    let dir = folder.join(Layout::Moved.dir());
+    let elf = std::fs::read(dir.join("out.elf")).map_err(|e| ToolError::io(dir.join("out.elf").display(), e))?;
+    let bin = craft_anything_formats::parse_binary(&elf).map_err(|e| ToolError::invalid(format!("the moved build can't be read: {e}")))?;
+    let syms: BTreeMap<&str, u64> = bin.symbols.iter().map(|s| (s.name.as_str(), s.addr)).collect();
+    let built = std::fs::read(dir.join("out.bin")).map_err(|e| ToolError::io(dir.join("out.bin").display(), e))?;
+    let in_field = |a: u64| split.address_fields.range(..=a).next_back().is_some_and(|(&s, &w)| a < s + u64::from(w));
+    let (mut moved, mut differing, mut outside) = (0usize, 0u64, 0u64);
+    let mut first_outside: Option<u64> = None;
+    let mut old: Vec<(u64, u64)> = Vec::new();
+    for p in split.pieces.iter().filter(|p| !matches!(p.kind, reasm::PieceKind::Copied)) {
+        let Some(&at) = syms.get(format!("L_{:x}", p.vma).as_str()) else { continue };
+        if at == p.vma {
+            continue;
+        }
+        moved += 1;
+        old.push((p.lma, p.len));
+        let off = mlma + at.wrapping_sub(mvma);
+        for k in 0..p.len {
+            let o = original.get((p.lma + k) as usize);
+            let b = built.get((off + k) as usize);
+            if o != b {
+                differing += 1;
+                if !in_field(p.vma + k) {
+                    outside += 1;
+                    first_outside.get_or_insert(p.vma + k);
+                }
+            }
+        }
+    }
+    let rewritten: Vec<(u64, u64)> = port.facts.fields.iter().filter(|(_, f)| f.moved.is_some()).map(|(&o, f)| (o, u64::from(f.width))).collect();
+    let in_any = |v: &[(u64, u64)], i: u64| {
+        let k = v.partition_point(|&(s, _)| s <= i);
+        k > 0 && i < v[k - 1].0 + v[k - 1].1
+    };
+    let in_data_field = |i: u64| split.data_fields.range(..=i).next_back().is_some_and(|(&s, &w)| i < s + u64::from(w));
+    old.sort_unstable();
+    let fill = if split.mode.is_x86() { 0xCC } else { 0 };
+    let (mut not_filled, mut other) = (0u64, 0u64);
+    let mut first_other: Option<u64> = None;
+    for (i, &o) in original.iter().enumerate() {
+        let i = i as u64;
+        let b = built.get(i as usize).copied();
+        if in_any(&old, i) {
+            if b != Some(fill) {
+                not_filled += 1;
+            }
+        } else if !in_any(&rewritten, i) && !in_data_field(i) && b != Some(o) {
+            other += 1;
+            first_other.get_or_insert(i);
+        }
+    }
+    Ok(json!({
+        "built": true,
+        "built_sha256": hex(&Sha256::digest(&built)),
+        "built_len": built.len(),
+        "pad": port.pad,
+        "function_ends_unpadded": split.unpadded,
+        "functions_moved": moved,
+        "moved_to": format!("{mvma:#x}"),
+        "bytes_differing_in_moved_code": differing,
+        "outside_address_fields": outside,
+        "first_outside": first_outside.map(|a| format!("{a:#x}")),
+        "old_place_bytes_not_filled": not_filled,
+        "other_bytes_differing": other,
+        "first_other_file_offset": first_other.map(|a| format!("{a:#x}")),
+        "fields_rewritten": rewritten.len(),
+    }))
 }
 
 fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -533,6 +685,9 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     }
     if !(1..=MAX_ROUNDS).contains(&p.rounds) {
         return Err(ToolError::invalid(format!("rounds must be between 1 and {MAX_ROUNDS}")));
+    }
+    if p.pad > MAX_PAD {
+        return Err(ToolError::invalid(format!("pad must be at most {MAX_PAD}")));
     }
     let started = Instant::now();
     let deadline = started + Duration::from_secs(p.seconds);
@@ -598,7 +753,16 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     }
     write(&folder.join(ORIGINAL), &input.bytes)?;
     let sha = hex(&Sha256::digest(&input.bytes));
-    let mut opts = Options { as_bytes: BTreeSet::new(), labels: true, original: ORIGINAL.into(), extents: extents.clone() };
+    // Portable: what the container proves about its addresses, for the symbols and the moved build.
+    let portable = p.portable.then(|| {
+        let spans = reasm::code_spans(&img);
+        let in_code = |a: u64| {
+            let i = spans.partition_point(|&(s, _)| s <= a);
+            i > 0 && a < spans[i - 1].1
+        };
+        reasm::Portable { facts: craft_anything_analysis::reasm_portable::facts(&img, &in_code), pad: p.pad }
+    });
+    let mut opts = Options { as_bytes: BTreeSet::new(), labels: true, original: ORIGINAL.into(), extents: extents.clone(), portable: portable.clone() };
     let mut rounds = Vec::new();
     let mut identical = false;
     let mut stopped: Option<String> = None;
@@ -606,9 +770,9 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         ctx.report(Some(round as f32 / (p.rounds + 1) as f32), format!("Building round {round}"));
         let split = reasm::split_modes(&analyses, &opts).map_err(ToolError::invalid)?;
         write_split(&folder, &split)?;
-        let units = write_units(&folder, &split)?;
+        let units = write_units(&folder, &split, Layout::Original)?;
         let m = manifest_of(&split, &input.name, &sha, &tools, units, &opts.as_bytes);
-        let built = build(&folder, &m, deadline, &cancel)?;
+        let built = build(&folder, &m, Layout::Original, true, deadline, &cancel)?;
         let mut new: BTreeSet<u64> = built.errors.iter().filter_map(|k| split.lines.get(k).copied()).collect();
         if !built.errors.is_empty() && new.is_empty() {
             stopped = Some(format!("the assembler reported errors on lines that hold no instruction: {:?}", built.errors.iter().take(5).collect::<Vec<_>>()));
@@ -645,16 +809,47 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     opts.labels = false;
     let split = reasm::split_modes(&analyses, &opts).map_err(ToolError::invalid)?;
     write_split(&folder, &split)?;
-    let units = write_units(&folder, &split)?;
-    let m = manifest_of(&split, &input.name, &sha, &tools, units, &opts.as_bytes);
+    let units = write_units(&folder, &split, Layout::Original)?;
+    let mut m = manifest_of(&split, &input.name, &sha, &tools, units, &opts.as_bytes);
+    if split.moved_script.is_some() {
+        m.moved_units = write_units(&folder, &split, Layout::Moved)?;
+    }
     write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
-    let (sname, stext) = script(&m);
-    write(&folder.join(sname), stext.as_bytes())?;
+    for layout in [Layout::Original, Layout::Moved] {
+        if !layout.units(&m).is_empty() {
+            let (sname, stext) = script(&m, layout);
+            write(&folder.join(sname), stext.as_bytes())?;
+        }
+    }
+    // What stays a number, for the person to check.
+    let mut listed = String::from("# Numbers that may be addresses with nothing proving it, and instructions the moved build can't follow\n");
+    for (a, why) in
+        split.unproven.iter().map(|(a, w)| (a, format!("unproven: {w}"))).chain(split.unportable.iter().map(|(a, w)| (a, format!("not portable: {w}"))))
+    {
+        listed.push_str(&format!("{a:#x}\t{why}\n"));
+    }
+    write(&folder.join("unproven.txt"), listed.as_bytes())?;
     let mut result = json!({});
+    let mut moved = Value::Null;
     if stopped.is_none() {
-        let built = build(&folder, &m, deadline, &cancel)?;
+        let built = build(&folder, &m, Layout::Original, false, deadline, &cancel)?;
         result = compare(&folder, &input.bytes, &split, &built);
         identical = result["byte_identical"].as_bool().unwrap_or(false);
+        if let Some(port) = &opts.portable
+            && !m.moved_units.is_empty()
+        {
+            let built = build(&folder, &m, Layout::Moved, false, deadline, &cancel)?;
+            moved = match (&built.failed, built.errors.is_empty()) {
+                (Some((line, why)), _) => json!({"built": false, "failed": line, "why": why}),
+                (None, false) => json!({"built": false, "assembler_errors": built.errors.iter().take(20).map(|(f, l)| format!("{f}:{l}")).collect::<Vec<_>>()}),
+                (None, true) => {
+                    // The moved program under the original's name, ready to run.
+                    let dir = folder.join(Layout::Moved.dir());
+                    let _ = std::fs::copy(dir.join("out.bin"), dir.join(&input.name));
+                    moved_check(&folder, &split, &input.bytes, port)?
+                }
+            };
+        }
     }
     let total_insns: u64 = split.functions.iter().map(|f| u64::from(f.insns)).sum();
     let total_bytes: u64 = split.functions.iter().map(|f| u64::from(f.as_bytes)).sum();
@@ -686,6 +881,15 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "worst": worst.iter().take(20).map(|f| json!({"name": f.name, "entry": format!("{:#x}", f.entry), "as_bytes": f.as_bytes, "insns": f.insns, "file": f.file})).collect::<Vec<_>>(),
         "rounds": rounds,
         "build": result,
+        "portable": opts.portable.as_ref().map(|_| json!({
+            "labels": split.files.iter().map(|(_, t)| t.matches("\n\t.globl L_").count()).sum::<usize>(),
+            "address_fields": split.address_fields.len(),
+            "absolute_symbols": split.absolutes.len(),
+            "unproven": split.unproven.len(),
+            "not_portable": split.unportable.len(),
+            "listed_in": "unproven.txt",
+            "moved": moved,
+        })),
         "assembler": m.assembler,
         "notes": split.notes.iter().cloned().chain(notes.iter().map(|n| n.message.clone())).collect::<Vec<_>>(),
         "seconds": started.elapsed().as_secs(),
@@ -731,9 +935,27 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if hex(&Sha256::digest(&original)) != m.original_sha256 {
         return Err(ToolError::invalid(format!("{} isn't the original the split was made from (its SHA-256 differs)", folder.join(ORIGINAL).display())));
     }
-    let built = build(&folder, &m, deadline, &cancel_of(ctx))?;
-    let out = std::fs::read(folder.join("build/out.bin")).unwrap_or_default();
+    let layout = match p.layout.as_deref() {
+        None | Some("original") => Layout::Original,
+        Some("moved") if !m.moved_units.is_empty() => Layout::Moved,
+        Some("moved") => return Err(ToolError::invalid("this split has no moved build (it isn't portable, or its program's container gets none)")),
+        Some(other) => return Err(ToolError::invalid(format!("layout must be \"original\" or \"moved\", not {other:?}"))),
+    };
+    let built = build(&folder, &m, layout, false, deadline, &cancel_of(ctx))?;
+    let out = std::fs::read(folder.join(format!("{}/out.bin", layout.dir()))).unwrap_or_default();
     let ok = built.failed.is_none() && built.errors.is_empty();
+    if layout == Layout::Moved {
+        // A moved build isn't the original by design: say whether it built, and where.
+        let summary = if ok { format!("The moved build is {}/out.bin", layout.dir()) } else { "The moved build failed".to_string() };
+        return Ok(ToolOutput::Value(json!({
+            "summary": summary,
+            "built": ok,
+            "built_sha256": hex(&Sha256::digest(&out)),
+            "failed": built.failed.map(|(l, w)| format!("{l}: {w}")),
+            "assembler_errors": built.errors.iter().take(50).map(|(f, l)| format!("{f}:{l}")).collect::<Vec<_>>(),
+            "seconds": started.elapsed().as_secs(),
+        })));
+    }
     let same = ok && out == original;
     let first = if same || !ok {
         None

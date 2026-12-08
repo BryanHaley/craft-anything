@@ -8,8 +8,10 @@
 //! ([`Options::as_bytes`]); with [`Options::labels`] every instruction gets a symbol, so a build
 //! shows where each landed and which ones changed.
 
+use craft_anything_disasm::decode::{self, Flow, Kind};
 use craft_anything_disasm::gas::{self, Use};
 use craft_anything_disasm::{Image, Mode, Program};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -20,6 +22,29 @@ pub const MAX_PIECES: usize = 200_000;
 const INCBIN_GAP: u64 = 256;
 /// Most bytes written per `.byte` line.
 const BYTES_PER_LINE: usize = 16;
+/// The file only the moved build assembles: what fills the code's old place.
+pub const MOVED_FILE: &str = "asm/moved.s";
+/// The file of absolute symbols: addresses outside the code.
+pub const ABS_FILE: &str = "asm/abs.s";
+
+/// A field of the file written as an expression rather than its bytes: a header field, a
+/// relocation's addend, a pointer in data. `text` assembles to the original bytes where the code
+/// is where it was; `moved` is what the moved build writes instead, when it differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub width: u8,
+    pub text: String,
+    pub moved: Option<String>,
+}
+
+/// How to make the assembly location-portable: what the container proves about its addresses,
+/// and the moved build's padding.
+#[derive(Debug, Clone, Default)]
+pub struct Portable {
+    pub facts: crate::reasm_portable::Facts,
+    /// Bytes of padding after every function in the moved build.
+    pub pad: u64,
+}
 
 /// How to write a split.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +61,8 @@ pub struct Options {
     /// The original as the assembly files name it for `.incbin` (relative to where the assembler
     /// runs).
     pub original: String,
+    /// Write every proven address as a symbol, so the code can move (and a moved build).
+    pub portable: Option<Portable>,
 }
 
 /// What a piece of the file is.
@@ -102,6 +129,9 @@ pub struct Split {
     /// (path relative to the split's folder, text).
     pub files: Vec<(String, String)>,
     pub link_script: String,
+    /// The moved build's linker script: the code in a new place, padded after every function.
+    /// `None` when the program gets no moved build.
+    pub moved_script: Option<String>,
     pub pieces: Vec<Piece>,
     pub sections: Vec<OutSection>,
     pub functions: Vec<SplitFunction>,
@@ -112,13 +142,27 @@ pub struct Split {
     pub file_len: u64,
     /// What the split couldn't do, said plainly.
     pub notes: Vec<String>,
+    /// Numbers written as numbers that may be addresses, with nothing proving it: (where, what).
+    pub unproven: Vec<(u64, String)>,
+    /// Instructions holding an address the moved build can't follow: (address, why).
+    pub unportable: Vec<(u64, String)>,
+    /// The bytes of code written as an address expression: address → width.
+    pub address_fields: BTreeMap<u64, u8>,
+    /// The bytes outside code written as an expression: file offset → width.
+    pub data_fields: BTreeMap<u64, u8>,
+    /// The absolute symbols the files use.
+    pub absolutes: BTreeSet<u64>,
+    /// Short branches between pieces (from, to): no padding goes between them in the moved build.
+    pub ties: Vec<(u64, u64)>,
+    /// Function ends the moved build leaves unpadded, as a short branch crosses them.
+    pub unpadded: usize,
 }
 
 /// A name an assembler and linker accept, from a function's name.
 pub fn symbol_name(name: &str, entry: u64) -> String {
     let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).take(60).collect();
     let starts_ok = clean.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
-    if clean.is_empty() || !starts_ok || clean.starts_with("i_") || clean.starts_with("L_") { format!("f_{entry:x}") } else { clean }
+    if clean.is_empty() || !starts_ok || clean.starts_with("i_") || clean.starts_with("L_") || clean.starts_with("A_") { format!("f_{entry:x}") } else { clean }
 }
 
 /// The instruction starts the analysis found, by address with their lengths: every block of every
@@ -325,9 +369,9 @@ fn mapped_ranges(img: &Image) -> Vec<(u64, u64, u64)> {
     v
 }
 
-/// The address a copied piece at file offset `off` runs at: its section's, else the offset.
-fn copied_vma(mapped: &[(u64, u64, u64)], off: u64) -> u64 {
-    mapped.iter().find(|&&(o, _, l)| off >= o && off - o < l).map_or(off, |&(o, a, _)| a + (off - o))
+/// The address file offset `off` loads at, or `None` for bytes no segment loads.
+fn copied_vma(mapped: &[(u64, u64, u64)], off: u64) -> Option<u64> {
+    mapped.iter().find(|&&(o, _, l)| off >= o && off - o < l).map(|&(o, a, _)| a + (off - o))
 }
 
 /// A function to write: its entry, the analysis that found it, and its name.
@@ -337,6 +381,7 @@ type Found = (u64, usize, String);
 #[derive(Clone, Copy)]
 struct Part<'a> {
     img: &'a Image,
+    prog: &'a Program,
     mode: Mode,
     starts: &'a BTreeMap<u64, u8>,
 }
@@ -349,10 +394,104 @@ struct Span {
     len: u64,
 }
 
+/// A code piece to write: where it is, which code section it is in, and its function (none: the
+/// bytes before a section's first function).
+struct Plan {
+    span: Span,
+    section: usize,
+    folder: String,
+    func: Option<Found>,
+}
+
+/// The assembler directive for a field `width` bytes wide.
+fn directive(width: u8) -> &'static str {
+    match width {
+        1 => ".byte",
+        2 => ".short",
+        4 => ".long",
+        _ => ".quad",
+    }
+}
+
+/// A field's lines: its text, or both texts when the moved build writes another.
+fn field_lines(f: &Field) -> String {
+    match &f.moved {
+        Some(m) => format!(".ifdef MOVED\n\t{m}\n.else\n\t{}\n.endif\n", f.text),
+        None => format!("\t{}\n", f.text),
+    }
+}
+
+/// A little-endian value of `width` bytes at `addr`.
+fn value_at(img: &Image, addr: u64, width: u8) -> Option<u64> {
+    let b = img.read(addr, usize::from(width))?;
+    let mut v = [0u8; 8];
+    v[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
+    Some(u64::from_le_bytes(v))
+}
+
+/// The file offset of address `a`, where a mapped section holds it.
+fn offset_of(mapped: &[(u64, u64, u64)], a: u64) -> Option<u64> {
+    mapped.iter().find(|&&(_, va, l)| a >= va && a - va < l).map(|&(o, va, _)| o + (a - va))
+}
+
+/// How a portable split names addresses.
+struct Naming {
+    /// Code address ranges (start, end), sorted.
+    code: Vec<(u64, u64)>,
+    /// Code piece starts → (end, analysis index).
+    pieces: BTreeMap<u64, (u64, usize)>,
+    /// Which analyses are Thumb.
+    thumb_parts: Vec<bool>,
+    /// Addresses that get a label.
+    needs: BTreeSet<u64>,
+    /// Proven address fields: address → width.
+    sites: BTreeMap<u64, u8>,
+    /// Fields by file offset.
+    fields: BTreeMap<u64, Field>,
+    /// Absolute symbols named.
+    absolutes: RefCell<BTreeSet<u64>>,
+}
+
+impl Naming {
+    fn in_code(&self, a: u64) -> bool {
+        let i = self.code.partition_point(|&(s, _)| s <= a);
+        i > 0 && a < self.code[i - 1].1
+    }
+
+    fn thumb(&self, a: u64) -> bool {
+        self.pieces.range(..=a).next_back().is_some_and(|(_, &(end, part))| a < end && self.thumb_parts.get(part).copied().unwrap_or(false))
+    }
+
+    /// The symbol for address `a`: a label in code, else an absolute symbol.
+    fn sym(&self, a: u64) -> String {
+        if self.in_code(a) {
+            format!("L_{a:x}")
+        } else {
+            self.absolutes.borrow_mut().insert(a);
+            format!("A_{a:x}")
+        }
+    }
+
+    /// An expression for a stored address `w` (a pointer in data), with the Thumb bit as stored:
+    /// a Thumb label's value has it.
+    fn word(&self, w: u64) -> String {
+        let t = w & !1;
+        if self.in_code(t) && self.thumb(t) { if w & 1 == 1 { format!("L_{t:x}") } else { format!("L_{t:x} - 1") } } else { self.sym(w) }
+    }
+
+    /// The address a stored word names: without the Thumb bit where it points at Thumb code.
+    fn target(&self, w: u64) -> u64 {
+        if self.in_code(w & !1) && self.thumb(w & !1) { w & !1 } else { w }
+    }
+}
+
 struct Writer<'a> {
     parts: Vec<Part<'a>>,
     opts: &'a Options,
+    naming: Option<Naming>,
     split: Split,
+    /// Writing bytes no segment loads: they have no address, so no address-keyed event applies.
+    unloaded: bool,
 }
 
 impl Writer<'_> {
@@ -363,10 +502,24 @@ impl Writer<'_> {
         }
     }
 
+    /// A label's lines: global, and a Thumb function where it is Thumb code (so the linker
+    /// calls it without switching instruction set).
+    fn label(&self, out: &mut String, lines: &mut usize, a: u64, thumb: bool) {
+        let _ = writeln!(out, "\t.globl L_{a:x}");
+        *lines += 1;
+        if thumb {
+            out.push_str("\t.thumb_func\n");
+            *lines += 1;
+        }
+        let _ = writeln!(out, "L_{a:x}:");
+        *lines += 1;
+    }
+
     /// One code piece's file: instructions where the analysis found them, bytes elsewhere.
     fn code_file(&mut self, part: usize, file: &str, section: &str, symbol: Option<&str>, span: Span) -> (u32, u32, u64) {
-        let Some(&Part { img, mode, starts }) = self.parts.get(part).or(self.parts.first()) else { return (0, 0, 0) };
+        let Some(&Part { img, mode, starts, .. }) = self.parts.get(part).or(self.parts.first()) else { return (0, 0, 0) };
         let Span { vma, lma, len } = span;
+        let thumb = mode == Mode::T32;
         let mut out = String::new();
         let mut lines = 0usize;
         let header = match symbol {
@@ -379,38 +532,103 @@ impl Writer<'_> {
         let _ = writeln!(out, "\t.section {section},\"ax\"");
         lines += 2 + gas::prelude(mode).map_or(0, |p| p.lines().count());
         if let Some(s) = symbol {
-            let _ = writeln!(out, "\t.globl {s}\n{s}:");
-            lines += 2;
+            let _ = writeln!(out, "\t.globl {s}");
+            lines += 1;
+            if thumb && self.naming.is_some() {
+                out.push_str("\t.thumb_func\n");
+                lines += 1;
+            }
+            let _ = writeln!(out, "{s}:");
+            lines += 1;
         }
         let end = vma + len;
         // Branch targets inside this piece get a local label.
         let insns: Vec<(u64, u8)> = starts.range(vma..end).map(|(&a, &l)| (a, l)).filter(|&(a, l)| a + u64::from(l) <= end).collect();
         let inside: BTreeSet<u64> = insns.iter().map(|&(a, _)| a).collect();
         let mut targets: BTreeSet<u64> = BTreeSet::new();
+        // (address, length, text, address fields named in it)
         let mut texts: Vec<(u64, u8, Option<String>)> = Vec::with_capacity(insns.len());
         for &(a, l) in &insns {
             let bytes = img.read(a, usize::from(l)).unwrap_or(&[]);
-            // An ARM or Thumb branch (not a call) to another piece names its target by number,
-            // which an assembler measures from its own section: bytes until targets are symbols.
-            let far_branch = matches!(mode, Mode::A32 | Mode::T32)
-                && craft_anything_disasm::decode(mode, bytes, a, false).is_some_and(|i| {
+            let decoded = craft_anything_disasm::decode(mode, bytes, a, false);
+            let flow_target = decoded.as_ref().and_then(|i| match i.flow {
+                craft_anything_disasm::Flow::Jump { target } | craft_anything_disasm::Flow::Cond { target } | craft_anything_disasm::Flow::Call { target } => {
+                    Some(target)
+                }
+                _ => None,
+            });
+            let xf = gas::x86_fields(mode, bytes, a);
+            let naming = self.naming.as_ref();
+            let site = |f: &gas::AddrField| naming.is_some_and(|n| n.sites.contains_key(&(a + u64::from(f.offset))));
+            // The names this instruction's text must hold for the code to move.
+            let mut required: Vec<String> = Vec::new();
+            if let Some(n) = naming {
+                for f in &xf {
+                    match f.kind {
+                        gas::FieldKind::Branch { target } if !inside.contains(&target) => required.push(n.sym(target)),
+                        gas::FieldKind::IpRel { target } => required.push(n.sym(target)),
+                        gas::FieldKind::Value { value } if site(f) => required.push(n.sym(value)),
+                        _ => {}
+                    }
+                }
+                if !mode.is_x86()
+                    && let Some(t) = flow_target.filter(|t| !inside.contains(t))
+                {
+                    required.push(n.sym(t));
+                }
+            }
+            // An ARM or Thumb branch (not a call) to another piece, named by number, is measured
+            // by an assembler from its own section: bytes, unless the target is a symbol.
+            let far_branch = naming.is_none()
+                && matches!(mode, Mode::A32 | Mode::T32)
+                && decoded.as_ref().is_some_and(|i| {
                     matches!(i.flow, craft_anything_disasm::Flow::Jump { target } | craft_anything_disasm::Flow::Cond { target } if !inside.contains(&target))
                 });
             let text = if self.opts.as_bytes.contains(&a) || bytes.len() != usize::from(l) || far_branch {
                 None
             } else {
-                gas::line(mode, bytes, a, &|t, u| (u == Use::Branch && inside.contains(&t)).then(|| format!(".L_{t:x}")))
+                let name = |t: u64, u: Use| -> Option<String> {
+                    match u {
+                        Use::Branch if inside.contains(&t) => Some(format!(".L_{t:x}")),
+                        Use::Branch => naming.map(|n| n.sym(t)),
+                        Use::Memory | Use::Immediate => {
+                            let n = naming?;
+                            xf.iter()
+                                .any(|f| match f.kind {
+                                    gas::FieldKind::IpRel { target } => target == t,
+                                    gas::FieldKind::Value { value } => value == t && site(f),
+                                    gas::FieldKind::Branch { .. } => false,
+                                })
+                                .then(|| n.sym(t))
+                        }
+                    }
+                };
+                gas::line(mode, bytes, a, &name)
                     .filter(|line| line.len == usize::from(l))
                     .map(|line| line.text)
+                    // A name the text left out would keep the old address when the code moves.
+                    .filter(|t| required.iter().all(|r| t.contains(r.as_str())))
             };
             if text.is_some()
-                && let Some(insn) = craft_anything_disasm::decode(mode, bytes, a, false)
-                && let craft_anything_disasm::Flow::Jump { target }
-                | craft_anything_disasm::Flow::Cond { target }
-                | craft_anything_disasm::Flow::Call { target } = insn.flow
+                && let Some(target) = flow_target
                 && inside.contains(&target)
             {
                 targets.insert(target);
+            }
+            if text.is_some() && naming.is_some() {
+                for f in &xf {
+                    let named = match f.kind {
+                        gas::FieldKind::Branch { target } => !inside.contains(&target),
+                        gas::FieldKind::IpRel { .. } => true,
+                        gas::FieldKind::Value { .. } => site(f),
+                    };
+                    if named {
+                        self.split.address_fields.insert(a + u64::from(f.offset), f.size);
+                    }
+                }
+                if !mode.is_x86() && flow_target.is_some_and(|t| !inside.contains(&t)) {
+                    self.split.address_fields.insert(a, l);
+                }
             }
             texts.push((a, l, text));
         }
@@ -418,11 +636,26 @@ impl Writer<'_> {
         let mut at = vma;
         for (a, l, text) in texts {
             if a > at {
-                data_bytes += self.gap(img, &mut out, &mut lines, at, a - at, lma + (at - vma));
+                data_bytes += self.gap(img, &mut out, &mut lines, Span { vma: at, lma: lma + (at - vma), len: a - at });
             }
             if targets.contains(&a) {
                 let _ = writeln!(out, ".L_{a:x}:");
                 lines += 1;
+            }
+            if let Some(n) = &self.naming {
+                if n.needs.contains(&a) {
+                    let mut o = String::new();
+                    let mut k = 0usize;
+                    self.label(&mut o, &mut k, a, thumb);
+                    out.push_str(&o);
+                    lines += k;
+                }
+                // A label inside the instruction: its distance from the start.
+                let mid: Vec<u64> = n.needs.range(a + 1..a + u64::from(l)).copied().collect();
+                for m in mid {
+                    let _ = writeln!(out, "\t.globl L_{m:x}\n\t.set L_{m:x}, . + {}", m - a);
+                    lines += 2;
+                }
             }
             if self.opts.labels {
                 let _ = writeln!(out, "i_{a:x}:");
@@ -439,8 +672,10 @@ impl Writer<'_> {
                     let bytes = img.read(a, usize::from(l)).unwrap_or(&[]).to_vec();
                     // The instruction's text stays beside its bytes, for the person reading it.
                     let said = gas::line(mode, &bytes, a, &|_, _| None).map(|l| l.text.trim().replace("*/", "* /")).unwrap_or_default();
-                    let _ = writeln!(out, "/* {a:x} */{} /* {said} */", gas::bytes_line(&bytes));
+                    let body = self.bytes_with_addresses(mode, &bytes, a, &inside);
+                    let _ = writeln!(out, "/* {a:x} */{body} /* {said} */");
                     lines += 1;
+                    self.split.lines.insert((file.to_string(), lines), a);
                     as_bytes += 1;
                 }
             }
@@ -448,15 +683,97 @@ impl Writer<'_> {
             at = a + u64::from(l);
         }
         if end > at {
-            data_bytes += self.gap(img, &mut out, &mut lines, at, end - at, lma + (at - vma));
+            data_bytes += self.gap(img, &mut out, &mut lines, Span { vma: at, lma: lma + (at - vma), len: end - at });
         }
         self.split.files.push((file.to_string(), out));
         (written, as_bytes, data_bytes)
     }
 
-    /// Bytes inside code that aren't instructions: written out, or copied when long.
-    fn gap(&self, img: &Image, out: &mut String, lines: &mut usize, vma: u64, len: u64, lma: u64) -> u64 {
-        if len >= INCBIN_GAP {
+    /// An instruction written as its bytes; in a portable split, an x86 field that holds an
+    /// address (a branch's or RIP-relative distance, a relocated value) is written as an
+    /// expression of the same width, so it follows the code. Another processor's branch to
+    /// another piece can't be: it is listed as not portable.
+    fn bytes_with_addresses(&mut self, mode: Mode, bytes: &[u8], a: u64, inside: &BTreeSet<u64>) -> String {
+        let Some(n) = &self.naming else { return gas::bytes_line(bytes) };
+        if !mode.is_x86() {
+            let far = craft_anything_disasm::decode(mode, bytes, a, false).is_some_and(|i| match i.flow {
+                craft_anything_disasm::Flow::Jump { target } | craft_anything_disasm::Flow::Cond { target } | craft_anything_disasm::Flow::Call { target } => {
+                    !inside.contains(&target)
+                }
+                _ => false,
+            });
+            if far {
+                self.split.unportable.push((a, "a branch to another function written as bytes".into()));
+            }
+            return gas::bytes_line(bytes);
+        }
+        let len = bytes.len();
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = 0usize;
+        let mut fields = gas::x86_fields(mode, bytes, a);
+        fields.sort_by_key(|f| f.offset);
+        for f in fields {
+            let (off, size) = (usize::from(f.offset), usize::from(f.size));
+            if off < cur || off + size > len {
+                continue;
+            }
+            let trailing = len - off - size;
+            let expr = match f.kind {
+                gas::FieldKind::Branch { target } if !inside.contains(&target) => Some(format!("{} - . - {}", n.sym(target), size + trailing)),
+                gas::FieldKind::IpRel { target } => Some(format!("{} - . - {}", n.sym(target), size + trailing)),
+                gas::FieldKind::Value { value } if n.sites.contains_key(&(a + f.offset as u64)) => Some(n.word(value)),
+                _ => None,
+            };
+            if let Some(e) = expr {
+                // A byte-wide distance to another piece: the two stay together when code moves.
+                if let gas::FieldKind::Branch { target } = f.kind
+                    && f.size == 1
+                {
+                    self.split.ties.push((a, target));
+                }
+                if off > cur {
+                    parts.push(gas::bytes_line(&bytes[cur..off]).trim_start().to_string());
+                }
+                parts.push(format!("{} {e}", directive(f.size)));
+                self.split.address_fields.insert(a + f.offset as u64, f.size);
+                cur = off + size;
+            }
+        }
+        if parts.is_empty() {
+            return gas::bytes_line(bytes);
+        }
+        if cur < len {
+            parts.push(gas::bytes_line(&bytes[cur..]).trim_start().to_string());
+        }
+        format!("\t{}", parts.join("; "))
+    }
+
+    /// Bytes inside code that aren't instructions: written out, or copied when long; in a
+    /// portable split, with the labels, fields and address fields inside them.
+    fn gap(&mut self, img: &Image, out: &mut String, lines: &mut usize, span: Span) -> u64 {
+        let Span { vma, lma, len } = span;
+        let mut k = 0u64;
+        // Labels from here on are still to write (each once).
+        let mut labels_from = vma;
+        while k < len {
+            let e = self.next_event(vma + k, lma + k, len - k, Some(labels_from.max(vma + k))).unwrap_or(len - k) + k;
+            if e > k {
+                self.raw(img, out, lines, Span { vma: vma + k, lma: lma + k, len: e - k }, INCBIN_GAP);
+            }
+            if e >= len {
+                break;
+            }
+            let label = labels_from <= vma + e;
+            labels_from = vma + e + 1;
+            k = e + self.event(img, out, lines, Span { vma: vma + e, lma: lma + e, len: len - e }, label, true);
+        }
+        len
+    }
+
+    /// Bytes as they are: `.incbin` when at least `incbin_from` long, else `.byte` lines.
+    fn raw(&self, img: &Image, out: &mut String, lines: &mut usize, span: Span, incbin_from: u64) {
+        let Span { vma, lma, len } = span;
+        if len >= incbin_from {
             let _ = writeln!(out, "/* {vma:x} */\t.incbin \"{}\", {lma:#x}, {len:#x}", self.opts.original);
             *lines += 1;
         } else {
@@ -465,8 +782,119 @@ impl Writer<'_> {
             let bytes = img.data.get(start..end).unwrap_or(&[]).to_vec();
             self.bytes_lines(out, lines, vma, &bytes);
         }
-        len
     }
+
+    /// How far from (`vma`, `lma`), within `len`, the next field or address field is, or the next
+    /// label at or after `labels_from`.
+    fn next_event(&self, vma: u64, lma: u64, len: u64, labels_from: Option<u64>) -> Option<u64> {
+        let n = self.naming.as_ref()?;
+        let label = labels_from.and_then(|f| n.needs.range(f..vma + len).next().map(|&a| a - vma));
+        let field = n.fields.range(lma..lma + len).next().map(|(&o, _)| o - lma);
+        let site = if self.unloaded { None } else { n.sites.range(vma..vma + len).next().map(|(&a, _)| a - vma) };
+        [label, field, site].into_iter().flatten().min()
+    }
+
+    /// What is at `at`: its label (when `labels`), then a field or an address field that fits in
+    /// its length. How many bytes it wrote: none for a label alone.
+    fn event(&mut self, img: &Image, out: &mut String, lines: &mut usize, at: Span, labels: bool, code: bool) -> u64 {
+        let Span { vma, lma, len: left } = at;
+        let Some(n) = &self.naming else { return left };
+        if labels && n.needs.contains(&vma) {
+            let thumb = n.thumb(vma);
+            let mut o = String::new();
+            let mut c = 0usize;
+            self.label(&mut o, &mut c, vma, thumb);
+            out.push_str(&o);
+            *lines += c;
+        }
+        let Some(n) = &self.naming else { return left };
+        if let Some(f) = n.fields.get(&lma).filter(|f| u64::from(f.width) <= left) {
+            let (text, width) = (field_lines(f), f.width);
+            *lines += text.matches('\n').count();
+            out.push_str(&text);
+            self.record(code, vma, lma, width);
+            return u64::from(width);
+        }
+        if let Some(&w) = n.sites.get(&vma).filter(|&&w| !self.unloaded && u64::from(w) <= left)
+            && let Some(v) = value_at(img, vma, w)
+        {
+            let _ = writeln!(out, "\t{} {}", directive(w), n.word(v));
+            *lines += 1;
+            self.record(code, vma, lma, w);
+            return u64::from(w);
+        }
+        // Only a label here: the bytes go on from it. Past a field or address field that didn't
+        // fit, one byte at a time.
+        if !n.fields.contains_key(&lma) && (self.unloaded || !n.sites.contains_key(&vma)) {
+            return 0;
+        }
+        let start = usize::try_from(lma).unwrap_or(usize::MAX);
+        let b = img.data.get(start..start + 1).unwrap_or(&[]).to_vec();
+        self.bytes_lines(out, lines, vma, &b);
+        1
+    }
+
+    /// An address field written as an expression: in code by address, elsewhere by file offset.
+    fn record(&mut self, code: bool, vma: u64, lma: u64, width: u8) {
+        if code {
+            self.split.address_fields.insert(vma, width);
+        } else {
+            self.split.data_fields.insert(lma, width);
+        }
+    }
+
+    /// A copied piece: `.incbin` of the original, with its fields and address fields written as
+    /// expressions in a portable split.
+    fn copied(&mut self, img: &Image, out: &mut String, span: Span) {
+        let Span { vma, lma, len } = span;
+        let mut lines = 0usize;
+        let mut k = 0u64;
+        while k < len {
+            let e = self.next_event(vma + k, lma + k, len - k, None).unwrap_or(len - k) + k;
+            if e > k {
+                self.raw(img, out, &mut lines, Span { vma: vma + k, lma: lma + k, len: e - k }, 1);
+            }
+            if e >= len {
+                break;
+            }
+            k = e + self.event(img, out, &mut lines, Span { vma: vma + e, lma: lma + e, len: len - e }, false, false).max(1);
+        }
+    }
+}
+
+/// Whether running off the end of [`vma`, `vma + len`) can happen: its last instruction, past any
+/// trailing `nop`s, isn't a return, jump or stop (it falls into the next function, or the end
+/// isn't an instruction at all). Padding goes only after a function this says can't.
+fn may_fall_out(img: &Image, mode: Mode, insns: &BTreeMap<u64, u8>, vma: u64, len: u64) -> bool {
+    let mut end = vma + len;
+    while let Some((&a, &l)) = insns.range(vma..end).next_back() {
+        // Bytes after the last instruction written are padding (nops, int3) or can't be told.
+        let mut at = a + u64::from(l);
+        while at < end {
+            let bytes = img.read(at, (end - at).min(16) as usize).unwrap_or(&[]);
+            match decode::decode(mode, bytes, at, false) {
+                Some(i) if (i.kind == Kind::Nop || i.flow == Flow::Stop) && i.len > 0 => at += u64::from(i.len),
+                _ => return true,
+            }
+        }
+        if at != end {
+            return true;
+        }
+        let Some(i) = img.read(a, usize::from(l)).and_then(|b| decode::decode(mode, b, a, false)) else { return true };
+        match i.flow {
+            Flow::Return | Flow::Jump { .. } | Flow::IndirectJump { .. } | Flow::Stop => return false,
+            Flow::Next if i.kind == Kind::Nop => end = a,
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// The code address ranges of `img`: (start, end), sorted.
+pub fn code_spans(img: &Image) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = code_ranges(img).into_iter().map(|(_, a, l)| (a, a + l)).collect();
+    v.sort_unstable();
+    v
 }
 
 /// Split `img` (analysed as `prog`) into assembly. `Err` says why it can't be (a processor whose
@@ -502,13 +930,53 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
     let file_len = img.data.len() as u64;
     let code = code_ranges(img);
     let mapped = mapped_ranges(img);
+    // The code pieces: one per function, and the bytes before a section's first function.
+    let mut plan: Vec<Plan> = Vec::new();
+    let mut copied: Vec<(u64, u64)> = Vec::new();
+    let mut at = 0u64;
+    for (ci, &(off, addr, len)) in code.iter().enumerate() {
+        if off > at {
+            copied.push((at, off - at));
+        }
+        let folder = format!("asm/{}", section_folder(img, addr, ci));
+        let entries: Vec<Found> = found.range(addr..addr + len).map(|(&e, (k, n))| (e, *k, n.clone())).collect();
+        let mut bounds: Vec<(u64, Option<Found>)> = Vec::new();
+        if entries.first().is_none_or(|(e, _, _)| *e > addr) {
+            bounds.push((addr, None));
+        }
+        for f in entries {
+            bounds.push((f.0, Some(f)));
+        }
+        for i in 0..bounds.len() {
+            let start = bounds[i].0;
+            let next = bounds.get(i + 1).map_or(addr + len, |b| b.0);
+            if plan.len() >= MAX_PIECES {
+                return Err(format!("the program has more than {MAX_PIECES} pieces to write"));
+            }
+            plan.push(Plan {
+                span: Span { vma: start, lma: off + (start - addr), len: next - start },
+                section: ci,
+                folder: folder.clone(),
+                func: bounds[i].1.take(),
+            });
+        }
+        at = off + len;
+    }
+    if at < file_len {
+        copied.push((at, file_len - at));
+    }
+    let parts: Vec<Part> = analyses.iter().zip(&modes).zip(&all_starts).map(|(((i, p), &m), s)| Part { img: i, prog: p, mode: m, starts: s }).collect();
+    let mut unproven: Vec<(u64, String)> = Vec::new();
+    let naming = opts.portable.as_ref().map(|port| naming_for(&parts, &plan, &found, &mapped, port, &mut unproven));
     let mut w = Writer {
-        parts: analyses.iter().zip(&modes).zip(&all_starts).map(|(((i, _), &m), s)| Part { img: i, mode: m, starts: s }).collect(),
+        parts,
         opts,
+        naming,
         split: Split {
             mode,
             files: Vec::new(),
             link_script: String::new(),
+            moved_script: None,
             pieces: Vec::new(),
             sections: Vec::new(),
             functions: Vec::new(),
@@ -516,77 +984,48 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
             insns: BTreeMap::new(),
             file_len,
             notes: Vec::new(),
+            unproven,
+            unportable: Vec::new(),
+            address_fields: BTreeMap::new(),
+            data_fields: BTreeMap::new(),
+            absolutes: BTreeSet::new(),
+            ties: Vec::new(),
+            unpadded: 0,
         },
+        unloaded: false,
     };
     let mut used: BTreeSet<String> = BTreeSet::new();
-    let mut copied: Vec<(u64, u64)> = Vec::new();
-    let mut at = 0u64;
     let mut pieces: Vec<Piece> = Vec::new();
-    for (ci, &(off, addr, len)) in code.iter().enumerate() {
-        if off > at {
-            copied.push((at, off - at));
-        }
-        let out_index = ci;
-        let entries: Vec<(u64, usize, String)> = found.range(addr..addr + len).map(|(&e, (k, n))| (e, *k, n.clone())).collect();
-        let folder = format!("asm/{}", section_folder(img, addr, ci));
-        let mut cursor = addr;
-        let mut bounds: Vec<(u64, Option<Found>)> = Vec::new();
-        if entries.first().is_none_or(|(e, _, _)| *e > addr) {
-            bounds.push((addr, None));
-        }
-        for (e, k, n) in &entries {
-            bounds.push((*e, Some((*e, *k, n.clone()))));
-        }
-        for (i, (start, func)) in bounds.iter().enumerate() {
-            let next = bounds.get(i + 1).map_or(addr + len, |b| b.0);
-            if pieces.len() >= MAX_PIECES {
-                return Err(format!("the program has more than {MAX_PIECES} pieces to write"));
-            }
-            let piece_lma = off + (start - addr);
-            let section = format!(".p_{piece_lma:x}");
-            match func {
-                Some((entry, part, name)) => {
-                    let mut sym = symbol_name(name, *entry);
-                    if !used.insert(sym.clone()) {
-                        sym = format!("{sym}_{entry:x}");
-                        used.insert(sym.clone());
-                    }
-                    let file = format!("{folder}/{entry:08x}_{}.s", sym.chars().take(40).collect::<String>());
-                    let (insns, as_bytes, data_bytes) =
-                        w.code_file(*part, &file, &section, Some(&sym), Span { vma: *start, lma: piece_lma, len: next - start });
-                    w.split.functions.push(SplitFunction {
-                        name: sym,
-                        entry: *entry,
-                        file_offset: piece_lma,
-                        end: next,
-                        file: file.clone(),
-                        insns,
-                        as_bytes,
-                        data_bytes,
-                    });
-                    pieces.push(Piece {
-                        lma: piece_lma,
-                        vma: *start,
-                        len: next - start,
-                        kind: PieceKind::Function { entry: *entry },
-                        file,
-                        section,
-                        out: out_index,
-                    });
+    for p in &plan {
+        let Span { vma: start, lma: piece_lma, len } = p.span;
+        let section = format!(".p_{piece_lma:x}");
+        match &p.func {
+            Some((entry, part, name)) => {
+                let mut sym = symbol_name(name, *entry);
+                if !used.insert(sym.clone()) {
+                    sym = format!("{sym}_{entry:x}");
+                    used.insert(sym.clone());
                 }
-                None => {
-                    let file = format!("{folder}/head_{start:08x}.s");
-                    w.code_file(0, &file, &section, None, Span { vma: *start, lma: piece_lma, len: next - start });
-                    pieces.push(Piece { lma: piece_lma, vma: *start, len: next - start, kind: PieceKind::Head, file, section, out: out_index });
-                }
+                let file = format!("{}/{entry:08x}_{}.s", p.folder, sym.chars().take(40).collect::<String>());
+                let (insns, as_bytes, data_bytes) = w.code_file(*part, &file, &section, Some(&sym), p.span);
+                w.split.functions.push(SplitFunction {
+                    name: sym,
+                    entry: *entry,
+                    file_offset: piece_lma,
+                    end: start + len,
+                    file: file.clone(),
+                    insns,
+                    as_bytes,
+                    data_bytes,
+                });
+                pieces.push(Piece { lma: piece_lma, vma: start, len, kind: PieceKind::Function { entry: *entry }, file, section, out: p.section });
             }
-            cursor = next;
+            None => {
+                let file = format!("{}/head_{start:08x}.s", p.folder);
+                w.code_file(0, &file, &section, None, p.span);
+                pieces.push(Piece { lma: piece_lma, vma: start, len, kind: PieceKind::Head, file, section, out: p.section });
+            }
         }
-        let _ = cursor;
-        at = off + len;
-    }
-    if at < file_len {
-        copied.push((at, file_len - at));
     }
     // Copied pieces: one per run of file bytes outside code, split where the mapping changes.
     let mut data = String::from("/* bytes copied from the original as they are: headers, data, everything that isn't code */\n");
@@ -604,8 +1043,14 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
         for pair in cuts.windows(2) {
             let (s, e) = (pair[0], pair[1]);
             let section = format!(".p_{s:x}");
-            let _ = writeln!(data, "\t.section {section},\"a\"\n\t.incbin \"{}\", {s:#x}, {:#x}", opts.original, e - s);
-            copied_pieces.push(Piece { lma: s, vma: copied_vma(&mapped, s), len: e - s, kind: PieceKind::Copied, file: "asm/data.s".into(), section, out: 0 });
+            let _ = writeln!(data, "\t.section {section},\"a\"");
+            // Bytes no segment loads are named by their file offset.
+            let loaded = copied_vma(&mapped, s);
+            let vma = loaded.unwrap_or(s);
+            w.unloaded = loaded.is_none();
+            w.copied(img, &mut data, Span { vma, lma: s, len: e - s });
+            w.unloaded = false;
+            copied_pieces.push(Piece { lma: s, vma, len: e - s, kind: PieceKind::Copied, file: "asm/data.s".into(), section, out: 0 });
         }
     }
     w.split.files.push(("asm/data.s".into(), data));
@@ -625,6 +1070,8 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
         }
         p.out = sections.len() - 1;
     }
+    const DISCARD: &str =
+        "  /DISCARD/ : { *(.comment) *(.note*) *(.ARM.attributes) *(.MIPS.abiflags) *(.reginfo) *(.pdr) *(.gnu.attributes) *(.mdebug*) *(.llvm_addrsig) }\n}\n";
     let mut script = String::from("/* Puts every piece back at its address (VMA) and file offset (AT) */\nSECTIONS\n{\n");
     for (i, s) in sections.iter().enumerate() {
         let _ = writeln!(script, "  {} {:#x} : AT({:#x}) {{", s.name, s.vma, s.lma);
@@ -633,16 +1080,191 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
         }
         script.push_str("  }\n");
     }
-    script.push_str(
-        "  /DISCARD/ : { *(.comment) *(.note*) *(.ARM.attributes) *(.MIPS.abiflags) *(.reginfo) *(.pdr) *(.gnu.attributes) *(.mdebug*) *(.llvm_addrsig) }\n}\n",
-    );
+    script.push_str(DISCARD);
     w.split.link_script = script;
+    if let Some(port) = &opts.portable
+        && let Some((mvma, mlma)) = port.facts.moved_at
+    {
+        let moving = |p: &Piece| !matches!(p.kind, PieceKind::Copied) && port.facts.moving.iter().any(|&(s, e)| p.vma >= s && p.vma < e);
+        let fill = if mode.is_x86() { 0xCC } else { 0 };
+        let mut filler = String::from("/* The moved build: what fills the code's old place (assembled only for it) */\n");
+        let mut script = String::from("/* The moved build: the code in a new place, padded after every function */\nSECTIONS\n{\n");
+        for (i, s) in sections.iter().enumerate() {
+            let _ = writeln!(script, "  {} {:#x} : AT({:#x}) {{", s.name, s.vma, s.lma);
+            for p in pieces.iter().filter(|p| p.out == i) {
+                if moving(p) {
+                    let _ = writeln!(filler, "\t.section .f_{:x},\"ax\"\n\t.fill {:#x}, 1, {fill:#x}", p.lma, p.len);
+                    let _ = writeln!(script, "    *(.f_{:x})", p.lma);
+                } else {
+                    let _ = writeln!(script, "    *({})", p.section);
+                }
+            }
+            script.push_str("  }\n");
+        }
+        let _ = writeln!(script, "  .moved {mvma:#x} : AT({mlma:#x}) {{\n    __moved_start = .;");
+        let crossed = |b: u64| w.split.ties.iter().any(|&(x, y)| x.min(y) < b && b <= x.max(y));
+        let mut unpadded = 0;
+        for p in pieces.iter().filter(|p| moving(p)) {
+            let _ = writeln!(script, "    *({})", p.section);
+            if matches!(p.kind, PieceKind::Function { .. }) && port.pad > 0 {
+                if crossed(p.vma + p.len) || may_fall_out(img, mode, &w.split.insns, p.vma, p.len) {
+                    unpadded += 1;
+                } else {
+                    let _ = writeln!(script, "    . += {:#x};", port.pad);
+                }
+            }
+        }
+        w.split.unpadded = unpadded;
+        let _ = writeln!(script, "    __moved_end = .;\n    . = ALIGN({:#x});\n  }}", port.facts.moved_align.max(1));
+        script.push_str("  __moved_vma = ADDR(.moved);\n  __moved_lma = LOADADDR(.moved);\n  __moved_size = __moved_end - __moved_start;\n");
+        for a in &port.facts.script {
+            let _ = writeln!(script, "  {a}");
+        }
+        script.push_str(DISCARD);
+        w.split.moved_script = Some(script);
+        w.split.files.push((MOVED_FILE.into(), filler));
+    }
+    if let Some(n) = &w.naming {
+        let abs = n.absolutes.borrow();
+        let mut text = String::from("/* Addresses outside the code, as symbols */\n");
+        for a in abs.iter() {
+            let _ = writeln!(text, "\t.globl A_{a:x}\n\t.set A_{a:x}, {a:#x}");
+        }
+        w.split.absolutes = abs.clone();
+        drop(abs);
+        w.split.files.push((ABS_FILE.into(), text));
+    }
     w.split.pieces = pieces;
     w.split.sections = sections;
     if found.is_empty() {
         w.split.notes.push("No functions were found, so every byte is copied as it is".into());
     }
+    if let Some(port) = &opts.portable {
+        w.split.notes.extend(port.facts.notes.iter().cloned());
+    }
     Ok(w.split)
+}
+
+/// Most numbers listed as possibly addresses.
+const MAX_UNPROVEN: usize = 200_000;
+
+/// What a portable split names: every address something proves (a branch target, a RIP-relative
+/// operand, a relocated field, a literal the code loads that is a function, a switch table's
+/// entry) gets a label in code or an absolute symbol elsewhere. Numbers that may be addresses
+/// with nothing proving it go in `unproven`.
+fn naming_for(
+    parts: &[Part],
+    plan: &[Plan],
+    found: &BTreeMap<u64, (usize, String)>,
+    mapped: &[(u64, u64, u64)],
+    port: &Portable,
+    unproven: &mut Vec<(u64, String)>,
+) -> Naming {
+    let mut code: Vec<(u64, u64)> = plan.iter().map(|p| (p.span.vma, p.span.vma + p.span.len)).collect();
+    code.sort_unstable();
+    let mut n = Naming {
+        code,
+        pieces: plan.iter().map(|p| (p.span.vma, (p.span.vma + p.span.len, p.func.as_ref().map_or(0, |f| f.1)))).collect(),
+        thumb_parts: parts.iter().map(|p| p.mode == Mode::T32).collect(),
+        needs: port.facts.names.clone(),
+        sites: port.facts.sites.clone(),
+        fields: port.facts.fields.clone(),
+        absolutes: RefCell::new(BTreeSet::new()),
+    };
+    let Some(first) = parts.first() else { return n };
+    let img = first.img;
+    let image_has = |a: u64| mapped.iter().any(|&(_, va, l)| a >= va && a - va < l);
+    let note = |a: u64, why: &str, list: &mut Vec<(u64, String)>| {
+        if list.len() < MAX_UNPROVEN {
+            list.push((a, why.to_string()));
+        }
+    };
+    for p in plan {
+        n.needs.insert(p.span.vma);
+        let part = p.func.as_ref().map_or(0, |f| f.1);
+        let Some(&Part { img: pimg, mode, starts, .. }) = parts.get(part) else { continue };
+        for (&a, &l) in starts.range(p.span.vma..p.span.vma + p.span.len) {
+            let Some(bytes) = pimg.read(a, usize::from(l)) else { continue };
+            let Some(insn) = craft_anything_disasm::decode(mode, bytes, a, false) else { continue };
+            if let craft_anything_disasm::Flow::Jump { target } | craft_anything_disasm::Flow::Cond { target } | craft_anything_disasm::Flow::Call { target } =
+                insn.flow
+                && n.in_code(target)
+            {
+                n.needs.insert(target);
+            }
+            for f in gas::x86_fields(mode, bytes, a) {
+                match f.kind {
+                    gas::FieldKind::IpRel { target } if n.in_code(target) => {
+                        n.needs.insert(target);
+                    }
+                    gas::FieldKind::Value { value }
+                        if mode == Mode::X32 && f.size == 4 && !n.sites.contains_key(&(a + u64::from(f.offset))) && n.in_code(value) =>
+                    {
+                        note(a, "a number that is the address of code, with no relocation to prove it one", unproven);
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(mode, Mode::A32 | Mode::T32) {
+                // A literal the code loads: a function's address, or maybe some other address.
+                for &r in &insn.refs {
+                    let Some(w) = value_at(pimg, r, 4) else { continue };
+                    let entry = if found.contains_key(&(w & !1)) { Some(w & !1) } else { None };
+                    match (entry, offset_of(mapped, r)) {
+                        (Some(t), Some(off)) => {
+                            n.needs.insert(t);
+                            let text = format!(".word {}", n.word(w));
+                            n.fields.entry(off).or_insert(Field { width: 4, text, moved: None });
+                        }
+                        _ if image_has(w & !1) && w > 0xFFFF => note(r, "a literal that may be an address", unproven),
+                        _ => {}
+                    }
+                }
+            }
+            if mode.is_mips() && bytes.len() == 4 {
+                let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if word >> 26 == 0x0F {
+                    let hi = u64::from(word & 0xFFFF) << 16;
+                    if image_has(hi) || image_has(hi + 0xFFFF) {
+                        note(a, "lui: the upper half of what may be an address", unproven);
+                    }
+                }
+            }
+        }
+    }
+    // A proven address field's value, and a switch table's entries.
+    let site_values: Vec<u64> = n.sites.iter().filter_map(|(&s, &w)| value_at(img, s, w)).collect();
+    for v in site_values {
+        let t = n.target(v);
+        if n.in_code(t) {
+            n.needs.insert(t);
+        }
+    }
+    for part in parts {
+        for f in part.prog.functions.values() {
+            for t in &f.jump_tables {
+                let es = t.entry_size;
+                for (i, &target) in t.entries.iter().enumerate() {
+                    let at = t.table.wrapping_add(u64::from(es) * i as u64);
+                    if n.sites.contains_key(&at) || !n.in_code(target) {
+                        continue;
+                    }
+                    let (Some(off), Some(raw)) = (offset_of(mapped, at), value_at(part.img, at, es)) else { continue };
+                    // An entry is the target's distance from the table, or the target itself.
+                    let relative = (t.table as i64).wrapping_add(i64::from(raw as u32 as i32)) as u64 == target;
+                    let text = match es {
+                        4 if relative => format!(".long {} - . + {:#x}", n.sym(target), 4 * i),
+                        4 if n.target(raw) == target => format!(".long {}", n.word(raw)),
+                        8 if raw == target => format!(".quad {}", n.sym(target)),
+                        _ => continue,
+                    };
+                    n.needs.insert(target);
+                    n.fields.entry(off).or_insert(Field { width: es, text, moved: None });
+                }
+            }
+        }
+    }
+    n
 }
 
 /// The folder a code section's files go in: its name, made safe, with its index.
@@ -702,7 +1324,7 @@ mod tests {
     #[test]
     fn instructions_asked_for_as_bytes_are_bytes() {
         let (img, prog) = image();
-        let s = match split(&img, &prog, &Options { as_bytes: BTreeSet::from([0x1001]), labels: true, original: "o".into(), extents: Vec::new() }) {
+        let s = match split(&img, &prog, &Options { as_bytes: BTreeSet::from([0x1001]), labels: true, original: "o".into(), ..Options::default() }) {
             Ok(s) => s,
             Err(e) => panic!("{e}"),
         };
@@ -762,6 +1384,70 @@ mod tests {
         assert!(a.contains(".arm") && a.contains("bx r0") && !a.contains(".thumb"), "{a}");
         // The branch to another piece can't name its target by number: bytes.
         assert!(t.contains(".thumb") && t.contains("movs") && t.contains(".byte 0xf9, 0xe7"), "{t}");
+    }
+
+    #[test]
+    fn a_portable_split_names_addresses_and_labels_them_once() {
+        let (img, prog) = image();
+        // A label wanted inside the data after g, and a proven pointer to f in that data.
+        let mut facts = crate::reasm_portable::Facts::default();
+        facts.names.insert(0x1020);
+        facts.sites.insert(0x1030, 4);
+        let mut code = img.data.to_vec();
+        code[0x30..0x34].copy_from_slice(&0x1000u32.to_le_bytes());
+        let img = Image::raw_as(Arc::from(code), Mode::X32, 0x1000);
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts, pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        let all: String = s.files.iter().map(|(_, t)| t.as_str()).collect();
+        // The call to g, in another file, names g's label; g's file defines it.
+        assert!(all.contains("call L_100c") && all.contains("L_100c:"), "{all}");
+        assert_eq!(all.matches("L_1020:").count(), 1, "{all}");
+        assert!(all.contains(".long L_1000"), "{all}");
+        assert_eq!(s.address_fields.get(&0x1030), Some(&4));
+    }
+
+    #[test]
+    fn bytes_no_segment_loads_take_no_address_fields() {
+        // The first 0x100 bytes load at 0x100; the rest load nowhere. A proven pointer site at
+        // address 0x180 has the same number as the unloaded byte at file offset 0x180.
+        let mut code = vec![0x31, 0xC0, 0xC3];
+        code.resize(0x300, 0xAA);
+        let mut img = Image::raw_as(Arc::from(code), Mode::X32, 0x100);
+        for s in &mut img.bin.sections {
+            s.file_size = s.file_size.min(0x100);
+        }
+        let prog = match Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl) {
+            Ok(p) => p,
+            Err(e) => panic!("{e}"),
+        };
+        let mut facts = crate::reasm_portable::Facts::default();
+        facts.sites.insert(0x180, 4);
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts, pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(s.data_fields.is_empty(), "{:?}", s.data_fields);
+    }
+
+    #[test]
+    fn the_moved_build_pads_only_where_a_function_cant_run_on() {
+        // f: xor eax, eax, then on into g: xor eax, eax; ret; nop (padding). h: ret. All are
+        // known starts; padding goes after g and h only.
+        let (img, prog) = analysed(vec![0x31, 0xC0, 0x31, 0xC0, 0xC3, 0x90, 0xC3], Mode::X32, 0x1000, &[0x1000, 0x1002, 0x1006], true);
+        let mut facts = crate::reasm_portable::Facts { moved_at: Some((0x2000, 0x10)), moving: vec![(0x1000, 0x1007)], ..Default::default() };
+        facts.moved_align = 1;
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts, pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(s.functions.len(), 3);
+        let script = s.moved_script.unwrap_or_default();
+        assert_eq!(script.matches(". += 0x10;").count(), 2, "{script}");
     }
 
     #[test]

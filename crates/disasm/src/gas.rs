@@ -203,6 +203,74 @@ fn x86(bits: u32, bytes: &[u8], addr: u64, name: &dyn Fn(u64, Use) -> Option<Str
     Some(Line { text: format!("\t{hints}{body}"), len: ins.len() })
 }
 
+/// What an x86 instruction's constant field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A branch's distance to `target`, measured from the instruction's end.
+    Branch { target: u64 },
+    /// A RIP-relative operand's distance to `target`, measured from the instruction's end.
+    IpRel { target: u64 },
+    /// A displacement or immediate holding `value` as it is (an address only where something
+    /// proves it, such as a base relocation at the field).
+    Value { value: u64 },
+}
+
+/// A constant field of an x86 instruction: where it is (bytes from the instruction's start), its
+/// size, and what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddrField {
+    pub offset: u8,
+    pub size: u8,
+    pub kind: FieldKind,
+}
+
+/// The constant fields of the x86 instruction at `addr` (its bytes start `bytes`): branch
+/// distances, displacements and immediates. Empty for other processors and invalid bytes.
+pub fn x86_fields(mode: Mode, bytes: &[u8], addr: u64) -> Vec<AddrField> {
+    let bits = match mode {
+        Mode::X32 => 32,
+        Mode::X64 => 64,
+        _ => return Vec::new(),
+    };
+    let mut dec = Decoder::with_ip(bits, bytes, addr, DecoderOptions::NONE);
+    if !dec.can_decode() {
+        return Vec::new();
+    }
+    let ins = dec.decode();
+    if ins.is_invalid() {
+        return Vec::new();
+    }
+    let co = dec.get_constant_offsets(&ins);
+    let branch = (0..ins.op_count()).any(|op| matches!(ins.op_kind(op), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64));
+    let value_at = |off: usize, size: usize| -> u64 {
+        let mut b = [0u8; 8];
+        if let Some(s) = bytes.get(off..off + size.min(8)) {
+            b[..s.len()].copy_from_slice(s);
+        }
+        u64::from_le_bytes(b)
+    };
+    let mut v = Vec::new();
+    if co.has_displacement() {
+        let kind = if branch {
+            FieldKind::Branch { target: ins.near_branch_target() }
+        } else if ins.is_ip_rel_memory_operand() {
+            FieldKind::IpRel { target: ins.ip_rel_memory_address() }
+        } else {
+            FieldKind::Value { value: value_at(co.displacement_offset(), co.displacement_size()) }
+        };
+        v.push(AddrField { offset: co.displacement_offset() as u8, size: co.displacement_size() as u8, kind });
+    }
+    if co.has_immediate() {
+        let kind = if branch && !co.has_displacement() {
+            FieldKind::Branch { target: ins.near_branch_target() }
+        } else {
+            FieldKind::Value { value: value_at(co.immediate_offset(), co.immediate_size()) }
+        };
+        v.push(AddrField { offset: co.immediate_offset() as u8, size: co.immediate_size() as u8, kind });
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +321,26 @@ mod tests {
         // MIPS: jal 0x80010100 named.
         let jal = line(Mode::Mips32, &[0x0C, 0x00, 0x40, 0x40], 0x8000_0000, &|a, _| (a == 0x8001_0100).then(|| "f".to_string())).map(|l| l.text);
         assert!(jal.as_deref().is_some_and(|t| t.ends_with("jal f")), "{jal:?}");
+    }
+
+    #[test]
+    fn x86_fields_say_where_addresses_are() {
+        // call rel32 at 0x1000 to 0x1010: a branch field at 1, 4 bytes.
+        let call = x86_fields(Mode::X32, &[0xE8, 0x0B, 0, 0, 0], 0x1000);
+        assert_eq!(call, vec![AddrField { offset: 1, size: 4, kind: FieldKind::Branch { target: 0x1010 } }]);
+        // mov eax, [rip+0x10] at 0x1000 (6 bytes): RIP-relative to 0x1016.
+        let rip = x86_fields(Mode::X64, &[0x8B, 0x05, 0x10, 0, 0, 0], 0x1000);
+        assert_eq!(rip, vec![AddrField { offset: 2, size: 4, kind: FieldKind::IpRel { target: 0x1016 } }]);
+        // mov dword [0x404000], 0x401000: a displacement and an immediate, both values.
+        let both = x86_fields(Mode::X32, &[0xC7, 0x05, 0x00, 0x40, 0x40, 0x00, 0x00, 0x10, 0x40, 0x00], 0x1000);
+        assert_eq!(
+            both,
+            vec![
+                AddrField { offset: 2, size: 4, kind: FieldKind::Value { value: 0x404000 } },
+                AddrField { offset: 6, size: 4, kind: FieldKind::Value { value: 0x401000 } }
+            ]
+        );
+        assert!(x86_fields(Mode::A32, &[0, 0, 0, 0], 0).is_empty());
     }
 
     #[test]

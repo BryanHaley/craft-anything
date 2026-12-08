@@ -109,8 +109,15 @@ pub struct JumpTable {
     #[serde(with = "hex_addr")]
     pub table: u64,
     pub entry_size: u8,
+    /// Every target once, sorted.
     #[serde(with = "hex_addr::vec")]
     pub targets: Vec<u64>,
+    /// Entry `i`'s target, in table order.
+    #[serde(skip)]
+    pub entries: Vec<u64>,
+    /// A compare before the jump bounds the index: the table has exactly that many entries.
+    #[serde(skip)]
+    pub bounded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1041,6 +1048,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         consts.keep("r2", toc);
     }
     let mut recent: VecDeque<Insn> = VecDeque::new();
+    // Each register's `lea reg, [rip+T]` anywhere in the function so far: a switch's table base
+    // loaded once before a loop. `None` once it is given two different addresses.
+    let mut leas: BTreeMap<String, Option<u64>> = BTreeMap::new();
     let first = first_real(img, entry);
     while let Some(start) = work.pop() {
         let mut a = start;
@@ -1171,12 +1181,18 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
-                    } else if let Some(mut jt) = jump_table(img, &recent, &ins) {
+                    } else if let Some(mut jt) = jump_table(img, &recent, &leas, &ins) {
                         // A switch stays inside its own function: entries outside the known
                         // function starts around the jump were read past the table's end.
                         let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
                         let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
                         jt.targets.retain(|&t| t >= lo && t < hi);
+                        // An unbounded table ends at its first entry outside.
+                        if !jt.bounded
+                            && let Some(k) = jt.entries.iter().position(|&t| t < lo || t >= hi)
+                        {
+                            jt.entries.truncate(k);
+                        }
                         for &t in &jt.targets {
                             sc.xrefs.push(Xref { from: a, to: t, kind: XrefKind::Jump });
                             // A table entry on another function's entry is a tail (or the table was
@@ -1203,6 +1219,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     break;
                 }
                 Flow::Stop => break,
+            }
+            if let (Kind::Lea, Some(Op::Reg(r)), Some(Op::Mem(m))) = (ins.kind, ins.ops.first(), ins.ops.get(1)) {
+                let t = m.addr;
+                leas.entry(r.clone()).and_modify(|v| *v = v.filter(|&o| Some(o) == t)).or_insert(t);
             }
             if recent.len() >= 12 {
                 recent.pop_front();
@@ -1240,18 +1260,16 @@ fn first_real(img: &Image, entry: u64) -> u64 {
 }
 
 /// Recover a jump table for an indirect jump, from the instructions just before it.
-fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTable> {
+fn jump_table(img: &Image, recent: &VecDeque<Insn>, leas: &BTreeMap<String, Option<u64>>, jmp: &Insn) -> Option<JumpTable> {
     if let Some(mode) = img.mode.filter(|m| m.is_mips()) {
         return mips_jump_table(img, mode, recent, jmp);
     }
-    let bound = recent
-        .iter()
-        .rev()
-        .find_map(|i| match (i.kind, i.ops.get(1)) {
-            (Kind::Cmp, Some(Op::Imm(n))) if *n >= 0 && *n < 4096 => Some(*n as usize + 1),
-            _ => None,
-        })
-        .unwrap_or(256);
+    let cmp = recent.iter().rev().find_map(|i| match (i.kind, i.ops.get(1)) {
+        (Kind::Cmp, Some(Op::Imm(n))) if *n >= 0 && *n < 4096 => Some(*n as usize + 1),
+        _ => None,
+    });
+    let bound = cmp.unwrap_or(256);
+    let bounded = |t: Option<JumpTable>| t.map(|t| JumpTable { bounded: cmp.is_some() && t.entries.len() == bound, ..t });
     let ptr = img.pointer_size();
     // Absolute table: jmp [table + idx*ptr].
     if let Some(Op::Mem(m)) = jmp.ops.first()
@@ -1260,7 +1278,7 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         && (m.scale as u64 == ptr)
     {
         let table = m.disp as u64;
-        return read_table(img, jmp.addr, table, ptr as u8, bound, |v| v);
+        return bounded(read_table(img, jmp.addr, table, ptr as u8, bound, |v| v));
     }
     let Some(Op::Reg(_)) = jmp.ops.first() else { return None };
     // Absolute table loaded into a register: mov reg, [table + idx*ptr]; jmp reg.
@@ -1268,18 +1286,23 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         (Kind::Mov, Some(Op::Mem(m))) if m.base.is_none() && m.index.is_some() && u64::from(m.scale) == ptr => Some(m.clone()),
         _ => None,
     }) {
-        return read_table(img, jmp.addr, m.disp as u64, ptr as u8, bound, |v| v);
+        return bounded(read_table(img, jmp.addr, m.disp as u64, ptr as u8, bound, |v| v));
     }
-    // Relative table (PIC): lea base, [rip+T]; movsxd r, [base + idx*4]; add r, base; jmp r.
-    let has_movsx = recent.iter().any(|i| matches!((i.kind, i.ops.get(1)), (Kind::MovSx, Some(Op::Mem(m))) if m.index.is_some() && m.scale == 4));
-    let table = recent.iter().rev().find_map(|i| match (i.kind, i.ops.get(1)) {
-        (Kind::Lea, Some(Op::Mem(m))) => m.addr,
+    // Relative table (PIC): lea base, [rip+T]; movsxd r, [base + idx*4]; add r, base; jmp r. The
+    // lea is in the same block, or earlier in the function (a base kept in a register).
+    let base = recent.iter().rev().find_map(|i| match (i.kind, i.ops.get(1)) {
+        (Kind::MovSx, Some(Op::Mem(m))) if m.index.is_some() && m.scale == 4 => Some(m.base.clone()),
         _ => None,
-    })?;
-    if !has_movsx {
-        return None;
-    }
-    read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64))
+    })??;
+    let near = recent.iter().rev().find_map(|i| match (i.kind, i.ops.first(), i.ops.get(1)) {
+        (Kind::Lea, Some(Op::Reg(r)), Some(Op::Mem(m))) if *r == base => Some(m.addr),
+        _ => None,
+    });
+    let table = match near {
+        Some(t) => t?,
+        None => (*leas.get(&base)?)?,
+    };
+    bounded(read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64)))
 }
 
 /// A MIPS switch: `sltiu` bounds the index, and the jump goes through the entry the address
@@ -1318,7 +1341,7 @@ fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode
     let mut uniq = targets.clone();
     uniq.sort_unstable();
     uniq.dedup();
-    Some(JumpTable { site, table, entry_size: size, targets: uniq })
+    Some(JumpTable { site, table, entry_size: size, targets: uniq, entries: targets, bounded: false })
 }
 
 fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> (Function, Vec<Xref>, bool) {
@@ -1900,6 +1923,57 @@ mod tests {
         assert!(caller.blocks.iter().all(|b| b.end <= 0x1080), "{:?}", caller.blocks);
         assert_eq!(caller.jump_tables.first().map(|t| t.targets.clone()), Some(vec![0x1010, 0x1011]));
         assert_eq!(p.functions.get(&0x1080).map(|f| f.insn_count), Some(9));
+    }
+
+    #[test]
+    fn a_switch_table_keeps_each_entry_in_its_place() {
+        // As above, with the cases in the table in reverse order: 0x1011, 0x1010, then the callee.
+        let mut code = vec![0xcc; 0x140];
+        code[..12].copy_from_slice(&[0xe8, 0x7b, 0, 0, 0, 0xff, 0x24, 0xc5, 0x00, 0x11, 0, 0]);
+        code[0x10..0x12].copy_from_slice(&[0xc3, 0xc3]);
+        code[0x80..0x89].copy_from_slice(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+        for (i, t) in [0x1011u64, 0x1010, 0x1085, 0].iter().enumerate() {
+            code[0x100 + i * 8..0x108 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        let raw = Image::raw(Arc::from(code), craft_anything_formats::Arch::X86_64, 0x1000);
+        let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
+        let t = p.functions.get(&0x1000).and_then(|f| f.jump_tables.first());
+        assert_eq!(t.map(|t| t.entries.clone()), Some(vec![0x1011, 0x1010]));
+    }
+
+    #[test]
+    fn a_switch_whose_table_base_was_loaded_long_before_is_found() {
+        // lea r12, [rip+0x1100 table]; 13 nops; cmp eax, 1; ja out; movsxd rax, [r12+rax*4];
+        // add rax, r12; jmp rax. Cases 0x1023, 0x1022 (ret each); out: 0x1024 ret.
+        let mut code = vec![0x4c, 0x8d, 0x25, 0xf9, 0x00, 0x00, 0x00];
+        code.extend([0x90; 13]);
+        code.extend([0x83, 0xf8, 0x01, 0x77, 0x0b, 0x49, 0x63, 0x04, 0x84, 0x4c, 0x01, 0xe0, 0xff, 0xe0, 0xc3, 0xc3, 0xc3]);
+        code.resize(0x140, 0xcc);
+        for (i, t) in [0x1023i64, 0x1022].iter().enumerate() {
+            code[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&((t - 0x1100) as i32).to_le_bytes());
+        }
+        let raw = Image::raw(Arc::from(code), craft_anything_formats::Arch::X86_64, 0x1000);
+        let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
+        let t = p.functions.get(&0x1000).and_then(|f| f.jump_tables.first());
+        assert_eq!(t.map(|t| (t.table, t.entries.clone())), Some((0x1100, vec![0x1023, 0x1022])));
+    }
+
+    #[test]
+    fn a_bounded_switch_keeps_a_case_on_another_function_start() {
+        // As above, with 0x1023 also known as a function start (found after padding, say): the
+        // compare says the table has two entries, so both stay.
+        let mut code = vec![0x4c, 0x8d, 0x25, 0xf9, 0x00, 0x00, 0x00];
+        code.extend([0x90; 13]);
+        code.extend([0x83, 0xf8, 0x01, 0x77, 0x0b, 0x49, 0x63, 0x04, 0x84, 0x4c, 0x01, 0xe0, 0xff, 0xe0, 0xc3, 0xc3, 0xc3]);
+        code.resize(0x140, 0xcc);
+        for (i, t) in [0x1023i64, 0x1022].iter().enumerate() {
+            code[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&((t - 0x1100) as i32).to_le_bytes());
+        }
+        let mut raw = Image::raw(Arc::from(code), craft_anything_formats::Arch::X86_64, 0x1000);
+        raw.bin.function_starts.push(0x1023);
+        let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
+        let t = p.functions.get(&0x1000).and_then(|f| f.jump_tables.first());
+        assert_eq!(t.map(|t| t.entries.clone()), Some(vec![0x1023, 0x1022]));
     }
 
     #[test]
