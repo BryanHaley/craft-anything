@@ -9,6 +9,7 @@ use super::program_facts_tools::{RawLoad, analyse_side_with};
 use crate::compilers::{self, Runs};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::reasm::{self, Options, Split};
+use craft_anything_analysis::reasm_context;
 use craft_anything_disasm::Mode;
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::process::{Cancel, Process, printable_command};
@@ -108,6 +109,11 @@ pub struct SplitParams {
     /// Bytes of padding after every function in the moved build (at most 4096, default 16).
     #[serde(default = "default_pad")]
     pub pad: u64,
+    /// Write what the program says about names and types (context/context.json) and C source
+    /// skeletons (include/, src/) in which every function is its assembly, and build them
+    /// (default true).
+    #[serde(default = "yes")]
+    pub context: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -115,9 +121,10 @@ pub struct SplitParams {
 pub struct BuildParams {
     /// Absolute path of a folder native_reasm_split wrote.
     pub folder: String,
-    /// Which build: "original" (every piece at its address, compared with the original) or
-    /// "moved" (the code in a new place, padded after every function; portable splits of PE and
-    /// ELF programs). Default "original".
+    /// Which build: "original" (every piece at its address, compared with the original), "moved"
+    /// (the code in a new place, padded after every function; portable splits of PE and ELF
+    /// programs) or "skeleton" (the C skeletons compiled, then assembled and linked like the
+    /// original, and compared with it). Default "original".
     #[serde(default)]
     pub layout: Option<String>,
     /// Time for the build (at most 7200 seconds, default 1800).
@@ -171,9 +178,22 @@ pub struct Manifest {
     /// The moved build's assembler runs (in build-moved/); empty when there is none.
     #[serde(default)]
     pub moved_units: Vec<String>,
+    /// How the C skeletons build, when there are some.
+    #[serde(default)]
+    pub skeleton: Option<SkeletonBuild>,
     pub functions: Vec<ManifestFunction>,
     /// Instructions written as bytes, by address.
     pub as_bytes: Vec<u64>,
+}
+
+/// The C skeletons' build: each source compiled to assembly (`<compiler> <args> -o <unit>.s
+/// <source>`), then assembled and linked like the original.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkeletonBuild {
+    pub compiler: Assembler,
+    pub sources: Vec<String>,
+    /// build-skeleton/<name>, one per source.
+    pub units: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,6 +285,56 @@ fn toolchain(ctx: &Ctx<'_>, mode: Mode, deadline: Instant) -> Result<Tools, Tool
     Ok((asm, linker, objcopy))
 }
 
+/// The compiler that turns a skeleton's C into assembly for `mode`: the store's clang where it
+/// has the target, else GCC for it in WSL.
+fn skeleton_compiler(ctx: &Ctx<'_>, mode: Mode, deadline: Instant) -> Result<Assembler, ToolError> {
+    const C_ARGS: [&str; 7] = ["-S", "-O0", "-ffreestanding", "-nostdinc", "-fno-asynchronous-unwind-tables", "-fno-ident", "-w"];
+    let store = ctx.session.settings.engine_store_dir();
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let clang = |target: &str, extra: &[&str]| -> Result<Assembler, ToolError> {
+        let bin = store_llvm(&store)
+            .ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("Craft Anything's engine store ({}) has no LLVM with clang", store.display())))?;
+        Ok(Assembler {
+            kind: "clang".into(),
+            program: bin.join(format!("clang{exe}")).display().to_string(),
+            runs_in: "host".into(),
+            // Its inline assembly passes through as written: clang would otherwise parse it and
+            // print it back in its own form, with other encodings.
+            args: [format!("--target={target}"), "-fno-integrated-as".into()]
+                .into_iter()
+                .chain(extra.iter().chain(C_ARGS.iter()).map(|s| s.to_string()))
+                .collect(),
+        })
+    };
+    match mode {
+        Mode::X32 => clang("i686-elf", &[]),
+        Mode::X64 => clang("x86_64-elf", &[]),
+        Mode::T32 | Mode::A32 => clang("armv4t-none-eabi", &["-mcpu=arm7tdmi"]),
+        m if m.is_mips() => {
+            let (name, endian) = match m {
+                Mode::Mips32 | Mode::Mips64 => ("mips-linux-gnu-gcc", "-EB"),
+                _ => ("mipsel-linux-gnu-gcc", "-EL"),
+            };
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
+            let (distro, path) = compilers::wsl_program(name, left, &cancel_of(ctx)).ok_or_else(|| {
+                ToolError::new(ErrorCode::NotFound, format!("No WSL distribution here has {name}, which compiles the MIPS skeletons"))
+                    .with_remediation("Install GCC for MIPS in WSL (Ubuntu: gcc-mips-linux-gnu).")
+            })?;
+            Ok(Assembler {
+                kind: "gcc".into(),
+                program: path,
+                runs_in: format!("wsl:{distro}"),
+                args: C_ARGS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .chain(["-mno-abicalls", "-fno-pic", "-G0", "-march=vr4300", "-mabi=32", "-mfp32", endian].map(String::from))
+                    .collect(),
+            })
+        }
+        m => Err(ToolError::invalid(format!("no compiler for {} skeletons", m.name()))),
+    }
+}
+
 /// The folder to write: absolute, and empty or an earlier split's.
 fn checked_folder(folder: &str) -> Result<PathBuf, ToolError> {
     let f = PathBuf::from(folder);
@@ -335,7 +405,7 @@ fn write_units(folder: &Path, split: &Split, layout: Layout) -> Result<Vec<Strin
 fn assemble_argv(asm: &Assembler, unit: &str, layout: Layout) -> Vec<String> {
     // The moved build's files say what differs with `.ifdef MOVED`.
     let moved: Vec<String> = match (layout, asm.kind.as_str()) {
-        (Layout::Original, _) => Vec::new(),
+        (Layout::Original | Layout::Skeleton, _) => Vec::new(),
         (Layout::Moved, "clang") => vec!["-Wa,--defsym,MOVED=1".into()],
         (Layout::Moved, _) => vec!["--defsym".into(), "MOVED=1".into()],
     };
@@ -348,6 +418,10 @@ fn assemble_argv(asm: &Assembler, unit: &str, layout: Layout) -> Vec<String> {
 
 /// `lenient`: write the output even when a reference doesn't fit (a branch out of range), as
 /// the rounds that find instructions assembled to another length need it to see where each landed.
+fn compile_argv(c: &Assembler, source: &str, unit: &str) -> Vec<String> {
+    std::iter::once(c.program.clone()).chain(c.args.iter().cloned()).chain(["-o".to_string(), format!("{unit}.s"), source.to_string()]).collect()
+}
+
 fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
     let mut v = vec![m.linker.clone(), "-T".into(), layout.script().into(), "--no-check-sections".into(), "-o".into(), format!("{}/out.elf", layout.dir())];
     if lenient {
@@ -372,6 +446,7 @@ fn objcopy_argv(m: &Manifest, layout: Layout) -> Vec<String> {
 enum Layout {
     Original,
     Moved,
+    Skeleton,
 }
 
 impl Layout {
@@ -379,12 +454,13 @@ impl Layout {
         match self {
             Layout::Original => "build",
             Layout::Moved => "build-moved",
+            Layout::Skeleton => "build-skeleton",
         }
     }
 
     fn script(self) -> &'static str {
         match self {
-            Layout::Original => "link.ld",
+            Layout::Original | Layout::Skeleton => "link.ld",
             Layout::Moved => "link-moved.ld",
         }
     }
@@ -393,6 +469,7 @@ impl Layout {
         match self {
             Layout::Original => &m.units,
             Layout::Moved => &m.moved_units,
+            Layout::Skeleton => m.skeleton.as_ref().map_or(&[], |k| &k.units),
         }
     }
 }
@@ -433,6 +510,21 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
     }
     let _ = std::fs::remove_file(folder.join(format!("{}/out.elf", layout.dir())));
     let _ = std::fs::remove_file(folder.join(format!("{}/out.bin", layout.dir())));
+    // The skeletons: each C file compiled to the assembly the units assemble.
+    if let (Layout::Skeleton, Some(k)) = (layout, &m.skeleton) {
+        let cruns = Runs::parse(&k.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", k.compiler.runs_in)))?;
+        let mut out = Built { errors: Vec::new(), failed: None, commands: Vec::new() };
+        std::fs::create_dir_all(folder.join(layout.dir())).map_err(|e| ToolError::io(folder.join(layout.dir()).display(), e))?;
+        for (src, u) in k.sources.iter().zip(&k.units) {
+            let _ = std::fs::remove_file(folder.join(format!("{u}.s")));
+            let r = run(&compile_argv(&k.compiler, src, u), &cruns, folder, deadline, cancel)?;
+            out.commands.push(r.line.clone());
+            if let Some(why) = r.failed {
+                out.failed = Some((r.line, format!("{why}: {}", excerpt(&r.output))));
+                return Ok(out);
+            }
+        }
+    }
     let next = AtomicUsize::new(0);
     let results: Vec<Result<Ran, ToolError>> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..WORKERS.min(units.len().max(1)))
@@ -545,6 +637,7 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
         sections: split.sections.iter().map(|s| s.name.clone()).collect(),
         units,
         moved_units: Vec::new(),
+        skeleton: None,
         functions: split
             .functions
             .iter()
@@ -566,14 +659,18 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
 /// A script that runs the recorded commands, for building without Craft Anything.
 fn script(m: &Manifest, layout: Layout) -> (String, String) {
     let runs = Runs::parse(&m.assembler.runs_in).unwrap_or(Runs::Host);
-    let mut lines: Vec<Vec<String>> = layout
-        .units(m)
-        .iter()
-        .map(|u| {
-            let argv = assemble_argv(&m.assembler, u, layout);
-            runs.command(&argv[0], &argv[1..])
-        })
-        .collect();
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    if let (Layout::Skeleton, Some(k)) = (layout, &m.skeleton) {
+        let cruns = Runs::parse(&k.compiler.runs_in).unwrap_or(Runs::Host);
+        for (src, u) in k.sources.iter().zip(&k.units) {
+            let argv = compile_argv(&k.compiler, src, u);
+            lines.push(cruns.command(&argv[0], &argv[1..]));
+        }
+    }
+    lines.extend(layout.units(m).iter().map(|u| {
+        let argv = assemble_argv(&m.assembler, u, layout);
+        runs.command(&argv[0], &argv[1..])
+    }));
     lines.push(link_argv(m, layout, false));
     lines.push(objcopy_argv(m, layout));
     let quote = |a: &String| if a.contains([' ', '"', '&', '(', ')']) { format!("\"{a}\"") } else { a.clone() };
@@ -745,7 +842,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let cancel = cancel_of(ctx);
     std::fs::create_dir_all(&folder).map_err(|e| ToolError::io(folder.display(), e))?;
     // What an earlier split wrote goes, so no stale file is left among the new ones.
-    for sub in ["asm", "build"] {
+    for sub in ["asm", "build", "build-moved", "build-skeleton", "src", "include", "context"] {
         let d = folder.join(sub);
         if d.is_dir() {
             std::fs::remove_dir_all(&d).map_err(|e| ToolError::io(d.display(), e))?;
@@ -814,8 +911,46 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if split.moved_script.is_some() {
         m.moved_units = write_units(&folder, &split, Layout::Moved)?;
     }
+    // Context: names and types with their evidence, and skeletons in which every function is its
+    // assembly.
+    let mut context = Value::Null;
+    if p.context {
+        let cx = reasm_context::context(&analyses, &split);
+        write(&folder.join("context/context.json"), &serde_json::to_vec_pretty(&cx).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+        let files = reasm_context::skeleton(&cx, &split, mode, &[reasm::MOVED_FILE]);
+        let mut sources = Vec::new();
+        for (name, text) in &files {
+            write(&folder.join(name), text.as_bytes())?;
+            if name.ends_with(".c") {
+                sources.push(name.clone());
+            }
+        }
+        let units: Vec<String> =
+            sources.iter().map(|s| format!("{}/{}", Layout::Skeleton.dir(), s.trim_start_matches("src/").trim_end_matches(".c"))).collect();
+        let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
+        for n in &cx.functions {
+            *by_source.entry(n.source.split(" at 0x").next().unwrap_or(&n.source).split(" (").next().unwrap_or("").to_string()).or_default() += 1;
+        }
+        let compiler = skeleton_compiler(ctx, mode, deadline);
+        context = json!({
+            "written": ["context/context.json", "include/context.h", "src/"],
+            "functions_named": cx.functions.len(),
+            "named_by": by_source,
+            "globals_named": cx.globals.len(),
+            "prototypes": cx.prototypes.len(),
+            "prototypes_with_arguments": cx.prototypes.iter().filter(|p| !p.params.is_empty()).count(),
+            "structures": cx.structures.len(),
+            "units": cx.units.len(),
+            "units_named_by_evidence": cx.units.iter().filter(|u| !u.name.starts_with("unit_")).count(),
+            "notes": cx.notes,
+        });
+        match compiler {
+            Ok(c) => m.skeleton = Some(SkeletonBuild { compiler: c, sources, units }),
+            Err(e) => context["skeleton"] = json!({"built": false, "why": e.to_string()}),
+        }
+    }
     write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
-    for layout in [Layout::Original, Layout::Moved] {
+    for layout in [Layout::Original, Layout::Moved, Layout::Skeleton] {
         if !layout.units(&m).is_empty() {
             let (sname, stext) = script(&m, layout);
             write(&folder.join(sname), stext.as_bytes())?;
@@ -833,8 +968,12 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let mut moved = Value::Null;
     if stopped.is_none() {
         let built = build(&folder, &m, Layout::Original, false, deadline, &cancel)?;
-        result = compare(&folder, &input.bytes, &split, &built);
+        result = compare(&folder, Layout::Original, &input.bytes, &split, &built);
         identical = result["byte_identical"].as_bool().unwrap_or(false);
+        if m.skeleton.is_some() {
+            let built = build(&folder, &m, Layout::Skeleton, false, deadline, &cancel)?;
+            context["skeleton"] = compare(&folder, Layout::Skeleton, &input.bytes, &split, &built);
+        }
         if let Some(port) = &opts.portable
             && !m.moved_units.is_empty()
         {
@@ -881,6 +1020,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "worst": worst.iter().take(20).map(|f| json!({"name": f.name, "entry": format!("{:#x}", f.entry), "as_bytes": f.as_bytes, "insns": f.insns, "file": f.file})).collect::<Vec<_>>(),
         "rounds": rounds,
         "build": result,
+        "context": context,
         "portable": opts.portable.as_ref().map(|_| json!({
             "labels": split.files.iter().map(|(_, t)| t.matches("\n\t.globl L_").count()).sum::<usize>(),
             "address_fields": split.address_fields.len(),
@@ -897,14 +1037,14 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 }
 
 /// The build's result against the original.
-fn compare(folder: &Path, original: &[u8], split: &Split, built: &Built) -> Value {
+fn compare(folder: &Path, layout: Layout, original: &[u8], split: &Split, built: &Built) -> Value {
     if let Some((line, why)) = &built.failed {
         return json!({"byte_identical": false, "failed": line, "why": why, "commands": built.commands.len()});
     }
     if !built.errors.is_empty() {
         return json!({"byte_identical": false, "assembler_errors": built.errors.iter().take(20).map(|(f, l)| format!("{f}:{l}")).collect::<Vec<_>>()});
     }
-    let out = std::fs::read(folder.join("build/out.bin")).unwrap_or_default();
+    let out = std::fs::read(folder.join(layout.dir()).join("out.bin")).unwrap_or_default();
     let same = out == original;
     json!({
         "byte_identical": same,
@@ -939,7 +1079,9 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         None | Some("original") => Layout::Original,
         Some("moved") if !m.moved_units.is_empty() => Layout::Moved,
         Some("moved") => return Err(ToolError::invalid("this split has no moved build (it isn't portable, or its program's container gets none)")),
-        Some(other) => return Err(ToolError::invalid(format!("layout must be \"original\" or \"moved\", not {other:?}"))),
+        Some("skeleton") if m.skeleton.is_some() => Layout::Skeleton,
+        Some("skeleton") => return Err(ToolError::invalid("this split has no skeletons (it was made without context, or no compiler for them was found)")),
+        Some(other) => return Err(ToolError::invalid(format!("layout must be \"original\", \"moved\" or \"skeleton\", not {other:?}"))),
     };
     let built = build(&folder, &m, layout, false, deadline, &cancel_of(ctx))?;
     let out = std::fs::read(folder.join(format!("{}/out.bin", layout.dir()))).unwrap_or_default();
