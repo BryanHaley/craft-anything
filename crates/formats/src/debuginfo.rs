@@ -636,6 +636,9 @@ pub struct PdbFunction {
     pub rva: u32,
     /// 0 when only a public symbol names it.
     pub size: u32,
+    /// The object file its module came from (a `.lib` for a library's); empty when only a public
+    /// symbol names it.
+    pub object: String,
 }
 
 /// Most functions read from one PDB.
@@ -660,6 +663,7 @@ pub fn pdb_functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbF
     let dbi = file.debug_information().map_err(|e| format!("its module list can't be read: {e}"))?;
     let mut modules = dbi.modules().map_err(|e| format!("its module list can't be read: {e}"))?;
     'modules: while let Ok(Some(module)) = modules.next() {
+        let object = module.object_file_name().to_string();
         let Ok(Some(mi)) = file.module_info(&module) else { continue };
         let Ok(mut symbols) = mi.symbols() else { continue };
         while let Ok(Some(sym)) = symbols.next() {
@@ -670,7 +674,7 @@ pub fn pdb_functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbF
                     capped = true;
                     break 'modules;
                 }
-                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: p.len });
+                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: p.len, object: object.clone() });
             }
         }
     }
@@ -685,7 +689,7 @@ pub fn pdb_functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbF
                     capped = true;
                     break;
                 }
-                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: 0 });
+                out.entry(rva.0).or_insert_with(|| PdbFunction { name: p.name.to_string().into_owned(), rva: rva.0, size: 0, object: String::new() });
             }
         }
     }

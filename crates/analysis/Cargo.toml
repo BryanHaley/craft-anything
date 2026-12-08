@@ -19,3 +19,4 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 craft-anything-testkit = { workspace = true }
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

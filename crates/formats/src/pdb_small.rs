@@ -163,11 +163,11 @@ pub fn functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbFunct
     };
     let mut out: BTreeMap<u32, PdbFunction> = BTreeMap::new();
     let mut capped = false;
-    let add = |out: &mut BTreeMap<u32, PdbFunction>, rva: u32, name: String, size: u32| {
+    let add = |out: &mut BTreeMap<u32, PdbFunction>, rva: u32, name: String, size: u32, object: &str| {
         if out.len() >= MAX_PDB_FUNCTIONS {
             return false;
         }
-        out.entry(rva).or_insert(PdbFunction { name, rva, size });
+        out.entry(rva).or_insert(PdbFunction { name, rva, size, object: object.to_string() });
         true
     };
     // Each module's own procedures, with their sizes (static functions included).
@@ -180,8 +180,13 @@ pub fn functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbFunct
         let syms = u32_at(modules, at + 4 + contribution + 4).unwrap_or(0) as usize;
         // Past the fixed part: the module's name and its object file's, each NUL-terminated.
         let mut end = at + modinfo_size;
-        for _ in 0..2 {
-            end += modules.get(end..).and_then(|r| r.iter().position(|&c| c == 0)).map_or(modules.len(), |p| p + 1);
+        let mut object = String::new();
+        for k in 0..2 {
+            let len = modules.get(end..).and_then(|r| r.iter().position(|&c| c == 0));
+            if k == 1 {
+                object = len.and_then(|n| modules.get(end..end + n)).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            }
+            end += len.map_or(modules.len(), |p| p + 1);
         }
         at = end.next_multiple_of(4);
         if sn == u16::MAX || syms == 0 {
@@ -203,7 +208,7 @@ pub fn functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbFunct
             };
             if let Some((len, off, seg, name)) = found
                 && let Some(rva) = rva(sections, seg, off, false)
-                && !add(&mut out, rva, name, len)
+                && !add(&mut out, rva, name, len, &object)
             {
                 capped = true;
             }
@@ -226,7 +231,7 @@ pub fn functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbFunct
             };
             if let Some((off, seg, name)) = found
                 && let Some(rva) = rva(sections, seg, off, true)
-                && !add(&mut out, rva, name, 0)
+                && !add(&mut out, rva, name, 0, "")
             {
                 capped = true;
             }

@@ -415,3 +415,128 @@ name = "Delphi or C++Builder"
 id = "nim"
 compiler = "nim"
 name = "Nim (with a C compiler)"
+
+# --------------------------------------------------------------------------------------------------
+# Flags. Each family's optimisation switches, and what its documentation says each level does to
+# the code (`formats::toolchain::flags` measures the code and compares).
+#
+# none: everything lives on the stack (each argument stored to its slot on entry, values stored
+#       and read straight back), every function sets up a frame pointer, no tail calls.
+# light, speed, size: values stay in registers. GCC turns on sibling (tail) calls at -O2 and -Os,
+#       not -O1 (-foptimize-sibling-calls), and on x86 aligns function starts to 16 bytes only at
+#       -O2 and above (-falign-functions); -Os and -O0 leave them unaligned. Clang aligns function
+#       starts on x86 at every level, so alignment says nothing for it.
+[[optimisation]]
+families = ["gcc", "agbcc", "djgpp"]
+none = "-O0"
+light = "-O1"
+speed = "-O2"
+size = "-Os"
+tail_calls_at = ["speed", "size"]
+aligned_at_speed = ["x86", "x86_64"]
+[[optimisation]]
+families = ["clang", "lld"]
+none = "-O0"
+light = "-O1"
+speed = "-O2"
+size = "-Os"
+tail_calls_at = ["light", "speed", "size"]
+aligned_at_speed = []
+[[optimisation]]
+families = ["msvc"]
+none = "/Od"
+speed = "/O2"
+size = "/O1"
+tail_calls_at = ["speed", "size"]
+aligned_at_speed = []
+[[optimisation]]
+families = ["codewarrior"]
+none = "-O0"
+speed = "-O4,p"
+size = "-O4,s"
+tail_calls_at = ["speed", "size"]
+aligned_at_speed = []
+[[optimisation]]
+families = ["ido"]
+none = "-O0 (what -g alone gives)"
+speed = "-O2"
+tail_calls_at = []
+aligned_at_speed = []
+
+# MIPS instructions that need a later ISA level than MIPS I, so code using them was compiled (or
+# written) for that level or later (-mips2, -mips3, …).
+[[isa_insn]]
+arch = "mips"
+level = "mips2"
+rank = 2
+mnemonics = ["beql", "bnel", "blezl", "bgtzl", "bltzl", "bgezl", "bltzall", "bgezall", "beqzl", "bnezl", "ll", "sc", "sync", "teq", "tne", "tge", "tgeu", "tlt", "tltu", "teqi", "tnei", "tgei", "tgeiu", "tlti", "tltiu", "ldc1", "sdc1", "sqrt.s", "sqrt.d", "round.w", "trunc.w", "ceil.w", "floor.w"]
+[[isa_insn]]
+arch = "mips"
+level = "mips3"
+rank = 3
+mnemonics = ["ld", "sd", "ldl", "ldr", "sdl", "sdr", "lwu", "lld", "scd", "dadd", "daddi", "daddiu", "daddu", "dsub", "dsubu", "dmult", "dmultu", "ddiv", "ddivu", "dsll", "dsrl", "dsra", "dsll32", "dsrl32", "dsra32", "dsllv", "dsrlv", "dsrav", "dmfc1", "dmtc1", "dmfc0", "dmtc0", "round.l", "trunc.l", "ceil.l", "floor.l"]
+[[isa_insn]]
+arch = "mips"
+level = "mips4"
+rank = 4
+mnemonics = ["movn", "movz", "movf", "movt", "pref", "prefx", "lwxc1", "ldxc1", "swxc1", "sdxc1", "recip", "rsqrt"]
+[[isa_insn]]
+arch = "mips"
+level = "mips32"
+rank = 5
+mnemonics = ["mul", "madd", "maddu", "msub", "msubu", "clz", "clo"]
+[[isa_insn]]
+arch = "mips"
+level = "mips32r2"
+rank = 6
+mnemonics = ["ext", "ins", "seb", "seh", "wsbh", "rotr", "rotrv", "mfhc1", "mthc1", "di", "ei", "rdhwr", "synci", "ehb"]
+
+# What an exception or unwinding model leaves behind: a section, or a symbol or import.
+[[exception]]
+symbol = "__CxxFrameHandler4"
+answer = "C++ exceptions, Microsoft's frame handler (FH4)"
+flag = "/EHsc (or /EHa)"
+[[exception]]
+symbol = "__CxxFrameHandler3"
+answer = "C++ exceptions, Microsoft's frame handler"
+flag = "/EHsc (or /EHa)"
+[[exception]]
+symbol = "__CxxFrameHandler"
+answer = "C++ exceptions, Microsoft's frame handler"
+flag = "/GX or /EHsc"
+[[exception]]
+symbol = "_Unwind_SjLj_Register"
+answer = "setjmp/longjmp exceptions (SJLJ)"
+flag = "a GCC built for SJLJ exceptions"
+[[exception]]
+symbol = "__gxx_personality_seh0"
+answer = "C++ exceptions unwound through Windows' SEH tables"
+flag = "a GCC built for SEH exceptions (MinGW x64's default)"
+[[exception]]
+symbol = "__gxx_personality_sj0"
+answer = "C++ exceptions, setjmp/longjmp (SJLJ)"
+flag = "a GCC built for SJLJ exceptions"
+[[exception]]
+symbol = "__gxx_personality_v0"
+answer = "C++ exceptions, DWARF unwind tables"
+flag = "-fexceptions (the C++ default)"
+[[exception]]
+section = ".gcc_except_table"
+answer = "C++ exception tables (GCC or Clang)"
+flag = "-fexceptions"
+[[exception]]
+section = ".ARM.exidx"
+answer = "ARM EHABI unwind tables"
+flag = "-funwind-tables or -fexceptions (EHABI)"
+[[exception]]
+section = ".eh_frame"
+answer = "DWARF unwind tables (.eh_frame)"
+flag = "-fasynchronous-unwind-tables (on by default for x86-64 and AArch64 Linux)"
+[[exception]]
+section = "extab"
+answer = "CodeWarrior C++ exception tables"
+flag = "-Cpp_exceptions on"
+[[exception]]
+section = ".pdata"
+answer = "Windows unwind tables (.pdata)"
+flag = "always written for x64 and ARM64 Windows"

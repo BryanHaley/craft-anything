@@ -4,14 +4,21 @@
 
 use super::build_tools::{workspace, write_checked};
 use super::native_common::spec;
+use super::native_common::{CtxControl, disasm_err};
 use super::native_formats::{builder, input};
-use crate::accuracy::{self, NamedTool, ToolchainRecord, ToolchainTell};
+use super::program_facts_tools::RawLoad;
+use super::program_facts_tools::matching_pdb;
+use crate::accuracy::{self, FlagFinding, FlagsRecord, NamedTool, ToolchainRecord, ToolchainTell};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_analysis::flag_shape;
+use craft_anything_disasm::{Image, Limits, Mode, Program};
 use craft_anything_evidence::{Confidence, Coverage, Limitation, ToolError};
 use craft_anything_formats::{binary, debuginfo, toolchain};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// The tool's id.
 pub const TOOLCHAIN_TOOL: &str = "native_toolchain_identify";
@@ -43,6 +50,10 @@ pub struct Params {
     /// Also write the answer to app/accuracy/toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// Read the file as raw code for this processor at this address (a cartridge or console
+    /// image with no container the readers know).
+    #[serde(default)]
+    pub raw: Option<RawLoad>,
 }
 
 fn named(n: &toolchain::Named) -> NamedTool {
@@ -57,9 +68,9 @@ fn named(n: &toolchain::Named) -> NamedTool {
 }
 
 /// The record `toolchain.json` holds, from what [`toolchain::identify`] found.
-pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain) -> ToolchainRecord {
+pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<&toolchain::flags::Flags>) -> ToolchainRecord {
     ToolchainRecord {
-        version: accuracy::ACCURACY_VERSION,
+        version: accuracy::TOOLCHAIN_VERSION,
         original: file.to_string(),
         sha256: sha256.to_string(),
         compiler: t.compiler.as_ref().map(named),
@@ -71,7 +82,83 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain) -> ToolchainRe
             .collect(),
         others: t.others.iter().map(named).collect(),
         unknown_because: t.unknown_because.clone(),
+        flags: flags.map(flags_record),
     }
+}
+
+fn flags_record(f: &toolchain::flags::Flags) -> FlagsRecord {
+    FlagsRecord {
+        findings: f
+            .findings
+            .iter()
+            .map(|x| FlagFinding {
+                aspect: x.aspect.clone(),
+                answer: x.answer.clone(),
+                flag: x.flag.clone(),
+                confidence: x.confidence.clone(),
+                evidence: x.evidence.clone(),
+            })
+            .collect(),
+        suggested: f.suggested.clone(),
+        shape: f.shape.as_ref().and_then(|s| serde_json::to_value(s).ok()),
+    }
+}
+
+/// An address written `0x80000400` or in decimal.
+pub(super) fn address(text: &str) -> Option<u64> {
+    let t = text.trim();
+    match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => t.parse().ok(),
+    }
+}
+
+/// The program as the decoder sees it: parsed, or raw code for a processor at an address.
+pub(super) fn image_of(data: &std::sync::Arc<[u8]>, raw: Option<&RawLoad>) -> Result<Image, ToolError> {
+    match raw {
+        Some(r) => {
+            let mode =
+                Mode::named(&r.processor).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a processor the built-in decoder knows", r.processor)))?;
+            let base = address(&r.base).ok_or_else(|| ToolError::invalid(format!("{:?} isn't an address", r.base)))?;
+            Ok(Image::raw_as(data.clone(), mode, base))
+        }
+        None => {
+            let bin = binary::parse_binary(data).map_err(|e| ToolError::unsupported(format!("Not a program or object file this reader knows: {e}")))?;
+            Ok(Image::from_binary(data.clone(), bin))
+        }
+    }
+}
+
+/// The code's shape, when it can be decoded; else why not. A PE's own PDB, when it is beside
+/// `program` and matches, says which functions the program's own objects hold (a module whose
+/// object is an `.obj`, not a library's `.lib`): only those are measured, so a statically linked
+/// runtime doesn't hide how the program's own code was built. Also any note about the PDB.
+pub(super) fn shape_of(ctx: &Ctx<'_>, img: &Image, data: &[u8], program: Option<&Path>) -> Result<(toolchain::flags::CodeShape, Option<Limitation>), String> {
+    if img.mode.is_none() {
+        return Err(format!("the built-in decoder doesn't read {} code", img.bin.arch.name()));
+    }
+    let prog = Program::analyze(img, &Limits::default(), &CtxControl::of(ctx)).map_err(|e| disasm_err(e).message)?;
+    let cookie = toolchain::flags::security_cookie(&img.bin, data);
+    let (left_out, note) = match program.map(|p| matching_pdb(img, p, MAX_FILE, "original")) {
+        Some(Ok(Some((functions, _)))) => {
+            let own = own_functions(img.bin.image_base, &functions);
+            let others = if own.is_empty() { BTreeSet::new() } else { prog.functions.keys().map(|a| a & !1).filter(|a| !own.contains(a)).collect() };
+            (others, None)
+        }
+        Some(Err(l)) => (BTreeSet::new(), Some(l)),
+        _ => (BTreeSet::new(), None),
+    };
+    Ok((flag_shape::measure(img, &prog, cookie, &left_out), note))
+}
+
+/// The addresses of the PDB's functions the program's own objects hold: a module named by its
+/// object, not a library's (`….lib`), and not a public symbol alone.
+pub fn own_functions(base: u64, functions: &[debuginfo::PdbFunction]) -> BTreeSet<u64> {
+    functions
+        .iter()
+        .filter(|f| !f.object.is_empty() && !f.object.to_ascii_lowercase().ends_with(".lib"))
+        .map(|f| base.saturating_add(u64::from(f.rva)))
+        .collect()
 }
 
 fn shown(n: &toolchain::Named) -> String {
@@ -89,22 +176,33 @@ fn shown(n: &toolchain::Named) -> String {
 fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: Params = parse_params(params.clone())?;
     let (data, subject) = input(ctx, &p.path, MAX_FILE)?;
-    let bin = binary::parse_binary(&data).map_err(|e| ToolError::unsupported(format!("Not a program or object file this reader knows: {e}")))?;
-    let producers = if debuginfo::has_dwarf(&data) { debuginfo::dwarf_producers(&data, MAX_UNITS) } else { Vec::new() };
-    let found = toolchain::identify(&bin, &data, &producers).map_err(ToolError::internal)?;
+    let img = image_of(&data, p.raw.as_ref())?;
+    let bin = &img.bin;
+    let producers = if p.raw.is_none() && debuginfo::has_dwarf(&data) { debuginfo::dwarf_producers(&data, MAX_UNITS) } else { Vec::new() };
+    let found = toolchain::identify(bin, &data, &producers).map_err(ToolError::internal)?;
+    ctx.report(None, "Measuring the code's shape for its flags".to_string());
+    let shape = shape_of(ctx, &img, &data, p.path.as_deref().map(Path::new));
+    ctx.cancel.check()?;
+    let family = found.compiler.as_ref().map(|c| c.family.as_str());
+    let flags = toolchain::flags::judge(bin, &data, &producers, family, shape.as_ref().ok().map(|s| &s.0)).map_err(ToolError::internal)?;
     let file = p
         .path
         .as_deref()
         .and_then(|x| std::path::Path::new(x).file_name())
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
-    let rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found);
+    let rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
 
+    let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
+    let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]
+        .iter()
+        .filter_map(|(a, w)| said(a).map(|s| format!("{w} {s}")))
+        .collect();
     let summary = match (&found.compiler, &found.linker) {
         (Some(c), Some(l)) => format!("Compiled with {} ({} confidence), linked with {}.", shown(c), c.confidence, shown(l)),
         (Some(c), None) => format!("Compiled with {} ({} confidence).", shown(c), c.confidence),
         (None, Some(l)) => format!("Linked with {}; the compiler is unknown: {}.", shown(l), found.unknown_because.as_deref().unwrap_or("no tell names it")),
         (None, None) => format!("Unknown: {}.", found.unknown_because.as_deref().unwrap_or("no tell names a compiler")),
-    };
+    } + &format!(" Flags: {}.", flag_words.join("; "));
     let mut result = serde_json::to_value(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
     let mut limits = vec![Limitation::new(
         "tells_can_be_borrowed",
@@ -112,6 +210,16 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     )];
     if found.compiler.is_none() {
         limits.push(Limitation::new("unknown", found.unknown_because.clone().unwrap_or_default()));
+    }
+    if let Ok((_, Some(note))) = &shape {
+        limits.push(note.clone());
+    }
+    match &shape {
+        Ok(_) => limits.push(Limitation::new(
+            "shape_is_the_whole_program",
+            "The code's shape is measured over every function decoded, less those a matching PDB places in runtime libraries; without one a statically linked runtime is measured too, so a program built one way and linked with a library built another shows a blend. Each finding gives its counts.",
+        )),
+        Err(why) => limits.push(Limitation::new("code_not_decoded", format!("The code's shape wasn't measured ({why}), so flags rest on the headers alone."))),
     }
     if p.save {
         let ws = workspace(ctx)?;
@@ -158,12 +266,46 @@ mod tests {
             others: vec![n],
             unknown_because: None,
         };
-        let rec = record("tiny.exe", "ab", &t);
+        let flags = toolchain::flags::Flags {
+            findings: vec![toolchain::flags::Finding {
+                aspect: "optimisation".into(),
+                answer: "/O2".into(),
+                flag: Some("/O2".into()),
+                confidence: "low".into(),
+                evidence: vec!["unrolled".into()],
+            }],
+            suggested: vec!["/O2".into()],
+            shape: Some(toolchain::flags::CodeShape { functions: 3, ..Default::default() }),
+        };
+        let rec = record("tiny.exe", "ab", &t, Some(&flags));
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join(accuracy::TOOLCHAIN);
         std::fs::write(&p, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
-        let back: ToolchainRecord = accuracy::read(&p).unwrap();
+        let back = accuracy::read_toolchain(&p).unwrap();
         assert_eq!(back, rec);
+        assert_eq!(back.flags.unwrap().findings[0].flag.as_deref(), Some("/O2"));
         assert_eq!(back.compiler.unwrap().product.as_deref(), Some("Visual Studio 2022 17.8"));
+    }
+
+    /// Functions whose PDB module is the program's own object are its own; a library's (whatever
+    /// the case) and those only a public symbol names are not.
+    #[test]
+    fn an_objs_functions_are_the_programs_and_a_libs_or_a_public_are_not() {
+        let f = |rva: u32, object: &str| craft_anything_formats::debuginfo::PdbFunction { name: format!("f{rva}"), rva, size: 4, object: object.into() };
+        let fs = [f(0x10, r"D:\a\VC\lib\x64\LIBCMT.LIB"), f(0x20, r"D:\tier1\obj\lua.obj"), f(0x30, ""), f(0x40, r"C:\x\libucrt.lib")];
+        assert_eq!(own_functions(0x1000, &fs).into_iter().collect::<Vec<_>>(), vec![0x1020]);
+    }
+
+    /// A version 1 file (before flags) reads as version 2 with no flags; a newer one is refused.
+    #[test]
+    fn a_version_1_record_reads_forward_and_a_newer_one_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(accuracy::TOOLCHAIN);
+        let v1 = r#"{"version": 1, "original": "a.exe", "sha256": "ab", "compiler": {"family": "msvc", "name": "Microsoft Visual C++", "confidence": "high", "because": [0]}, "tells": [{"kind": "rich_header", "found": "Rich", "points_to": "msvc", "strength": "strong"}]}"#;
+        std::fs::write(&p, v1).unwrap();
+        let r = accuracy::read_toolchain(&p).unwrap();
+        assert_eq!((r.version, r.flags.is_none(), r.compiler.unwrap().family.as_str()), (accuracy::TOOLCHAIN_VERSION, true, "msvc"));
+        std::fs::write(&p, r#"{"version": 99, "original": "a", "sha256": "b"}"#).unwrap();
+        assert!(accuracy::read_toolchain(&p).unwrap_err().contains("newer"));
     }
 }

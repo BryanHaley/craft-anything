@@ -14,7 +14,7 @@ use craft_anything_evidence::{
 };
 use craft_anything_formats::authenticode::{self, CertTable, HashStatus, SignatureReport};
 use craft_anything_formats::verify::Verified;
-use craft_anything_formats::{Binary, Format, ai_model, elf, macho_deps, parse_binary, pe};
+use craft_anything_formats::{Binary, Format, ai_model, debuginfo, elf, macho_deps, parse_binary, pe};
 use craft_anything_platform::fs::{read_file_capped, write_atomic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -948,7 +948,7 @@ fn named_address(what: &str) -> Option<u64> {
 
 /// Analyses one side; `seeds` are addresses to analyse as functions on top of what discovery
 /// finds (those in executable code with no function symbol there already).
-fn analyse_side(
+pub(super) fn analyse_side(
     ctx: &Ctx<'_>,
     path: &str,
     max: u64,
@@ -997,30 +997,16 @@ fn analyse_side(
 /// is its own name with `.pdb`) and is the one it was linked with, its functions become symbols,
 /// so the program's functions have names. Says what happened when there's something to say.
 fn pdb_function_names(img: &mut Image, program: &Path, max: u64, side: &str) -> Option<Limitation> {
-    use craft_anything_formats::{Symbol, SymbolKind, debuginfo};
+    use craft_anything_formats::{Symbol, SymbolKind};
     if img.bin.format != Format::Pe || img.bin.symbols.iter().any(|s| s.defined && s.kind == SymbolKind::Function) {
         return None;
     }
-    let named = debuginfo::pdb_reference(&img.data)?;
-    let found = super::native_debuginfo::pdb_candidates(Some(program), &named.path).into_iter().find(|c| c.is_file())?;
-    let bytes = match read_file_capped(&found, max) {
-        Ok(b) => b,
-        Err(e) => return Some(Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) wasn't read: {e}", found.display()))),
+    let (functions, capped) = match matching_pdb(img, program, max, side) {
+        Ok(Some(x)) => x,
+        Ok(None) => return None,
+        Err(l) => return Some(l),
     };
     let base = img.bin.image_base;
-    let sections: Vec<(u32, bool)> = img.bin.sections.iter().map(|s| (u32::try_from(s.addr.saturating_sub(base)).unwrap_or(u32::MAX), s.exec)).collect();
-    let (functions, id, capped) = match debuginfo::pdb_functions(&bytes, &sections) {
-        Ok(x) => x,
-        Err(e) => return Some(Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) can't be read: {e}", found.display()))),
-    };
-    // A PDB matches when its GUID (or older signature) is the program's and it is at least as
-    // new: incremental links bump the PDB's age.
-    if id.guid != named.guid || id.age < named.age {
-        return Some(Limitation::new(
-            "pdb_mismatch",
-            format!("{} isn't the PDB the {side} build was linked with, so its names weren't used: its functions have generated names.", found.display()),
-        ));
-    }
     img.bin.symbols.extend(functions.into_iter().map(|f| Symbol {
         name: f.name,
         demangled: None,
@@ -1033,6 +1019,32 @@ fn pdb_function_names(img: &mut Image, program: &Path, max: u64, side: &str) -> 
         dynamic: false,
     }));
     capped.then(|| Limitation::new("pdb_capped", format!("The {side} build's PDB names more functions than are read; the rest have generated names.")))
+}
+
+/// The functions of the PDB a PE program names, when it is beside the program (or is its own
+/// name with `.pdb`) and is the one it was linked with; and whether the list was capped.
+/// `Ok(None)` when there's no PDB to read; `Err` says why one wasn't used.
+pub(super) fn matching_pdb(img: &Image, program: &Path, max: u64, side: &str) -> Result<Option<(Vec<debuginfo::PdbFunction>, bool)>, Limitation> {
+    if img.bin.format != Format::Pe {
+        return Ok(None);
+    }
+    let Some(named) = debuginfo::pdb_reference(&img.data) else { return Ok(None) };
+    let Some(found) = super::native_debuginfo::pdb_candidates(Some(program), &named.path).into_iter().find(|c| c.is_file()) else { return Ok(None) };
+    let bytes =
+        read_file_capped(&found, max).map_err(|e| Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) wasn't read: {e}", found.display())))?;
+    let base = img.bin.image_base;
+    let sections: Vec<(u32, bool)> = img.bin.sections.iter().map(|s| (u32::try_from(s.addr.saturating_sub(base)).unwrap_or(u32::MAX), s.exec)).collect();
+    let (functions, id, capped) = debuginfo::pdb_functions(&bytes, &sections)
+        .map_err(|e| Limitation::new("pdb_unread", format!("The {side} build's PDB ({}) can't be read: {e}", found.display())))?;
+    // A PDB matches when its GUID (or older signature) is the program's and it is at least as
+    // new: incremental links bump the PDB's age.
+    if id.guid != named.guid || id.age < named.age {
+        return Err(Limitation::new(
+            "pdb_mismatch",
+            format!("{} isn't the PDB the {side} build was linked with, so its names weren't used: its functions have generated names.", found.display()),
+        ));
+    }
+    Ok(Some((functions, capped)))
 }
 
 /// Functions under the size where a body says enough to pair on: small stubs often stay listed on

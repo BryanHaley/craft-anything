@@ -1389,6 +1389,7 @@ dependencies = [
  "craft-anything-formats",
  "craft-anything-js",
  "craft-anything-testkit",
+ "object 0.36.7",
  "serde",
  "serde_json",
 ]

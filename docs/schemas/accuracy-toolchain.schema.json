@@ -16,6 +16,17 @@
       ],
       "default": null
     },
+    "flags": {
+      "description": "The flags its tells point to (version 2 on); `None` when they weren't looked for.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FlagsRecord"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "linker": {
       "anyOf": [
         {
@@ -61,7 +72,7 @@
     "version": {
       "type": "integer",
       "format": "uint32",
-      "default": 1,
+      "default": 2,
       "minimum": 0
     }
   },
@@ -70,6 +81,70 @@
     "sha256"
   ],
   "$defs": {
+    "FlagFinding": {
+      "description": "One flag, or one aspect of how the program was compiled.",
+      "type": "object",
+      "properties": {
+        "answer": {
+          "description": "In words.",
+          "type": "string"
+        },
+        "aspect": {
+          "description": "recorded_switches, optimisation, frame_pointer, stack_protector, control_flow_protection,\nalignment, calling_convention, position_independence, exceptions, instruction_set,\nisa_level, linker",
+          "type": "string"
+        },
+        "confidence": {
+          "description": "high (written in the file), medium (the code's shape, clearly), low (a lean), unknown.",
+          "type": "string"
+        },
+        "evidence": {
+          "description": "What was measured or found.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "flag": {
+          "description": "The switch it means for this compiler, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "aspect",
+        "answer",
+        "confidence"
+      ]
+    },
+    "FlagsRecord": {
+      "description": "The flags a program's tells point to.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FlagFinding"
+          }
+        },
+        "shape": {
+          "description": "The code shape measured (counts of functions and instructions), when the code was decoded."
+        },
+        "suggested": {
+          "description": "The switches the findings suggest, for a first build to try.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "findings"
+      ]
+    },
     "NamedTool": {
       "description": "A compiler or linker, as the tells name it.",
       "type": "object",

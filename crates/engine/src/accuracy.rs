@@ -527,11 +527,37 @@ pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[
 /// Instruction matching's record of the original's compiler (`app/accuracy/toolchain.json`),
 /// written by `native_toolchain_identify` with `save`.
 pub const TOOLCHAIN: &str = "toolchain.json";
+/// `toolchain.json`'s own version: 2 added the flags. Version 1 files are read as version 2 with
+/// no flags ([`read_toolchain`]).
+pub const TOOLCHAIN_VERSION: u32 = 2;
+
+fn toolchain_version() -> u32 {
+    TOOLCHAIN_VERSION
+}
+
+/// Read `toolchain.json`, taking an older version forward: `Err` says why it can't be used.
+pub fn read_toolchain(path: &Path) -> Result<ToolchainRecord, String> {
+    let len = std::fs::metadata(path).map_err(|_| format!("there's no {}", shown(path)))?.len();
+    if len > MAX_BYTES {
+        return Err(format!("{} is over {} MB", shown(path), MAX_BYTES / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{} can't be read: {e}", shown(path)))?;
+    let mut v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} isn't valid JSON: {e}", shown(path)))?;
+    let version = v.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if version > u64::from(TOOLCHAIN_VERSION) {
+        return Err(format!("{} is a newer version than this Craft Anything reads", shown(path)));
+    }
+    // Version 1 had no flags: they read as not yet found.
+    if let Value::Object(m) = &mut v {
+        m.insert("version".into(), Value::from(TOOLCHAIN_VERSION));
+    }
+    serde_json::from_value(v).map_err(|e| format!("{} doesn't have the expected shape: {e}", shown(path)))
+}
 
 /// What built the original, and the tells that say so.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolchainRecord {
-    #[serde(default = "current_version")]
+    #[serde(default = "toolchain_version")]
     pub version: u32,
     /// The original's file name.
     pub original: String,
@@ -551,6 +577,40 @@ pub struct ToolchainRecord {
     /// When no compiler is named, why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_because: Option<String>,
+    /// The flags its tells point to (version 2 on); `None` when they weren't looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<FlagsRecord>,
+}
+
+/// The flags a program's tells point to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlagsRecord {
+    pub findings: Vec<FlagFinding>,
+    /// The switches the findings suggest, for a first build to try.
+    #[serde(default)]
+    pub suggested: Vec<String>,
+    /// The code shape measured (counts of functions and instructions), when the code was decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Value>,
+}
+
+/// One flag, or one aspect of how the program was compiled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlagFinding {
+    /// recorded_switches, optimisation, frame_pointer, stack_protector, control_flow_protection,
+    /// alignment, calling_convention, position_independence, exceptions, instruction_set,
+    /// isa_level, linker
+    pub aspect: String,
+    /// In words.
+    pub answer: String,
+    /// The switch it means for this compiler, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+    /// high (written in the file), medium (the code's shape, clearly), low (a lean), unknown.
+    pub confidence: String,
+    /// What was measured or found.
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 /// A compiler or linker, as the tells name it.

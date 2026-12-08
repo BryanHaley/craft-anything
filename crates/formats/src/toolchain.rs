@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+#[path = "toolchain_flags.rs"]
+pub mod flags;
+
 /// How far into the file string searches look.
 const SCAN_LIMIT: usize = 48 << 20;
 /// Most ident strings collected from one file.
@@ -33,6 +36,50 @@ pub struct Catalogue {
     pub section: Vec<SectionTell>,
     pub prologue: Vec<Prologue>,
     pub hint: Vec<HintTell>,
+    pub optimisation: Vec<OptLevels>,
+    pub isa_insn: Vec<IsaInsn>,
+    pub exception: Vec<ExceptionTell>,
+}
+
+/// A compiler family's optimisation switches, and which levels make tail calls and align
+/// function starts ([`flags`]).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptLevels {
+    pub families: Vec<String>,
+    pub none: String,
+    #[serde(default)]
+    pub light: Option<String>,
+    pub speed: String,
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Levels (`light`, `speed`, `size`) that turn tail calls on.
+    pub tail_calls_at: Vec<String>,
+    /// Processors (`x86`, `x86_64`) where only `speed` aligns function starts to 16 bytes.
+    pub aligned_at_speed: Vec<String>,
+}
+
+/// Instructions that need a later instruction-set level.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsaInsn {
+    pub arch: String,
+    pub level: String,
+    /// Higher is later.
+    pub rank: u8,
+    pub mnemonics: Vec<String>,
+}
+
+/// What an exception or unwinding model leaves in a program: a section, or a symbol or import.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExceptionTell {
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub section: Option<String>,
+    pub answer: String,
+    pub flag: String,
 }
 
 #[derive(Debug, Deserialize)]
