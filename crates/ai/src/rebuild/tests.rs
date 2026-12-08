@@ -6443,6 +6443,17 @@ fn the_persons_own_check_runs_first_and_decides() {
     // The builder is told about it, and how to run it from the app's folder.
     let b = brief(&ws, "website", false, false, None, false, None);
     assert!(b.contains("echo 3 tests failed && exit 3") && b.contains("`cd .. && echo 3 tests failed && exit 3`"), "{b}");
+    // A check that says its round can't judge the build (its reference misbehaved) isn't a
+    // failure to fix, whatever its exit status, and the round goes on.
+    let unsure = if cfg!(windows) {
+        r#"echo {"inconclusive": "the original's own session went wrong"} > "%CRAFT_CHECK_REPORT%" && exit 1"#
+    } else {
+        r#"echo '{"inconclusive": "the original'"'"'s own session went wrong"}' > "$CRAFT_CHECK_REPORT"; exit 1"#
+    };
+    ws.manifest.check = Some(ProjectCheck { command: unsure.into(), minutes: 5 });
+    let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
+    assert!(r[0].inconclusive && r[0].note.contains("the original's own session went wrong"), "{:?}", r[0]);
+    assert!(r.len() > 1, "the round goes on");
 }
 
 /// An operating system that isn't a RISC-V kernel (a 68k Mac's ROM and System) gets nothing of

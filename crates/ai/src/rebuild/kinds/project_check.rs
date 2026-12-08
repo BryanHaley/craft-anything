@@ -85,7 +85,13 @@ impl Check for ProjectCommandCheck {
                     (false, Some(code)) => format!("failed (exit status {code})"),
                     (false, None) => "failed (it was stopped)".to_string(),
                 };
-                let (scores, divergence) = read_report(&report);
+                let Report { scores, divergence, couldnt_judge } = read_report(&report);
+                // The check itself says this round tells nothing about the build (the original's
+                // own session went wrong, the host stalled): neither a pass nor a fault to fix.
+                if let Some(why) = couldnt_judge {
+                    let said = format!("{why} (your check `{}` said this round can't judge the build). The end of what it printed:\n{tail}", check.command);
+                    return Ok(CheckResult { scores, divergence, ..CheckResult::couldnt_check(Self::ID, round, said) });
+                }
                 CheckResult {
                     scores,
                     divergence,
@@ -117,13 +123,23 @@ impl Check for ProjectCommandCheck {
 
 /// The file a person's check may write what it measured to, in its round's checks folder; its
 /// path is in the check's `CRAFT_CHECK_REPORT`. JSON: `{"scores": [{"name", "value",
-/// "better": "lower" | "higher", "noise"}], "first_divergence": {"at", "expected", "got"}}`, every
-/// part optional.
+/// "better": "lower" | "higher", "noise"}], "first_divergence": {"at", "expected", "got"},
+/// "inconclusive": "why"}`, every part optional. `inconclusive` says the round can't judge the
+/// build (its reference misbehaved), whatever the exit status.
 pub const REPORT_FILE: &str = "check-report.json";
 
-/// The scores and first divergence in a check's report; none when it wrote none or it can't be read.
-pub fn read_report(path: &std::path::Path) -> (Vec<Score>, Option<Divergence>) {
-    let Some(v) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return (Vec::new(), None) };
+/// What a check's report says besides its exit status.
+#[derive(Debug, Default, PartialEq)]
+pub struct Report {
+    pub scores: Vec<Score>,
+    pub divergence: Option<Divergence>,
+    /// Why this round can't judge the build, when the check says so.
+    pub couldnt_judge: Option<String>,
+}
+
+/// A check's report; empty when it wrote none or it can't be read.
+pub fn read_report(path: &std::path::Path) -> Report {
+    let Some(v) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Report::default() };
     let scores = v
         .get("scores")
         .and_then(Value::as_array)
@@ -142,7 +158,8 @@ pub fn read_report(path: &std::path::Path) -> (Vec<Score>, Option<Divergence>) {
         .collect();
     let text = |d: &Value, k: &str| d.get(k).map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string));
     let divergence = v.get("first_divergence").and_then(|d| Some(Divergence { at: text(d, "at")?, expected: text(d, "expected")?, got: text(d, "got")? }));
-    (scores, divergence)
+    let couldnt_judge = v.get("inconclusive").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    Report { scores, divergence, couldnt_judge }
 }
 
 /// The last `n` lines of `out` that have something on them.
