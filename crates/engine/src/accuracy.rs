@@ -580,6 +580,45 @@ pub struct ToolchainRecord {
     /// The flags its tells point to (version 2 on); `None` when they weren't looked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<FlagsRecord>,
+    /// The flags trial and error chose (`native_flags_trial`), with every candidate's score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<TrialRecord>,
+}
+
+/// Trial and error's answer: the flag set that reproduced the functions best.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TrialRecord {
+    /// The chosen flags.
+    pub flags: Vec<String>,
+    /// The chosen command line, as run.
+    pub command: String,
+    /// Its score: the share of the functions' instructions that match, in percent.
+    pub percent: f64,
+    /// The original's functions compared.
+    pub functions: Vec<String>,
+    /// Every candidate tried, in order.
+    pub candidates: Vec<TrialCandidate>,
+}
+
+/// One candidate flag set and what became of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TrialCandidate {
+    pub flags: Vec<String>,
+    /// The command line run.
+    pub command: String,
+    /// scored, compile_failed, timed_out, compiler_missing, could_not_run, no_object,
+    /// object_unreadable
+    pub status: String,
+    /// Scored only: the percent, and instructions matched out of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of: Option<u64>,
+    /// The compiler's output when it failed, or what was missing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// The flags a program's tells point to.

@@ -929,6 +929,74 @@ Checked live with the release CLI against what is known to have built each file:
 calls it: it wrote `app/accuracy/toolchain.json` (version 1). Toolchains the catalogue doesn't list
 (Rich ids of Visual Studio 2008 to 2013, MPW) are named only as far as their tells allow.
 
+### Instruction matching: which flags built it
+
+`native_toolchain_identify` also says which flags the code points to, each with its evidence and how
+sure it is (`formats::toolchain::flags`, from a shape `analysis::flag_shape` measures, bounded at
+4,000 functions): the optimisation level (GCC and clang `-O0/-O1/-O2/-Os`, MSVC `/Od /O1 /O2`,
+CodeWarrior `-O0`, `-O4,p` and `-O4,s`, IDO `-O0`/`-O2`, or why none can be named), frame pointer,
+stack protector or `/GS` (functions that read the cookie the load configuration names),
+control-flow protection, alignment and the padding between functions, calling convention,
+position independence, exception model, Thumb or ARM, and the MIPS ISA level. Switches a DWARF
+producer records win, with the shape's own answer kept as evidence. Code looks unoptimised when it
+spills an argument register on entry or stores a stack slot and reads it straight back; a program
+is unoptimised when 60% of its functions do, optimised under 25%, and mixed between (a game built
+`-g` with a runtime built `-O2`). With a matching PDB only the program's own objects are measured,
+not the static runtime's. GCC's switches are named only for compilers that take them; 32-bit
+Windows code with no named handler has unknown exceptions (it keeps no tables); a MIPS level
+counts only with at least 3 of its instructions and 1 in 1,000 of those decoded, and MIPS32 beside
+MIPS III reads unclear, not later. `app/accuracy/toolchain.json` is version 2 with the flags and the
+trial below; version 1 files read as version 2, newer ones are refused (migration test).
+
+`native_flags_trial` (Deep only) compiles a source file with each candidate flag set through
+`platform::process` and scores the named functions against the original with
+`analysis::insn_match`. Candidates come from the tells when none are given (the suggested set,
+each optimisation level, the frame pointer the other way for compilers with a switch for it), at
+most 16; each compile has a time limit (at most 600 s) and all of them one (at most 3,600 s). A
+missing compiler stops the trial and is said in words; a failed or slow compile, a missing or
+unreadable object is listed with its status and the compiler's output, never scored; a candidate
+that matches nothing is no answer. It names the best and the flag sets that give the same
+instructions. `save` writes the chosen command line and every candidate's score to
+`toolchain.json`. Scoring an unlinked object against a linked program needed fixes found here: COFF
+objects' sections (one per function with `/Gy`) each get a place, debug sections' relocations no
+longer land on the code, a decorated name (`_adler32`, `?OmniError@@YAXPBDH@Z`) is found by its
+plain one, a name the object gives something the linked program knows only as a place compares as
+that place, a small constant in a program loaded at 0 is a number, a function's call to itself is
+a place in it, and an `fs:` offset is a number.
+
+Checked live with the release CLI. Tells on every tier 1 build against the manifest's flags, and on
+the games against their known flags:
+
+| Binaries | Optimisation level | Other tells |
+|---|---|---|
+| GCC 12.4/13.3, 39 builds | 39 right (recorded switches) | stack protector on, from the recorded `-fstack-protector-strong`; PIE, PIC and fixed-address told apart |
+| MinGW GCC 16.2, 17 builds | 17 right (alignment and tail calls name `-O2` and `-Os`) | |
+| clang 23.1.5, 66 builds on 11 targets | `-O0` 20 right, 2 unknown; `-O2` and `-Os` unknown: clang aligns and tail-calls at every level, so nothing measured separates them | stack protector off, shared library PIC |
+| MSVC 2019/2022, 36 builds | x64 `/Od` 6 right; `/O1` and `/O2` "optimised", the level unnamed (nothing measured separates them); x86 `/Od` "mixed": 58% of its own functions show a spill or reload, under the 60% line | `/GS` on in all 36 |
+| Total | 82 right, 0 wrong, 76 unknown | |
+| SM64 ROM and ELF (IDO 5.3, game `-g`, libultra `-O2`) | mixed (right) | ISA `mips3`: right for the linked program (libultra's 64-bit `ld`/`sd`), the game's own `-mips2` isn't told apart; a few `synci`/`ext` set aside as possible data |
+| Sunshine objects (CodeWarrior `-O4,p`) | 3 of 4 optimised (right); `MarioMain.o` unknown (too few functions) | no exception tables (`-Cpp_exceptions off`) |
+| Lego Island `ISLE.EXE`, `LEGO1.DLL` (MSVC 4.20 `/O2 /GX`) | optimised (right) | frame pointer omitted (`/Oy`, part of `/O2`); exceptions unknown; `CONFIG.EXE` names Microsoft's frame handler (`/GX`) |
+| pokeemerald ELF (agbcc `-O2 -mthumb`) | optimised; Thumb (right) | the raw ROM: Thumb, the rest unknown (too few functions found from the entry) |
+| Diablo | optimised | true flags unknown |
+
+Trial and error, candidates from the tells unless said:
+
+| Original, functions | Chosen (true) | Score | Same instructions |
+|---|---|---|---|
+| MSVC 2022 x64 minigzip, zlib's 3 adler32 functions | `/O2` (`/O2`) | 100% | `/O2 /Oy-` (x64 has no frame pointer switch) |
+| MSVC 2019 x86 minigzip, the same | `/O1` (`/O1`) | 100% | none |
+| WSL gcc 13.3 minigzip, `adler32_z`, `adler32` | `-O2` and the recorded switches (`-O2`) | 100% | none |
+| clang 23.1.5 riscv64 `libz.so`, the 3 adler32 functions | `-Os` (`-Os`) | 92.2% | none; the rest is linking: the library calls through its PLT and reaches constants through `auipc` pairs |
+| Sunshine `ModelUtil.o`, 6 functions (CodeWarrior GC/1.2.5) | `-O4,p` (`-O4,p`) | 100% | `-O0`, `-O4,s`: the build's later `-opt all,nostrength` sets the optimiser itself |
+| Lego Island `ApplyMask` (MSVC 4.20), given `/GX` candidates | `/O2 /GX` (`/O2 /GX`) | 100% | `/O2 /GX /Oy-` |
+| Lego Island `ApplyMask`, candidates from the tells | `/O2 /Oy-` | 51.3% | the tells can't see `/GX` in 32-bit code |
+| Lego Island `mxutilities.cpp`, 7 functions | `/O2`, given `/GX` too | 84.2% (`/O2 /GX` 80.1%) | `GetRectIntersection` differs from the original under every candidate (register choice from its 45th instruction), so its source isn't the original's |
+
+Each trial, every candidate compiled and scored, took 0.7 to 6.1 s. `save` was run live through the CLI's MCP server
+bound to a test project's inbox: it wrote `toolchain.json` version 2 with the chosen `/O2`, its
+command line and all five candidates' scores.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

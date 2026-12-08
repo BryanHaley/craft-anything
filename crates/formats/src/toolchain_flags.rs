@@ -798,6 +798,10 @@ pub fn candidates(family: &str, flags: &Flags, max: usize) -> Vec<Vec<String>> {
         v.extend(rest.iter().cloned());
         add(v);
     }
+    // The frame pointer the other way: only for compilers that have a switch for it.
+    if family != "msvc" && !gcc_like(family) {
+        return out.into_iter().take(max).collect();
+    }
     let fp_flag = if family == "msvc" { "/Oy-" } else { "-fno-omit-frame-pointer" };
     let fp_off = if family == "msvc" { None } else { Some("-fomit-frame-pointer") };
     for lvl in all_levels.iter().filter(|x| !x.starts_with("/Od") && !x.starts_with("-O0")) {
@@ -978,6 +982,9 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), c.len());
         assert!(candidates("nobody", &Flags::default(), 4).is_empty());
+        // CodeWarrior has no GCC frame-pointer switch: it would only fail to compile.
+        let cw = candidates("codewarrior", &Flags { suggested: vec!["-O4,p".into()], ..Flags::default() }, 16);
+        assert!(!cw.is_empty() && cw.iter().flatten().all(|f| !f.starts_with("-f")), "{cw:?}");
     }
 
     #[test]

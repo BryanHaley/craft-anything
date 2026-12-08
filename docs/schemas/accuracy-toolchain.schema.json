@@ -62,6 +62,17 @@
         "$ref": "#/$defs/ToolchainTell"
       }
     },
+    "trial": {
+      "description": "The flags trial and error chose (`native_flags_trial`), with every candidate's score.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrialRecord"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "unknown_because": {
       "description": "When no compiler is named, why.",
       "type": [
@@ -215,6 +226,102 @@
         "found",
         "points_to",
         "strength"
+      ]
+    },
+    "TrialCandidate": {
+      "description": "One candidate flag set and what became of it.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The command line run.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "The compiler's output when it failed, or what was missing.",
+          "type": "string"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "matched": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "out_of": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "percent": {
+          "description": "Scored only: the percent, and instructions matched out of how many.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "status": {
+          "description": "scored, compile_failed, timed_out, compiler_missing, could_not_run, no_object,\nobject_unreadable",
+          "type": "string"
+        }
+      },
+      "required": [
+        "flags",
+        "command",
+        "status"
+      ]
+    },
+    "TrialRecord": {
+      "description": "Trial and error's answer: the flag set that reproduced the functions best.",
+      "type": "object",
+      "properties": {
+        "candidates": {
+          "description": "Every candidate tried, in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrialCandidate"
+          }
+        },
+        "command": {
+          "description": "The chosen command line, as run.",
+          "type": "string"
+        },
+        "flags": {
+          "description": "The chosen flags.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "functions": {
+          "description": "The original's functions compared.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "percent": {
+          "description": "Its score: the share of the functions' instructions that match, in percent.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "flags",
+        "command",
+        "percent",
+        "functions",
+        "candidates"
       ]
     }
   }

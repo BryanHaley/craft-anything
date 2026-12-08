@@ -120,6 +120,10 @@ pub struct Callees {
     /// Both sides' names for each pair, by pair id: an unlinked object calls a function by name,
     /// and may only name one the other side defines (an inline function each unit can keep).
     pub names: HashMap<String, usize>,
+    /// One side is a linked program and the other an unlinked object: the object names what it
+    /// reaches outside its paired functions, which the linked side knows only as a place, so a
+    /// name compares as that place would (`far`, or `addr` in a memory operand).
+    pub mixed: bool,
 }
 
 /// Which side's functions `tokens` reads.
@@ -167,10 +171,37 @@ pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
     // whose name ends with it after `::`. Two names that end so are ambiguous and find neither.
     let tail = format!("::{w}");
     let mut names = prog.function_names().map(|(n, _)| n).filter(|n| n.ends_with(&tail));
-    match (names.next(), names.next()) {
-        (Some(full), None) => resolve(prog, full),
+    if let (Some(full), None) = (names.next(), names.next()) {
+        return resolve(prog, full);
+    }
+    // An unlinked object's name as its compiler decorated it (`_adler32` for 32-bit x86 C,
+    // `?OmniError@@YAXPBDH@Z` for Microsoft C++): the one function whose plain name is `w`, or
+    // ends with `::w`.
+    let mut decorated = prog.function_names().map(|(n, _)| n).filter(|n| plain_name(n).is_some_and(|p| p == w || p.ends_with(&tail)));
+    match (decorated.next(), decorated.next()) {
+        (Some(full), None) => prog.function_by_name(full),
         _ => None,
     }
+}
+
+/// The name a compiler's decoration stands for: C on 32-bit x86 (`_f`, stdcall `_f@8`, fastcall
+/// `@f@8`), or a Microsoft C++ function's qualified name (`?f@C@N@@…` is `N::C::f`). `None` for
+/// names it doesn't take apart (operators, constructors, templates).
+pub fn plain_name(name: &str) -> Option<String> {
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if let Some(body) = name.strip_prefix('?') {
+        let scoped = body.split_once("@@")?.0;
+        let parts: Vec<&str> = scoped.split('@').collect();
+        return parts.iter().all(|p| ident(p)).then(|| parts.iter().rev().copied().collect::<Vec<_>>().join("::"));
+    }
+    let body = name.strip_prefix('@').or_else(|| name.strip_prefix('_'))?;
+    let base = match body.rsplit_once('@') {
+        Some((b, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => b,
+        Some(_) => return None,
+        None if name.starts_with('@') => return None,
+        None => body,
+    };
+    ident(base).then(|| base.to_string())
 }
 
 fn flow_target(f: &Flow) -> Option<u64> {
@@ -229,6 +260,13 @@ fn reloc_token(r: &Relocation, f: &Function, index_of: &HashMap<u64, usize>, cal
         Some(s) if s.starts_with('.') && !s.starts_with(".L") => r.target_name.as_deref(),
         Some(s) => Some(s).filter(|n| !is_label(n)),
     };
+    // A function's call to itself is a place in it, as a linked program sees it (`@0`).
+    if let Some(t) = r.target.filter(|t| index_of.contains_key(t)) {
+        return place_of(t, index_of, callees);
+    }
+    if r.symbol.as_deref() == Some(f.name.as_str()) {
+        return place_of(f.entry, index_of, callees);
+    }
     if let Some(n) = name {
         if let Some(id) = names.get(n) {
             return format!("fn#{id}");
@@ -267,6 +305,10 @@ fn token(
     mapped: &dyn Fn(u64) -> bool,
 ) -> String {
     let target = flow_target(&insn.flow);
+    // An offset from fs or gs is into the thread's own block (`fs:[0]`, the exception list), never
+    // the program: a relocation an object gives it (to `__except_list`) leaves it a number.
+    let thread = insn.ops.iter().any(|op| matches!(op, Op::Mem(m) if matches!(m.seg.as_deref(), Some("fs" | "gs"))));
+    let relocated = relocated.filter(|_| !thread);
     let place = |a: u64| place_of(a, index_of, callees);
     // An address operand: what the relocation names, else its place.
     let addr = |a: u64| relocated.clone().unwrap_or_else(|| place(a));
@@ -303,7 +345,9 @@ fn token(
                 let seg = m.seg.as_deref().map(|s| format!("{s}:")).unwrap_or_default();
                 if m.addr.is_some() && (linked || relocated.is_some()) {
                     replaced = true;
-                    format!("{seg}[{}]/{}", relocated.as_deref().unwrap_or("addr"), m.size)
+                    // A linked program's memory operand is `addr` wherever it points.
+                    let at = relocated.as_deref().filter(|r| *r != "far").unwrap_or("addr");
+                    format!("{seg}[{at}]/{}", m.size)
                 } else {
                     let base = m.base.as_deref().unwrap_or("");
                     let index = m.index.as_deref().map(|i| format!("+{i}*{}", m.scale)).unwrap_or_default();
@@ -403,7 +447,13 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
         .iter()
         .map(|i| {
             let relocated = img.bin.relocation_in(i.addr, u64::from(i.len)).map(|r| reloc_token(r, f, &index_of, callees, &pairs.names));
-            token(i, &index_of, callees, relocated, linked, &|a| img.is_mapped(a))
+            // Against a linked program, a name is the place that program sees.
+            let relocated = relocated.map(|t| if pairs.mixed && t.starts_with("sym:") { "far".to_string() } else { t });
+            // Against an object, which shows every constant as a number, a linked program loaded
+            // at 0 (a PIE, a shared object) maps small constants too: as for displacements, a
+            // small one is a number.
+            let floor = if pairs.mixed && linked { 0x1_0000 } else { 0 };
+            token(i, &index_of, callees, relocated, linked, &|a| a >= floor && img.is_mapped(a))
         })
         .collect()
 }
@@ -545,6 +595,7 @@ fn percent(matched: u64, out_of: u64) -> f64 {
 /// places), whatever the scope.
 pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program), wanted: &[Wanted], ctl: &dyn Control) -> Result<Score, DisasmError> {
     let mut out = Score { different_processors: original.1.mode != rebuild.1.mode, ..Score::default() };
+    out.callees.mixed = (original.0.bin.kind == "relocatable") != (rebuild.0.bin.kind == "relocatable");
     let mut pairs: Vec<(u64, Option<(u64, PairedBy)>)> = Vec::new();
     let m = function_match::match_programs(original, rebuild, ctl)?;
     let mut by_left: BTreeMap<u64, (u64, PairedBy)> = m
@@ -964,6 +1015,23 @@ mod tests {
         assert!(resolve(&op, "ViewImpl::Add").is_none());
     }
 
+    /// An object names its functions as the compiler decorated them, the linked program's
+    /// debug information plainly: the plain name finds the decorated one.
+    #[test]
+    fn a_plain_name_finds_its_decorated_function() {
+        let mut other = add_one_two();
+        other[11] = 0x03;
+        let (_, op) = analyze(&[("_adler32", add_one_two()), ("?OmniError@@YAXPBDH@Z", other.clone()), ("?Tick@MxPresenter@@UAEJXZ", other)]);
+        let at = |n: &str| op.function_by_name(n).expect(n).entry;
+        assert_eq!(resolve(&op, "adler32").map(|f| f.entry), Some(at("_adler32")));
+        assert_eq!(resolve(&op, "OmniError").map(|f| f.entry), Some(at("?OmniError@@YAXPBDH@Z")));
+        assert_eq!(resolve(&op, "MxPresenter::Tick").map(|f| f.entry), Some(at("?Tick@MxPresenter@@UAEJXZ")));
+        assert_eq!(resolve(&op, "Tick").map(|f| f.entry), Some(at("?Tick@MxPresenter@@UAEJXZ")));
+        assert_eq!(plain_name("_f@12").as_deref(), Some("f"));
+        assert_eq!(plain_name("@f@8").as_deref(), Some("f"));
+        assert_eq!(plain_name("??0Mx@@QAE@XZ"), None, "a constructor isn't taken apart");
+    }
+
     #[test]
     fn text_operands_lose_only_their_addresses() {
         assert_eq!(mask_text("d0,0x40812c(a5)"), "d0,addr(a5)");
@@ -986,6 +1054,46 @@ mod tests {
     fn call(symbol: &str) -> (Vec<u8>, Vec<tk::program_facts::ObjectReloc<'_>>) {
         // call rel32 (relocated); ret
         (vec![0xe8, 0, 0, 0, 0, 0xc3], vec![tk::program_facts::ObjectReloc { at: 1, symbol, call: true }])
+    }
+
+    /// A linked program knows a runtime function it calls only as a place (`call far`); the
+    /// object it is compared with names it (`call sym:puts`). Neither can say the other is wrong,
+    /// so against a linked program the name compares as the place: the same instructions match.
+    #[test]
+    fn an_objects_named_call_matches_a_linked_programs_call_to_an_unpaired_place() {
+        let lens = [6usize, 1];
+        let offs = tk::program_facts::layout(lens.iter().copied());
+        let rel = (offs[1] as i32 - 5).to_le_bytes();
+        let linked = analyze(&[("greet", vec![0xe8, rel[0], rel[1], rel[2], rel[3], 0xc3]), ("", vec![0xc3])]);
+        let (code, relocs) = call("puts");
+        let obj = object(&[("greet", code, relocs)], &[]);
+        let f = score_of(&linked, &obj, "greet");
+        assert_eq!((f.matched, f.out_of), (2, 2), "{f:?}");
+        // Two objects still compare by name.
+        let (code, relocs) = call("abort");
+        let other = object(&[("greet", code, relocs)], &[]);
+        let f = score_of(&obj, &other, "greet");
+        assert!(f.matched < f.out_of, "{f:?}");
+        // A small constant that happens to fall in the linked program (loaded low) is a number,
+        // as the object shows it: `mov eax,0x1001; ret` at 0x1000.
+        let constant = vec![0xb8, 0x01, 0x10, 0, 0, 0xc3];
+        let linked = analyze(&[("count", constant.clone())]);
+        let obj = object(&[("count", constant, vec![])], &[]);
+        let f = score_of(&linked, &obj, "count");
+        assert_eq!((f.matched, f.out_of), (2, 2), "{f:?}");
+        // A function calling itself: a place in it on both sides, though the object names it.
+        let back = (-5i32).to_le_bytes();
+        let linked = analyze(&[("rec", vec![0xe8, back[0], back[1], back[2], back[3], 0xc3])]);
+        let (code, relocs) = call("rec");
+        let obj = object(&[("rec", code, relocs)], &[]);
+        let f = score_of(&linked, &obj, "rec");
+        assert_eq!((f.matched, f.out_of), (2, 2), "{f:?}");
+        // `mov eax,fs:[0]; ret`: the object relocates the offset to `__except_list` (absolute 0).
+        let tib = vec![0x64, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0xc3];
+        let linked = analyze(&[("frame", tib.clone())]);
+        let obj = object(&[("frame", tib, vec![tk::program_facts::ObjectReloc { at: 4, symbol: "__except_list", call: false }])], &[]);
+        let f = score_of(&linked, &obj, "frame");
+        assert_eq!((f.matched, f.out_of), (2, 2), "{f:?}");
     }
 
     #[test]

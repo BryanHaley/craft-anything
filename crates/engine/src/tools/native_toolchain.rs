@@ -83,6 +83,7 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         others: t.others.iter().map(named).collect(),
         unknown_because: t.unknown_because.clone(),
         flags: flags.map(flags_record),
+        trial: None,
     }
 }
 
@@ -277,7 +278,23 @@ mod tests {
             suggested: vec!["/O2".into()],
             shape: Some(toolchain::flags::CodeShape { functions: 3, ..Default::default() }),
         };
-        let rec = record("tiny.exe", "ab", &t, Some(&flags));
+        let mut rec = record("tiny.exe", "ab", &t, Some(&flags));
+        let tried = |flags: &str, status: &str, percent: Option<f64>| accuracy::TrialCandidate {
+            flags: vec![flags.into()],
+            command: format!("cl /c {flags} a.c"),
+            status: status.into(),
+            percent,
+            matched: percent.map(|p| p as u64),
+            out_of: percent.map(|_| 100),
+            detail: if percent.is_none() { "exit 2\nerror C1083".into() } else { String::new() },
+        };
+        rec.trial = Some(accuracy::TrialRecord {
+            flags: vec!["/O2".into()],
+            command: "cl /c /O2 a.c".into(),
+            percent: 100.0,
+            functions: vec!["adler32".into()],
+            candidates: vec![tried("/O2", "scored", Some(100.0)), tried("/Od", "compile_failed", None)],
+        });
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join(accuracy::TOOLCHAIN);
         std::fs::write(&p, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
@@ -285,6 +302,7 @@ mod tests {
         assert_eq!(back, rec);
         assert_eq!(back.flags.unwrap().findings[0].flag.as_deref(), Some("/O2"));
         assert_eq!(back.compiler.unwrap().product.as_deref(), Some("Visual Studio 2022 17.8"));
+        assert_eq!(back.trial.unwrap().candidates[1].status, "compile_failed");
     }
 
     /// Functions whose PDB module is the program's own object are its own; a library's (whatever

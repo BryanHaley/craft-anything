@@ -959,17 +959,24 @@ fn sym_kind(k: object::SymbolKind) -> SymbolKind {
     }
 }
 
-/// Where an unlinked ELF object's loaded sections are placed. In the file they all start at 0, so
-/// its code, data and relocations overlap; here they follow one another in file order, each at
-/// its alignment, from 0 (so the first one keeps its addresses). Empty for anything else.
+/// Where an unlinked ELF or COFF object's loaded sections are placed. In the file they all start
+/// at 0, so its code, data and relocations overlap (a COFF object built with /Gy, which /O1 and
+/// /O2 turn on, has a section per function); here they follow one another in file order, each at
+/// its alignment, from 0 (so the first one keeps its addresses). Sections that aren't loaded (debug
+/// information, linker directives) get no place. Empty for anything else.
 fn object_layout(file: &object::File<'_>, format: Format) -> std::collections::HashMap<object::SectionIndex, u64> {
     let mut out = std::collections::HashMap::new();
-    if format != Format::Elf || file.kind() != object::ObjectKind::Relocatable {
+    if !matches!(format, Format::Elf | Format::Coff) || file.kind() != object::ObjectKind::Relocatable {
         return out;
     }
     let mut next = 0u64;
     for s in file.sections().take(MAX_SECTIONS) {
-        let alloc = matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & 2 != 0);
+        // ELF: SHF_ALLOC. COFF: neither IMAGE_SCN_LNK_REMOVE nor IMAGE_SCN_MEM_DISCARDABLE.
+        let alloc = match s.flags() {
+            object::SectionFlags::Elf { sh_flags } => sh_flags & 2 != 0,
+            object::SectionFlags::Coff { characteristics } => characteristics & (0x800 | 0x0200_0000) == 0,
+            _ => false,
+        };
         if !alloc || s.address() != 0 {
             continue;
         }
@@ -1077,9 +1084,11 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary, bases: &std::collect
             }
         }
         for sec in file.sections() {
+            // A section with no place (debug information) would put its relocations over the code.
+            let placed = bases.is_empty() || bases.contains_key(&sec.index());
             for (off, r) in sec.relocations() {
                 b.relocation_count += 1;
-                if b.relocations.len() >= MAX_RELOCATIONS {
+                if !placed || b.relocations.len() >= MAX_RELOCATIONS {
                     continue;
                 }
                 let sym = match r.target() {
@@ -1215,6 +1224,48 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(v0_instantiating_crate(&long), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    /// An object's debug information has relocations at small offsets, like its code's: they must
+    /// not be read as relocations in the code. And a COFF object with a section per function (/Gy)
+    /// gives each its own place, so two functions never share an address.
+    #[test]
+    fn an_objects_code_has_its_own_places_and_no_debug_sections_relocations() {
+        use object::write::{Object, Relocation as WReloc, Symbol as WSym, SymbolSection};
+        for format in [object::BinaryFormat::Elf, object::BinaryFormat::Coff] {
+            let mut o = Object::new(format, object::Architecture::X86_64, object::Endianness::Little);
+            let place = |o: &mut Object<'_>, name: &str| {
+                let sec = o.add_section(Vec::new(), format!(".text${name}").into_bytes(), object::SectionKind::Text);
+                let at = o.append_section_data(sec, &[0xc1, 0xe8, 0x10, 0xc3], 16);
+                o.add_symbol(WSym {
+                    name: name.as_bytes().to_vec(),
+                    value: at,
+                    size: 4,
+                    kind: object::SymbolKind::Text,
+                    scope: object::SymbolScope::Linkage,
+                    weak: false,
+                    section: SymbolSection::Section(sec),
+                    flags: object::SymbolFlags::None,
+                })
+            };
+            let one = place(&mut o, "one");
+            place(&mut o, "two");
+            let debug = if format == object::BinaryFormat::Elf {
+                o.add_section(Vec::new(), b".debug_info".to_vec(), object::SectionKind::Debug)
+            } else {
+                o.add_section(Vec::new(), b".debug$S".to_vec(), object::SectionKind::Debug)
+            };
+            o.append_section_data(debug, &[0; 16], 1);
+            let flags =
+                object::write::RelocationFlags::Generic { kind: object::RelocationKind::Absolute, encoding: object::RelocationEncoding::Generic, size: 32 };
+            o.add_relocation(debug, WReloc { offset: 0, symbol: one, addend: 0, flags }).unwrap();
+            let b = parse_binary(&o.write().unwrap()).unwrap();
+            let at = |n: &str| b.symbols.iter().find(|s| s.name == n).map(|s| s.addr).unwrap();
+            assert_ne!(at("one"), at("two"), "{format:?}: each function has its own place");
+            for f in ["one", "two"] {
+                assert!(b.relocation_in(at(f), 4).is_none(), "{format:?}: the debug section's relocation isn't in {f}");
+            }
+        }
     }
 
     #[test]
