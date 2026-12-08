@@ -391,3 +391,27 @@ bytes = "8bff558bec"
 compiler = "msvc"
 name = "Microsoft Visual C++ (hot-patchable prologue, /hotpatch or Windows' own builds, 2005 or later)"
 arch = "x86"
+
+# Languages whose own toolchain `formats::hints` recognises (Go's build-info block, Rust's
+# runtime symbols, Swift's and Objective-C's metadata, Delphi's sections): the hint's id and the
+# compiler it names. A version the hint carries in its label ("Go (go1.22.3)") is the version.
+[[hint]]
+id = "go"
+compiler = "go"
+name = "Go (gc)"
+[[hint]]
+id = "rust"
+compiler = "rustc"
+name = "Rust (rustc)"
+[[hint]]
+id = "swift"
+compiler = "swiftc"
+name = "Swift"
+[[hint]]
+id = "delphi"
+compiler = "delphi"
+name = "Delphi or C++Builder"
+[[hint]]
+id = "nim"
+compiler = "nim"
+name = "Nim (with a C compiler)"

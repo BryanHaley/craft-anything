@@ -57,7 +57,15 @@ pub fn detect(b: &Binary, data: &[u8]) -> Vec<Hint> {
 
     // Go. The build-info marker alone isn't Go: a program that looks for it holds the same bytes
     // (#2249), so it counts only where the build-info reader decodes a block with a Go version.
-    let go_report = find_bytes(data, b"\xff Go buildinf:", SCAN_LIMIT).and_then(|_| crate::go::inspect(data, None).ok());
+    // The linker puts the block at the start of a data section, which in a big program (docker,
+    // 59 MB) lies past SCAN_LIMIT, so each section's first bytes are looked at too.
+    let marker = b"\xff Go buildinf:";
+    let at_a_section_start = b
+        .sections
+        .iter()
+        .filter_map(|s| usize::try_from(s.file_offset?).ok())
+        .any(|o| data.get(o..o.saturating_add(64).min(data.len())).is_some_and(|w| find_bytes(w, marker, 64).is_some()));
+    let go_report = (find_bytes(data, marker, SCAN_LIMIT).is_some() || at_a_section_start).then(|| crate::go::inspect(data, None).ok()).flatten();
     let go_block = go_report.as_ref().and_then(|r| r.buildinfo.as_ref()).filter(|b| b.has_go_version());
     if sec(".go.buildinfo") || sec("__go_buildinfo") {
         push(&mut out, hint("go", "language", "Go", "strong", "Go build-info section"));

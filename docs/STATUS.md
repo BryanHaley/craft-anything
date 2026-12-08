@@ -877,9 +877,11 @@ switches it with Space); `settings_set` changes either from the automation inter
 Checked live with the release build in the test app: `capabilities` reports `matching: true`,
 `high_accuracy: true` with `--matching` and false without; `settings_set` saved both settings
 (the file moved from version 3 to 4); the desktop app then started and closed twice and the
-setting was still on and read back as set. Not checked live: switching it with the mouse or
-keyboard in the desktop app itself (screen control there resolves to another installed copy, and
-posted input doesn't reach the window); the UI test covers the switch.
+setting was still on and read back as set. In the desktop app itself (a copy of the release
+build run from the test app's folder), clicking the switch in Settings, Engines turned it and High
+accuracy on; the app wrote both to `config.toml` on closing and showed the switch on after starting
+again. Not checked live: switching it by keyboard in the desktop app (a UI test switches it with
+Space).
 
 ### Instruction matching: which compiler built it
 
@@ -888,7 +890,9 @@ versions, from a typed catalogue (`formats/src/toolchains.toml`, read by `format
 MSVC linker versions and Rich header product ids and builds (Visual C++ 5.0 SP3 to Visual Studio
 2022 17.11), ELF `.comment` and DWARF producers (GCC, clang, Apple clang, rustc, LLD, agbcc),
 CodeWarrior's object comment, runtime strings (MSVC, Borland, Watcom, DJGPP, MinGW, Metrowerks,
-THINK C), `.mdebug` for IDO, and the hot-patch prologue. Each answer lists its tells and says
+THINK C), `.mdebug` for IDO, the hot-patch prologue, and the language hints `formats::hints`
+finds (Go's build information names Go and its version; Rust, Swift, Delphi and Nim name only the
+family). Each answer lists its tells and says
 how sure it is (high: a structure names the build; medium: family sure, version from a weaker
 tell; low: a habit or a borrowed string); "unknown" comes with the reason. A Rich header's linker
 is the entry whose build matches the header's linker version, so libraries made by a newer
@@ -909,10 +913,11 @@ Checked live with the release CLI against what is known to have built each file:
 | Diablo `Diablo.exe`, `diabloui.dll` | compiler 12.00.9044, VC6 SP5 Processor Pack; linker 5.10.7303, VC5 SP3 (high) |
 | Diablo `Storm.dll` | compiler 12.00.8799 VC6 SP5; linker 6.00.8447 |
 | The tiny MSVC 2022 program | 19.38.33134, Visual Studio 2022 17.8 (high) |
+| GitHub CLI `gh.exe`, Docker's `docker.exe` (Go) | Go 1.27.4 and Go 1.19.13 (high); Docker's build information is past the first 48 MB, so `formats::hints` now also looks at each section's start |
 
-Not checked live: `save` (it needs a running build; a unit test reads a saved record back).
-Toolchains the catalogue doesn't list (Rich ids of Visual Studio 2008 to 2013, Go) are named only
-as far as their tells allow.
+`save` was run live through the CLI's MCP server bound to the test project's inbox, as a builder
+calls it: it wrote `app/accuracy/toolchain.json` (version 1). Toolchains the catalogue doesn't list
+(Rich ids of Visual Studio 2008 to 2013, MPW) are named only as far as their tells allow.
 
 ## Known limits
 

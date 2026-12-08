@@ -32,6 +32,7 @@ pub struct Catalogue {
     pub codewarrior: Vec<CodeWarrior>,
     pub section: Vec<SectionTell>,
     pub prologue: Vec<Prologue>,
+    pub hint: Vec<HintTell>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +100,16 @@ pub struct SectionTell {
     pub name_shown: String,
 }
 
+/// A language toolchain [`crate::hints::detect`] recognises.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HintTell {
+    /// The hint's id (`go`, `rust`).
+    pub id: String,
+    pub compiler: String,
+    pub name: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prologue {
@@ -122,7 +133,7 @@ pub fn catalogue() -> Result<&'static Catalogue, String> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tell {
     /// rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,
-    /// codewarrior_comment, section, prologue
+    /// codewarrior_comment, language_hint, section, prologue
     pub kind: &'static str,
     /// What was found, as found.
     pub found: String,
@@ -464,6 +475,23 @@ pub fn identify(b: &Binary, data: &[u8], producers: &[String]) -> Result<Toolcha
         candidates.push((rank, Named { family, name, version, product: None, confidence, because }));
     }
 
+    // Language toolchains `formats::hints` recognises: Go's build-info block names its exact
+    // version; a runtime symbol or string names only the language.
+    for h in crate::hints::detect(b, data) {
+        let Some(entry) = cat.hint.iter().find(|e| e.id == h.id) else { continue };
+        let version = h.label.split_once('(').and_then(|(_, v)| v.strip_suffix(')')).map(|v| v.strip_prefix("go").unwrap_or(v).to_string());
+        let t = add_tell(&mut out, tell("language_hint", format!("{}: {}", h.label, h.evidence), &entry.compiler, h.strength));
+        if candidates.iter().any(|(_, n)| n.family == entry.compiler) {
+            continue;
+        }
+        let (rank, confidence) = match (h.strength, version.is_some()) {
+            ("strong", true) => (2, "high"),
+            ("strong", false) => (6, "medium"),
+            _ => (9, "low"),
+        };
+        candidates.push((rank, Named { family: entry.compiler.clone(), name: entry.name.clone(), version, product: None, confidence, because: vec![t] }));
+    }
+
     // Runtime strings (weak): only when nothing stronger named a compiler.
     if candidates.is_empty() {
         for r in &cat.runtime {
@@ -639,6 +667,14 @@ mod tests {
         let (c, l) = (t.compiler.unwrap(), t.linker.unwrap());
         assert_eq!((c.version.as_deref(), c.product.as_deref()), (Some("12.00.9044"), Some("Visual C++ 6.0 SP5 Processor Pack")));
         assert_eq!((l.version.as_deref(), l.product.as_deref()), (Some("5.10.7303"), Some("Visual C++ 5.0 SP3")));
+    }
+
+    /// Go names its own toolchain: the build-info block's version, through `formats::hints`.
+    #[test]
+    fn a_go_program_is_named_from_its_build_info() {
+        let elf = craft_anything_testkit::formats::go_elf();
+        let c = identify_bytes(&elf, &[]).compiler.unwrap();
+        assert_eq!((c.family.as_str(), c.version.as_deref(), c.confidence), ("go", Some("1.21.5"), "high"));
     }
 
     #[test]
