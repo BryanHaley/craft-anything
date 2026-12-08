@@ -50,6 +50,17 @@
         "$ref": "#/$defs/NamedTool"
       }
     },
+    "setup": {
+      "description": "The compiler on this computer the build uses, and how it was got (version 3 on).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SetupRecord"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "sha256": {
       "description": "Its SHA-256, so a record for another build of it is noticed.",
       "type": "string"
@@ -83,7 +94,7 @@
     "version": {
       "type": "integer",
       "format": "uint32",
-      "default": 2,
+      "default": 3,
       "minimum": 0
     }
   },
@@ -156,6 +167,117 @@
         "findings"
       ]
     },
+    "FoundCompiler": {
+      "description": "A compiler found on this computer.",
+      "type": "object",
+      "properties": {
+        "banner": {
+          "description": "What it printed when asked its version (the first lines).",
+          "type": "string"
+        },
+        "family": {
+          "description": "`msvc`, `gcc`, `clang`, `codewarrior`, `ido`, `agbcc`.",
+          "type": "string"
+        },
+        "found_by": {
+          "description": "path, msys2, vswhere, wsl, store (installed by Craft Anything) or given (a folder the\nperson gave).",
+          "type": "string"
+        },
+        "product": {
+          "description": "The release that version ships in, when the catalogue knows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "program": {
+          "description": "The program, as the system that runs it names it (a Linux path for WSL).",
+          "type": "string"
+        },
+        "runs_in": {
+          "description": "`host`, or `wsl:<distribution>`.",
+          "type": "string"
+        },
+        "sameness": {
+          "description": "Against the original's compiler: same, other_version, unclear (only compiling with it can\ntell) or other_family; left out when the original's isn't known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "The target its name carries (`mips-linux-gnu`), or the folder's (`x86`, `x64`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "The version it says it is, when it says one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "family",
+        "program",
+        "runs_in",
+        "found_by"
+      ]
+    },
+    "GotRecord": {
+      "description": "How a compiler that wasn't here was got.",
+      "type": "object",
+      "properties": {
+        "asked": {
+          "description": "For steps: what the person was asked, and the folder they gave.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at_ms": {
+          "description": "When (milliseconds since 1970).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "how": {
+          "description": "download (installed with the person's OK) or steps (the person got it and gave its folder).",
+          "type": "string"
+        },
+        "name": {
+          "description": "The catalogue's name for it.",
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "For a download: what was downloaded and the SHA-256 it was checked against.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "how",
+        "name",
+        "at_ms"
+      ]
+    },
     "NamedTool": {
       "description": "A compiler or linker, as the tells name it.",
       "type": "object",
@@ -200,6 +322,34 @@
         "name",
         "confidence"
       ]
+    },
+    "SetupRecord": {
+      "description": "The compiler set up for the build.",
+      "type": "object",
+      "properties": {
+        "compiler": {
+          "description": "The compiler chosen: found on this computer, installed or given by the person.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FoundCompiler"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "got": {
+          "description": "How it was got, when it wasn't already here.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GotRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "ToolchainTell": {
       "description": "One thing in the original that points at a toolchain.",

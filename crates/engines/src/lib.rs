@@ -25,7 +25,7 @@ pub mod table;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm_plugin;
 
-pub use table::{ArchiveFormat, ENGINES, ExternalEngine, Install, Pin};
+pub use table::{ArchiveFormat, COMPILERS, ENGINES, ExternalEngine, Install, Pin};
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +48,17 @@ pub trait ToolPathLookup {
 /// The table entry for an engine id.
 pub fn engine(id: &str) -> Option<&'static ExternalEngine> {
     ENGINES.iter().find(|e| e.id == id)
+}
+
+/// A compiler instruction matching can install, by its id ([`COMPILERS`]).
+pub fn compiler(id: &str) -> Option<&'static ExternalEngine> {
+    COMPILERS.iter().find(|e| e.id == id)
+}
+
+/// An installed compiler's program in the managed store, if it's there.
+pub fn locate_compiler(id: &str, store: &Path) -> Option<PathBuf> {
+    let e = compiler(id)?;
+    in_managed(&store.join(e.store_folder()), e.host_exes())
 }
 
 /// The ids that have a path override in Settings → Engines, in table order.

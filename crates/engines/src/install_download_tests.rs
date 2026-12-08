@@ -217,3 +217,19 @@ fn a_manual_system_proxy_is_read_as_windows_writes_it() {
     assert!(!p.is_no_proxy(&uri("https://api.github.com/x")) && !p.is_no_proxy(&uri("https://10.1.0.1/x")));
     assert!(p.is_no_proxy(&uri("https://github.com/x")), "a single `*` at the end still works");
 }
+
+/// The pinned compiler's real download, checked against a wrong hash: refused, and nothing left
+/// behind. Downloads about 190 MB, so it runs only when asked (`--ignored`).
+#[test]
+#[ignore = "downloads a compiler from GitHub"]
+fn live_a_real_compiler_download_with_a_wrong_hash_is_refused() {
+    let pin = crate::compiler("llvmmingw2315").and_then(|c| c.host_pin()).expect("a pin for this computer");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clang.zip");
+    let mut wrong = pin.sha256.to_string();
+    wrong.replace_range(0..1, if wrong.starts_with('0') { "1" } else { "0" });
+    let e = download_verified(pin.url, &dest, &wrong, MAX_ARCHIVE_BYTES, None, &|_, _| {}).unwrap_err();
+    assert_eq!(e.code, ErrorCode::FileHashMismatch, "{e:?}");
+    assert!(!dest.exists(), "a download that fails its hash isn't kept");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no partial file either");
+}

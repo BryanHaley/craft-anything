@@ -574,6 +574,44 @@ pub const ENGINES: &[ExternalEngine] = &[
 /// Windows installs ImageMagick in a versioned folder (`ImageMagick-7.1.1-Q16-HDRI`) under Program Files.
 const IMAGEMAGICK_ROOTS: &[KnownRoot] = &[root("windows", Base::Env("ProgramFiles"), "", 1)];
 
+/// llvm-mingw 20261104 (LLVM 23.1.5), the UCRT builds for Windows. SHA-256 as published in the
+/// GitHub release's asset digests. Its clang targets every processor LLVM does, so it compiles for
+/// Linux and the consoles' processors too (`--target=`), with `-c`.
+const LLVM_MINGW_2315_PINS: &[Pin] = &[
+    Pin {
+        os: Some("windows"),
+        arch: Some("x86_64"),
+        url: "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/llvm-mingw-20261104-ucrt-x86_64.zip",
+        sha256: "552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f",
+        format: ArchiveFormat::Zip,
+        strip_prefix: Some("llvm-mingw-20261104-ucrt-x86_64/"),
+    },
+    Pin {
+        os: Some("windows"),
+        arch: Some("aarch64"),
+        url: "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/llvm-mingw-20261104-ucrt-aarch64.zip",
+        sha256: "7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab",
+        format: ArchiveFormat::Zip,
+        strip_prefix: Some("llvm-mingw-20261104-ucrt-aarch64/"),
+    },
+];
+
+/// Compilers instruction matching can install (`formats::toolchain`'s catalogue names them in its
+/// `[[get]]` entries). Kept apart from [`ENGINES`]: they have no row in Settings → Engines, and
+/// each is one exact version, found in its own store folder.
+pub const COMPILERS: &[ExternalEngine] = &[ExternalEngine {
+    id: "llvmmingw2315",
+    name: "Clang 23.1.5 (llvm-mingw 20261104)",
+    needed_for: "Instruction matching: compiling with Clang 23.1.5",
+    exes: &["clang"],
+    exes_windows: &["clang.exe"],
+    known_paths: NO_PATHS,
+    known_roots: NO_ROOTS,
+    path_setting: false,
+    checkout: None,
+    install: Install::Pinned(LLVM_MINGW_2315_PINS),
+}];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,7 +620,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_well_formed() {
         let mut seen = HashSet::new();
-        for e in ENGINES {
+        for e in ENGINES.iter().chain(COMPILERS) {
             assert!(seen.insert(e.id), "duplicate engine id {}", e.id);
             assert!(!e.id.is_empty() && e.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "bad id {}", e.id);
             assert!(!e.name.is_empty() && !e.needed_for.is_empty(), "{} needs a name and a purpose", e.id);
@@ -599,7 +637,7 @@ mod tests {
     #[test]
     fn each_engine_has_its_own_store_folder() {
         let mut seen = HashSet::new();
-        for e in ENGINES {
+        for e in ENGINES.iter().chain(COMPILERS) {
             assert!(seen.insert(e.store_folder()), "{} shares the store folder {}", e.id, e.store_folder());
         }
         assert_eq!(crate::engine("java").map(ExternalEngine::store_folder), Some(crate::ghidra::get::JAVA_FOLDER));
@@ -607,7 +645,7 @@ mod tests {
 
     #[test]
     fn every_pin_is_versioned_https_with_a_sha256() {
-        for e in ENGINES {
+        for e in ENGINES.iter().chain(COMPILERS) {
             if let Install::Pinned(p) | Install::Guided { pins: p, .. } = e.install {
                 assert!(!p.is_empty(), "{} is managed but has no pins", e.id);
             }

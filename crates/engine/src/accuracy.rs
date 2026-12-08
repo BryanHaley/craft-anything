@@ -527,9 +527,9 @@ pub fn compare_map(defined: &[(String, String)], map: &FunctionMap, routines: &[
 /// Instruction matching's record of the original's compiler (`app/accuracy/toolchain.json`),
 /// written by `native_toolchain_identify` with `save`.
 pub const TOOLCHAIN: &str = "toolchain.json";
-/// `toolchain.json`'s own version: 2 added the flags. Version 1 files are read as version 2 with
-/// no flags ([`read_toolchain`]).
-pub const TOOLCHAIN_VERSION: u32 = 2;
+/// `toolchain.json`'s own version: 2 added the flags, 3 the compiler set up for the build. Older
+/// files are read as the current version with what they lack not yet done ([`read_toolchain`]).
+pub const TOOLCHAIN_VERSION: u32 = 3;
 
 fn toolchain_version() -> u32 {
     TOOLCHAIN_VERSION
@@ -547,7 +547,7 @@ pub fn read_toolchain(path: &Path) -> Result<ToolchainRecord, String> {
     if version > u64::from(TOOLCHAIN_VERSION) {
         return Err(format!("{} is a newer version than this Craft Anything reads", shown(path)));
     }
-    // Version 1 had no flags: they read as not yet found.
+    // Version 1 had no flags and 2 no setup: they read as not yet found.
     if let Value::Object(m) = &mut v {
         m.insert("version".into(), Value::from(TOOLCHAIN_VERSION));
     }
@@ -583,6 +583,71 @@ pub struct ToolchainRecord {
     /// The flags trial and error chose (`native_flags_trial`), with every candidate's score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialRecord>,
+    /// The compiler on this computer the build uses, and how it was got (version 3 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupRecord>,
+}
+
+/// The compiler set up for the build.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetupRecord {
+    /// The compiler chosen: found on this computer, installed or given by the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<FoundCompiler>,
+    /// How it was got, when it wasn't already here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub got: Option<GotRecord>,
+}
+
+/// A compiler found on this computer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FoundCompiler {
+    /// `msvc`, `gcc`, `clang`, `codewarrior`, `ido`, `agbcc`.
+    pub family: String,
+    /// The program, as the system that runs it names it (a Linux path for WSL).
+    pub program: String,
+    /// `host`, or `wsl:<distribution>`.
+    pub runs_in: String,
+    /// path, msys2, vswhere, wsl, store (installed by Craft Anything) or given (a folder the
+    /// person gave).
+    pub found_by: String,
+    /// The target its name carries (`mips-linux-gnu`), or the folder's (`x86`, `x64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The version it says it is, when it says one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The release that version ships in, when the catalogue knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    /// What it printed when asked its version (the first lines).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub banner: String,
+    /// Against the original's compiler: same, other_version, unclear (only compiling with it can
+    /// tell) or other_family; left out when the original's isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sameness: Option<String>,
+}
+
+/// How a compiler that wasn't here was got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GotRecord {
+    /// download (installed with the person's OK) or steps (the person got it and gave its folder).
+    pub how: String,
+    /// The catalogue's name for it.
+    pub name: String,
+    /// For a download: what was downloaded and the SHA-256 it was checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// For steps: what the person was asked, and the folder they gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// When (milliseconds since 1970).
+    pub at_ms: u64,
 }
 
 /// Trial and error's answer: the flag set that reproduced the functions best.

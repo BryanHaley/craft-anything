@@ -63,7 +63,6 @@ pub fn install(
     cancel: Option<Cancel>,
     report: &dyn Fn(&str),
 ) -> Result<InstallReport, ToolError> {
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     // A malformed hash is the caller's mistake on every system, so it's named before what this
     // one can't install (FreeBSD has no pinned adb).
     let want = expect_sha256.map(|w| w.trim().to_ascii_lowercase());
@@ -74,6 +73,25 @@ pub fn install(
         ToolError::new(ErrorCode::NotSupported, format!("There is no engine called {engine_id:?}."))
             .with_remediation("See Settings → Engines for the engines Craft Anything knows.")
     })?;
+    install_entry(engine, store_dir, want.as_deref(), cancel, report)
+}
+
+/// Download, verify and install a compiler from [`crate::COMPILERS`] into `store_dir`, as
+/// [`install`] does an engine: the pinned SHA-256 checked before anything is unpacked.
+pub fn install_compiler(id: &str, store_dir: &Path, cancel: Option<Cancel>, report: &dyn Fn(&str)) -> Result<InstallReport, ToolError> {
+    let entry = crate::compiler(id).ok_or_else(|| ToolError::new(ErrorCode::NotSupported, format!("There is no compiler download called {id:?}.")))?;
+    install_entry(entry, store_dir, None, cancel, report)
+}
+
+fn install_entry(
+    engine: &'static crate::ExternalEngine,
+    store_dir: &Path,
+    want: Option<&str>,
+    cancel: Option<Cancel>,
+    report: &dyn Fn(&str),
+) -> Result<InstallReport, ToolError> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let engine_id = engine.id;
     let pins = match engine.install {
         Install::Pinned(pins) => pins,
         Install::Guided { how, .. } => {
@@ -122,7 +140,7 @@ pub fn install(
         return Err(ToolError::io(dest.display(), e));
     }
 
-    let located = crate::locate(engine_id, &NoOverrides, store_dir);
+    let located = crate::locate(engine_id, &NoOverrides, store_dir).or_else(|| crate::locate_compiler(engine_id, store_dir));
     report("done");
     Ok(InstallReport {
         engine_id: engine_id.to_string(),

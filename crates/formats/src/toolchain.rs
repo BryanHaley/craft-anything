@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 
 #[path = "toolchain_flags.rs"]
 pub mod flags;
+#[path = "toolchain_setup.rs"]
+pub mod setup;
 
 /// How far into the file string searches look.
 const SCAN_LIMIT: usize = 48 << 20;
@@ -39,6 +41,8 @@ pub struct Catalogue {
     pub optimisation: Vec<OptLevels>,
     pub isa_insn: Vec<IsaInsn>,
     pub exception: Vec<ExceptionTell>,
+    pub program: Vec<setup::CompilerProgram>,
+    pub get: Vec<setup::GetCompiler>,
 }
 
 /// A compiler family's optimisation switches, and which levels make tail calls and align

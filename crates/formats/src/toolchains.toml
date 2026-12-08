@@ -540,3 +540,98 @@ flag = "-Cpp_exceptions on"
 section = ".pdata"
 answer = "Windows unwind tables (.pdata)"
 flag = "always written for x64 and ARM64 Windows"
+
+# --------------------------------------------------------------------------------------------------
+# Setting a compiler up. `[[program]]`: the programs that are each family's compiler, so one already
+# on the computer is found, and how to ask one its version (`version_args`; `[]` runs it bare, as
+# Microsoft's cl prints its banner then). `versioned` also takes `gcc-13`, `clang-18`. `on_path`
+# false: a name too common to take from PATH alone (IDO's `cc`), found only in a folder given.
+[[program]]
+family = "msvc"
+names = ["cl.exe"]
+version_args = []
+[[program]]
+family = "gcc"
+names = ["gcc", "gcc.exe"]
+version_args = ["--version"]
+versioned = true
+[[program]]
+family = "clang"
+names = ["clang", "clang.exe"]
+version_args = ["--version"]
+versioned = true
+[[program]]
+family = "codewarrior"
+names = ["mwcceppc.exe", "mwcceppc"]
+version_args = ["-version"]
+[[program]]
+family = "agbcc"
+names = ["agbcc", "agbcc.exe"]
+version_args = ["-version"]
+on_path = false
+[[program]]
+family = "ido"
+names = ["cc"]
+version_args = []
+on_path = false
+
+# `[[get]]`: how to get a compiler that isn't on the computer. The first entry whose family matches
+# and one of whose `versions` starts the version wanted (none listed: any version) is offered first.
+# `how = "download"` names a pinned download in the engine table's compilers (its SHA-256 checked
+# before it is unpacked), installed only with the person's OK; `how = "steps"` is for what can't be
+# downloaded for them (licensed, sold, vintage, or a package manager's): `steps` are said to the
+# person, who gives back the folder that holds the program.
+[[get]]
+family = "clang"
+versions = ["23.1.5"]
+how = "download"
+download = "llvmmingw2315"
+name = "Clang 23.1.5 (llvm-mingw 20261104, for Windows)"
+[[get]]
+family = "clang"
+how = "steps"
+name = "Clang"
+why = "Clang comes from a package manager or LLVM's own releases, in the version the program was built with"
+steps = "Install Clang at the version wanted: on Windows from MSYS2 (`pacman -S mingw-w64-x86_64-clang`) or an LLVM release; on Linux or WSL with the package manager (`apt install clang-18`, the number being the version). Then give the folder that holds the clang program."
+where = "https://github.com/llvm/llvm-project/releases"
+[[get]]
+family = "gcc"
+how = "steps"
+name = "GCC"
+why = "GCC comes from a package manager, in the version the program was built with"
+steps = "Install GCC at the version wanted: on Linux or WSL with the package manager (`apt install gcc-13`, the number being the version); on Windows MinGW-w64 GCC from MSYS2 (`pacman -S mingw-w64-x86_64-gcc`). Then give the folder that holds the gcc program."
+where = "https://gcc.gnu.org/install/binaries.html"
+[[get]]
+family = "msvc"
+versions = ["19."]
+how = "steps"
+name = "Microsoft Visual C++ (Visual Studio 2015 or later)"
+why = "Microsoft's licence lets only the person download and install Visual Studio"
+steps = "Install Visual Studio or its Build Tools with the \"Desktop development with C++\" workload, adding the MSVC toolset of the version wanted under Individual components (for 19.29, \"MSVC v142 - VS 2019 C++ x64/x86 build tools\"). It is found by itself once installed; or give the folder that holds cl.exe."
+where = "https://visualstudio.microsoft.com/downloads/"
+[[get]]
+family = "msvc"
+how = "steps"
+name = "Microsoft Visual C++ (before Visual Studio 2015)"
+why = "older Visual C++ releases are no longer sold or offered for download to everyone"
+steps = "Visual C++ before 2015 comes only from a copy you have: an old installation disc, a subscription's older downloads, or a toolchain a decompilation project collected. Copy its compiler folder somewhere on this computer and give the folder that holds CL.EXE (its bin folder)."
+where = "https://visualstudio.microsoft.com/vs/older-downloads/"
+[[get]]
+family = "codewarrior"
+how = "steps"
+name = "Metrowerks CodeWarrior"
+why = "CodeWarrior's compilers are no longer sold"
+steps = "CodeWarrior's compilers come only from a copy you have: the original product, or the compiler collection a decompilation project for the same console uses, with one folder per version (GC/1.2.5). Give the folder of the version wanted, the one that holds mwcceppc.exe."
+[[get]]
+family = "ido"
+how = "steps"
+name = "SGI IDO (IRIX Development Option)"
+why = "IDO ran on IRIX and is no longer sold"
+steps = "IDO comes from an IRIX installation you have, usually run on Linux through a static recompilation (ido-static-recomp) as decompilation projects do. Give the folder that holds its cc program (a WSL folder works)."
+[[get]]
+family = "agbcc"
+how = "steps"
+name = "agbcc"
+why = "agbcc is built from its source, not downloaded built"
+steps = "Build agbcc from its source (pret's agbcc: its build.sh, on Linux or WSL), then give the folder that holds the agbcc program (a WSL folder works)."
+where = "https://github.com/pret/agbcc"

@@ -84,7 +84,18 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         unknown_because: t.unknown_because.clone(),
         flags: flags.map(flags_record),
         trial: None,
+        setup: None,
     }
+}
+
+/// A new answer for the same original keeps what later steps recorded (the flags trial, the
+/// compiler set up); an answer for another original starts afresh.
+pub fn keep_later_steps(mut new: ToolchainRecord, old: Option<ToolchainRecord>) -> ToolchainRecord {
+    if let Some(old) = old.filter(|o| o.sha256 == new.sha256 && !new.sha256.is_empty()) {
+        new.trial = new.trial.or(old.trial);
+        new.setup = new.setup.or(old.setup);
+    }
+    new
 }
 
 fn flags_record(f: &toolchain::flags::Flags) -> FlagsRecord {
@@ -191,7 +202,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .as_deref()
         .and_then(|x| std::path::Path::new(x).file_name())
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
-    let rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
+    let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
 
     let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
     let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]
@@ -225,6 +236,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if p.save {
         let ws = workspace(ctx)?;
         let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+        rec = keep_later_steps(rec, accuracy::read_toolchain(&path).ok());
         let text = serde_json::to_string_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
         write_checked(ctx, &path, &text)?;
         if let Value::Object(m) = &mut result {
@@ -314,6 +326,20 @@ mod tests {
         assert_eq!(own_functions(0x1000, &fs).into_iter().collect::<Vec<_>>(), vec![0x1020]);
     }
 
+    /// Saving the answer again for the same original keeps the trial and the setup; for another
+    /// original they go.
+    #[test]
+    fn a_new_answer_keeps_what_later_steps_recorded_for_the_same_original() {
+        let t = toolchain::Toolchain::default();
+        let mut old = record("a.exe", "ab", &t, None);
+        old.setup = Some(accuracy::SetupRecord::default());
+        old.trial = Some(accuracy::TrialRecord { flags: vec!["/O2".into()], command: "cl".into(), percent: 100.0, functions: vec![], candidates: vec![] });
+        let kept = keep_later_steps(record("a.exe", "ab", &t, None), Some(old.clone()));
+        assert!(kept.setup.is_some() && kept.trial.is_some());
+        let other = keep_later_steps(record("b.exe", "cd", &t, None), Some(old));
+        assert!(other.setup.is_none() && other.trial.is_none());
+    }
+
     /// A version 1 file (before flags) reads as version 2 with no flags; a newer one is refused.
     #[test]
     fn a_version_1_record_reads_forward_and_a_newer_one_is_refused() {
@@ -323,6 +349,11 @@ mod tests {
         std::fs::write(&p, v1).unwrap();
         let r = accuracy::read_toolchain(&p).unwrap();
         assert_eq!((r.version, r.flags.is_none(), r.compiler.unwrap().family.as_str()), (accuracy::TOOLCHAIN_VERSION, true, "msvc"));
+        // Version 2 (before the setup) reads forward with no compiler set up.
+        let v2 = r#"{"version": 2, "original": "a.exe", "sha256": "ab", "trial": {"flags": ["/O2"], "command": "cl /O2", "percent": 100.0, "functions": ["f"], "candidates": []}}"#;
+        std::fs::write(&p, v2).unwrap();
+        let r = accuracy::read_toolchain(&p).unwrap();
+        assert_eq!((r.version, r.setup.is_none(), r.trial.map(|t| t.flags)), (accuracy::TOOLCHAIN_VERSION, true, Some(vec!["/O2".to_string()])));
         std::fs::write(&p, r#"{"version": 99, "original": "a", "sha256": "b"}"#).unwrap();
         assert!(accuracy::read_toolchain(&p).unwrap_err().contains("newer"));
     }

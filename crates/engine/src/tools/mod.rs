@@ -88,6 +88,8 @@ pub mod project_tools;
 // Pinned builds: kept copies of a project's build, and what they started.
 pub mod pin_tools;
 pub mod setup_tools;
+// Instruction matching: finding, installing and asking for the original's compiler.
+pub mod compiler_tools;
 // Electron and V8-inspector tools over loopback CDP.
 pub mod electron_runtime_tools;
 // Web runtime over CDP: coverage, event listeners, module-import graph.
@@ -144,6 +146,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(project_tools::specs());
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
+    v.extend(compiler_tools::specs());
     v.extend(build_tools::specs());
     v.extend(build_edits::specs());
     v.extend(build_lint::specs());
