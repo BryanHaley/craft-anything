@@ -27,6 +27,40 @@ use std::time::Duration;
 /// What a question gets when the person lets the builder decide.
 const DECIDE_ANSWER: &str = "The person asked you to decide questions yourself in this project. Choose what makes the result closest to what they asked for, then start your next message with \"I decided:\" followed by the question, what you chose and why (so they can see it and change it), and continue.";
 
+/// What a question gets when it follows another the builder had to decide itself, soon after: the
+/// System 6 builder asked five times in a minute whether to stop or carry on, rewording each.
+const DECIDE_AGAIN: &str = "No one will answer questions in this project this turn: the person asked you to decide them yourself, and this is your {n} question in a row. Don't ask again. If you're asking whether to stop or go on, go on with the next open step of your checklist; otherwise choose what makes the result closest to what they asked for, start your next message with \"I decided:\" and what you chose and why, and continue.";
+
+/// Questions in a row a builder had to decide itself, and when the last was asked.
+struct DecidedAsks {
+    count: u32,
+    last: std::time::Instant,
+}
+
+/// How soon after the last a question counts as one more in a row.
+const ASKED_AGAIN_WITHIN: Duration = Duration::from_secs(15 * 60);
+
+/// The answer to a question the builder must decide itself: [`DECIDE_ANSWER`], or after another
+/// within [`ASKED_AGAIN_WITHIN`], [`DECIDE_AGAIN`].
+fn decide_answer(ctx: &mut Ctx<'_>) -> String {
+    let now = std::time::Instant::now();
+    let count = ctx.session.ext.get::<DecidedAsks>().filter(|d| now.duration_since(d.last) < ASKED_AGAIN_WITHIN).map_or(1, |d| d.count + 1);
+    ctx.session.ext.insert(std::sync::Arc::new(DecidedAsks { count, last: now }));
+    if count < 2 { DECIDE_ANSWER.to_string() } else { DECIDE_AGAIN.replace("{n}", &ordinal(count)) }
+}
+
+/// 2nd, 3rd, 11th, 21st…
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 /// How long a question or approval waits for the person.
 const WAIT: Duration = Duration::from_secs(30 * 60);
 
@@ -102,7 +136,7 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let inbox = inbox(ctx);
     let project = inbox.as_ref().and_then(workspace_of);
     if ctx.session.settings.questions_in(project.as_ref().map(|w| &w.manifest)) == Questions::Decide {
-        return Ok(ToolOutput::Value(json!({"answered": false, "note": DECIDE_ANSWER})));
+        return Ok(ToolOutput::Value(json!({"answered": false, "note": decide_answer(ctx)})));
     }
     let Some(inbox) = inbox else {
         return Err(ToolError::new(ErrorCode::FeatureMissing, "nobody is available to answer questions in this session")
@@ -2109,6 +2143,12 @@ mod tests {
         let v = e.call("core_person_ask", json!({"question": "Blue or red?"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap().to_json();
         assert_eq!(v["result"]["answered"], false);
         assert!(v["result"]["note"].as_str().unwrap().contains("decide questions yourself"));
+        // Asked again soon after, it's told no one will answer and not to ask again.
+        for n in ["2nd", "3rd"] {
+            let v = e.call("core_person_ask", json!({"question": "Stop here?"}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap().to_json();
+            let note = v["result"]["note"].as_str().unwrap();
+            assert!(note.contains(&format!("your {n} question in a row")) && note.contains("Don't ask again"), "{note}");
+        }
     }
 
     #[test]

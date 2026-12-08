@@ -37,6 +37,7 @@ impl Check for ProjectCommandCheck {
         let s = stop.clone();
         use craft_anything_engine::tools::build_tools::{utf8_output, with_tool_homes};
         let homes = cx.tool_homes();
+        let began = std::time::SystemTime::now();
         let ran = with_tool_homes(utf8_output(craft_anything_platform::process::shell(&check.command)), &homes)
             .cwd(&cx.ws.root)
             .timeout(timeout)
@@ -46,6 +47,19 @@ impl Check for ProjectCommandCheck {
             .stdout_cap(8 << 20)
             .cancel_when(move || s.paused())
             .run();
+        // A check stopped by a pause or its limit leaves the machines it booted running (qvm's
+        // supervisor outlives it): the System 6 check paused mid-round left one holding the ROM
+        // file, and the next round failed deleting it before it built anything.
+        let stopped_early = match &ran {
+            Ok(o) => !o.success && o.code.is_none(),
+            Err(e) => matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut),
+        };
+        if stopped_early {
+            let left = cx.stop_machines_since(&check.command, began);
+            if !left.is_empty() {
+                cx.say(&format!("Stopped the emulated machines your check left running: {}", left.join(", ")));
+            }
+        }
         Ok(match ran {
             Ok(o) => {
                 let out = format!("{}{}", o.stdout_text(), o.stderr_text());

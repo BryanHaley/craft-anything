@@ -80,7 +80,7 @@ pub const LARGE_FACTS_CHARS: usize = 200_000;
 pub fn facts_reminder(chars: Option<usize>, limit: u64) -> String {
     match chars {
         Some(n) if n >= LARGE_FACTS_CHARS => format!(
-            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top. Nothing is lost by shortening it: the version before is kept in {}/, to search when you need something you took out.",
+            "Your conversation is close to its limit and will soon be compacted into a summary, which loses detail. scratch/FACTS.md is {} KB now: only its first {} characters, its newest `## ` part and where its latest parts start come back after a compaction, and you find the rest by reading or searching it. Before you carry on, write into it what you've worked out that isn't there yet, and keep it one consistent record: where a measurement has shown an entry wrong, correct or delete that entry where it stands (build_files_edit), rather than adding a correction further down that contradicts it. Put what you rely on most near the top. Nothing is lost by shortening it: the version before is kept in {}/, to search when you need something you took out.",
             n / 1024,
             crate::compact::for_limit(crate::compact::MAX_FACTS_CHARS, limit),
             craft_anything_engine::tools::build_tools::FACTS_HISTORY_DIR
@@ -88,6 +88,10 @@ pub fn facts_reminder(chars: Option<usize>, limit: u64) -> String {
         _ => FACTS_BEFORE_COMPACTION.to_string(),
     }
 }
+
+/// Last lines of a long facts file read for its newest part ([`crate::compact::facts_block`]):
+/// about 220 KB of the System 6 builder's, inside one 256 KiB page.
+const FACTS_TAIL_LINES: usize = 3_000;
 
 /// Pages of the facts file read to measure it ([`facts_size`]): 64 of 256 KiB is 16 MiB.
 const MAX_FACTS_PAGES: usize = 64;
@@ -1588,14 +1592,39 @@ impl AgentLoop {
     }
 
     fn facts_text(&self, limit: u64) -> Option<String> {
-        let input = json!({"path": crate::compact::FACTS_FILE});
-        let out = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?;
-        let v = out.to_json();
-        let text = v.get("result").and_then(|r| r.get("text")).or_else(|| v.get("text")).and_then(Value::as_str)?.trim().to_string();
-        if text.is_empty() {
+        let read = |offset: usize| -> Option<Value> {
+            let input = json!({"path": crate::compact::FACTS_FILE, "offset": offset});
+            let v = self.host.call("build_file_read", input, false, CancelToken::default()).ok()?.to_json();
+            Some(v.get("result").cloned().unwrap_or(v))
+        };
+        let first = read(0)?;
+        let text = first.get("text").and_then(Value::as_str)?.to_string();
+        if text.trim().is_empty() {
             return None;
         }
-        Some(crate::compact::facts_block(&text, limit))
+        // The file's end, where builders add what they learn last: the first page is all of it,
+        // or one more read gets its last lines when that read reaches the end.
+        let total = first.get("total_lines").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let tail = if first.get("more").and_then(Value::as_bool) == Some(true) {
+            read(total.saturating_sub(FACTS_TAIL_LINES)).filter(|v| v.get("more").and_then(Value::as_bool) != Some(true)).and_then(|v| {
+                let at = v.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())?;
+                Some((v.get("text").and_then(Value::as_str)?.to_string(), at))
+            })
+        } else {
+            Some((text.clone(), 0))
+        };
+        Some(crate::compact::facts_block(&text, tail.as_ref().map(|(t, at)| (t.as_str(), *at)), limit))
+    }
+
+    /// Where the work stands as Craft Anything recorded it ([`crate::compact::state_block`]): the
+    /// project's latest check round and the last outcome of each command in the conversation.
+    fn state_text(&self) -> Option<String> {
+        let round = self.host.call("build_file_read", json!({"path": "craft.json"}), false, CancelToken::default()).ok().and_then(|out| {
+            let v = out.to_json();
+            let v = v.get("result").unwrap_or(&v);
+            crate::compact::last_check_round(v.get("text").and_then(Value::as_str)?)
+        });
+        crate::compact::state_block(round.as_deref(), &crate::compact::commands_seen(&self.history))
     }
 
     /// What to say when the person's `context_tokens` holds the model to less than half of what its
@@ -1651,6 +1680,7 @@ impl AgentLoop {
         // keeps (addresses, offsets, layouts).
         let recall = [
             self.cfg.transcript.is_some().then(|| context::RECALL_HINT.to_string()),
+            self.state_text(),
             self.facts_text(budget),
             self.hypotheses_text(budget),
             self.working_set_text(),
@@ -4153,7 +4183,7 @@ pub(crate) mod tests {
     /// The System 6 builder's facts file reached 1.3 MB of entries appended one after another,
     /// corrections after the claims they corrected; it spent two hours re-measuring a rule because
     /// its notes disagreed, and the reminder still said the file "comes back word for word". Past
-    /// [`LARGE_FACTS_CHARS`] the reminder says only its start comes back and asks for wrong entries
+    /// [`LARGE_FACTS_CHARS`] the reminder says only its start and newest part come back and asks for wrong entries
     /// to be corrected where they stand; a small or missing file gets the reminder as it was.
     #[test]
     fn a_large_facts_file_is_asked_to_be_kept_consistent() {
@@ -4161,7 +4191,7 @@ pub(crate) mod tests {
         assert_eq!(facts_reminder(Some(LARGE_FACTS_CHARS - 1), crate::compact::REFERENCE_LIMIT), FACTS_BEFORE_COMPACTION);
         let large = facts_reminder(Some(1_300_000), crate::compact::REFERENCE_LIMIT);
         assert!(large.contains("scratch/FACTS.md is 1269 KB now"), "{large}");
-        assert!(large.contains(&format!("only its first {} characters come back", crate::compact::MAX_FACTS_CHARS)), "{large}");
+        assert!(large.contains(&format!("only its first {} characters, its newest `## ` part", crate::compact::MAX_FACTS_CHARS)), "{large}");
         assert!(large.contains("correct or delete that entry where it stands") && large.contains("rather than adding a correction further down"), "{large}");
         assert!(!large.contains("comes back word for word"), "not true of a large file: {large}");
         assert!(large.contains("the version before is kept in scratch/facts-history/"), "{large}");
@@ -4275,9 +4305,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_long_facts_file_is_cut_and_says_where_the_rest_is() {
-        let short = crate::compact::facts_block("a = 1", crate::compact::REFERENCE_LIMIT);
+        let short = crate::compact::facts_block("a = 1", Some(("a = 1", 0)), crate::compact::REFERENCE_LIMIT);
         assert!(short.contains("<<<facts>>>\na = 1\n<<<end of facts>>>") && !short.contains("goes on"), "{short}");
-        let long = crate::compact::facts_block(&"x".repeat(crate::compact::MAX_FACTS_CHARS + 50), crate::compact::REFERENCE_LIMIT);
+        let long = crate::compact::facts_block(&"x".repeat(crate::compact::MAX_FACTS_CHARS + 50), None, crate::compact::REFERENCE_LIMIT);
         assert!(long.contains("It goes on") && long.len() < crate::compact::MAX_FACTS_CHARS + 400);
     }
 

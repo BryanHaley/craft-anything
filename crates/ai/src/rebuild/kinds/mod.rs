@@ -262,6 +262,12 @@ impl CheckCx<'_> {
         craft_anything_engine::tools::build_tools::tool_homes(&self.worker.engine.session().settings)
     }
 
+    /// Stop the emulated machines started since `began` and still running, which a check program
+    /// stopped by a pause or its limit left behind; their names.
+    pub fn stop_machines_since(&self, command: &str, began: std::time::SystemTime) -> Vec<String> {
+        craft_anything_engine::tools::build_tools::stop_machines_started_since(&self.worker.engine.session().settings, self.ws, command, began)
+    }
+
     /// A line in the feed about what the check is doing now.
     pub fn say(&self, text: &str) {
         self.worker.emit(RunEvent::Agent(crate::AgentEvent::Status { text: text.to_string() }));

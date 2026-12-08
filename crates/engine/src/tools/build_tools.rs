@@ -1354,12 +1354,22 @@ pub fn command_warnings(command: &str, stdout: &str, stderr: &str, success: bool
 /// are still running (qvm's supervisor isn't the command's child, so ending the command left them):
 /// in Craft Anything's qvm home and the homes the command or the build's activity log named.
 fn stop_machines_left_by(ctx: &mut Ctx<'_>, ws: &Workspace, command: &str, began: std::time::SystemTime, e: &ToolError) {
-    use craft_anything_engines::qvm;
     if !matches!(e.code, ErrorCode::TimedOut | ErrorCode::Cancelled) {
         return;
     }
-    let settings = &ctx.session.settings;
-    let Some(program) = settings.engine_path(qvm::ID) else { return };
+    let stopped = stop_machines_started_since(&ctx.session.settings, ws, command, began);
+    if !stopped.is_empty() {
+        log::info!("stopped the emulated machines a stopped command left running: {}", stopped.join(", "));
+        ctx.report(None, format!("Stopped the emulated machines it left running: {}", stopped.join(", ")));
+    }
+}
+
+/// Stop the emulated machines started since `began` that are still running, in Craft Anything's
+/// qvm home and the homes `command` or the build's activity log named; their names. For a command
+/// that ended at its limit or was stopped, as qvm's supervisor outlives it.
+pub fn stop_machines_started_since(settings: &crate::settings::Settings, ws: &Workspace, command: &str, began: std::time::SystemTime) -> Vec<String> {
+    use craft_anything_engines::qvm;
+    let Some(program) = settings.engine_path(qvm::ID) else { return Vec::new() };
     let log = std::fs::read_to_string(ws.root.join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
     let mut homes = qvm::homes_named(command);
     for h in qvm::homes_named(&log).into_iter().chain([settings.qvm_home()]) {
@@ -1368,14 +1378,12 @@ fn stop_machines_left_by(ctx: &mut Ctx<'_>, ws: &Workspace, command: &str, began
         }
     }
     let never: qvm::Cancel = std::sync::Arc::new(|| false);
+    let mut stopped = Vec::new();
     for home in homes.into_iter().filter(|h| h.join("vms").is_dir()) {
         let q = qvm::Qvm { program: program.clone(), home, rompath: settings.engines.mame_roms.clone() };
-        let stopped = qvm::kill_started_since(&q, began, &never);
-        if !stopped.is_empty() {
-            log::info!("stopped the emulated machines a stopped command left running: {}", stopped.join(", "));
-            ctx.report(None, format!("Stopped the emulated machines it left running: {}", stopped.join(", ")));
-        }
+        stopped.extend(qvm::kill_started_since(&q, began, &never));
     }
+    stopped
 }
 
 /// The builder's programs write their output as UTF-8, which is how it's read back. Python on
