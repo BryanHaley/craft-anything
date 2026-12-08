@@ -157,8 +157,20 @@ pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
         return Some(f);
     }
     let hex = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).or_else(|| w.strip_prefix("FUN_")).or_else(|| w.strip_prefix("sub_")).unwrap_or(w);
-    let addr = u64::from_str_radix(hex, 16).ok()?;
-    prog.functions.get(&addr).or_else(|| prog.function_containing(addr).filter(|f| f.entry == addr))
+    if let Ok(addr) = u64::from_str_radix(hex, 16)
+        && let Some(f) = prog.functions.get(&addr).or_else(|| prog.function_containing(addr).filter(|f| f.entry == addr))
+    {
+        return Some(f);
+    }
+    // A name without its namespace (`RendererImpl::CreateView` for
+    // `TglImpl::RendererImpl::CreateView`, defined under `using namespace`): the one function
+    // whose name ends with it after `::`. Two names that end so are ambiguous and find neither.
+    let tail = format!("::{w}");
+    let mut names = prog.function_names().map(|(n, _)| n).filter(|n| n.ends_with(&tail));
+    match (names.next(), names.next()) {
+        (Some(full), None) => resolve(prog, full),
+        _ => None,
+    }
 }
 
 fn flow_target(f: &Flow) -> Option<u64> {
@@ -937,6 +949,19 @@ mod tests {
             assert_eq!(resolve(&op, &w).map(|f| f.entry), Some(entry), "{w}");
         }
         assert!(resolve(&op, "nothing").is_none());
+    }
+
+    #[test]
+    fn a_name_without_its_namespace_finds_the_one_function_it_ends() {
+        let mut other = add_one_two();
+        other[11] = 0x03;
+        let (_, op) =
+            analyze(&[("TglImpl::RendererImpl::CreateView", add_one_two()), ("TglImpl::ViewImpl::Add", other.clone()), ("Other::ViewImpl::Add", other)]);
+        let full = op.function_by_name("TglImpl::RendererImpl::CreateView").expect("full").entry;
+        assert_eq!(resolve(&op, "RendererImpl::CreateView").map(|f| f.entry), Some(full));
+        // Only after `::`, and not when two names end so.
+        assert!(resolve(&op, "Impl::CreateView").is_none());
+        assert!(resolve(&op, "ViewImpl::Add").is_none());
     }
 
     #[test]

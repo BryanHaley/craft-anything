@@ -840,7 +840,9 @@ by the symbol they're relocated to, without a compiler's `$N`/`.N` numbering. `o
 `rebuild_raw` load a file with no headers (a cartridge) as raw code at a base address. A name an
 MSVC this-adjusting thunk shares with its method finds the method. Code right after a call that
 analysis left out on one side (a `pop; ret` after a callee the PDB names as never returning) is
-decoded on both, so both compare the same bytes. In a linked program an
+decoded on both, so both compare the same bytes. A name without its namespace
+(`RendererImpl::CreateView` for `TglImpl::RendererImpl::CreateView`, a function defined under
+`using namespace`) finds the one function whose name ends with it after `::`. In a linked program an
 immediate, or a displacement read through a register (a jump table), is masked as an address only
 where the program maps something (a displacement from 64 KiB up): a changed hash multiplier is a
 difference, a table that moved is not.
@@ -856,8 +858,8 @@ Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with th
 | MSVC 2019 lua `/O2` against `/O1`; sqlite `/O2` against `/Od` | 74.5%; 23.3% |
 | Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,867 of 12,905 functions agree on exact or not; 29 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
 | Lego Island (MSVC 4.20) retail `LEGO1.DLL` against the byte-identical build | 100%, 942 functions |
-| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,457 exact; 80 pairs name functions the build inlined. The PDB build is an ordinary CMake build without ReproBit's per-function fix-ups, so its code really differs: of the 384 paired functions not exact, every one's bytes differ in the files too (each function from its entry to the next, relocated fields masked; two that a call-offset mask hid were checked by eye: an operand order and a call to another function). Most first differences are a register choice, an operand such as a stack frame's size, or the order of instructions, and the raw bytes agree (`53` `push ebx` in the original, `56` `push esi` in the PDB build, at `LegoPlantManager::AdjustHeight`'s eighth byte). The byte-identical build scores 100% |
-| `ISLE.EXE` retail against the PDB build, 16 annotated pairs | 99.6%, 14 exact |
+| Lego Island retail against ReproBit's PDB build (`build/reprobit-debug`: the same fixed-up objects linked with `/DEBUG`), pairs from the source's `FUNCTION:` annotations | 100%: `LEGO1.DLL` 2,937 of 2,937 functions exact, `ISLE.EXE` 18 of 18; `CONFIG.EXE` 7 of 7 with names from its PDB alone |
+| Lego Island retail against the ordinary CMake build with PDBs (`build-dev`), the same pairs | `LEGO1.DLL` 96.4%, 2,539 of 2,937 exact; `ISLE.EXE` 99.6%. That build skips ReproBit's per-function fix-ups, so its code really differs: every function not exact also differs in the files' own bytes (each from its entry to the next, relocated fields masked), mostly a register choice, a stack frame's size or the order of instructions (`53` `push ebx` in the original, `56` `push esi` there, at `LegoPlantManager::AdjustHeight`'s eighth byte) |
 | pokeemerald's ELF against its ROM (raw Thumb at `0x8000000`), 15,856 functions paired by address | 100% |
 | The tiny program built with MSVC 2022 `/O2` and its helpers kept out of line, against itself / with `checksum`'s multiplier changed / with `score_word` calling a copy of `clamp` while `main` still calls `clamp` | 100% / 99.9%, `checksum` 94.4% with its first difference at the `imul` / 99.9%, `score_word` 96.7% with its first difference at the call (`call fn#2` against `call far`). Before the fix the changed multiplier scored 100%: it was masked as an address |
 | A 4-function C program (MSVC 2022 `/O2`) rebuilt through the test app (Claude Code, Opus 5.5 medium, High accuracy) | 100%, 402 of 402 functions; the rebuild is independently written C with different bytes |
