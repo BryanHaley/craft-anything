@@ -854,7 +854,7 @@ Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with th
 | MSVC 2019 lua `/O2` against `/O1`; sqlite `/O2` against `/Od` | 74.5%; 23.3% |
 | Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,866 of 12,905 functions agree on exact or not; 30 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
 | Lego Island (MSVC 4.20) retail `LEGO1.DLL` against the byte-identical build | 100%, 942 functions |
-| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,456 exact; the rest are register-allocation differences (the PDB build skips ReproBit's compiler patch); 80 pairs name functions the build inlined |
+| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,456 exact; 80 pairs name functions the build inlined. The PDB build is an ordinary CMake build without ReproBit's per-function fix-ups, so its code really differs: of the 385 paired functions not exact, the first difference is a register choice in 191, an operand such as a stack frame's size in 121 and the order of instructions in 64, and the raw bytes agree (`53` `push ebx` in the original, `56` `push esi` in the PDB build, at `LegoPlantManager::AdjustHeight`'s eighth byte). The byte-identical build scores 100% |
 | `ISLE.EXE` retail against the PDB build, 16 annotated pairs | 99.6%, 14 exact |
 | pokeemerald's ELF against its ROM (raw Thumb at `0x8000000`), 15,856 functions paired by address | 100% |
 | The tiny program built with MSVC 2022 `/O2` and its helpers kept out of line, against itself / with `checksum`'s multiplier changed / with `score_word` calling a copy of `clamp` while `main` still calls `clamp` | 100% / 99.9%, `checksum` 94.4% with its first difference at the `imul` / 99.9%, `score_word` 96.7% with its first difference at the call (`call fn#2` against `call far`). Before the fix the changed multiplier scored 100%: it was masked as an address |
@@ -885,8 +885,9 @@ setting was still on and read back as set. In the desktop app itself (a copy of 
 build run from the test app's folder), clicking the switch in Settings, Engines turned it and High
 accuracy on; the app wrote both to `config.toml` on closing and showed the switch on after starting
 again. By keyboard: Shift+Tab from the goal field put the focus ring on the switch and Space turned
-it on, with High accuracy, saved on closing. The accessible name was not read from a screen reader
-live; a UI test checks it.
+it on, with High accuracy, saved on closing. Windows UI Automation (what a screen reader reads)
+shows the switch as a check box named "Instruction matching", keyboard-focusable, with its on/off
+state, and the goal as an editable spinner named "Match goal" with its value.
 
 ### Instruction matching: which compiler built it
 
