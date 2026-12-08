@@ -24,6 +24,7 @@ pub mod dex_ops;
 pub mod dos;
 pub mod dotnet;
 pub mod dotnet_bundle;
+pub mod eh_frame;
 pub mod elf;
 pub mod evm;
 pub mod firmware;

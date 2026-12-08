@@ -11,6 +11,7 @@
 pub mod arity;
 pub mod dataflow;
 pub mod decode;
+pub mod gas;
 pub mod image;
 pub mod m68k;
 pub mod mips;

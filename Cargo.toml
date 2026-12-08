@@ -85,7 +85,7 @@ miniz_oxide = "0.8"
 
 # native engine (pure Rust)
 object = { version = "0.36", default-features = false, features = ["read", "std"] }
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "gas", "instr_info"] }
 yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "alloc", "fmt"] }
 yaxpeax-arch = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 rustc-demangle = "0.1"

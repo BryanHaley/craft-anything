@@ -13,6 +13,7 @@ pub mod js_projection;
 pub mod js_source;
 pub mod js_trace;
 pub mod native;
+pub mod reasm;
 pub mod standin;
 pub mod web_har;
 pub mod web_scripts;

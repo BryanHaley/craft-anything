@@ -422,6 +422,35 @@ fn wsl_distros(s: &Search<'_>) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// A program in one of WSL's distributions (an assembler such as `mips-linux-gnu-as`): the
+/// distribution and its Linux path, first found. `None` when WSL isn't here or none has it.
+pub fn wsl_program(name: &str, timeout: Duration, cancel: &Cancel) -> Option<(String, String)> {
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)) {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    let s = Search { families: Vec::new(), folders: Vec::new(), wsl: true, only_folders: false, store: Path::new(""), deadline, cancel: cancel.clone() };
+    for distro in wsl_distros(&s).ok()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let c = cancel.clone();
+        let out = Process::new("wsl.exe")
+            .args(["-d", distro.as_str(), "--exec", "sh", "-c", &format!("command -v {name}")])
+            .timeout(left.min(Duration::from_secs(WSL_SECONDS)))
+            .stdout_cap(4 << 10)
+            .cancel_when(move || c())
+            .run()
+            .ok()?;
+        let path = out.stdout_text().trim().to_string();
+        if out.success && path.starts_with('/') && !path.contains(char::is_whitespace) {
+            return Some((distro, path));
+        }
+    }
+    None
+}
+
 /// Text that is UTF-16LE when every other byte is zero, else UTF-8.
 pub fn utf16_or_utf8(b: &[u8]) -> String {
     let looks16 = b.len() >= 2 && b.len().is_multiple_of(2) && b.iter().skip(1).step_by(2).filter(|&&x| x == 0).count() * 2 >= b.len() / 2;

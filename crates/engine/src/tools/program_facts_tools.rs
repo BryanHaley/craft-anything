@@ -956,6 +956,20 @@ pub(super) fn analyse_side(
     seeds: &[u64],
     raw: Option<&RawLoad>,
 ) -> Result<(static_input::Input, Image, Program, Vec<Limitation>), ToolError> {
+    analyse_side_with(ctx, path, max, side, seeds, raw, true)
+}
+
+/// [`analyse_side`], reading the PDB's function names only when `pdb` (a test that hides the
+/// debug information says not to).
+pub(super) fn analyse_side_with(
+    ctx: &Ctx<'_>,
+    path: &str,
+    max: u64,
+    side: &str,
+    seeds: &[u64],
+    raw: Option<&RawLoad>,
+    pdb: bool,
+) -> Result<(static_input::Input, Image, Program, Vec<Limitation>), ToolError> {
     use craft_anything_formats::{Symbol, SymbolKind};
     let input = static_input::load_path(path, max)?;
     ctx.report(None, format!("Analysing the {side} build, {}", input.name));
@@ -968,7 +982,7 @@ pub(super) fn analyse_side(
         }
         None => Image::parse(input.bytes.clone()).map_err(disasm_err)?,
     };
-    let notes = pdb_function_names(&mut img, &input.path, max, side).into_iter().collect();
+    let notes = if pdb { pdb_function_names(&mut img, &input.path, max, side).into_iter().collect() } else { Vec::new() };
     // An ARM symbol's address carries the Thumb bit.
     let known: BTreeSet<u64> = img.bin.symbols.iter().filter(|s| s.kind == SymbolKind::Function).map(|s| s.addr & !1).collect();
     let fresh: Vec<u64> = seeds
