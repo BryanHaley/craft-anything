@@ -563,6 +563,9 @@ pub struct ToolchainRecord {
     pub original: String,
     /// Its SHA-256, so a record for another build of it is noticed.
     pub sha256: String,
+    /// The processor its code is for (`x86_64`, `mips`), so the compiler set up targets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<String>,
     /// The compiler, when a tell names one.
     #[serde(default)]
     pub compiler: Option<NamedTool>,
@@ -597,6 +600,40 @@ pub struct SetupRecord {
     /// How it was got, when it wasn't already here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub got: Option<GotRecord>,
+    /// The last probe of it (`native_compiler_probe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeRecord>,
+}
+
+/// A probe: a small function compiled with the compiler set up, and what the result names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeRecord {
+    /// passed (it names the original's compiler and version), failed (another), unconfirmed (none,
+    /// or one that can't be compared) or could_not_run.
+    pub result: String,
+    /// Why, in words.
+    pub why: String,
+    /// The compiler probed, and where it ran (`host`, `wsl:<distribution>`).
+    pub program: String,
+    pub runs_in: String,
+    /// The flags compiled with, and where they came from.
+    pub flags: Vec<String>,
+    pub flags_from: String,
+    /// Every command run, in order.
+    pub commands: Vec<String>,
+    /// What the result names, and the original's compiler it was compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<NamedTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<NamedTool>,
+    /// The tells found in the result (`named.because` indexes them).
+    #[serde(default)]
+    pub tells: Vec<ToolchainTell>,
+    /// The processor the result is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<String>,
+    /// When (milliseconds since 1970).
+    pub at_ms: u64,
 }
 
 /// A compiler found on this computer.

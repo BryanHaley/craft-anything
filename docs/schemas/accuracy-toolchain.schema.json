@@ -50,6 +50,13 @@
         "$ref": "#/$defs/NamedTool"
       }
     },
+    "processor": {
+      "description": "The processor its code is for (`x86_64`, `mips`), so the compiler set up targets it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "setup": {
       "description": "The compiler on this computer the build uses, and how it was got (version 3 on).",
       "anyOf": [
@@ -323,6 +330,96 @@
         "confidence"
       ]
     },
+    "ProbeRecord": {
+      "description": "A probe: a small function compiled with the compiler set up, and what the result names.",
+      "type": "object",
+      "properties": {
+        "at_ms": {
+          "description": "When (milliseconds since 1970).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "commands": {
+          "description": "Every command run, in order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "flags": {
+          "description": "The flags compiled with, and where they came from.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "flags_from": {
+          "type": "string"
+        },
+        "named": {
+          "description": "What the result names, and the original's compiler it was compared with.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedTool"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "original": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedTool"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "processor": {
+          "description": "The processor the result is for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "program": {
+          "description": "The compiler probed, and where it ran (`host`, `wsl:<distribution>`).",
+          "type": "string"
+        },
+        "result": {
+          "description": "passed (it names the original's compiler and version), failed (another), unconfirmed (none,\nor one that can't be compared) or could_not_run.",
+          "type": "string"
+        },
+        "runs_in": {
+          "type": "string"
+        },
+        "tells": {
+          "description": "The tells found in the result (`named.because` indexes them).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToolchainTell"
+          }
+        },
+        "why": {
+          "description": "Why, in words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result",
+        "why",
+        "program",
+        "runs_in",
+        "flags",
+        "flags_from",
+        "commands",
+        "at_ms"
+      ]
+    },
     "SetupRecord": {
       "description": "The compiler set up for the build.",
       "type": "object",
@@ -343,6 +440,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/GotRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "probe": {
+          "description": "The last probe of it (`native_compiler_probe`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProbeRecord"
             },
             {
               "type": "null"

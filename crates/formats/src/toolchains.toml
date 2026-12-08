@@ -546,34 +546,60 @@ flag = "always written for x64 and ARM64 Windows"
 # on the computer is found, and how to ask one its version (`version_args`; `[]` runs it bare, as
 # Microsoft's cl prints its banner then). `versioned` also takes `gcc-13`, `clang-18`. `on_path`
 # false: a name too common to take from PATH alone (IDO's `cc`), found only in a folder given.
+#
+# The probe (native_compiler_probe) compiles a small function with the compiler to check it is the
+# one recorded: `compile` are its arguments ({flags}, {source}, {output}) and `output` the extension
+# it writes; `probe_args` are added so the result names its compiler (debug info's producer).
+# `assemble` turns assembly into an object (agbcc writes assembly), run where the compiler runs;
+# `link` links the object (a program named without a folder is the one beside the compiler), for a
+# compiler whose objects name nothing and whose linker does (Microsoft's: the Rich header, the
+# linker version).
 [[program]]
 family = "msvc"
 names = ["cl.exe"]
 version_args = []
+compile = ["/nologo", "/c", "{flags}", "{source}", "/Fo{output}"]
+output = ".obj"
+link = ["link.exe", "/nologo", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/OUT:{output}", "{source}"]
 [[program]]
 family = "gcc"
 names = ["gcc", "gcc.exe"]
 version_args = ["--version"]
 versioned = true
+compile = ["-c", "{flags}", "{source}", "-o", "{output}"]
+output = ".o"
+probe_args = ["-g"]
 [[program]]
 family = "clang"
 names = ["clang", "clang.exe"]
 version_args = ["--version"]
 versioned = true
+compile = ["-c", "{flags}", "{source}", "-o", "{output}"]
+output = ".o"
+probe_args = ["-g"]
 [[program]]
 family = "codewarrior"
 names = ["mwcceppc.exe", "mwcceppc"]
 version_args = ["-version"]
+compile = ["-c", "{flags}", "{source}", "-o", "{output}"]
+output = ".o"
 [[program]]
 family = "agbcc"
 names = ["agbcc", "agbcc.exe"]
 version_args = ["-version"]
 on_path = false
+compile = ["{flags}", "{source}", "-o", "{output}"]
+output = ".s"
+probe_args = ["-g"]
+assemble = ["arm-none-eabi-as", "-mcpu=arm7tdmi", "{source}", "-o", "{output}"]
 [[program]]
 family = "ido"
 names = ["cc"]
 version_args = []
 on_path = false
+compile = ["-c", "{flags}", "{source}", "-o", "{output}"]
+output = ".o"
+probe_args = ["-g"]
 
 # `[[get]]`: how to get a compiler that isn't on the computer. The first entry whose family matches
 # and one of whose `versions` starts the version wanted (none listed: any version) is offered first.

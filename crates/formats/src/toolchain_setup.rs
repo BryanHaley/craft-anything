@@ -24,6 +24,20 @@ pub struct CompilerProgram {
     /// Whether a program of this name on PATH is taken as this compiler (IDO's `cc` isn't).
     #[serde(default = "yes")]
     pub on_path: bool,
+    /// The arguments that compile `{source}` to `{output}`, with `{flags}`.
+    pub compile: Vec<String>,
+    /// The extension of what `compile` writes (`.obj`, `.o`, `.s`).
+    pub output: String,
+    /// Added for the probe so its result names the compiler (`-g`: debug info's producer).
+    #[serde(default)]
+    pub probe_args: Vec<String>,
+    /// Turns the assembly `compile` writes into an object: program and arguments.
+    #[serde(default)]
+    pub assemble: Option<Vec<String>>,
+    /// Links an object whose compiler it doesn't name; a program without a folder is the one
+    /// beside the compiler.
+    #[serde(default)]
+    pub link: Option<Vec<String>>,
 }
 
 fn yes() -> bool {

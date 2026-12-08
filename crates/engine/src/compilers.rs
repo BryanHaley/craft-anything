@@ -57,6 +57,13 @@ impl Runs {
     }
 }
 
+/// The processor a compiler's target is for: Microsoft's folder (`x86`, `x64`, `arm64`) or the
+/// first part of a GNU triple (`mips-linux-gnu`, `i686-w64-mingw32`); none when it doesn't say.
+pub fn target_processor(target: Option<&str>) -> Option<craft_anything_formats::binary::Arch> {
+    let first = target?.split('-').next()?;
+    craft_anything_formats::binary::Arch::from_name(first)
+}
+
 /// A distribution name as WSL prints it, nothing that could be read as another argument.
 fn valid_distro(d: &str) -> bool {
     !d.is_empty() && d.len() <= 64 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))

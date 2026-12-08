@@ -218,7 +218,7 @@ pub fn judge(b: &Binary, data: &[u8], producers: &[String], family: Option<&str>
 
     // Thumb or ARM.
     if matches!(b.arch, Arch::Arm) {
-        out.findings.push(instruction_set(b, shape, &recorded));
+        out.findings.push(instruction_set(fam, b, shape, &recorded));
     }
 
     // MIPS level.
@@ -659,7 +659,13 @@ fn exceptions(cat: &super::Catalogue, fam: &str, b: &Binary) -> Finding {
     finding("exceptions", answer, Some(first.flag.clone()), "medium", ev)
 }
 
-fn instruction_set(b: &Binary, shape: Option<&CodeShape>, recorded: &[String]) -> Finding {
+/// The switch that picks Thumb or ARM for `fam`. agbcc has none: its `agbcc` program compiles
+/// Thumb and `agbcc_arm` ARM, and it refuses `-mthumb`.
+fn isa_switch(fam: &str, switch: &str) -> Option<String> {
+    (fam != "agbcc").then(|| switch.to_string())
+}
+
+fn instruction_set(fam: &str, b: &Binary, shape: Option<&CodeShape>, recorded: &[String]) -> Finding {
     if let Some(f) = switch(recorded, &["-mthumb", "-marm"]) {
         return finding("instruction_set", if f == "-marm" { "ARM" } else { "Thumb" }, Some(f.clone()), "high", vec![format!("recorded switch {f}")]);
     }
@@ -675,22 +681,22 @@ fn instruction_set(b: &Binary, shape: Option<&CodeShape>, recorded: &[String]) -
         let ev = vec![format!("{thumb} Thumb and {arm} ARM function symbols (the low bit of the address)")];
         let r = ratio(thumb, thumb + arm);
         return if r >= 0.9 {
-            finding("instruction_set", "Thumb", Some("-mthumb".into()), "high", ev)
+            finding("instruction_set", "Thumb", isa_switch(fam, "-mthumb"), "high", ev)
         } else if r <= 0.1 {
-            finding("instruction_set", "ARM", Some("-marm".into()), "high", ev)
+            finding("instruction_set", "ARM", isa_switch(fam, "-marm"), "high", ev)
         } else {
             finding(
                 "instruction_set",
                 "mostly Thumb with ARM functions, calling each other",
-                Some("-mthumb -mthumb-interwork, with some units -marm".into()),
+                isa_switch(fam, "-mthumb -mthumb-interwork, with some units -marm"),
                 "high",
                 ev,
             )
         };
     }
     match shape.map(|s| s.processor.as_str()) {
-        Some("thumb") => finding("instruction_set", "Thumb", Some("-mthumb".into()), "low", vec!["the decoder chose Thumb from the entry point".into()]),
-        Some("arm") => finding("instruction_set", "ARM", Some("-marm".into()), "low", vec!["the decoder chose ARM from the entry point".into()]),
+        Some("thumb") => finding("instruction_set", "Thumb", isa_switch(fam, "-mthumb"), "low", vec!["the decoder chose Thumb from the entry point".into()]),
+        Some("arm") => finding("instruction_set", "ARM", isa_switch(fam, "-marm"), "low", vec!["the decoder chose ARM from the entry point".into()]),
         _ => finding("instruction_set", "unknown", None, "unknown", vec!["no function symbols say".into()]),
     }
 }
@@ -969,6 +975,20 @@ mod tests {
         let f = judge(&b, &d, &[], Some("msvc"), Some(&shape(20))).unwrap();
         let x = f.finding("exceptions").unwrap();
         assert_eq!((x.answer.as_str(), x.flag.as_deref()), ("unknown", None));
+    }
+
+    /// agbcc refuses -mthumb (its programs pick the instruction set), so it is never suggested
+    /// for it; GCC gets the switch.
+    #[test]
+    fn agbcc_gets_no_instruction_set_switch() {
+        let (b, d) = elf(object::Architecture::Arm);
+        let mut s = shape(100);
+        s.processor = "thumb".into();
+        let agbcc = judge(&b, &d, &[], Some("agbcc"), Some(&s)).unwrap();
+        assert_eq!(agbcc.finding("instruction_set").unwrap().answer, "Thumb");
+        assert!(!agbcc.suggested.iter().any(|f| f.starts_with("-mthumb") || f.starts_with("-marm")), "{:?}", agbcc.suggested);
+        let gcc = judge(&b, &d, &[], Some("gcc"), Some(&s)).unwrap();
+        assert!(gcc.suggested.contains(&"-mthumb".to_string()), "{:?}", gcc.suggested);
     }
 
     #[test]

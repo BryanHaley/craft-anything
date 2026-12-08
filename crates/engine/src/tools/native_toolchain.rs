@@ -73,6 +73,7 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         version: accuracy::TOOLCHAIN_VERSION,
         original: file.to_string(),
         sha256: sha256.to_string(),
+        processor: None,
         compiler: t.compiler.as_ref().map(named),
         linker: t.linker.as_ref().map(named),
         tells: t
@@ -86,6 +87,11 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         trial: None,
         setup: None,
     }
+}
+
+/// The processor's name as records keep it; none for one the reader doesn't know.
+pub fn processor_of(arch: craft_anything_formats::binary::Arch) -> Option<String> {
+    (arch != craft_anything_formats::binary::Arch::Other).then(|| arch.name().to_string())
 }
 
 /// A new answer for the same original keeps what later steps recorded (the flags trial, the
@@ -203,6 +209,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .and_then(|x| std::path::Path::new(x).file_name())
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
+    rec.processor = processor_of(bin.arch);
 
     let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
     let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]

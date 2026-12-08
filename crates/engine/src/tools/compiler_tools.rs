@@ -10,6 +10,7 @@ use crate::compilers::{self, Runs, Search};
 use crate::inbox::{RequestKind, now_ms};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_formats::binary::Arch;
 use craft_anything_formats::toolchain::setup::{self, GetCompiler, Sameness, Which};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -138,6 +139,8 @@ struct Wanted {
     family: Option<String>,
     version: Option<String>,
     product: Option<String>,
+    /// The processor the original's code is for, when toolchain.json says.
+    processor: Option<String>,
     /// Where it came from, in words.
     from: String,
 }
@@ -168,14 +171,20 @@ fn wanted(ctx: &Ctx<'_>, family: &Option<String>, version: &Option<String>) -> R
         if setup::program(&f).is_none() {
             return Err(ToolError::invalid(format!("{f:?} isn't a compiler family the catalogue can find: {}", setup::families().join(", "))));
         }
-        return Ok(Wanted { family: Some(f), version: version.clone(), product: None, from: "given".into() });
+        let processor = record_of(ctx).and_then(|r| r.processor);
+        return Ok(Wanted { family: Some(f), version: version.clone(), product: None, processor, from: "given".into() });
     }
-    let named = record_of(ctx).and_then(|r| r.compiler);
-    Ok(match named {
-        Some(c) => {
-            Wanted { family: Some(c.family), version: version.clone().or(c.version), product: c.product, from: "toolchain.json (the original's)".into() }
-        }
-        None => Wanted { family: None, version: version.clone(), product: None, from: "none given and no toolchain.json names one".into() },
+    let rec = record_of(ctx);
+    let processor = rec.as_ref().and_then(|r| r.processor.clone());
+    Ok(match rec.and_then(|r| r.compiler) {
+        Some(c) => Wanted {
+            family: Some(c.family),
+            version: version.clone().or(c.version),
+            product: c.product,
+            processor,
+            from: "toolchain.json (the original's)".into(),
+        },
+        None => Wanted { family: None, version: version.clone(), product: None, processor, from: "none given and no toolchain.json names one".into() },
     })
 }
 
@@ -192,15 +201,29 @@ fn sameness_word(s: Sameness) -> &'static str {
     }
 }
 
+/// How well a compiler's target fits the original's processor: 0 it is that processor, 1 it
+/// doesn't say (a native compiler), 2 another processor.
+fn fit(f: &FoundCompiler, processor: Option<&str>) -> u8 {
+    match (processor.and_then(Arch::from_name), compilers::target_processor(f.target.as_deref())) {
+        (Some(a), Some(b)) if a == b => 0,
+        (Some(_), Some(_)) => 2,
+        _ => 1,
+    }
+}
+
 /// Mark each found compiler against the one wanted; the best first: the same, then unclear ones
-/// of the family, in the order found.
+/// of the family; of those, one for the original's processor before one that doesn't say, and
+/// never one for another processor.
 fn judge(found: &mut [FoundCompiler], want: &Wanted) -> Option<usize> {
     let w = want.which()?;
     for f in found.iter_mut() {
         let s = setup::same_compiler(w, Which { family: &f.family, version: f.version.as_deref(), product: f.product.as_deref() });
         f.sameness = Some(sameness_word(s).into());
     }
-    let pick = |word: &str| found.iter().position(|f| f.sameness.as_deref() == Some(word));
+    let p = want.processor.as_deref();
+    let pick = |word: &str| {
+        found.iter().enumerate().filter(|(_, f)| f.sameness.as_deref() == Some(word) && fit(f, p) < 2).min_by_key(|(i, f)| (fit(f, p), *i)).map(|(i, _)| i)
+    };
     pick("same").or_else(|| pick("unclear"))
 }
 
@@ -298,6 +321,12 @@ fn engines_compilers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             shown(f)
         ),
         None if want.family.is_none() => format!("Found {} compilers; no compiler was wanted to compare them with.", findings.found.len()),
+        None if findings.found.iter().any(|f| f.sameness.as_deref() == Some("same")) => format!(
+            "{} is here, but only for another processor than the original's ({}). {}",
+            want.shown(),
+            want.processor.as_deref().unwrap_or("unknown"),
+            if ways.is_empty() { "The catalogue has no way to get it.".to_string() } else { "How to get it is listed.".to_string() }
+        ),
         None => format!(
             "None of the {} compilers found is {}. {}",
             findings.found.len(),
@@ -357,7 +386,8 @@ fn engines_compiler_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     })?;
     let family = static_family(&get.family).ok_or_else(|| ToolError::internal(format!("{} isn't a family the catalogue finds", get.family)))?;
     let mut found = compilers::version_of(family, &program.display().to_string(), Runs::Host, "store", Duration::from_secs(VERSION_SECONDS), &cancel_of(ctx));
-    let expected = Wanted { family: Some(get.family.clone()), version: get.versions.first().cloned(), product: None, from: "the catalogue".into() };
+    let expected =
+        Wanted { family: Some(get.family.clone()), version: get.versions.first().cloned(), product: None, processor: None, from: "the catalogue".into() };
     judge(std::slice::from_mut(&mut found), &expected);
     if found.sameness.as_deref() != Some("same") {
         return Err(ToolError::new(
@@ -542,7 +572,7 @@ mod tests {
     /// The question says why it can't be downloaded, the steps, and what to give back.
     #[test]
     fn the_question_has_the_steps_and_asks_for_the_folder() {
-        let want = Wanted { family: Some("msvc".into()), version: Some("4.20".into()), product: None, from: String::new() };
+        let want = Wanted { family: Some("msvc".into()), version: Some("4.20".into()), product: None, processor: None, from: String::new() };
         let g = setup::how_to_get("msvc", Some("4.20"))[0];
         let (title, detail) = question_for(&want, g);
         assert!(title.contains("4.20"));
@@ -564,7 +594,7 @@ mod tests {
             banner: String::new(),
             sameness: None,
         };
-        let want = Wanted { family: Some("gcc".into()), version: Some("13.3.0".into()), product: None, from: String::new() };
+        let want = Wanted { family: Some("gcc".into()), version: Some("13.3.0".into()), product: None, processor: None, from: String::new() };
         let mut found = vec![f(Some("12.4.0")), f(None), f(Some("13.3.0"))];
         assert_eq!(judge(&mut found, &want), Some(2));
         let mut found = vec![f(Some("12.4.0")), f(None)];
@@ -572,5 +602,38 @@ mod tests {
         let mut found = vec![f(Some("12.4.0"))];
         assert_eq!(judge(&mut found, &want), None);
         assert_eq!(found[0].sameness.as_deref(), Some("other_version"));
+    }
+
+    /// Of compilers of the version wanted, one for the original's processor is chosen over one
+    /// found first for another (a cross compiler, Microsoft's x86 cl for an x64 original), then
+    /// one that doesn't say; one only for another processor never.
+    #[test]
+    fn the_best_targets_the_originals_processor() {
+        let f = |target: Option<&str>| FoundCompiler {
+            family: "gcc".into(),
+            program: "gcc".into(),
+            runs_in: "host".into(),
+            found_by: "wsl".into(),
+            target: target.map(String::from),
+            version: Some("13.3.0".into()),
+            product: None,
+            banner: String::new(),
+            sameness: None,
+        };
+        let want = Wanted { family: Some("gcc".into()), version: Some("13.3.0".into()), product: None, processor: Some("x86_64".into()), from: String::new() };
+        let mut found = vec![f(Some("aarch64-linux-gnu")), f(None), f(Some("x86_64-linux-gnu"))];
+        assert_eq!(judge(&mut found, &want), Some(2));
+        let mut found = vec![f(Some("aarch64-linux-gnu")), f(None)];
+        assert_eq!(judge(&mut found, &want), Some(1));
+        let mut found = vec![f(Some("aarch64-linux-gnu")), f(Some("mipsel-linux-gnu"))];
+        assert_eq!(judge(&mut found, &want), None);
+        let mips = Wanted { processor: Some("mips".into()), ..want };
+        let mut found = vec![f(Some("mipsel-linux-gnu")), f(Some("mips-linux-gnu"))];
+        assert_eq!(judge(&mut found, &mips), Some(1));
+        let msvc = |t: &str| FoundCompiler { family: "msvc".into(), version: Some("19.29.30139".into()), target: Some(t.into()), ..f(None) };
+        let x64 =
+            Wanted { family: Some("msvc".into()), version: Some("19.29.30139".into()), product: None, processor: Some("x86_64".into()), from: String::new() };
+        let mut found = vec![msvc("x86"), msvc("x64")];
+        assert_eq!(judge(&mut found, &x64), Some(1));
     }
 }

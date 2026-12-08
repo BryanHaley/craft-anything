@@ -997,6 +997,59 @@ Each trial, every candidate compiled and scored, took 0.7 to 6.1 s. `save` was r
 bound to a test project's inbox: it wrote `toolchain.json` version 2 with the chosen `/O2`, its
 command line and all five candidates' scores.
 
+### Instruction matching: setting the compiler up
+
+The catalogue (`formats::toolchain::setup`, `[[program]]` and `[[get]]` in `toolchains.toml`) says
+for each compiler family which programs are its compiler, how to ask one its version, how to
+compile, assemble or link a probe with it, and how to get one that isn't here. Four tools, usable
+from the CLI and MCP:
+
+- `engines_compilers_list` finds the compilers already here: the engine store, folders given
+  (a WSL folder as `\\wsl.localhost\<distribution>\…`), PATH, MSYS2's environments, Visual Studio
+  through vswhere (each target's `cl.exe`) and WSL distributions. It asks each its version (20 s
+  each, an overall limit) and compares it with the original's: same, other_version, unclear (the
+  versions are written differently, so only a probe can tell) or other_family. The best is the
+  same compiler, for the original's processor (toolchain.json records it now), before one that
+  doesn't say its target; one for another processor never. With none, it says how to get it.
+- `engines_compiler_install` installs a pinned download (Clang 23.1.5 as llvm-mingw 20261104) into
+  the engine store through `engines::install`: needs consent (over MCP with an inbox, an approval
+  card), checks the publisher's SHA-256 before unpacking, refuses a hash other than the pin before
+  downloading, then checks the installed compiler says the catalogue's version.
+- `engines_compiler_ask`, for a compiler that can't be downloaded (licensed, vintage, built from
+  source), asks the person through the inbox with the catalogue's steps (where to get it, and the
+  folder to give back, or "I can't get it"), or takes `folder` directly from the CLI. It checks the
+  program in the folder and records it; another version is refused.
+- `native_compiler_probe` (Deep only) compiles a small C function with the compiler set up and the
+  flags chosen (given, else the trial's, else the tells' suggestion when it was written for this
+  family), adding `-g` where debug info's producer names the compiler. agbcc's assembly is
+  assembled with `arm-none-eabi-as`; Microsoft's objects, which name nothing, are linked into a DLL
+  with the `link.exe` beside `cl.exe`. The result is named the way `native_toolchain_identify` names
+  the original. passed: the same compiler and version, for the original's processor; failed:
+  another compiler, version or processor; unconfirmed: none named, or versions that can't be
+  compared; could_not_run: a step failed or ran out of time, with its output. Never recorded as
+  passing unless it passed. A host compiler runs with its own folder first on PATH.
+
+`toolchain.json` is version 3: `processor`, and `setup` with the compiler, how it was got and the
+last probe (every command, the tells found). Version 1 and 2 files read forward (migration test);
+a new identify answer for the same original keeps the setup.
+
+Checked live with the release CLI over MCP on the bench (D:\Projects\insn-testbed):
+
+| | Result |
+|---|---|
+| Found already here (42 s when first timed) | 30: clang 23.1.5 (store, MSYS2), MinGW gcc 16.2.0 (mingw64, mingw32, ucrt64), MSVC 19.29.30139 and 19.38.33134 (x86 and x64 each, vswhere), WSL gcc 13.3.0 (native, aarch64, powerpc, powerpc64) and 12.4.0 (mips, mipsel); IDO from the folder given |
+| Installed | llvm-mingw 20261104 (191 MB, SHA-256 checked, 9,070 files) with consent; refused without consent; a wrong sha256 refused before downloading; a real download against a wrong pin refused with nothing unpacked (ignored live test) |
+| Asked through the inbox, answered with the folder | Visual C++ 4.20 (`CL.EXE`, no banner), CodeWarrior GC 1.2.5 (`mwcceppc` says 2.3.3 build 163, the object says 2.3.0.1), agbcc (a WSL folder); IDO through the CLI's `folder` |
+| Probes passed | MSVC 2019 x64, MSVC 2022 x86, MinGW gcc 16.2.0, WSL gcc 13.3.0 x86_64, WSL gcc 12.4.0 mips, clang 23.1.5 (store, and MSYS2's), Visual C++ 4.20 (through the linker), CodeWarrior 2.3.0.1 (GC 1.2.5), agbcc 2.9-arm-000512 |
+| Probes failed, honestly | MSVC 2022 with 2019's version recorded for the original: names 19.38.33134, another version; the store's clang for the riscv64 `libz.so`: x86_64 code (llvm-mingw has no RISC-V target, so `--target=riscv64-linux-gnu` can't run; MSYS2's clang with it passes) |
+| Unconfirmed | IDO for SM64: the result names IDO but no version, and SM64's own compiler isn't named |
+
+Bugs this found, each with a test: the find step chose the first compiler of the right version
+whatever its target (x86 `cl` for an x64 program, a cross gcc for a native one); the flags step
+suggested `-mthumb`, which agbcc refuses (its programs choose Thumb or ARM); the probe gave GCC's
+guessed flags to IDO, which refused `-mips3`; MinGW's `cc1` couldn't load its DLLs without
+`mingw64\bin` on PATH.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across
