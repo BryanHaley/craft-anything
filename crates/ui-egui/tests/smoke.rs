@@ -3615,6 +3615,28 @@ fn a_paragraph_is_drawn_as_one_piece_of_text() {
     h.get_by_label("The snake moves faster now and the score is bigger.");
 }
 
+/// A long conversation draws only its latest messages, so scrolling it stays smooth; the earlier
+/// ones are a button away.
+#[test]
+fn a_long_conversation_shows_its_latest_messages_and_the_rest_on_request() {
+    use craft_anything_ui_egui::state::FeedItem;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.state.feed = (0..1000).map(|i| FeedItem::Agent { text: format!("Reply number {i:04}."), streaming: false }).collect();
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Reply number 0999.");
+    assert!(h.query_by_label("Reply number 0000.").is_none(), "the oldest isn't drawn");
+    let drawn = |h: &Harness<'static, CraftApp>| (0..1000).filter(|i| h.query_by_label(&format!("Reply number {i:04}.")).is_some()).count();
+    let before = drawn(&h);
+    h.get_by_label_contains("earlier messages").click_accesskit();
+    h.run_steps(3);
+    let after = drawn(&h);
+    assert!(after > before, "the button brings earlier ones back: {before} then {after}");
+}
+
 #[test]
 fn long_agent_answers_do_not_push_the_conversation_under_the_sidebar() {
     use craft_anything_ui_egui::state::FeedItem;
@@ -4848,4 +4870,65 @@ fn the_project_screen_looks_where_the_sessions_cargo_environment_says() {
     assert!(!opened(CargoEnv::default()).state().facts.program, "nothing names the shared folder");
     let mut h = opened(CargoEnv { target_dir: Some(shared.into()), ..CargoEnv::default() });
     assert!(wait(&mut h, |a| a.facts.program), "the build the given CARGO_TARGET_DIR holds is found");
+}
+
+// How long a frame takes while a long project's feed scrolls (CPU only: layout and tessellation,
+// not the GPU). Ignored: it needs a real project.
+//
+// CRAFT_PERF_PROJECT=D:\path\to\project cargo test --release -p craft-anything-ui-egui --test smoke a_long_feed -- --ignored --nocapture
+/// Frames timed while scrolling, after the first ones settle.
+const PERF_FRAMES: usize = 120;
+
+#[test]
+#[ignore = "needs CRAFT_PERF_PROJECT, a real project with a long feed"]
+fn a_long_feed_scrolls_in_short_frames() {
+    let Some(root) = std::env::var_os("CRAFT_PERF_PROJECT") else { return };
+    let ws = craft_anything_engine::workspace::Workspace::open(std::path::Path::new(&root)).expect("open the project");
+    let mut app = demo::app(demo::engine(Mode::Beginner, true));
+    app.persist = false;
+    app.open_workspace(ws);
+    println!("feed items: {}", app.state.feed.len());
+    let mut first = true;
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(4).build_ui_state(
+        move |ui, app: &mut CraftApp| {
+            if first {
+                CraftApp::setup_context(ui.ctx());
+                first = false;
+                return;
+            }
+            craft_anything_ui_egui::theme::apply(ui.ctx(), app.theme_kind());
+            app.show(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.step();
+    }
+    let mut times: Vec<Duration> = Vec::new();
+    let centre = egui::pos2(700.0, 450.0);
+    for i in 0..PERF_FRAMES {
+        h.event(egui::Event::PointerMoved(centre));
+        // Up through the feed, a wheel notch every other frame, as a person scrolls.
+        if i % 2 == 0 {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Move,
+            });
+        }
+        let start = Instant::now();
+        h.step();
+        times.push(start.elapsed());
+    }
+    times.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mean = times.iter().map(|d| ms(*d)).sum::<f64>() / times.len() as f64;
+    println!(
+        "frame CPU ms: median {:.1}, mean {:.1}, p90 {:.1}, worst {:.1}",
+        ms(times[times.len() / 2]),
+        mean,
+        ms(times[times.len() * 9 / 10]),
+        ms(times[times.len() - 1])
+    );
 }
