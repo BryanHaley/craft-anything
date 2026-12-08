@@ -838,7 +838,9 @@ including the version 2.00 PDBs that MSVC 2 to 6 wrote (read by `formats::pdb_sm
 the `NB10` record's signature and age). Unlinked objects (`.o`) compare calls and data references
 by the symbol they're relocated to, without a compiler's `$N`/`.N` numbering. `original_raw` and
 `rebuild_raw` load a file with no headers (a cartridge) as raw code at a base address. A name an
-MSVC this-adjusting thunk shares with its method finds the method. In a linked program an
+MSVC this-adjusting thunk shares with its method finds the method. Code right after a call that
+analysis left out on one side (a `pop; ret` after a callee the PDB names as never returning) is
+decoded on both, so both compare the same bytes. In a linked program an
 immediate, or a displacement read through a register (a jump table), is masked as an address only
 where the program maps something (a displacement from 64 KiB up): a changed hash multiplier is a
 difference, a table that moved is not.
@@ -852,9 +854,9 @@ Checked live on the instruction test bench (`D:\Projects\insn-testbed`), with th
 | clang x86-64 liblua `-O2` against `-Os` / `-O0` | 41.8% / 7.9% (inlining, tail stubs) |
 | MSVC 2019 against 2022, lua `/O2`, x64 / x86 | 91.3% / 90.5% |
 | MSVC 2019 lua `/O2` against `/O1`; sqlite `/O2` against `/Od` | 74.5%; 23.3% |
-| Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,866 of 12,905 functions agree on exact or not; 30 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
+| Sunshine (CodeWarrior PPC): all 732 units' original against rebuilt objects, against objdiff's report | 12,867 of 12,905 functions agree on exact or not; 29 lower here (splitter-made names such as `dummy1` against `@1490`, functions the linker folded), 7 higher (objdiff's fuzzy score counts data relocations), 2 not found (data in `__exception`) |
 | Lego Island (MSVC 4.20) retail `LEGO1.DLL` against the byte-identical build | 100%, 942 functions |
-| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,456 exact; 80 pairs name functions the build inlined. The PDB build is an ordinary CMake build without ReproBit's per-function fix-ups, so its code really differs: of the 385 paired functions not exact, the first difference is a register choice in 191, an operand such as a stack frame's size in 121 and the order of instructions in 64, and the raw bytes agree (`53` `push ebx` in the original, `56` `push esi` in the PDB build, at `LegoPlantManager::AdjustHeight`'s eighth byte). The byte-identical build scores 100% |
+| `LEGO1.DLL` retail against the PDB build, 2,921 pairs from the source's `FUNCTION: LEGO1` annotations | 95.0%, 2,457 exact; 80 pairs name functions the build inlined. The PDB build is an ordinary CMake build without ReproBit's per-function fix-ups, so its code really differs: of the 384 paired functions not exact, every one's bytes differ in the files too (each function from its entry to the next, relocated fields masked; two that a call-offset mask hid were checked by eye: an operand order and a call to another function). Most first differences are a register choice, an operand such as a stack frame's size, or the order of instructions, and the raw bytes agree (`53` `push ebx` in the original, `56` `push esi` in the PDB build, at `LegoPlantManager::AdjustHeight`'s eighth byte). The byte-identical build scores 100% |
 | `ISLE.EXE` retail against the PDB build, 16 annotated pairs | 99.6%, 14 exact |
 | pokeemerald's ELF against its ROM (raw Thumb at `0x8000000`), 15,856 functions paired by address | 100% |
 | The tiny program built with MSVC 2022 `/O2` and its helpers kept out of line, against itself / with `checksum`'s multiplier changed / with `score_word` calling a copy of `clamp` while `main` still calls `clamp` | 100% / 99.9%, `checksum` 94.4% with its first difference at the `imul` / 99.9%, `score_word` 96.7% with its first difference at the call (`call fn#2` against `call far`). Before the fix the changed multiplier scored 100%: it was masked as an address |

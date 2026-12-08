@@ -190,10 +190,9 @@ fn mask_text(s: &str) -> String {
 
 /// Where an address leads, as compared: a place in this function (`@index`), a paired function
 /// (`fn#id`), or anywhere else (`far`).
-fn place_of(a: u64, f: &Function, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>) -> String {
-    if f.contains(a)
-        && let Some(i) = index_of.get(&a)
-    {
+fn place_of(a: u64, index_of: &HashMap<u64, usize>, callees: &HashMap<u64, usize>) -> String {
+    // `index_of` holds this function's own instructions, the gaps between its blocks included.
+    if let Some(i) = index_of.get(&a) {
         format!("@{i}")
     } else if let Some(id) = callees.get(&a) {
         format!("fn#{id}")
@@ -226,7 +225,7 @@ fn reloc_token(r: &Relocation, f: &Function, index_of: &HashMap<u64, usize>, cal
             return format!("sym:{}", unnumbered(n));
         }
     }
-    r.target.map_or_else(|| "far".into(), |t| place_of(t, f, index_of, callees))
+    r.target.map_or_else(|| "far".into(), |t| place_of(t, index_of, callees))
 }
 
 /// A name without the number a compiler adds to tell a function's local statics apart
@@ -249,7 +248,6 @@ fn unnumbered(name: &str) -> &str {
 /// a large constant (a hash's multiplier) that changed is a difference, not an address that moved.
 fn token(
     insn: &Insn,
-    f: &Function,
     index_of: &HashMap<u64, usize>,
     callees: &HashMap<u64, usize>,
     relocated: Option<String>,
@@ -257,7 +255,7 @@ fn token(
     mapped: &dyn Fn(u64) -> bool,
 ) -> String {
     let target = flow_target(&insn.flow);
-    let place = |a: u64| place_of(a, f, index_of, callees);
+    let place = |a: u64| place_of(a, index_of, callees);
     // An address operand: what the relocation names, else its place.
     let addr = |a: u64| relocated.clone().unwrap_or_else(|| place(a));
     if insn.ops.is_empty() {
@@ -325,6 +323,56 @@ fn token(
     format!("{} {}", insn.mnemonic.to_ascii_lowercase(), ops.join(","))
 }
 
+/// The code after a call that analysis left out, decoded in a line: the `pop; ret` after a call one
+/// side knows never returns (because its name says so) is still the function's bytes, so both sides
+/// compare the same ones. Only code right after a call is filled (elsewhere a gap is data, such as an
+/// ARM literal pool): between two blocks when its instructions end exactly where the next starts,
+/// and after the last instruction up to a return or jump, never into another function. Padding
+/// (`int3`, `nop`) isn't code.
+fn fill_gaps(img: &Image, prog: &Program, insns: &mut Vec<Insn>) {
+    use craft_anything_disasm::{Flow, Kind};
+    let is_call = |i: &Insn| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
+    let padding = |run: &[Insn]| run.iter().all(|i| matches!(i.kind, Kind::Nop) || i.mnemonic.eq_ignore_ascii_case("int3"));
+    // Decode from `at` while `more` says so, at most 64 instructions; where it stopped, and what.
+    let decode_run = |mut at: u64, more: &dyn Fn(u64, &[Insn]) -> bool| {
+        let mut run: Vec<Insn> = Vec::new();
+        while run.len() < 64 && more(at, &run) {
+            match img.decode(at, true) {
+                Some(i) if i.len > 0 => {
+                    at = i.end();
+                    run.push(i);
+                }
+                _ => break,
+            }
+        }
+        (at, run)
+    };
+    let mut found = Vec::new();
+    for w in insns.windows(2) {
+        let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+        let end = b.addr;
+        if !is_call(a) || end <= a.end() || end - a.end() > 256 {
+            continue;
+        }
+        let (at, run) = decode_run(a.end(), &|at, _| at < end);
+        if at == end && !padding(&run) {
+            found.extend(run);
+        }
+    }
+    if let Some(last) = insns.last().filter(|i| is_call(i)) {
+        let ends = |i: &Insn| matches!(i.flow, Flow::Jump { .. } | Flow::IndirectJump { .. } | Flow::Return);
+        let (_, run) = decode_run(last.end(), &|at, run| !prog.functions.contains_key(&at) && run.len() < 16 && !run.last().is_some_and(ends));
+        if run.last().is_some_and(ends) && !padding(&run) {
+            found.extend(run);
+        }
+    }
+    if !found.is_empty() {
+        insns.extend(found);
+        insns.sort_by_key(|i| i.addr);
+        insns.dedup_by_key(|i| i.addr);
+    }
+}
+
 /// A function's instructions as tokens, in address order, calls named by `pairs` (`score.callees`;
 /// an empty one leaves every call `far`) as `side` sees them.
 pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: Which) -> Vec<String> {
@@ -335,6 +383,7 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
     let mut insns = prog.instructions(img, f, true);
     insns.sort_by_key(|i| i.addr);
     insns.dedup_by_key(|i| i.addr);
+    fill_gaps(img, prog, &mut insns);
     insns.truncate(MAX_INSNS);
     let index_of: HashMap<u64, usize> = insns.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
     let linked = img.bin.kind != "relocatable";
@@ -342,7 +391,7 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
         .iter()
         .map(|i| {
             let relocated = img.bin.relocation_in(i.addr, u64::from(i.len)).map(|r| reloc_token(r, f, &index_of, callees, &pairs.names));
-            token(i, f, &index_of, callees, relocated, linked, &|a| img.is_mapped(a))
+            token(i, &index_of, callees, relocated, linked, &|a| img.is_mapped(a))
         })
         .collect()
 }
@@ -652,6 +701,20 @@ mod tests {
         c.extend_from_slice(&[0x5d, 0xc3]);
         funcs[0].1 = c;
         funcs
+    }
+
+    #[test]
+    fn code_after_a_call_one_side_knows_never_returns_is_still_compared() {
+        // The same bytes; only the callee's name differs, and `exit` is known never to return, so
+        // analysis of the rebuild leaves the caller's `pop rbp; ret` out.
+        let named = |callee: &'static str| {
+            let mut funcs = caller_and_two(1, 0, false);
+            funcs[1].0 = callee;
+            funcs
+        };
+        let f = caller_score(&named("one"), &named("exit"));
+        assert_eq!(f.original.insns, f.rebuild.as_ref().map_or(0, |r| r.insns), "{f:?}");
+        assert_eq!(f.matched, f.out_of, "{f:?}");
     }
 
     fn caller_score(original: &[(&str, Vec<u8>)], rebuild: &[(&str, Vec<u8>)]) -> FunctionScore {
