@@ -342,6 +342,7 @@ impl Check for RunsCheck {
         std::fs::create_dir_all(&out).map_err(|e| ToolError::io(out.display(), e))?;
         let names = vec![original_name(&ws.manifest.target, cx.deep()), program.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()];
         let (mut claims, mut notes, mut artifacts) = (Vec::new(), Vec::new(), Vec::new());
+        let mut divergence = None;
         for original in captured(ws) {
             let name = original.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let mut args = base.clone();
@@ -360,6 +361,13 @@ impl Check for RunsCheck {
                 artifacts.extend(file.strip_prefix(&ws.root).ok().map(Path::to_path_buf));
             }
             let (compared, detail) = run_comparison(&original, &built, &names);
+            // The first input whose output differs says where it first parts from the original.
+            if divergence.is_none() && compared.iter().any(|c| !c.passed) {
+                divergence =
+                    crate::rebuild::gates::first_difference(&output_text(&original, &names), &output_text(&built, &names)).map(|(line, expected, got)| {
+                        craft_anything_engine::workspace::Divergence { at: format!("line {line} of what it prints with {name}"), expected, got }
+                    });
+            }
             notes.push(format!("With {name}: {detail}."));
             claims.extend(compared);
         }
@@ -377,7 +385,7 @@ impl Check for RunsCheck {
                 )
             },
         );
-        Ok(CheckResult { claims, artifacts, ..CheckResult::new(self.id(), round, true, notes.join(" ")) })
+        Ok(CheckResult { claims, artifacts, divergence, ..CheckResult::new(self.id(), round, true, notes.join(" ")) })
     }
 }
 
@@ -427,7 +435,7 @@ mod tests {
             .unwrap();
 
         let worker = crate::rebuild::tests::check_worker(&ws, false);
-        let mut cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None };
+        let mut cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None, sabotage: false };
         let result = RunsCheck.run(&mut cx).unwrap();
         assert!(!result.claims.is_empty(), "{}", result.note);
         assert!(result.claims.iter().all(|c| c.passed), "{}", result.note);

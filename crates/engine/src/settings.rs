@@ -201,6 +201,10 @@ pub struct BuildSettings {
     /// when the original has them too. Off by default: then only what the build makes worse
     /// than the original is flagged.
     pub a11y_floor: bool,
+    /// High accuracy: about one score in five a check measures is held out, scored but never
+    /// shown to the builder by name or value, so a build fitted only to what it was shown is
+    /// caught. Off by default.
+    pub holdout: bool,
 }
 
 impl Default for BuildSettings {
@@ -215,6 +219,7 @@ impl Default for BuildSettings {
             play_check: false,
             history: true,
             a11y_floor: false,
+            holdout: false,
         }
     }
 }
