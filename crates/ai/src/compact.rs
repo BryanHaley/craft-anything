@@ -102,15 +102,173 @@ pub const MAX_FACTS_CHARS: usize = 12_000;
 const FACTS_OPEN: &str = "<<<facts>>>";
 const FACTS_CLOSE: &str = "<<<end of facts>>>";
 
-/// The facts file as a compaction's notes carry it: word for word, cut to [`MAX_FACTS_CHARS`] (for
-/// a conversation limited to `limit` tokens, [`for_limit`]) with a note saying where the rest is.
-pub fn facts_block(text: &str, limit: u64) -> String {
-    let (shown, more) = match text.char_indices().nth(for_limit(MAX_FACTS_CHARS, limit)) {
+/// How many of the facts file's latest `## ` parts a cut facts block lists with where they start.
+pub const MAX_FACTS_INDEX: usize = 24;
+/// Characters of one listed heading.
+const MAX_FACTS_HEADING: usize = 140;
+
+/// `text` cut to its first `n` characters, and whether anything was cut.
+fn first_chars(text: &str, n: usize) -> (&str, bool) {
+    match text.char_indices().nth(n) {
         Some((i, _)) => (text.get(..i).unwrap_or(text), true),
         None => (text, false),
+    }
+}
+
+/// The facts file as a compaction's notes carry it, word for word, up to [`MAX_FACTS_CHARS`] (for
+/// a conversation limited to `limit` tokens, [`for_limit`]). `start` is the file from its first
+/// line (a read returns one page of it); `end` is its last lines with the offset of the first,
+/// when a read got them (`(start, 0)` when the first page was all of it).
+///
+/// A longer file is cut. When `end` has `## ` parts, half of the room goes to the file's start and
+/// half to its newest part, followed by where its latest parts start: builders add what they learn
+/// at the end, and the System 6 builder's 3.4 MB file had its newest part 46,000 lines down, far
+/// past the start that was all a compaction brought back.
+pub fn facts_block(start: &str, end: Option<(&str, usize)>, limit: u64) -> String {
+    let size = for_limit(MAX_FACTS_CHARS, limit);
+    let intro = format!("Your facts about the original as you wrote them in {FACTS_FILE}, word for word");
+    let parts: Vec<(usize, &str)> =
+        end.map_or_else(Vec::new, |(text, at)| text.lines().enumerate().filter(|(_, l)| l.starts_with("## ")).map(|(i, l)| (at + i, l.trim())).collect());
+    let (Some((end_text, end_at)), Some(&(newest_at, _))) = (end, parts.last()) else {
+        let (shown, more) = first_chars(start, size);
+        let rest = if more { format!("\n(It goes on: read the rest of {FACTS_FILE} with build_file_read.)") } else { String::new() };
+        return format!("{intro}:\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}{rest}", shown.trim());
     };
-    let rest = if more { format!("\n(It goes on: read the rest of {FACTS_FILE} with build_file_read.)") } else { String::new() };
-    format!("Your facts about the original as you wrote them in {FACTS_FILE}, word for word:\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}{rest}", shown.trim())
+    let whole = end_at == 0 && start.chars().count() <= size;
+    if whole {
+        return format!("{intro}:\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}", start.trim());
+    }
+    let (head, _) = first_chars(start, size / 2);
+    let newest: String = end_text.lines().skip(newest_at - end_at).collect::<Vec<_>>().join("\n");
+    let (newest_shown, newest_more) = first_chars(&newest, size / 2);
+    let newest_rest = if newest_more { format!("\n(This part goes on: read it from offset {newest_at}.)") } else { String::new() };
+    let index: Vec<String> = parts
+        .iter()
+        .skip(parts.len().saturating_sub(MAX_FACTS_INDEX))
+        .map(|(at, heading)| {
+            let (h, cut) = first_chars(heading, MAX_FACTS_HEADING);
+            format!("- offset {at}: {h}{}", if cut { "…" } else { "" })
+        })
+        .collect();
+    format!(
+        "{intro}: its start, then its newest part. The rest is in the file: read a part with build_file_read and the offset listed below.\n{FACTS_OPEN}\n{}\n{FACTS_CLOSE}\n\nIts newest part, from offset {newest_at}:\n<<<newest facts>>>\n{}\n<<<end of newest facts>>>{newest_rest}\n\nWhere its latest parts start:\n{}",
+        head.trim(),
+        newest_shown.trim(),
+        index.join("\n")
+    )
+}
+
+/// The most commands a state block lists.
+pub const MAX_STATE_COMMANDS: usize = 10;
+/// Characters of one listed command or check note.
+const MAX_STATE_LINE: usize = 160;
+
+/// The last outcome of each command the builder ran (`build_command_run`) that the conversation
+/// still holds, newest first, as `(command, outcome)`: read from the tool results Craft Anything
+/// returned, not from anything the builder wrote.
+pub fn commands_seen(history: &[Msg]) -> Vec<(String, String)> {
+    let mut asked: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for b in history.iter().flat_map(|m| m.blocks.iter()) {
+        let Block::ToolUse { id, name, input } = b else { continue };
+        let (tool, args) = if name == craft_anything_engine::tool_selection::CALL_TOOL {
+            (input.get("tool").and_then(serde_json::Value::as_str).unwrap_or(""), input.get("arguments").unwrap_or(&serde_json::Value::Null))
+        } else {
+            (name.as_str(), input)
+        };
+        let Some(program) = args.get("program").and_then(serde_json::Value::as_str).filter(|_| tool == "build_command_run") else { continue };
+        let words: Vec<String> = std::iter::once(program.to_string())
+            .chain(
+                args.get("args")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|a| if a.is_empty() || a.contains(char::is_whitespace) { format!("\"{a}\"") } else { a.to_string() }),
+            )
+            .collect();
+        let line = words.join(" ");
+        let (shown, cut) = first_chars(&line, MAX_STATE_LINE);
+        asked.insert(id.as_str(), format!("{shown}{}", if cut { "…" } else { "" }));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        let Block::ToolResult { tool_use_id, content, is_error } = b else { continue };
+        let Some(command) = asked.get(tool_use_id.as_str()) else { continue };
+        if out.iter().any(|(c, _)| c == command) {
+            continue;
+        }
+        let outcome = if *is_error {
+            "didn't run (the tool returned an error)".to_string()
+        } else {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else { continue };
+            let v = v.get("result").unwrap_or(&v);
+            match (v.get("timed_out").and_then(serde_json::Value::as_bool), v.get("exit_code").and_then(serde_json::Value::as_i64)) {
+                (Some(true), _) => "timed out".to_string(),
+                (_, Some(code)) => format!("exited {code}"),
+                _ if v.get("succeeded").is_some() => "ended without an exit code".to_string(),
+                _ => continue,
+            }
+        };
+        out.push((command.clone(), outcome));
+        if out.len() >= MAX_STATE_COMMANDS {
+            break;
+        }
+    }
+    out
+}
+
+/// The latest check round in a project's `craft.json`, one line per check; `None` without one.
+pub fn last_check_round(craft_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(craft_json).ok()?;
+    let checks = v.get("checks")?.as_array()?;
+    let round = checks.iter().filter_map(|c| c.get("round")?.as_u64()).max()?;
+    let lines: Vec<String> = checks
+        .iter()
+        .filter(|c| c.get("round").and_then(serde_json::Value::as_u64) == Some(round))
+        .map(|c| {
+            let name = c.get("check").and_then(serde_json::Value::as_str).unwrap_or("a check");
+            let passed = c.get("passed").and_then(serde_json::Value::as_bool) == Some(true);
+            let unsure = c.get("inconclusive").and_then(serde_json::Value::as_bool) == Some(true);
+            let verdict = match (passed, unsure) {
+                (_, true) => "couldn't tell",
+                (true, false) => "passed",
+                (false, false) => "failed",
+            };
+            let note = c.get("note").and_then(serde_json::Value::as_str).and_then(|n| n.lines().next()).filter(|n| !passed && !n.trim().is_empty());
+            match note {
+                Some(n) => {
+                    let (shown, cut) = first_chars(n.trim(), MAX_STATE_LINE);
+                    format!("  - {name} {verdict}: {shown}{}", if cut { "…" } else { "" })
+                }
+                None => format!("  - {name} {verdict}"),
+            }
+        })
+        .collect();
+    Some(format!("- The latest check round (round {round}):\n{}", lines.join("\n")))
+}
+
+/// What Craft Anything itself recorded about where the work stands, carried with a compaction's
+/// notes: the latest check round and the last outcome of each command run. Notes and the facts
+/// file are the builder's own words and may say more than happened ("the gates pass"); this
+/// doesn't. `None` with nothing to say.
+pub fn state_block(round: Option<&str>, commands: &[(String, String)]) -> Option<String> {
+    if round.is_none() && commands.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Where the work stands, as Craft Anything recorded it (not from any notes: where your notes or the facts file say otherwise, this is what happened):",
+    );
+    if let Some(r) = round {
+        out.push('\n');
+        out.push_str(r);
+    }
+    if !commands.is_empty() {
+        out.push_str("\n- The last outcome of each command you ran, newest first, as far back as the conversation still holds:");
+        for (command, outcome) in commands {
+            out.push_str(&format!("\n  - `{command}` {outcome}"));
+        }
+    }
+    Some(out)
 }
 /// The record of hypotheses a builder tested while debugging, kept word for word like the facts.
 pub const HYPOTHESES_FILE: &str = craft_anything_engine::tools::build_edits::HYPOTHESES_FILE;

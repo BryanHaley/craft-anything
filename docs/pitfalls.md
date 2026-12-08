@@ -410,6 +410,13 @@ with one `build_file_read`, which returns at most 256 KiB, so it told the System
 the file grew. A tool that pages answers for one page: to measure a whole file, read until `more`
 is false, and check a logged number against the file once.
 
+**Only the start of a log that grows at its end.** Compaction brought back the first 12,000
+characters of the facts file, but the System 6 builder kept it as a dated log, newest at the end
+of 46,000 lines, with a "start here" pointer at the top that the builder had to keep current. Bring
+back the end of a file that grows at its end, with where its parts start. And a builder's own
+summary ("gates: 238 tests, 1,388 replays") is a claim: carry what the harness itself saw (the
+check round, each command's exit code) beside it, so the two can be compared.
+
 **A tool a brief recommends that the build refuses.** The High accuracy brief told builders to take
 routine cases by calling the original's functions with Frida, but a build answers its API
 builder's consent itself and allowed only the Build and Runtime tools, so every Frida call would

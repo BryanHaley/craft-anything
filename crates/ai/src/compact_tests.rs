@@ -1140,8 +1140,8 @@ fn what_compaction_keeps_grows_with_the_limit() {
     assert_eq!(for_limit(MAX_NOTES_CHARS, 1_000_000), MAX_NOTES_CHARS * 100 / 12);
     assert_eq!(for_limit(usize::MAX, u64::MAX), usize::MAX, "no overflow");
     let facts = "x".repeat(MAX_FACTS_CHARS * 2);
-    assert!(facts_block(&facts, REFERENCE_LIMIT).contains("It goes on"));
-    assert!(!facts_block(&facts, 256_000).contains("It goes on"), "a 256K window carries twice the facts");
+    assert!(facts_block(&facts, None, REFERENCE_LIMIT).contains("It goes on"));
+    assert!(!facts_block(&facts, None, 256_000).contains("It goes on"), "a 256K window carries twice the facts");
     assert!(crate::agent::facts_reminder(Some(1_300_000), 256_000).contains(&format!("only its first {} characters", MAX_FACTS_CHARS * 256 / 120)));
     // The new notes may run longer for a larger window: the request for them says so.
     let asked_for = |limit: u64| {
@@ -1172,4 +1172,74 @@ fn what_compaction_keeps_grows_with_the_limit() {
         max
     };
     assert!(asked_for(1_000_000) > asked_for(REFERENCE_LIMIT) * 4, "{} vs {}", asked_for(1_000_000), asked_for(REFERENCE_LIMIT));
+}
+
+/// A builder adds what it learns at the end of its facts file: past what fits, a compaction brings
+/// back the file's newest part and where its latest parts start, with offsets in the whole file.
+#[test]
+fn a_long_facts_file_brings_back_its_newest_part_and_where_its_parts_start() {
+    let body = "y".repeat(80);
+    let file: String = std::iter::once("# FACTS\nStart here: the commands.\n".to_string())
+        .chain((0..300).map(|i| format!("## (i{i}) part {i}\n{body}\n{body}\nthe end of part {i}\n")))
+        .collect();
+    let newest_line = file.lines().position(|l| l == "## (i299) part 299").unwrap();
+    // The first page was all of it; or a second read got only the end, from a later line.
+    let tail_at = newest_line - 50;
+    let tail: String = file.lines().skip(tail_at).map(|l| format!("{l}\n")).collect();
+    for end in [(file.as_str(), 0), (tail.as_str(), tail_at)] {
+        let block = facts_block(&file, Some(end), REFERENCE_LIMIT);
+        assert!(block.contains("Start here: the commands."), "the start still comes back");
+        assert!(block.contains("the end of part 299"), "the newest part comes back word for word");
+        assert!(block.contains(&format!("- offset {newest_line}: ## (i299) part 299")), "where it starts, in the whole file");
+        assert!(block.len() < MAX_FACTS_CHARS + MAX_FACTS_INDEX * 200, "still cut to its room: {}", block.len());
+    }
+    let all = facts_block(&file, Some((&file, 0)), REFERENCE_LIMIT);
+    assert!(all.contains("(i290) part 290") && !all.contains("offset 1: ## (i0)"), "only the latest parts are listed");
+}
+
+/// The state block is what Craft Anything's own results said, not what the builder wrote: each
+/// command's newest outcome once, and only the latest check round.
+#[test]
+fn the_state_block_says_what_the_tools_returned() {
+    let run = |id: &str, args: &[&str]| Msg {
+        role: Speaker::Assistant,
+        blocks: vec![Block::ToolUse { id: id.into(), name: "build_command_run".into(), input: json!({"program": "cargo", "args": args}) }],
+    };
+    let result = |id: &str, content: Value, is_error: bool| Msg {
+        role: Speaker::User,
+        blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: content.to_string(), is_error }],
+    };
+    let history = vec![
+        Msg::user_text("Rebuild it."),
+        run("a", &["test", "-p", "s6"]),
+        result("a", json!({"exit_code": 101, "succeeded": false}), false),
+        Msg {
+            role: Speaker::Assistant,
+            blocks: vec![Block::ToolUse {
+                id: "b".into(),
+                name: craft_anything_engine::tool_selection::CALL_TOOL.into(),
+                input: json!({"tool": "build_command_run", "arguments": {"program": "python", "args": ["check it.py"]}}),
+            }],
+        },
+        result("b", json!({"result": {"timed_out": true, "exit_code": null}}), false),
+        run("c", &["test", "-p", "s6"]),
+        result("c", json!({"exit_code": 0, "succeeded": true}), false),
+        run("d", &["clippy"]),
+        result("d", json!("No such program."), true),
+    ];
+    let seen = commands_seen(&history);
+    assert_eq!(seen.iter().filter(|(c, _)| c == "cargo test -p s6").count(), 1, "{seen:?}");
+    assert!(seen.contains(&("cargo test -p s6".to_string(), "exited 0".to_string())), "the newest outcome: {seen:?}");
+    assert!(seen.contains(&("python \"check it.py\"".to_string(), "timed out".to_string())), "{seen:?}");
+    assert!(seen.first().is_some_and(|(c, o)| c == "cargo clippy" && o.contains("error")), "newest first: {seen:?}");
+    let craft = json!({"checks": [
+        {"round": 2, "check": "screenshot", "passed": false, "note": "Screen 11 differs by 46,331 px.\nMore detail."},
+        {"round": 2, "check": "project-check", "passed": true},
+        {"round": 1, "check": "audit", "passed": false, "note": "An old failure."},
+    ]});
+    let round = last_check_round(&craft.to_string()).unwrap();
+    assert!(round.contains("round 2") && round.contains("screenshot failed: Screen 11 differs by 46,331 px."), "{round}");
+    assert!(round.contains("project-check passed") && !round.contains("old failure") && !round.contains("More detail"), "{round}");
+    let block = state_block(Some(&round), &seen).unwrap();
+    assert!(block.contains("`cargo test -p s6` exited 0") && block.contains("screenshot failed"), "{block}");
 }
