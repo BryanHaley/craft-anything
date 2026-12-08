@@ -874,7 +874,7 @@ score above was taken by hand with the CLI.
 
 ### Instruction matching: the setting
 
-`matching_mode` (off) and `match_goal` (percent, 100) are in `config.toml` from version 4 (an older
+`matching_mode` (off) and `match_goal` (percent, 99) are in `config.toml` from version 4 (an older
 file is brought forward with both at their defaults; a migration test covers it). Matching mode
 implies High accuracy and Deep: `Session::matching()` is on only outside Clean room, and
 `Session::accurate()` is on with it. The CLI's `--matching` turns it on for one run (with

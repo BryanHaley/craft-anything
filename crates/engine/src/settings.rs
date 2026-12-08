@@ -425,8 +425,9 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
 /// The current `config.toml` format version. Bumping it means appending a step to [`SETTINGS_STEPS`].
 pub const SETTINGS_VERSION: u32 = 4;
 
-/// Matching mode's goal unless set: every instruction.
-pub const DEFAULT_MATCH_GOAL: f64 = 100.0;
+/// Matching mode's goal unless set: 99%, so a builder aiming for every instruction stops at the goal
+/// instead of looping over the last percent; the person can still ask for 100.
+pub const DEFAULT_MATCH_GOAL: f64 = 99.0;
 
 /// The steps that bring an older `config.toml` forward; step `i` goes from version `i` to `i + 1`.
 const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3, settings_v3_to_v4];
