@@ -323,6 +323,13 @@ pub fn parse_params<T: DeserializeOwned>(v: Value) -> Result<T, ToolError> {
         Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
+    // The whole call inside the envelope a tool call travels in (`{"arguments": "{\"text\": …}"}`):
+    // the System 6 builder's Qwen sent core_handoff_write and build_program_run so.
+    if let Some(inner) = envelope(&v)
+        && let Ok(parsed) = parse_params::<T>(inner)
+    {
+        return Ok(parsed);
+    }
     let mut error_path = parameter_pointer(first.path());
     for _ in 0..MAX_TEXT_REPAIRS {
         let Some(pointer) = error_path.as_deref().filter(|p| !p.is_empty()) else { break };
@@ -353,6 +360,18 @@ fn whole_number(v: &Value) -> Option<Value> {
     }
     // In range by the check above, so the conversion is exact.
     if f < 0.0 { Some(Value::from(f as i64)) } else { Some(Value::from(f as u64)) }
+}
+
+/// The params inside `{"arguments": …}` when that's all a call holds, as an object or as JSON text
+/// of one; nested envelopes aren't opened.
+fn envelope(v: &Value) -> Option<Value> {
+    let map = v.as_object().filter(|m| m.len() == 1)?;
+    let inner = map.get("arguments")?;
+    let inner = match inner {
+        Value::String(text) => decode_json_text(text)?,
+        other => other.clone(),
+    };
+    (inner.is_object() && envelope(&inner).is_none()).then_some(inner)
 }
 
 /// The object or list a string holds as JSON text, if it holds one (bounded: a value bigger than
@@ -671,6 +690,19 @@ mod parameter_tests {
         assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game");
         let error = parse_params::<Start>(json!({"game": "{\"build\": \"yes\"}"})).unwrap_err();
         assert_eq!(error.details.as_ref().unwrap()["parameter_path"], "/game", "{error:?}");
+    }
+
+    /// Qwen sent core_handoff_write and build_program_run with the whole call as JSON text under
+    /// `arguments`, the envelope a tool call travels in: it's read as the call.
+    #[test]
+    fn a_call_sent_inside_its_arguments_envelope_is_read_as_the_call() {
+        let as_text = parse_params::<Start>(json!({"arguments": "{\"game\": {\"build\": true}, \"note\": \"next\"}"})).unwrap();
+        assert_eq!((as_text.game.build, as_text.note.as_deref()), (true, Some("next")));
+        let as_object = parse_params::<Start>(json!({"arguments": {"game": {"build": false}}})).unwrap();
+        assert!(!as_object.game.build);
+        // Only when it's all the call holds, and an envelope inside one isn't opened.
+        assert!(parse_params::<Start>(json!({"arguments": {"game": {"build": true}}, "note": "x"})).is_err());
+        assert!(parse_params::<Start>(json!({"arguments": {"arguments": {"game": {"build": true}}}})).is_err());
     }
 
     #[test]
