@@ -194,7 +194,7 @@ impl Report {
         rules.iter().map(|(r, n)| format!("{r} ×{n}")).collect::<Vec<_>>().join(", ")
     }
 
-    fn add(&mut self, mut found: Vec<Finding>) {
+    pub fn add(&mut self, mut found: Vec<Finding>) {
         found.sort();
         found.dedup();
         for f in &found {

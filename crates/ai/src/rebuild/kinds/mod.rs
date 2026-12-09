@@ -315,6 +315,12 @@ impl CheckCx<'_> {
         self.worker.engine.session().settings.build.clone()
     }
 
+    /// Add the near misses of the build's cited constants to a lint report (none in Clean room).
+    pub fn cite_check(&self, report: &mut craft_anything_engine::lint::Report) {
+        let originals = craft_anything_engine::cited::originals(&self.worker.engine.session());
+        craft_anything_engine::cited::add_to(report, &self.ws.app_dir(), &originals);
+    }
+
     /// Deep mode is on (Ghidra enabled): the builder had to decompile a program target.
     pub fn deep(&self) -> bool {
         !self.worker.engine.session().clean_room()

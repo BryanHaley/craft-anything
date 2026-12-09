@@ -151,7 +151,8 @@ fn the_first_divergence_leads_and_a_report_supplies_it() {
             "first_divergence":{"at":"trap $A11E","expected":"$0000","got":"$FFFF"}}"#,
     )
     .unwrap();
-    let (scores, divergence) = project_check::read_report(&report);
+    let project_check::Report { scores, divergence, couldnt_judge } = project_check::read_report(&report);
+    assert_eq!(couldnt_judge, None);
     assert_eq!(scores.len(), 1, "unnamed and non-numeric scores are dropped");
     assert!(scores[0].lower_is_better && scores[0].noise == Some(2.0));
     let mut r = CheckResult { divergence, ..CheckResult::new("c", 1, false, "It failed.") };
