@@ -161,10 +161,18 @@ pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
         return Some(f);
     }
     let hex = w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")).or_else(|| w.strip_prefix("FUN_")).or_else(|| w.strip_prefix("sub_")).unwrap_or(w);
-    if let Ok(addr) = u64::from_str_radix(hex, 16)
-        && let Some(f) = prog.functions.get(&addr).or_else(|| prog.function_containing(addr).filter(|f| f.entry == addr))
-    {
-        return Some(f);
+    if let Ok(addr) = u64::from_str_radix(hex, 16) {
+        let at = |a: u64| prog.functions.get(&a).or_else(|| prog.function_containing(a).filter(|f| f.entry == a));
+        if let Some(f) = at(addr) {
+            return Some(f);
+        }
+        // A Thumb function's address as a pointer to it carries its low bit (`0x82e1ab1`).
+        if addr & 1 == 1
+            && matches!(prog.mode, craft_anything_disasm::Mode::T32 | craft_anything_disasm::Mode::A32)
+            && let Some(f) = at(addr & !1)
+        {
+            return Some(f);
+        }
     }
     // A name without its namespace (`RendererImpl::CreateView` for
     // `TglImpl::RendererImpl::CreateView`, defined under `using namespace`): the one function
@@ -1000,6 +1008,21 @@ mod tests {
             assert_eq!(resolve(&op, &w).map(|f| f.entry), Some(entry), "{w}");
         }
         assert!(resolve(&op, "nothing").is_none());
+        // x86 has no Thumb bit: an odd address isn't the function before it.
+        assert!(resolve(&op, &format!("{:#x}", entry + 1)).is_none());
+    }
+
+    /// A Thumb function given as a pointer to it, its low bit set (as a ROM's split names it),
+    /// is that function.
+    #[test]
+    fn a_thumb_function_is_found_by_its_address_with_the_thumb_bit() {
+        let mut rom = vec![0u8; 0x100];
+        rom[0x40..0x46].copy_from_slice(&[0x10, 0xb5, 0x01, 0x20, 0x10, 0xbd]);
+        let img = Image::raw_as(Arc::from(rom), craft_anything_disasm::Mode::T32, 0x0800_0000);
+        let mut img = img;
+        img.bin.entry = Some(0x0800_0040);
+        let p = Program::analyze(&img, &Limits::default(), &NoControl).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(resolve(&p, "0x8000041").map(|f| f.entry), Some(0x0800_0040));
     }
 
     #[test]

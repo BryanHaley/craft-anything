@@ -208,16 +208,41 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         let img = image_of(&data, p.original_raw.as_ref())?;
         let producers = if p.original_raw.is_none() && debuginfo::has_dwarf(&data) { debuginfo::dwarf_producers(&data, 4_096) } else { Vec::new() };
         let found = toolchain::identify(&img.bin, &data, &producers).map_err(ToolError::internal)?;
-        let family = found.compiler.as_ref().map(|c| c.family.clone()).ok_or_else(|| {
-            ToolError::invalid("the original's compiler isn't known from its tells, so there are no candidates to take from it: give candidates".to_string())
-        })?;
+        // A ROM names no compiler: the project's toolchain.json may (the person's word, with
+        // the flags they gave, which are tried first), for this original.
+        let recorded = || {
+            let ws = workspace(ctx).ok()?;
+            let r = accuracy::read_toolchain(&ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN)).ok()?;
+            let same = r.sha256.is_empty() || orig.subject.sha256.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&r.sha256));
+            let c = r.compiler.filter(|_| same)?;
+            Some((c.family.clone(), c.confidence, r.stated_flags))
+        };
+        let (family, said, first) = match found.compiler.as_ref() {
+            Some(c) => (c.family.clone(), format!("the original's tells ({})", c.family), Vec::new()),
+            None => match recorded() {
+                Some((f, confidence, stated)) => {
+                    let whose = if confidence == "stated" { "the person's word" } else { "found" };
+                    (f.clone(), format!("toolchain.json's compiler ({f}, {whose}), as the original's tells name none"), stated)
+                }
+                None => {
+                    return Err(ToolError::invalid(
+                        "the original's compiler isn't known from its tells or the project's toolchain.json, so there are no candidates to take from it: give candidates, or state the compiler with native_toolchain_identify".to_string(),
+                    ));
+                }
+            },
+        };
         let shape = flag_shape::measure(&oimg, &oprog, toolchain::flags::security_cookie(&oimg.bin, &data), &BTreeSet::new());
         let flags = toolchain::flags::judge(&img.bin, &data, &producers, Some(&family), Some(&shape)).map_err(ToolError::internal)?;
-        let c = toolchain::flags::candidates(&family, &flags, max_candidates);
+        let mut c = toolchain::flags::candidates(&family, &flags, max_candidates);
+        if !first.is_empty() {
+            c.retain(|x| *x != first);
+            c.insert(0, first);
+            c.truncate(max_candidates);
+        }
         if c.is_empty() {
             return Err(ToolError::invalid(format!("the catalogue has no optimisation levels for {family}: give candidates")));
         }
-        from_tells = Some(family);
+        from_tells = Some(said);
         c
     } else {
         p.candidates.iter().take(max_candidates).cloned().collect()
@@ -380,7 +405,7 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let mut result = json!({
         "original": {"path": orig.path, "sha256": orig.subject.sha256, "processor": oprog.mode.name()},
         "source": p.source,
-        "candidates_from": from_tells.map_or_else(|| "given".to_string(), |f| format!("the original's tells ({f})")),
+        "candidates_from": from_tells.unwrap_or_else(|| "given".to_string()),
         "tried": tried,
         "best": best.as_ref().map(|(b, _)| json!({"flags": candidates[*b], "percent": trial.as_ref().map(|t| t.percent)})),
         "same_instructions": best.as_ref().map(|(_, ties)| ties.iter().map(|k| candidates[*k].clone()).collect::<Vec<_>>()).unwrap_or_default(),
@@ -460,6 +485,40 @@ mod tests {
 
     fn statuses(v: &Value) -> Vec<String> {
         v["result"]["tried"].as_array().unwrap().iter().map(|c| c["status"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// A ROM names no compiler: with none in the tells, the candidates come from the compiler the
+    /// project's toolchain.json records (here the person's word), their stated flags first; and
+    /// with neither, the trial asks for candidates.
+    #[test]
+    fn a_stated_compiler_gives_the_candidates_when_the_tells_name_none() {
+        let dir = crate::testing::temp_dir();
+        let ws = crate::workspace::Workspace::create(&dir, "rom", "r", crate::workspace::TargetRef::None).unwrap();
+        // push rbp; mov rbp, rsp; lea eax, [rdi+1]; pop rbp; ret: raw bytes, no headers.
+        let rom = dir.join("game.bin");
+        std::fs::write(&rom, [0x55, 0x48, 0x89, 0xe5, 0x8d, 0x47, 0x01, 0x5d, 0xc3]).unwrap();
+        let source = dir.join("f.c");
+        std::fs::write(&source, "int f(int x) { return x + 1; }\n").unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(crate::inbox::InboxDir(ws.inbox_dir())));
+        let p = json!({
+            "original": rom, "original_raw": {"processor": "x86_64", "base": "0x1000"}, "functions": [{"original": "0x1000", "rebuild": "f"}],
+            "source": source, "command": ["craft-anything-no-such-compiler", "{source}", "{output}"], "compile_seconds": 1, "total_seconds": 30,
+        });
+        let call = || e.call(TRIAL_TOOL, p.clone(), crate::CallOptions::new(crate::Caller::Agent));
+        let refused = call().unwrap_err();
+        assert!(refused.message.contains("give candidates"), "{refused:?}");
+        let tc = ws.app_dir().join(accuracy::DIR);
+        std::fs::create_dir_all(&tc).unwrap();
+        std::fs::write(
+            tc.join(accuracy::TOOLCHAIN),
+            json!({"version": 3, "original": "game.bin", "sha256": "", "compiler": {"family": "gcc", "name": "GCC", "confidence": "stated", "because": []}, "tells": [], "stated_flags": ["-O1"]}).to_string(),
+        )
+        .unwrap();
+        let v = call().unwrap_or_else(|e| panic!("{e:?}")).to_json();
+        let from = v["result"]["candidates_from"].as_str().unwrap_or_default();
+        assert!(from.contains("toolchain.json") && from.contains("gcc") && from.contains("the person's word"), "{v}");
+        assert_eq!(v["result"]["tried"][0]["flags"], json!(["-O1"]), "the stated flags first: {v}");
     }
 
     /// A compiler that isn't there is said in words, and stops the trial; nothing is scored.
