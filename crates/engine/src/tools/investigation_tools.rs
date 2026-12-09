@@ -694,6 +694,9 @@ fn core_finding_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 #[serde(deny_unknown_fields)]
 pub struct HandoffParams {
     /// Where we are, what's next, and traps to avoid. Replaces the previous handoff.
+    // The names a builder reached for instead: the System 6 builder's handoff failed on `content`,
+    // `note` and `handoff` in one in four writes, each at the end of a turn.
+    #[serde(alias = "content", alias = "note", alias = "handoff")]
     pub text: String,
 }
 
@@ -977,6 +980,12 @@ mod tests {
         assert_eq!(inv["result"]["brief"]["question"], "How does save work?");
         assert_eq!(inv["result"]["hypotheses"][0]["status"], "supported");
         assert_eq!(inv["result"]["handoff"], "next: check the loader");
+        // A handoff written under the other names builders use is taken, not refused.
+        for name in ["content", "note", "handoff"] {
+            call(&e, "core_handoff_write", json!({name: format!("next: {name}")})).unwrap();
+            let inv = call(&e, "core_investigation_show", json!({})).unwrap();
+            assert_eq!(inv["result"]["handoff"], format!("next: {name}"));
+        }
         let rev = inv["result"]["revision"].as_u64().unwrap();
         let err = call(&e, "core_plan_update", json!({"steps": [], "based_on_revision": rev + 7})).unwrap_err();
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::StaleRevision);
