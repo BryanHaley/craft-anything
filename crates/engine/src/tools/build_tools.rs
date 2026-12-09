@@ -1459,6 +1459,44 @@ pub fn multi_line_refusal(command: &str, windows: bool) -> Option<ToolError> {
     })
 }
 
+/// How many programs this process has written for [`python_c_program`], naming each file.
+static PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A command whose only line breaks are in a Python program given with `-c "…"`, as it can run
+/// where commands run in cmd: that program (the text to the command's last `"`) is written to
+/// `script` and run from there. Returns the command to run and the program. The System 6 builder
+/// sent 52 commands so after their refusal said how to run them (`cd /d … && python -I -c "` with
+/// the program on the next lines), each a turn of its own. A Python not isolated with `-I` finds
+/// modules in the folder it runs in, as with `-c`, not in the script's.
+pub fn python_c_program(command: &str, script: &str) -> Option<(String, String)> {
+    let start = command.find(" -c \"")?;
+    let (before, rest) = command.split_at(start);
+    let code_start = rest.find('"')? + 1;
+    let after_quote = rest.get(code_start..)?;
+    let close = after_quote.rfind('"')?;
+    let (code, after) = (after_quote.get(..close)?, after_quote.get(close + 1..)?);
+    let python_word = before.rsplit(['&', '|', '(']).next()?.split_whitespace().any(|w| {
+        let stem = std::path::Path::new(w.trim_matches('"')).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        stem == "py" || (stem.starts_with("python") && stem.trim_start_matches("python").chars().all(|c| c.is_ascii_digit() || c == '.'))
+    });
+    if !python_word || !code.contains('\n') || before.contains('\n') || after.contains('\n') {
+        return None;
+    }
+    let isolated = before.split_whitespace().any(|w| w == "-I");
+    let program = if isolated {
+        code.to_string()
+    } else {
+        // On the program's first line when it's empty (as `-c "` then a line break leaves it), so
+        // a traceback's line numbers stay the program's own.
+        let fix = "import sys; sys.path.insert(0, '')";
+        match code.strip_prefix('\n').or_else(|| code.strip_prefix("\r\n")) {
+            Some(body) => format!("{fix}\n{body}"),
+            None => format!("{fix}\n{code}"),
+        }
+    };
+    Some((format!("{before} \"{script}\"{after}"), program))
+}
+
 /// Why a `find` from the file system's root is refused: under WSL `/` holds every Windows drive
 /// (`/mnt/c`, `/mnt/d`…), so the System 6 builder's `find / -name LowMem.h` walked them all and was
 /// stopped at its time limit, twice (10 and 5 minutes). One that stays on the root's own file
@@ -1487,7 +1525,18 @@ pub fn whole_disk_find_refusal(command: &str) -> Option<ToolError> {
 }
 
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: CommandParams = parse_params(params)?;
+    let mut p: CommandParams = parse_params(params)?;
+    // A Python program on the lines after `-c "` runs from a file, where cmd would drop it.
+    let mut from_file = None;
+    if multi_line_refusal(&p.command, cfg!(windows)).is_some() {
+        let dir = ctx.session.settings.engine_store_dir().join("command-programs");
+        let script = dir.join(format!("{}-{}.py", std::process::id(), PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        if let Some((command, program)) = python_c_program(&p.command, &script.display().to_string()) {
+            std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+            std::fs::write(&script, program).map_err(|e| ToolError::io(script.display(), e))?;
+            from_file = Some((std::mem::replace(&mut p.command, command), script));
+        }
+    }
     if let Some(e) = multi_line_refusal(&p.command, cfg!(windows)) {
         return Err(e);
     }
@@ -1544,6 +1593,14 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     if let Some(ran) = &utf8_command {
         v["ran"] = json!(ran);
+    }
+    if let Some((asked, script)) = &from_file {
+        v["ran"] = json!(utf8_command.as_deref().unwrap_or(&p.command));
+        v["command"] = json!(asked);
+        v["program_from"] = json!(format!(
+            "cmd reads a command only to its first line break, so the Python program after -c was written to {} and run from there.",
+            script.display()
+        ));
     }
     if let Ok(Some(s)) = snapshot {
         v["snapshot_before"] = json!(s.id);
@@ -2129,6 +2186,35 @@ mod tests {
         // Dev servers never exit: refused before anything runs.
         let err = call(&e, "build_command_run", json!({"command": "npm run dev"})).unwrap_err();
         assert!(err.message.contains("dev servers"), "{}", err.message);
+    }
+
+    /// A Python program after `-c "` on lines of its own runs from a file, as cmd can run it: the
+    /// System 6 builder sent 52 so after their refusal said how to run them.
+    #[test]
+    fn a_python_program_on_the_lines_after_dash_c_runs_from_a_file() {
+        let asked = "cd /d D:\\p && python -I -c \"\nimport re\nprint(re.sub('a', 'b', 'aa'))\" && echo done";
+        let (command, program) = python_c_program(asked, "S.py").unwrap();
+        assert_eq!(command, "cd /d D:\\p && python -I \"S.py\" && echo done");
+        assert_eq!(program, "\nimport re\nprint(re.sub('a', 'b', 'aa'))");
+        // Not isolated: it finds modules where it runs, said on the program's empty first line.
+        let (_, program) = python_c_program("py -c \"\nimport helper\"", "S.py").unwrap();
+        assert_eq!(program, "import sys; sys.path.insert(0, '')\nimport helper");
+        // Not Python's -c, a program on one line, or a line break outside the program: left alone.
+        assert!(python_c_program("bash -c \"\necho a\"", "S.py").is_none());
+        assert!(python_c_program("python -c \"print(1)\"", "S.py").is_none());
+        assert!(python_c_program("python -c \"\nprint(1)\"\necho x", "S.py").is_none());
+        // Through the tool it runs, and says how.
+        let (_d, _ws, e) = building();
+        let got = call(&e, "build_command_run", json!({"command": "python -I -c \"\nprint('one')\nprint('two')\""}));
+        if cfg!(windows) {
+            let got = got.unwrap();
+            let out = got["stdout"].as_str().unwrap();
+            assert!(out.contains("one") && out.contains("two"), "{got}");
+            assert!(got["program_from"].as_str().unwrap().contains("command-programs"), "{got}");
+            // A line after the program is still refused.
+            let late = call(&e, "build_command_run", json!({"command": "python -c \"\nprint(1)\"\necho three"}));
+            assert!(late.unwrap_err().message.contains("first line break"));
+        }
     }
 
     /// cmd runs a command only up to its first line break: the System 6 builder's 104 multi-line
