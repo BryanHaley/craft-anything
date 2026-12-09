@@ -1220,8 +1220,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let count = if old.is_empty() { 0 } else { text.matches(old.as_ref()).count() };
     let new = match (count, p.replace_all) {
         (0, _) => {
-            let near =
-                super::build_edits::nearest(&text, &p.old_text).map(|(line, near)| format!(" The closest line is {line}: {near:?}.")).unwrap_or_default();
+            let near = super::build_edits::closest(&text, &p.old_text).map(|n| format!(" Copy it exactly: {n}")).unwrap_or_default();
             return Err(ToolError::invalid(format!("old_text isn't in {}.{near}", p.path))
                 .with_remediation("Copy the text from the file exactly (read it again if the closest line isn't it)."));
         }
