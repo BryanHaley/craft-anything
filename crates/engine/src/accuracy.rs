@@ -765,7 +765,7 @@ pub struct NamedTool {
     /// The release it ships in (`Visual Studio 2019 16.11`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
-    /// high, medium or low.
+    /// high, medium or low; stated for the person's word (`native_toolchain_identify`'s stated).
     pub confidence: String,
     /// Indexes into `tells`.
     #[serde(default)]

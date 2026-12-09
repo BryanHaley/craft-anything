@@ -31,7 +31,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         TOOLCHAIN_TOOL,
         "Which compiler built it",
-        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell. save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
+        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell; stated then records the compiler the person knows built it (a decompilation project's build says so), as their word, with confidence stated, so a probe can be checked against it. A file that names its compiler keeps its own answer. save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
         "Find out which compiler, and which version, built a program.",
         Toolset::Native,
         Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -54,6 +54,50 @@ pub struct Params {
     /// image with no container the readers know).
     #[serde(default)]
     pub raw: Option<RawLoad>,
+    /// The original's compiler as the person knows it, for a file that names none (a ROM).
+    #[serde(default)]
+    pub stated: Option<Stated>,
+}
+
+/// A compiler the person says built the original.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stated {
+    /// The catalogue's family: `msvc`, `gcc`, `clang`, `agbcc`, `codewarrior`, `ido`, …
+    pub family: String,
+    /// The version as the compiler writes it (`2.9-arm-000512`), when known.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Where the person knows it from (a project's Makefile, its README).
+    pub because: String,
+}
+
+/// Records a stated compiler where the file named none; with one named, says why it was kept.
+fn apply_stated(rec: &mut ToolchainRecord, s: &Stated) -> Option<String> {
+    if let Some(c) = &rec.compiler {
+        return Some(format!(
+            "The file names {} {}, so its own answer is kept over the one stated.",
+            c.name,
+            c.version.as_deref().unwrap_or("(version not named)")
+        ));
+    }
+    let family = s.family.trim().to_ascii_lowercase();
+    rec.tells.push(ToolchainTell {
+        kind: "stated".into(),
+        found: format!("the person says {} {}: {}", family, s.version.as_deref().unwrap_or("(version not said)"), s.because),
+        points_to: family.clone(),
+        strength: "strong".into(),
+    });
+    rec.compiler = Some(NamedTool {
+        family: family.clone(),
+        name: family,
+        version: s.version.clone().filter(|v| !v.trim().is_empty()),
+        product: None,
+        confidence: "stated".into(),
+        because: vec![rec.tells.len() - 1],
+    });
+    rec.unknown_because = None;
+    None
 }
 
 fn named(n: &toolchain::Named) -> NamedTool {
@@ -201,7 +245,9 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     ctx.report(None, "Measuring the code's shape for its flags".to_string());
     let shape = shape_of(ctx, &img, &data, p.path.as_deref().map(Path::new));
     ctx.cancel.check()?;
-    let family = found.compiler.as_ref().map(|c| c.family.as_str());
+    // The flags are judged for the compiler named, else the one the person states.
+    let stated_family = p.stated.as_ref().map(|s| s.family.trim().to_ascii_lowercase());
+    let family = found.compiler.as_ref().map(|c| c.family.as_str()).or(stated_family.as_deref());
     let flags = toolchain::flags::judge(bin, &data, &producers, family, shape.as_ref().ok().map(|s| &s.0)).map_err(ToolError::internal)?;
     let file = p
         .path
@@ -210,6 +256,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
     rec.processor = processor_of(bin.arch);
+    let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s));
 
     let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
     let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]
@@ -221,14 +268,33 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         (Some(c), None) => format!("Compiled with {} ({} confidence).", shown(c), c.confidence),
         (None, Some(l)) => format!("Linked with {}; the compiler is unknown: {}.", shown(l), found.unknown_because.as_deref().unwrap_or("no tell names it")),
         (None, None) => format!("Unknown: {}.", found.unknown_because.as_deref().unwrap_or("no tell names a compiler")),
-    } + &format!(" Flags: {}.", flag_words.join("; "));
+    } + &rec
+        .compiler
+        .as_ref()
+        .filter(|c| c.confidence == "stated")
+        .map_or_else(String::new, |c| format!(" Stated by the person: {} {}.", c.name, c.version.as_deref().unwrap_or("(version not said)")))
+        + &format!(" Flags: {}.", flag_words.join("; "));
     let mut result = serde_json::to_value(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
     let mut limits = vec![Limitation::new(
         "tells_can_be_borrowed",
         "A tell says what wrote that part of the file: a library built with another compiler, a string copied in, or a header edited afterwards points elsewhere. Every tell is listed so the answer can be checked.",
     )];
+    if let Some(note) = kept_own {
+        limits.push(Limitation::new("stated_not_used", note));
+    }
     if found.compiler.is_none() {
-        limits.push(Limitation::new("unknown", found.unknown_because.clone().unwrap_or_default()));
+        match (&rec.compiler, &p.stated) {
+            (Some(c), Some(_)) => limits.push(Limitation::new(
+                "compiler_stated",
+                format!(
+                    "The file names no compiler ({}); {} {} is the person's word, not something read from the file.",
+                    found.unknown_because.clone().unwrap_or_default(),
+                    c.name,
+                    c.version.as_deref().unwrap_or("(version not said)")
+                ),
+            )),
+            _ => limits.push(Limitation::new("unknown", found.unknown_because.clone().unwrap_or_default())),
+        }
     }
     if let Ok((_, Some(note))) = &shape {
         limits.push(note.clone());
@@ -269,6 +335,23 @@ mod tests {
     use super::*;
 
     /// What the tool saves is what `accuracy::read` takes back: every field of the answer kept.
+    #[test]
+    fn a_stated_compiler_fills_only_an_unknown_one() {
+        let s = Stated { family: "AGBCC".into(), version: Some("2.9-arm-000512".into()), because: "the project's Makefile".into() };
+        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let mut rec = record("rom.gba", "ab", &t, None);
+        assert_eq!(apply_stated(&mut rec, &s), None);
+        let c = rec.compiler.clone().unwrap_or_else(|| panic!("no compiler recorded"));
+        assert_eq!((c.family.as_str(), c.version.as_deref(), c.confidence.as_str()), ("agbcc", Some("2.9-arm-000512"), "stated"));
+        assert!(rec.tells.get(c.because[0]).is_some_and(|t| t.kind == "stated" && t.found.contains("Makefile")));
+        // A file that names its own compiler keeps it.
+        let gcc =
+            toolchain::Named { family: "gcc".into(), name: "GCC".into(), version: Some("13.3.0".into()), product: None, confidence: "high", because: vec![] };
+        let mut named = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc), ..t }, None);
+        assert!(apply_stated(&mut named, &s).is_some());
+        assert_eq!(named.compiler.map(|c| c.family), Some("gcc".to_string()));
+    }
+
     #[test]
     fn a_saved_answer_reads_back_whole() {
         let n = toolchain::Named {

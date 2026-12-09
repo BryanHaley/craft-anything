@@ -223,7 +223,16 @@ pub fn judge(b: &Binary, data: &[u8], producers: &[String], family: Option<&str>
 
     // MIPS level.
     if matches!(b.arch, Arch::Mips | Arch::MipsEl | Arch::Mips64 | Arch::Mips64El) {
-        out.findings.push(isa_level(cat, b, data, shape, &recorded));
+        let mut level = isa_level(cat, b, data, shape, &recorded);
+        // IDO compiles 32-bit code at MIPS I or II only: -mips3 means 64-bit to it.
+        if fam == "ido" && matches!(b.arch, Arch::Mips | Arch::MipsEl) && level.flag.as_deref().is_some_and(|f| !matches!(f, "-mips1" | "-mips2")) {
+            level.evidence.push(format!(
+                "IDO builds 32-bit code at MIPS I or II only ({} means 64-bit to it), so this level came from code built another way (assembly, another compiler): no switch is suggested",
+                level.flag.as_deref().unwrap_or_default()
+            ));
+            level.flag = None;
+        }
+        out.findings.push(level);
     }
 
     // The linker's options a PE header keeps.
@@ -927,6 +936,23 @@ mod tests {
         let l = f.finding("isa_level").unwrap();
         assert_eq!(l.confidence, "high", "the ELF header's level wins: {l:?}");
         assert!(l.evidence.iter().any(|e| e.contains("mips3")));
+    }
+
+    /// IDO refuses a 64-bit level for 32-bit code, so none is suggested to it; GCC still gets it.
+    #[test]
+    fn ido_is_never_told_a_64_bit_level_for_32_bit_code() {
+        let (mut b, d) = elf(object::Architecture::Mips);
+        b.format = Format::Raw;
+        let mut s = shape(50);
+        s.processor = "mips".into();
+        s.instructions = 100_000;
+        s.isa_instructions.insert("dsll32".into(), 300);
+        s.isa_instructions.insert("ld".into(), 300);
+        let level = |fam: &str| judge(&b, &d, &[], Some(fam), Some(&s)).unwrap().finding("isa_level").unwrap().clone();
+        let ido = level("ido");
+        assert_eq!(ido.flag, None, "{ido:?}");
+        assert!(ido.evidence.iter().any(|e| e.contains("IDO")));
+        assert!(level("gcc").flag.is_some_and(|f| f.starts_with("-mips3") || f.starts_with("-mips4")));
     }
 
     /// A few stray instructions don't raise the level, and MIPS32 beside MIPS III isn't "later".
