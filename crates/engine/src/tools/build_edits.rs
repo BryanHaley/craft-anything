@@ -145,7 +145,9 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
         return Err("old_text is empty".into());
     }
     if e.regex {
-        let re = regex::RegexBuilder::new(&e.old_text).size_limit(1 << 20).build().map_err(|err| format!("the pattern isn't valid: {err}"))?;
+        // `^` and `$` at each line, as in an editor: the System 6 builder's `^ +"%a2@…` matched
+        // nothing when they meant only the file's ends.
+        let re = regex::RegexBuilder::new(&e.old_text).multi_line(true).size_limit(1 << 20).build().map_err(|err| format!("the pattern isn't valid: {err}"))?;
         let count = re.find_iter(text).count();
         return match (count, e.replace_all) {
             (0, _) => Err("the pattern matches nothing".into()),
@@ -156,8 +158,8 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
     let (old, new) = as_meant(text, &e.old_text, &e.new_text);
     let count = text.matches(old.as_ref()).count();
     match (count, e.replace_all) {
-        (0, _) => Err(match nearest(text, &e.old_text) {
-            Some((line, near)) => format!("old_text isn't there; the closest line is {line}: {near:?} (copy the text from the file exactly)"),
+        (0, _) => Err(match closest(text, &e.old_text) {
+            Some(near) => format!("old_text isn't there (copy the text from the file exactly); {near}"),
             None => "old_text isn't there (read the file again and copy it exactly)".into(),
         }),
         (1, _) | (_, true) => Ok((text.replace(old.as_ref(), &new), count)),
@@ -166,19 +168,34 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
 }
 
 /// An edit's old and new text as the model meant them. A file read comes back inside JSON, where each
-/// backslash in the file shows as two, and a model that copies from it asks for `\\` where the file
-/// has `\`: the System 6 builder's edits of a comment naming `tools\Retro68\multiversal\…` failed three
-/// times in a row so. When old_text isn't in the file as written but is with each doubled backslash
-/// made single, that's what was meant, and new_text was copied the same way.
+/// backslash in the file shows as two and each quote as `\"`, and a model that copies from it asks for
+/// them so: the System 6 builder's edits of a comment naming `tools\Retro68\multiversal\…` failed three
+/// times in a row on `\\`, and its edits of a line ending `(7680)", "` five times on `\"`. When
+/// old_text isn't in the file as written but is with that escaping taken off, that's what was meant,
+/// and new_text was copied the same way.
 pub fn as_meant<'a>(text: &str, old: &'a str, new: &'a str) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
     use std::borrow::Cow;
-    if old.contains("\\\\") && !text.contains(old) {
-        let single = old.replace("\\\\", "\\");
-        if text.contains(&single) {
-            return (Cow::Owned(single), Cow::Owned(new.replace("\\\\", "\\")));
+    if !old.contains('\\') || text.contains(old) {
+        return (Cow::Borrowed(old), Cow::Borrowed(new));
+    }
+    let single = |s: &str| s.replace("\\\\", "\\");
+    let unquote = |s: &str| s.replace("\\\"", "\"");
+    let both = |s: &str| unquote(&single(s));
+    let ways: [&dyn Fn(&str) -> String; 3] = [&single, &unquote, &both];
+    for way in ways {
+        let meant = way(old);
+        if meant != old && text.contains(&meant) {
+            return (Cow::Owned(meant), Cow::Owned(way(new)));
         }
     }
     (Cow::Borrowed(old), Cow::Borrowed(new))
+}
+
+/// What to say of the file's line most like `wanted`: its number, then the line itself, whole and
+/// unescaped after a line break. Shown quoted, a line's quotes reached the System 6 builder as `\\\"`
+/// inside the tool result's JSON, with its indentation trimmed, so what it copied never matched.
+pub fn closest(text: &str, wanted: &str) -> Option<String> {
+    nearest(text, wanted).map(|(n, line)| format!("the closest line is {n}, exactly as the file has it:\n{line}"))
 }
 
 /// The file's line most like the first line of `wanted` that has words in it, with its number: so
@@ -199,7 +216,7 @@ pub(super) fn nearest(text: &str, wanted: &str) -> Option<(usize, String)> {
         .take(200_000)
         .map(|(i, l)| (words(l).intersection(&want).count(), i + 1, l))
         .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))?;
-    (score > 0 && score * 2 >= want.len().min(4)).then(|| (number, line.trim().chars().take(200).collect()))
+    (score > 0 && score * 2 >= want.len().min(4)).then(|| (number, line.trim_end().chars().take(200).collect()))
 }
 
 fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -523,6 +540,27 @@ mod tests {
         assert_eq!(groups_only(&re, "$1 $2 $b ${b} $3 $c ${c} $10x $$ $"), "$1 $2 $b ${b} $$3 $$c $${c} $$10x $$ $$");
     }
 
+    /// The System 6 builder failed six edits in a row of a Python line ending `(7680)", "`: the
+    /// closest line came back quoted inside JSON, so it copied `\"` for each quote, and its regex
+    /// fallback `^ +"…` matched nothing, `^` meaning only the file's start. The line is shown whole
+    /// and as it is, a copy with `\"` is taken as meant, and `^` matches at each line.
+    #[test]
+    fn an_edit_copied_from_an_escaped_line_applies() {
+        let (ws, e) = building();
+        let py = ws.app_dir().join("gen.py");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let line = "                \"`moveb %d2,%a2@(7680)\", \"";
+        std::fs::write(&py, format!("CASES = [\n{line}\n]\n")).unwrap();
+        let err = call(&e, "build_file_edit", json!({"path": "app/gen.py", "old_text": "`moveb %d2,%a2@(7681)`", "new_text": "x"})).unwrap_err();
+        assert!(err.message.ends_with(&format!(":\n{line}")), "{}", err.message);
+        // Copied with the quotes escaped, as the builder did.
+        call(&e, "build_file_edit", json!({"path": "app/gen.py", "old_text": "(7680)\\\", \\\"", "new_text": "(7680)`\", \\\""})).unwrap();
+        assert_eq!(std::fs::read_to_string(&py).unwrap(), "CASES = [\n                \"`moveb %d2,%a2@(7680)`\", \"\n]\n");
+        call(&e, "build_files_edit", json!({"edits": [{"path": "app/gen.py", "old_text": "^ +\"`moveb.*$", "new_text": "    \"moved\",", "regex": true}]}))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&py).unwrap(), "CASES = [\n    \"moved\",\n]\n");
+    }
+
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes
     /// with a "balanced-paren deletor", or were written and never run: several edits in one call
     /// apply together or not at all.
@@ -584,7 +622,7 @@ mod tests {
             )
             .unwrap_err();
         let problem = err.details.as_ref().unwrap()["problems"][0]["problem"].as_str().unwrap().to_string();
-        assert!(problem.contains("closest line is 1: \"const MODE: u64 = 9 << 60;\""), "{problem}");
+        assert!(problem.ends_with("closest line is 1, exactly as the file has it:\nconst MODE: u64 = 9 << 60;"), "{problem}");
         let err = call(&e, "build_files_edit", json!({"path": "app", "edits": [{"old_text": "a", "new_text": "b"}]})).unwrap_err();
         assert!(err.message.contains("is a folder"), "{err:?}");
     }
