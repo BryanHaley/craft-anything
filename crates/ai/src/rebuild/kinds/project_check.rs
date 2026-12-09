@@ -79,7 +79,7 @@ impl Check for ProjectCommandCheck {
         Ok(match ran {
             Ok(o) => {
                 let out = format!("{}{}", o.stdout_text(), o.stderr_text());
-                let tail = tail(&out, SHOWN_LINES);
+                let tail = shown(&out, &report, round);
                 let how = match (o.success, o.code) {
                     (true, _) => "passed".to_string(),
                     (false, Some(code)) => format!("failed (exit status {code})"),
@@ -161,6 +161,27 @@ pub fn read_report(path: &std::path::Path) -> Report {
     let couldnt_judge = v.get("inconclusive").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
     Report { scores, divergence, couldnt_judge }
 }
+
+/// The end of what the check printed, with where the whole of it is kept when that's longer. The
+/// System 6 builder was shown the last 80 lines of a long check, which began inside one stage's
+/// report under a heading that didn't name the stage, and took that stage's 16 matching screens for
+/// another's that differed.
+fn shown(out: &str, report: &std::path::Path, round: u32) -> String {
+    let end = tail(out, SHOWN_LINES);
+    let longer = out.lines().filter(|l| !l.trim().is_empty()).count() > SHOWN_LINES;
+    let kept = report.with_file_name(OUTPUT_FILE);
+    if !longer || std::fs::write(&kept, out).is_err() {
+        return end;
+    }
+    format!(
+        "(the whole of it, {} lines, is in checks/round-{round}/{OUTPUT_FILE})
+{end}",
+        out.lines().count()
+    )
+}
+
+/// Where a check's whole output is kept, in its round's folder.
+pub const OUTPUT_FILE: &str = "project-check-output.txt";
 
 /// The last `n` lines of `out` that have something on them.
 fn tail(out: &str, n: usize) -> String {

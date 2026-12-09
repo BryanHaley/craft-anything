@@ -6454,6 +6454,16 @@ fn the_persons_own_check_runs_first_and_decides() {
     let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
     assert!(r[0].inconclusive && r[0].note.contains("the original's own session went wrong"), "{:?}", r[0]);
     assert!(r.len() > 1, "the round goes on");
+    // A long output's start is past what's shown, so the whole of it is kept for the builder.
+    let long =
+        if cfg!(windows) { "(for /L %i in (1,1,200) do @echo stage line %i) && exit 1" } else { "for i in $(seq 1 200); do echo stage line $i; done; exit 1" };
+    ws.manifest.check = Some(ProjectCheck { command: long.into(), minutes: 5 });
+    let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 2).unwrap();
+    let kept = ws.checks_dir().join("round-2").join(kinds::project_check::OUTPUT_FILE);
+    let first = |t: &str| t.lines().any(|l| l.trim() == "stage line 1");
+    assert!(!first(&r[0].note), "{}", r[0].note);
+    assert!(r[0].note.contains("checks/round-2/project-check-output.txt") && r[0].note.contains("stage line 200"), "{}", r[0].note);
+    assert!(first(&std::fs::read_to_string(kept).unwrap()));
 }
 
 /// An operating system that isn't a RISC-V kernel (a 68k Mac's ROM and System) gets nothing of
