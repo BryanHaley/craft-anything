@@ -53,6 +53,8 @@ const MAX_PROGRAM: u64 = 1 << 30;
 const EXCERPT: usize = 1_500;
 
 mod hybrid;
+mod library;
+pub use library::{LIBRARY, LIBRARY_TOOL, LibraryRecord, read_library};
 
 pub fn specs() -> Vec<ToolSpec> {
     let mut v = vec![
@@ -80,6 +82,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
     ];
     v.extend(hybrid::specs());
+    v.extend(library::specs());
     v
 }
 

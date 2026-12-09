@@ -1,0 +1,537 @@
+//! Which of a split's functions are its toolchain's own library code (instruction matching): a
+//! statically linked C runtime is most of a small program (minigzip is 3,139 functions, about 150
+//! of them its own), and nobody rewrites it in C. A function is library code only when its
+//! instructions are exactly a function's in one of the set-up compiler's own libraries (its
+//! archives and start-up objects), compared as `native_instructions_compare` compares an object
+//! with a linked program; `library.json` in the split's folder lists each with the library
+//! function and object it equals. Nothing is taken on a name or a guess.
+
+use super::super::build_tools::workspace;
+use super::super::native_common::CtxControl;
+use super::super::program_facts_tools::analyse_side_with;
+use super::{Layout, MANIFEST, MAX_PROGRAM, Manifest, cancel_of};
+use crate::accuracy;
+use crate::compilers::Runs;
+use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_analysis::insn_match::{self, Callees, Which};
+use craft_anything_disasm::{Image, Limits, Program};
+use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::process::{Cancel, Process};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The tool's id.
+pub const LIBRARY_TOOL: &str = "native_reasm_library";
+/// What it writes in the split's folder.
+pub const LIBRARY: &str = "library.json";
+const LIBRARY_VERSION: u32 = 1;
+/// The most libraries read, and the largest.
+const MAX_ARCHIVES: usize = 32;
+const MAX_ARCHIVE: u64 = 512 << 20;
+/// The most objects read across them.
+const MAX_MEMBERS: usize = 60_000;
+/// Shorter functions are never called library code: a few instructions (`xor eax,eax; ret`)
+/// look the same whoever wrote them.
+pub const MIN_INSNS: usize = 6;
+/// Time for one question to the compiler (where its libraries are).
+const ASK_SECONDS: u64 = 30;
+const MAX_SECONDS: u64 = 7200;
+
+fn default_seconds() -> u64 {
+    1800
+}
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        id: LIBRARY_TOOL,
+        title: "Find the toolchain's library code",
+        summary: "In a split (native_reasm_split), find the functions that are the toolchain's own library code (a statically linked C runtime, start-up code), so instruction matching scores the program's own code: each function whose instructions are exactly a function's in one of the set-up compiler's libraries (toolchain.json's setup; Microsoft's libcmt, libvcruntime and the Windows SDK's libucrt beside cl.exe; what gcc or clang prints for -print-file-name; agbcc's lib folder), compared as native_instructions_compare compares an object with a linked program. Functions under 6 instructions are never counted, as short ones look alike whoever wrote them. archives replaces the libraries read (any .a, .lib or .o). Writes library.json in the folder: each function with the library function and object it equals, and the libraries read. Reads files only, and asks gcc or clang where its libraries are (Deep mode).",
+        beginner: "Finds which parts of a program are the compiler's own library code rather than the program's.",
+        toolset: Toolset::Native,
+        effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+        requires: Requires::Nothing,
+        input_schema: schema_of::<LibraryParams>,
+        run: native_reasm_library,
+    }]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryParams {
+    /// Absolute path of a split's folder (with its moved build).
+    pub folder: String,
+    /// Libraries to read instead of the set-up compiler's: absolute paths of .a, .lib or .o files.
+    #[serde(default)]
+    pub archives: Option<Vec<String>>,
+    /// Time for the whole search (at most 7200 seconds, default 1800).
+    #[serde(default = "default_seconds")]
+    pub seconds: u64,
+}
+
+/// library.json.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LibraryRecord {
+    pub version: u32,
+    /// The compiler whose libraries were read (its program), or `given`.
+    pub compiler: String,
+    pub archives: Vec<ArchiveRead>,
+    /// The split's functions that are library code.
+    pub functions: Vec<LibraryFunction>,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveRead {
+    pub path: String,
+    /// Objects read in it, and functions of at least 6 instructions found in them.
+    pub members: usize,
+    pub functions: usize,
+    /// Why it wasn't read, when it wasn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LibraryFunction {
+    /// The split's function (its entry in the original) and its name there.
+    pub entry: u64,
+    pub name: String,
+    /// The library function it equals, the object holding it and the library.
+    pub library_name: String,
+    pub member: String,
+    pub archive: String,
+    pub insns: u32,
+}
+
+/// A split's library.json, when it has one this version reads.
+pub fn read_library(folder: &Path) -> Option<LibraryRecord> {
+    let text = std::fs::read_to_string(folder.join(LIBRARY)).ok()?;
+    serde_json::from_str::<LibraryRecord>(&text).ok().filter(|r| r.version == LIBRARY_VERSION)
+}
+
+/// A library function as found: its name, object and library.
+#[derive(Debug, Clone)]
+struct Found {
+    name: String,
+    member: String,
+    archive: String,
+}
+
+fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: LibraryParams = parse_params(params)?;
+    if p.seconds == 0 || p.seconds > MAX_SECONDS {
+        return Err(ToolError::invalid(format!("seconds must be between 1 and {MAX_SECONDS}")));
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(p.seconds);
+    let folder = PathBuf::from(&p.folder);
+    if !folder.is_absolute() {
+        return Err(ToolError::invalid(format!("{:?} is not an absolute path", p.folder)));
+    }
+    let text = std::fs::read_to_string(folder.join(MANIFEST)).map_err(|e| ToolError::io(folder.join(MANIFEST).display(), e))?;
+    let m: Manifest = serde_json::from_str(&text).map_err(|e| ToolError::invalid(format!("{MANIFEST} can't be read: {e}")))?;
+    let moved = folder.join(Layout::Moved.dir()).join("out.elf");
+    if !moved.is_file() {
+        return Err(ToolError::new(ErrorCode::FeatureMissing, "This split has no moved build to compare with libraries")
+            .with_remediation("Run native_reasm_split with moved (or portable) first."));
+    }
+    let cancel = cancel_of(ctx);
+    let (compiler, archives, mut notes) = match &p.archives {
+        Some(given) => {
+            if given.len() > MAX_ARCHIVES {
+                return Err(ToolError::invalid(format!("at most {MAX_ARCHIVES} archives")));
+            }
+            ("given".to_string(), given.iter().map(PathBuf::from).collect::<Vec<_>>(), Vec::new())
+        }
+        None => {
+            let ws = workspace(ctx)?;
+            let rec = accuracy::read_toolchain(&ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN)).map_err(|e| {
+                ToolError::new(ErrorCode::FeatureMissing, format!("The libraries are the set-up compiler's, and there's no toolchain.json ({e})"))
+                    .with_remediation("Set a compiler up first (engines_compilers_list with save), or give archives.")
+            })?;
+            let found = rec.setup.and_then(|s| s.compiler).ok_or_else(|| {
+                ToolError::new(ErrorCode::FeatureMissing, "toolchain.json sets up no compiler, so its libraries aren't known")
+                    .with_remediation("Set one up (engines_compilers_list with save), or give archives.")
+            })?;
+            let runs = Runs::parse(&found.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", found.runs_in)))?;
+            let (a, n) = archives_for(&found.family, &found.program, &runs, &cancel);
+            (found.program, a, n)
+        }
+    };
+    if archives.is_empty() {
+        notes.push("No library of the compiler was found, so no function is counted as library code.".into());
+    }
+
+    // The library functions, by their instructions as compared.
+    let ctl = CtxControl::of(ctx);
+    let mixed = Callees { mixed: true, ..Callees::default() };
+    let mut known: HashMap<Vec<String>, Found> = HashMap::new();
+    let mut read = Vec::new();
+    let mut members_left = MAX_MEMBERS;
+    for path in archives.iter().take(MAX_ARCHIVES) {
+        ctx.cancel.check()?;
+        let shown = path.display().to_string();
+        if Instant::now() >= deadline || members_left == 0 {
+            read.push(ArchiveRead { path: shown, members: 0, functions: 0, skipped: Some("out of time or objects".into()) });
+            continue;
+        }
+        ctx.report(None, format!("Reading {shown}"));
+        let data = match std::fs::metadata(path) {
+            Ok(md) if md.len() > MAX_ARCHIVE => Err(format!("it is over {} MB", MAX_ARCHIVE >> 20)),
+            Ok(_) => std::fs::read(path).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let data = match data {
+            Ok(d) => d,
+            Err(why) => {
+                read.push(ArchiveRead { path: shown, members: 0, functions: 0, skipped: Some(why) });
+                continue;
+            }
+        };
+        let objects = members_of(&data, members_left);
+        members_left = members_left.saturating_sub(objects.len());
+        let (mut members, mut functions) = (0, 0);
+        for (member, bytes) in objects {
+            if Instant::now() >= deadline {
+                break;
+            }
+            ctx.cancel.check()?;
+            members += 1;
+            for (name, toks) in functions_of(bytes, &ctl, &mixed) {
+                functions += 1;
+                known.entry(toks).or_insert_with(|| Found { name, member: member.clone(), archive: shown.clone() });
+            }
+        }
+        read.push(ArchiveRead { path: shown, members, functions, skipped: None });
+    }
+
+    // The split's functions, in its moved build (the original's code with labels at their starts).
+    let labels = labels_in(&moved)?;
+    let thumb_bit = {
+        let p = m.processor.to_ascii_lowercase();
+        p.contains("arm") || p.contains("thumb")
+    };
+    let even = |a: u64| {
+        if thumb_bit { a & !1 } else { a }
+    };
+    let seeds: Vec<u64> = m.functions.iter().filter_map(|f| labels.get(&format!("L_{:x}", f.entry)).copied()).collect();
+    let mut proven = Vec::new();
+    if !known.is_empty() {
+        let (_, img, prog, _) = analyse_side_with(ctx, &moved.display().to_string(), MAX_PROGRAM, "moved", &seeds, None, false)?;
+        for f in &m.functions {
+            ctx.cancel.check()?;
+            if (f.insns as usize) < MIN_INSNS {
+                continue;
+            }
+            let Some(at) = labels.get(&format!("L_{:x}", f.entry)).map(|a| even(*a)) else { continue };
+            let Some(func) = prog.functions.get(&at) else { continue };
+            let toks = insn_match::tokens(&img, &prog, func, &mixed, Which::Original);
+            if toks.len() < MIN_INSNS {
+                continue;
+            }
+            if let Some(found) = known.get(&toks) {
+                proven.push(LibraryFunction {
+                    entry: f.entry,
+                    name: f.name.clone(),
+                    library_name: found.name.clone(),
+                    member: found.member.clone(),
+                    archive: found.archive.clone(),
+                    insns: f.insns,
+                });
+            }
+        }
+    }
+    let rec = LibraryRecord { version: LIBRARY_VERSION, compiler, archives: read, functions: proven, at_ms: now_ms() };
+    let text = serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
+    super::write(&folder.join(LIBRARY), &text)?;
+    let total: u64 = m.functions.iter().map(|f| u64::from(f.insns)).sum();
+    let lib: u64 = rec.functions.iter().map(|f| u64::from(f.insns)).sum();
+    let summary = format!(
+        "{} of {} functions are the toolchain's library code ({lib} of {total} instructions), from {} libraries read.",
+        rec.functions.len(),
+        m.functions.len(),
+        rec.archives.iter().filter(|a| a.skipped.is_none()).count()
+    );
+    Ok(ToolOutput::Value(json!({
+        "summary": summary,
+        "library_functions": rec.functions.len(),
+        "library_instructions": lib,
+        "instructions": total,
+        "archives": rec.archives,
+        "notes": notes,
+        "written": folder.join(LIBRARY).display().to_string(),
+        "seconds": started.elapsed().as_secs(),
+    })))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The moved build's `L_<entry>` labels and where they are.
+fn labels_in(elf: &Path) -> Result<BTreeMap<String, u64>, ToolError> {
+    let data = std::fs::read(elf).map_err(|e| ToolError::io(elf.display(), e))?;
+    let bin = craft_anything_formats::parse_binary(&data).map_err(|e| ToolError::invalid(format!("{} can't be read: {e}", elf.display())))?;
+    Ok(bin.symbols.into_iter().filter(|s| s.name.starts_with("L_")).map(|s| (s.name, s.addr)).collect())
+}
+
+/// The objects in a library (an `ar` archive, Microsoft's .lib included), with their names; a
+/// file that isn't an archive is one object. At most `max`.
+pub(super) fn members_of(data: &[u8], max: usize) -> Vec<(String, Arc<[u8]>)> {
+    use object::read::archive::ArchiveFile;
+    let Ok(archive) = ArchiveFile::parse(data) else {
+        return vec![("(the file)".to_string(), Arc::from(data))];
+    };
+    let mut out = Vec::new();
+    for member in archive.members().flatten() {
+        if out.len() >= max {
+            break;
+        }
+        let name = String::from_utf8_lossy(member.name()).into_owned();
+        if let Ok(bytes) = member.data(data) {
+            out.push((name, Arc::from(bytes)));
+        }
+    }
+    out
+}
+
+/// An object's functions of at least [`MIN_INSNS`] instructions, as compared with a linked program.
+/// Anything that isn't an object the readers know (an import entry) has none.
+pub(super) fn functions_of(bytes: Arc<[u8]>, ctl: &dyn craft_anything_disasm::Control, mixed: &Callees) -> Vec<(String, Vec<String>)> {
+    let Ok(bin) = craft_anything_formats::parse_binary(&bytes) else { return Vec::new() };
+    let img = Image::from_binary(bytes, bin);
+    if img.mode.is_none() {
+        return Vec::new();
+    }
+    let Ok(prog) = Program::analyze(&img, &Limits::default(), ctl) else { return Vec::new() };
+    prog.functions
+        .values()
+        .filter(|f| f.thunk_of.is_none())
+        .filter_map(|f| {
+            let t = insn_match::tokens(&img, &prog, f, mixed, Which::Rebuild);
+            (t.len() >= MIN_INSNS).then(|| (f.name.clone(), t))
+        })
+        .collect()
+}
+
+/// The libraries a compiler links a program with by default, where they can be found, and notes.
+fn archives_for(family: &str, program: &str, runs: &Runs, cancel: &Cancel) -> (Vec<PathBuf>, Vec<String>) {
+    match family {
+        "msvc" => msvc_archives(Path::new(program)),
+        "gcc" | "clang" => gnu_archives(program, runs, cancel),
+        "agbcc" => {
+            let dir = host_path(program, runs).and_then(|p| p.parent().map(Path::to_path_buf));
+            let found: Vec<PathBuf> = dir.iter().flat_map(|d| [d.join("lib"), d.join("..").join("lib")]).flat_map(|l| files_with(&l, &["a"])).collect();
+            let note = if found.is_empty() { vec!["agbcc's lib folder (libgcc.a, libc.a) wasn't found beside it.".to_string()] } else { Vec::new() };
+            (found, note)
+        }
+        other => (Vec::new(), vec![format!("Where {other}'s libraries are isn't known; give them as archives.")]),
+    }
+}
+
+/// Microsoft's static C runtime beside cl.exe (`…\MSVC\<version>\bin\Host<h>\<target>\cl.exe`
+/// has `…\MSVC\<version>\lib\<target>`), and the Windows SDK's static UCRT for the same target;
+/// for an old Visual C++ (`<root>\BIN\CL.EXE`), every library in `<root>\LIB`.
+fn msvc_archives(cl: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    let target = cl.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let version_root = cl.parent().and_then(Path::parent).and_then(Path::parent).and_then(Path::parent);
+    let modern = version_root.map(|r| r.join("lib").join(&target)).filter(|d| d.is_dir());
+    if let Some(lib) = modern {
+        for n in ["libcmt.lib", "libvcruntime.lib", "libcpmt.lib", "libconcrt.lib", "oldnames.lib", "legacy_stdio_definitions.lib"] {
+            let p = lib.join(n);
+            if p.is_file() {
+                out.push(p);
+            }
+        }
+        match newest_ucrt(&target) {
+            Some(u) => out.push(u),
+            None => notes.push(format!("The Windows SDK's libucrt.lib for {target} wasn't found, so the UCRT's functions aren't counted as library code.")),
+        }
+    } else if let Some(root) = cl.parent().filter(|b| b.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))).and_then(Path::parent) {
+        out.extend(files_with(&root.join("lib"), &["lib"]));
+        out.extend(files_with(&root.join("LIB"), &["lib"]));
+        out.dedup();
+    }
+    if out.is_empty() {
+        notes.push(format!("No library was found beside {}.", cl.display()));
+    }
+    (out, notes)
+}
+
+/// The newest Windows SDK's static UCRT for `target` (x86, x64, arm64).
+fn newest_ucrt(target: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    let lib = base.join("Windows Kits").join("10").join("Lib");
+    let mut versions: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(&lib)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let v: Vec<u32> = name.split('.').map(|x| x.parse().ok()).collect::<Option<Vec<u32>>>()?;
+            let p = e.path().join("ucrt").join(target).join("libucrt.lib");
+            p.is_file().then_some((v, p))
+        })
+        .collect();
+    versions.sort();
+    versions.pop().map(|(_, p)| p)
+}
+
+/// What gcc or clang links by default: each of its libraries and start-up objects it names for
+/// `-print-file-name`.
+fn gnu_archives(program: &str, runs: &Runs, cancel: &Cancel) -> (Vec<PathBuf>, Vec<String>) {
+    const NAMES: &[&str] = &[
+        "libc.a",
+        "libc_nonshared.a",
+        "libm.a",
+        "libgcc.a",
+        "libgcc_eh.a",
+        "crt1.o",
+        "Scrt1.o",
+        "crti.o",
+        "crtn.o",
+        "crtbegin.o",
+        "crtbeginS.o",
+        "crtend.o",
+        "crtendS.o",
+        "crt2.o",
+        "libmingw32.a",
+        "libmingwex.a",
+        "libmsvcrt.a",
+        "libucrt.a",
+    ];
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    for n in NAMES {
+        let argv = runs.command(program, &[format!("-print-file-name={n}")]);
+        let c = cancel.clone();
+        let res = Process::new(&argv[0]).args(&argv[1..]).timeout(Duration::from_secs(ASK_SECONDS)).stdout_cap(64 << 10).cancel_when(move || c()).run();
+        let Ok(o) = res else {
+            notes.push(format!("{program} couldn't be asked where {n} is."));
+            break;
+        };
+        let said = o.stdout_text().trim().to_string();
+        // A name it doesn't have comes back as itself.
+        if said.is_empty() || said == *n {
+            continue;
+        }
+        if let Some(p) = host_path(&said, runs).filter(|p| p.is_file())
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    (out, notes)
+}
+
+/// A path a compiler printed, as this computer opens it (a WSL path through `\\wsl.localhost`).
+fn host_path(p: &str, runs: &Runs) -> Option<PathBuf> {
+    match runs {
+        Runs::Host => Some(PathBuf::from(p)),
+        Runs::Wsl(d) => p.starts_with('/').then(|| PathBuf::from(format!(r"\\wsl.localhost\{d}{}", p.replace('/', "\\")))),
+    }
+}
+
+/// The files in `dir` with one of these extensions (any case), sorted.
+fn files_with(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| exts.iter().any(|e| x.eq_ignore_ascii_case(e))))
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object::write::{Object as WObject, StandardSection, Symbol, SymbolSection};
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+
+    /// An x86-64 ELF object with one function of these bytes.
+    fn object_with(name: &str, code: &[u8]) -> Vec<u8> {
+        let mut o = WObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let text = o.section_id(StandardSection::Text);
+        let at = o.append_section_data(text, code, 16);
+        o.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: at,
+            size: code.len() as u64,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Linkage,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+        o.write().unwrap_or_default()
+    }
+
+    /// A GNU archive of these members.
+    fn archive(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            let header = format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", format!("{name}/"), 0, 0, 0, 644, data.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    /// Each object of an archive is read with its name, its functions of six or more
+    /// instructions come out, and the same code in two objects compares the same; a short one
+    /// doesn't count, and a file that isn't an archive is one object.
+    #[test]
+    fn a_librarys_objects_give_their_functions_as_compared() {
+        // push rbp; mov rbp,rsp; mov eax,1; add eax,2; imul eax,eax,3; pop rbp; ret
+        let long = [0x55, 0x48, 0x89, 0xe5, 0xb8, 1, 0, 0, 0, 0x83, 0xc0, 2, 0x6b, 0xc0, 3, 0x5d, 0xc3];
+        let short = [0x31, 0xc0, 0xc3];
+        let a = archive(&[("a.o", object_with("adder", &long)), ("b.o", object_with("zero", &short)), ("c.o", object_with("again", &long))]);
+        let members = members_of(&a, 100);
+        assert_eq!(members.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.o", "b.o", "c.o"]);
+        let ctl = craft_anything_disasm::NoControl;
+        let mixed = Callees { mixed: true, ..Callees::default() };
+        let fns: Vec<Vec<(String, Vec<String>)>> = members.into_iter().map(|(_, b)| functions_of(b, &ctl, &mixed)).collect();
+        assert_eq!(fns[0].len(), 1, "{:?}", fns[0]);
+        assert!(fns[1].is_empty(), "under six instructions");
+        assert_eq!(fns[0][0].1, fns[2][0].1, "the same code compares the same");
+        assert_eq!(members_of(&a, 2).len(), 2, "bounded");
+        assert_eq!(members_of(&object_with("adder", &long), 10).len(), 1, "a lone object");
+        assert!(functions_of(Arc::from(&b"not an object"[..]), &ctl, &mixed).is_empty());
+    }
+
+    /// Microsoft's libraries are found beside cl.exe's version folder, for its target.
+    #[test]
+    fn msvcs_libraries_are_found_beside_its_compiler() {
+        let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let ver = d.path().join("MSVC").join("14.29.30133");
+        let bin = ver.join("bin").join("Hostx64").join("x86");
+        let lib = ver.join("lib").join("x86");
+        std::fs::create_dir_all(&bin).unwrap_or_default();
+        std::fs::create_dir_all(&lib).unwrap_or_default();
+        for n in ["libcmt.lib", "libvcruntime.lib", "msvcrt.lib"] {
+            std::fs::write(lib.join(n), b"!<arch>\n").unwrap_or_default();
+        }
+        let (found, _) = msvc_archives(&bin.join("cl.exe"));
+        let names: Vec<String> = found.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).filter(|n| n != "libucrt.lib").collect();
+        assert_eq!(names, ["libcmt.lib", "libvcruntime.lib"], "the static runtime, not the DLL's import library");
+        // An old Visual C++: every library in its LIB folder.
+        let old = d.path().join("MSVC42");
+        std::fs::create_dir_all(old.join("BIN")).unwrap_or_default();
+        std::fs::create_dir_all(old.join("LIB")).unwrap_or_default();
+        std::fs::write(old.join("LIB").join("LIBC.LIB"), b"!<arch>\n").unwrap_or_default();
+        let (found, _) = msvc_archives(&old.join("BIN").join("CL.EXE"));
+        assert!(found.iter().any(|p| p.ends_with("LIBC.LIB")), "{found:?}");
+    }
+}

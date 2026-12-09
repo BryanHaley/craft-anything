@@ -72,6 +72,13 @@
       "description": "Its SHA-256, so a record for another build of it is noticed.",
       "type": "string"
     },
+    "stated_flags": {
+      "description": "The build flags the person states for the original (with a stated compiler), as given.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "tells": {
       "description": "Every tell found.",
       "type": "array",
@@ -300,7 +307,7 @@
           }
         },
         "confidence": {
-          "description": "high, medium or low.",
+          "description": "high, medium or low; stated for the person's word (`native_toolchain_identify`'s stated).",
           "type": "string"
         },
         "family": {
@@ -468,7 +475,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,\ncodewarrior_comment, section, prologue",
+          "description": "rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,\ncodewarrior_comment, section, prologue, stated, program_ident (the probe's compiler names its release)",
           "type": "string"
         },
         "points_to": {

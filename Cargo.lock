@@ -1447,6 +1447,7 @@ dependencies = [
  "hex",
  "image",
  "log",
+ "object 0.36.7",
  "png 0.17.16",
  "regex",
  "schemars",

@@ -130,6 +130,9 @@ pub struct Settings {
     pub matching_mode: bool,
     /// The share of the original's instructions matching mode aims for, in percent (0 to 100).
     pub match_goal: f64,
+    /// Matching mode gives up when its best share hasn't risen in this many check rounds (a wrong
+    /// compiler or flags is the usual cause), and says so.
+    pub match_stall_rounds: u32,
     /// `system` (follow the system's light or dark appearance, the default), `studio` (dark) or
     /// `studio-light`.
     pub theme: String,
@@ -359,6 +362,7 @@ impl Default for Settings {
             accurate_mode: false,
             matching_mode: false,
             match_goal: DEFAULT_MATCH_GOAL,
+            match_stall_rounds: DEFAULT_MATCH_STALL_ROUNDS,
             theme: "system".into(),
             language: String::new(),
             first_run_done: false,
@@ -423,14 +427,18 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The current `config.toml` format version. Bumping it means appending a step to [`SETTINGS_STEPS`].
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 5;
 
 /// Matching mode's goal unless set: 99%, so a builder aiming for every instruction stops at the goal
 /// instead of looping over the last percent; the person can still ask for 100.
 pub const DEFAULT_MATCH_GOAL: f64 = 99.0;
+/// Check rounds without a better share before matching mode gives up.
+pub const DEFAULT_MATCH_STALL_ROUNDS: u32 = 100;
+/// The most rounds a stall may be set to wait.
+pub const MAX_MATCH_STALL_ROUNDS: u32 = 100_000;
 
 /// The steps that bring an older `config.toml` forward; step `i` goes from version `i` to `i + 1`.
-const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3, settings_v3_to_v4];
+const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3, settings_v3_to_v4, settings_v4_to_v5];
 const _: () = assert!(SETTINGS_STEPS.len() == SETTINGS_VERSION as usize, "one step per config.toml version");
 
 /// Version 0 (no `version` key) has the same shape as version 1; only the number is new.
@@ -468,6 +476,13 @@ fn settings_v3_to_v4(table: &mut toml::Table) -> Result<(), String> {
     Ok(())
 }
 
+/// Version 5 adds how many check rounds without a better share matching mode waits before it
+/// gives up (100).
+fn settings_v4_to_v5(table: &mut toml::Table) -> Result<(), String> {
+    table.entry("match_stall_rounds").or_insert(toml::Value::Integer(DEFAULT_MATCH_STALL_ROUNDS.into()));
+    Ok(())
+}
+
 /// Read a `config.toml` of any version: older ones are brought forward step by step; a newer one is
 /// read as far as its keys are known and keeps its version, so [`Settings::save_to`] won't write it.
 pub fn read_settings(text: &str) -> Result<Settings, String> {
@@ -501,6 +516,11 @@ impl Settings {
     /// Matching mode's goal in percent, kept between 0 and 100 (the default when it isn't a number).
     pub fn match_goal(&self) -> f64 {
         if self.match_goal.is_finite() { self.match_goal.clamp(0.0, 100.0) } else { DEFAULT_MATCH_GOAL }
+    }
+
+    /// Check rounds without a better share before matching mode gives up, at least 1.
+    pub fn match_stall_rounds(&self) -> u32 {
+        self.match_stall_rounds.clamp(1, MAX_MATCH_STALL_ROUNDS)
     }
 
     /// The folder new projects go in.
@@ -1394,7 +1414,13 @@ default = "Claude Code"
         assert!(back.matching_mode);
         assert_eq!(back.match_goal(), 97.5);
         assert_eq!(Settings { match_goal: 250.0, ..back.clone() }.match_goal(), 100.0);
-        assert_eq!(Settings { match_goal: f64::NAN, ..back }.match_goal(), DEFAULT_MATCH_GOAL);
+        assert_eq!(Settings { match_goal: f64::NAN, ..back.clone() }.match_goal(), DEFAULT_MATCH_GOAL);
+        // A version 4 config gets the stall limit's default; 0 still waits a round.
+        let v4 = read_settings("version = 4\nmatching_mode = true\nmatch_goal = 95.0\n").unwrap();
+        assert_eq!((v4.match_goal(), v4.match_stall_rounds()), (95.0, DEFAULT_MATCH_STALL_ROUNDS));
+        let set = read_settings(&toml::to_string(&Settings { match_stall_rounds: 7, ..back.clone() }).unwrap()).unwrap();
+        assert_eq!(set.match_stall_rounds(), 7);
+        assert_eq!(Settings { match_stall_rounds: 0, ..back }.match_stall_rounds(), 1);
     }
 
     #[test]

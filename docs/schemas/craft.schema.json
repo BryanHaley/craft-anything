@@ -146,6 +146,17 @@
       "description": "How the project's folders are laid out ([`Layout`]): the usual app/ when left out.",
       "$ref": "#/$defs/Layout"
     },
+    "matching": {
+      "description": "Instruction matching's bar for this project ([`MatchGoal`]): recorded from Settings when\nits first matching build starts, so a later change there doesn't change this project's\nverdict. The person's, like the budget.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MatchGoal"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "name": {
       "type": "string"
     },
@@ -401,6 +412,27 @@
           "type": "string",
           "const": "os"
         }
+      ]
+    },
+    "MatchGoal": {
+      "description": "What an instruction matching build of a project is held to: the share of the original's\ninstructions it aims for, and how many check rounds without a better share it waits before it\ngives up.",
+      "type": "object",
+      "properties": {
+        "goal": {
+          "description": "Percent, 0 to 100.",
+          "type": "number",
+          "format": "double"
+        },
+        "stall_rounds": {
+          "description": "Check rounds, at least 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "goal",
+        "stall_rounds"
       ]
     },
     "PageLikeness": {

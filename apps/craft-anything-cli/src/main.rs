@@ -26,6 +26,25 @@ pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static ACCURATE_FOR_RUN: AtomicBool = AtomicBool::new(false);
 /// `--matching` was given: every engine this run makes is in instruction matching mode.
 static MATCHING_FOR_RUN: AtomicBool = AtomicBool::new(false);
+/// `--match-goal` and `--match-stall-rounds`: what every engine this run makes holds a matching
+/// build to, recorded in the project it builds.
+static MATCH_FOR_RUN: std::sync::OnceLock<(Option<f64>, Option<u32>)> = std::sync::OnceLock::new();
+
+/// A match goal: a percentage from 0 to 100.
+fn match_goal_arg(s: &str) -> Result<f64, String> {
+    match s.trim().trim_end_matches('%').parse::<f64>() {
+        Ok(g) if (0.0..=100.0).contains(&g) => Ok(g),
+        _ => Err(format!("{s:?} isn't a percentage from 0 to 100")),
+    }
+}
+
+/// A stall limit: check rounds, from 1.
+fn stall_rounds_arg(s: &str) -> Result<u32, String> {
+    match s.trim().parse::<u32>() {
+        Ok(n) if (1..=craft_anything_engine::settings::MAX_MATCH_STALL_ROUNDS).contains(&n) => Ok(n),
+        _ => Err(format!("{s:?} isn't a number of rounds from 1 to {}", craft_anything_engine::settings::MAX_MATCH_STALL_ROUNDS)),
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "craft-anything-cli", version, about = "Craft Anything on the command line: every tool, the MCP server, setup and doctor.")]
@@ -60,6 +79,14 @@ pub struct Cli {
     /// with the original's compiler and flags, to the original's own instructions.
     #[arg(long, global = true, conflicts_with = "clean_room")]
     pub matching: bool,
+    /// The share of the original's instructions a matching build aims for, in percent, for this
+    /// run; the project it builds records it, over Settings' `match_goal`.
+    #[arg(long, global = true, value_parser = match_goal_arg)]
+    pub match_goal: Option<f64>,
+    /// How many check rounds without a better share a matching build waits before it gives up, for
+    /// this run; the project it builds records it, over Settings' `match_stall_rounds`.
+    #[arg(long, global = true, value_parser = stall_rounds_arg)]
+    pub match_stall_rounds: Option<u32>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -155,6 +182,9 @@ impl Cli {
         if self.matching {
             MATCHING_FOR_RUN.store(true, Ordering::SeqCst);
         }
+        if self.match_goal.is_some() || self.match_stall_rounds.is_some() {
+            let _ = MATCH_FOR_RUN.set((self.match_goal, self.match_stall_rounds));
+        }
         let deep = self.deep || self.accurate || self.matching;
         (deep || self.clean_room).then_some(deep)
     }
@@ -243,6 +273,10 @@ pub fn make_engine(project: Option<&Path>, deep_for_run: Option<bool>) -> Result
     }
     if MATCHING_FOR_RUN.load(Ordering::SeqCst) {
         session.matching_for_run = Some(true);
+    }
+    if let Some((goal, rounds)) = MATCH_FOR_RUN.get() {
+        session.match_goal_for_run = *goal;
+        session.match_stall_rounds_for_run = *rounds;
     }
     if let Some(dir) = project {
         session.open_project(open_or_create_project(dir)?)?;
@@ -461,7 +495,8 @@ fn capabilities(cli: &Cli, f: Format) -> u8 {
             "analysis_mode": if session.clean_room() { "clean-room" } else { "deep" },
             "high_accuracy": session.accurate(),
             "matching": session.matching(),
-            "match_goal": session.settings.match_goal(),
+            "match_goal": session.match_goal_set().goal,
+            "match_stall_rounds": session.match_goal_set().stall_rounds,
             "tools": engine.registry().len(),
             "toolsets": toolsets,
             "engines": engines,
@@ -565,12 +600,23 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     // Global flags written after the tool name land here; pick them out.
     let mut f = f;
     let (mut allow_run, mut deep, mut clean_room, mut accurate, mut matching) = (cli.allow_run, cli.deep, cli.clean_room, cli.accurate, cli.matching);
+    let (mut match_goal, mut match_stall_rounds) = (cli.match_goal, cli.match_stall_rounds);
     let mut rest_args = Vec::new();
     let mut it = rest.iter().peekable();
     // `--format` and `--project` are left to tool_args when the tool has an option of that name
     // (`project-show --project <folder>`); otherwise they're the global flags.
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--match-goal" => match it.next().map(|v| match_goal_arg(v)) {
+                Some(Ok(g)) => match_goal = Some(g),
+                Some(Err(e)) => return usage(&e),
+                None => return usage("--match-goal needs a percentage"),
+            },
+            "--match-stall-rounds" => match it.next().map(|v| stall_rounds_arg(v)) {
+                Some(Ok(n)) => match_stall_rounds = Some(n),
+                Some(Err(e)) => return usage(&e),
+                None => return usage("--match-stall-rounds needs a number of rounds"),
+            },
             "--allow-run" => allow_run = true,
             "--deep" => deep = true,
             "--clean-room" => clean_room = true,
@@ -594,6 +640,8 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
         clean_room,
         accurate,
         matching,
+        match_goal,
+        match_stall_rounds,
         command: Command::Commands { words: Vec::new() },
     };
     let mut engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {

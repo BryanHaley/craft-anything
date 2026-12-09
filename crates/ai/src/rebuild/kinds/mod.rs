@@ -11,6 +11,7 @@ pub mod carry_over;
 mod game;
 pub mod hygiene;
 pub mod lint;
+pub mod matching;
 pub mod mechanics;
 pub mod os;
 pub mod own;
@@ -379,6 +380,19 @@ impl CheckCx<'_> {
     }
 }
 
+/// The checks that judge this project's build: a project of Craft Anything's own has its own;
+/// in instruction matching mode a program's rebuild is held only to [`matching::MatchCheck`] (the
+/// original split and rewritten in C, not a new program); otherwise the kind's.
+pub(super) fn checks_for(kind: &dyn TargetKind, ws: &Workspace, matching: bool) -> Vec<Box<dyn Check>> {
+    if ws.manifest.own_project() {
+        own::checks()
+    } else if matching && matches!(ws.manifest.target, TargetRef::Local { .. }) {
+        matching::checks()
+    } else {
+        kind.checks(ws)
+    }
+}
+
 /// The ids of the WASM plugins' checks that join `kind`'s.
 pub(super) fn plugin_ids(session: &craft_anything_engine::Session, kind: &dyn TargetKind) -> Vec<String> {
     craft_anything_engine::wasm_plugins::checks(session)
@@ -413,7 +427,7 @@ impl Worker {
             .into_iter()
             .filter(|c| c.kinds.is_empty() || c.kinds.iter().any(|k| k == kind.id()))
             .map(|check| Box::new(plugin_check::PluginJudge { check, kind: kind.id() }) as Box<dyn Check>);
-        let all: Vec<Box<dyn Check>> = if ws.manifest.own_project() { own::checks() } else { kind.checks(ws) };
+        let all = checks_for(kind, ws, self.engine.session().matching());
         // The person's own check comes first: it's the bar they set, and its output is what the
         // builder most needs when it fails.
         let theirs = std::iter::once(Box::new(project_check::ProjectCommandCheck) as Box<dyn Check>);

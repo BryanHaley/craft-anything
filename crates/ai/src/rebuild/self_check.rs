@@ -185,7 +185,7 @@ impl Worker {
             let (text, line) = match checked {
                 Ok(checks) => {
                     let line = format!("The builder checked its work: {}.", summary(&checks, good_enough));
-                    let kind_checks = kind.checks(ws);
+                    let kind_checks = kinds::checks_for(kind.as_ref(), ws, self.engine.session().matching());
                     (report(&checks, good_enough, &open_questions(ws), |c| kinds::can_refine(&kind_checks, c)), line)
                 }
                 Err(e) if e.code == ErrorCode::Cancelled => {

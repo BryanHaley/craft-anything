@@ -13,6 +13,7 @@ workspace = true
 craft-anything-evidence = { workspace = true }
 craft-anything-formats = { workspace = true }
 craft-anything-disasm = { workspace = true }
+object = { workspace = true }
 craft-anything-js = { workspace = true }
 craft-anything-analysis = { workspace = true }
 craft-anything-platform = { workspace = true }
@@ -45,3 +46,5 @@ wasm-plugins = ["craft-anything-engines/wasm-plugins"]
 sha1 = "0.10"
 craft-anything-testkit = { workspace = true }
 tempfile = "3"
+# Unlinked objects and libraries for the library-code tests.
+object = { version = "0.36", default-features = false, features = ["read", "write", "std"] }

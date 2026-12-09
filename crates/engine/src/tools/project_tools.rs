@@ -197,6 +197,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_check_set,
         },
         ToolSpec {
+            id: "project_match_set",
+            title: "Project match goal",
+            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            beginner: "Sets how closely this project's rebuild must match the original.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<MatchParams>,
+            run: project_match_set,
+        },
+        ToolSpec {
             id: "project_run_control",
             title: "Pause or resume a build",
             summary: "Pause a project's build, or resume it (where it left off, or with a message for the builder), from outside the app: the desktop app acts on it within a few seconds, as its own Pause and Continue do, and a request made while the app is closed waits until it next starts. Returns where the request was left.",
@@ -405,6 +416,45 @@ fn project_check_set(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let minutes = p.minutes.or(ws.manifest.check.as_ref().map(|c| c.minutes)).unwrap_or(crate::workspace::CHECK_MINUTES);
     ws.set_person(|m| m.check = Some(crate::workspace::ProjectCheck { command, minutes }))?;
     Ok(ToolOutput::Value(shown(&ws)))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatchParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The share of the original's instructions to aim for, in percent (0 to 100).
+    #[serde(default)]
+    pub goal: Option<f64>,
+    /// Check rounds without a better share before the build gives up (at least 1).
+    #[serde(default)]
+    pub stall_rounds: Option<u32>,
+}
+
+fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: MatchParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    if let Some(g) = p.goal
+        && !(g.is_finite() && (0.0..=100.0).contains(&g))
+    {
+        return Err(ToolError::invalid(format!("goal is {g}: a share is a percentage from 0 to 100.")));
+    }
+    let max = crate::settings::MAX_MATCH_STALL_ROUNDS;
+    if let Some(r) = p.stall_rounds
+        && !(1..=max).contains(&r)
+    {
+        return Err(ToolError::invalid(format!("stall_rounds is {r}: from 1 to {max} rounds.")));
+    }
+    let now = ctx.session.match_goal_for(ws.manifest.matching);
+    if p.goal.is_some() || p.stall_rounds.is_some() {
+        let next = crate::workspace::MatchGoal { goal: p.goal.unwrap_or(now.goal), stall_rounds: p.stall_rounds.unwrap_or(now.stall_rounds) };
+        ws.set_person(|m| m.matching = Some(next))?;
+    }
+    let recorded = ws.manifest.matching;
+    Ok(ToolOutput::Value(json!({
+        "matching": recorded.unwrap_or(now),
+        "from": if recorded.is_some() { "the project" } else { "Settings (the project records them when its first matching build starts)" },
+    })))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -944,6 +994,37 @@ mod tests {
         assert!(call(json!({"project": root, "minutes": 5})).is_err(), "a limit alone needs a command");
         let spec = crate::tools::all().into_iter().find(|s| s.id == "project_check_set").unwrap();
         assert_eq!(spec.toolset, Toolset::Projects);
+    }
+
+    /// A project's matching bar: Settings' until set, then the project's, kept when Settings
+    /// change and when a run saves an older copy; a run's own goal goes over the recorded one.
+    #[test]
+    fn a_projects_match_goal_is_its_own_once_set() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "p", "r", TargetRef::None).unwrap();
+        let mut s = crate::testing::session();
+        s.deep_for_run = Some(false);
+        s.settings.match_goal = 97.0;
+        let e = Engine::new(s);
+        let call = |p: Value| e.call("project_match_set", p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+        let root = ws.root.display().to_string();
+        let r = call(json!({"project": root})).unwrap();
+        assert_eq!(r["matching"]["goal"], 97.0);
+        assert!(r["from"].as_str().is_some_and(|f| f.starts_with("Settings")));
+        assert_eq!(call(json!({"project": root, "stall_rounds": 12})).unwrap()["matching"], json!({"goal": 97.0, "stall_rounds": 12}));
+        e.session().settings.match_goal = 50.0;
+        let mut older = ws.clone();
+        older.manifest.matching = None;
+        older.save().unwrap();
+        let kept = Workspace::open(&ws.root).unwrap().manifest.matching;
+        assert_eq!(kept.map(|m| (m.goal, m.stall_rounds)), Some((97.0, 12)), "Settings changed and an older copy was saved");
+        e.session().match_goal_for_run = Some(80.0);
+        assert_eq!(e.session().match_goal_for(kept).goal, 80.0, "the run's own goal");
+        assert_eq!(e.session().match_goal_for(kept).stall_rounds, 12);
+        assert!(call(json!({"project": root, "goal": 101})).is_err());
+        assert!(call(json!({"project": root, "stall_rounds": 0})).is_err());
+        let spec = crate::tools::all().into_iter().find(|s| s.id == "project_match_set").unwrap();
+        assert_eq!(spec.toolset, Toolset::Projects, "never offered to a builder");
     }
 
     /// #210: "enough now". A paused build becomes Ready, says so in its conversation, and keeps

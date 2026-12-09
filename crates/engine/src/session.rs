@@ -163,6 +163,10 @@ pub struct Session {
     /// Instruction matching mode for this process only (the CLI's `--matching`), over
     /// `settings.matching_mode` and never saved.
     pub matching_for_run: Option<bool>,
+    /// Matching mode's goal and stall limit given for this run (the CLI's `--match-goal` and
+    /// `--match-stall-rounds`): a run that builds records them in its project, over what it had.
+    pub match_goal_for_run: Option<f64>,
+    pub match_stall_rounds_for_run: Option<u32>,
     /// Where Cargo builds, as the environment says, for finding a Rust build by its files; `None`
     /// reads this process's environment. Tests give one ([`crate::testing::session`]) so they
     /// don't depend on this computer's Cargo home or `CARGO_TARGET_DIR`.
@@ -259,6 +263,26 @@ impl Session {
     /// set; it implies High accuracy, and never runs in Clean room.
     pub fn matching(&self) -> bool {
         self.matching_for_run.unwrap_or(self.settings.matching_mode) && !self.clean_room()
+    }
+
+    /// The matching bar Settings give, with this run's own (`--match-goal`,
+    /// `--match-stall-rounds`) over it.
+    pub fn match_goal_set(&self) -> crate::workspace::MatchGoal {
+        let s = &self.settings;
+        let goal = self.match_goal_for_run.filter(|g| g.is_finite()).map_or_else(|| s.match_goal(), |g| g.clamp(0.0, 100.0));
+        let stall_rounds = self.match_stall_rounds_for_run.map_or_else(|| s.match_stall_rounds(), |r| r.clamp(1, crate::settings::MAX_MATCH_STALL_ROUNDS));
+        crate::workspace::MatchGoal { goal, stall_rounds }
+    }
+
+    /// The bar a project's matching build is held to: what the project recorded, unless this run
+    /// was given its own (which the project then records), else what Settings give now.
+    pub fn match_goal_for(&self, recorded: Option<crate::workspace::MatchGoal>) -> crate::workspace::MatchGoal {
+        let set = self.match_goal_set();
+        let Some(r) = recorded else { return set };
+        crate::workspace::MatchGoal {
+            goal: if self.match_goal_for_run.is_some() { set.goal } else { r.goal },
+            stall_rounds: if self.match_stall_rounds_for_run.is_some() { set.stall_rounds } else { r.stall_rounds },
+        }
     }
 
     // ---- targets ----

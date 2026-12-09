@@ -1203,8 +1203,15 @@ impl Worker {
         let s = self.engine.session();
         let ghidra = s.settings.ghidra_launcher().is_some();
         let accurate = s.accurate();
+        // Instruction matching on a program: held to the project's own goal and stall limit,
+        // recorded now if it had none (or this run was given its own).
+        let matching = s.matching() && matches!(ws.manifest.target, TargetRef::Local { .. }) && !ws.manifest.own_project();
+        let match_goal = s.match_goal_for(ws.manifest.matching);
         let image_model = s.settings.assets.picture_model().ok();
         drop(s);
+        if matching && ws.manifest.matching != Some(match_goal) {
+            ws.set_person(|m| m.matching = Some(match_goal))?;
+        }
         // Which model built it before this run, recorded now for the next one.
         let model = entry.config.model.trim().to_string();
         let taken_over = taken_over_from(&ws.manifest, &model);
@@ -1398,8 +1405,18 @@ impl Worker {
                 prompt = p;
                 continue;
             }
-            let kind_checks = kind.checks(ws);
+            let kind_checks = kinds::checks_for(kind, ws, self.engine.session().matching());
             let not_good = checks.iter().find(|c| !c.good(opts.good_enough) && kinds::can_refine(&kind_checks, c));
+            // A matching build whose best share hasn't risen in the project's stall limit stops,
+            // and says why: never a pass.
+            if matching
+                && not_good.is_some()
+                && let Some(best) = kinds::matching::stalled(&ws.manifest.checks, round, match_goal.stall_rounds)
+            {
+                return Err(ToolError::new(ErrorCode::OverLimit, kinds::matching::stall_message(ws, best, round, match_goal)).with_remediation(
+                    "Correct the original's compiler (native_toolchain_identify with stated) or its flags, then resume; or give the project a lower goal or more rounds (project_match_set).",
+                ));
+            }
             if not_good.is_some() && progress_available && progress.stalled() {
                 // A check-only resume skipped the builder's before-turn scan. A real edit
                 // while the project was closed (or during this check) still starts an attempt.
@@ -1415,7 +1432,8 @@ impl Worker {
             if ws.manifest.not_working_checks >= NOT_WORKING_CHECK_LIMIT {
                 return Err(not_working(ws));
             }
-            if refinements >= opts.max_rounds {
+            // A matching build refines until it reaches its goal or stalls.
+            if refinements >= opts.max_rounds && !matching {
                 break;
             }
             refinements += 1;

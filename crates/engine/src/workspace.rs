@@ -614,6 +614,22 @@ pub struct Manifest {
     /// when it exits 0. The person's, like the budget: a build never changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<ProjectCheck>,
+    /// Instruction matching's bar for this project ([`MatchGoal`]): recorded from Settings when
+    /// its first matching build starts, so a later change there doesn't change this project's
+    /// verdict. The person's, like the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matching: Option<MatchGoal>,
+}
+
+/// What an instruction matching build of a project is held to: the share of the original's
+/// instructions it aims for, and how many check rounds without a better share it waits before it
+/// gives up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MatchGoal {
+    /// Percent, 0 to 100.
+    pub goal: f64,
+    /// Check rounds, at least 1.
+    pub stall_rounds: u32,
 }
 
 /// A check the person sets for their project: a command line, run in the project's folder each
@@ -682,6 +698,7 @@ impl Manifest {
             builder_target: None,
             always_tools: Vec::new(),
             check: None,
+            matching: None,
         }
     }
 
@@ -708,6 +725,7 @@ impl Manifest {
         self.name.clone_from(&other.name);
         self.always_tools.clone_from(&other.always_tools);
         self.check.clone_from(&other.check);
+        self.matching = other.matching;
     }
 }
 

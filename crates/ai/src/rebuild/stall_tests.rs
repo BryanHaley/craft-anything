@@ -197,6 +197,67 @@ fn try_again_does_not_restart_a_build_that_never_works() {
     assert!(ws.manifest.not_working_checks <= NOT_WORKING_CHECK_LIMIT, "{}", ws.manifest.not_working_checks);
 }
 
+/// Instruction matching gives up when its best share hasn't risen in the project's stall limit:
+/// the run stops with what it reached and the toolchain it suspects, isn't Ready, and the project
+/// records the bar it was held to. A matching build isn't capped by max_rounds instead.
+#[test]
+fn a_matching_build_whose_share_stopped_rising_stops_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("minigzip.exe");
+    std::fs::write(&original, b"MZ").unwrap();
+    let mut ws = Workspace::create(dir.path(), "Matching", "The same program", TargetRef::Local { path: original }).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    let share = |round: u32, s: Option<f64>| {
+        let mut r = CheckResult::new(kinds::matching::ID, round, true, "");
+        r.similarity = s;
+        r
+    };
+    ws.manifest.checks = vec![share(1, Some(30.0)), share(2, Some(20.0)), share(3, None)];
+    ws.save().unwrap();
+    let seen = Arc::new(Mutex::new(0));
+    let mut worker = check_worker(&ws, true);
+    {
+        let mut s = worker.engine.session();
+        s.settings.matching_mode = true;
+        s.match_stall_rounds_for_run = Some(2);
+    }
+    let model = Busy { app: ws.app_dir(), turn: 0, seen: Arc::clone(&seen) };
+    let slot = ModelSlot {
+        stall: None,
+        compact: None,
+        name: "Busy".into(),
+        model: Box::new(model),
+        local: true,
+        effort: None,
+        max_turns: 10,
+        context_tokens: 0,
+        tools: Default::default(),
+    };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Busy".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "busy".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let mut kinds = KindRegistry::built_in();
+    kinds.register(Arc::new(NeverBuilt));
+    let opts = RunOptions { message: Some("Match it".into()), kinds, max_rounds: 0, ..RunOptions::default() };
+    let e = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap_err();
+    assert!(e.message.contains("Instruction matching stopped") && e.message.contains("30.0%") && e.message.contains("round 1"), "{e:?}");
+    assert!(e.message.contains("isn't a pass") && e.message.contains("flags are wrong"), "{e:?}");
+    let last = ws.manifest.checks.last().unwrap();
+    assert!(last.check == kinds::matching::ID && last.round > 3, "the round ran MatchCheck, not the kind's checks: {last:?}");
+    assert_ne!(ws.manifest.status, craft_anything_engine::workspace::Status::Ready);
+    let saved = Workspace::open(&ws.root).unwrap().manifest.matching.unwrap();
+    assert_eq!(saved.stall_rounds, 2, "the project records the bar it was held to");
+}
+
 /// A minimal kind that runs the real [`super::super::check::build_check`] against a test-controlled
 /// editor path without touching the host's installed engines.
 struct BuildOnlyKind {
