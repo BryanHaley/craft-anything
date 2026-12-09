@@ -36,7 +36,8 @@ impl Check for LintCheck {
         let timeout = stop.time_left().map_or(LINT_LIMIT, |left| left.min(LINT_LIMIT));
         let paused = stop.clone();
         let run = Run { timeout, cancel: Arc::new(move || paused.paused()), conf_dir: conf_dir(cx.ws), clang_tidy: true, compiler: None };
-        let report = lint::lint(&cx.ws.app_dir(), &run);
+        let mut report = lint::lint(&cx.ws.app_dir(), &run);
+        cx.cite_check(&mut report);
         stop.check()?;
         let unlinted = if report.unlinted.is_empty() { String::new() } else { format!(" Not linted: {}.", report.unlinted.join("; ")) };
         if report.passed() {

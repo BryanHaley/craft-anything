@@ -425,6 +425,14 @@ fail: before in the project, or on a sabotaged build. Start each round with none
 machines running, since a leftover machine held the System 6 ROM file and took the CPU the
 stillness window needed. Lead with where the build first parts from the original.
 
+**A constant copied a digit off.** A builder that cites where a value comes from
+(`write(VIA1 + 0x0600, 0x3F); // $408006FE`) can be held to it: the lint reads the cited
+instruction in the open original and flags a number on that line one hex digit, two swapped
+digits or one bit off one of its operands, and a cited table that mostly matches the original's
+bytes but not entirely. Only near misses: a value the original doesn't have at all is the build's
+own. Don't hold a whole routine's code to the routine's values: on the System 6 rebuild every such
+near miss was right (neighbouring low-memory globals, `$114` beside `$118`).
+
 **A tool a brief recommends that the build refuses.** The High accuracy brief told builders to take
 routine cases by calling the original's functions with Frida, but a build answers its API
 builder's consent itself and allowed only the Build and Runtime tools, so every Frida call would

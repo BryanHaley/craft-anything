@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "build_lint_run",
         title: "Lint the app's code",
-        summary: "Lint the app's code with the code standards' rulesets, as the check after each build does. Clippy (every warning an error) for each Cargo project; clang-tidy, or else the compiler's warnings as errors, for C and C++ (CODE-STANDARDS.md lists the rules). The same check runs after each build and a build with findings doesn't pass. Returns the count for each rule and for each file first, then the findings (file, line, rule, message), paged with offset; rule narrows them to one rule, file to one file or folder (`kernel/src/bio.rs`, `kernel/`). Code that couldn't be linted (no linter installed) is listed, not failed.",
+        summary: "Lint the app's code with the code standards' rulesets, as the check after each build does. Clippy (every warning an error) for each Cargo project; clang-tidy, or else the compiler's warnings as errors, for C and C++ (CODE-STANDARDS.md lists the rules). The same check runs after each build and a build with findings doesn't pass. Returns the count for each rule and for each file first, then the findings (file, line, rule, message), paged with offset; rule narrows them to one rule, file to one file or folder (`kernel/src/bio.rs`, `kernel/`). In Deep mode a constant on a line citing an address of the open original (`// $408006FE`), or a table under a comment citing one, that is a digit or bit off the original's is a finding too. Code that couldn't be linted (no linter installed) is listed, not failed.",
         beginner: "Checks the code against the project's code standards.",
         toolset: Toolset::Build,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
@@ -92,7 +92,8 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let cancel = ctx.cancel.clone();
     ctx.report(None, "Linting the app's code…");
     let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws), clang_tidy: true, compiler: None };
-    let report = lint::lint(&ws.app_dir(), &run);
+    let mut report = lint::lint(&ws.app_dir(), &run);
+    crate::cited::add_to(&mut report, &ws.app_dir(), &crate::cited::originals(ctx.session));
     let chosen = select(&report.findings, p.rule.as_deref(), p.file.as_deref());
     let offset = p.offset.unwrap_or(0);
     let page: Vec<&&lint::Finding> = chosen.iter().skip(offset).take(PAGE).collect();
