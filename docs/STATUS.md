@@ -1051,6 +1051,53 @@ suggested `-mthumb`, which agbcc refuses (its programs choose Thumb or ARM); the
 guessed flags to IDO, which refused `-mips3`; MinGW's `cc1` couldn't load its DLLs without
 `mingw64\bin` on PATH.
 
+### Instruction matching: partial re-assembly
+
+Four tools, Deep only, from the CLI and MCP:
+
+- `native_reasm_split` writes a program as one GNU-syntax assembly file per function (store
+  clang, else WSL binutils), data as `.incbin` of the original's bytes, a manifest and build
+  scripts. An instruction whose text doesn't assemble back to its bytes is `.byte`, counted per
+  function. The assembly is location-portable: branches, calls and proven addresses (pointer
+  tables, relocations, `%hi`/`%lo`, literal pools, RIP-relative) are symbols, a `.byte` holding an
+  address becomes its opcode bytes plus a same-width symbol expression, and values not proven to
+  be addresses stay numbers, listed in `unproven.txt`. It also writes the program's context
+  (`context/context.json`: names, prototypes, structures and units, each with its evidence) and C
+  skeletons whose functions include their assembly. It builds three ways and checks each: at the
+  original's layout (SHA-256 against the original), the skeletons (the same), and moved, with
+  padding after every function, where every differing byte must be an address field.
+- `native_reasm_build` rebuilds one of the layouts.
+- `native_reasm_hybrid` compiles chosen functions from C with `toolchain.json`'s compiler and the
+  probe's flags (refused until the probe passed), assembles the rest of the moved build, links once
+  and scores each C function against its assembly in the moved build. `hybrid.json` records which
+  is which. It refuses, by name, a function whose inner labels other code uses (a switch table) and,
+  in a program that loads at any address, one whose C keeps constant pointers the program's own
+  load-time fixes wouldn't cover.
+- `native_reasm_swap` moves functions between C and assembly and rebuilds.
+
+Checked live with the release CLI on the bench (D:\Projects\insn-testbed):
+
+| | P1 minigzip (MSVC x86 PE) | P2 lua (gcc x86-64 ELF) | P3 SM64 (MIPS ROM) | P4 pokeemerald (Thumb ROM) |
+|---|---|---|---|---|
+| Split, byte-identical | yes, 3,139 functions, 6,089 of 111,176 instructions as bytes | yes, 866, 250 of 48,232 | yes, 4,773, 2,341 of 289,010 | yes, 1,867, 10,856 of 96,607 |
+| Skeletons build byte-identical | yes | yes | yes | yes |
+| Moved build: only address fields differ | yes (3,139 moved) | yes (786) | yes (4,773) | yes (1,867) |
+| Moved build runs like the original | 4 files at 3 levels compress byte-identical and round-trip; bad input the same | 3 Lua scripts and an error: same output and exit status | not run (no emulator driven) | not run (no emulator driven) |
+| Hybrid | 71 functions from zlib's C, scored 53 exact, 73.9% of instructions; runs like the original | 175 from Lua's C, 88 exact, 86.0%; runs like the original | refused: the IDO probe is unconfirmed (the ROM names no compiler) | refused: the agbcc probe is unconfirmed (the ROM names no compiler) |
+| A broken C function swapped back | `gz_comp` broken: output differs; swapped to assembly: same | `str_reverse` broken: t3 differs; swapped: same | | |
+
+Context against the hidden truth (debug info, maps): function starts precision/recall P1
+0.92/0.84, P2 0.81/1.00, P3 0.62/0.77, P4 0.61/0.07; P2's prototypes have the right argument count
+81% of the time and its structure fields fall on a true member 97% of the time; units pair
+precision/recall P1 0.37/0.28, P2 0.19/0.85, P3 0.56/0.41, P4 0.17/0.88.
+
+Functions left as assembly in the hybrids, with why: P1, 4 whose start the split didn't find and 3
+that call them, and 4 that run on into those; P2, 6 with switch tables and 9 with constant pointer
+tables. Bugs found, each with a test: C keywords used as function names, argument counts passed on
+through calls, Thumb symbols read one byte off in the moved check, a recursive MIPS `jal` not
+counted as an address field, COFF calls landing 4 bytes past their target after conversion to ELF,
+and a C object's common storage (MSVC's printf options) made local at address 8.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

@@ -70,11 +70,28 @@ pub fn facts(img: &Image, in_code: &dyn Fn(u64) -> bool) -> Facts {
     match img.bin.format {
         craft_anything_formats::Format::Pe => pe(d, in_code),
         craft_anything_formats::Format::Elf if img.bin.bits == 64 && img.bin.little_endian => elf64(img, d, in_code),
+        craft_anything_formats::Format::Raw => raw(img),
         _ => Facts {
-            notes: vec![format!("A {:?} program gets no moved layout: only PE and 64-bit little-endian ELF programs do", img.bin.format)],
+            notes: vec![format!("A {:?} program gets no moved layout: only PE, 64-bit little-endian ELF and headerless programs do", img.bin.format)],
             ..Facts::default()
         },
     }
+}
+
+/// A file with no headers (a cartridge): nothing to rewrite, and its moved code goes right after
+/// its end, at the address that follows.
+fn raw(img: &Image) -> Facts {
+    let mut f = Facts::default();
+    let Some(base) = img.bin.sections.iter().map(|s| s.addr).min() else { return f };
+    f.moving = img.bin.sections.iter().filter(|s| s.exec).map(|s| (s.addr, s.addr.saturating_add(s.size))).collect();
+    let lma = align_up(img.data.len() as u64, 0x100);
+    f.moved_at = Some((base.saturating_add(lma), lma));
+    f.moved_align = 4;
+    f.notes.push(
+        "A file with no headers gets its moved code after its end: the moved build runs only where the whole file is mapped at its address (a Game Boy Advance cartridge); where the program copies its code in itself (a Nintendo 64 game), it is for building and comparing"
+            .into(),
+    );
+    f
 }
 
 /// A PE section: (address, virtual size, file size, file offset, characteristics).
@@ -328,6 +345,14 @@ fn elf64(img: &Image, d: &[u8], in_code: &dyn Fn(u64) -> bool) -> Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headerless_image_moves_its_code_after_its_end() {
+        let img = Image::raw_as(std::sync::Arc::from(vec![0u8; 0x1234]), craft_anything_disasm::Mode::T32, 0x0800_0000);
+        let f = facts(&img, &|_| true);
+        assert_eq!(f.moved_at, Some((0x0800_1300, 0x1300)));
+        assert!(f.moving.iter().any(|&(s, e)| s <= 0x0800_0000 && 0x0800_1233 < e));
+    }
     use std::sync::Arc;
 
     /// A PE32 with one code section at 0x401000 (file 0x200), one relocation (at 0x401010), and

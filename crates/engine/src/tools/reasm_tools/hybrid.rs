@@ -1,0 +1,1256 @@
+//! Hybrid builds (instruction matching, partial re-assembly): chosen functions built from C with
+//! the compiler and flags app/accuracy/toolchain.json sets up (once its probe has passed), every
+//! other function assembled from a portable split, all linked once in the moved layout, where
+//! each function has room to be another size. `hybrid.json` in the split's folder records which
+//! function is built from what; `native_reasm_swap` moves functions between their C and their
+//! assembly. Each C function is scored against its assembly in the moved build.
+
+use super::super::build_tools::workspace;
+use super::super::native_common::CtxControl;
+use super::super::native_flags_trial::{command_for, wsl_path};
+use super::super::program_facts_tools::analyse_side_with;
+use super::{Layout, MANIFEST, MANIFEST_VERSION, MAX_PROGRAM, MAX_SECONDS, Manifest, build, cancel_of, default_seconds, excerpt, run_env, script_with, write};
+use crate::accuracy;
+use crate::compilers::{self, Runs};
+use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_analysis::insn_match::{self, Wanted};
+use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_formats::toolchain::setup;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const HYBRID_TOOL: &str = "native_reasm_hybrid";
+pub const SWAP_TOOL: &str = "native_reasm_swap";
+
+/// The hybrid build's record in the split's folder.
+const RECORD: &str = "hybrid.json";
+const RECORD_VERSION: u32 = 1;
+const MAX_FUNCTIONS: usize = 4096;
+const MAX_SYMBOLS: usize = 1 << 20;
+const MAX_FLAGS: usize = 128;
+/// Bytes of assembly read to find who uses a function's labels, at most.
+const MAX_SCAN: u64 = 1 << 30;
+/// A C object's sections that take its assembly's place: code and read-only data.
+const KEPT: &str =
+    ".text .text.* .text$* .rodata .rodata.* .rodata1 .rdata .rdata$* .srodata .srodata.* .sdata2 .sdata2.* .lit4 .lit8 .data.rel.ro .data.rel.ro.*";
+/// Its sections the build leaves out: writable data (a second copy of the original's, so the C
+/// must declare it extern), unwind tables, debug information and notes.
+const DROPPED: &str = ".data .data.* .data$* .sdata .sdata.* .bss .bss.* .bss$* .sbss .sbss.* COMMON .scommon .eh_frame .debug* .comment .note* .mdebug* .reginfo .options .MIPS.* .pdr .gnu.attributes .ARM.* .llvm_addrsig .drectve .chks64 .xdata .pdata";
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            id: HYBRID_TOOL,
+            title: "Build some functions from C",
+            summary: "Build a portable split (native_reasm_split) with chosen functions compiled from C instead of assembled (instruction matching, partial re-assembly): each with app/accuracy/toolchain.json's compiler and the flags its probe passed with (native_compiler_probe must have passed), plus flags the C needs (include folders, defines). Everything else is assembled as in the moved build, and all is linked once: the C function goes where its assembly was in the moved code, and calls to it go to it. A function qualifies only when no other code uses a label inside it (a jump table, a branch into it). The C's names for the original's functions and data come from symbols (a function's name becomes its moved label; anything else stays its address); its writable data is left out, so it must be declared extern. Writes hybrid.json (the functions, their sources and the commands), build-hybrid/ with the program under its own name and build-hybrid.cmd/.sh, and scores each C function against its assembly in the moved build (matching instructions, as native_instructions_compare counts them). Runs the compiler, assembler and linker (Deep mode).",
+            beginner: "Rebuilds the program with some functions made from your C code and the rest from assembly, and says how close each C function is.",
+            toolset: Toolset::Native,
+            effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<HybridParams>,
+            run: native_reasm_hybrid,
+        },
+        ToolSpec {
+            id: SWAP_TOOL,
+            title: "Swap functions between C and assembly",
+            summary: "In a hybrid build (native_reasm_hybrid), build the functions given from their assembly instead of their C, or from their C again, then build and score as native_reasm_hybrid does. A broken C function swapped back to its assembly shows whether it was the one at fault. Runs the compiler, assembler and linker (Deep mode).",
+            beginner: "Switches functions in the rebuilt program between your C code and the original's assembly.",
+            toolset: Toolset::Native,
+            effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<SwapParams>,
+            run: native_reasm_swap,
+        },
+    ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HybridParams {
+    /// Absolute path of a portable split's folder.
+    pub folder: String,
+    /// Functions to build from C, added to those hybrid.json has (one already there is replaced).
+    #[serde(default)]
+    pub functions: Vec<FunctionParam>,
+    /// Names the C uses for the original's functions and data: name to address (0x…). Added to
+    /// those hybrid.json has.
+    #[serde(default)]
+    pub symbols: BTreeMap<String, String>,
+    /// Flags the C needs besides toolchain.json's (include folders, defines); replaces the
+    /// earlier ones when given.
+    #[serde(default)]
+    pub flags: Option<Vec<String>>,
+    /// Environment for the compiler (INCLUDE for Microsoft's); replaces the earlier one when given.
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Time for the whole build, scoring included (at most 7200 seconds, default 1800).
+    #[serde(default = "default_seconds")]
+    pub seconds: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionParam {
+    /// The split's function: its entry address (0x…).
+    pub entry: String,
+    /// Absolute path of the C file that defines it.
+    pub source: String,
+    /// Its name in the C file (not static).
+    pub symbol: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwapParams {
+    /// Absolute path of a split's folder with a hybrid build.
+    pub folder: String,
+    /// The functions to swap: entry addresses (0x…) hybrid.json has.
+    pub entries: Vec<String>,
+    /// What to build them from: "assembly" or "c".
+    pub to: String,
+    /// Time for the whole build, scoring included (at most 7200 seconds, default 1800).
+    #[serde(default = "default_seconds")]
+    pub seconds: u64,
+}
+
+/// hybrid.json.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Record {
+    pub version: u32,
+    pub compiler: Compiler,
+    /// toolchain.json's flags (those its probe passed with), then the C's own.
+    pub flags: Vec<String>,
+    pub flags_from: String,
+    #[serde(default)]
+    pub extra_flags: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The C's names for the original's functions and data, by address.
+    #[serde(default)]
+    pub symbols: BTreeMap<String, u64>,
+    pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Compiler {
+    pub family: String,
+    pub program: String,
+    pub runs_in: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Function {
+    pub entry: u64,
+    /// The split's name for it.
+    pub name: String,
+    pub source: String,
+    pub symbol: String,
+    /// "c" or "assembly".
+    pub from: String,
+}
+
+fn address(s: &str) -> Option<u64> {
+    let t = s.trim();
+    u64::from_str_radix(t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t), 16).ok()
+}
+
+/// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
+fn symbol_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
+}
+
+fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
+    let mpath = folder.join(MANIFEST);
+    let raw = std::fs::read(&mpath).map_err(|e| ToolError::io(mpath.display(), e))?;
+    let m: Manifest = serde_json::from_slice(&raw).map_err(|e| ToolError::invalid(format!("{} isn't a split's record: {e}", mpath.display())))?;
+    if m.version != MANIFEST_VERSION {
+        return Err(ToolError::invalid(format!("{} is version {}, not {MANIFEST_VERSION}", mpath.display(), m.version)));
+    }
+    if m.moved_units.is_empty() {
+        return Err(ToolError::invalid("This split has no moved build, which a hybrid build is made from")
+            .with_remediation("Split again with portable on (the default)."));
+    }
+    Ok(m)
+}
+
+fn load_record(folder: &Path) -> Result<Option<Record>, ToolError> {
+    let path = folder.join(RECORD);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    let r: Record = serde_json::from_slice(&raw).map_err(|e| ToolError::invalid(format!("{} isn't a hybrid build's record: {e}", path.display())))?;
+    if r.version != RECORD_VERSION {
+        return Err(ToolError::invalid(format!("{} is version {}, not {RECORD_VERSION}", path.display(), r.version)));
+    }
+    Ok(Some(r))
+}
+
+fn folder_of(s: &str) -> Result<PathBuf, ToolError> {
+    let f = PathBuf::from(s);
+    if !f.is_absolute() {
+        return Err(ToolError::invalid(format!("{s:?} is not an absolute path")));
+    }
+    Ok(f)
+}
+
+/// ARM code addresses carry the Thumb bit in symbols; the split's entries don't.
+fn entry_of(m: &Manifest, s: &str) -> Result<u64, ToolError> {
+    let a = address(s).ok_or_else(|| ToolError::invalid(format!("{s:?} isn't an address")))?;
+    let a = if is_arm(m) { a & !1 } else { a };
+    if m.functions.iter().any(|f| f.entry == a) { Ok(a) } else { Err(ToolError::invalid(format!("{a:#x} isn't the start of a function in this split"))) }
+}
+
+fn is_arm(m: &Manifest) -> bool {
+    let p = m.processor.to_ascii_lowercase();
+    p.contains("arm") || p.contains("thumb")
+}
+
+/// The compiler toolchain.json sets up, its flags and where they came from, once its probe passed.
+fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String), ToolError> {
+    let ws = workspace(ctx)?;
+    let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+    let rec = accuracy::read_toolchain(&path).map_err(|e| {
+        ToolError::new(ErrorCode::FeatureMissing, format!("There's no toolchain.json to build C with ({e})")).with_remediation(
+            "Run native_toolchain_identify with save, set a compiler up (engines_compilers_list with save) and probe it (native_compiler_probe).",
+        )
+    })?;
+    let setup_rec = rec.setup.as_ref();
+    let found = setup_rec.and_then(|s| s.compiler.clone()).ok_or_else(|| {
+        ToolError::new(ErrorCode::FeatureMissing, "toolchain.json sets up no compiler")
+            .with_remediation("Set one up: engines_compilers_list, engines_compiler_install or engines_compiler_ask, with save.")
+    })?;
+    let probe = setup_rec.and_then(|s| s.probe.clone()).ok_or_else(|| {
+        ToolError::new(ErrorCode::FeatureMissing, "The compiler set up hasn't been probed").with_remediation("Run native_compiler_probe first.")
+    })?;
+    if probe.result != "passed" || probe.program != found.program {
+        let why = if probe.program == found.program {
+            format!("its probe {}: {}", probe.result, probe.why)
+        } else {
+            "the last probe was of another compiler".to_string()
+        };
+        return Err(ToolError::new(ErrorCode::FeatureMissing, format!("The compiler set up isn't proven to be the original's: {why}"))
+            .with_remediation("Set up the original's compiler and run native_compiler_probe until it passes."));
+    }
+    let compiler = Compiler { family: found.family, program: found.program, runs_in: found.runs_in, version: found.version };
+    Ok((compiler, probe.flags, format!("toolchain.json (the flags its probe passed with: {})", probe.flags_from)))
+}
+
+fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: HybridParams = parse_params(params)?;
+    if p.seconds == 0 || p.seconds > MAX_SECONDS {
+        return Err(ToolError::invalid(format!("seconds must be between 1 and {MAX_SECONDS}")));
+    }
+    if p.functions.len() > MAX_FUNCTIONS || p.symbols.len() > MAX_SYMBOLS || p.flags.as_ref().is_some_and(|f| f.len() > MAX_FLAGS) {
+        return Err(ToolError::invalid(format!("at most {MAX_FUNCTIONS} functions, {MAX_SYMBOLS} symbols and {MAX_FLAGS} flags")));
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(p.seconds);
+    let folder = folder_of(&p.folder)?;
+    let mut m = load_manifest(&folder)?;
+    let (compiler, flags, flags_from) = set_up(ctx)?;
+    let mut rec = load_record(&folder)?.unwrap_or(Record {
+        version: RECORD_VERSION,
+        compiler: compiler.clone(),
+        flags: Vec::new(),
+        flags_from: String::new(),
+        extra_flags: Vec::new(),
+        env: BTreeMap::new(),
+        symbols: BTreeMap::new(),
+        functions: Vec::new(),
+    });
+    rec.compiler = compiler;
+    rec.flags = flags;
+    rec.flags_from = flags_from;
+    if let Some(f) = p.flags {
+        rec.extra_flags = f;
+    }
+    if let Some(e) = p.env {
+        rec.env = e;
+    }
+    for (name, a) in &p.symbols {
+        if !symbol_ok(name) {
+            return Err(ToolError::invalid(format!("{name:?} isn't a name a linker can use")));
+        }
+        let v = address(a).ok_or_else(|| ToolError::invalid(format!("{a:?} (for {name}) isn't an address")))?;
+        rec.symbols.insert(name.clone(), v);
+    }
+    for f in &p.functions {
+        let entry = entry_of(&m, &f.entry)?;
+        if !Path::new(&f.source).is_absolute() || !Path::new(&f.source).is_file() {
+            return Err(ToolError::invalid(format!("{:?} isn't an absolute path to a C file", f.source)));
+        }
+        if !symbol_ok(&f.symbol) {
+            return Err(ToolError::invalid(format!("{:?} isn't a C function's name", f.symbol)));
+        }
+        let name = m.functions.iter().find(|x| x.entry == entry).map(|x| x.name.clone()).unwrap_or_default();
+        rec.functions.retain(|x| x.entry != entry);
+        rec.functions.push(Function { entry, name, source: f.source.clone(), symbol: f.symbol.clone(), from: "c".into() });
+    }
+    if rec.functions.len() > MAX_FUNCTIONS {
+        return Err(ToolError::invalid(format!("at most {MAX_FUNCTIONS} functions")));
+    }
+    rec.functions.sort_by_key(|f| f.entry);
+    let out = make(ctx, &folder, &mut m, &rec, deadline)?;
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    Ok(ToolOutput::Value(with_seconds(out, started)))
+}
+
+fn native_reasm_swap(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: SwapParams = parse_params(params)?;
+    if p.seconds == 0 || p.seconds > MAX_SECONDS {
+        return Err(ToolError::invalid(format!("seconds must be between 1 and {MAX_SECONDS}")));
+    }
+    let to = match p.to.trim().to_ascii_lowercase().as_str() {
+        "assembly" | "asm" => "assembly",
+        "c" => "c",
+        other => return Err(ToolError::invalid(format!("to must be \"assembly\" or \"c\", not {other:?}"))),
+    };
+    if p.entries.is_empty() || p.entries.len() > MAX_FUNCTIONS {
+        return Err(ToolError::invalid(format!("give 1 to {MAX_FUNCTIONS} entries")));
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(p.seconds);
+    let folder = folder_of(&p.folder)?;
+    let mut m = load_manifest(&folder)?;
+    let mut rec = load_record(&folder)?
+        .ok_or_else(|| ToolError::invalid(format!("{} has no hybrid build", folder.display())).with_remediation("Make one with native_reasm_hybrid."))?;
+    for e in &p.entries {
+        let entry = entry_of(&m, e)?;
+        let f = rec.functions.iter_mut().find(|f| f.entry == entry).ok_or_else(|| ToolError::invalid(format!("{entry:#x} has no C in hybrid.json")))?;
+        f.from = to.into();
+    }
+    // The compiler may have been set up again since: the build uses what toolchain.json says now.
+    if rec.functions.iter().any(|f| f.from == "c") {
+        let (compiler, flags, flags_from) = set_up(ctx)?;
+        rec.compiler = compiler;
+        rec.flags = flags;
+        rec.flags_from = flags_from;
+    }
+    let out = make(ctx, &folder, &mut m, &rec, deadline)?;
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    Ok(ToolOutput::Value(with_seconds(out, started)))
+}
+
+fn with_seconds(mut v: Value, started: Instant) -> Value {
+    if let Value::Object(o) = &mut v {
+        o.insert("seconds".into(), json!(started.elapsed().as_secs()));
+    }
+    v
+}
+
+/// A C function in the build: where its assembly was and what replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Placed {
+    pub entry: u64,
+    /// The sections its assembly file declares (the first holds its code).
+    pub sections: Vec<String>,
+    /// The C object, as the link names it.
+    pub object: String,
+    /// Its name in the object.
+    pub symbol: String,
+}
+
+/// The sections an assembly file declares, in order.
+fn sections_of(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in text.lines() {
+        if let Some(rest) = l.trim_start().strip_prefix(".section ") {
+            let name = rest.split(',').next().unwrap_or("").trim().to_string();
+            if !name.is_empty() && !v.contains(&name) {
+                v.push(name);
+            }
+        }
+    }
+    v
+}
+
+/// Names the linker defines in every output.
+const LINKER_MADE: &[&str] = &["_GLOBAL_OFFSET_TABLE_", "_DYNAMIC", "__ehdr_start", "__executable_start"];
+
+/// The hybrid build's linker script, from the moved build's: each C object's code where its
+/// function's assembly was, its label assigned to the C function, the C's other names
+/// (`provide`: name and value) where nothing defines them, and the C objects' writable data,
+/// unwind and debug sections left out.
+pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, String)]) -> Result<String, String> {
+    let lines: Vec<&str> = moved.lines().collect();
+    let start = lines.iter().position(|l| l.starts_with("  .moved ")).ok_or("the moved build's script has no .moved section")?;
+    let end = lines.iter().skip(start).position(|l| *l == "  }").map(|k| start + k).ok_or("the moved build's script's .moved section has no end")?;
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + placed.len() + provide.len() + 4);
+    let mut found: BTreeSet<u64> = BTreeSet::new();
+    for (i, l) in lines.iter().enumerate() {
+        let inside = i > start && i < end;
+        let mut replaced = false;
+        if inside {
+            for p in placed {
+                if let Some(first) = p.sections.first()
+                    && *l == format!("    *({first})")
+                {
+                    out.push(format!("    *{}({KEPT})", p.object));
+                    found.insert(p.entry);
+                    replaced = true;
+                    break;
+                }
+                if p.sections.iter().skip(1).any(|s| *l == format!("    *({s})")) {
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if replaced {
+            continue;
+        }
+        if l.starts_with("  __moved_vma = ") {
+            for p in placed {
+                out.push(format!("  L_{:x} = {};", p.entry, script_name(&p.symbol)));
+            }
+            for (name, value) in provide {
+                out.push(format!("  PROVIDE({} = {value});", script_name(name)));
+            }
+        }
+        if let Some(rest) = l.strip_prefix("  /DISCARD/ : { ") {
+            out.push(format!("  /DISCARD/ : {{ *c_*.o({DROPPED}) {rest}"));
+            continue;
+        }
+        out.push((*l).to_string());
+    }
+    if let Some(p) = placed.iter().find(|p| !found.contains(&p.entry)) {
+        return Err(format!("the function at {:#x} isn't in the moved code", p.entry));
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    Ok(s)
+}
+
+/// A name as a linker script writes it: quoted when it has characters outside C's (a Microsoft
+/// decorated name's `?` and `@`).
+fn script_name(name: &str) -> String {
+    if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') { name.to_string() } else { format!("\"{name}\"") }
+}
+
+/// What a C name stands for in the hybrid build: a function's moved label, or the address of
+/// anything that stays where it was. An address inside a moved function's code has nothing to
+/// stand for.
+fn symbol_value(m: &Manifest, addr: u64) -> Result<String, String> {
+    let a = if is_arm(m) { addr & !1 } else { addr };
+    if m.functions.iter().any(|f| f.entry == a) {
+        return Ok(format!("L_{a:x}"));
+    }
+    if let Some(f) = m.functions.iter().find(|f| a > f.entry && a < f.end) {
+        return Err(format!("{addr:#x} is inside {}, whose code moves", f.name));
+    }
+    Ok(format!("{addr:#x}"))
+}
+
+/// The labels inside each function (not its entry's) that other files use: such a function can't
+/// be replaced, as its C has none of them.
+fn used_labels(folder: &Path, files: &BTreeMap<String, u64>) -> Result<BTreeMap<u64, BTreeSet<String>>, ToolError> {
+    let mut inner: BTreeMap<String, u64> = BTreeMap::new();
+    for (file, &entry) in files {
+        let text = std::fs::read_to_string(folder.join(file)).map_err(|e| ToolError::io(folder.join(file).display(), e))?;
+        let own = format!("L_{entry:x}");
+        for l in text.lines() {
+            if let Some(name) = l.strip_prefix("\t.globl ").map(str::trim).filter(|n| n.starts_with("L_") && *n != own) {
+                inner.insert(name.to_string(), entry);
+            }
+        }
+    }
+    let mut used: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    if inner.is_empty() {
+        return Ok(used);
+    }
+    let mut stack = vec![folder.join("asm")];
+    let mut read = 0u64;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path.strip_prefix(folder).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            if files.contains_key(&rel) {
+                continue;
+            }
+            read += e.metadata().map(|m| m.len()).unwrap_or(0);
+            if read > MAX_SCAN {
+                return Err(ToolError::invalid("The split's assembly is too big to check who uses each function's labels"));
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
+            for name in label_uses(&text) {
+                if let Some(&entry) = inner.get(name) {
+                    used.entry(entry).or_default().insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Every global label (`L_` and hex digits) a file names; `.L_` labels are the file's own.
+fn label_uses(text: &str) -> impl Iterator<Item = &str> {
+    let b = text.as_bytes();
+    text.match_indices("L_").filter_map(move |(i, _)| {
+        let before = i.checked_sub(1).map(|k| b[k]);
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+            return None;
+        }
+        let hex = b[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        let after = b.get(i + 2 + hex).copied();
+        (hex > 0 && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')).then(|| &text[i..i + 2 + hex])
+    })
+}
+
+/// The environment for a compiler run here: its own folder first on PATH (its DLLs are there).
+fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = given.clone();
+    if matches!(runs, Runs::Host)
+        && !env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
+        && let Some(dir) = Path::new(program).parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(j) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest))) {
+            env.insert("PATH".into(), j.to_string_lossy().into_owned());
+        }
+    }
+    env
+}
+
+/// One C function compiled to an ELF object the linker takes: its path, or why not.
+struct Compiled {
+    object: Option<String>,
+    commands: Vec<Vec<String>>,
+    lines: Vec<String>,
+    failed: Option<String>,
+}
+
+/// `symbol`: the function's name in the object, the one name it keeps global: the object's other
+/// definitions (constants, inline helpers, string literals) are its own, as another C function's
+/// object may define the same.
+fn compile(
+    folder: &Path,
+    m: &Manifest,
+    rec: &Record,
+    f: &Function,
+    symbol: &str,
+    deadline: Instant,
+    cancel: &craft_anything_platform::process::Cancel,
+) -> Result<Compiled, ToolError> {
+    let prog = setup::program(&rec.compiler.family)
+        .ok_or_else(|| ToolError::invalid(format!("{:?} isn't a compiler family the catalogue knows", rec.compiler.family)))?;
+    let runs = Runs::parse(&rec.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", rec.compiler.runs_in)))?;
+    let wsl = matches!(runs, Runs::Wsl(_));
+    let env = compiler_env(&rec.compiler.program, &runs, &rec.env);
+    let stem = format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry);
+    let compiled = format!("{stem}{}", prog.output);
+    let source = if wsl { wsl_path(Path::new(&f.source)) } else { f.source.clone() };
+    let mut out = Compiled { object: None, commands: Vec::new(), lines: Vec::new(), failed: None };
+    let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
+    let mut template = vec![rec.compiler.program.clone()];
+    template.extend(prog.compile.iter().cloned());
+    let mut steps: Vec<(Vec<String>, Runs, String)> = vec![(command_for(&template, &flags, &source, &compiled), runs.clone(), compiled.clone())];
+    let mut object = compiled.clone();
+    if let Some(asm) = prog.assemble.as_ref().filter(|a| !a.is_empty()) {
+        object = format!("{stem}.o");
+        steps.push((command_for(asm, &[], &compiled, &object), runs.clone(), object.clone()));
+    }
+    for (argv, r, made) in steps {
+        let _ = std::fs::remove_file(folder.join(&made));
+        let ran = run_env(&argv, &r, folder, &env, deadline, cancel)?;
+        out.commands.push(r.command(&argv[0], &argv[1..]));
+        out.lines.push(ran.line.clone());
+        let missing = !folder.join(&made).is_file();
+        if ran.failed.is_some() || missing {
+            out.failed = Some(format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&ran.output)));
+            return Ok(out);
+        }
+    }
+    // Microsoft's objects are COFF: GNU objcopy turns them into ELF for the linker.
+    let head = std::fs::read(folder.join(&object)).map(|b| b.get(..4).map(<[u8]>::to_vec).unwrap_or_default()).unwrap_or_default();
+    if head != b"\x7fELF" {
+        let formats = match head.get(..2) {
+            Some([0x4c, 0x01]) => ("pe-i386", "elf32-i386"),
+            _ => {
+                out.failed = Some(format!("{object} is neither ELF nor a 32-bit x86 COFF object, which the hybrid build can take"));
+                return Ok(out);
+            }
+        };
+        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
+        let Some((distro, objcopy)) = compilers::wsl_program("objcopy", left, cancel) else {
+            out.failed = Some(format!("{object} is a COFF object, and turning it into ELF needs GNU objcopy in WSL, which isn't here"));
+            return Ok(out);
+        };
+        let elf = format!("{stem}.elf.o");
+        let r = Runs::Wsl(distro);
+        let argv: Vec<String> = [objcopy.as_str(), "-I", formats.0, "-O", formats.1, "-w", "-R", ".debug*", "-R", ".drectve", "-R", ".chks64", &object, &elf]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let _ = std::fs::remove_file(folder.join(&elf));
+        let ran = run_env(&argv, &r, folder, &BTreeMap::new(), deadline, cancel)?;
+        out.commands.push(r.command(&argv[0], &argv[1..]));
+        out.lines.push(ran.line.clone());
+        if ran.failed.is_some() || !folder.join(&elf).is_file() {
+            out.failed = Some(format!("turning {object} into ELF failed: {}", excerpt(&ran.output)));
+            return Ok(out);
+        }
+        if let Err(why) = fix_pc_relative(&folder.join(&elf)) {
+            out.failed = Some(format!("{elf} can't be corrected: {why}"));
+            return Ok(out);
+        }
+        object = elf;
+    }
+    if let Err(why) = undefine_common(&folder.join(&object)) {
+        out.failed = Some(format!("{object} can't be read as an ELF object: {why}"));
+        return Ok(out);
+    }
+    let kept = format!("{stem}.kept.o");
+    let argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}"), object.clone(), kept.clone()];
+    let _ = std::fs::remove_file(folder.join(&kept));
+    let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
+    out.commands.push(argv.clone());
+    out.lines.push(ran.line.clone());
+    if ran.failed.is_some() || !folder.join(&kept).is_file() {
+        out.failed = Some(format!("keeping only {symbol} global in {object} failed: {}", excerpt(&ran.output)));
+        return Ok(out);
+    }
+    out.object = Some(kept);
+    Ok(out)
+}
+
+/// A COFF REL32 reaches `S + A - (P + 4)`, an ELF R_386_PC32 `S + A - P`, and GNU objcopy keeps
+/// the stored addend as it was: each PC-relative field of a converted 32-bit object needs 4 less,
+/// or every call lands 4 bytes past its target. Returns how many were corrected.
+fn fix_pc_relative(path: &Path) -> Result<usize, String> {
+    let mut d = std::fs::read(path).map_err(|e| e.to_string())?;
+    let u16_at = |d: &[u8], at: usize| d.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |d: &[u8], at: usize| d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if d.get(..6) != Some(b"ELF".as_slice()) || u16_at(&d, 0x12) != Some(3) {
+        return Err("it isn't a little-endian 32-bit x86 ELF object".into());
+    }
+    let (shoff, shent, shnum) =
+        (u32_at(&d, 0x20).ok_or("no section table")?, u16_at(&d, 0x2E).ok_or("no section table")?, u16_at(&d, 0x30).ok_or("no section table")?);
+    if shent < 40 {
+        return Err("its section headers are too small".into());
+    }
+    let header = |d: &[u8], i: usize| -> Option<(usize, usize, usize, usize)> {
+        let h = shoff.checked_add(i.checked_mul(shent)?)?;
+        Some((u32_at(d, h + 4)?, u32_at(d, h + 16)?, u32_at(d, h + 20)?, u32_at(d, h + 28)?))
+    };
+    let mut fixed = 0;
+    for i in 0..shnum {
+        let Some((kind, off, size, info)) = header(&d, i) else { return Err("its section table is cut short".into()) };
+        // SHT_REL: entries of (offset, info) against section `info`.
+        if kind != 9 {
+            continue;
+        }
+        let (_, toff, tsize, _) = header(&d, info).ok_or("a relocation section names no section")?;
+        for k in 0..size / 8 {
+            let e = off + k * 8;
+            let (Some(r_offset), Some(r_info)) = (u32_at(&d, e), u32_at(&d, e + 4)) else { return Err("a relocation section is cut short".into()) };
+            // R_386_PC32
+            if r_info & 0xff != 2 {
+                continue;
+            }
+            if r_offset + 4 > tsize {
+                return Err(format!("a relocation at {r_offset:#x} is outside its section"));
+            }
+            let at = toff + r_offset;
+            let v = u32_at(&d, at).ok_or("a relocated field is outside the file")? as u32;
+            d[at..at + 4].copy_from_slice(&v.wrapping_sub(4).to_le_bytes());
+            fixed += 1;
+        }
+    }
+    std::fs::write(path, &d).map_err(|e| e.to_string())?;
+    Ok(fixed)
+}
+
+/// Turns each common symbol of an ELF object (storage the compiler leaves for the linker to
+/// place, such as an inline function's static) into a reference: the program's own copy is the
+/// one the rest of its code uses, and the build names it or says it's missing. Returns how many.
+fn undefine_common(path: &Path) -> Result<usize, String> {
+    let mut d = std::fs::read(path).map_err(|e| e.to_string())?;
+    let n = undefine_common_in(&mut d)?;
+    if n > 0 {
+        std::fs::write(path, &d).map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+fn undefine_common_in(d: &mut [u8]) -> Result<usize, String> {
+    const SHT_SYMTAB: u64 = 2;
+    const SHN_COMMON: u64 = 0xFFF2;
+    // Where each common symbol's (st_shndx, st_value, st_size) are; zero is zero in either order.
+    let mut common: Vec<(u64, u64, u64, usize)> = Vec::new();
+    {
+        let e = ElfView::of(d).ok_or("it isn't ELF")?;
+        let w = e.word();
+        for (_, kind, off, size, _, ent) in e.sections().ok_or("its section table is cut short")? {
+            if kind != SHT_SYMTAB {
+                continue;
+            }
+            if ent < if e.wide { 24 } else { 16 } {
+                return Err("its symbols are too small".into());
+            }
+            for k in 0..size / ent {
+                let at = off.checked_add(k * ent).ok_or("a symbol is out of range")?;
+                let (shndx, value, sz) = if e.wide { (at + 6, at + 8, at + 16) } else { (at + 14, at + 4, at + 8) };
+                if e.get(at + ent - 1, 1).is_none() {
+                    return Err("its symbol table is cut short".into());
+                }
+                if e.get(shndx, 2) == Some(SHN_COMMON) {
+                    common.push((shndx, value, sz, w));
+                }
+            }
+        }
+    }
+    for &(shndx, value, sz, w) in &common {
+        for (at, n) in [(shndx, 2), (value, w), (sz, w)] {
+            let at = usize::try_from(at).map_err(|x| x.to_string())?;
+            if let Some(b) = d.get_mut(at..at + n) {
+                b.fill(0);
+            }
+        }
+    }
+    Ok(common.len())
+}
+
+/// An ELF file's header facts and section table, read without trusting any of it.
+struct ElfView<'a> {
+    d: &'a [u8],
+    wide: bool,
+    big: bool,
+}
+
+/// One section header: (name offset, type, file offset, size, info, entry size).
+type SectionHeader = (u64, u64, u64, u64, u64, u64);
+
+impl<'a> ElfView<'a> {
+    fn of(d: &'a [u8]) -> Option<ElfView<'a>> {
+        if d.get(..4) != Some(b"\x7fELF".as_slice()) {
+            return None;
+        }
+        let wide = match d.get(4)? {
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
+        let big = match d.get(5)? {
+            1 => false,
+            2 => true,
+            _ => return None,
+        };
+        Some(ElfView { d, wide, big })
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<u64> {
+        let at = usize::try_from(at).ok()?;
+        let b = self.d.get(at..at.checked_add(n)?)?;
+        Some(if self.big { b.iter().fold(0u64, |a, &x| a << 8 | u64::from(x)) } else { b.iter().rev().fold(0u64, |a, &x| a << 8 | u64::from(x)) })
+    }
+
+    fn word(&self) -> usize {
+        if self.wide { 8 } else { 4 }
+    }
+
+    fn sections(&self) -> Option<Vec<SectionHeader>> {
+        let (shoff, shent, shnum) =
+            if self.wide { (self.get(0x28, 8)?, self.get(0x3A, 2)?, self.get(0x3C, 2)?) } else { (self.get(0x20, 4)?, self.get(0x2E, 2)?, self.get(0x30, 2)?) };
+        if shent < if self.wide { 64 } else { 40 } {
+            return None;
+        }
+        let w = self.word();
+        let mut v = Vec::with_capacity(shnum as usize);
+        for i in 0..shnum {
+            let h = shoff.checked_add(i * shent)?;
+            let at = |k: u64| h + k;
+            // sh_name, sh_type, then sh_offset, sh_size, sh_info, sh_entsize after the word-sized
+            // sh_flags and sh_addr.
+            let off = at(8 + 2 * w as u64);
+            v.push((
+                self.get(at(0), 4)?,
+                self.get(at(4), 4)?,
+                self.get(off, w)?,
+                self.get(off + w as u64, w)?,
+                self.get(off + 2 * w as u64 + 4, 4)?,
+                self.get(off + 2 * w as u64 + 8 + w as u64, w)?,
+            ));
+        }
+        Some(v)
+    }
+
+    fn name(&self, sections: &[SectionHeader], at: u64) -> Option<String> {
+        let strtab = sections.get(usize::try_from(self.get(if self.wide { 0x3E } else { 0x32 }, 2)?).ok()?)?;
+        let start = usize::try_from(strtab.2.checked_add(at)?).ok()?;
+        let rest = self.d.get(start..)?;
+        let end = rest.iter().position(|&b| b == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    }
+}
+
+/// Whether an ELF program is position-independent (loads at an address chosen when it runs).
+fn loads_anywhere(original: &[u8]) -> bool {
+    ElfView::of(original).and_then(|e| e.get(0x10, 2)) == Some(3)
+}
+
+/// Whether a section name is one of the patterns in a list such as [`KEPT`].
+fn named_in(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|p| match p.strip_suffix('*') {
+        Some(stem) => name.starts_with(stem) && name.len() > stem.len(),
+        None => p == name,
+    })
+}
+
+/// How many pointer-sized absolute relocations an ELF object's kept sections (code and constants)
+/// have: each is an address its bytes hold whole, which moves when the program loads elsewhere.
+fn absolute_pointers(object: &[u8]) -> Result<usize, String> {
+    let e = ElfView::of(object).ok_or("it isn't ELF")?;
+    let machine = e.get(0x12, 2).ok_or("its header is cut short")?;
+    // x86-64: R_X86_64_64, _32, _32S; x86: R_386_32; ARM: R_ARM_ABS32; AArch64: ABS64, ABS32;
+    // RISC-V: R_RISCV_32, _64.
+    let absolute: &[u64] = match machine {
+        62 => &[1, 10, 11],
+        3 => &[1],
+        40 => &[2],
+        183 => &[257, 258],
+        243 => &[1, 2],
+        _ => return Err(format!("its machine ({machine}) isn't one this check knows")),
+    };
+    let sections = e.sections().ok_or("its section table is cut short")?;
+    let mut n = 0;
+    for &(_, kind, off, size, info, ent) in &sections {
+        // SHT_RELA 4, SHT_REL 9
+        if kind != 4 && kind != 9 {
+            continue;
+        }
+        let target = sections.get(usize::try_from(info).map_err(|x| x.to_string())?).ok_or("a relocation section names no section")?;
+        let name = e.name(&sections, target.0).ok_or("a section's name is unreadable")?;
+        if !named_in(KEPT, &name) || ent == 0 {
+            continue;
+        }
+        for k in 0..size / ent {
+            let r_info = e.get(off + k * ent + e.word() as u64, e.word()).ok_or("a relocation section is cut short")?;
+            let kind = if e.wide { r_info & 0xffff_ffff } else { r_info & 0xff };
+            if absolute.contains(&kind) {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The moved build's assembler runs less the files of the functions built from C.
+fn hybrid_units(folder: &Path, m: &Manifest, dropped: &BTreeSet<&str>) -> Result<Vec<String>, ToolError> {
+    let mut units = Vec::new();
+    for u in &m.moved_units {
+        let src = folder.join(format!("{u}.s"));
+        let text = std::fs::read_to_string(&src).map_err(|e| ToolError::io(src.display(), e))?;
+        let kept: Vec<&str> =
+            text.lines().filter(|l| !l.trim().strip_prefix(".include \"").and_then(|r| r.strip_suffix('"')).is_some_and(|f| dropped.contains(f))).collect();
+        let name = format!("{}/{}", Layout::Hybrid.dir(), u.rsplit('/').next().unwrap_or(u));
+        write(&folder.join(format!("{name}.s")), (kept.join("\n") + "\n").as_bytes())?;
+        units.push(name);
+    }
+    Ok(units)
+}
+
+fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadline: Instant) -> Result<Value, ToolError> {
+    let cancel = cancel_of(ctx);
+    let dir = folder.join(Layout::Hybrid.dir());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    let from_c: Vec<&Function> = rec.functions.iter().filter(|f| f.from == "c").collect();
+    let by_entry: BTreeMap<u64, &super::ManifestFunction> = m.functions.iter().map(|f| (f.entry, f)).collect();
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    for f in &from_c {
+        let mf = by_entry.get(&f.entry).ok_or_else(|| ToolError::invalid(format!("{:#x} (in hybrid.json) isn't a function of this split", f.entry)))?;
+        files.insert(mf.file.clone(), f.entry);
+    }
+    let used = used_labels(folder, &files)?;
+    if !used.is_empty() {
+        let cant: Vec<Value> =
+            used.iter().map(|(e, labels)| json!({"entry": format!("{e:#x}"), "labels_used_elsewhere": labels.iter().take(10).collect::<Vec<_>>()})).collect();
+        return Ok(json!({
+            "summary": format!("{} of the functions can't be built from C: other code uses labels inside them (a jump table, a branch into the middle), which their C has none of", cant.len()),
+            "built": false,
+            "cant_be_c": cant,
+        }));
+    }
+    // Compile.
+    ctx.report(None, format!("Compiling {} functions", from_c.len()));
+    let mut objects = Vec::new();
+    let mut first: Vec<Vec<String>> = Vec::new();
+    let mut compile_lines = Vec::new();
+    let msvc_x86 = rec.compiler.family == "msvc" && m.processor.eq_ignore_ascii_case("x86");
+    // A cdecl function's name in a 32-bit Microsoft object starts with _.
+    let symbol_of = |f: &Function| if msvc_x86 { format!("_{}", f.symbol) } else { f.symbol.clone() };
+    for f in &from_c {
+        ctx.cancel.check()?;
+        let c = compile(folder, m, rec, f, &symbol_of(f), deadline, &cancel)?;
+        first.extend(c.commands);
+        compile_lines.extend(c.lines);
+        match (c.object, c.failed) {
+            (Some(o), None) => objects.push(o),
+            (_, why) => {
+                return Ok(json!({
+                    "summary": format!("Compiling {} ({}) failed", f.symbol, f.source),
+                    "built": false,
+                    "function": format!("{:#x}", f.entry),
+                    "why": why.unwrap_or_default(),
+                    "commands": compile_lines,
+                }));
+            }
+        }
+    }
+    // A program that loads anywhere has load-time fixes only for its own pointers: a C object's
+    // constant pointer (a table of functions or names) would keep its link-time value.
+    let original = std::fs::read(folder.join(super::ORIGINAL)).map_err(|e| ToolError::io(folder.join(super::ORIGINAL).display(), e))?;
+    if loads_anywhere(&original) {
+        let mut cant = Vec::new();
+        for (f, o) in from_c.iter().zip(&objects) {
+            let data = std::fs::read(folder.join(o)).map_err(|e| ToolError::io(folder.join(o).display(), e))?;
+            match absolute_pointers(&data) {
+                Ok(0) => {}
+                Ok(n) => cant.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "absolute_pointers": n})),
+                Err(why) => cant.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "unreadable": why})),
+            }
+        }
+        if !cant.is_empty() {
+            return Ok(json!({
+                "summary": format!("{} of the functions can't be built from C: the program loads at any address, and their C keeps constant pointers (a table of functions or names) that only the program's own load-time fixes would correct", cant.len()),
+                "built": false,
+                "cant_be_c": cant,
+                "commands": compile_lines,
+            }));
+        }
+    }
+    // Assemble the rest, link once.
+    let dropped: BTreeSet<&str> = files.keys().map(String::as_str).collect();
+    m.hybrid_units = hybrid_units(folder, m, &dropped)?;
+    m.hybrid_objects = objects.clone();
+    write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&*m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    let mut placed = Vec::new();
+    for (f, object) in from_c.iter().zip(&objects) {
+        let file = files.iter().find(|(_, e)| **e == f.entry).map(|(n, _)| n.clone()).unwrap_or_default();
+        let text = std::fs::read_to_string(folder.join(&file)).map_err(|e| ToolError::io(folder.join(&file).display(), e))?;
+        let name = object.rsplit('/').next().unwrap_or(object).to_string();
+        placed.push(Placed { entry: f.entry, sections: sections_of(&text), object: format!("*{name}"), symbol: symbol_of(f) });
+    }
+    let mut provide = Vec::new();
+    let mut unnamed = Vec::new();
+    let mut unnamed_count = 0usize;
+    for (name, &a) in &rec.symbols {
+        // The linker makes these itself and refuses another definition.
+        if LINKER_MADE.contains(&name.as_str()) {
+            continue;
+        }
+        match symbol_value(m, a) {
+            Ok(v) => {
+                if msvc_x86 && !name.starts_with(['_', '@', '?']) {
+                    provide.push((format!("_{name}"), v.clone()));
+                }
+                provide.push((name.clone(), v));
+            }
+            Err(why) => {
+                unnamed_count += 1;
+                if unnamed.len() < 20 {
+                    unnamed.push(json!({"name": name, "why": why}));
+                }
+            }
+        }
+    }
+    let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
+    let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
+    write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
+    ctx.report(None, "Assembling and linking the hybrid build");
+    let built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+    let (sname, stext) = script_with(m, Layout::Hybrid, first);
+    write(&folder.join(sname), stext.as_bytes())?;
+    let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags});
+    if let Some((line, why)) = &built.failed {
+        return Ok(json!({
+            "summary": "The hybrid build failed".to_string(),
+            "built": false,
+            "failed": line,
+            "why": why,
+            "undefined": undefined_names(why),
+            "names_without_a_place": unnamed,
+            "names_without_a_place_count": unnamed_count,
+            "compiler": compiler,
+        }));
+    }
+    if !built.errors.is_empty() {
+        return Ok(
+            json!({"summary": "The hybrid build's assembly failed", "built": false, "assembler_errors": built.errors.iter().take(20).map(|(f, l)| format!("{f}:{l}")).collect::<Vec<_>>()}),
+        );
+    }
+    // The program under its own name, ready to run.
+    let name = Path::new(&m.program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "program".into());
+    let _ = std::fs::copy(dir.join("out.bin"), dir.join(&name));
+    ctx.report(None, "Scoring the C functions against their assembly");
+    let scores = score(ctx, folder, m, &from_c)?;
+    let total_c = from_c.len();
+    Ok(json!({
+        "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly", Layout::Hybrid.dir()),
+        "built": true,
+        "program": format!("{}/{name}", Layout::Hybrid.dir()),
+        "from_c": total_c,
+        "from_assembly": rec.functions.len() - total_c,
+        "functions": scores,
+        "names_without_a_place": unnamed,
+        "names_without_a_place_count": unnamed_count,
+        "compiler": compiler,
+        "commands": compile_lines.len() + built.commands.len(),
+    }))
+}
+
+/// The names a link error says nothing defines.
+fn undefined_names(output: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in output.lines() {
+        if let Some(n) = l.split("undefined symbol: ").nth(1) {
+            let n = n.trim().to_string();
+            if !v.contains(&n) && v.len() < 50 {
+                v.push(n);
+            }
+        }
+    }
+    v
+}
+
+/// Each C function against its assembly in the moved build: the instructions that match.
+fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -> Result<Vec<Value>, ToolError> {
+    let at = |layout: Layout| -> Result<BTreeMap<String, u64>, ToolError> {
+        let path = folder.join(layout.dir()).join("out.elf");
+        let data = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
+        let bin = craft_anything_formats::parse_binary(&data).map_err(|e| ToolError::invalid(format!("{} can't be read: {e}", path.display())))?;
+        Ok(bin.symbols.into_iter().filter(|s| s.name.starts_with("L_")).map(|s| (s.name, s.addr)).collect())
+    };
+    let (moved, hybrid) = (at(Layout::Moved)?, at(Layout::Hybrid)?);
+    let pairs: Vec<(&Function, u64, u64)> = from_c
+        .iter()
+        .filter_map(|f| {
+            let label = format!("L_{:x}", f.entry);
+            Some((*f, *moved.get(&label)?, *hybrid.get(&label)?))
+        })
+        .collect();
+    let arm = is_arm(m);
+    let even = |a: u64| if arm { a & !1 } else { a };
+    let seeds_m: Vec<u64> = pairs.iter().map(|p| p.1).collect();
+    let seeds_h: Vec<u64> = pairs.iter().map(|p| p.2).collect();
+    let path = |l: Layout| folder.join(l.dir()).join("out.elf").display().to_string();
+    let (_, mi, mp, _) = analyse_side_with(ctx, &path(Layout::Moved), MAX_PROGRAM, "moved", &seeds_m, None, false)?;
+    let (_, hi, hp, _) = analyse_side_with(ctx, &path(Layout::Hybrid), MAX_PROGRAM, "hybrid", &seeds_h, None, false)?;
+    let wanted: Vec<Wanted> = pairs.iter().map(|p| Wanted { original: format!("{:#x}", even(p.1)), rebuild: format!("{:#x}", even(p.2)) }).collect();
+    let s =
+        insn_match::score_programs((&mi, &mp), (&hi, &hp), &wanted, &CtxControl::of(ctx)).map_err(|e| ToolError::invalid(format!("scoring failed: {e}")))?;
+    let mut out = Vec::new();
+    for f in from_c {
+        let p = pairs.iter().find(|p| p.0.entry == f.entry);
+        let fs = p.and_then(|p| s.functions.iter().find(|x| x.original.entry == even(p.1)));
+        out.push(json!({
+            "entry": format!("{:#x}", f.entry),
+            "name": f.name,
+            "symbol": f.symbol,
+            "source": f.source,
+            "moved_to": p.map(|p| format!("{:#x}", p.2)),
+            "percent": fs.map(|x| x.percent),
+            "matched": fs.map(|x| x.matched),
+            "out_of": fs.map(|x| x.out_of),
+            "instructions_assembly": fs.map(|x| x.original.insns),
+            "instructions_c": fs.and_then(|x| x.rebuild.as_ref().map(|r| r.insns)),
+            "first_difference": fs.and_then(|x| x.first_difference.clone()),
+        }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOVED: &str = "SECTIONS\n{\n  .o0 0x1000 : AT(0x0) {\n    *(.f_0)\n  }\n  .moved 0x9000 : AT(0x8000) {\n    __moved_start = .;\n    *(.p_0)\n    . += 0x10;\n    *(.p_40)\n    *(.p_48)\n    . += 0x10;\n    __moved_end = .;\n  }\n  __moved_vma = ADDR(.moved);\n  /DISCARD/ : { *(.comment) }\n}\n";
+
+    /// The C object takes the place of its function's first section, the function's other
+    /// sections go, its label becomes the C function, and nothing else moves.
+    #[test]
+    fn a_c_function_takes_its_assemblys_place_in_the_moved_code() {
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into(), ".p_48".into()], object: "*c_1040.o".into(), symbol: "inflate_fast".into() };
+        let s = match hybrid_script(MOVED, &[p], &[("crc32".into(), "L_1000".into())]) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} missing from\n{s}"));
+        assert!(at("*(.p_0)") < at("*c_1040.o(.text") && at("*c_1040.o(.text") < at("__moved_end"));
+        assert!(!s.contains("*(.p_40)") && !s.contains("*(.p_48)"));
+        assert!(s.contains("L_1040 = inflate_fast;") && s.contains("PROVIDE(crc32 = L_1000);"));
+        // A decorated name is quoted, or the script doesn't parse.
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into() };
+        let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())]).unwrap_or_default();
+        assert!(s.contains("PROVIDE(\"@__security_check_cookie@4\" = L_1000);"));
+        assert!(s.contains("*c_*.o(.data"));
+        // A function the moved code doesn't hold is refused.
+        let lost = Placed { entry: 0x2000, sections: vec![".p_1000".into()], object: "*c_2000.o".into(), symbol: "f".into() };
+        assert!(hybrid_script(MOVED, &[lost], &[]).is_err());
+    }
+
+    /// A minimal 32-bit x86 ELF object: a .text holding `call 0` and a .rel.text with one
+    /// R_386_PC32 and one R_386_32 against it.
+    fn object_with_a_call() -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[..6].copy_from_slice(b"ELF");
+        d[0x12] = 3;
+        d[0x20..0x24].copy_from_slice(&0x100u32.to_le_bytes());
+        d[0x2E] = 40;
+        d[0x30] = 3;
+        // .text at 0x40: e8 00 00 00 00, then a 4-byte absolute field.
+        d[0x40] = 0xE8;
+        // .rel.text at 0x60: (1, PC32), (5, 32).
+        d[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        d[0x64] = 2;
+        d[0x68..0x6C].copy_from_slice(&5u32.to_le_bytes());
+        d[0x6C] = 1;
+        let mut sh = |i: usize, kind: u32, off: u32, size: u32, info: u32| {
+            let h = 0x100 + i * 40;
+            d[h + 4..h + 8].copy_from_slice(&kind.to_le_bytes());
+            d[h + 16..h + 20].copy_from_slice(&off.to_le_bytes());
+            d[h + 20..h + 24].copy_from_slice(&size.to_le_bytes());
+            d[h + 28..h + 32].copy_from_slice(&info.to_le_bytes());
+        };
+        sh(1, 1, 0x40, 9, 0);
+        sh(2, 9, 0x60, 16, 1);
+        d
+    }
+
+    #[test]
+    fn a_converted_call_reaches_its_target_not_four_past_it() {
+        let dir = std::env::temp_dir().join(format!("craft-hybrid-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("c.o");
+        let _ = std::fs::write(&path, object_with_a_call());
+        assert_eq!(fix_pc_relative(&path), Ok(1));
+        let d = std::fs::read(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The call's addend is -4; the absolute field is untouched.
+        assert_eq!(d.get(0x41..0x45), Some((-4i32).to_le_bytes().as_slice()));
+        assert_eq!(d.get(0x45..0x49), Some([0u8; 4].as_slice()));
+    }
+
+    /// An ELF object holding a symbol table of one null symbol and one common symbol.
+    fn object_with_a_common(wide: bool, big: bool) -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[..4].copy_from_slice(b"\x7fELF");
+        d[4] = if wide { 2 } else { 1 };
+        d[5] = if big { 2 } else { 1 };
+        let put = |d: &mut Vec<u8>, at: usize, n: usize, v: u64| {
+            for k in 0..n {
+                d[at + k] = (v >> if big { 8 * (n - 1 - k) } else { 8 * k }) as u8;
+            }
+        };
+        let (shent, ent) = if wide { (64, 24) } else { (40, 16) };
+        if wide {
+            put(&mut d, 0x28, 8, 0x100);
+            put(&mut d, 0x3A, 2, shent);
+            put(&mut d, 0x3C, 2, 2);
+        } else {
+            put(&mut d, 0x20, 4, 0x100);
+            put(&mut d, 0x2E, 2, shent);
+            put(&mut d, 0x30, 2, 2);
+        }
+        let h = 0x100 + shent as usize;
+        put(&mut d, h + 4, 4, 2);
+        if wide {
+            put(&mut d, h + 24, 8, 0x40);
+            put(&mut d, h + 32, 8, 2 * ent);
+            put(&mut d, h + 56, 8, ent);
+        } else {
+            put(&mut d, h + 16, 4, 0x40);
+            put(&mut d, h + 20, 4, 2 * ent);
+            put(&mut d, h + 36, 4, ent);
+        }
+        let e = 0x40 + ent as usize;
+        if wide {
+            put(&mut d, e + 6, 2, 0xFFF2);
+            put(&mut d, e + 8, 8, 8);
+            put(&mut d, e + 16, 8, 8);
+        } else {
+            put(&mut d, e + 14, 2, 0xFFF2);
+            put(&mut d, e + 4, 4, 8);
+            put(&mut d, e + 8, 4, 8);
+        }
+        d
+    }
+
+    #[test]
+    fn a_common_symbol_becomes_a_reference_to_the_programs_own() {
+        for (wide, big) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut d = object_with_a_common(wide, big);
+            assert_eq!(undefine_common_in(&mut d), Ok(1), "wide {wide} big {big}");
+            // The symbol is undefined now, with no value: the linker takes the program's.
+            assert!(d.iter().all(|&b| b != 0xF2), "wide {wide} big {big}");
+            assert_eq!(undefine_common_in(&mut d), Ok(0));
+        }
+        assert!(undefine_common_in(&mut [0u8; 3]).is_err());
+    }
+
+    /// A little-endian ELF64 x86-64 object: sections .data.rel.ro and .eh_frame, each with a
+    /// .rela section holding one R_X86_64_64, and the names' string table.
+    fn object_with_pointers() -> Vec<u8> {
+        let mut d = vec![0u8; 0x400];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let mut put = |at: usize, n: usize, v: u64| d[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+        put(0x10, 2, 1);
+        put(0x12, 2, 62);
+        put(0x28, 8, 0x200);
+        put(0x3A, 2, 64);
+        put(0x3C, 2, 6);
+        put(0x3E, 2, 5);
+        // section: (name, type, offset, size, info, entsize)
+        let names = b"\0.data.rel.ro\0.rela.data.rel.ro\0.eh_frame\0.rela.eh_frame\0.shstrtab\0";
+        let sections: [(u64, u64, u64, u64, u64, u64); 5] =
+            [(1, 1, 0x40, 8, 0, 0), (14, 4, 0x80, 24, 1, 24), (33, 1, 0x48, 8, 0, 0), (43, 4, 0x98, 24, 3, 24), (58, 3, 0x100, names.len() as u64, 0, 0)];
+        for (i, (name, kind, off, size, info, ent)) in sections.into_iter().enumerate() {
+            let h = 0x200 + (i + 1) * 64;
+            put(h, 4, name);
+            put(h + 4, 4, kind);
+            put(h + 24, 8, off);
+            put(h + 32, 8, size);
+            put(h + 44, 4, info);
+            put(h + 56, 8, ent);
+        }
+        // Each rela: offset 0, info = R_X86_64_64.
+        put(0x80 + 8, 8, 1);
+        put(0x98 + 8, 8, 1);
+        d[0x100..0x100 + names.len()].copy_from_slice(names);
+        d
+    }
+
+    #[test]
+    fn a_constant_pointer_in_kept_data_is_counted_and_unwind_data_is_not() {
+        let d = object_with_pointers();
+        assert_eq!(absolute_pointers(&d), Ok(1));
+        // A PC-relative relocation there is no pointer: R_X86_64_PC32.
+        let mut pc = d.clone();
+        pc[0x88] = 2;
+        assert_eq!(absolute_pointers(&pc), Ok(0));
+        assert!(absolute_pointers(&d[..0x100]).is_err());
+        let mut exe = d;
+        exe[0x10] = 3;
+        assert!(loads_anywhere(&exe));
+        exe[0x10] = 2;
+        assert!(!loads_anywhere(&exe));
+    }
+
+    #[test]
+    fn only_global_labels_count_as_uses() {
+        let text = "\tjmp .L_401066\n\tcall L_401000\n\t.long L_40a0+4, SL_5, L_77x\n";
+        assert_eq!(label_uses(text).collect::<Vec<_>>(), vec!["L_401000", "L_40a0"]);
+    }
+}

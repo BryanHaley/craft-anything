@@ -52,8 +52,10 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
+mod hybrid;
+
 pub fn specs() -> Vec<ToolSpec> {
-    vec![
+    let mut v = vec![
         ToolSpec {
             id: SPLIT_TOOL,
             title: "Split into assembly",
@@ -76,7 +78,9 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema_of::<BuildParams>,
             run: native_reasm_build,
         },
-    ]
+    ];
+    v.extend(hybrid::specs());
+    v
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -181,6 +185,12 @@ pub struct Manifest {
     /// How the C skeletons build, when there are some.
     #[serde(default)]
     pub skeleton: Option<SkeletonBuild>,
+    /// The hybrid build's assembler runs (in build-hybrid/: the moved build's, less the functions
+    /// built from C) and the C objects it links (native_reasm_hybrid).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hybrid_units: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hybrid_objects: Vec<String>,
     pub functions: Vec<ManifestFunction>,
     /// Instructions written as bytes, by address.
     pub as_bytes: Vec<u64>,
@@ -365,6 +375,11 @@ struct Ran {
 }
 
 fn run(argv: &[String], runs: &Runs, cwd: &Path, deadline: Instant, cancel: &Cancel) -> Result<Ran, ToolError> {
+    run_env(argv, runs, cwd, &BTreeMap::new(), deadline, cancel)
+}
+
+/// [`run`] with environment variables set for the program.
+fn run_env(argv: &[String], runs: &Runs, cwd: &Path, env: &BTreeMap<String, String>, deadline: Instant, cancel: &Cancel) -> Result<Ran, ToolError> {
     let full = runs.command(&argv[0], &argv[1..]);
     let line = printable_command(std::ffi::OsStr::new(&full[0]), &full[1..]);
     let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(STEP_SECONDS));
@@ -372,8 +387,12 @@ fn run(argv: &[String], runs: &Runs, cwd: &Path, deadline: Instant, cancel: &Can
         return Ok(Ran { line, output: String::new(), failed: Some("there was no time left".into()) });
     }
     let c = cancel.clone();
-    let res =
-        Process::new(&full[0]).args(&full[1..]).cwd(cwd.to_path_buf()).timeout(left).stdout_cap(256 << 10).stderr_cap(1 << 20).cancel_when(move || c()).run();
+    let mut proc =
+        Process::new(&full[0]).args(&full[1..]).cwd(cwd.to_path_buf()).timeout(left).stdout_cap(256 << 10).stderr_cap(1 << 20).cancel_when(move || c());
+    for (k, v) in env {
+        proc = proc.env(k, v);
+    }
+    let res = proc.run();
     Ok(match res {
         Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
         Err(e) if e.code == ErrorCode::TimedOut => Ran { line, output: String::new(), failed: Some(format!("it ran out of time ({} s)", left.as_secs())) },
@@ -406,8 +425,8 @@ fn assemble_argv(asm: &Assembler, unit: &str, layout: Layout) -> Vec<String> {
     // The moved build's files say what differs with `.ifdef MOVED`.
     let moved: Vec<String> = match (layout, asm.kind.as_str()) {
         (Layout::Original | Layout::Skeleton, _) => Vec::new(),
-        (Layout::Moved, "clang") => vec!["-Wa,--defsym,MOVED=1".into()],
-        (Layout::Moved, _) => vec!["--defsym".into(), "MOVED=1".into()],
+        (Layout::Moved | Layout::Hybrid, "clang") => vec!["-Wa,--defsym,MOVED=1".into()],
+        (Layout::Moved | Layout::Hybrid, _) => vec!["--defsym".into(), "MOVED=1".into()],
     };
     std::iter::once(asm.program.clone())
         .chain(asm.args.iter().cloned())
@@ -428,12 +447,15 @@ fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
         v.push("--noinhibit-exec".into());
     }
     v.extend(layout.units(m).iter().map(|u| format!("{u}.o")));
+    if layout == Layout::Hybrid {
+        v.extend(m.hybrid_objects.iter().cloned());
+    }
     v
 }
 
 fn objcopy_argv(m: &Manifest, layout: Layout) -> Vec<String> {
     let mut v = vec![m.objcopy.clone(), "-O".into(), "binary".into()];
-    for s in m.sections.iter().map(String::as_str).chain((layout == Layout::Moved).then_some(".moved")) {
+    for s in m.sections.iter().map(String::as_str).chain(matches!(layout, Layout::Moved | Layout::Hybrid).then_some(".moved")) {
         v.push("-j".into());
         v.push(s.to_string());
     }
@@ -441,12 +463,14 @@ fn objcopy_argv(m: &Manifest, layout: Layout) -> Vec<String> {
     v
 }
 
-/// Which build: every piece where it was, or the code moved.
+/// Which build: every piece where it was, the code moved, the C skeletons, or the code moved with
+/// some functions built from C.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Original,
     Moved,
     Skeleton,
+    Hybrid,
 }
 
 impl Layout {
@@ -455,6 +479,7 @@ impl Layout {
             Layout::Original => "build",
             Layout::Moved => "build-moved",
             Layout::Skeleton => "build-skeleton",
+            Layout::Hybrid => "build-hybrid",
         }
     }
 
@@ -462,6 +487,7 @@ impl Layout {
         match self {
             Layout::Original | Layout::Skeleton => "link.ld",
             Layout::Moved => "link-moved.ld",
+            Layout::Hybrid => "link-hybrid.ld",
         }
     }
 
@@ -470,6 +496,7 @@ impl Layout {
             Layout::Original => &m.units,
             Layout::Moved => &m.moved_units,
             Layout::Skeleton => m.skeleton.as_ref().map_or(&[], |k| &k.units),
+            Layout::Hybrid => &m.hybrid_units,
         }
     }
 }
@@ -638,6 +665,8 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
         units,
         moved_units: Vec::new(),
         skeleton: None,
+        hybrid_units: Vec::new(),
+        hybrid_objects: Vec::new(),
         functions: split
             .functions
             .iter()
@@ -658,8 +687,13 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
 
 /// A script that runs the recorded commands, for building without Craft Anything.
 fn script(m: &Manifest, layout: Layout) -> (String, String) {
+    script_with(m, layout, Vec::new())
+}
+
+/// [`script`], with `first` run before the build's own steps.
+fn script_with(m: &Manifest, layout: Layout, first: Vec<Vec<String>>) -> (String, String) {
     let runs = Runs::parse(&m.assembler.runs_in).unwrap_or(Runs::Host);
-    let mut lines: Vec<Vec<String>> = Vec::new();
+    let mut lines: Vec<Vec<String>> = first;
     if let (Layout::Skeleton, Some(k)) = (layout, &m.skeleton) {
         let cruns = Runs::parse(&k.compiler.runs_in).unwrap_or(Runs::Host);
         for (src, u) in k.sources.iter().zip(&k.units) {
@@ -701,6 +735,12 @@ fn write_split(folder: &Path, split: &Split) -> Result<(), ToolError> {
     write(&folder.join("link.ld"), split.link_script.as_bytes())
 }
 
+/// Where a code symbol's first byte is: an ARM symbol for Thumb code has bit 0 set, which only
+/// says the code is Thumb.
+fn code_address(mode: Mode, value: u64) -> u64 {
+    if matches!(mode.name(), "arm" | "thumb") { value & !1 } else { value }
+}
+
 /// The moved build against the original: where each function went, whether every byte that
 /// differs in moved code is an address field written as a symbol, whether the code's old place
 /// is filled, and what else differs (only the fields the moved build rewrites should).
@@ -717,6 +757,7 @@ fn moved_check(folder: &Path, split: &Split, original: &[u8], port: &reasm::Port
     let mut old: Vec<(u64, u64)> = Vec::new();
     for p in split.pieces.iter().filter(|p| !matches!(p.kind, reasm::PieceKind::Copied)) {
         let Some(&at) = syms.get(format!("L_{:x}", p.vma).as_str()) else { continue };
+        let at = code_address(split.mode, at);
         if at == p.vma {
             continue;
         }
@@ -842,7 +883,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let cancel = cancel_of(ctx);
     std::fs::create_dir_all(&folder).map_err(|e| ToolError::io(folder.display(), e))?;
     // What an earlier split wrote goes, so no stale file is left among the new ones.
-    for sub in ["asm", "build", "build-moved", "build-skeleton", "src", "include", "context"] {
+    for sub in ["asm", "build", "build-moved", "build-skeleton", "build-hybrid", "src", "include", "context"] {
         let d = folder.join(sub);
         if d.is_dir() {
             std::fs::remove_dir_all(&d).map_err(|e| ToolError::io(d.display(), e))?;
@@ -1129,6 +1170,13 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thumb_functions_place_is_its_first_byte() {
+        let thumb = Mode::named("thumb").unwrap_or(Mode::X32);
+        assert_eq!(code_address(thumb, 0x0900_03a5), 0x0900_03a4);
+        assert_eq!(code_address(Mode::X32, 0x0040_1001), 0x0040_1001);
+    }
 
     fn split_of(code: Vec<u8>) -> Split {
         let img = craft_anything_disasm::Image::raw_as(std::sync::Arc::from(code), Mode::X32, 0x1000);

@@ -404,6 +404,19 @@ struct Plan {
 }
 
 /// The assembler directive for a field `width` bytes wide.
+/// Whether an instruction is a MIPS `j`, `jal` or `jalx`: its target is the address's low bits
+/// within the 256 MiB region, not a distance, so its bytes change when the code moves even when
+/// the target moves with it (a function calling its own start).
+fn region_jump(mode: Mode, bytes: &[u8]) -> bool {
+    let Some(&[b0, b1, b2, b3]) = bytes.get(..4).and_then(|b| <&[u8; 4]>::try_from(b).ok()) else { return false };
+    let word = match mode {
+        Mode::Mips32 | Mode::Mips64 => u32::from_be_bytes([b0, b1, b2, b3]),
+        Mode::Mips32El | Mode::Mips64El => u32::from_le_bytes([b0, b1, b2, b3]),
+        _ => return false,
+    };
+    matches!(word >> 26, 2 | 3 | 29)
+}
+
 fn directive(width: u8) -> &'static str {
     match width {
         1 => ".byte",
@@ -626,7 +639,7 @@ impl Writer<'_> {
                         self.split.address_fields.insert(a + u64::from(f.offset), f.size);
                     }
                 }
-                if !mode.is_x86() && flow_target.is_some_and(|t| !inside.contains(&t)) {
+                if !mode.is_x86() && (flow_target.is_some_and(|t| !inside.contains(&t)) || region_jump(mode, bytes)) {
                     self.split.address_fields.insert(a, l);
                 }
             }
@@ -1384,6 +1397,28 @@ mod tests {
         assert!(a.contains(".arm") && a.contains("bx r0") && !a.contains(".thumb"), "{a}");
         // The branch to another piece can't name its target by number: bytes.
         assert!(t.contains(".thumb") && t.contains("movs") && t.contains(".byte 0xf9, 0xe7"), "{t}");
+    }
+
+    #[test]
+    fn a_mips_call_to_its_own_start_is_an_address_field() {
+        // f: addiu sp,-8; jal f; nop; jr ra; addiu sp,8 (big-endian, at 0x80000000)
+        let words: [u32; 5] = [0x27BD_FFF8, 0x0C00_0000, 0, 0x03E0_0008, 0x27BD_0008];
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        code.extend([0u8; 64]);
+        let img = Image::raw_as(Arc::from(code), Mode::Mips32, 0x8000_0000);
+        let prog = match Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl) {
+            Ok(p) => p,
+            Err(e) => panic!("{e}"),
+        };
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts: crate::reasm_portable::Facts::default(), pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        // Moving f changes the jal's bytes, so they are an address field.
+        assert_eq!(s.address_fields.get(&0x8000_0004), Some(&4));
+        // The branch-free instructions around it are not.
+        assert!(!s.address_fields.contains_key(&0x8000_0000));
     }
 
     #[test]
