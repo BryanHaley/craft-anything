@@ -980,14 +980,22 @@ impl Worker {
     /// is held by the first until the statement ends, and the second then waits forever. A saved
     /// Claude `--resume` that would continue the project's Deep session in Clean room is refused.
     fn agent_spec(&self, ws: &Workspace, entry: &crate::BackendEntry, opts: &RunOptions) -> Result<CliSpec, ToolError> {
-        let (deep, config_dir, targets) = {
+        let (deep, bar, config_dir, targets) = {
             let session = self.engine.session();
-            (!session.clean_room(), session.config_dir(), session.shared_targets())
+            let bar = if session.matching() {
+                crate::cli_agents::RunBar::Matching
+            } else if session.accurate() {
+                crate::cli_agents::RunBar::Accurate
+            } else {
+                crate::cli_agents::RunBar::Ordinary
+            };
+            (!session.clean_room(), bar, session.config_dir(), session.shared_targets())
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
         Ok(CliSpec {
             builder: Some(Builder { investigation: Some(ws.investigation_dir()), inbox: ws.inbox_dir() }),
             deep,
+            bar,
             targets,
             logs: Some(crate::failure_log::dir_in(&config_dir)),
             key: crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config.name, entry.config.kind),

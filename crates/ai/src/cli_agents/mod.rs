@@ -850,6 +850,10 @@ pub struct CliSpec {
     /// anywhere. In Clean room a builder sees only Clean room's tools, and every file it reads
     /// goes through the approval policy.
     pub deep: bool,
+    /// The run's High accuracy (`Accurate`) or instruction matching (`Matching`) mode, which our
+    /// MCP server on this computer is started in too, whatever the saved settings say, so the
+    /// builder's own checks hold its work to the same bar as the run's.
+    pub bar: RunBar,
     /// Replaces the default analysis preamble.
     pub preamble: Option<String>,
     /// How each agent CLI is driven.
@@ -880,6 +884,14 @@ pub struct Builder {
     pub inbox: PathBuf,
 }
 
+/// How high a run's bar is besides Deep mode ([`CliSpec::bar`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunBar {
+    Ordinary,
+    Accurate,
+    Matching,
+}
+
 /// Our MCP server for `spec`, in the run's mode whatever the saved settings say; a builder's lists
 /// every tool in Deep mode.
 fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
@@ -892,6 +904,12 @@ fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
         mcp.args.push("--all-tools".into());
     }
     if !remote {
+        // Not on a remote tool server: a release before matching mode doesn't know these flags.
+        match spec.bar {
+            RunBar::Matching if spec.deep => mcp.args.push("--matching".into()),
+            RunBar::Accurate if spec.deep => mcp.args.push("--accurate".into()),
+            _ => {}
+        }
         if let Some(path) = &spec.tool_selection {
             mcp.args.extend(["--tool-selection".into(), path.display().to_string()]);
         }
@@ -915,6 +933,7 @@ impl CliSpec {
             builder: None,
             resume: None,
             deep: false,
+            bar: RunBar::Ordinary,
             preamble: None,
             logs: None,
             cost_totals: None,
@@ -4128,6 +4147,29 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             let err = adapter_for(agent).check_remote_tool_server("no-such-host.invalid", &CancelToken::default()).expect_err(agent);
             assert_eq!(err.code, ErrorCode::EngineMissing, "{agent}: {}", err.message);
         }
+    }
+
+    /// A matching run's builder checks its own work in matching mode: its MCP server is started
+    /// in the run's bar, not the saved settings' (where it is off when the run came from
+    /// `rebuild --matching`). A remote one isn't, and Clean room has no such bar.
+    #[test]
+    fn a_builders_tool_server_is_held_to_the_runs_bar() {
+        let config =
+            BackendConfig { name: "Test".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, None);
+        spec.deep = true;
+        spec.builder = Some(Builder { investigation: Some(PathBuf::from("/p/investigation")), inbox: PathBuf::from("/p/inbox") });
+        let has = |spec: &CliSpec, remote: bool, flag: &str| mcp_for(spec, remote).args.iter().any(|a| a == flag);
+        spec.bar = RunBar::Matching;
+        assert!(has(&spec, false, "--matching"));
+        assert!(!has(&spec, true, "--matching"), "a remote tool server may not know the flag");
+        spec.bar = RunBar::Accurate;
+        assert!(has(&spec, false, "--accurate") && !has(&spec, false, "--matching"));
+        spec.bar = RunBar::Ordinary;
+        assert!(!has(&spec, false, "--accurate") && !has(&spec, false, "--matching"));
+        spec.bar = RunBar::Matching;
+        spec.deep = false;
+        assert!(!has(&spec, false, "--matching"), "Clean room can't match");
     }
 
     #[test]

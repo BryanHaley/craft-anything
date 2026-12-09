@@ -195,9 +195,18 @@ impl Session {
 
     /// A session for one piece of work beside this one ([`crate::Engine::for_a_run`]): the same
     /// settings, plugins and asset providers, nothing open, and this session's mode, kept for the
-    /// whole run.
+    /// whole run, with what this process was started with for it (`--accurate`, `--matching`,
+    /// `--match-goal`, `--match-stall-rounds`).
     pub fn for_a_run(&self) -> Session {
-        let mut run = Session { config_dir: self.config_dir.clone(), deep_for_run: Some(!self.clean_room()), ..Default::default() };
+        let mut run = Session {
+            config_dir: self.config_dir.clone(),
+            deep_for_run: Some(!self.clean_room()),
+            accurate_for_run: self.accurate_for_run,
+            matching_for_run: self.matching_for_run,
+            match_goal_for_run: self.match_goal_for_run,
+            match_stall_rounds_for_run: self.match_stall_rounds_for_run,
+            ..Default::default()
+        };
         run.follow(self);
         run
     }
@@ -554,6 +563,21 @@ mod tests {
     use super::*;
     use crate::project::{Project, Purpose};
     use craft_anything_evidence::{Environment, Evidence, EvidenceBuilder, Severity, Subject, Unknown};
+
+    /// A run's session keeps the matching mode, goal and stall limit this process was started
+    /// with (`rebuild --matching`), not only Deep mode: without them the build ran as an ordinary one.
+    #[test]
+    fn a_runs_session_keeps_the_processs_matching_mode_and_bar() {
+        let mut app = crate::testing::session();
+        app.deep_for_run = Some(true);
+        app.matching_for_run = Some(true);
+        app.match_goal_for_run = Some(97.0);
+        app.match_stall_rounds_for_run = Some(3);
+        assert!(!app.settings.matching_mode, "saved settings say off");
+        let run = app.for_a_run();
+        assert!(run.matching() && run.accurate(), "the run is in matching mode, as the process is");
+        assert_eq!(run.match_goal_set(), app.match_goal_set(), "and holds the same goal and stall limit");
+    }
 
     /// A record that differs by `tag`, and so gets its own id.
     fn evidence(tag: &str) -> Evidence {
