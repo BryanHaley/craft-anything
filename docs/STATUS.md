@@ -1155,13 +1155,24 @@ build starts; `project_match_set` reads or changes them, and the CLI's `--match-
 stall, not `max_rounds`: when the best share hasn't risen in `match_stall_rounds` (default 100,
 beside the goal in Settings) it stops with the best share and its round, the furthest-off
 functions, and the compiler and flags as the likely cause. Never reported as a pass. Checked by
-unit and loop tests (a scripted builder); the live runs are below as they're done.
+unit and loop tests (a scripted builder); not yet by a live build (below).
 
-Also: a raw ARM image's pointer tables seed function starts (Pokémon Emerald: 6,995 of 6,997
-seeds are real starts; recall of the split's starts from 0.11 towards 0.54); the flags trial
-takes a ROM's stated compiler from toolchain.json; a Thumb function named with its low bit set is
-found; and without given pairs, a gap with an extra function on one side pairs the rest by their
-unique sizes.
+Not checked live yet: the stall run on minigzip stopped before its first turn (the bench's
+Claude Code sign-in had expired), and no Deep matching build has run with the brief.
+
+Also, checked live 2026-12-09:
+- A raw ARM image's pointer tables seed function starts. Pokémon Emerald's split finds 13,276
+  functions, 13,178 of them among the 15,856 its ELF names (recall 0.11 → 0.83, precision 0.99),
+  and builds byte-identical: an instruction the build still gets wrong where the labelled round
+  didn't show it (two jump-table words read as `bx` with should-be-zero bits) is found from the
+  build's differing bytes.
+- The flags trial takes a ROM's stated compiler from toolchain.json, and a Thumb function named
+  with its low bit set is found. With no candidates given: pokeemerald's `ReadFlash_Core` best at
+  agbcc -O1, 82% (its Makefile builds that file with -O); SM64's `load_obj_warp_nodes` best at IDO
+  -O0, 67% (the game code is built -g, unoptimised).
+- Without given pairs, a gap with an extra function on one side is split at functions whose
+  instruction count (8 or more) is unique on both sides. LEGO1 retail against ReproBit's PDB
+  build: 95.8% → 96.6%, 669 of 942 functions exact; 260 still unpaired (100% with pairs).
 
 ## Known limits
 
