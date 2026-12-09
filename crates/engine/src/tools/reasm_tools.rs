@@ -636,6 +636,24 @@ fn wrong_where_landed(split: &Split, landed: &BTreeMap<u64, u64>, same: impl Fn(
     wrong
 }
 
+/// The most differing bytes [`differing_instructions`] looks at.
+const MAX_DIFFERING: usize = 100_000;
+
+/// The instructions holding the bytes in which a build differs from the original, by the pieces'
+/// places in the file.
+fn differing_instructions(built: &[u8], original: &[u8], pieces: &[reasm::Piece], insns: &BTreeMap<u64, u8>) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    let by_lma: BTreeMap<u64, &reasm::Piece> = pieces.iter().map(|p| (p.lma, p)).collect();
+    for off in built.iter().zip(original).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i as u64).take(MAX_DIFFERING) {
+        let Some((_, p)) = by_lma.range(..=off).next_back().filter(|(_, p)| off < p.lma + p.len) else { continue };
+        let a = p.vma + (off - p.lma);
+        if let Some((&at, _)) = insns.range(..=a).next_back().filter(|(at, l)| a < **at + u64::from(**l)) {
+            out.insert(at);
+        }
+    }
+    out
+}
+
 /// Where the build first differs from the original, and the function there.
 fn first_difference(built: &[u8], original: &[u8], split: &Split) -> Option<Value> {
     let at = built.iter().zip(original).position(|(a, b)| a != b).or_else(|| (built.len() != original.len()).then(|| built.len().min(original.len())))?;
@@ -929,6 +947,11 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             new = wrong_instructions(&folder, &split, &img)?;
             let out = std::fs::read(folder.join("build/out.bin")).unwrap_or_default();
             identical = out == *input.bytes;
+            // What the labels didn't show (an instruction whose bytes the assembler writes
+            // otherwise in the build without its labels): the instructions at each differing byte.
+            if new.is_empty() && !identical {
+                new = differing_instructions(&out, &input.bytes, &split.pieces, &split.insns);
+            }
             if new.is_empty() {
                 rounds.push(json!({"round": round, "assembler_errors": 0, "wrong": 0, "identical": identical}));
                 break;
@@ -1173,6 +1196,20 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A byte the per-instruction labels didn't show still finds its instruction, by its place in
+    /// the file; a byte outside any instruction finds none.
+    #[test]
+    fn a_differing_byte_finds_the_instruction_it_is_in() {
+        let piece = reasm::Piece { lma: 0x100, vma: 0x8000_0000, len: 0x10, kind: reasm::PieceKind::Head, file: "f.s".into(), section: ".p".into(), out: 0 };
+        let insns = BTreeMap::from([(0x8000_0000, 2), (0x8000_0002, 2), (0x8000_0004, 4)]);
+        let original = vec![0u8; 0x120];
+        let mut built = original.clone();
+        built[0x103] = 1;
+        built[0x10c] = 1;
+        built[0x118] = 1;
+        assert_eq!(differing_instructions(&built, &original, &[piece], &insns), BTreeSet::from([0x8000_0002]));
+    }
 
     #[test]
     fn a_thumb_functions_place_is_its_first_byte() {
