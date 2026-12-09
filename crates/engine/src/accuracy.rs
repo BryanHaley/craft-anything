@@ -776,7 +776,7 @@ pub struct NamedTool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolchainTell {
     /// rich_header, linker_version, comment, dwarf_producer, ident_string, runtime_string,
-    /// codewarrior_comment, section, prologue
+    /// codewarrior_comment, section, prologue, stated, program_ident (the probe's compiler names its release)
     pub kind: String,
     /// What was found, as found.
     pub found: String,

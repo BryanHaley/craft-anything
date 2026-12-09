@@ -678,10 +678,41 @@ fn fix_pc_relative(path: &Path) -> Result<usize, String> {
 fn undefine_common(path: &Path) -> Result<usize, String> {
     let mut d = std::fs::read(path).map_err(|e| e.to_string())?;
     let n = undefine_common_in(&mut d)?;
-    if n > 0 {
+    let marked = mark_o32_in(&mut d);
+    if n > 0 || marked {
         std::fs::write(path, &d).map_err(|e| e.to_string())?;
     }
     Ok(n)
+}
+
+/// A 32-bit MIPS object whose header names no ABI is o32, the ABI that came before the field
+/// (IDO writes none); lld reads an empty field as n64 and won't link it with o32 objects, so the
+/// field is set. Returns whether it was.
+fn mark_o32_in(d: &mut [u8]) -> bool {
+    const EM_MIPS: u64 = 8;
+    const EF_MIPS_ABI: u64 = 0xF000;
+    const EF_MIPS_ABI2: u64 = 0x20;
+    const EF_MIPS_ABI_O32: u64 = 0x1000;
+    let (big, flags) = {
+        let Some(e) = ElfView::of(d) else { return false };
+        if e.wide || e.get(0x12, 2) != Some(EM_MIPS) {
+            return false;
+        }
+        let Some(f) = e.get(0x24, 4) else { return false };
+        if f & (EF_MIPS_ABI | EF_MIPS_ABI2) != 0 {
+            return false;
+        }
+        (e.big, f | EF_MIPS_ABI_O32)
+    };
+    let v = u32::try_from(flags).unwrap_or_default();
+    let bytes = if big { v.to_be_bytes() } else { v.to_le_bytes() };
+    match d.get_mut(0x24..0x28) {
+        Some(b) => {
+            b.copy_from_slice(&bytes);
+            true
+        }
+        None => false,
+    }
 }
 
 fn undefine_common_in(d: &mut [u8]) -> Result<usize, String> {
@@ -1186,6 +1217,29 @@ mod tests {
             put(&mut d, e + 8, 4, 8);
         }
         d
+    }
+
+    /// A 32-bit MIPS object with no ABI in its header is marked o32; one that names its ABI, and
+    /// other processors, are left alone.
+    #[test]
+    fn a_mips_object_naming_no_abi_is_marked_o32() {
+        let header = |class: u8, machine: u16, flags: u32| {
+            let mut d = vec![0u8; 0x34];
+            d[..4].copy_from_slice(b"ELF");
+            (d[4], d[5]) = (class, 2);
+            d[0x12..0x14].copy_from_slice(&machine.to_be_bytes());
+            d[0x24..0x28].copy_from_slice(&flags.to_be_bytes());
+            d
+        };
+        let flags = |d: &[u8]| u32::from_be_bytes([d[0x24], d[0x25], d[0x26], d[0x27]]);
+        let mut ido = header(1, 8, 0x1000_0000);
+        assert!(mark_o32_in(&mut ido));
+        assert_eq!(flags(&ido), 0x1000_1000);
+        for (class, machine, f) in [(1, 8, 0x1000_1000), (1, 8, 0x20), (2, 8, 0), (1, 40, 0)] {
+            let mut d = header(class, machine, f);
+            assert!(!mark_o32_in(&mut d), "{class} {machine} {f:#x}");
+            assert_eq!(flags(&d), f);
+        }
     }
 
     #[test]

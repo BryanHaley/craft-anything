@@ -210,6 +210,41 @@ fn numbers(v: &str) -> Vec<u32> {
     v.split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap_or("").split('.').map_while(|p| p.parse().ok()).collect()
 }
 
+/// Where a family's programs name their own release in an embedded ident, when they have no
+/// version switch: the text the release follows.
+/// IDO's programs carry SCCS idents (`@(#)$Header: IRIX 5.3:… built 11/03/94 …$`); IDO ships with
+/// IRIX and takes its release number.
+const IDENTS: &[(&str, &str)] = &[("ido", "$Header: IRIX ")];
+
+/// The longest ident read.
+const MAX_IDENT: usize = 160;
+
+/// The release a compiler program names in its own ident, and the ident as found, for a family
+/// whose programs have one. Big-endian programs recompiled for a little-endian host keep their
+/// strings in byte-swapped 32-bit words, so those are read too.
+pub fn ident_version(family: &str, program: &[u8]) -> Option<(String, String)> {
+    let marker = IDENTS.iter().find(|(f, _)| *f == family)?.1.as_bytes();
+    let swapped: Vec<u8> = program.chunks(4).flat_map(|w| w.iter().rev().copied()).collect();
+    [program, swapped.as_slice()].into_iter().find_map(|bytes| {
+        let at = bytes.windows(marker.len()).position(|w| w == marker)?;
+        let rest = &bytes[at + marker.len()..];
+        let version: String = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b'.').map(|b| *b as char).collect();
+        let version = version.trim_end_matches('.').to_string();
+        if !version.starts_with(|c: char| c.is_ascii_digit()) || numbers(&version).len() < 2 {
+            return None;
+        }
+        // Up to its closing `$`, or the first byte that isn't text.
+        let body = &bytes[at + 1..bytes.len().min(at + 1 + MAX_IDENT)];
+        let end = match body.iter().position(|b| *b == b'$' || !(b.is_ascii_graphic() || *b == b' ')) {
+            Some(e) if body[e] == b'$' => e + 1,
+            Some(e) => e,
+            None => body.len(),
+        };
+        let ident = String::from_utf8_lossy(&bytes[at..at + 1 + end]).trim().to_string();
+        Some((version, ident))
+    })
+}
+
 /// Whether `got` is the compiler `want` names.
 pub fn same_compiler(want: Which<'_>, got: Which<'_>) -> Sameness {
     if want.family != got.family {
@@ -247,6 +282,23 @@ pub fn same_compiler(want: Which<'_>, got: Which<'_>) -> Sameness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An IDO program's ident names its release, read plain or from byte-swapped words; a
+    /// family without idents, or text that isn't a release, names nothing.
+    #[test]
+    fn an_ido_programs_ident_names_its_release_even_byte_swapped() {
+        let mut plain = vec![0u8; 13];
+        plain.extend_from_slice(b"@(#)$Header: IRIX 6.2:1234 built 01/02/96 at host:/x $   ");
+        plain.resize(plain.len().next_multiple_of(4), 0);
+        let (v, ident) = ident_version("ido", &plain).unwrap();
+        assert_eq!(v, "6.2");
+        assert!(ident.contains("built 01/02/96"), "{ident}");
+        let swapped: Vec<u8> = plain.chunks(4).flat_map(|w| w.iter().rev().copied()).collect();
+        assert_eq!(ident_version("ido", &swapped).map(|x| x.0).as_deref(), Some("6.2"));
+        assert_eq!(ident_version("gcc", &plain), None);
+        assert_eq!(ident_version("ido", b"$Header: IRIX source tree $"), None);
+        assert_eq!(ident_version("ido", b"$Header: IRIX 5"), None, "a series alone isn't a release");
+    }
 
     /// Every family that has a way to get it has programs to find it by, and every download names
     /// a compiler; each family's entries end with one for any version, so nothing is left without

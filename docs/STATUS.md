@@ -1084,17 +1084,19 @@ Checked live with the release CLI on the bench (D:\Projects\insn-testbed):
 | Skeletons build byte-identical | yes | yes | yes | yes |
 | Moved build: only address fields differ | yes (3,139 moved) | yes (786) | yes (4,773) | yes (1,867) |
 | Moved build runs like the original | 4 files at 3 levels compress byte-identical and round-trip; bad input the same | 3 Lua scripts and an error: same output and exit status | not run (no emulator driven) | not run (no emulator driven) |
-| Compiler probe | passed (MSVC 19.29.30139, named by the PE) | passed (gcc 13.3.0, named by `.comment`) | unconfirmed: IDO 5.3 stated, but the probe's output names IDO without a version | passed: agbcc 2.9-arm-000512 stated, and the probe's output names that version |
-| Hybrid | 71 functions from zlib's C, scored 53 exact, 73.9% of instructions; runs like the original | 175 from Lua's C, 88 exact, 86.0%; runs like the original | refused by the probe gate | 10 functions from pokeemerald's C (agbcc `-O2`), 3 exact, 45.0%; not run (no emulator driven) |
+| Compiler probe | passed (MSVC 19.29.30139, named by the PE) | passed (gcc 13.3.0, named by `.comment`) | passed: IDO 5.3 stated; the probe's output names IDO, and the `cc` it ran names IRIX 5.3 in its ident | passed: agbcc 2.9-arm-000512 stated, and the probe's output names that version |
+| Hybrid | 71 functions from zlib's C, scored 53 exact, 73.9% of instructions; runs like the original | 175 from Lua's C, 88 exact, 86.0%; runs like the original | 10 functions from SM64's C (IDO `-O2` and the Makefile's ABI switches), 2 exact, 24.5%; not run (no emulator driven) | 10 functions from pokeemerald's C (agbcc `-O2`), 3 exact, 45.0%; not run (no emulator driven) |
 | A broken C function swapped back | `gz_comp` broken: output differs; swapped to assembly: same | `str_reverse` broken: t3 differs; swapped: same | | |
 
 A ROM names no compiler, so `native_toolchain_identify` takes `stated`: the compiler the person
 knows built the original (pokeemerald's and SM64's Makefiles say), recorded with confidence
 `stated` and a `stated` tell, and used only when the file names none. The probe is then checked
-against it like any named compiler. For SM64 nothing the engine reads names IDO's version: not
-the ROM, not the IDO program (`cc` has no version switch; its binaries carry no version string),
-and not its output (the `.mdebug` stamp 0x0313 is the symbol-table format's, 3.19). The probe stays
-unconfirmed and the hybrid is refused, rather than taking the person's word for the version.
+against it like any named compiler. IDO has no version switch and its objects carry no version,
+so when the probe's output names a family without a version, the probe reads the program it ran
+for its SCCS ident (`$Header: IRIX 5.3:… built 11/03/94`; IDO takes the IRIX release number),
+also in byte-swapped words, as the static recompilation keeps its strings. The ROMs' scores are
+low: the tells suggest `-O2`, while SM64's game code was built with `-g` and pokeemerald's with
+agbcc's own defaults; the hybrids use the suggestion as toolchain.json records it.
 
 Context against the hidden truth (debug info, maps): function starts precision/recall P1
 0.92/0.84, P2 0.81/1.00, P3 0.62/0.77, P4 0.61/0.07; P2's prototypes have the right argument count
@@ -1105,11 +1107,14 @@ Functions left as assembly in the hybrids, with why: P1, 4 whose start the split
 that call them, and 4 that run on into those; P2, 6 with switch tables and 9 with constant pointer
 tables; P4, 40 of the first candidates in file order whose C uses a name inside a piece the split
 didn't separate (it found 7% of P4's function starts, so its pieces run across many functions and
-their data, which then has no place of its own). Bugs found, each with a test: C keywords used as
+their data, which then has no place of its own); P3, 41 whose C uses such a name or a static table
+of its own (the split took part of SM64's data for code, so that data moves), 1 with a jump table,
+and 54 whose cut-out C the bench's extraction script broke (not the engine's). Bugs found, each with a test: C keywords used as
 function names, argument counts passed on through calls, Thumb symbols read one byte off in the
 moved check, a recursive MIPS `jal` not counted as an address field, COFF calls landing 4 bytes
 past their target after conversion to ELF, a C object's common storage (MSVC's printf options)
-made local at address 8, and the flags step telling IDO `-mips3`, which it refuses for 32-bit code.
+made local at address 8, the flags step telling IDO `-mips3`, which it refuses for 32-bit code, and
+IDO objects, which name no ABI in their header, read by lld as 64-bit (now marked o32).
 
 ## Known limits
 

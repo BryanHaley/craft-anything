@@ -244,6 +244,43 @@ fn name_result(path: &Path) -> Result<Named, String> {
 
 type Named = (Option<NamedTool>, Vec<ToolchainTell>, Option<String>);
 
+/// The largest compiler program read for its ident.
+const MAX_PROGRAM: u64 = 64 << 20;
+
+/// The compiler program as a file here: a WSL program by its `\\wsl.localhost` path.
+fn program_file(program: &str, runs: &Runs) -> Option<PathBuf> {
+    match runs {
+        Runs::Host => Some(PathBuf::from(program)),
+        Runs::Wsl(d) => program.starts_with('/').then(|| PathBuf::from(format!(r"\\wsl.localhost\{d}{}", program.replace('/', "\\")))),
+    }
+}
+
+/// When the probe's result names the compiler's family but no version, and the program the
+/// probe ran names its own release in an ident (IDO's have no version switch), that release is
+/// the version, with the ident as its tell.
+fn own_ident(compiler: &FoundCompiler, runs: &Runs, named: &mut Option<NamedTool>, tells: &mut Vec<ToolchainTell>) {
+    let Some(n) = named.as_mut().filter(|n| n.version.is_none() && n.family == compiler.family) else {
+        return;
+    };
+    let Some(file) = program_file(&compiler.program, runs) else {
+        return;
+    };
+    if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_PROGRAM) {
+        return;
+    }
+    let Some((version, ident)) = std::fs::read(&file).ok().and_then(|b| setup::ident_version(&compiler.family, &b)) else {
+        return;
+    };
+    tells.push(ToolchainTell {
+        kind: "program_ident".into(),
+        found: format!("the compiler program the probe ran ({}) carries the ident {ident:?}", compiler.program),
+        points_to: format!("{} {version}", compiler.family),
+        strength: "strong".into(),
+    });
+    n.because.push(tells.len() - 1);
+    n.version = Some(version);
+}
+
 /// The flags: given, else the trial's, else the tells' suggestion.
 /// The tells' suggestion is written for the original's compiler, so it is used only for a
 /// compiler of that family (another's switches, or GCC's guessed for an unknown one, it may refuse).
@@ -312,7 +349,10 @@ fn native_compiler_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let run = Run { runs: &runs, env: &env, cwd: dir.clone(), timeout: Duration::from_secs(p.seconds), cancel: std::sync::Arc::new(move || c.is_cancelled()) };
     let outcome = probe(ctx, &run, &compiler, prog, &flags);
     let _ = std::fs::remove_dir_all(&dir);
-    let (commands, failed, (named, tells, processor)) = outcome?;
+    let (commands, failed, (mut named, mut tells, processor)) = outcome?;
+    if failed.is_none() {
+        own_ident(&compiler, &runs, &mut named, &mut tells);
+    }
     let original_processor = rec.as_ref().and_then(|r| r.processor.clone());
 
     let (v, why) = match &failed {
@@ -437,6 +477,40 @@ fn probe(ctx: &mut Ctx<'_>, run: &Run<'_>, compiler: &FoundCompiler, prog: &Comp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result that names IDO without a version takes the release the program it ran names in
+    /// its ident, and then passes against that release; another family's program is not read.
+    #[test]
+    fn the_probed_programs_own_ident_names_a_version_its_output_doesnt() {
+        let dir = std::env::temp_dir().join(format!("craft-anything-ident-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("cc");
+        std::fs::write(&program, b"ELF....@(#)$Header: IRIX 5.3:1 built 11/03/94 at h:/r $ ").unwrap();
+        let found = |family: &str| FoundCompiler {
+            family: family.into(),
+            program: program.display().to_string(),
+            runs_in: "host".into(),
+            found_by: "given".into(),
+            target: None,
+            version: None,
+            product: None,
+            banner: String::new(),
+            sameness: None,
+        };
+        let mut named = Some(tool("ido", None, None));
+        let mut tells = Vec::new();
+        own_ident(&found("ido"), &Runs::Host, &mut named, &mut tells);
+        let n = named.unwrap();
+        assert_eq!(n.version.as_deref(), Some("5.3"));
+        assert!(tells[*n.because.last().unwrap()].found.contains("IRIX 5.3"));
+        let any = (None, None);
+        assert_eq!(verdict(Some(&tool("ido", Some("5.3"), None)), Some(&n), any).0, Verdict::Passed);
+        assert_eq!(verdict(Some(&tool("ido", Some("7.1"), None)), Some(&n), any).0, Verdict::Failed);
+        let mut other = Some(tool("gcc", None, None));
+        own_ident(&found("gcc"), &Runs::Host, &mut other, &mut Vec::new());
+        assert_eq!(other.unwrap().version, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tool(family: &str, version: Option<&str>, product: Option<&str>) -> NamedTool {
         NamedTool {
