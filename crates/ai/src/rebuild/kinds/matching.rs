@@ -128,6 +128,61 @@ impl CheckCx<'_> {
     }
 }
 
+/// What a matching build of a program is told first (step 7): its own phases before High
+/// accuracy's, then the C, function by function into the hybrid, broad strokes first, to the goal.
+const MATCHING_BRIEF: &str = "\n\nInstruction matching mode is on: the rebuild is the original program itself, taken apart into assembly in app/match and rewritten in C one function at a time, compiled with the original's own compiler and flags, until the share of the program's own instructions that compile to the original's reaches the goal ({goal}%). Don't start a new program or choose another stack: app/match is the build, and the check builds it.\n\
+Work in these phases first, each its own checklist step, in this order, before High accuracy's three below:\n\
+1. Compiler: native_toolchain_identify with save: true names the original's compiler, its version and flags from its tells. If it names none or isn't sure (confidence none or low), ask the person with core_person_ask: give its best guess and how sure it is, and its question (the result's guess.ask). Then record their answer, as they give it, with native_toolchain_identify's stated (family, version, flags, and because: what they said), even if it's approximate, and build on it.\n\
+2. Set it up: engines_compilers_list with save: true picks that compiler on this computer (or says how to get it); native_compiler_probe compiles a probe with it. A compiler the person stated goes ahead as best effort when its probe doesn't confirm it.\n\
+3. Flags: native_flags_trial with save: true compiles one of the original's functions you have in C with candidate flag sets (from the tells, or the person's stated flags first) and keeps the best.\n\
+4. Split: native_reasm_split with the original program, folder {folder} and moved: true; it must build back byte-identical. Then native_reasm_library with the same folder finds the toolchain's own library code (its C runtime), which isn't scored and isn't yours to write.\n\
+Then High accuracy's three phases, then the C:\n\
+- Write each function as a C file under app/match/src/ and add it with native_reasm_hybrid (folder {folder}, functions: [{entry, source, symbol}]): it builds the hybrid and scores each C function against the original's instructions (matched of out_of, and the first difference). native_instructions_compare and native_reasm_swap show what differs; a function the hybrid refuses stays assembly for now.\n\
+- Broad strokes first: get every function of the program's own into C, building and roughly matching, biggest first (the check lists them), before polishing any one. Each pass raises the share across the board.\n\
+- Then refine the functions furthest off. One that hasn't improved after a few tries waits for the next pass; don't retry it in a loop.\n\
+- Each round the check builds the hybrid, scores the share against the goal and runs it like the original. The build is done at the goal once it behaves like the original: aim for 100%, but stop there. If the best share doesn't rise for {stall} rounds the build stops, as that usually means the compiler or the flags are wrong.";
+
+/// The brief for a matching build whose split goes in `folder`, held to `goal`.
+pub fn matching_brief(folder: &Path, goal: MatchGoal) -> String {
+    MATCHING_BRIEF
+        .replace("{folder}", &folder.display().to_string())
+        .replace("{goal}", &format!("{:.1}", goal.goal))
+        .replace("{stall}", &goal.stall_rounds.to_string())
+}
+
+/// What a matching build still lacks of its own phases, in order, when it starts or carries on;
+/// empty when it has them all.
+pub fn missing_match_phases(app: &Path) -> String {
+    use craft_anything_engine::accuracy as acc;
+    let tc = acc::read_toolchain(&app.join(acc::DIR).join(acc::TOOLCHAIN)).ok();
+    let mut missing = Vec::new();
+    if tc.as_ref().and_then(|t| t.compiler.as_ref()).is_none() {
+        missing.push("the original's compiler (native_toolchain_identify with save, or the person's word with stated)");
+    }
+    if tc.as_ref().and_then(|t| t.setup.as_ref()).and_then(|s| s.probe.as_ref()).is_none() {
+        missing.push("that compiler set up and probed (engines_compilers_list with save, native_compiler_probe)");
+    }
+    if tc.as_ref().is_none_or(|t| t.trial.is_none()) {
+        missing.push("its flags tried (native_flags_trial with save)");
+    }
+    let folder = app.join(MATCH_DIR);
+    if !folder.join("reasm.json").is_file() {
+        missing.push("the split in app/match (native_reasm_split with moved)");
+    }
+    if !folder.join(craft_anything_engine::tools::reasm_tools::LIBRARY).is_file() {
+        missing.push("the toolchain's library code found (native_reasm_library)");
+    }
+    if missing.is_empty() {
+        return String::new();
+    }
+    format!(
+        "
+
+Still missing for instruction matching, in this order: {}. Finish these before writing C.",
+        missing.join("; ")
+    )
+}
+
 /// What to do when there's no split yet.
 const NO_SPLIT: &str = "There's no split of the original in app/match yet. Instruction matching builds the original itself: split it with native_reasm_split (folder: the project's app/match, moved: true), then write its functions in C one by one with native_reasm_hybrid.";
 
@@ -360,6 +415,57 @@ pub fn stall_message(ws: &Workspace, best: (f64, u32), round: u32, goal: MatchGo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The brief puts the compiler (asking the person when it's unknown), its set-up, the flags
+    /// and the split before the C, names the project's split folder, goal and stall limit, and
+    /// says broad strokes first and stop at the goal.
+    #[test]
+    fn the_matching_brief_puts_its_phases_first_and_stops_at_the_goal() {
+        let b = matching_brief(Path::new("C:/p/app/match"), MatchGoal { goal: 97.5, stall_rounds: 40 });
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("{s:?} not in {b}"));
+        assert!(at("native_toolchain_identify") < at("engines_compilers_list") && at("engines_compilers_list") < at("native_flags_trial"));
+        assert!(at("native_flags_trial") < at("native_reasm_split") && at("native_reasm_split") < at("native_reasm_hybrid"));
+        assert!(at("core_person_ask") < at("stated"), "an unknown compiler is asked about, then stated");
+        assert!(b.contains("C:/p/app/match") && b.contains("97.5%") && b.contains("40 rounds"), "{b}");
+        assert!(at("Broad strokes first") < at("stop there"));
+        assert!(!b.contains("{folder}") && !b.contains("{goal}") && !b.contains("{stall}"));
+    }
+
+    /// Each missing phase is named in order until its file is there; then nothing is said.
+    #[test]
+    fn a_matching_builds_missing_phases_are_named_in_order() {
+        let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let app = d.path();
+        let all = missing_match_phases(app);
+        let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s:?} not in {all}"));
+        assert!(at("compiler") < at("set up") && at("set up") < at("flags") && at("flags") < at("split") && at("split") < at("library"));
+        let acc = app.join("accuracy");
+        std::fs::create_dir_all(&acc).unwrap_or_default();
+        std::fs::write(
+            acc.join("toolchain.json"),
+            json!({"version": 3, "original": "o", "sha256": "", "compiler": {"family": "gcc", "name": "GCC", "confidence": "stated", "because": []}, "tells": [],
+                "setup": {"probe": {"result": "passed", "why": "", "program": "gcc", "runs_in": "host", "flags": [], "flags_from": "", "commands": [], "at_ms": 0}},
+                "trial": {"flags": ["-O2"], "command": "gcc -O2", "percent": 100.0, "functions": [], "candidates": []}})
+            .to_string(),
+        )
+        .unwrap_or_default();
+        let m = app.join(MATCH_DIR);
+        std::fs::create_dir_all(&m).unwrap_or_default();
+        std::fs::write(m.join("reasm.json"), "{}").unwrap_or_default();
+        let some = missing_match_phases(app);
+        assert!(!some.contains("split") && some.contains("library"), "{some}");
+        std::fs::write(m.join(craft_anything_engine::tools::reasm_tools::LIBRARY), "{}").unwrap_or_default();
+        assert!(missing_match_phases(app).is_empty(), "{}", missing_match_phases(app));
+    }
+
+    /// High accuracy's text for a matching build keeps its rule and three phases, not how a new
+    /// program's --interfaces and --routine-tests are built.
+    #[test]
+    fn a_matching_build_gets_high_accuracys_phases_not_its_new_program() {
+        let p = super::super::accuracy::accuracy_phases();
+        assert!(p.contains("Routine analysis") && p.contains("Symbol analysis"));
+        assert!(!p.contains("--routine-tests") && !p.contains("map.json, one entry"));
+    }
 
     fn round(n: u32, share: Option<f64>) -> CheckResult {
         let mut r = CheckResult::new(ID, n, share.is_some(), "");

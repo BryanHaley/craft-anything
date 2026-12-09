@@ -1041,6 +1041,9 @@ impl Worker {
         // The tools the person chose to always offer in this project come first (`always_tools`).
         let mut kit = ws.manifest.always_tools.clone();
         kit.extend(tool_pick::kit_for(spec.deep, program, accurate, dotnet));
+        if program && self.engine.session().matching() {
+            kit.extend(tool_pick::MATCHING_KIT.iter().map(|s| s.to_string()));
+        }
         // The kind's own tools (an OS build's boot) are offered in every pick, whatever the budget.
         let required: Vec<String> = kind_tools.iter().map(|t| t.to_string()).collect();
         let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| {
@@ -1238,9 +1241,16 @@ impl Worker {
         if first && ws.app_dir().join(ORIGINALS_MANIFEST).is_file() {
             prompt.push_str(ORIGINALS_READY);
         }
+        // Instruction matching on a program: its own phases come first, then High accuracy's.
+        if matching && first {
+            prompt.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal));
+        }
         // High accuracy mode on a program: the three analysis phases come before the build.
         if accurate && first && matches!(ws.manifest.target, TargetRef::Local { .. }) {
-            prompt.push_str(kinds::accuracy::ACCURACY_BRIEF);
+            prompt.push_str(if matching { kinds::accuracy::accuracy_phases() } else { kinds::accuracy::ACCURACY_BRIEF });
+        }
+        if matching {
+            prompt.push_str(&kinds::matching::missing_match_phases(&ws.app_dir()));
         }
         // Whenever it starts or carries on, it's told which phases' files are still missing.
         if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {

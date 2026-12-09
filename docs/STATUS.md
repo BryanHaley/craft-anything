@@ -1128,6 +1128,41 @@ past their target after conversion to ELF, a C object's common storage (MSVC's p
 made local at address 8, the flags step telling IDO `-mips3`, which it refuses for 32-bit code, and
 IDO objects, which name no ABI in their header, read by lld as 64-bit (now marked o32).
 
+### Instruction matching: the brief and the check
+
+A matching build (Settings' Instruction matching, or `--matching`, with Deep and High accuracy)
+of a program is briefed with its own phases first: the compiler (asking the person with
+`native_toolchain_identify`'s guess when it's unknown, then building on their stated answer),
+its set-up and probe, the flags trial, the split into `app/match` and the toolchain's library
+code; then High accuracy's three analysis phases; then C, function by function into the hybrid,
+every function roughly matching before any is polished, stopping at the goal once it behaves
+like the original. Each run names the phases still missing, and the tools they name are always
+in a picked tool list.
+
+Its check is `MatchCheck` alone (behind the person's own check): each round it rebuilds the
+hybrid from `hybrid.json`, scores each C function, and compares the share of the program's own
+instructions that match (the toolchain's library code left out) with the goal; the furthest-off
+functions and the biggest still in assembly are in the note, all of them in
+`checks/round-N/match.json`. The hybrid's runs are compared with the ones Study kept; with none and
+no check of the person's, that is an unknown, so it can't pass. `native_reasm_library` proves
+library code by exact instruction match against the set-up compiler's archives (MSVC + UCRT,
+gcc/clang via `-print-file-name`, agbcc): on minigzip (MSVC 2019), 2,055 of 3,139 functions in 3 s,
+none of them zlib's or minigzip's by its PDB.
+
+A project records its goal and stall limit (`craft.json`'s `matching`) when its first matching
+build starts; `project_match_set` reads or changes them, and the CLI's `--match-goal` and
+`--match-stall-rounds` override them for one run. A matching build refines until its goal or a
+stall, not `max_rounds`: when the best share hasn't risen in `match_stall_rounds` (default 100,
+beside the goal in Settings) it stops with the best share and its round, the furthest-off
+functions, and the compiler and flags as the likely cause. Never reported as a pass. Checked by
+unit and loop tests (a scripted builder); the live runs are below as they're done.
+
+Also: a raw ARM image's pointer tables seed function starts (Pokémon Emerald: 6,995 of 6,997
+seeds are real starts; recall of the split's starts from 0.11 towards 0.54); the flags trial
+takes a ROM's stated compiler from toolchain.json; a Thumb function named with its low bit set is
+found; and without given pairs, a gap with an extra function on one side pairs the rest by their
+unique sizes.
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across

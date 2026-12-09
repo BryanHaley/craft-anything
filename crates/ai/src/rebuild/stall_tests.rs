@@ -258,6 +258,60 @@ fn a_matching_build_whose_share_stopped_rising_stops_and_says_why() {
     assert_eq!(saved.stall_rounds, 2, "the project records the bar it was held to");
 }
 
+/// A matching build's first prompt: instruction matching's phases first, naming the project's
+/// split folder and goal, then High accuracy's three phases without a new program's
+/// --routine-tests, then what's still missing of its phases.
+#[test]
+fn a_matching_builds_first_prompt_puts_its_phases_before_high_accuracys() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("minigzip.exe");
+    std::fs::write(&original, b"MZ").unwrap();
+    let mut ws = Workspace::create(dir.path(), "Matching", "The same program", TargetRef::Local { path: original }).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+    let mut worker = check_worker(&ws, true);
+    {
+        let mut s = worker.engine.session();
+        s.settings.matching_mode = true;
+        s.match_goal_for_run = Some(93.0);
+    }
+    let seen = Arc::default();
+    let turns = (0..20).map(|_| turn(vec![Block::Text { text: "Done.".into() }], StopReason::EndTurn)).collect();
+    let slot = ModelSlot {
+        stall: None,
+        compact: None,
+        name: "Scripted".into(),
+        model: Box::new(Scripted { turns, seen: Arc::clone(&seen) }),
+        local: true,
+        effort: None,
+        max_turns: 10,
+        context_tokens: 0,
+        tools: Default::default(),
+    };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Scripted".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "scripted".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let mut kinds = KindRegistry::built_in();
+    kinds.register(Arc::new(NeverBuilt));
+    let opts = RunOptions { message: Some("Match it".into()), kinds, max_rounds: 1, ..RunOptions::default() };
+    let _ = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts);
+    let first = seen.lock().unwrap().first().map(|m| m.iter().map(Msg::text).collect::<String>()).unwrap_or_default();
+    let at = |s: &str| first.find(s).unwrap_or_else(|| panic!("{s:?} not in the first prompt"));
+    assert!(at("Instruction matching mode is on") < at("Symbol analysis"), "matching's phases come first");
+    assert!(first.contains(&ws.app_dir().join("match").display().to_string()) && first.contains("93.0%"));
+    assert!(!first.contains("--routine-tests"), "not a new program's tests");
+    assert!(at("Symbol analysis") < at("Still missing for instruction matching"));
+}
+
 /// A minimal kind that runs the real [`super::super::check::build_check`] against a test-controlled
 /// editor path without touching the host's installed engines.
 struct BuildOnlyKind {

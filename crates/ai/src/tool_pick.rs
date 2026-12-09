@@ -89,6 +89,20 @@ pub const MAX_SWAPS: usize = 4;
 /// from (the lz4 run's Qwen wasn't offered it, so it rewrote XXH32 from memory to check a checksum
 /// the original's own function would have given).
 pub const HIGH_ACCURACY_KIT: &[&str] = &["native_function_emulate"];
+/// What an instruction matching build of a program adds: the tools its brief's phases name, so a
+/// local model that takes only some of them is never without one.
+pub const MATCHING_KIT: &[&str] = &[
+    "native_toolchain_identify",
+    "engines_compilers_list",
+    "native_compiler_probe",
+    "native_flags_trial",
+    "native_reasm_split",
+    "native_reasm_library",
+    "native_reasm_hybrid",
+    "native_reasm_swap",
+    "native_instructions_compare",
+    "core_person_ask",
+];
 /// What a High accuracy build of a .NET program adds too: its methods called by reflection.
 pub const DOTNET_ACCURACY_KIT: &[&str] = &["managed_method_run"];
 
