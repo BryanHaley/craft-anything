@@ -585,11 +585,83 @@ fn order_pairs(original: &Program, rebuild: &Program, paired: &BTreeMap<u64, (u6
         let hi = kept.get(g);
         let os = between(&free_o, lo.map(|a| a.0), hi.map(|a| a.0));
         let rs = between(&free_r, lo.map(|a| a.1), hi.map(|a| a.1));
-        if !os.is_empty() && os.len() == rs.len() {
-            out.extend(os.into_iter().zip(rs));
-        }
+        pair_gap(original, rebuild, &os, &rs, &mut out, 0);
     }
     out
+}
+
+/// The most functions on a side of a gap that [`pair_gap`] splits by size.
+const MAX_GAP: usize = 20_000;
+/// The fewest instructions a function needs for its count to split a gap: small functions' counts
+/// match by chance.
+const MIN_SIZE_ANCHOR: u32 = 8;
+/// How many times a gap is split inside a split.
+const MAX_SPLITS: u32 = 8;
+
+/// Pair one gap between anchors: in address order when both sides have as many functions; else
+/// split it at the functions whose instruction count (of at least [`MIN_SIZE_ANCHOR`]) is the only one of that count on both sides
+/// (those that keep their order), pair them, and pair each smaller gap between them the same way.
+/// A gap that can't be split stays unpaired.
+fn pair_gap(original: &Program, rebuild: &Program, os: &[u64], rs: &[u64], out: &mut Vec<(u64, u64)>, depth: u32) {
+    if os.is_empty() || rs.is_empty() {
+        return;
+    }
+    if os.len() == rs.len() {
+        out.extend(os.iter().copied().zip(rs.iter().copied()));
+        return;
+    }
+    if os.len() > MAX_GAP || rs.len() > MAX_GAP || depth >= MAX_SPLITS {
+        return;
+    }
+    let sizes = |p: &Program, side: &[u64]| -> Vec<u32> { side.iter().map(|e| p.functions.get(e).map_or(0, |f| f.insn_count)).collect() };
+    let (so, sr) = (sizes(original, os), sizes(rebuild, rs));
+    let count = |v: &[u32]| {
+        let mut m: BTreeMap<u32, usize> = BTreeMap::new();
+        for s in v {
+            *m.entry(*s).or_default() += 1;
+        }
+        m
+    };
+    let (co, cr) = (count(&so), count(&sr));
+    let unique = |s: u32| s >= MIN_SIZE_ANCHOR && co.get(&s) == Some(&1) && cr.get(&s) == Some(&1);
+    // (index in os, index in rs) of each unique size, in the original's order.
+    let candidates: Vec<(usize, usize)> =
+        so.iter().enumerate().filter(|(_, s)| unique(**s)).filter_map(|(i, s)| sr.iter().position(|x| x == s).map(|j| (i, j))).collect();
+    // The longest run whose rebuild indexes rise too.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; candidates.len()];
+    for (k, &(_, j)) in candidates.iter().enumerate() {
+        let at = tails.partition_point(|&t| candidates.get(t).is_some_and(|c| c.1 < j));
+        if let Some(p) = prev.get_mut(k) {
+            *p = at.checked_sub(1).and_then(|p| tails.get(p).copied());
+        }
+        if at == tails.len() {
+            tails.push(k);
+        } else if let Some(t) = tails.get_mut(at) {
+            *t = k;
+        }
+    }
+    let mut kept = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied();
+    while let Some(k) = at {
+        if let Some(c) = candidates.get(k) {
+            kept.push(*c);
+        }
+        at = prev.get(k).copied().flatten();
+    }
+    if kept.is_empty() {
+        return;
+    }
+    kept.reverse();
+    let (mut from_o, mut from_r) = (0, 0);
+    for &(i, j) in &kept {
+        pair_gap(original, rebuild, os.get(from_o..i).unwrap_or(&[]), rs.get(from_r..j).unwrap_or(&[]), out, depth + 1);
+        if let (Some(o), Some(r)) = (os.get(i), rs.get(j)) {
+            out.push((*o, *r));
+        }
+        (from_o, from_r) = (i + 1, j + 1);
+    }
+    pair_gap(original, rebuild, os.get(from_o..).unwrap_or(&[]), rs.get(from_r..).unwrap_or(&[]), out, depth + 1);
 }
 
 fn percent(matched: u64, out_of: u64) -> f64 {
@@ -877,6 +949,43 @@ mod tests {
         let (ri, rp) = analyze(&unnamed_copies(3));
         let score = score_programs((&oi, &op), (&ri, &rp), &[], &NoControl).expect("score");
         assert!(score.functions.iter().all(|f| f.paired_by != Some(PairedBy::Order)), "{:?}", score.functions);
+    }
+
+    /// `a` calls unnamed functions of these many `inc eax` (then `mov eax,k; ret`), which lie
+    /// between `a` and `b`.
+    fn unnamed_sized(sizes: &[(usize, u8)]) -> Vec<(&'static str, Vec<u8>)> {
+        let mut funcs: Vec<(&'static str, Vec<u8>)> = vec![("a", vec![0; 5 * sizes.len() + 1])];
+        funcs.extend(sizes.iter().map(|&(n, k)| {
+            let mut v = [0xff, 0xc0].repeat(n);
+            v.extend_from_slice(&[0xb8, k, 0, 0, 0, 0xc3]);
+            ("", v)
+        }));
+        funcs.push(("b", add_one_two()));
+        let offsets = tk::program_facts::layout(funcs.iter().map(|f| f.1.len()));
+        let mut a = Vec::new();
+        for i in 0..sizes.len() {
+            a.push(0xe8);
+            a.extend_from_slice(&(offsets[1 + i] as i32 - (5 * i as i32 + 5)).to_le_bytes());
+        }
+        a.push(0xc3);
+        funcs[0].1 = a;
+        funcs
+    }
+
+    /// A gap with an extra function on one side still pairs the functions whose sizes are each
+    /// the only one of that size on both sides, in order, and then the equal runs between them;
+    /// the extra one stays unpaired. (An unnamed original against a rebuild named by its PDB
+    /// paired none of a gap like this.)
+    #[test]
+    fn a_gap_with_an_extra_function_pairs_the_rest_by_their_sizes() {
+        let (oi, op) = analyze(&unnamed_sized(&[(8, 1), (10, 1), (12, 1)]));
+        let (ri, rp) = analyze(&unnamed_sized(&[(8, 2), (15, 2), (10, 2), (12, 2)]));
+        let score = score_programs((&oi, &op), (&ri, &rp), &[], &NoControl).expect("score");
+        let by_order: Vec<usize> = score.functions.iter().filter(|f| f.paired_by == Some(PairedBy::Order)).map(|f| f.original.insns).collect();
+        assert_eq!(by_order.len(), 3, "{:?}", score.functions);
+        for f in score.functions.iter().filter(|f| f.paired_by == Some(PairedBy::Order)) {
+            assert_eq!(f.rebuild.as_ref().map(|r| r.insns), Some(f.original.insns), "{f:?}");
+        }
     }
 
     #[test]
