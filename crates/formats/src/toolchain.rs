@@ -43,6 +43,41 @@ pub struct Catalogue {
     pub exception: Vec<ExceptionTell>,
     pub program: Vec<setup::CompilerProgram>,
     pub get: Vec<setup::GetCompiler>,
+    pub usual: Vec<Usual>,
+}
+
+/// The compilers usually used for a processor's code, most usual first (a guess for a file that
+/// names none).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usual {
+    pub processors: Vec<String>,
+    /// `pe` or `elf`: only for files of that kind.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Only for a raw image whose first byte loads here.
+    #[serde(default)]
+    pub base: Option<u64>,
+    pub families: Vec<String>,
+    pub why: String,
+}
+
+/// The most specific `usual` entry that fits code for `processor` (an [`crate::binary::Arch`]
+/// name) in a file of `format`, loaded at `base` when it is a raw image: one that names the base,
+/// then one that names the format, then one for the processor alone.
+pub fn usual<'a>(cat: &'a Catalogue, processor: &str, format: Option<Format>, base: Option<u64>) -> Option<&'a Usual> {
+    let kind = match format {
+        Some(Format::Pe | Format::Coff) => Some("pe"),
+        Some(Format::Elf) => Some("elf"),
+        _ => None,
+    };
+    cat.usual
+        .iter()
+        .rev()
+        .filter(|u| u.processors.iter().any(|p| p == processor))
+        .filter(|u| u.base.is_none_or(|b| Some(b) == base))
+        .filter(|u| u.format.as_deref().is_none_or(|f| Some(f) == kind))
+        .max_by_key(|u| (u.base.is_some(), u.format.is_some()))
 }
 
 /// A compiler family's optimisation switches, and which levels make tail calls and align
@@ -639,6 +674,22 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), n, "a Rich product id is listed twice");
         assert!(cat.prologue.iter().all(|p| unhex(&p.bytes).is_some()));
+    }
+
+    /// A raw image's load address and a file's kind narrow the guess; code nothing fits gets none.
+    #[test]
+    fn the_usual_compiler_guess_takes_the_most_specific_entry() {
+        let cat = catalogue().unwrap();
+        let first = |p: &str, f: Option<Format>, b: Option<u64>| usual(cat, p, f, b).and_then(|u| u.families.first().cloned());
+        let cartridge = first("arm", None, Some(0x800_0000));
+        let elsewhere = first("arm", None, Some(0x1000));
+        assert!(cartridge.is_some() && elsewhere.is_some() && cartridge != elsewhere);
+        let windows = first("x86", Some(Format::Pe), None);
+        let linux = first("x86", Some(Format::Elf), None);
+        assert!(windows.is_some() && linux.is_some() && windows != linux);
+        assert_eq!(first("other", None, None), None);
+        // Every family guessed is one the catalogue can set up.
+        assert!(cat.usual.iter().flat_map(|u| &u.families).all(|f| cat.get.iter().any(|g| &g.family == f)));
     }
 
     #[test]

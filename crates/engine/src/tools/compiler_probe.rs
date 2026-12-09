@@ -45,7 +45,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: PROBE_TOOL,
         title: "Check the compiler",
-        summary: "Before a build, check the compiler set up for it (instruction matching): compile a small C function with it and the flags chosen, link it when the objects name nothing (Microsoft's: the linker names its version), then name what made the result the way native_toolchain_identify names the original's compiler. passed: it names the compiler and version app/accuracy/toolchain.json records for the original. failed: it names another compiler or version. unconfirmed: it names none, or one written another way. could_not_run: a step failed or ran out of time (its output is given). The compiler is toolchain.json's setup (engines_compilers_list, engines_compiler_install or engines_compiler_ask with save) unless program and family are given; the flags are flags, else the trial's (native_flags_trial), else the ones the tells suggest. Each step has seconds. save records the result, with every command and the tells found, in toolchain.json. Runs the compiler (Deep mode).",
+        summary: "Before a build, check the compiler set up for it (instruction matching): compile a small C function with it and the flags chosen, link it when the objects name nothing (Microsoft's: the linker names its version), then name what made the result the way native_toolchain_identify names the original's compiler. passed: it names the compiler and version app/accuracy/toolchain.json records for the original. failed: it names another compiler or version. unconfirmed: it names none, or one written another way. could_not_run: a step failed or ran out of time (its output is given). When the original's compiler is the person's word (stated), failed or unconfirmed for the original's processor still lets a build go ahead as best effort (best_effort says so). The compiler is toolchain.json's setup (engines_compilers_list, engines_compiler_install or engines_compiler_ask with save) unless program and family are given; the flags are flags, else the trial's (native_flags_trial), else the ones the tells suggest. Each step has seconds. save records the result, with every command and the tells found, in toolchain.json. Runs the compiler (Deep mode).",
         beginner: "Compiles a tiny test with the build's compiler and checks it is the original's.",
         toolset: Toolset::Setup,
         effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -144,6 +144,17 @@ pub fn verdict(original: Option<&NamedTool>, named: Option<&NamedTool>, processo
             format!("the probe names {}, and whether that is the original's {} can't be told from how each is written", shown(n), shown(o)),
         ),
     }
+}
+
+/// When a probe that didn't pass still lets a build go ahead: the original's compiler is the
+/// person's word (stated), so a compiler that can't be shown to be it is their answer taken as
+/// given. Never when the probe couldn't run or built for another processor. Says so in words.
+pub fn best_effort(probe: &ProbeRecord, original: Option<&NamedTool>, original_processor: Option<&str>) -> Option<String> {
+    let stated = original.is_some_and(|o| o.confidence == "stated");
+    let arch = |p: Option<&str>| p.and_then(craft_anything_formats::binary::Arch::from_name);
+    let other_processor = matches!((arch(original_processor), arch(probe.processor.as_deref())), (Some(a), Some(b)) if a != b);
+    (stated && !other_processor && (probe.result == "failed" || probe.result == "unconfirmed"))
+        .then(|| "The original's compiler is the person's word, so a build goes ahead with this one as best effort: its scores show how close it gets.".into())
 }
 
 fn excerpt(text: &str) -> String {
@@ -292,6 +303,9 @@ fn flags_of(given: Option<Vec<String>>, rec: Option<&ToolchainRecord>, family: &
         return (t.flags.clone(), "the trial's (native_flags_trial)");
     }
     let same_family = rec.and_then(|r| r.compiler.as_ref()).is_some_and(|c| c.family == family);
+    if let Some(r) = rec.filter(|r| same_family && !r.stated_flags.is_empty()) {
+        return (r.stated_flags.clone(), "the person's (stated with the compiler)");
+    }
     match rec.and_then(|r| r.flags.as_ref()).filter(|f| same_family && !f.suggested.is_empty()) {
         Some(f) => (f.suggested.clone(), "the tells' suggestion"),
         None if same_family => (Vec::new(), "none (the compiler's defaults)"),
@@ -373,14 +387,16 @@ fn native_compiler_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         processor: processor.clone(),
         at_ms: now_ms(),
     };
+    let best_effort = best_effort(&record, original.as_ref(), original_processor.as_deref());
     let mut result = json!({
+        "best_effort": best_effort,
         "result": v.word(),
         "summary": format!("{}: {why}.", match v {
             Verdict::Passed => "Passed",
             Verdict::Failed => "Failed",
             Verdict::Unconfirmed => "Unconfirmed",
             Verdict::CouldNotRun => "Couldn't run the probe",
-        }),
+        }) + &best_effort.as_ref().map_or_else(String::new, |b| format!(" {b}")),
         "compiler": compiler,
         "flags": flags,
         "flags_from": flags_from,
@@ -559,6 +575,46 @@ mod tests {
         assert!(flags_of(None, Some(&gcc), "ido").0.is_empty());
         assert_eq!(flags_of(None, Some(&gcc), "gcc").0, vec!["-mips3".to_string()]);
         assert_eq!(flags_of(Some(vec!["-O1".into()]), Some(&gcc), "ido").0, vec!["-O1".to_string()]);
+        // The person's flags, stated with the compiler, come before the tells' guess.
+        let mut stated = gcc.clone();
+        stated.stated_flags = vec!["-O1".into()];
+        assert_eq!(flags_of(None, Some(&stated), "gcc").0, vec!["-O1".to_string()]);
+        assert!(flags_of(None, Some(&stated), "ido").0.is_empty());
+    }
+
+    /// A probe that didn't pass lets a build go ahead only when the original's compiler is the
+    /// person's word, and only for the original's processor.
+    #[test]
+    fn a_stated_compiler_builds_as_best_effort_for_its_own_processor_only() {
+        let probe = |result: &str, processor: &str| ProbeRecord {
+            result: result.into(),
+            why: "the probe names IDO 7.1, another version".into(),
+            program: "cc".into(),
+            runs_in: "host".into(),
+            flags: Vec::new(),
+            flags_from: String::new(),
+            commands: Vec::new(),
+            named: None,
+            original: None,
+            tells: Vec::new(),
+            processor: Some(processor.into()),
+            at_ms: 0,
+        };
+        let original = |confidence: &str| NamedTool {
+            family: "ido".into(),
+            name: "IDO".into(),
+            version: Some("5.3".into()),
+            product: None,
+            confidence: confidence.into(),
+            because: vec![],
+        };
+        let stated = original("stated");
+        for r in ["failed", "unconfirmed"] {
+            assert!(best_effort(&probe(r, "mips"), Some(&stated), Some("mips")).is_some_and(|b| b.contains("person")), "{r}");
+        }
+        assert!(best_effort(&probe("could_not_run", "mips"), Some(&stated), Some("mips")).is_none());
+        assert!(best_effort(&probe("failed", "x86_64"), Some(&stated), Some("mips")).is_none());
+        assert!(best_effort(&probe("failed", "mips"), Some(&original("high")), Some("mips")).is_none());
     }
 
     #[test]

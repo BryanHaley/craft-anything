@@ -385,6 +385,41 @@ name = ".mdebug"
 compiler = "ido"
 name_shown = "MIPS IDO or MIPSpro (SGI's IRIX compilers), or a GNU toolchain set to write ECOFF debug data"
 
+# The compilers usually used for a processor's code, most usual first: only a guess, offered when
+# nothing in a file names its compiler, so the person can be asked with a likely answer. `format`
+# (pe, elf) and `base` (where a raw image's first byte loads) narrow an entry; the most specific
+# entry that fits is used.
+[[usual]]
+processors = ["mips", "mips64"]
+families = ["ido", "gcc"]
+why = "big-endian MIPS code is mostly the Nintendo 64's and SGI IRIX's, built with SGI's IDO; GCC built the rest"
+[[usual]]
+processors = ["mipsel", "mips64el"]
+families = ["gcc"]
+why = "little-endian MIPS code (PlayStation, PSP, routers) was mostly built with GCC"
+[[usual]]
+processors = ["arm"]
+base = 0x8000000
+families = ["agbcc", "gcc"]
+why = "ARM code loaded at 0x8000000 is a Game Boy Advance cartridge's, mostly built with agbcc (GCC 2.9 for the GBA) or later GCC"
+[[usual]]
+processors = ["arm", "arm64"]
+families = ["gcc", "clang"]
+why = "ARM code is mostly built with GCC or Clang"
+[[usual]]
+processors = ["ppc", "ppc64"]
+families = ["codewarrior", "gcc"]
+why = "PowerPC console and classic Mac code was mostly built with Metrowerks CodeWarrior; GCC built the rest"
+[[usual]]
+processors = ["x86", "x86_64"]
+format = "pe"
+families = ["msvc", "gcc", "clang"]
+why = "Windows programs are mostly built with Microsoft Visual C++, some with MinGW GCC or Clang"
+[[usual]]
+processors = ["x86", "x86_64"]
+families = ["gcc", "clang"]
+why = "x86 code outside Windows is mostly built with GCC or Clang"
+
 # Function start idioms: the bytes most functions begin with, as a weak tell.
 [[prologue]]
 bytes = "8bff558bec"

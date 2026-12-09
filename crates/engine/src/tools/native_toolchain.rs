@@ -31,7 +31,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         TOOLCHAIN_TOOL,
         "Which compiler built it",
-        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell; stated then records the compiler the person knows built it (a decompilation project's build says so), as their word, with confidence stated, so a probe can be checked against it. A file that names its compiler keeps its own answer. save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
+        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell. Then, or when only a weak tell names one, guess gives the best guess (what is usual for the processor, or the weak tell), its confidence, and a question for the person (core_person_ask). stated records their answer (compiler, version, build flags), even approximate, as their word with confidence stated: the setup, probe and build go ahead on it as best effort. A file that names its compiler surely keeps its own answer. save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
         "Find out which compiler, and which version, built a program.",
         Toolset::Native,
         Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -68,19 +68,31 @@ pub struct Stated {
     /// The version as the compiler writes it (`2.9-arm-000512`), when known.
     #[serde(default)]
     pub version: Option<String>,
-    /// Where the person knows it from (a project's Makefile, its README).
+    /// Where the person knows it from (a project's Makefile, its README), or that it is their
+    /// best guess.
     pub because: String,
+    /// The build flags as the person knows them (`-O2`, `-mips2`), when they do: used as given.
+    #[serde(default)]
+    pub flags: Vec<String>,
 }
 
-/// Records a stated compiler where the file named none; with one named, says why it was kept.
+/// The most build flags a person can state.
+const MAX_STATED_FLAGS: usize = 64;
+
+/// Records a stated compiler where the file named none, or named one only by a weak tell (a habit
+/// or a borrowed string); with one named surely, says why it was kept.
 fn apply_stated(rec: &mut ToolchainRecord, s: &Stated) -> Option<String> {
-    if let Some(c) = &rec.compiler {
+    if let Some(c) = rec.compiler.as_ref().filter(|c| c.confidence != "low") {
         return Some(format!(
             "The file names {} {}, so its own answer is kept over the one stated.",
             c.name,
             c.version.as_deref().unwrap_or("(version not named)")
         ));
     }
+    if let Some(weak) = rec.compiler.take() {
+        rec.others.insert(0, weak);
+    }
+    rec.stated_flags = s.flags.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
     let family = s.family.trim().to_ascii_lowercase();
     rec.tells.push(ToolchainTell {
         kind: "stated".into(),
@@ -98,6 +110,69 @@ fn apply_stated(rec: &mut ToolchainRecord, s: &Stated) -> Option<String> {
     });
     rec.unknown_because = None;
     None
+}
+
+/// The catalogue's name for a compiler family, else the family.
+fn family_name(cat: &toolchain::Catalogue, family: &str) -> String {
+    cat.get.iter().find(|g| g.family == family).map_or_else(|| family.to_string(), |g| g.name.clone())
+}
+
+/// For a file whose compiler is unknown or named only by a weak tell: the best guess, how sure it
+/// is and why, and the question to put to the person, whose answer (even approximate) is then
+/// stated. `None` when the compiler is named surely or stated.
+fn guess(rec: &ToolchainRecord, file: &str, format: Option<binary::Format>, base: Option<u64>) -> Option<Value> {
+    let weak = match &rec.compiler {
+        None => None,
+        Some(c) if c.confidence == "low" => Some(c),
+        Some(_) => return None,
+    };
+    let cat = toolchain::catalogue().ok()?;
+    let usual = rec.processor.as_deref().and_then(|p| toolchain::usual(cat, p, format, base));
+    let mut families: Vec<(String, String)> = Vec::new();
+    if let Some(c) = weak {
+        let tells: Vec<&str> = c.because.iter().filter_map(|&i| rec.tells.get(i)).map(|t| t.found.as_str()).collect();
+        families.push((c.family.clone(), format!("a weak tell: {}", tells.join("; "))));
+    }
+    for f in usual.map(|u| u.families.as_slice()).unwrap_or_default() {
+        if !families.iter().any(|(g, _)| g == f) {
+            families.push((f.clone(), usual.map(|u| u.why.clone()).unwrap_or_default()));
+        }
+    }
+    let Some((best, why)) = families.first().cloned() else {
+        return Some(json!({
+            "best": null,
+            "confidence": "none",
+            "why": "nothing in the file names a compiler, and the catalogue has no usual compiler for its processor",
+            "ask": ask(file, None, &[]),
+        }));
+    };
+    let others: Vec<String> = families.iter().skip(1).map(|(f, _)| f.clone()).collect();
+    let best_name = family_name(cat, &best);
+    Some(json!({
+        "best": best,
+        "name": best_name,
+        "confidence": "low",
+        "why": why,
+        "others": others,
+        "ask": ask(file, Some((&best, &best_name, &why)), &others),
+    }))
+}
+
+/// The question for the person, with likely answers, and what to do with what they say.
+fn ask(file: &str, best: Option<(&str, &str, &str)>, others: &[String]) -> Value {
+    let guess = best.map_or_else(String::new, |(_, name, why)| format!(" My best guess is {name}, with low confidence ({why})."));
+    let mut answers: Vec<String> = best.map(|(f, _, _)| format!("{f} (the guess)")).into_iter().collect();
+    answers.extend(others.iter().cloned());
+    answers.push("I don't know: go with the best guess".into());
+    json!({
+        "question": format!(
+            "Nothing in {file} names the compiler that built it.{guess} Which compiler built it, which version, and with what build flags, if you know? An approximate answer is fine; it will be used as you give it."
+        ),
+        "answers": answers,
+        "then": format!(
+            "Run {TOOLCHAIN_TOOL} again with save and stated {{family, version, flags, because}} from the answer, as given, even if approximate. If the person doesn't know or no one answers, state the best guess with because saying it is a guess. The build then goes ahead on it as best effort."
+        ),
+    })
 }
 
 fn named(n: &toolchain::Named) -> NamedTool {
@@ -128,6 +203,7 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         others: t.others.iter().map(named).collect(),
         unknown_because: t.unknown_because.clone(),
         flags: flags.map(flags_record),
+        stated_flags: Vec::new(),
         trial: None,
         setup: None,
     }
@@ -245,9 +321,14 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     ctx.report(None, "Measuring the code's shape for its flags".to_string());
     let shape = shape_of(ctx, &img, &data, p.path.as_deref().map(Path::new));
     ctx.cancel.check()?;
-    // The flags are judged for the compiler named, else the one the person states.
+    if p.stated.as_ref().is_some_and(|s| s.flags.len() > MAX_STATED_FLAGS) {
+        return Err(ToolError::invalid(format!("at most {MAX_STATED_FLAGS} stated flags")));
+    }
+    // The flags are judged for the compiler named surely, else the one the person states, else
+    // the one a weak tell names.
     let stated_family = p.stated.as_ref().map(|s| s.family.trim().to_ascii_lowercase());
-    let family = found.compiler.as_ref().map(|c| c.family.as_str()).or(stated_family.as_deref());
+    let sure = found.compiler.as_ref().filter(|c| c.confidence != "low").map(|c| c.family.as_str());
+    let family = sure.or(stated_family.as_deref()).or(found.compiler.as_ref().map(|c| c.family.as_str()));
     let flags = toolchain::flags::judge(bin, &data, &producers, family, shape.as_ref().ok().map(|s| &s.0)).map_err(ToolError::internal)?;
     let file = p
         .path
@@ -257,6 +338,8 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
     rec.processor = processor_of(bin.arch);
     let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s));
+    let base = p.raw.as_ref().and_then(|r| address(&r.base));
+    let guessed = guess(&rec, &file, p.raw.is_none().then_some(bin.format), base);
 
     let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
     let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]
@@ -273,7 +356,14 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .as_ref()
         .filter(|c| c.confidence == "stated")
         .map_or_else(String::new, |c| format!(" Stated by the person: {} {}.", c.name, c.version.as_deref().unwrap_or("(version not said)")))
-        + &format!(" Flags: {}.", flag_words.join("; "));
+        + &format!(" Flags: {}.", flag_words.join("; "))
+        + &guessed.as_ref().map_or_else(String::new, |g| match g["name"].as_str() {
+            Some(name) => format!(
+                " Best guess: {name} (low confidence: {}). Ask the person what built it (core_person_ask with guess.ask) and run again with stated: their answer is used as given.",
+                g["why"].as_str().unwrap_or_default()
+            ),
+            None => " No guess for this processor: ask the person what built it (core_person_ask with guess.ask) and run again with stated.".into(),
+        });
     let mut result = serde_json::to_value(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
     let mut limits = vec![Limitation::new(
         "tells_can_be_borrowed",
@@ -282,19 +372,27 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if let Some(note) = kept_own {
         limits.push(Limitation::new("stated_not_used", note));
     }
-    if found.compiler.is_none() {
+    if found.compiler.as_ref().is_none_or(|c| c.confidence == "low") {
         match (&rec.compiler, &p.stated) {
-            (Some(c), Some(_)) => limits.push(Limitation::new(
+            (Some(c), Some(_)) if c.confidence == "stated" => limits.push(Limitation::new(
                 "compiler_stated",
                 format!(
-                    "The file names no compiler ({}); {} {} is the person's word, not something read from the file.",
-                    found.unknown_because.clone().unwrap_or_default(),
+                    "The file names no compiler surely ({}); {} {} is the person's word, not something read from the file, so a build on it is best effort.",
+                    found.unknown_because.clone().unwrap_or_else(|| "only a weak tell".into()),
                     c.name,
                     c.version.as_deref().unwrap_or("(version not said)")
                 ),
             )),
-            _ => limits.push(Limitation::new("unknown", found.unknown_because.clone().unwrap_or_default())),
+            _ if found.compiler.is_none() => limits.push(Limitation::new("unknown", found.unknown_because.clone().unwrap_or_default())),
+            _ => {}
         }
+    }
+    if let (Some(g), Value::Object(m)) = (&guessed, &mut result) {
+        limits.push(Limitation::new(
+            "compiler_guessed",
+            "The guess is what is usual for this kind of code, not something the file says; the person's answer, even approximate, is used over it.",
+        ));
+        m.insert("guess".into(), g.clone());
     }
     if let Ok((_, Some(note))) = &shape {
         limits.push(note.clone());
@@ -337,19 +435,67 @@ mod tests {
     /// What the tool saves is what `accuracy::read` takes back: every field of the answer kept.
     #[test]
     fn a_stated_compiler_fills_only_an_unknown_one() {
-        let s = Stated { family: "AGBCC".into(), version: Some("2.9-arm-000512".into()), because: "the project's Makefile".into() };
+        let s = Stated {
+            family: "AGBCC".into(),
+            version: Some("2.9-arm-000512".into()),
+            because: "the project's Makefile".into(),
+            flags: vec![" -O2 ".into(), String::new()],
+        };
         let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
         let mut rec = record("rom.gba", "ab", &t, None);
         assert_eq!(apply_stated(&mut rec, &s), None);
         let c = rec.compiler.clone().unwrap_or_else(|| panic!("no compiler recorded"));
         assert_eq!((c.family.as_str(), c.version.as_deref(), c.confidence.as_str()), ("agbcc", Some("2.9-arm-000512"), "stated"));
         assert!(rec.tells.get(c.because[0]).is_some_and(|t| t.kind == "stated" && t.found.contains("Makefile")));
-        // A file that names its own compiler keeps it.
-        let gcc =
-            toolchain::Named { family: "gcc".into(), name: "GCC".into(), version: Some("13.3.0".into()), product: None, confidence: "high", because: vec![] };
-        let mut named = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc), ..t }, None);
+        assert_eq!(rec.stated_flags, vec!["-O2".to_string()]);
+        // A file that names its own compiler surely keeps it; one named by a weak tell yields to
+        // the person's word, and is kept among the others.
+        let gcc = |confidence| toolchain::Named {
+            family: "gcc".into(),
+            name: "GCC".into(),
+            version: Some("13.3.0".into()),
+            product: None,
+            confidence,
+            because: vec![],
+        };
+        let mut named = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc("high")), ..t.clone() }, None);
         assert!(apply_stated(&mut named, &s).is_some());
         assert_eq!(named.compiler.map(|c| c.family), Some("gcc".to_string()));
+        let mut weak = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc("low")), ..t }, None);
+        assert_eq!(apply_stated(&mut weak, &s), None);
+        assert_eq!(weak.compiler.map(|c| c.confidence), Some("stated".to_string()));
+        assert!(weak.others.iter().any(|o| o.family == "gcc"));
+    }
+
+    /// A file that names no compiler gets the usual one for its code as a low-confidence guess,
+    /// with a question for the person; one named by a weak tell is the guess; one named surely
+    /// or stated gets no question.
+    #[test]
+    fn an_unknown_compiler_gets_a_guess_and_a_question() {
+        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let mut rom = record("game.z64", "ab", &t, None);
+        rom.processor = Some("mips".into());
+        let g = guess(&rom, "game.z64", None, Some(0x8000_0400)).unwrap_or_else(|| panic!("no guess"));
+        assert_eq!(g["confidence"], "low");
+        assert!(g["best"].is_string() && g["why"].as_str().is_some_and(|w| !w.is_empty()));
+        assert!(g["ask"]["question"].as_str().is_some_and(|q| q.contains("game.z64") && q.contains("approximate")));
+        assert!(g["ask"]["answers"].as_array().is_some_and(|a| a.len() >= 2));
+        // Nothing usual for the processor: still a question, with no guess.
+        let mut odd = rom.clone();
+        odd.processor = Some("m68k".into());
+        let g = guess(&odd, "x", None, None).unwrap_or_else(|| panic!("no question"));
+        assert!(g["best"].is_null() && g["ask"]["question"].is_string());
+        // A weak tell is the best guess.
+        let mut weak = rom.clone();
+        weak.compiler = Some(NamedTool { family: "gcc".into(), name: "GCC".into(), version: None, product: None, confidence: "low".into(), because: vec![] });
+        assert_eq!(guess(&weak, "x", None, None).map(|g| g["best"].clone()), Some(json!("gcc")));
+        for confidence in ["high", "medium", "stated"] {
+            let mut sure = weak.clone();
+            if let Some(c) = &mut sure.compiler {
+                c.confidence = confidence.into();
+            }
+            assert!(guess(&sure, "x", None, None).is_none(), "{confidence}");
+        }
     }
 
     #[test]

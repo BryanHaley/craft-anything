@@ -1098,6 +1098,18 @@ also in byte-swapped words, as the static recompilation keeps its strings. The R
 low: the tells suggest `-O2`, while SM64's game code was built with `-g` and pokeemerald's with
 agbcc's own defaults; the hybrids use the suggestion as toolchain.json records it.
 
+With nothing stated, or only a weak tell (a habit, a borrowed string), `native_toolchain_identify`
+gives a `guess`: the best guess (the weak tell, else what the catalogue's `usual` table says is
+usual for the processor, narrowed by a PE or ELF and a raw image's load address), its confidence
+(always low) and a question for the person with likely answers (`core_person_ask`). Live: SM64's
+ROM gets IDO, then GCC; pokeemerald's (at 0x8000000) gets agbcc, then GCC. The person's answer,
+even wrong or approximate, is stated with any build flags and used as given: the setup takes
+the nearest version of the family when none closer is here, the probe uses the stated flags,
+and a probe that fails or is unconfirmed for the original's processor still lets the hybrid
+build, which says it is best effort. Live: pokeemerald stated as "agbcc 3.0, -O2" (a wrong
+version) probed as failed (agbcc 2.9-arm-000512 found), and the hybrid built 10 functions and
+scored each (3 exact), marked best effort. The bench's own records were put back afterwards.
+
 Context against the hidden truth (debug info, maps): function starts precision/recall P1
 0.92/0.84, P2 0.81/1.00, P3 0.62/0.77, P4 0.61/0.07; P2's prototypes have the right argument count
 81% of the time and its structure fields fall on a true member 97% of the time; units pair

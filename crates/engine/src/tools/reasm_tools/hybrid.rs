@@ -46,7 +46,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: HYBRID_TOOL,
             title: "Build some functions from C",
-            summary: "Build a portable split (native_reasm_split) with chosen functions compiled from C instead of assembled (instruction matching, partial re-assembly): each with app/accuracy/toolchain.json's compiler and the flags its probe passed with (native_compiler_probe must have passed), plus flags the C needs (include folders, defines). Everything else is assembled as in the moved build, and all is linked once: the C function goes where its assembly was in the moved code, and calls to it go to it. A function qualifies only when no other code uses a label inside it (a jump table, a branch into it). The C's names for the original's functions and data come from symbols (a function's name becomes its moved label; anything else stays its address); its writable data is left out, so it must be declared extern. Writes hybrid.json (the functions, their sources and the commands), build-hybrid/ with the program under its own name and build-hybrid.cmd/.sh, and scores each C function against its assembly in the moved build (matching instructions, as native_instructions_compare counts them). Runs the compiler, assembler and linker (Deep mode).",
+            summary: "Build a portable split (native_reasm_split) with chosen functions compiled from C instead of assembled (instruction matching, partial re-assembly): each with app/accuracy/toolchain.json's compiler and the flags its probe passed with (native_compiler_probe must have passed; when the original's compiler is the person's word, a probe that failed or was unconfirmed for the original's processor is enough, and the build says it is best effort), plus flags the C needs (include folders, defines). Everything else is assembled as in the moved build, and all is linked once: the C function goes where its assembly was in the moved code, and calls to it go to it. A function qualifies only when no other code uses a label inside it (a jump table, a branch into it). The C's names for the original's functions and data come from symbols (a function's name becomes its moved label; anything else stays its address); its writable data is left out, so it must be declared extern. Writes hybrid.json (the functions, their sources and the commands), build-hybrid/ with the program under its own name and build-hybrid.cmd/.sh, and scores each C function against its assembly in the moved build (matching instructions, as native_instructions_compare counts them). Runs the compiler, assembler and linker (Deep mode).",
             beginner: "Rebuilds the program with some functions made from your C code and the rest from assembly, and says how close each C function is.",
             toolset: Toolset::Native,
             effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -125,6 +125,10 @@ pub struct Record {
     /// toolchain.json's flags (those its probe passed with), then the C's own.
     pub flags: Vec<String>,
     pub flags_from: String,
+    /// Why the compiler is used though its probe didn't pass: the original's is the person's
+    /// word, so this is their answer taken as given (best effort).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_effort: Option<String>,
     #[serde(default)]
     pub extra_flags: Vec<String>,
     #[serde(default)]
@@ -212,8 +216,10 @@ fn is_arm(m: &Manifest) -> bool {
     p.contains("arm") || p.contains("thumb")
 }
 
-/// The compiler toolchain.json sets up, its flags and where they came from, once its probe passed.
-fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String), ToolError> {
+/// The compiler toolchain.json sets up, its flags and where they came from, once its probe passed
+/// (or, for an original's compiler the person stated, didn't but may go ahead as best effort,
+/// with why).
+fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String, Option<String>), ToolError> {
     let ws = workspace(ctx)?;
     let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
     let rec = accuracy::read_toolchain(&path).map_err(|e| {
@@ -229,7 +235,9 @@ fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String), ToolError> {
     let probe = setup_rec.and_then(|s| s.probe.clone()).ok_or_else(|| {
         ToolError::new(ErrorCode::FeatureMissing, "The compiler set up hasn't been probed").with_remediation("Run native_compiler_probe first.")
     })?;
-    if probe.result != "passed" || probe.program != found.program {
+    let best_effort = super::super::compiler_probe::best_effort(&probe, rec.compiler.as_ref(), rec.processor.as_deref())
+        .map(|b| format!("{b} The probe {}: {}.", probe.result, probe.why));
+    if (probe.result != "passed" && best_effort.is_none()) || probe.program != found.program {
         let why = if probe.program == found.program {
             format!("its probe {}: {}", probe.result, probe.why)
         } else {
@@ -239,7 +247,8 @@ fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String), ToolError> {
             .with_remediation("Set up the original's compiler and run native_compiler_probe until it passes."));
     }
     let compiler = Compiler { family: found.family, program: found.program, runs_in: found.runs_in, version: found.version };
-    Ok((compiler, probe.flags, format!("toolchain.json (the flags its probe passed with: {})", probe.flags_from)))
+    let from = if best_effort.is_some() { "the flags it was probed with" } else { "the flags its probe passed with" };
+    Ok((compiler, probe.flags, format!("toolchain.json ({from}: {})", probe.flags_from), best_effort))
 }
 
 fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -254,12 +263,13 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let deadline = started + Duration::from_secs(p.seconds);
     let folder = folder_of(&p.folder)?;
     let mut m = load_manifest(&folder)?;
-    let (compiler, flags, flags_from) = set_up(ctx)?;
+    let (compiler, flags, flags_from, best_effort) = set_up(ctx)?;
     let mut rec = load_record(&folder)?.unwrap_or(Record {
         version: RECORD_VERSION,
         compiler: compiler.clone(),
         flags: Vec::new(),
         flags_from: String::new(),
+        best_effort: None,
         extra_flags: Vec::new(),
         env: BTreeMap::new(),
         symbols: BTreeMap::new(),
@@ -268,6 +278,7 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     rec.compiler = compiler;
     rec.flags = flags;
     rec.flags_from = flags_from;
+    rec.best_effort = best_effort;
     if let Some(f) = p.flags {
         rec.extra_flags = f;
     }
@@ -328,10 +339,11 @@ fn native_reasm_swap(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     // The compiler may have been set up again since: the build uses what toolchain.json says now.
     if rec.functions.iter().any(|f| f.from == "c") {
-        let (compiler, flags, flags_from) = set_up(ctx)?;
+        let (compiler, flags, flags_from, best_effort) = set_up(ctx)?;
         rec.compiler = compiler;
         rec.flags = flags;
         rec.flags_from = flags_from;
+        rec.best_effort = best_effort;
     }
     let out = make(ctx, &folder, &mut m, &rec, deadline)?;
     write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
@@ -1004,7 +1016,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
     write(&folder.join(sname), stext.as_bytes())?;
-    let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags});
+    let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags, "best_effort": rec.best_effort});
     if let Some((line, why)) = &built.failed {
         return Ok(json!({
             "summary": "The hybrid build failed".to_string(),
@@ -1029,7 +1041,8 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let scores = score(ctx, folder, m, &from_c)?;
     let total_c = from_c.len();
     Ok(json!({
-        "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly", Layout::Hybrid.dir()),
+        "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly", Layout::Hybrid.dir())
+            + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}")),
         "built": true,
         "program": format!("{}/{name}", Layout::Hybrid.dir()),
         "from_c": total_c,

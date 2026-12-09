@@ -583,6 +583,9 @@ pub struct ToolchainRecord {
     /// The flags its tells point to (version 2 on); `None` when they weren't looked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<FlagsRecord>,
+    /// The build flags the person states for the original (with a stated compiler), as given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stated_flags: Vec<String>,
     /// The flags trial and error chose (`native_flags_trial`), with every candidate's score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialRecord>,
