@@ -398,6 +398,8 @@ impl Program {
         for e in &bin.exports {
             seeds.push((clean(e.addr), "export"));
         }
+        // A cartridge's handlers are in pointer tables nothing calls through directly.
+        seeds.extend(table_seeds(img, mode, limits).into_iter().map(|a| (a, "code_pointer")));
         for &f in &bin.function_starts {
             seeds.push((clean(f), "function_starts"));
         }
@@ -1527,6 +1529,54 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     out
 }
 
+/// Function starts a raw ARM image (a cartridge) keeps in its tables: a 4-byte word in it that
+/// points into its code at an instruction saving the return address, which starts a function
+/// (`push {…, lr}` for Thumb, where the word has its low bit set; `stmfd sp!, {…, lr}` for ARM).
+/// Pokémon Emerald's tasks, callbacks and handlers are reached only so; 6,995 of the 6,997 such
+/// words in it are function starts in its symbols. Only for a raw image: a program with headers
+/// names its functions in other ways, and its relocations say which words are pointers.
+fn table_seeds(img: &Image, mode: Mode, limits: &Limits) -> Vec<u64> {
+    if img.bin.format != Format::Raw || !matches!(mode, Mode::T32 | Mode::A32) || img.bin.arch.big_endian() {
+        return Vec::new();
+    }
+    let regions: Vec<(u64, u64, u64)> = if img.bin.sections.is_empty() {
+        img.bin.segments.iter().map(|g| (g.addr, g.file_offset, g.file_size.min(g.size))).collect()
+    } else {
+        img.bin.sections.iter().filter_map(|s| Some((s.addr, s.file_offset?, s.file_size))).collect()
+    };
+    let starts = |t: u64| -> bool {
+        match mode {
+            Mode::T32 => img.read(t, 2).is_some_and(|b| b.get(1) == Some(&0xb5)),
+            _ => img.read(t, 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).is_some_and(|w| (w & 0xffff_4000) == 0xe92d_4000),
+        }
+    };
+    let mut out = BTreeSet::new();
+    let mut budget = limits.max_data_scan;
+    for (addr, off, len) in regions {
+        let (Ok(off), Ok(len)) = (usize::try_from(off), usize::try_from(len)) else { continue };
+        let n = len.min(budget);
+        budget -= n;
+        let Some(bytes) = img.data.get(off..off.saturating_add(n).min(img.data.len())) else { continue };
+        let first = ((4 - (addr % 4)) % 4) as usize;
+        let (words, _) = bytes.get(first..).unwrap_or_default().as_chunks::<4>();
+        for w in words {
+            let v = u64::from(u32::from_le_bytes(*w));
+            let thumb = v & 1 == 1;
+            if thumb != (mode == Mode::T32) {
+                continue;
+            }
+            let t = v & !1;
+            if img.is_exec(t) && starts(t) && out.len() < limits.max_functions {
+                out.insert(t);
+            }
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
     let bin = &img.bin;
     let ptr = img.pointer_size();
@@ -1663,6 +1713,33 @@ mod tests {
         }
         // Found through the table itself, not only by being called.
         assert_eq!(p.functions.get(&(tk::formats::GO_TEXT_VA + 0x40)).map(|f| f.discovered_by), Some("go_pclntab"));
+    }
+
+    /// A raw Thumb cartridge reaches two handlers only through a table of odd pointers: both are
+    /// found. A word pointing at an instruction that saves no return address, or an even one
+    /// (ARM code, which a Thumb image doesn't decode), isn't taken for a start.
+    #[test]
+    fn a_cartridges_pointer_table_finds_its_handlers() {
+        const BASE: u64 = 0x0800_0000;
+        let mut rom = vec![0u8; 0x400];
+        // Handlers: push {r4, lr}; movs r0, #1; pop {r4, pc}.
+        for at in [0x100usize, 0x140] {
+            rom[at..at + 6].copy_from_slice(&[0x10, 0xb5, 0x01, 0x20, 0x10, 0xbd]);
+        }
+        // Not a start: movs r0, #2; bx lr.
+        rom[0x180..0x184].copy_from_slice(&[0x02, 0x20, 0x70, 0x47]);
+        let words = [BASE + 0x101, BASE + 0x141, BASE + 0x181, BASE + 0x140];
+        for (i, w) in words.iter().enumerate() {
+            let at = 0x300 + i * 4;
+            rom[at..at + 4].copy_from_slice(&(*w as u32).to_le_bytes());
+        }
+        let img = Image::raw_as(Arc::from(rom), Mode::T32, BASE);
+        let p = Program::analyze(&img, &Limits::default(), &NoControl).unwrap_or_else(|e| panic!("{e:?}"));
+        for at in [0x100, 0x140] {
+            assert_eq!(p.functions.get(&(BASE + at)).map(|f| f.discovered_by), Some("code_pointer"), "{at:#x}");
+        }
+        assert!(!p.functions.contains_key(&(BASE + 0x180)));
+        assert_eq!(table_seeds(&img, Mode::T32, &Limits::default()), [BASE + 0x100, BASE + 0x140]);
     }
 
     #[test]
