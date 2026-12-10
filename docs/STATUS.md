@@ -1162,8 +1162,10 @@ matching mode (a run's engine had dropped the mode, goal and stall limit; fixed)
 goal and stall limit in the project, and checks with `match` alone; the builder asks about an
 unknown compiler with its guess and confidence, records the answer as stated and builds on it;
 a GBA homebrew (µCity Advance) and a Win32 game (doomgeneric) get through the compiler, split
-and library phases. Not checked live: a stall and its message, and any build to its goal. With
-Auto mode on, the compiler question is answered "decide yourself" instead of reaching the person.
+and library phases. Not checked live: a stall and its message, and any build to its goal. The
+compiler question (`core_person_ask` with `compiler: true`) reaches the person in a matching
+build even with Auto mode on, and a stated compiler is written as the person's word only when
+they answered it (tested; found live, where Auto mode had answered for them).
 
 Also, checked live 2026-12-09:
 - A raw ARM image's pointer tables seed function starts. Pokémon Emerald's split finds 13,276
