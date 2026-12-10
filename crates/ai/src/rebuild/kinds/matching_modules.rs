@@ -109,13 +109,27 @@ fn score_module(cx: &mut CheckCx, inv: &Inventory, m: &Module) -> Result<ModuleS
                 row.note = e.message;
             }
         }
+    } else if let Some(why) = not_matched_yet(&folder) {
+        row.state = "not_matched_yet";
+        row.note = format!("not matched yet: {why}");
     } else {
         row.note = "not started: no split (native_reasm_split) or whole build (native_reasm_whole) in its folder yet".into();
     }
     if row.out_of == 0 {
-        row.out_of = size_of(cx, &folder, &original).unwrap_or(0);
+        match size_of(cx, &folder, &original) {
+            Some(n) => row.out_of = n,
+            // Counted as nothing, and said: the share can't weigh what wasn't measured.
+            None => row.note = format!("{}; its own instructions couldn't be measured, so the share leaves it out", row.note),
+        }
     }
     Ok(row)
+}
+
+/// Why a module can't be matched yet, when its toolchain.json names a compiler the catalogue has
+/// no entry for (or names none after it was identified).
+fn not_matched_yet(folder: &Path) -> Option<String> {
+    let rec = craft_anything_engine::accuracy::read_toolchain(&folder.join("toolchain.json")).ok()?;
+    craft_anything_formats::toolchain::entry::matchable(rec.compiler.as_ref().map(|c| c.family.as_str())).err()
 }
 
 /// Copy the original's folder and put each rebuilt module in its original's place: the main
@@ -225,6 +239,21 @@ mod tests {
 
     fn row(name: &str, matched: u64, out_of: u64) -> ModuleShare {
         ModuleShare { name: name.into(), state: "hybrid", matched, out_of, note: String::new(), built: None }
+    }
+
+    /// A module whose compiler the catalogue has no entry for says it's not matched yet, and why;
+    /// one with an entry, or not identified yet, doesn't.
+    #[test]
+    fn a_module_no_entry_covers_is_listed_as_not_matched_yet() {
+        let dir = std::env::temp_dir().join(format!("craft-anything-nmy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |family: &str| json!({"original": "x.dll", "sha256": "", "compiler": {"family": family, "name": family, "confidence": "high"}}).to_string();
+        assert_eq!(not_matched_yet(&dir), None, "nothing identified yet");
+        std::fs::write(dir.join("toolchain.json"), rec("nim")).unwrap();
+        assert!(not_matched_yet(&dir).is_some_and(|w| w.contains("nim") && w.contains("not matched yet")));
+        std::fs::write(dir.join("toolchain.json"), rec("msvc")).unwrap();
+        assert_eq!(not_matched_yet(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A big module weighs more than a small one, and one not started counts 0 of all of its.
