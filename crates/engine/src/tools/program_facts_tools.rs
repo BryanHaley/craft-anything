@@ -284,6 +284,11 @@ pub struct InstructionPair {
 /// Lines of a side-by-side view.
 const SIDE_BY_SIDE_LINES: usize = 2_000;
 
+/// The compare, for another tool that scores a build it made (`native_reasm_whole`).
+pub(crate) fn instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    native_instructions_compare(ctx, params)
+}
+
 fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     use craft_anything_analysis::insn_match::{self, Wanted};
     let p: InstructionsParams = parse_params(params)?;

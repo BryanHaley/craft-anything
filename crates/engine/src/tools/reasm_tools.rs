@@ -54,6 +54,7 @@ const EXCERPT: usize = 1_500;
 
 mod hybrid;
 mod library;
+pub mod whole;
 pub use library::{LIBRARY, LIBRARY_TOOL, LibraryRecord, read_library};
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -83,6 +84,7 @@ pub fn specs() -> Vec<ToolSpec> {
     ];
     v.extend(hybrid::specs());
     v.extend(library::specs());
+    v.extend(whole::specs());
     v
 }
 

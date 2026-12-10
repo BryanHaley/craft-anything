@@ -136,6 +136,7 @@ Work in these phases first, each its own checklist step, in this order, before H
 2. Set it up: engines_compilers_list with save: true picks that compiler on this computer (or says how to get it); native_compiler_probe compiles a probe with it. A compiler the person stated goes ahead as best effort when its probe doesn't confirm it.\n\
 3. Flags: native_flags_trial with save: true compiles one of the original's functions you have in C with candidate flag sets (from the tells, or the person's stated flags first) and keeps the best.\n\
 4. Split: native_reasm_split with the original program, folder {folder} and moved: true; it must build back byte-identical. Then native_reasm_library with the same folder finds the toolchain's own library code (its C runtime), which isn't scored and isn't yours to write.\n\
+Before them, the modules: native_modules_inventory with save lists the target's programs and libraries and whose each is (ask the person about the unclear ones with core_person_ask, and give their answers as owners). With one module of the program's own, the phases above are for it. With more, each is rebuilt in its own folder, {folder}/<module>, in the inventory's order (dependencies first): the phases with module: <its file name> and the split's folder {folder}/<module>; a module whose toolchain rebuilds it whole (native_toolchain_identify's matching.rebuild says whole: Rust, Go, Swift, Delphi, Visual Basic 6, .NET, Java) is built from its rewritten source by its own build with native_reasm_whole in its folder instead of a split, and a library keeps the names and ordinals in its exports.def. Broad strokes across modules too: every module building and roughly matching before any one is polished. The share is across all of them, weighted by each one's own instructions, and the rebuilt modules run in the originals' place among the others.\n\
 Then High accuracy's three phases, then the C:\n\
 - Write each function as a C file under app/match/src/ and add it with native_reasm_hybrid (folder {folder}, functions: [{entry, source, symbol}]): it builds the hybrid and scores each C function against the original's instructions (matched of out_of, and the first difference). native_instructions_compare and native_reasm_swap show what differs; a function the hybrid refuses stays assembly for now.\n\
 - Broad strokes first: get every function of the program's own into C, building and roughly matching, biggest first (the check lists them), before polishing any one. Each pass raises the share across the board.\n\
@@ -154,6 +155,13 @@ pub fn matching_brief(folder: &Path, goal: MatchGoal) -> String {
 /// empty when it has them all.
 pub fn missing_match_phases(app: &Path) -> String {
     use craft_anything_engine::accuracy as acc;
+    use craft_anything_engine::tools::native_modules as nm;
+    let Some(inv) = nm::read_inventory(app) else {
+        return "\n\nStill missing for instruction matching, first: the target's modules listed (native_modules_inventory with save).".to_string();
+    };
+    if inv.order.len() > 1 {
+        return missing_module_phases(app, &inv);
+    }
     let tc = acc::read_toolchain(&app.join(acc::DIR).join(acc::TOOLCHAIN)).ok();
     let mut missing = Vec::new();
     if tc.as_ref().and_then(|t| t.compiler.as_ref()).is_none() {
@@ -183,6 +191,34 @@ Still missing for instruction matching, in this order: {}. Finish these before w
     )
 }
 
+/// What each of a target's own modules still lacks, in rebuild order: its compiler, set up and
+/// probed, and a split or a whole build in its folder.
+fn missing_module_phases(app: &Path, inv: &craft_anything_engine::tools::native_modules::Inventory) -> String {
+    use craft_anything_engine::accuracy as acc;
+    let mut lines = Vec::new();
+    for m in inv.own() {
+        let folder = app.join(MATCH_DIR).join(&m.name);
+        let tc = acc::toolchain_path(app, Some(&m.name)).ok().and_then(|p| acc::read_toolchain(&p).ok());
+        let mut missing = Vec::new();
+        if tc.as_ref().and_then(|t| t.compiler.as_ref()).is_none() {
+            missing.push("its compiler (native_toolchain_identify with save and module)");
+        }
+        if tc.as_ref().and_then(|t| t.setup.as_ref()).and_then(|s| s.probe.as_ref()).is_none() {
+            missing.push("that compiler set up and probed (with module)");
+        }
+        if !folder.join("reasm.json").is_file() && !folder.join(craft_anything_engine::tools::reasm_tools::whole::WHOLE).is_file() {
+            missing.push("a split (native_reasm_split) or a whole build (native_reasm_whole) in its folder");
+        }
+        if !missing.is_empty() {
+            lines.push(format!("{}: {}", m.name, missing.join("; ")));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("\n\nStill missing for instruction matching, module by module in rebuild order:\n- {}", lines.join("\n- "))
+}
+
 /// What to do when there's no split yet.
 const NO_SPLIT: &str = "There's no split of the original in app/match yet. Instruction matching builds the original itself: split it with native_reasm_split (folder: the project's app/match, moved: true), then write its functions in C one by one with native_reasm_hybrid.";
 
@@ -198,6 +234,10 @@ impl Check for MatchCheck {
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
         let round = cx.round;
         let goal = cx.match_goal();
+        // A target of many modules of its own: each is built and scored, and the share is across them.
+        if let Some(inv) = craft_anything_engine::tools::native_modules::read_inventory(&cx.ws.app_dir()).filter(|i| i.order.len() > 1) {
+            return super::matching_modules::run(cx, &inv);
+        }
         let folder = cx.ws.app_dir().join(MATCH_DIR);
         let split: Value = match std::fs::read(folder.join("reasm.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             Some(v) => v,
@@ -298,6 +338,22 @@ fn behaviour(cx: &CheckCx, folder: &Path, hybrid: &Value, r: &mut CheckResult) -
         r.unknowns.push("The hybrid tool didn't say where its program is, so it wasn't run.".into());
         return Ok(());
     };
+    behaviour_of(cx, &program, r)
+}
+
+/// Each of the original's kept runs repeated with `program` (the hybrid, or the main program
+/// among rebuilt modules) and compared with the original's.
+pub fn behaviour_of(cx: &CheckCx, program: &Path, r: &mut CheckResult) -> Result<(), ToolError> {
+    let originals = runs::captured(cx.ws);
+    if originals.is_empty() {
+        if cx.ws.manifest.check.is_none() {
+            r.unknowns.push(
+                "Nothing compares the rebuild's behaviour with the original's: Study kept no runs of it, and the project has no check of the person's (project_check_set) to run it."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     let names: Vec<String> = [Some(runs::original_name(&cx.ws.manifest.target, true)), program.file_stem().map(|s| s.to_string_lossy().into_owned())]
         .into_iter()
         .flatten()
@@ -428,6 +484,7 @@ mod tests {
         assert!(at("core_person_ask") < at("stated"), "an unknown compiler is asked about, then stated");
         assert!(b.contains("C:/p/app/match") && b.contains("97.5%") && b.contains("40 rounds"), "{b}");
         assert!(at("Broad strokes first") < at("stop there"));
+        assert!(b.contains("native_modules_inventory") && b.contains("native_reasm_whole") && b.contains("C:/p/app/match/<module>"), "many modules: {b}");
         assert!(!b.contains("{folder}") && !b.contains("{goal}") && !b.contains("{stall}"));
     }
 
@@ -436,6 +493,15 @@ mod tests {
     fn a_matching_builds_missing_phases_are_named_in_order() {
         let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let app = d.path();
+        assert!(missing_match_phases(app).contains("native_modules_inventory"), "the modules come first");
+        let m = app.join(MATCH_DIR);
+        std::fs::create_dir_all(&m).unwrap_or_default();
+        let inventory = |own: &[&str]| {
+            json!({"version": 1, "folder": "C:/t", "modules": own.iter().map(|n| json!({"name": n, "path": n, "sha256": "", "size": 1, "format": "pe", "kind": "executable",
+                "code": "native", "owner": "own", "because": "", "imports": [], "depends_on": [], "exports": []})).collect::<Vec<_>>(), "order": own, "outside": []})
+            .to_string()
+        };
+        std::fs::write(m.join("modules.json"), inventory(&["sort.exe"])).unwrap_or_default();
         let all = missing_match_phases(app);
         let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s:?} not in {all}"));
         assert!(at("compiler") < at("set up") && at("set up") < at("flags") && at("flags") < at("split") && at("split") < at("library"));
@@ -449,12 +515,22 @@ mod tests {
             .to_string(),
         )
         .unwrap_or_default();
-        let m = app.join(MATCH_DIR);
-        std::fs::create_dir_all(&m).unwrap_or_default();
         std::fs::write(m.join("reasm.json"), "{}").unwrap_or_default();
         let some = missing_match_phases(app);
         assert!(!some.contains("split") && some.contains("library"), "{some}");
         std::fs::write(m.join(craft_anything_engine::tools::reasm_tools::LIBRARY), "{}").unwrap_or_default();
+        assert!(missing_match_phases(app).is_empty(), "{}", missing_match_phases(app));
+        // Two modules of its own: each is named with what it lacks, until its folder has a split
+        // or a whole build and its own toolchain.json.
+        std::fs::write(m.join("modules.json"), inventory(&["snmpapi.dll", "netstat.exe"])).unwrap_or_default();
+        let both = missing_match_phases(app);
+        assert!(both.find("snmpapi.dll").is_some_and(|a| both.find("netstat.exe").is_some_and(|b| a < b)), "rebuild order: {both}");
+        for name in ["snmpapi.dll", "netstat.exe"] {
+            let f = m.join(name);
+            std::fs::create_dir_all(&f).unwrap_or_default();
+            std::fs::copy(acc.join("toolchain.json"), f.join("toolchain.json")).unwrap_or_default();
+            std::fs::write(f.join(if name.ends_with(".dll") { "reasm.json" } else { "whole.json" }), "{}").unwrap_or_default();
+        }
         assert!(missing_match_phases(app).is_empty(), "{}", missing_match_phases(app));
     }
 

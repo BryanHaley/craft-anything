@@ -12,6 +12,7 @@ mod game;
 pub mod hygiene;
 pub mod lint;
 pub mod matching;
+pub mod matching_modules;
 pub mod mechanics;
 pub mod os;
 pub mod own;
