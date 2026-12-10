@@ -321,6 +321,9 @@ fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     if !native(ctx)?.prog.decoded {
         return disassemble_deep(ctx, params);
     }
+    if let Some(out) = disassemble_straight(ctx, &params)? {
+        return Ok(out);
+    }
     with_proc!(ctx, params, DisasmParams, |p, st, t, f| {
         needs_decoder(&st)?;
         let all = st.prog.instructions(&st.img, f, true);
@@ -388,6 +391,87 @@ fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
             .build()?;
         Ok(ToolOutput::evidence(e))
     })
+}
+
+/// An address in code that no function the analysis found contains, disassembled straight from
+/// there, one instruction after the next: to `to` when given, else to the first return or jump.
+/// None when the address is in a function, isn't an address, or doesn't decode (those are answered
+/// as before). The System 6 builder asked for `{"function": "0x40812346", "to": "0x408123a0"}`, a
+/// stretch of ROM the analysis hadn't made a function of, was told there was no function there, and
+/// read such stretches with a script of its own 62 times in a day instead.
+fn disassemble_straight(ctx: &mut Ctx<'_>, params: &Value) -> Result<Option<ToolOutput>, ToolError> {
+    let Ok(p) = parse_params::<DisasmParams>(params.clone()) else {
+        return Ok(None);
+    };
+    let Ok(at) = super::parse_address(&p.function) else {
+        return Ok(None);
+    };
+    select_document(ctx, &p.document)?;
+    let st = native(ctx)?;
+    let t = ctx.session.active()?;
+    if resolve_function(t, &st.prog, &p.function).is_ok() || st.img.mode.is_none() || st.img.decode(at, true).is_none() {
+        return Ok(None);
+    }
+    let start = p.from.as_deref().map(super::parse_address).transpose()?.map_or(at, |f| f.max(at));
+    let to = p.to.as_deref().map(super::parse_address).transpose()?;
+    let offset = p.offset.unwrap_or(0);
+    let limit = p.limit.unwrap_or(DISASM_PAGE).clamp(1, DISASM_MAX_PAGE);
+    let (mut text, mut shown, mut seen, mut va) = (String::new(), 0usize, 0usize, start);
+    // Why it stopped: the end asked for, a return or jump, bytes that aren't an instruction, or the page.
+    let mut ended = "end";
+    loop {
+        if to.is_some_and(|end| va >= end) {
+            break;
+        }
+        let Some(i) = st.img.decode(va, true) else {
+            ended = "undecodable";
+            break;
+        };
+        if shown == limit {
+            ended = "page";
+            break;
+        }
+        if seen >= offset {
+            if let Some(n) = name_of(t, &st.prog, i.addr) {
+                text.push_str(&format!("{n}:\n"));
+            }
+            let bytes = st.img.read(i.addr, usize::from(i.len)).map(hex::encode).unwrap_or_default();
+            text.push_str(&format!("  {:#x}  {:<20} {}\n", i.addr, bytes, i.text()));
+            shown += 1;
+        }
+        seen += 1;
+        va = i.addr.saturating_add(u64::from(i.len.max(1)));
+        if to.is_none() && matches!(i.flow, Flow::Return | Flow::Stop | Flow::Jump { .. } | Flow::IndirectJump { .. }) {
+            break;
+        }
+    }
+    let more = ended == "page";
+    let mut result = json!({
+        "function": null, "entry": hex(at), "assembly": text, "instructions": shown, "offset": offset, "more": more,
+        "straight_from_address": true,
+    });
+    if more {
+        result["next_offset"] = json!(seen);
+    }
+    if ended == "undecodable" {
+        result["stopped_at"] = json!(hex(va));
+    }
+    let coverage = if more { Coverage::page(shown as u64, seen as u64 + 1, offset as u64) } else { Coverage::complete(shown as u64) };
+    let e = ev(ctx, "native_function_disassemble", params_json(&p))?
+        .result(result)
+        .summary(format!(
+            "{shown} instructions from {at:#x}, which is in no function the analysis found, read one after the next{}.",
+            if ended == "undecodable" { format!(" up to {va:#x}, where the bytes aren't an instruction") } else { String::new() }
+        ))
+        .confidence(Confidence::Derived)
+        .limitation(Limitation::new(
+            "straight_from_address",
+            "read straight from the address, not along a function's branches: data placed between instructions reads as instructions too",
+        ))
+        .coverage(coverage)
+        .location(Location::address(at))
+        .build()?;
+    Ok(Some(ToolOutput::evidence(e)))
 }
 
 fn native_function_callees_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1163,6 +1247,32 @@ mod tests {
     use super::super::native_common::test_support::*;
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// Code no function the analysis found contains is read straight from the address asked for:
+    /// the System 6 builder was told there was no function at a ROM address and read such stretches
+    /// with a script of its own instead.
+    #[test]
+    fn an_address_in_no_function_is_disassembled_straight_from_there() {
+        // 0x1000 rts (the entry); 0x1002 moveq #1,d0 / addq.l #1,d0 / rts, called by nothing; 0x1008 moveq #2,d0 / rts.
+        let code = [0x4e, 0x75, 0x70, 0x01, 0x52, 0x80, 0x4e, 0x75, 0x70, 0x02, 0x4e, 0x75];
+        let blob = tk::temp_file("rom.bin", &code);
+        let e = crate::Engine::new(crate::testing::session());
+        call(&e, "core_target_open", json!({"path": blob.to_string_lossy(), "format": "raw-binary", "architecture": "m68k", "entry_point": "0x1000"}));
+        let r = call(&e, "native_function_disassemble", json!({"function": "0x1002"}));
+        assert_eq!(r["result"]["straight_from_address"], true, "{r}");
+        assert_eq!(r["result"]["instructions"], 3, "stops at its rts: {r}");
+        let asm = r["result"]["assembly"].as_str().unwrap();
+        assert!(asm.contains("0x1002") && asm.contains("0x1006") && !asm.contains("0x1008"), "{asm}");
+        // To an end asked for, past the rts.
+        let r = call(&e, "native_function_disassemble", json!({"function": "0x1002", "to": "0x100a"}));
+        assert_eq!(r["result"]["instructions"], 4, "{r}");
+        // A page at a time.
+        let r = call(&e, "native_function_disassemble", json!({"function": "0x1002", "to": "0x100c", "limit": 2}));
+        assert!(r["result"]["more"] == true && r["result"]["next_offset"] == 2, "{r}");
+        // A function the analysis found is read as before.
+        let r = call(&e, "native_function_disassemble", json!({"function": "0x1000"}));
+        assert!(r["result"].get("straight_from_address").is_none(), "{r}");
+    }
 
     /// A table of pointers reads as every entry with what it points to (a table of names reads as
     /// its names), so an audit can compare a lookup function with the table it stands in for.
