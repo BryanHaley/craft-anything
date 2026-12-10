@@ -193,10 +193,21 @@ pub fn resolve<'a>(prog: &'a Program, what: &str) -> Option<&'a Function> {
 }
 
 /// The name a compiler's decoration stands for: C on 32-bit x86 (`_f`, stdcall `_f@8`, fastcall
-/// `@f@8`), or a Microsoft C++ function's qualified name (`?f@C@N@@…` is `N::C::f`). `None` for
-/// names it doesn't take apart (operators, constructors, templates).
+/// `@f@8`), a Microsoft C++ function's qualified name (`?f@C@N@@…` is `N::C::f`), an Itanium C++
+/// one (GCC, Clang: `_ZN1N1C1fEv` is `N::C::f`), or a Borland one (`@N@C@f$qv` is `N::C::f`).
+/// `None` for names it doesn't take apart (operators, constructors, templates).
 pub fn plain_name(name: &str) -> Option<String> {
     let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if let Some(b) = name.strip_prefix("__Z").or_else(|| name.strip_prefix("_Z"))
+        && b.starts_with(|c: char| c.is_ascii_digit() || c == 'N' || c == 'L')
+    {
+        return itanium_name(name);
+    }
+    if let Some((head, _)) = name.strip_prefix('@').and_then(|b| b.split_once('$')) {
+        // Borland: `@Scope@Name$<arguments>`.
+        let parts: Vec<&str> = head.split('@').collect();
+        return parts.iter().all(|p| ident(p)).then(|| parts.join("::"));
+    }
     if let Some(body) = name.strip_prefix('?') {
         let scoped = body.split_once("@@")?.0;
         let parts: Vec<&str> = scoped.split('@').collect();
@@ -210,6 +221,30 @@ pub fn plain_name(name: &str) -> Option<String> {
         None => body,
     };
     ident(base).then(|| base.to_string())
+}
+
+/// An Itanium-mangled function's qualified name (`_Z1fv`, `_ZN1N1C1fEi`; Mach-O's extra `_`),
+/// without its arguments. `None` for templates, operators, constructors and anything else.
+fn itanium_name(name: &str) -> Option<String> {
+    let body = name.strip_prefix("__Z").or_else(|| name.strip_prefix("_Z"))?;
+    let body = body.strip_prefix('L').unwrap_or(body);
+    let source = |s: &str| -> Option<(String, usize)> {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        let n: usize = s.get(..digits)?.parse().ok()?;
+        let id = s.get(digits..digits + n)?;
+        (n > 0 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| (id.to_string(), digits + n))
+    };
+    if let Some(mut rest) = body.strip_prefix('N') {
+        rest = rest.trim_start_matches(['r', 'V', 'K']);
+        let mut parts = Vec::new();
+        while !rest.starts_with('E') {
+            let (id, used) = source(rest)?;
+            parts.push(id);
+            rest = rest.get(used..)?;
+        }
+        return (parts.len() >= 2).then(|| parts.join("::"));
+    }
+    source(body).map(|(id, _)| id)
 }
 
 fn flow_target(f: &Flow) -> Option<u64> {
@@ -1162,6 +1197,14 @@ mod tests {
         assert_eq!(plain_name("_f@12").as_deref(), Some("f"));
         assert_eq!(plain_name("@f@8").as_deref(), Some("f"));
         assert_eq!(plain_name("??0Mx@@QAE@XZ"), None, "a constructor isn't taken apart");
+        // Itanium (GCC, Clang) and Borland C++ names, by their qualified names.
+        assert_eq!(plain_name("_ZN2Mx9Presenter4TickEv").as_deref(), Some("Mx::Presenter::Tick"));
+        assert_eq!(plain_name("_Z7adler32jPKhj").as_deref(), Some("adler32"));
+        assert_eq!(plain_name("__ZNK1C3getEv").as_deref(), Some("C::get"));
+        assert_eq!(plain_name("_ZN1CC2Ev"), None, "a constructor isn't taken apart");
+        assert_eq!(plain_name("_ZN1C3getIiEEvv"), None, "a template isn't taken apart");
+        assert_eq!(plain_name("@Mx@Presenter@Tick$qv").as_deref(), Some("Mx::Presenter::Tick"));
+        assert_eq!(plain_name("_Z").as_deref(), Some("Z"), "a C function named Z on 32-bit x86");
     }
 
     #[test]

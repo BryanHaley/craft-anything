@@ -470,8 +470,11 @@ pub fn identify(b: &Binary, data: &[u8], producers: &[String]) -> Result<Toolcha
                 .find(|&(id, bld)| msvc_build(cat, id, bld).is_some_and(|k| k.tool_version == header_version))
                 .or_else(|| linkers.iter().copied().max_by_key(|e| e.1));
             let linker_build = linker_entry.map(|e| e.1);
-            let compilers: Vec<(u16, u16, u32)> =
-                rich.iter().copied().filter(|(id, _, _)| rich_kind(cat, *id).is_some_and(|p| p.kind == "c" || p.kind == "cpp")).collect();
+            let compilers: Vec<(u16, u16, u32)> = rich
+                .iter()
+                .copied()
+                .filter(|(id, _, _)| rich_kind(cat, *id).is_some_and(|p| matches!(p.kind.as_str(), "c" | "cpp" | "ltcg" | "pogo")))
+                .collect();
             // The program's own code: compiled by the build the linker is from, else the build
             // with the most objects (static runtime libraries come prebuilt by older ones).
             let own = compilers.iter().filter(|c| Some(c.1) == linker_build).max_by_key(|c| c.2).or_else(|| compilers.iter().max_by_key(|c| c.2));

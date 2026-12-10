@@ -109,6 +109,60 @@ fn ratio(n: usize, of: usize) -> f64 {
     if of == 0 { 0.0 } else { n as f64 / of as f64 }
 }
 
+/// Whether the program was optimised as a whole at link time: Microsoft's link-time code
+/// generation counted in the Rich header, or the local symbols GCC's and Clang's LTO rename
+/// (`f.lto_priv.0`, `f.llvm.123`).
+fn whole_program(cat: &crate::toolchain::Catalogue, b: &Binary, data: &[u8]) -> Option<Finding> {
+    if b.format == Format::Pe
+        && let Ok(h) = crate::pe::headers(data)
+    {
+        let rich = crate::pe::rich_header(data, h.pe_offset).unwrap_or_default();
+        let count =
+            |kind: &str| -> u32 { rich.iter().filter(|(id, _, _)| cat.rich_product.iter().any(|p| p.kind == kind && p.ids.contains(id))).map(|e| e.2).sum() };
+        let (ltcg, pogo) = (count("ltcg"), count("pogo"));
+        if pogo > 0 {
+            return Some(finding(
+                "whole_program",
+                "link-time code generation with profile-guided optimisation",
+                Some("/GL (link /LTCG:PGOPTIMIZE)".into()),
+                "high",
+                vec![format!("the Rich header counts {pogo} objects compiled for profile-guided optimisation")],
+            ));
+        }
+        if ltcg > 0 {
+            return Some(finding(
+                "whole_program",
+                "link-time code generation",
+                Some("/GL (link /LTCG)".into()),
+                "high",
+                vec![format!("the Rich header counts {ltcg} objects compiled for link-time code generation")],
+            ));
+        }
+        return None;
+    }
+    let lto = b.symbols.iter().filter(|s| s.name.contains(".lto_priv.")).count();
+    if lto > 0 {
+        return Some(finding(
+            "whole_program",
+            "link-time optimisation (GCC)",
+            Some("-flto".into()),
+            "high",
+            vec![format!("{lto} symbols carry GCC's .lto_priv suffix")],
+        ));
+    }
+    let thin = b.symbols.iter().filter(|s| s.name.rsplit_once(".llvm.").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))).count();
+    if thin > 0 {
+        return Some(finding(
+            "whole_program",
+            "ThinLTO (Clang)",
+            Some("-flto=thin".into()),
+            "high",
+            vec![format!("{thin} symbols carry ThinLTO's .llvm. suffix")],
+        ));
+    }
+    None
+}
+
 /// The ELF header's `e_flags`.
 pub fn elf_flags(b: &Binary, data: &[u8]) -> Option<u32> {
     if b.format != Format::Elf || !data.starts_with(b"\x7fELF") {
@@ -233,6 +287,12 @@ pub fn judge(b: &Binary, data: &[u8], producers: &[String], family: Option<&str>
             level.flag = None;
         }
         out.findings.push(level);
+    }
+
+    // Whole-program optimisation: a function's code then depends on its callers, so it is
+    // matched with the units around it.
+    if let Some(f) = whole_program(cat, b, data) {
+        out.findings.push(f);
     }
 
     // The linker's options a PE header keeps.
@@ -857,6 +917,54 @@ mod tests {
         o.append_section_data(text, &[0x90; 16], 4);
         let bytes = o.write().unwrap();
         (crate::binary::parse_binary(&bytes).unwrap(), bytes)
+    }
+
+    /// A PE whose Rich header counts `entries` (product id, build, count), key 0.
+    fn pe_with_rich(entries: &[(u16, u16, u32)]) -> (Binary, Vec<u8>) {
+        let mut d = crate::vb6::tests::image(&[0xC3; 16], 0x1000);
+        let mut rich = b"DanS".to_vec();
+        rich.extend_from_slice(&[0; 12]);
+        for &(id, build, count) in entries {
+            rich.extend_from_slice(&((u32::from(id) << 16) | u32::from(build)).to_le_bytes());
+            rich.extend_from_slice(&count.to_le_bytes());
+        }
+        rich.extend_from_slice(b"Rich    ");
+        assert!(0x40 + rich.len() <= 0x80);
+        d[0x40..0x40 + rich.len()].copy_from_slice(&rich);
+        (crate::binary::parse_binary(&d).unwrap(), d)
+    }
+
+    #[test]
+    fn link_time_code_generation_is_told_from_the_rich_header_and_lto_from_renamed_symbols() {
+        let cat = catalogue().unwrap();
+        let (b, d) = pe_with_rich(&[(0x108, 30_000, 40), (0x102, 30_000, 1)]);
+        let f = whole_program(cat, &b, &d).expect("LTCG objects are counted");
+        assert_eq!(f.flag.as_deref(), Some("/GL (link /LTCG)"));
+        let (b, d) = pe_with_rich(&[(0x104, 30_000, 40), (0x102, 30_000, 1)]);
+        assert!(whole_program(cat, &b, &d).is_none(), "ordinary objects aren't whole-program");
+        // A program built with /GL alone still names its compiler: its objects are LTCG ones.
+        let (b, d) = pe_with_rich(&[(0x109, 30_159, 40), (0x102, 30_159, 1)]);
+        let t = crate::toolchain::identify(&b, &d, &[]).unwrap();
+        assert_eq!(t.compiler.as_ref().map(|c| (c.family.as_str(), c.name.as_str())), Some(("msvc", "Microsoft Visual C++")));
+
+        let mut o = object::write::Object::new(object::BinaryFormat::Elf, object::Architecture::X86_64, object::Endianness::Little);
+        let text = o.section_id(object::write::StandardSection::Text);
+        let at = o.append_section_data(text, &[0x90; 16], 4);
+        for name in ["helper.lto_priv.0", "main"] {
+            o.add_symbol(object::write::Symbol {
+                name: name.as_bytes().to_vec(),
+                value: at,
+                size: 8,
+                kind: object::SymbolKind::Text,
+                scope: object::SymbolScope::Compilation,
+                weak: false,
+                section: object::write::SymbolSection::Section(text),
+                flags: object::SymbolFlags::None,
+            });
+        }
+        let bytes = o.write().unwrap();
+        let b = crate::binary::parse_binary(&bytes).unwrap();
+        assert_eq!(whole_program(cat, &b, &bytes).and_then(|f| f.flag), Some("-flto".into()));
     }
 
     #[test]

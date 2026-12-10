@@ -388,7 +388,9 @@ mod tests {
         assert_eq!(got, ["download", "steps"]);
         let got: Vec<&str> = how_to_get("clang", Some("18.1.3")).iter().map(|g| g.how.as_str()).collect();
         assert_eq!(got, ["steps"]);
-        assert_eq!(how_to_get("msvc", Some("4.20")).len(), 1);
+        // Visual C++ 4.20 gets the steps for the discs it came on first, then the general ones.
+        let old: Vec<&str> = how_to_get("msvc", Some("4.20")).iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(old, ["Microsoft Visual C++ 4.x to 6.0", "Microsoft Visual C++ (before Visual Studio 2015)"]);
         assert_eq!(how_to_get("msvc", Some("19.29.30139")).len(), 2);
         assert!(how_to_get("pascal", None).is_empty());
     }

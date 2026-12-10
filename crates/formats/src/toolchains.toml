@@ -91,6 +91,16 @@ name = "C++ compiler"
 ids = [0x101]
 kind = "export"
 name = "export and import library builder"
+# Objects compiled for link-time code generation (/GL), and with profile-guided optimisation: the
+# compiler's back end ran at link time over the whole program.
+[[rich_product]]
+ids = [0x108, 0x109, 0x10a]
+kind = "ltcg"
+name = "C/C++ compiled for link-time code generation (/GL)"
+[[rich_product]]
+ids = [0x10b, 0x10c, 0x10d, 0x10e]
+kind = "pogo"
+name = "C/C++ compiled with profile-guided optimisation (/GL with /LTCG:PGINSTRUMENT or PGOPTIMIZE)"
 
 # Microsoft: build numbers of the tools in a Rich header, and the release they come from. A build
 # from 2015 on is shared by cl 19.xx and link 14.xx; the minor version comes from the linker.
@@ -636,6 +646,19 @@ compile = ["-c", "{flags}", "{source}", "-o", "{output}"]
 output = ".o"
 probe_args = ["-g"]
 
+[[program]]
+family = "watcom"
+names = ["wcc386.exe", "wcc386"]
+version_args = []
+compile = ["-zq", "{flags}", "{source}", "-fo={output}"]
+output = ".obj"
+[[program]]
+family = "borland"
+names = ["bcc32.exe"]
+version_args = []
+compile = ["-c", "{flags}", "-o{output}", "{source}"]
+output = ".obj"
+
 # `[[get]]`: how to get a compiler that isn't on the computer. The first entry whose family matches
 # and one of whose `versions` starts the version wanted (none listed: any version) is offered first.
 # `how = "download"` names a pinned download in the engine table's compilers (its SHA-256 checked
@@ -670,6 +693,13 @@ name = "Microsoft Visual C++ (Visual Studio 2015 or later)"
 why = "Microsoft's licence lets only the person download and install Visual Studio"
 steps = "Install Visual Studio or its Build Tools with the \"Desktop development with C++\" workload, adding the MSVC toolset of the version wanted under Individual components (for 19.29, \"MSVC v142 - VS 2019 C++ x64/x86 build tools\"). It is found by itself once installed; or give the folder that holds cl.exe."
 where = "https://visualstudio.microsoft.com/downloads/"
+[[get]]
+family = "msvc"
+versions = ["4.", "5.", "6.", "10.", "11.", "12."]
+how = "steps"
+name = "Microsoft Visual C++ 4.x to 6.0"
+why = "Visual C++ 4.x to 6.0 came on discs (Visual Studio 97 and 6.0) that are no longer sold"
+steps = "Visual C++ 4.x to 6.0 comes from a disc you have: Visual Studio 6.0's (or Visual C++ 6.0's) VC98 folder holds BIN (CL.EXE, C1.DLL, C2.DLL, LINK.EXE), INCLUDE and LIB. Copy that folder to this computer, no installer needed, and give the folder that holds CL.EXE. Visual Basic 6.0's compiler (C2.EXE) is the same back end."
 [[get]]
 family = "msvc"
 how = "steps"
@@ -935,3 +965,17 @@ writes = "Java or Kotlin, compiled to class files and then to dex"
 library = "the Android framework (not in the app) and the libraries the app bundles (AndroidX, Kotlin's), which are listed by package"
 debug = ["jvm_debug"]
 trial = "javac then d8 (or R8) with each candidate option set (--release, --min-api, minification) builds the dex, and its methods are scored against the original's"
+[[get]]
+family = "watcom"
+how = "steps"
+name = "Open Watcom C/C++"
+why = "Open Watcom comes from its project's releases, in the version wanted (Watcom C/C++ 9.5 to 11.0 only from a copy you have)"
+steps = "Download Open Watcom 2.0 (or 1.9) from its releases and unpack or install it; or, for Watcom C/C++ 9.5 to 11.0, copy its folder from a disc you have. Then give the folder that holds wcc386 (binnt or binw)."
+where = "https://github.com/open-watcom/open-watcom-v2/releases"
+[[get]]
+family = "borland"
+how = "steps"
+name = "Borland C++ or C++Builder (bcc32)"
+why = "Borland's compilers are no longer sold; Embarcadero gives its own bcc32c free"
+steps = "For Borland C++ 5.5 use its free command-line tools, for C++Builder 1 to 6 a disc you have (its Bin folder), for Embarcadero's compilers their free C++ compiler download. Then give the folder that holds bcc32.exe."
+where = "https://www.embarcadero.com/free-tools/ccompiler"
