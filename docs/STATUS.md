@@ -1155,10 +1155,15 @@ build starts; `project_match_set` reads or changes them, and the CLI's `--match-
 stall, not `max_rounds`: when the best share hasn't risen in `match_stall_rounds` (default 100,
 beside the goal in Settings) it stops with the best share and its round, the furthest-off
 functions, and the compiler and flags as the likely cause. Never reported as a pass. Checked by
-unit and loop tests (a scripted builder); not yet by a live build (below).
+unit and loop tests (a scripted builder).
 
-Not checked live yet: the stall run on minigzip stopped before its first turn (the bench's
-Claude Code sign-in had expired), and no Deep matching build has run with the brief.
+Checked live 2026-12-09, in short runs with a local model (Qwen): `rebuild --matching` runs in
+matching mode (a run's engine had dropped the mode, goal and stall limit; fixed), records the
+goal and stall limit in the project, and checks with `match` alone; the builder asks about an
+unknown compiler with its guess and confidence, records the answer as stated and builds on it;
+a GBA homebrew (µCity Advance) and a Win32 game (doomgeneric) get through the compiler, split
+and library phases. Not checked live: a stall and its message, and any build to its goal. With
+Auto mode on, the compiler question is answered "decide yourself" instead of reaching the person.
 
 Also, checked live 2026-12-09:
 - A raw ARM image's pointer tables seed function starts. Pokémon Emerald's split finds 13,276
