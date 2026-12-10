@@ -556,7 +556,8 @@ impl Writer<'_> {
         }
         let end = vma + len;
         // Branch targets inside this piece get a local label.
-        let insns: Vec<(u64, u8)> = starts.range(vma..end).map(|(&a, &l)| (a, l)).filter(|&(a, l)| a + u64::from(l) <= end).collect();
+        let insns: Vec<(u64, u8)> =
+            starts.range(vma..end).map(|(&a, &l)| (a, l)).filter(|&(a, l)| a + u64::from(l) <= end && !self.data_over(img, mode, a, l)).collect();
         let inside: BTreeSet<u64> = insns.iter().map(|&(a, _)| a).collect();
         let mut targets: BTreeSet<u64> = BTreeSet::new();
         // (address, length, text, address fields named in it)
@@ -795,6 +796,29 @@ impl Writer<'_> {
             let bytes = img.data.get(start..end).unwrap_or(&[]).to_vec();
             self.bytes_lines(out, lines, vma, &bytes);
         }
+    }
+
+    /// Whether the instruction decoded at `a` (`l` bytes) is data read as code: a proven address
+    /// field (a relocation's site) lies across it, or inside it where no address of its own is
+    /// (a stack frame's description after its function, say). Written as an instruction, the
+    /// address would stay a number and keep the old place when the code moves.
+    fn data_over(&self, img: &Image, mode: Mode, a: u64, l: u8) -> bool {
+        let Some(n) = self.naming.as_ref().filter(|_| !self.unloaded) else { return false };
+        let end = a + u64::from(l);
+        // A site starting up to 7 bytes before reaches in.
+        n.sites.range(a.saturating_sub(7)..end).any(|(&s, &w)| {
+            let s_end = s + u64::from(w);
+            if s_end <= a {
+                return false;
+            }
+            if s < a || s_end > end {
+                return true;
+            }
+            mode.is_x86()
+                && !gas::x86_fields(mode, img.read(a, usize::from(l)).unwrap_or(&[]), a)
+                    .iter()
+                    .any(|f| a + u64::from(f.offset) == s && f.size == w && matches!(f.kind, gas::FieldKind::Value { .. }))
+        })
     }
 
     /// How far from (`vma`, `lma`), within `len`, the next field or address field is, or the next
@@ -1442,6 +1466,28 @@ mod tests {
         assert_eq!(all.matches("L_1020:").count(), 1, "{all}");
         assert!(all.contains(".long L_1000"), "{all}");
         assert_eq!(s.address_fields.get(&0x1030), Some(&4));
+    }
+
+    #[test]
+    fn a_proven_address_across_decoded_instructions_is_written_as_one() {
+        // f: ret. g, a known start, is data read as code (a debug build's description of a stack
+        // frame): push es; add [eax],al; add [eax],al; adc [eax],al; add [eax],al; ret. A
+        // relocation names 0x1005..0x1009 (the address of f), which the second add and the adc
+        // split between them.
+        let mut code = vec![0xC3, 0x06, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        code.extend([0xAA; 64]);
+        let (img, prog) = analysed(code, Mode::X32, 0x1000, &[0x1000, 0x1001], true);
+        let mut facts = crate::reasm_portable::Facts::default();
+        facts.sites.insert(0x1005, 4);
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts, pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        let all: String = s.files.iter().map(|(_, t)| t.as_str()).collect();
+        // Moved, the field must follow f: a name, not the number in its bytes.
+        assert!(all.contains(".long L_1000"), "{all}");
+        assert_eq!(s.address_fields.get(&0x1005), Some(&4));
     }
 
     #[test]

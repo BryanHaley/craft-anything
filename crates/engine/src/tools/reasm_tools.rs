@@ -412,9 +412,16 @@ fn run_env(argv: &[String], runs: &Runs, cwd: &Path, env: &BTreeMap<String, Stri
 
 /// The units: assembler sources in build/ that include the split's files, a few hundred each.
 fn write_units(folder: &Path, split: &Split, layout: Layout) -> Result<Vec<String>, ToolError> {
-    let files: Vec<&String> = split.files.iter().map(|(n, _)| n).filter(|n| layout == Layout::Moved || n.as_str() != reasm::MOVED_FILE).collect();
+    // In the moved build the addresses outside the code are a unit of their own: assembled with
+    // the code they'd be constants, and the linker would keep no relocation for a moved library's
+    // base relocations to name.
+    let apart = |n: &str| layout == Layout::Moved && n == reasm::ABS_FILE;
+    let files: Vec<&String> =
+        split.files.iter().map(|(n, _)| n).filter(|n| (layout == Layout::Moved || n.as_str() != reasm::MOVED_FILE) && !apart(n)).collect();
+    let mut chunks: Vec<Vec<&String>> = files.chunks(FILES_PER_UNIT).map(<[&String]>::to_vec).collect();
+    chunks.extend(split.files.iter().map(|(n, _)| n).filter(|n| apart(n)).map(|n| vec![n]));
     let mut units = Vec::new();
-    for (i, chunk) in files.chunks(FILES_PER_UNIT).enumerate() {
+    for (i, chunk) in chunks.iter().enumerate() {
         let name = format!("{}/u{i:03}", layout.dir());
         let mut text = String::from("/* Assembles these files together */\n");
         for f in chunk {
@@ -450,6 +457,10 @@ fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
     let mut v = vec![m.linker.clone(), "-T".into(), layout.script().into(), "--no-check-sections".into(), "-o".into(), format!("{}/out.elf", layout.dir())];
     if lenient {
         v.push("--noinhibit-exec".into());
+    }
+    // The relocations it applied, kept: a moved library's base relocations are written from them.
+    if matches!(layout, Layout::Moved | Layout::Hybrid) {
+        v.push("--emit-relocs".into());
     }
     v.extend(layout.units(m).iter().map(|u| format!("{u}.o")));
     if layout == Layout::Hybrid {
@@ -597,7 +608,25 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
             return Ok(out);
         }
     }
+    if matches!(layout, Layout::Moved | Layout::Hybrid)
+        && let Err(why) = moved_relocations(folder, layout)
+    {
+        out.failed = Some(("writing the moved code's base relocations".into(), why));
+    }
     Ok(out)
+}
+
+/// A moved or hybrid PE's base relocations, rewritten to name its code where it now is: a library
+/// is loaded wherever there's room, and the loader fixes only the fields its table names.
+fn moved_relocations(folder: &Path, layout: Layout) -> Result<(), String> {
+    let Ok(original) = std::fs::read(folder.join("original.bin")) else { return Ok(()) };
+    let dir = folder.join(layout.dir());
+    let elf = std::fs::read(dir.join("out.elf")).map_err(|e| format!("{}: {e}", dir.join("out.elf").display()))?;
+    let mut bin = std::fs::read(dir.join("out.bin")).map_err(|e| format!("{}: {e}", dir.join("out.bin").display()))?;
+    if craft_anything_analysis::reasm_pe_relocs::rewrite(&original, &elf, &mut bin)?.is_some() {
+        std::fs::write(dir.join("out.bin"), &bin).map_err(|e| format!("{}: {e}", dir.join("out.bin").display()))?;
+    }
+    Ok(())
 }
 
 /// The instructions a linked build shows came out wrong: those that landed at their own address

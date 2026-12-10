@@ -222,7 +222,7 @@ fn pe(d: &[u8], in_code: &dyn Fn(u64) -> bool) -> Facts {
         };
         keep(coff + 2, 2, format!(".short {}", nsec + 1), &mut f);
         keep(opt + 56, 4, ".long __moved_image".into(), &mut f);
-        // Loaded where it was built: the base relocations still name the code where it was.
+        // Loaded where it was built when it can be (an executable); the base relocations are written again after the link, naming the moved code, for when it can't (a library).
         keep(opt + 70, 2, format!(".short {:#x}", dll & !0x40), &mut f);
         let header = format!(
             ".ascii \".moved\"\n\t.byte 0, 0\n\t.long __moved_size, __moved_vma - {base:#x}, __moved_fsize, __moved_lma, 0, 0\n\t.short 0, 0\n\t.long 0x60000020"
@@ -230,7 +230,7 @@ fn pe(d: &[u8], in_code: &dyn Fn(u64) -> bool) -> Facts {
         if let Some(text) = same_bytes(d, slot, 40) {
             f.fields.insert(slot as u64, Field { width: 40, text, moved: Some(header) });
         }
-        f.notes.push("The moved build is loaded at the address it was built for (its base relocations still name the code where it was)".into());
+        f.notes.push("The moved build's base relocations are written again after the link (by the tool, not build-moved.cmd), naming the moved code, so a library still works loaded elsewhere".into());
     }
     f
 }

@@ -15,6 +15,7 @@ pub mod js_trace;
 pub mod native;
 pub mod reasm;
 pub mod reasm_context;
+pub mod reasm_pe_relocs;
 pub mod reasm_portable;
 pub mod standin;
 pub mod unit_match;
