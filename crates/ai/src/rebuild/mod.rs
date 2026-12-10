@@ -335,6 +335,7 @@ impl RebuildRun {
         // at one project at a time, so a run working in it beside another would send its files,
         // journal and asset spending to the other's project.
         let run_hub = hub.for_a_run(run_deep);
+        run_hub.engine.session().carry_on_matching(ws.manifest.matching.is_some());
         let hub = &run_hub;
         // An API backend builds with our own agent loop and the Build tools; its conversation is
         // kept in the project and continued by follow-ups (a fresh build starts a new one).

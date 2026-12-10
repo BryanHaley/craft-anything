@@ -211,6 +211,15 @@ impl Session {
         run
     }
 
+    /// A project recorded as an instruction matching build (its manifest holds a match goal)
+    /// carries on as one whatever Settings say now, unless this run was given its own mode: a
+    /// resumed matching build otherwise ran the ordinary checks and was never scored.
+    pub fn carry_on_matching(&mut self, recorded: bool) {
+        if recorded && self.matching_for_run.is_none() {
+            self.matching_for_run = Some(true);
+        }
+    }
+
     /// A session for one piece of work from the saved settings, for when the session it works
     /// beside is busy ([`crate::Engine::for_a_run`]); `config_dir` is where they were read from.
     pub fn for_a_run_from(settings: Settings, config_dir: Option<std::path::PathBuf>, deep_for_run: Option<bool>) -> Session {
@@ -563,6 +572,24 @@ mod tests {
     use super::*;
     use crate::project::{Project, Purpose};
     use craft_anything_evidence::{Environment, Evidence, EvidenceBuilder, Severity, Subject, Unknown};
+
+    /// A project recorded as a matching build is resumed as one though Settings say off; one not
+    /// recorded isn't, and a run's own mode stands.
+    #[test]
+    fn a_recorded_matching_project_carries_on_in_matching_mode() {
+        let mut app = crate::testing::session();
+        app.deep_for_run = Some(true);
+        assert!(!app.matching(), "settings say off");
+        let mut run = app.for_a_run();
+        run.carry_on_matching(false);
+        assert!(!run.matching(), "not recorded as matching");
+        run.carry_on_matching(true);
+        assert!(run.matching(), "recorded as matching");
+        let mut own = app.for_a_run();
+        own.matching_for_run = Some(false);
+        own.carry_on_matching(true);
+        assert!(!own.matching(), "the run's own mode stands");
+    }
 
     /// A run's session keeps the matching mode, goal and stall limit this process was started
     /// with (`rebuild --matching`), not only Deep mode: without them the build ran as an ordinary one.
