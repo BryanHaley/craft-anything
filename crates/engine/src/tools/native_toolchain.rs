@@ -332,6 +332,48 @@ pub(super) fn dwarf_recorded(producers: &[String]) -> Option<accuracy::RecordedB
     })
 }
 
+/// What a Go program's build information records about its build: the go command's flags
+/// (`-trimpath`, `-ldflags=…`, `-gcflags=…`, `-tags=…`, `-buildmode=…`) and the environment that
+/// shapes code (`CGO_ENABLED`, `GOOS`, `GOARCH` and its level, `GOEXPERIMENT`), written `NAME=value`.
+pub(super) fn go_recorded(data: &[u8]) -> Option<accuracy::RecordedBuild> {
+    let info = craft_anything_formats::go::inspect(data, None).ok()?.buildinfo?;
+    let flags = go_build_flags(&info.settings);
+    if flags.is_empty() && info.go_version.is_none() {
+        return None;
+    }
+    Some(accuracy::RecordedBuild {
+        from: "the Go build information".into(),
+        compiler: Some("go".into()),
+        version: info.go_version.clone(),
+        flags,
+        objects: 1,
+        of: 1,
+        others: Vec::new(),
+    })
+}
+
+/// The settings of Go's build information that shape the build, as `go build` flags and
+/// `NAME=value` environment; version control stamps and the like are left out.
+fn go_build_flags(settings: &[craft_anything_formats::go::GoSetting]) -> Vec<String> {
+    const FLAGS: &[&str] = &["-buildmode", "-compiler", "-trimpath", "-ldflags", "-gcflags", "-asmflags", "-tags", "-race", "-msan", "-asan", "-pgo"];
+    const ENV: &[&str] =
+        &["CGO_ENABLED", "GOOS", "GOARCH", "GOAMD64", "GO386", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOEXPERIMENT"];
+    let mut out = Vec::new();
+    for s in settings.iter().take(256) {
+        if FLAGS.contains(&s.key.as_str()) {
+            // `-trimpath=true` is the flag itself; `-compiler=gc` is the default.
+            match (s.key.as_str(), s.value.as_str()) {
+                (_, "false") | ("-compiler", "gc") | ("-buildmode", "exe") => {}
+                (k, "true") => out.push(k.to_string()),
+                (k, v) => out.push(format!("{k}={v}")),
+            }
+        } else if ENV.contains(&s.key.as_str()) {
+            out.push(format!("{}={}", s.key, s.value));
+        }
+    }
+    out
+}
+
 /// The processor's name as records keep it; none for one the reader doesn't know.
 pub fn processor_of(arch: craft_anything_formats::binary::Arch) -> Option<String> {
     (arch != craft_anything_formats::binary::Arch::Other).then(|| arch.name().to_string())
@@ -465,7 +507,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         None => Ok(None),
     };
     let recorded_note = recorded.as_ref().err().cloned();
-    rec.recorded = recorded.ok().flatten().or_else(|| dwarf_recorded(&producers));
+    rec.recorded = recorded.ok().flatten().or_else(|| dwarf_recorded(&producers)).or_else(|| go_recorded(&data));
     let said = crate::tools::interaction_tools::inbox(ctx).and_then(|i| crate::tools::interaction_tools::compiler_answer(i.dir()));
     let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s, said.as_deref()));
     let base = p.raw.as_ref().and_then(|r| address(&r.base));
@@ -588,6 +630,44 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .coverage(Coverage::complete(1))
         .build()?;
     Ok(ToolOutput::evidence(ev))
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::*;
+
+    /// Go's build settings become the go command's flags and environment; version-control stamps
+    /// and defaults don't.
+    #[test]
+    fn a_go_programs_build_settings_become_its_flags() {
+        let s = |k: &str, v: &str| craft_anything_formats::go::GoSetting { key: k.into(), value: v.into() };
+        let settings = [
+            s("-buildmode", "exe"),
+            s("-compiler", "gc"),
+            s("-trimpath", "true"),
+            s("-race", "false"),
+            s("-ldflags", "-s -w"),
+            s("CGO_ENABLED", "0"),
+            s("GOARCH", "amd64"),
+            s("GOAMD64", "v1"),
+            s("vcs.revision", "abc123"),
+            s("vcs.modified", "true"),
+        ];
+        assert_eq!(go_build_flags(&settings), ["-trimpath", "-ldflags=-s -w", "CGO_ENABLED=0", "GOARCH=amd64", "GOAMD64=v1"]);
+        assert!(go_recorded(b"not a program").is_none());
+    }
+
+    /// DWARF producers' switches, the most used set first, with the compiler that recorded them.
+    #[test]
+    fn the_switches_most_compile_units_record_are_the_recorded_build() {
+        let p = |s: &str| s.to_string();
+        let producers = [p("GNU C17 13.3.0 -O2 -g"), p("GNU C17 13.3.0 -O2 -g -fPIC"), p("GNU C17 13.3.0 -O2 -g"), p("GNU AS 2.42")];
+        let r = dwarf_recorded(&producers).unwrap();
+        assert_eq!((r.flags.clone(), r.objects, r.of), (vec![p("-O2")], 2, 4));
+        assert_eq!((r.compiler.as_deref(), r.version.as_deref()), (Some("GNU C17"), Some("13.3.0")));
+        assert_eq!(r.others[0].flags, [p("-O2"), p("-fPIC")]);
+        assert!(dwarf_recorded(&[p("GNU AS 2.42")]).is_none());
+    }
 }
 
 #[cfg(test)]
