@@ -565,6 +565,13 @@ fn decorated_name(want: &str, defined: &[String]) -> Option<String> {
     defined.iter().find(|d| sized(d, want) || d.strip_prefix('@').is_some_and(|r| sized(r, bare))).cloned()
 }
 
+/// The name to keep and place: the expected one (`_f` for a 32-bit Microsoft cdecl `f`) or its
+/// decoration, else the name as given (which may already be `_f` or `_f@12`) or its decoration;
+/// the expected one when the object defines neither.
+fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
+    decorated_name(expected, defined).or_else(|| decorated_name(given, defined)).unwrap_or_else(|| expected.to_string())
+}
+
 /// `symbol`: the function's name in the object, the one name it keeps global: the object's other
 /// definitions (constants, inline helpers, string literals) are its own, as another C function's
 /// object may define the same.
@@ -648,7 +655,7 @@ fn compile(
     // A 32-bit Microsoft compiler decorates a stdcall or fastcall function's name with its
     // arguments' size (`_f@12`, `@f@8`): the name the object really defines is the one kept.
     let defined = defined_globals(&folder.join(&object));
-    let symbol = decorated_name(symbol, &defined).unwrap_or_else(|| symbol.to_string());
+    let symbol = object_name(symbol, &f.symbol, &defined);
     let symbol = symbol.as_str();
     out.symbol = symbol.to_string();
     let kept = format!("{stem}.kept.o");
@@ -1162,6 +1169,11 @@ mod tests {
         assert_eq!(decorated_name("_Len", &defined(&["_Len", "_Len@4"])).as_deref(), Some("_Len"));
         assert_eq!(decorated_name("_Len", &defined(&["_Len@", "_Len@x4", "_LenW@4"])), None);
         assert_eq!(decorated_name("len", &defined(&["len@4"])).as_deref(), Some("len@4"));
+        // A name given already decorated isn't decorated twice.
+        assert_eq!(object_name("__List", "_List", &defined(&["_List"])), "_List");
+        assert_eq!(object_name("__List", "_List", &defined(&["_List@4"])), "_List@4");
+        assert_eq!(object_name("_Len@12", "Len@12", &defined(&["_Len@12"])), "_Len@12");
+        assert_eq!(object_name("_f", "f", &defined(&["_g"])), "_f");
     }
 
     /// /RTC1 objects carry entries for the runtime checks' start and end (`.rtc$IMZ`, `.rtc$TMZ`)
