@@ -120,6 +120,25 @@ pub struct AskParams {
     /// One or two sentences of context shown under the question.
     #[serde(default)]
     pub context: String,
+    /// This asks which compiler built the original, for instruction matching: in a matching build
+    /// it goes to the person even when they let you decide other questions, since only they can
+    /// know it, and their answer is kept for `native_toolchain_identify`'s stated.
+    #[serde(default)]
+    pub compiler: bool,
+}
+
+/// The person's answer to the compiler question, kept in the project's inbox folder.
+pub const COMPILER_ANSWER: &str = "compiler-answer.txt";
+
+/// The longest compiler answer kept.
+const MAX_COMPILER_ANSWER: usize = 2000;
+
+/// What the person answered to the compiler question in the project whose inbox is `dir`, if they
+/// have.
+pub fn compiler_answer(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(COMPILER_ANSWER)).ok()?;
+    let text: String = text.trim().chars().take(MAX_COMPILER_ANSWER).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 fn yes() -> bool {
@@ -135,7 +154,9 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let choices: Vec<String> = p.choices.iter().map(|c| c.trim().chars().take(120).collect::<String>()).filter(|c| !c.is_empty()).take(6).collect();
     let inbox = inbox(ctx);
     let project = inbox.as_ref().and_then(workspace_of);
-    if ctx.session.settings.questions_in(project.as_ref().map(|w| &w.manifest)) == Questions::Decide {
+    // The original's compiler is the person's to say: a matching build asks it even in Auto mode.
+    let compiler = p.compiler && ctx.session.matching();
+    if !compiler && ctx.session.settings.questions_in(project.as_ref().map(|w| &w.manifest)) == Questions::Decide {
         return Ok(ToolOutput::Value(json!({"answered": false, "note": decide_answer(ctx)})));
     }
     let Some(inbox) = inbox else {
@@ -146,7 +167,13 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     ctx.report(None, "Waiting for your answer…");
     let cancel = ctx.cancel.clone();
     match inbox.wait(&id, WAIT, &|| cancel.is_cancelled()) {
-        Some(a) => Ok(ToolOutput::Value(json!({"answered": true, "answer": a.as_text(), "choice": a.choice, "text": a.text}))),
+        Some(a) => {
+            if compiler {
+                let said: String = a.as_text().trim().chars().take(MAX_COMPILER_ANSWER).collect();
+                std::fs::write(inbox.dir().join(COMPILER_ANSWER), said).map_err(|e| ToolError::io(COMPILER_ANSWER, e))?;
+            }
+            Ok(ToolOutput::Value(json!({"answered": true, "answer": a.as_text(), "choice": a.choice, "text": a.text})))
+        }
         None => {
             Ok(ToolOutput::Value(json!({"answered": false, "note": "No answer came. Continue with your best judgement and state the assumption you made."})))
         }
@@ -1984,6 +2011,47 @@ mod tests {
         assert!(call(crate::Caller::Ui, json!({"project": w.root, "kind": "web"})).is_err());
         assert!(call(crate::Caller::Ui, json!({"project": w.root, "mode": "allow"})).is_err());
         assert!(call(crate::Caller::Ui, json!({"project": w.root, "kind": "everything", "mode": "allow"})).is_err());
+    }
+
+    /// A matching build's compiler question reaches the person in Auto mode (where other questions
+    /// are decided by the builder), and their answer is kept; outside matching mode it is decided
+    /// like any other. Live, Auto mode answered "decide yourself" and the builder's own guess was
+    /// then recorded as the person's.
+    #[test]
+    fn a_matching_builds_compiler_question_reaches_the_person_in_auto_mode() {
+        let (_d, w) = ws();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        let ask = || {
+            e.call(
+                "core_person_ask",
+                json!({"question": "Which compiler built it?", "choices": ["msvc"], "compiler": true}),
+                crate::CallOptions::new(crate::Caller::Mcp),
+            )
+            .unwrap()
+            .to_json()["result"]
+                .clone()
+        };
+        assert_eq!(ask()["answered"], false, "not a matching build: decided like any question");
+        assert!(compiler_answer(&w.inbox_dir()).is_none());
+
+        e.session().deep_for_run = Some(true);
+        e.session().matching_for_run = Some(true);
+        let inbox = Inbox::new(w.inbox_dir());
+        let answerer = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(r) = inbox.pending().first() {
+                    inbox.answer(&r.id, &crate::inbox::Answer { text: Some("gcc 13.3, -O2".into()), ..Default::default() }).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the compiler question never reached the person");
+        });
+        let answered = ask();
+        answerer.join().unwrap();
+        assert_eq!(answered["answered"], true);
+        assert_eq!(compiler_answer(&w.inbox_dir()).as_deref(), Some("gcc 13.3, -O2"), "kept for stated");
     }
 
     #[test]

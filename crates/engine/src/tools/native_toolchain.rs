@@ -80,8 +80,9 @@ pub struct Stated {
 const MAX_STATED_FLAGS: usize = 64;
 
 /// Records a stated compiler where the file named none, or named one only by a weak tell (a habit
-/// or a borrowed string); with one named surely, says why it was kept.
-fn apply_stated(rec: &mut ToolchainRecord, s: &Stated) -> Option<String> {
+/// or a borrowed string); with one named surely, says why it was kept. `said` is the person's own
+/// answer to the compiler question, when they gave one: only then is it written as theirs.
+fn apply_stated(rec: &mut ToolchainRecord, s: &Stated, said: Option<&str>) -> Option<String> {
     if let Some(c) = rec.compiler.as_ref().filter(|c| c.confidence != "low") {
         return Some(format!(
             "The file names {} {}, so its own answer is kept over the one stated.",
@@ -96,7 +97,15 @@ fn apply_stated(rec: &mut ToolchainRecord, s: &Stated) -> Option<String> {
     let family = s.family.trim().to_ascii_lowercase();
     rec.tells.push(ToolchainTell {
         kind: "stated".into(),
-        found: format!("the person says {} {}: {}", family, s.version.as_deref().unwrap_or("(version not said)"), s.because),
+        found: match said {
+            Some(said) => format!("the person says {said:?}; recorded as {} {}: {}", family, s.version.as_deref().unwrap_or("(version not said)"), s.because),
+            None => format!(
+                "stated without an answer from the person on record, {} {}: {}",
+                family,
+                s.version.as_deref().unwrap_or("(version not said)"),
+                s.because
+            ),
+        },
         points_to: family.clone(),
         strength: "strong".into(),
     });
@@ -170,7 +179,7 @@ fn ask(file: &str, best: Option<(&str, &str, &str)>, others: &[String]) -> Value
         ),
         "answers": answers,
         "then": format!(
-            "Run {TOOLCHAIN_TOOL} again with save and stated {{family, version, flags, because}} from the answer, as given, even if approximate. If the person doesn't know or no one answers, state the best guess with because saying it is a guess. The build then goes ahead on it as best effort."
+            "Ask with core_person_ask and compiler: true. Run {TOOLCHAIN_TOOL} again with save and stated {{family, version, flags, because}} from the answer, as given, even if approximate. If the person doesn't know or no one answers, state the best guess with because saying it is a guess. The build then goes ahead on it as best effort."
         ),
     })
 }
@@ -337,7 +346,8 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
     rec.processor = processor_of(bin.arch);
-    let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s));
+    let said = crate::tools::interaction_tools::inbox(ctx).and_then(|i| crate::tools::interaction_tools::compiler_answer(i.dir()));
+    let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s, said.as_deref()));
     let base = p.raw.as_ref().and_then(|r| address(&r.base));
     let guessed = guess(&rec, &file, p.raw.is_none().then_some(bin.format), base);
 
@@ -443,7 +453,7 @@ mod tests {
         };
         let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
         let mut rec = record("rom.gba", "ab", &t, None);
-        assert_eq!(apply_stated(&mut rec, &s), None);
+        assert_eq!(apply_stated(&mut rec, &s, Some("agbcc, from the Makefile")), None);
         let c = rec.compiler.clone().unwrap_or_else(|| panic!("no compiler recorded"));
         assert_eq!((c.family.as_str(), c.version.as_deref(), c.confidence.as_str()), ("agbcc", Some("2.9-arm-000512"), "stated"));
         assert!(rec.tells.get(c.because[0]).is_some_and(|t| t.kind == "stated" && t.found.contains("Makefile")));
@@ -459,12 +469,27 @@ mod tests {
             because: vec![],
         };
         let mut named = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc("high")), ..t.clone() }, None);
-        assert!(apply_stated(&mut named, &s).is_some());
+        assert!(apply_stated(&mut named, &s, None).is_some());
         assert_eq!(named.compiler.map(|c| c.family), Some("gcc".to_string()));
         let mut weak = record("lua", "cd", &toolchain::Toolchain { compiler: Some(gcc("low")), ..t }, None);
-        assert_eq!(apply_stated(&mut weak, &s), None);
+        assert_eq!(apply_stated(&mut weak, &s, None), None);
         assert_eq!(weak.compiler.map(|c| c.confidence), Some("stated".to_string()));
         assert!(weak.others.iter().any(|o| o.family == "gcc"));
+    }
+
+    /// A compiler is written down as the person's word only when they answered: live, a builder
+    /// left to decide stated its own guess, and the record said "the person says".
+    #[test]
+    fn a_stated_compiler_is_the_persons_only_when_they_answered() {
+        let s = Stated { family: "msvc".into(), version: Some("14.29".into()), because: "my best guess".into(), flags: vec![] };
+        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let found = |said: Option<&str>| {
+            let mut rec = record("a.exe", "ab", &t, None);
+            apply_stated(&mut rec, &s, said);
+            rec.tells.last().map(|t| t.found.clone()).unwrap_or_default()
+        };
+        assert!(!found(None).contains("the person says"), "{}", found(None));
+        assert!(found(Some("gcc 13.3, -O2")).contains("the person says \"gcc 13.3, -O2\""));
     }
 
     /// A file that names no compiler gets the usual one for its code as a low-confidence guess,
