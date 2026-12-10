@@ -231,6 +231,52 @@ pub fn jvm_units(data: &[u8]) -> Result<Vec<Unit>, String> {
     Ok(out)
 }
 
+/// The javac options a class file or jar's own debug attributes and versions record: `-g` when its
+/// methods name their local variables (an attribute's name is in the class's constant pool, so a
+/// `LocalVariableTable` there was written), `-g:none` when nothing names a line or source file
+/// (javac's default writes both), and `--release N` from the newest class version (Java 8
+/// onward). Empty when it holds no code.
+pub fn javac_options(data: &[u8]) -> Vec<String> {
+    use craft_anything_formats::{java_class, zip};
+    let mut classes: Vec<(java_class::ClassFile, bool)> = Vec::new();
+    let mut add = |bytes: &[u8]| {
+        if let Ok(cf) = java_class::parse(bytes) {
+            classes.push((cf, names_local_variables(bytes)));
+        }
+    };
+    if java_class::is_class(data) {
+        add(data);
+    } else if let Ok(z) = zip::parse(data, MAX_JAR_ENTRIES) {
+        for e in z.entries.iter().filter(|e| !e.is_dir && e.name.ends_with(".class")).take(MAX_UNITS) {
+            if let Ok(bytes) = zip::read_entry(data, e, MAX_CLASS_BYTES) {
+                add(&bytes);
+            }
+        }
+    }
+    let with_code: Vec<&(java_class::ClassFile, bool)> = classes.iter().filter(|(c, _)| c.methods.iter().any(|m| m.code.is_some())).collect();
+    if with_code.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(major) = with_code.iter().map(|(c, _)| c.version.major).max().filter(|m| *m >= 52) {
+        out.push("--release".to_string());
+        out.push((major - 44).to_string());
+    }
+    let lines = with_code.iter().any(|(c, _)| c.methods.iter().filter_map(|m| m.code.as_ref()).any(|k| !k.line_numbers.is_empty()));
+    if with_code.iter().any(|(_, lvt)| *lvt) {
+        out.push("-g".to_string());
+    } else if !lines && with_code.iter().all(|(c, _)| c.source_file.is_none()) {
+        out.push("-g:none".to_string());
+    }
+    out
+}
+
+/// Whether a class's constant pool holds the name `LocalVariableTable` (a Utf8 entry: tag 1, then
+/// its length, 18): only a class that has the attribute names it.
+fn names_local_variables(class: &[u8]) -> bool {
+    class.windows(21).any(|w| w[..3] == [1, 0, 18] && &w[3..] == b"LocalVariableTable")
+}
+
 fn class_units(cf: &craft_anything_formats::java_class::ClassFile, out: &mut Vec<Unit>) {
     use craft_anything_formats::java_ops;
     let class = craft_anything_formats::java_class::internal_to_dotted(&cf.this_class);
@@ -412,6 +458,24 @@ mod tests {
         assert_eq!(b[1], "brtrue @3");
         let sw = tokens_from_listing(&["L0: switch L0, L1".into(), "L1: ret".into()], |l| l.split_once(": ").map(|(a, b)| (a.into(), b.into())));
         assert_eq!(sw[0], "switch @0, @1");
+    }
+
+    /// The javac options a class records: its version gives `--release`, and with lines and a
+    /// source file but no local variables' names it was built with javac's default `-g` level.
+    #[test]
+    fn a_classs_debug_attributes_and_version_say_how_javac_was_run() {
+        let class = craft_anything_testkit::java::hello_class();
+        let o = javac_options(&class);
+        assert_eq!(o[..2], ["--release", "8"], "{o:?}");
+        assert!(!o.iter().any(|f| f.starts_with("-g")), "{o:?}");
+        let mut named = class.clone();
+        named.extend_from_slice(&[1, 0, 18]);
+        named.extend_from_slice(b"LocalVariableTable");
+        assert!(names_local_variables(&named) && !names_local_variables(&class));
+        assert!(javac_options(b"not a class").is_empty());
+        for cut in (0..class.len()).step_by(7) {
+            let _ = javac_options(&class[..cut]);
+        }
     }
 
     #[test]

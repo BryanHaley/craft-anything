@@ -93,10 +93,13 @@ pub(super) fn trial(ctx: &mut Ctx<'_>, p: &Params, params: Value, orig: Input, c
         };
         let mut c = e.candidates.clone();
         // What the person states, and before it what the original's own PDB records.
-        for first in [recorded.as_ref().map(|r| r.stated_flags.clone()), recorded.as_ref().and_then(|r| r.recorded.as_ref()).map(|b| b.flags.clone())]
-            .into_iter()
-            .flatten()
-            .filter(|f| !f.is_empty())
+        // A class records the javac options it was built with in its version and debug attributes.
+        let from_classes = (code == Code::Jvm).then(|| unit_match::javac_options(&orig.bytes));
+        for first in
+            [recorded.as_ref().map(|r| r.stated_flags.clone()), from_classes, recorded.as_ref().and_then(|r| r.recorded.as_ref()).map(|b| b.flags.clone())]
+                .into_iter()
+                .flatten()
+                .filter(|f| !f.is_empty())
         {
             c.retain(|x| *x != first);
             c.insert(0, first);
