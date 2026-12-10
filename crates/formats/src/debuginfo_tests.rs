@@ -206,3 +206,26 @@ fn this_programs_own_debug_information_is_read() {
     assert_eq!((s.kind, s.size), ("struct", Some(24)));
     assert!(s.members.iter().any(|m| m.offset == Some(0)), "{s:?}");
 }
+
+#[test]
+fn a_command_line_keeps_only_the_flags_that_shape_code() {
+    let line = r#"-nologo -DUNICODE -D"X=&F[0]" -ID:\inc -I "C:\a b\inc" /Ob0 -Od -GF -Gy -X -wd4819 -GS- -arch:IA32 -W3 -WX -Zi -hotpatch -RTC1 -YuD:/pch.h -FpD:\x.pch -FID:/pch.h -showIncludes -FS -c -MT -TC D:\src\query.c"#;
+    assert_eq!(codegen_flags(line), ["-Ob0", "-Od", "-GF", "-Gy", "-GS-", "-arch:IA32", "-Zi", "-hotpatch", "-RTC1", "-MT", "-TC"]);
+    assert!(codegen_flags("").is_empty() && codegen_flags("\"unclosed -O2").is_empty());
+}
+
+#[test]
+fn how_this_programs_objects_were_compiled_is_read_from_its_pdb() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(bytes) = std::fs::read(&exe) else { return };
+    let Some(r) = pdb_reference(&bytes) else { return };
+    let Some(pdb_path) = [std::path::PathBuf::from(&r.path), exe.with_extension("pdb")].into_iter().find(|p| p.is_file()) else { return };
+    let (all, id) = pdb_compilands(&std::fs::read(pdb_path).unwrap()).unwrap();
+    assert_eq!(id.guid, r.guid, "the PDB the program names");
+    // rustc records itself as each crate's compiler, with its version.
+    assert!(
+        all.iter().any(|c| c.compiler.as_deref().is_some_and(|n| n.contains("rustc")) && c.version.is_some()),
+        "{:?}",
+        all.iter().take(5).collect::<Vec<_>>()
+    );
+}

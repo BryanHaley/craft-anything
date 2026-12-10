@@ -218,9 +218,65 @@ pub fn record(file: &str, sha256: &str, t: &toolchain::Toolchain, flags: Option<
         unknown_because: t.unknown_because.clone(),
         flags: flags.map(flags_record),
         stated_flags: Vec::new(),
+        recorded: None,
         trial: None,
         setup: None,
     }
+}
+
+/// How the program's own PDB says it was built, when one sits beside it (or where the program
+/// names it) and is the program's: the flags most of the program's own objects (not a library's)
+/// were compiled with. `Err` says why a PDB that was found wasn't used.
+pub(super) fn recorded_build(img: &Image, program: &Path) -> Result<Option<accuracy::RecordedBuild>, Limitation> {
+    if img.bin.format != binary::Format::Pe {
+        return Ok(None);
+    }
+    let Some(named) = debuginfo::pdb_reference(&img.data) else { return Ok(None) };
+    let Some(found) = super::native_debuginfo::pdb_candidates(Some(program), &named.path).into_iter().find(|c| c.is_file()) else { return Ok(None) };
+    let bytes = craft_anything_platform::fs::read_file_capped(&found, MAX_FILE)
+        .map_err(|e| Limitation::new("pdb_unread", format!("The PDB ({}) wasn't read: {e}", found.display())))?;
+    let (all, id) =
+        debuginfo::pdb_compilands(&bytes).map_err(|e| Limitation::new("pdb_unread", format!("The PDB ({}) can't be read: {e}", found.display())))?;
+    if id.guid != named.guid || id.age < named.age {
+        return Err(Limitation::new("pdb_mismatch", format!("{} isn't the PDB the program was linked with, so what it records wasn't used.", found.display())));
+    }
+    // The program's own objects: compiled from C or C++ into an .obj, not taken from a .lib.
+    let own: Vec<&debuginfo::PdbCompiland> = all
+        .iter()
+        .filter(|c| matches!(c.language.as_str(), "C" | "Cpp") && !c.object.to_ascii_lowercase().contains(".lib") && c.command_line.is_some())
+        .collect();
+    if own.is_empty() {
+        return Ok(None);
+    }
+    let mut sets: Vec<(Vec<String>, usize)> = Vec::new();
+    for c in &own {
+        let f = debuginfo::codegen_flags(c.command_line.as_deref().unwrap_or_default());
+        match sets.iter_mut().find(|(s, _)| *s == f) {
+            Some(e) => e.1 += 1,
+            None => sets.push((f, 1)),
+        }
+    }
+    sets.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let (flags, objects) = sets.remove(0);
+    let most = |pick: fn(&debuginfo::PdbCompiland) -> Option<&String>| {
+        let mut counts: Vec<(&String, usize)> = Vec::new();
+        for v in own.iter().filter_map(|c| pick(c)) {
+            match counts.iter_mut().find(|(x, _)| *x == v) {
+                Some(e) => e.1 += 1,
+                None => counts.push((v, 1)),
+            }
+        }
+        counts.into_iter().max_by_key(|e| e.1).map(|e| e.0.clone())
+    };
+    Ok(Some(accuracy::RecordedBuild {
+        from: found.display().to_string(),
+        compiler: most(|c| c.compiler.as_ref()),
+        version: most(|c| c.version.as_ref()),
+        flags,
+        objects,
+        of: own.len(),
+        others: sets.into_iter().take(5).map(|(flags, objects)| accuracy::RecordedFlags { flags, objects }).collect(),
+    }))
 }
 
 /// The processor's name as records keep it; none for one the reader doesn't know.
@@ -351,6 +407,12 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
     rec.processor = processor_of(bin.arch);
+    let recorded = match p.path.as_deref().filter(|_| p.raw.is_none()) {
+        Some(path) => recorded_build(&img, Path::new(path)),
+        None => Ok(None),
+    };
+    let recorded_note = recorded.as_ref().err().cloned();
+    rec.recorded = recorded.ok().flatten();
     let said = crate::tools::interaction_tools::inbox(ctx).and_then(|i| crate::tools::interaction_tools::compiler_answer(i.dir()));
     let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s, said.as_deref()));
     let base = p.raw.as_ref().and_then(|r| address(&r.base));
@@ -372,6 +434,15 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .filter(|c| c.confidence == "stated")
         .map_or_else(String::new, |c| format!(" Stated by the person: {} {}.", c.name, c.version.as_deref().unwrap_or("(version not said)")))
         + &format!(" Flags: {}.", flag_words.join("; "))
+        + &rec.recorded.as_ref().map_or_else(String::new, |r| {
+            format!(
+                " Its PDB records how {} of its {} own objects were compiled{}: {} (recorded, so used over the guesses).",
+                r.objects,
+                r.of,
+                r.compiler.as_ref().map_or_else(String::new, |c| format!(", by {c} {}", r.version.as_deref().unwrap_or_default())),
+                r.flags.join(" ")
+            )
+        })
         + &guessed.as_ref().map_or_else(String::new, |g| match g["name"].as_str() {
             Some(name) => format!(
                 " Best guess: {name} (low confidence: {}). Ask the person what built it (core_person_ask with guess.ask) and run again with stated: their answer is used as given.",
@@ -386,6 +457,9 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     )];
     if let Some(note) = kept_own {
         limits.push(Limitation::new("stated_not_used", note));
+    }
+    if let Some(note) = recorded_note {
+        limits.push(note);
     }
     if found.compiler.as_ref().is_none_or(|c| c.confidence == "low") {
         match (&rec.compiler, &p.stated) {

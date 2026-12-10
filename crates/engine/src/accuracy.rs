@@ -621,12 +621,42 @@ pub struct ToolchainRecord {
     /// The build flags the person states for the original (with a stated compiler), as given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stated_flags: Vec<String>,
+    /// What the original's own debug information records about how it was built (a PDB's
+    /// per-object compiler and command line): used over guesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<RecordedBuild>,
     /// The flags trial and error chose (`native_flags_trial`), with every candidate's score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialRecord>,
     /// The compiler on this computer the build uses, and how it was got (version 3 on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<SetupRecord>,
+}
+
+/// How the original's debug information says it was built: the flags most of the program's own
+/// objects were compiled with, and the compiler that recorded them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordedBuild {
+    /// Where it was read (the PDB's path).
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The code-shaping flags (include folders, macros, output names and warnings left out).
+    pub flags: Vec<String>,
+    /// How many of the program's own objects were compiled with them, of how many recorded.
+    pub objects: usize,
+    pub of: usize,
+    /// Other flag sets some of its objects were compiled with, most used first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<RecordedFlags>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordedFlags {
+    pub flags: Vec<String>,
+    pub objects: usize,
 }
 
 /// The compiler set up for the build.

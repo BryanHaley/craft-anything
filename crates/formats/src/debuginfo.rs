@@ -696,6 +696,189 @@ pub fn pdb_functions(bytes: &[u8], sections: &[(u32, bool)]) -> Result<(Vec<PdbF
     Ok((out.into_values().collect(), identity, capped))
 }
 
+/// What a PDB records about how one of its objects was compiled: the compiler's own name and
+/// version (`S_COMPILE3`), and the tool, source file and command line its build information
+/// (`S_BUILDINFO`) names. Fields are `None` where the PDB records nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PdbCompiland {
+    /// The object file (a `.lib` path for a library's object).
+    pub object: String,
+    /// The source language as the compiler names it (`C`, `Cpp`, `Masm`, `Link`, `Cvtres`).
+    pub language: String,
+    /// The compiler's display name (`Microsoft (R) Optimizing Compiler`).
+    pub compiler: Option<String>,
+    /// The back end's version, `major.minor.build` (`19.29.30139`).
+    pub version: Option<String>,
+    pub tool: Option<String>,
+    pub source: Option<String>,
+    pub command_line: Option<String>,
+}
+
+/// Most objects read from one PDB, and most ids read to resolve their command lines.
+pub const MAX_COMPILANDS: usize = 100_000;
+const MAX_IDS: usize = 4_000_000;
+
+/// How each object a PDB lists was compiled, as far as the PDB records it. An older (version 2.00)
+/// PDB records none of it: an error. With the PDB's identity, to check it is the program's.
+pub fn pdb_compilands(bytes: &[u8]) -> Result<(Vec<PdbCompiland>, PdbIdentity), String> {
+    use pdb::FallibleIterator;
+    if crate::pdb_small::is_small(bytes) {
+        return Err("an older (version 2.00) PDB records no build information".into());
+    }
+    let mut file = pdb::PDB::open(std::io::Cursor::new(bytes)).map_err(|e| format!("not a PDB this reader knows: {e}"))?;
+    let info = file.pdb_information().map_err(|e| format!("its header can't be read: {e}"))?;
+    let identity = PdbIdentity { guid: info.guid.to_string().to_uppercase(), age: info.age };
+    let ids = file.id_information().ok();
+    let mut finder = ids.as_ref().map(|i| i.finder());
+    if let (Some(i), Some(f)) = (ids.as_ref(), finder.as_mut()) {
+        let mut it = i.iter();
+        let mut n = 0usize;
+        while let Ok(Some(_)) = it.next() {
+            f.update(&it);
+            n += 1;
+            if n >= MAX_IDS {
+                break;
+            }
+        }
+    }
+    // A string id, with the substrings a long one is split into before it.
+    let string_of = |index: pdb::IdIndex| -> Option<String> {
+        let f = finder.as_ref()?;
+        let pdb::IdData::String(s) = f.find(index).ok()?.parse().ok()? else { return None };
+        let mut out = String::new();
+        if let Some(list) = s.substrings
+            && let Ok(pdb::IdData::StringList(l)) = f.find(list).ok()?.parse()
+        {
+            for t in l.substrings.iter().take(4_096) {
+                if let Ok(pdb::IdData::String(part)) = f.find(pdb::IdIndex(t.0)).and_then(|i| i.parse()) {
+                    out.push_str(&part.name.to_string());
+                }
+            }
+        }
+        out.push_str(&s.name.to_string());
+        Some(out)
+    };
+    let dbi = file.debug_information().map_err(|e| format!("its module list can't be read: {e}"))?;
+    let mut modules = dbi.modules().map_err(|e| format!("its module list can't be read: {e}"))?;
+    let mut out = Vec::new();
+    while let Ok(Some(module)) = modules.next() {
+        if out.len() >= MAX_COMPILANDS {
+            break;
+        }
+        let mut c = PdbCompiland {
+            object: module.object_file_name().to_string(),
+            language: String::new(),
+            compiler: None,
+            version: None,
+            tool: None,
+            source: None,
+            command_line: None,
+        };
+        if let Ok(Some(mi)) = file.module_info(&module)
+            && let Ok(mut symbols) = mi.symbols()
+        {
+            let mut seen = 0usize;
+            while let Ok(Some(sym)) = symbols.next() {
+                seen += 1;
+                // Both records come first in a module's symbols.
+                if seen > 64 {
+                    break;
+                }
+                match sym.parse() {
+                    Ok(pdb::SymbolData::CompileFlags(f)) => {
+                        c.language = format!("{:?}", f.language);
+                        c.compiler = Some(f.version_string.to_string().into_owned()).filter(|s| !s.is_empty());
+                        let v = f.backend_version;
+                        c.version = Some(format!("{}.{}.{}", v.major, v.minor, v.build));
+                    }
+                    Ok(pdb::SymbolData::BuildInfo(b)) => {
+                        if let Some(f) = finder.as_ref()
+                            && let Ok(pdb::IdData::BuildInfo(bi)) = f.find(b.id).and_then(|i| i.parse())
+                        {
+                            let arg = |k: usize| bi.arguments.get(k).copied().filter(|i| i.0 != 0).and_then(string_of).filter(|s| !s.is_empty());
+                            // The order MSVC writes: working folder, tool, source, PDB, command line.
+                            c.tool = arg(1);
+                            c.source = arg(2);
+                            c.command_line = arg(4);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(c);
+    }
+    Ok((out, identity))
+}
+
+/// The flags in a compile command line that shape the code it makes: include folders, macros,
+/// output and listing names, precompiled headers, warnings and the source file itself are left out.
+/// `/x` is written `-x`.
+pub fn codegen_flags(command_line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let (mut cur, mut quoted, mut any) = (String::new(), false, false);
+    for ch in command_line.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    args.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        args.push(cur);
+    }
+    const DROP_PREFIX: &[&str] = &[
+        "I",
+        "D",
+        "U",
+        "Fo",
+        "Fd",
+        "Fp",
+        "Fa",
+        "Fe",
+        "FI",
+        "Fm",
+        "FR",
+        "Fr",
+        "Yu",
+        "Yc",
+        "wd",
+        "we",
+        "wo",
+        "w1",
+        "w2",
+        "w3",
+        "w4",
+        "W",
+        "external",
+        "errorReport",
+        "sourceDependencies",
+        "experimental:external",
+    ];
+    const DROP: &[&str] = &["c", "nologo", "FS", "showIncludes", "X", "MP", "bigobj", "diagnostics:caret", "diagnostics:column", "diagnostics:classic"];
+    args.into_iter()
+        .filter_map(|a| {
+            let body = a.strip_prefix('-').or_else(|| a.strip_prefix('/'))?;
+            // A source file or a response file isn't a flag.
+            if body.is_empty() || DROP.contains(&body) || DROP_PREFIX.iter().any(|p| body.starts_with(p)) {
+                return None;
+            }
+            Some(format!("-{body}"))
+        })
+        .collect()
+}
+
 struct PdbNames<'a, 't> {
     finder: &'a pdb::TypeFinder<'t>,
 }
