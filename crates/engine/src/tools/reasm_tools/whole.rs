@@ -139,6 +139,35 @@ fn merged(p: &Params, kept: Option<WholeRecord>) -> Result<WholeRecord, ToolErro
     Ok(r)
 }
 
+/// One run of the build: its output text, or why it didn't build (as the result says it).
+fn build_once(ctx: &Ctx<'_>, rec: &WholeRecord, cwd: &Path, output: &Path, seconds: u64) -> Result<Result<String, Value>, ToolError> {
+    let Some((program, args)) = rec.command.split_first() else { return Err(ToolError::invalid("command is empty")) };
+    let line = printable_command(std::ffi::OsStr::new(program), args);
+    // A stale output never passes for this build's.
+    let _ = std::fs::remove_file(output);
+    let mut proc = Process::new(program).args(args).cwd(cwd.to_path_buf()).timeout(Duration::from_secs(seconds)).stdout_cap(256 << 10).stderr_cap(256 << 10);
+    for (k, v) in &rec.env {
+        proc = proc.env(k, v);
+    }
+    let cancel = ctx.cancel.clone();
+    proc = proc.cancel_when(move || cancel.is_cancelled());
+    let failed = |why: String, detail: String| -> Value { json!({"built": false, "command": line, "why": why, "output": excerpt(&detail)}) };
+    Ok(match proc.run() {
+        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+        Err(e) => Err(failed(
+            match e.code {
+                ErrorCode::TimedOut => format!("the build ran out of its {seconds} s"),
+                ErrorCode::EngineMissing => format!("{program:?} couldn't be started"),
+                _ => "the build couldn't be run".into(),
+            },
+            e.message,
+        )),
+        Ok(out) if !out.success => Err(failed(format!("the build failed (exit {:?})", out.code), format!("{}\n{}", out.stdout_text(), out.stderr_text()))),
+        Ok(_) if !output.is_file() => Err(failed(format!("the build succeeded but made no {}", output.display()), String::new())),
+        Ok(out) => Ok(excerpt(&format!("{}\n{}", out.stdout_text(), out.stderr_text()))),
+    })
+}
+
 fn native_reasm_whole(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: Params = parse_params(params.clone())?;
     let folder = PathBuf::from(&p.folder);
@@ -156,29 +185,35 @@ fn native_reasm_whole(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     // A stale output never passes for this build's.
     let _ = std::fs::remove_file(&output);
     let Some((program, args)) = rec.command.split_first() else { return Err(ToolError::invalid("command is empty")) };
-    let line = printable_command(std::ffi::OsStr::new(program), args);
-    ctx.report(None, format!("Building: {line}"));
-    let mut proc = Process::new(program).args(args).cwd(cwd).timeout(Duration::from_secs(seconds)).stdout_cap(256 << 10).stderr_cap(256 << 10);
-    for (k, v) in &rec.env {
-        proc = proc.env(k, v);
+    ctx.report(None, format!("Building: {}", printable_command(std::ffi::OsStr::new(program), args)));
+    let ran = build_once(ctx, &rec, &cwd, &output, seconds)?;
+    // Bytecode is built a second time: what two builds of one source disagree on (a random name,
+    // a time stamp) doesn't count. The first build is set aside while the second runs, then put
+    // back; the second is kept as <output>.again.
+    let (mut again, mut again_note): (Option<PathBuf>, Option<String>) = (None, None);
+    let is_bytecode = std::fs::read(&output).ok().as_deref().and_then(super::super::unit_compare::bytecode_of).is_some();
+    if ran.is_ok() && is_bytecode {
+        let named = |suffix: &str| {
+            let mut n = output.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            n.push(suffix);
+            output.with_file_name(n)
+        };
+        let (first, second) = (named(".first"), named(".again"));
+        if std::fs::rename(&output, &first).is_ok() {
+            ctx.report(None, "Building again, to see what differs between two builds");
+            match build_once(ctx, &rec, &cwd, &output, seconds) {
+                Ok(Ok(_)) if std::fs::rename(&output, &second).is_ok() => again = Some(second),
+                Ok(Ok(_)) => again_note = Some("the second build couldn't be set aside, so nothing was found varying".into()),
+                Ok(Err(v)) => again_note = Some(format!("the second build failed ({}), so nothing was found varying", v["why"].as_str().unwrap_or("?"))),
+                Err(e) => {
+                    let _ = std::fs::rename(&first, &output);
+                    return Err(e);
+                }
+            }
+            let _ = std::fs::remove_file(&output);
+            let _ = std::fs::rename(&first, &output);
+        }
     }
-    let cancel = ctx.cancel.clone();
-    proc = proc.cancel_when(move || cancel.is_cancelled());
-    let failed = |why: String, detail: String| -> Value { json!({"built": false, "command": line, "why": why, "output": excerpt(&detail)}) };
-    let ran = match proc.run() {
-        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-        Err(e) => Err(failed(
-            match e.code {
-                ErrorCode::TimedOut => format!("the build ran out of its {seconds} s"),
-                ErrorCode::EngineMissing => format!("{program:?} couldn't be started"),
-                _ => "the build couldn't be run".into(),
-            },
-            e.message,
-        )),
-        Ok(out) if !out.success => Err(failed(format!("the build failed (exit {:?})", out.code), format!("{}\n{}", out.stdout_text(), out.stderr_text()))),
-        Ok(_) if !output.is_file() => Err(failed(format!("the build succeeded but made no {}", output.display()), String::new())),
-        Ok(out) => Ok(excerpt(&format!("{}\n{}", out.stdout_text(), out.stderr_text()))),
-    };
     let ws = workspace(ctx).ok();
     let save = |ctx: &mut Ctx<'_>, rec: &WholeRecord| -> Result<(), ToolError> {
         let text = serde_json::to_string_pretty(rec).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -197,11 +232,11 @@ fn native_reasm_whole(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         }
         Ok(build_output) => {
             ctx.cancel.check()?;
-            let scored = super::super::program_facts_tools::instructions_compare(
-                ctx,
-                json!({"original": rec.original, "rebuild": output.display().to_string(), "detail": "summary"}),
-            )
-            .map(|o| o.to_json());
+            let mut cp = json!({"original": rec.original, "rebuild": output.display().to_string(), "detail": "summary"});
+            if let Some(a) = &again {
+                cp["rebuild_again"] = json!(a.display().to_string());
+            }
+            let scored = super::super::program_facts_tools::instructions_compare(ctx, cp).map(|o| o.to_json());
             match scored {
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
                 Err(e) => {
@@ -231,7 +266,8 @@ fn native_reasm_whole(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                         score.percent, score.matched, score.out_of, score.exact, score.functions
                     );
                     (
-                        json!({"built": true, "scored": true, "program": rec.output, "score": score, "functions": rows, "code": r.get("code"), "build_output": build_output}),
+                        json!({"built": true, "scored": true, "program": rec.output, "score": score, "functions": rows, "code": r.get("code"), "build_output": build_output,
+                            "varies_between_builds": r.get("varies_between_builds").cloned().or_else(|| again_note.as_ref().map(|n| json!(n)))}),
                         summary,
                         Confidence::Derived,
                     )
@@ -282,5 +318,58 @@ mod tests {
         assert_eq!(v["result"]["built"], json!(false), "{v}");
         assert!(v["result"].get("score").is_none() && v["summary"].as_str().unwrap().contains("didn't build"), "{v}");
         assert!(read_whole(&folder).is_some_and(|r| r.last.is_none()), "a failed build leaves no score standing");
+    }
+
+    /// A build that puts something new into every class it makes (here a string, as a compiler
+    /// might a time stamp or a random name) still matches: what two builds disagree on doesn't count.
+    #[test]
+    fn what_varies_from_build_to_build_doesnt_count() {
+        let dir = crate::testing::temp_dir();
+        let class = craft_anything_testkit::java::hello_class();
+        let variant = |tail: &[u8]| {
+            let at = class.windows(craft_anything_testkit::java::HELLO.len()).position(|w| w == craft_anything_testkit::java::HELLO.as_bytes()).unwrap_or(0);
+            let mut c = class.clone();
+            let end = at + craft_anything_testkit::java::HELLO.len();
+            c[end - tail.len()..end].copy_from_slice(tail);
+            c
+        };
+        let (original, a, b) = (dir.join("Hello.class"), dir.join("a.class"), dir.join("b.class"));
+        std::fs::write(&original, variant(b"0!")).unwrap();
+        std::fs::write(&a, variant(b"1!")).unwrap();
+        std::fs::write(&b, variant(b"2!")).unwrap();
+        let folder = dir.join("match").join("Hello.class");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Each run makes the other class.
+        let command = if cfg!(windows) {
+            let script = dir.join("build.cmd");
+            std::fs::write(
+                &script,
+                format!(
+                    "@echo off\r\nif exist n (del n\r\ncopy /y \"{}\" Hello.class >nul) else (echo x>n\r\ncopy /y \"{}\" Hello.class >nul)\r\n",
+                    b.display(),
+                    a.display()
+                ),
+            )
+            .unwrap();
+            json!(["cmd", "/c", script])
+        } else {
+            let script = dir.join("build.sh");
+            std::fs::write(&script, format!("if [ -e n ]; then rm n; cp '{}' Hello.class; else touch n; cp '{}' Hello.class; fi\n", b.display(), a.display()))
+                .unwrap();
+            json!(["sh", script])
+        };
+        let e = crate::Engine::new(crate::testing::session());
+        let v = e
+            .call(
+                WHOLE_TOOL,
+                json!({"folder": folder, "original": original, "command": command, "output": "Hello.class", "seconds": 60}),
+                crate::CallOptions::new(crate::Caller::Agent),
+            )
+            .map(|o| o.to_json())
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(v["result"]["score"]["percent"], json!(100.0), "{v}");
+        assert!(v["result"]["varies_between_builds"]["patterns"].as_u64().is_some_and(|n| n > 0), "{v}");
+        // The first build is the one kept and scored.
+        assert_eq!(std::fs::read(folder.join("Hello.class")).ok(), Some(variant(b"1!")));
     }
 }

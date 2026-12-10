@@ -166,7 +166,25 @@ pub(super) fn trial(ctx: &mut Ctx<'_>, p: &Params, params: Value, orig: Input, c
                 continue;
             }
         };
-        let score = unit_match::score_units(&wanted, &runits);
+        // Compiled again: what two builds of one source disagree on (a random name, a time
+        // stamp) doesn't count, on either side.
+        let mut runits = runits;
+        let mut want = wanted.clone();
+        let again = slot.join("again");
+        let again_out = if classes { again.join("classes") } else { again.join(out_path.file_name().unwrap_or_default()) };
+        let left = total.saturating_sub(started.elapsed());
+        if !left.is_zero() && std::fs::create_dir_all(if classes { &again_out } else { &again }).is_ok() {
+            let again_arg = if wsl { wsl_path(&again_out) } else { again_out.display().to_string() };
+            let argv2 = command_for(&p.command, flags, &src_arg, &again_arg);
+            if compile_one(ctx, p, &argv2, &cwd, left, &again_out)?.is_none()
+                && let Ok(second) = units_written(code, &again_out)
+            {
+                let noise = unit_match::Noise::between(&runits, &second);
+                noise.apply(&mut want);
+                noise.apply(&mut runits);
+            }
+        }
+        let score = unit_match::score_units(&want, &runits);
         cand.status = "scored".into();
         cand.matched = Some(score.matched);
         cand.out_of = Some(score.out_of);

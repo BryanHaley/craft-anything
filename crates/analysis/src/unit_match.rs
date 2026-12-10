@@ -294,6 +294,60 @@ pub fn pcode_units(data: &[u8]) -> Result<Vec<Unit>, String> {
         .collect())
 }
 
+/// What varies between two builds of the same source (a name made from a random GUID, a time
+/// stamp): for each token that differs, the text before and after the part that differs. A token
+/// with that text around anything is the same token whatever is between; [`Noise::apply`] blanks
+/// what's between, on both sides, before scoring. A difference with nothing shared around it
+/// isn't kept: it would make every token the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Noise {
+    pub patterns: Vec<(String, String)>,
+    /// Units the two builds have different instruction counts in, so not compared.
+    pub unequal_units: Vec<String>,
+}
+
+/// Most patterns kept.
+const MAX_PATTERNS: usize = 1_000;
+
+impl Noise {
+    /// Compare two builds of the same source, unit by unit.
+    pub fn between(a: &[Unit], b: &[Unit]) -> Noise {
+        let by_name: HashMap<&str, &Unit> = b.iter().map(|u| (u.name.as_str(), u)).collect();
+        let mut patterns = std::collections::BTreeSet::new();
+        let mut unequal = Vec::new();
+        for u in a {
+            let Some(v) = by_name.get(u.name.as_str()) else { continue };
+            if u.tokens.len() != v.tokens.len() {
+                unequal.push(u.name.clone());
+                continue;
+            }
+            for (x, y) in u.tokens.iter().zip(&v.tokens).filter(|(x, y)| x != y) {
+                let pre = x.char_indices().zip(y.chars()).take_while(|((_, c), d)| c == d).last().map_or(0, |((i, c), _)| i + c.len_utf8());
+                let (xr, yr) = (&x[pre..], &y[pre..]);
+                let suf = xr.chars().rev().zip(yr.chars().rev()).take_while(|(c, d)| c == d).map(|(c, _)| c.len_utf8()).sum::<usize>();
+                if pre + suf > 0 && patterns.len() < MAX_PATTERNS {
+                    patterns.insert((x[..pre].to_string(), x[x.len() - suf..].to_string()));
+                }
+            }
+        }
+        Noise { patterns: patterns.into_iter().collect(), unequal_units: unequal }
+    }
+
+    /// Blank what varies in every token a pattern fits.
+    pub fn apply(&self, units: &mut [Unit]) {
+        if self.patterns.is_empty() {
+            return;
+        }
+        for u in units {
+            for t in &mut u.tokens {
+                if let Some((p, s)) = self.patterns.iter().find(|(p, s)| t.len() >= p.len() + s.len() && t.starts_with(p.as_str()) && t.ends_with(s.as_str())) {
+                    *t = format!("{p}*{s}");
+                }
+            }
+        }
+    }
+}
+
 /// A module's units for the code it carries, or why they can't be read.
 pub fn units_of(code: craft_anything_formats::toolchain::entry::Code, data: &[u8]) -> Result<Vec<Unit>, String> {
     use craft_anything_formats::toolchain::entry::Code;
@@ -389,5 +443,29 @@ mod tests {
     fn a_file_that_isnt_an_assembly_is_an_error_not_a_panic() {
         assert!(il_units(b"MZ not really").is_err());
         assert!(il_units(&[]).is_err());
+    }
+
+    #[test]
+    fn what_two_builds_of_the_same_source_disagree_on_doesnt_count() {
+        let unit =
+            |stamp: &str, n: &str| Unit { name: "T::M()".into(), tokens: vec!["ldc 1".into(), format!("ldstr \"built {stamp} ok\""), format!("call {n}")] };
+        // Two rebuilds of one source: the stamp differs; the original was built at another time.
+        let (a, b) = (vec![unit("0912", "F")], vec![unit("1155", "F")]);
+        let noise = Noise::between(&a, &b);
+        assert_eq!(noise.patterns.len(), 1, "{noise:?}");
+        let (mut original, mut rebuild) = (vec![unit("2003", "F")], a.clone());
+        assert!(score_units(&original, &rebuild).percent < 100.0);
+        noise.apply(&mut original);
+        noise.apply(&mut rebuild);
+        assert_eq!(score_units(&original, &rebuild).percent, 100.0);
+        // A real difference still counts: the call names another function.
+        let mut other = vec![unit("2003", "G")];
+        noise.apply(&mut other);
+        assert!(score_units(&other, &rebuild).percent < 100.0);
+        // Tokens that share nothing make no pattern, and units of different lengths aren't compared.
+        let bare = |t: &str| vec![Unit { name: "T::M()".into(), tokens: vec![t.into()] }];
+        assert!(Noise::between(&bare("x"), &bare("y")).patterns.is_empty());
+        let longer = vec![Unit { name: "T::M()".into(), tokens: vec!["a".into(), "b".into()] }];
+        assert_eq!(Noise::between(&bare("a"), &longer).unequal_units, vec!["T::M()".to_string()]);
     }
 }

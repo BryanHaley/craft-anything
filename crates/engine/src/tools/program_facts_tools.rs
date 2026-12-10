@@ -235,6 +235,10 @@ pub struct InstructionsParams {
     pub original: String,
     /// Absolute path of the rebuild (built with symbols, so its functions have names).
     pub rebuild: String,
+    /// A second build of the rebuild's same source: what differs between the two (a random
+    /// name, a time stamp) doesn't count, on either side. .NET, Java, dex and P-code only.
+    #[serde(default)]
+    pub rebuild_again: Option<String>,
     /// Which function is which; empty puts every function of the original in scope.
     #[serde(default)]
     pub pairs: Vec<InstructionPair>,
@@ -413,6 +417,12 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     let capped = oprog.discovery_capped() || rprog.discovery_capped();
     if capped {
         lims.push(Limitation::new("discovery_capped", "Function discovery hit a limit on at least one side, so some functions weren't considered."));
+    }
+    if p.rebuild_again.is_some() {
+        lims.push(Limitation::new(
+            "rebuild_again_not_used",
+            "The second build isn't used for machine code: what varies between builds is only blanked for .NET, Java, dex and P-code.",
+        ));
     }
     let coverage = Coverage {
         status: if more || capped { CoverageStatus::Partial } else { CoverageStatus::Complete },

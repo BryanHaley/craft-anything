@@ -36,6 +36,24 @@ pub fn compare(ctx: &mut Ctx<'_>, p: &InstructionsParams, orig: static_input::In
     ctx.cancel.check()?;
     let r = unit_match::units_of(code, &reb.bytes).map_err(|e| ToolError::invalid(format!("the rebuild: {e}")))?;
     ctx.cancel.check()?;
+    // What two builds of one source disagree on: blanked on both sides.
+    let noise = match &p.rebuild_again {
+        Some(again) => {
+            let b = static_input::load_path(again, p.max_file_bytes)?;
+            let bu = unit_match::units_of(code, &b.bytes).map_err(|e| ToolError::invalid(format!("the second build: {e}")))?;
+            Some(unit_match::Noise::between(&r, &bu))
+        }
+        None => None,
+    };
+    let (o, r) = match &noise {
+        Some(n) => {
+            let (mut o, mut r) = (o, r);
+            n.apply(&mut o);
+            n.apply(&mut r);
+            (o, r)
+        }
+        None => (o, r),
+    };
     let score = unit_match::score_units(&o, &r);
     let total = score.units.len();
     let (offset, limit) = if p.detail == super::Detail::Summary { (0, usize::MAX) } else { (p.offset, p.limit.clamp(1, super::native_common::MAX_LIMIT)) };
@@ -54,6 +72,13 @@ pub fn compare(ctx: &mut Ctx<'_>, p: &InstructionsParams, orig: static_input::In
         "functions": rows,
         "extra_in_rebuild": score.extra.iter().take(200).collect::<Vec<_>>(),
     });
+    if let Some(n) = &noise {
+        result["varies_between_builds"] = json!({
+            "patterns": n.patterns.len(),
+            "examples": n.patterns.iter().take(5).map(|(a, b)| format!("{a}*{b}")).collect::<Vec<_>>(),
+            "units_not_compared": n.unequal_units.iter().take(20).collect::<Vec<_>>(),
+        });
+    }
     if let Some(name) = &p.function {
         let Some(ou) = o.iter().find(|u| u.name == *name || u.name.starts_with(&format!("{name}("))) else {
             return Err(ToolError::invalid(format!("{name:?} isn't a unit of the original")));
