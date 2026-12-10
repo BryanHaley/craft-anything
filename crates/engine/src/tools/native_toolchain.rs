@@ -397,6 +397,25 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
             _ => {}
         }
     }
+    // How a matching build rebuilds it: the compiler's catalogue entry, or why it can't yet.
+    let matched_family = rec.compiler.as_ref().map(|c| c.family.clone());
+    if let Value::Object(m) = &mut result {
+        if let Some(code) = found.code {
+            m.insert("code".into(), json!(code));
+        }
+        match toolchain::entry::matchable(matched_family.as_deref()) {
+            Ok(e) => {
+                m.insert(
+                    "matching".into(),
+                    json!({"toolchain": e.name, "unit": e.unit, "rebuild": e.rebuild, "writes": e.writes, "library": e.library, "debug": e.debug, "trial": e.trial}),
+                );
+            }
+            Err(why) => {
+                limits.push(Limitation::new("not_matched_yet", format!("A matching build can't rebuild this module yet: {why}.")));
+                m.insert("not_matched_yet".into(), json!(why));
+            }
+        }
+    }
     if let (Some(g), Value::Object(m)) = (&guessed, &mut result) {
         limits.push(Limitation::new(
             "compiler_guessed",
@@ -451,7 +470,7 @@ mod tests {
             because: "the project's Makefile".into(),
             flags: vec![" -O2 ".into(), String::new()],
         };
-        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let t = toolchain::Toolchain { unknown_because: Some("no tell".into()), ..Default::default() };
         let mut rec = record("rom.gba", "ab", &t, None);
         assert_eq!(apply_stated(&mut rec, &s, Some("agbcc, from the Makefile")), None);
         let c = rec.compiler.clone().unwrap_or_else(|| panic!("no compiler recorded"));
@@ -482,7 +501,7 @@ mod tests {
     #[test]
     fn a_stated_compiler_is_the_persons_only_when_they_answered() {
         let s = Stated { family: "msvc".into(), version: Some("14.29".into()), because: "my best guess".into(), flags: vec![] };
-        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let t = toolchain::Toolchain { unknown_because: Some("no tell".into()), ..Default::default() };
         let found = |said: Option<&str>| {
             let mut rec = record("a.exe", "ab", &t, None);
             apply_stated(&mut rec, &s, said);
@@ -497,7 +516,7 @@ mod tests {
     /// or stated gets no question.
     #[test]
     fn an_unknown_compiler_gets_a_guess_and_a_question() {
-        let t = toolchain::Toolchain { compiler: None, linker: None, tells: Vec::new(), others: Vec::new(), unknown_because: Some("no tell".into()) };
+        let t = toolchain::Toolchain { unknown_because: Some("no tell".into()), ..Default::default() };
         let mut rom = record("game.z64", "ab", &t, None);
         rom.processor = Some("mips".into());
         let g = guess(&rom, "game.z64", None, Some(0x8000_0400)).unwrap_or_else(|| panic!("no guess"));
@@ -539,6 +558,7 @@ mod tests {
             tells: vec![toolchain::Tell { kind: "rich_header", found: "Rich header".into(), points_to: "msvc".into(), strength: "strong" }],
             others: vec![n],
             unknown_because: None,
+            ..Default::default()
         };
         let flags = toolchain::flags::Flags {
             findings: vec![toolchain::flags::Finding {

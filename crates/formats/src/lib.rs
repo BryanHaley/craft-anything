@@ -74,6 +74,7 @@ pub mod unreal_iostore;
 pub mod unreal_pak;
 pub mod unreal_sound;
 pub mod unreal_texture;
+pub mod vb6;
 pub mod verify;
 pub mod wasm;
 pub mod zip;

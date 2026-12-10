@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+#[path = "toolchain_entry.rs"]
+pub mod entry;
 #[path = "toolchain_flags.rs"]
 pub mod flags;
 #[path = "toolchain_setup.rs"]
@@ -44,6 +46,7 @@ pub struct Catalogue {
     pub program: Vec<setup::CompilerProgram>,
     pub get: Vec<setup::GetCompiler>,
     pub usual: Vec<Usual>,
+    pub toolchain: Vec<entry::Entry>,
 }
 
 /// The compilers usually used for a processor's code, most usual first (a guess for a file that
@@ -260,6 +263,14 @@ pub struct Toolchain {
     /// When `compiler` is `None`, why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown_because: Option<String>,
+    /// What the program's code is, when it isn't machine code or its header says (a .NET
+    /// assembly's IL, a VB program's P-code).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<entry::Code>,
+    /// When the compiler has no catalogue entry (or none is named): why a matching build can't
+    /// rebuild it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_matched_yet: Option<String>,
 }
 
 /// A compiler as tells group it: family, name and version.
@@ -384,6 +395,28 @@ pub fn identify(b: &Binary, data: &[u8], producers: &[String]) -> Result<Toolcha
     }
     if let Some(((family, name, version), because)) = by_producer.into_iter().max_by_key(|(_, v)| v.len()) {
         candidates.push((0, Named { family, name, version, product: None, confidence: "high", because }));
+    }
+
+    // A header only one toolchain writes: a .NET assembly's CLI header, the VB runtime's header,
+    // a class file or dex. It names the compiler over a linker's habits (a VB6 program carries
+    // Microsoft's Rich header from VB6's C2 and link, a .NET assembly a linker version).
+    if let Some((code, family)) = entry::code_of(data) {
+        out.code = Some(code);
+        let (found, name) = match family {
+            "vb6" => (
+                if code == entry::Code::VbPcode {
+                    "the VB runtime's header (VB5!): a P-code project"
+                } else {
+                    "the VB runtime's header (VB5!): a native-code project"
+                },
+                "Visual Basic 5 or 6",
+            ),
+            "csc" => ("a .NET CLI header: the program is IL", "a .NET compiler (C# or Visual Basic .NET)"),
+            "d8" => ("a dex file", "Android's dex compiler"),
+            _ => ("a Java class file or jar", "a Java bytecode compiler"),
+        };
+        let t = add_tell(&mut out, tell("code_header", found, family, "strong"));
+        candidates.push((0, Named { family: family.into(), name: name.into(), version: None, product: None, confidence: "high", because: vec![t] }));
     }
 
     // CodeWarrior's object comment.
@@ -625,6 +658,7 @@ pub fn identify(b: &Binary, data: &[u8], producers: &[String]) -> Result<Toolcha
             "its tells name a linker but no compiler".into()
         });
     }
+    out.not_matched_yet = entry::matchable(out.compiler.as_ref().map(|c| c.family.as_str())).err();
     Ok(out)
 }
 
@@ -661,6 +695,24 @@ mod tests {
     fn identify_bytes(bytes: &[u8], producers: &[String]) -> Toolchain {
         let b = crate::binary::parse_binary(bytes).unwrap();
         identify(&b, bytes, producers).unwrap()
+    }
+
+    #[test]
+    fn a_vb_programs_own_header_names_its_compiler_over_microsofts_linker_and_its_code() {
+        for (native, code) in [(true, entry::Code::Native), (false, entry::Code::VbPcode)] {
+            let t = identify_bytes(&crate::vb6::tests::vb_image(native), &[]);
+            assert_eq!(t.compiler.as_ref().map(|c| c.family.as_str()), Some("vb6"));
+            assert_eq!(t.code, Some(code));
+            assert!(t.not_matched_yet.is_none());
+        }
+    }
+
+    #[test]
+    fn a_compiler_with_no_entry_is_named_and_said_to_be_not_matched_yet() {
+        let t = identify_bytes(&elf_with_comment(Architecture::X86_64, Endianness::Little, b"rustc version 1.80.0 "), &[]);
+        assert!(t.not_matched_yet.is_none(), "rustc has an entry");
+        let none = identify_bytes(&elf_with_comment(Architecture::X86_64, Endianness::Little, b" "), &[]);
+        assert!(none.compiler.is_none() && none.not_matched_yet.is_some());
     }
 
     #[test]

@@ -696,3 +696,242 @@ name = "agbcc"
 why = "agbcc is built from its source, not downloaded built"
 steps = "Build agbcc from its source (pret's agbcc: its build.sh, on Linux or WSL), then give the folder that holds the agbcc program (a WSL folder works)."
 where = "https://github.com/pret/agbcc"
+
+# --------------------------------------------------------------------------------------------------
+# What a matching build needs from each toolchain, whatever its language (`toolchain::entry`). One
+# entry per toolchain; the phases, the check and the brief are the same for all of them.
+#
+# code: what the toolchain writes (native: machine code; cil: .NET IL; jvm: Java bytecode; dex:
+#       Android's Dalvik bytecode; vb_pcode: Visual Basic's P-code).
+# unit: what one matched unit is, and what the share counts.
+# rebuild: hybrid (units compiled one at a time into the split of the original, the rest assembly:
+#       native_reasm_hybrid) or whole (the module rebuilt whole by its own build, then scored unit by
+#       unit against the original: native_reasm_whole).
+# writes: the language the builder writes back.
+# library: what its runtime and library code look like (not scored, not the builder's to write).
+# runtime_modules: file names (`*` any run of characters) of modules that are its runtime, shipped
+#       beside a program: third-party, not the program's own.
+# debug: the debug information it writes that a run reads (pdb, dwarf, map, codeview, portable_pdb,
+#       pclntab, buildinfo, jvm_debug, td32, vb_pdb).
+# trial: how a flag trial compiles one unit.
+[[toolchain]]
+families = ["msvc"]
+name = "Microsoft Visual C++"
+languages = ["C", "C++"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C or C++ (.c, .cpp)"
+versions = "Visual C++ 4.0 (1995) to Visual Studio 2026 (cl 19.5x); 4.x to 6.0 share the C2 back end with Visual Basic 6"
+library = "its C and C++ runtime linked in statically (libc, libcmt, msvcrt's startup code, the STL's instantiations, security-cookie and exception helpers) and the import stubs"
+runtime_modules = ["msvcrt.dll", "msvcr*.dll", "msvcp*.dll", "msvci*.dll", "vcruntime*.dll", "ucrtbase.dll", "api-ms-win-crt-*.dll", "concrt*.dll", "vcomp*.dll", "mfc*.dll", "mfcm*.dll", "atl*.dll"]
+debug = ["pdb", "map", "codeview"]
+trial = "cl /c with each candidate flag set compiles one function's C or C++, and its object is scored against the original's function"
+[[toolchain]]
+families = ["gcc", "djgpp"]
+name = "GCC (and MinGW-w64, DJGPP)"
+languages = ["C", "C++"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C or C++ (.c, .cpp)"
+versions = "GCC 2.x to 15; MinGW-w64 and DJGPP builds of it"
+library = "libgcc and libstdc++ code linked in, the C library's (glibc, newlib, msvcrt through MinGW's startup) and the startup files (crt0, crtbegin, crtend)"
+runtime_modules = ["libgcc_s_*.dll", "libstdc++-*.dll", "libwinpthread-*.dll", "libgomp-*.dll", "libgcc_s.so*", "libstdc++.so*"]
+debug = ["dwarf", "map"]
+trial = "gcc -c with each candidate flag set compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["clang", "lld"]
+name = "Clang (and clang-cl)"
+languages = ["C", "C++", "Objective-C"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C, C++ or Objective-C (.c, .cpp, .m)"
+versions = "Clang 3 to 23, and clang-cl (Microsoft-compatible switches)"
+library = "compiler-rt and libc++ (or libstdc++ or Microsoft's STL) code linked in, and the C library's"
+runtime_modules = ["libc++.dll", "libc++.so*", "libunwind.dll", "libclang_rt*.dll"]
+debug = ["dwarf", "pdb", "map"]
+trial = "clang -c (or clang-cl /c) with each candidate flag set compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["agbcc"]
+name = "agbcc (GCC 2.9 for the Game Boy Advance)"
+languages = ["C"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C (.c)"
+library = "libgcc's and the C library's code linked in (division, memcpy), and the cartridge header and startup assembly"
+debug = ["dwarf", "map"]
+trial = "agbcc compiles one function to assembly, arm-none-eabi-as assembles it, and the object is scored against the original's function"
+[[toolchain]]
+families = ["ido"]
+name = "SGI IDO (IRIX Development Option)"
+languages = ["C"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C (.c)"
+library = "libultra's and the C library's code (the Nintendo 64's SDK) linked in"
+debug = ["dwarf", "map"]
+trial = "cc -c (IDO, usually through its static recompilation) compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["codewarrior"]
+name = "Metrowerks CodeWarrior"
+languages = ["C", "C++"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C or C++ (.c, .cpp)"
+library = "its runtime (MSL, the Runtime library) and the console SDK's code linked in"
+debug = ["dwarf", "map"]
+trial = "mwcc -c with each candidate flag set compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["watcom"]
+name = "Watcom C/C++ (and Open Watcom)"
+languages = ["C", "C++"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C or C++ (.c, .cpp)"
+versions = "Watcom C/C++ 9.5 to 11.0c, Open Watcom 1.x and 2.0"
+library = "its C library (clib3r/clib3s), its startup code and the DOS extender's stub (DOS/4GW, PMODE/W) when there is one"
+debug = ["map", "codeview"]
+trial = "wcc386 (wpp386) with each candidate flag set compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["borland"]
+name = "Borland C++ and C++Builder (bcc32, Embarcadero bcc32c)"
+languages = ["C", "C++"]
+code = ["native"]
+unit = "function"
+rebuild = "hybrid"
+writes = "C or C++ (.c, .cpp)"
+versions = "Borland C++ 2.0 to 5.5, C++Builder 1 to 6, Embarcadero C++Builder (bcc32, bcc32c, bcc64)"
+library = "its runtime (cw32.lib, the RTL), and the VCL's code in a C++Builder program"
+runtime_modules = ["cc32*.dll", "cc3250*.dll", "borlndmm.dll", "rtl*.bpl", "vcl*.bpl"]
+debug = ["td32", "map"]
+trial = "bcc32 -c with each candidate flag set compiles one function, and its object is scored against the original's function"
+[[toolchain]]
+families = ["csc"]
+name = "C# and Visual Basic .NET compilers (Roslyn csc and vbc; the older csc and vbc of .NET Framework 1 to 4.5)"
+languages = ["C#", "Visual Basic .NET"]
+code = ["cil"]
+unit = "method (its IL, with metadata tokens resolved to the names they stand for)"
+rebuild = "whole"
+writes = "C# or Visual Basic .NET (.cs, .vb), with a project or a csc/vbc command line"
+versions = "Roslyn (Visual Studio 2015 onward, the .NET SDKs) and the native csc/vbc of .NET Framework 1.0 to 4.5"
+library = "the framework's own assemblies (mscorlib, System.*, Microsoft.*) and NuGet packages, which a program references by name, version and public key token: not compiled into it"
+runtime_modules = ["mscorlib.dll", "netstandard.dll", "System.*.dll", "System.dll", "Microsoft.*.dll", "Newtonsoft.Json.dll"]
+debug = ["portable_pdb", "pdb"]
+trial = "csc (or vbc) with each candidate option set (/optimize, /debug, /deterministic, language version) compiles the module, and its methods' IL is scored against the original's"
+[[toolchain]]
+families = ["vb6"]
+name = "Visual Basic 5 and 6"
+languages = ["Visual Basic 6"]
+code = ["native", "vb_pcode"]
+unit = "procedure (native: its machine code, from VB6's C2 back end; P-code: its P-code)"
+rebuild = "whole"
+writes = "Visual Basic 6 (.bas, .cls, .frm with its .frx, and the .vbp project)"
+versions = "Visual Basic 5.0 and 6.0 (SP6): native code or P-code, chosen per project"
+library = "the VB runtime (MSVBVM60.DLL or MSVBVM50.DLL), which the program imports, and the controls it uses (.ocx): none of it compiled into the program"
+runtime_modules = ["msvbvm60.dll", "msvbvm50.dll", "vb6*.dll", "*.ocx", "comdlg32.ocx", "mscomctl.ocx", "msflxgrd.ocx"]
+debug = ["vb_pdb", "pdb"]
+trial = "VB6 /make with each candidate option set (optimise for speed or size, the advanced optimisations, P-code or native) compiles the project, and its procedures are scored against the original's"
+[[toolchain]]
+families = ["rustc"]
+name = "Rust (rustc)"
+languages = ["Rust"]
+code = ["native"]
+unit = "function"
+rebuild = "whole"
+writes = "Rust (.rs, with Cargo.toml naming the crates at the original's versions)"
+versions = "rustc 1.0 onward, by exact version: its panic messages and std paths name the commit"
+library = "std, core and alloc, and every crate from crates.io, rebuilt with that rustc at the versions the program used; generic code is instantiated into the crates that use it"
+debug = ["dwarf", "pdb", "map"]
+trial = "cargo build (or rustc) with each candidate profile (opt-level, codegen-units, lto, panic, target-cpu) builds the module, and its functions are scored against the original's"
+[[toolchain]]
+families = ["go"]
+name = "Go (the gc toolchain)"
+languages = ["Go"]
+code = ["native"]
+unit = "function (found from pclntab, even in a stripped binary)"
+rebuild = "whole"
+writes = "Go (.go, with go.mod naming the module path and each dependency at its version)"
+versions = "Go 1.2 onward, by exact version (runtime.buildVersion); the register ABI from 1.17"
+library = "the runtime and the standard library, and every module dependency at the version the build info names"
+debug = ["pclntab", "buildinfo", "dwarf"]
+trial = "go build with the build info's settings (-trimpath, -ldflags, GOOS, GOARCH, GOAMD64, CGO_ENABLED) builds the module, and its functions are scored against the original's"
+[[toolchain]]
+families = ["gccgo"]
+name = "gccgo (GCC's Go front end)"
+languages = ["Go"]
+code = ["native"]
+unit = "function"
+rebuild = "whole"
+writes = "Go (.go)"
+library = "libgo (the runtime and standard library) and each module dependency"
+runtime_modules = ["libgo.so*", "libgo-*.dll"]
+debug = ["dwarf"]
+trial = "gccgo -c with each candidate flag set compiles the package, and its functions are scored against the original's"
+[[toolchain]]
+families = ["swiftc"]
+name = "Swift (swiftc)"
+languages = ["Swift"]
+code = ["native"]
+unit = "function"
+rebuild = "whole"
+writes = "Swift (.swift, with Package.swift or a swiftc command line)"
+versions = "Swift 4 onward (the runtime and the __swift5_* sections name the ABI)"
+library = "the Swift standard library and runtime, Foundation and Dispatch, and the platform's frameworks"
+runtime_modules = ["libswiftCore.*", "libswift*.so", "swiftCore.dll", "swift*.dll", "Foundation.dll", "libFoundation.so", "libdispatch.*", "BlocksRuntime.*"]
+debug = ["dwarf", "pdb"]
+trial = "swiftc with each candidate option set (-Onone, -O, -Osize, -wmo) builds the module, and its functions are scored against the original's"
+[[toolchain]]
+families = ["delphi"]
+name = "Delphi (Borland, CodeGear and Embarcadero dcc32 and dcc64)"
+languages = ["Object Pascal"]
+code = ["native"]
+unit = "routine"
+rebuild = "whole"
+writes = "Object Pascal (.dpr, .pas, with .dfm forms)"
+versions = "Delphi 2 to 7, 2005 to 2010, XE to 12 (dcc32, dcc64)"
+library = "the RTL (System, SysUtils, Classes) and the VCL or FireMonkey, linked in from their .dcu files, or from runtime packages"
+runtime_modules = ["rtl*.bpl", "vcl*.bpl", "fmx*.bpl", "borlndmm.dll", "dbrtl*.bpl"]
+debug = ["map", "td32"]
+trial = "dcc32 with each candidate option set ($O, $W, $R, $Q, the alignment) compiles the project, and its routines are scored against the original's"
+[[toolchain]]
+families = ["fpc"]
+name = "Free Pascal (and Lazarus)"
+languages = ["Object Pascal"]
+code = ["native"]
+unit = "routine"
+rebuild = "whole"
+writes = "Object Pascal (.pas, .lpr, with .lfm forms)"
+versions = "Free Pascal 2 and 3"
+library = "its RTL and the LCL, linked in from their compiled units"
+debug = ["dwarf", "map"]
+trial = "fpc with each candidate option set (-O1 to -O4, -Os, -Cp) compiles the program, and its routines are scored against the original's"
+[[toolchain]]
+families = ["javac", "kotlinc", "scalac"]
+name = "Java bytecode compilers (javac; kotlinc and scalac)"
+languages = ["Java", "Kotlin", "Scala"]
+code = ["jvm"]
+unit = "method (its bytecode, with constant-pool references resolved to what they name)"
+rebuild = "whole"
+writes = "Java (.java), Kotlin (.kt) or Scala (.scala), with a build naming the dependencies"
+versions = "javac 1.1 onward (the class file's major version names the release), kotlinc, scalac"
+library = "the JDK's classes and Maven dependencies, which the program references by package: not compiled into its own classes"
+runtime_modules = ["kotlin-stdlib*.jar", "scala-library*.jar", "*.jar"]
+debug = ["jvm_debug"]
+trial = "javac with each candidate option set (-g variants, --release or -target) compiles the classes, and their methods' bytecode is scored against the original's"
+[[toolchain]]
+families = ["d8"]
+name = "Android's dex compilers (d8 and R8; dx before them)"
+languages = ["Java", "Kotlin"]
+code = ["dex"]
+unit = "method (its Dalvik bytecode, with indexes resolved to what they name)"
+rebuild = "whole"
+writes = "Java or Kotlin, compiled to class files and then to dex"
+library = "the Android framework (not in the app) and the libraries the app bundles (AndroidX, Kotlin's), which are listed by package"
+debug = ["jvm_debug"]
+trial = "javac then d8 (or R8) with each candidate option set (--release, --min-api, minification) builds the dex, and its methods are scored against the original's"
