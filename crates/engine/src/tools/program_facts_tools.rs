@@ -1004,7 +1004,13 @@ pub(super) fn analyse_side_with(
         }
         None => Image::parse(input.bytes.clone()).map_err(disasm_err)?,
     };
-    let notes = if pdb { pdb_function_names(&mut img, &input.path, max, side).into_iter().collect() } else { Vec::new() };
+    let notes = if pdb {
+        let mut n: Vec<Limitation> = pdb_function_names(&mut img, &input.path, max, side).into_iter().collect();
+        n.extend(map_function_names(&mut img, &input.path, side));
+        n
+    } else {
+        Vec::new()
+    };
     // An ARM symbol's address carries the Thumb bit.
     let known: BTreeSet<u64> = img.bin.symbols.iter().filter(|s| s.kind == SymbolKind::Function).map(|s| s.addr & !1).collect();
     let fresh: Vec<u64> = seeds
@@ -1056,6 +1062,54 @@ fn pdb_function_names(img: &mut Image, program: &Path, max: u64, side: &str) -> 
     }));
     capped.then(|| Limitation::new("pdb_capped", format!("The {side} build's PDB names more functions than are read; the rest have generated names.")))
 }
+
+/// The linker map a build left beside its program (`prog.map` or `prog.exe.map`), read when
+/// nothing else names the program's functions: each function's name and, where the map bounds
+/// it, its size. Says what happened.
+fn map_function_names(img: &mut Image, program: &Path, side: &str) -> Option<Limitation> {
+    use craft_anything_formats::{Symbol, SymbolKind, linker_map};
+    if img.bin.symbols.iter().any(|s| s.defined && s.kind == SymbolKind::Function) {
+        return None;
+    }
+    let name = program.file_name()?.to_string_lossy().into_owned();
+    let found = [program.with_extension("map"), program.with_file_name(format!("{name}.map"))].into_iter().find(|p| p.is_file())?;
+    let text = match read_file_capped(&found, MAX_MAP) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => return Some(Limitation::new("map_unread", format!("The {side} build's map ({}) wasn't read: {e}", found.display()))),
+    };
+    let Some(map) = linker_map::parse(&text) else {
+        return Some(Limitation::new("map_unread", format!("{} isn't a linker map of a kind this reads (GNU ld, Delphi, MSVC).", found.display())));
+    };
+    // A Delphi or MSVC map counts segments from 1 in the program's section order.
+    let segments: Vec<u64> = img.bin.sections.iter().map(|s| s.addr).collect();
+    let mut seen = BTreeSet::new();
+    let mut added = 0usize;
+    for f in &map.functions {
+        let Some(addr) = f.place.resolve(&segments) else { continue };
+        if !img.bin.sections.iter().any(|s| s.exec && addr >= s.addr && addr < s.addr.saturating_add(s.size)) || !seen.insert(addr) {
+            continue;
+        }
+        img.bin.symbols.push(Symbol {
+            name: f.name.clone(),
+            demangled: None,
+            addr,
+            size: f.size.unwrap_or(0),
+            kind: SymbolKind::Function,
+            global: true,
+            weak: false,
+            defined: true,
+            dynamic: false,
+        });
+        added += 1;
+    }
+    Some(Limitation::new(
+        "map_names",
+        format!("The {side} build's {} map ({}) named {added} functions; each is named and bounded as the map says.", map.format, found.display()),
+    ))
+}
+
+/// The largest linker map read.
+const MAX_MAP: u64 = 256 * 1024 * 1024;
 
 /// The functions of the PDB a PE program names, when it is beside the program (or is its own
 /// name with `.pdb`) and is the one it was linked with; and whether the list was capped.
