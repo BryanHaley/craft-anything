@@ -50,6 +50,11 @@ pub struct Params {
     /// Also write the answer to app/accuracy/toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's (app/accuracy/toolchain.json) when
+    /// left out.
+    #[serde(default)]
+    pub module: Option<String>,
     /// Read the file as raw code for this processor at this address (a cartridge or console
     /// image with no container the readers know).
     #[serde(default)]
@@ -435,12 +440,12 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     }
     if p.save {
         let ws = workspace(ctx)?;
-        let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+        let path = accuracy::toolchain_path(&ws.app_dir(), p.module.as_deref()).map_err(ToolError::invalid)?;
         rec = keep_later_steps(rec, accuracy::read_toolchain(&path).ok());
         let text = serde_json::to_string_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
         write_checked(ctx, &path, &text)?;
         if let Value::Object(m) = &mut result {
-            m.insert("saved".into(), json!(format!("app/{}/{}", accuracy::DIR, accuracy::TOOLCHAIN)));
+            m.insert("saved".into(), json!(format!("app/{}", accuracy::toolchain_rel(p.module.as_deref()).map_err(ToolError::invalid)?)));
         }
     }
     let confidence = match found.compiler.as_ref().map(|c| c.confidence) {

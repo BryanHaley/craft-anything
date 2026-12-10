@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "native_flags_trial_units.rs"]
+mod units;
+
 /// The tool's id.
 pub const TRIAL_TOOL: &str = "native_flags_trial";
 /// The largest program or source read.
@@ -92,6 +95,11 @@ pub struct Params {
     /// Also write the trial to app/accuracy/toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's (app/accuracy/toolchain.json) when
+    /// left out.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -152,6 +160,52 @@ fn excerpt(text: &str) -> String {
     format!("…{}", &t[cut..])
 }
 
+/// Whether a compile wrote its output: a file, or a folder with something in it (javac -d).
+fn wrote(out: &Path) -> bool {
+    out.is_file() || std::fs::read_dir(out).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Run one compile: `None` when it wrote `out_path`, else the status and what it printed. Only a
+/// cancel is an error.
+fn compile_one(ctx: &Ctx<'_>, p: &Params, argv: &[String], cwd: &Path, left: Duration, out_path: &Path) -> Result<Option<(&'static str, String)>, ToolError> {
+    let Some((program, args)) = argv.split_first() else { return Ok(Some(("could_not_run", "an empty command".into()))) };
+    let mut proc = Process::new(program)
+        .args(args)
+        .cwd(cwd.to_path_buf())
+        .timeout(left.min(Duration::from_secs(p.compile_seconds)))
+        .stdout_cap(64 << 10)
+        .stderr_cap(64 << 10);
+    for (key, v) in &p.env {
+        proc = proc.env(key, v);
+    }
+    let cancel = ctx.cancel.clone();
+    proc = proc.cancel_when(move || cancel.is_cancelled());
+    Ok(match proc.run() {
+        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+        Err(e) => Some((
+            match e.code {
+                ErrorCode::TimedOut => "timed_out",
+                ErrorCode::EngineMissing => "compiler_missing",
+                _ => "could_not_run",
+            },
+            excerpt(&e.message),
+        )),
+        Ok(out) if !out.success => Some((
+            "compile_failed",
+            excerpt(&format!(
+                "exit {:?}
+{}
+{}",
+                out.code,
+                out.stdout_text(),
+                out.stderr_text()
+            )),
+        )),
+        Ok(_) if !wrote(out_path) => Some(("no_object", format!("the compiler succeeded but wrote no {}", out_path.display()))),
+        Ok(_) => None,
+    })
+}
+
 /// Which of `scored` (flags, matched, out of) tie the best: the best first, then the others. A
 /// candidate that matched nothing is no answer, so none is best when none matched anything.
 pub fn best_and_ties(scored: &[(usize, u64, u64)]) -> Option<(usize, Vec<usize>)> {
@@ -182,6 +236,13 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         return Err(ToolError::invalid(format!("{} isn't a source file (an absolute path)", p.source)));
     }
     let max_candidates = p.max_candidates.clamp(1, toolchain::flags::MAX_CANDIDATES);
+    // Code that isn't machine code: the whole module is compiled and its units scored.
+    if p.original_raw.is_none() {
+        let orig = super::static_input::load_path(&p.original, MAX_FILE)?;
+        if let Some(code) = super::unit_compare::bytecode_of(&orig.bytes) {
+            return units::trial(ctx, &p, params, orig, code);
+        }
+    }
 
     // The original, analysed once.
     let seeds: Vec<u64> = p.functions.iter().filter_map(|f| native_toolchain::address(&f.original)).collect();
@@ -212,7 +273,7 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         // the flags they gave, which are tried first), for this original.
         let recorded = || {
             let ws = workspace(ctx).ok()?;
-            let r = accuracy::read_toolchain(&ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN)).ok()?;
+            let r = accuracy::read_toolchain(&accuracy::toolchain_path(&ws.app_dir(), p.module.as_deref()).ok()?).ok()?;
             let same = r.sha256.is_empty() || orig.subject.sha256.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&r.sha256));
             let c = r.compiler.filter(|_| same)?;
             Some((c.family.clone(), c.confidence, r.stated_flags))
@@ -275,50 +336,18 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         let out_arg = if wsl { wsl_path(&out_path) } else { out_path.display().to_string() };
         let argv = command_for(&p.command, flags, &src_arg, &out_arg);
         let line = printable_command(std::ffi::OsStr::new(&argv[0]), &argv[1..]);
-        let mut proc = Process::new(&argv[0])
-            .args(&argv[1..])
-            .cwd(cwd.clone())
-            .timeout(left.min(Duration::from_secs(p.compile_seconds)))
-            .stdout_cap(64 << 10)
-            .stderr_cap(64 << 10);
-        for (key, v) in &p.env {
-            proc = proc.env(key, v);
-        }
-        let cancel = ctx.cancel.clone();
-        proc = proc.cancel_when(move || cancel.is_cancelled());
         let mut cand =
             TrialCandidate { flags: flags.clone(), command: line, status: String::new(), percent: None, matched: None, out_of: None, detail: String::new() };
-        match proc.run() {
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(e) => {
-                cand.status = match e.code {
-                    ErrorCode::TimedOut => "timed_out",
-                    ErrorCode::EngineMissing => "compiler_missing",
-                    _ => "could_not_run",
-                }
-                .into();
-                cand.detail = excerpt(&e.message);
-                let stop = cand.status == "compiler_missing";
-                tried.push(cand);
-                if stop {
-                    stop_reason = Some(format!("the compiler {:?} couldn't be started, so no candidate can be tried", argv[0]));
-                    break;
-                }
-                continue;
+        if let Some((status, detail)) = compile_one(ctx, &p, &argv, &cwd, left, &out_path)? {
+            let stop = status == "compiler_missing";
+            cand.status = status.into();
+            cand.detail = detail;
+            tried.push(cand);
+            if stop {
+                stop_reason = Some(format!("the compiler {:?} couldn't be started, so no candidate can be tried", argv[0]));
+                break;
             }
-            Ok(out) if !out.success => {
-                cand.status = "compile_failed".into();
-                cand.detail = excerpt(&format!("exit {:?}\n{}\n{}", out.code, out.stdout_text(), out.stderr_text()));
-                tried.push(cand);
-                continue;
-            }
-            Ok(_) if !out_path.is_file() => {
-                cand.status = "no_object".into();
-                cand.detail = format!("the compiler succeeded but wrote no {}", out_path.display());
-                tried.push(cand);
-                continue;
-            }
-            Ok(_) => {}
+            continue;
         }
         let side = analyse_side(ctx, &out_path.display().to_string(), MAX_FILE, "candidate", &[], None);
         let (_, rimg, rprog, _) = match side {
@@ -414,7 +443,7 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     });
     if p.save {
         let ws = workspace(ctx)?;
-        let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+        let path = accuracy::toolchain_path(&ws.app_dir(), p.module.as_deref()).map_err(ToolError::invalid)?;
         let mut rec = match accuracy::read_toolchain(&path) {
             Ok(r) => r,
             Err(_) => {
@@ -427,7 +456,7 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         let text = serde_json::to_string_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
         write_checked(ctx, &path, &text)?;
         if let Value::Object(m) = &mut result {
-            m.insert("saved".into(), json!(format!("app/{}/{}", accuracy::DIR, accuracy::TOOLCHAIN)));
+            m.insert("saved".into(), json!(format!("app/{}", accuracy::toolchain_rel(p.module.as_deref()).map_err(ToolError::invalid)?)));
         }
     }
     let confidence = if best.is_some() { Confidence::Observed } else { Confidence::Inferred };

@@ -150,7 +150,7 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         }
         None => {
             let ws = workspace(ctx)?;
-            let rec = accuracy::read_toolchain(&ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN)).map_err(|e| {
+            let rec = accuracy::read_toolchain(&accuracy::toolchain_for_folder(&ws.app_dir(), &folder)).map_err(|e| {
                 ToolError::new(ErrorCode::FeatureMissing, format!("The libraries are the set-up compiler's, and there's no toolchain.json ({e})"))
                     .with_remediation("Set a compiler up first (engines_compilers_list with save), or give archives.")
             })?;

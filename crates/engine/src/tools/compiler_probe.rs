@@ -79,6 +79,11 @@ pub struct Params {
     /// Record the result in toolchain.json (while a build is running).
     #[serde(default = "yes")]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's (app/accuracy/toolchain.json) when
+    /// left out.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 fn default_seconds() -> u64 {
@@ -321,7 +326,10 @@ fn native_compiler_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if p.flags.as_ref().is_some_and(|f| f.len() > MAX_ARGS) {
         return Err(ToolError::invalid(format!("at most {MAX_ARGS} flags")));
     }
-    let path = workspace(ctx).ok().map(|ws| ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN));
+    let path = match workspace(ctx) {
+        Ok(ws) => Some(accuracy::toolchain_path(&ws.app_dir(), p.module.as_deref()).map_err(ToolError::invalid)?),
+        Err(_) => None,
+    };
     let rec = path.as_ref().and_then(|p| accuracy::read_toolchain(p).ok());
 
     // The compiler: given, else the one set up.
@@ -421,7 +429,7 @@ fn native_compiler_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         rec.setup = Some(s);
         let text = serde_json::to_string_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
         write_checked(ctx, &path, &text)?;
-        result["saved"] = json!(format!("app/{}/{}", accuracy::DIR, accuracy::TOOLCHAIN));
+        result["saved"] = json!(format!("app/{}", accuracy::toolchain_rel(p.module.as_deref()).map_err(ToolError::invalid)?));
     }
     Ok(ToolOutput::Value(result))
 }

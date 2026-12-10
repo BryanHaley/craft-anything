@@ -89,6 +89,10 @@ pub struct ListParams {
     /// Record the best match as the build's compiler in toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's when left out.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -102,6 +106,10 @@ pub struct InstallParams {
     /// Record it as the build's compiler in toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's when left out.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -122,6 +130,10 @@ pub struct AskParams {
     /// Record it in toolchain.json (while a build is running).
     #[serde(default)]
     pub save: bool,
+    /// In a build of many modules, the module (its file name) whose toolchain.json this reads and
+    /// saves (app/match/<module>/toolchain.json); the program's when left out.
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 fn yes() -> bool {
@@ -163,21 +175,21 @@ impl Wanted {
 }
 
 /// The project's toolchain.json, when a build is running and it has one.
-fn record_of(ctx: &Ctx<'_>) -> Option<accuracy::ToolchainRecord> {
+fn record_of(ctx: &Ctx<'_>, module: Option<&str>) -> Option<accuracy::ToolchainRecord> {
     let ws = workspace(ctx).ok()?;
-    accuracy::read_toolchain(&ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN)).ok()
+    accuracy::read_toolchain(&accuracy::toolchain_path(&ws.app_dir(), module).ok()?).ok()
 }
 
-fn wanted(ctx: &Ctx<'_>, family: &Option<String>, version: &Option<String>) -> Result<Wanted, ToolError> {
+fn wanted(ctx: &Ctx<'_>, family: &Option<String>, version: &Option<String>, module: Option<&str>) -> Result<Wanted, ToolError> {
     if let Some(f) = family {
         let f = f.trim().to_ascii_lowercase();
         if setup::program(&f).is_none() {
             return Err(ToolError::invalid(format!("{f:?} isn't a compiler family the catalogue can find: {}", setup::families().join(", "))));
         }
-        let processor = record_of(ctx).and_then(|r| r.processor);
+        let processor = record_of(ctx, module).and_then(|r| r.processor);
         return Ok(Wanted { family: Some(f), version: version.clone(), product: None, processor, from: "given".into(), stated: false });
     }
-    let rec = record_of(ctx);
+    let rec = record_of(ctx, module);
     let processor = rec.as_ref().and_then(|r| r.processor.clone());
     Ok(match rec.and_then(|r| r.compiler) {
         Some(c) => Wanted {
@@ -264,9 +276,10 @@ fn ways(want: &Wanted) -> Vec<Value> {
 
 /// Change toolchain.json's setup: it must already be there, as the setup is checked against the
 /// original's compiler it records.
-fn save_setup(ctx: &mut Ctx<'_>, change: impl FnOnce(&mut SetupRecord)) -> Result<String, ToolError> {
+fn save_setup(ctx: &mut Ctx<'_>, module: Option<&str>, change: impl FnOnce(&mut SetupRecord)) -> Result<String, ToolError> {
     let ws = workspace(ctx)?;
-    let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+    let rel = accuracy::toolchain_rel(module).map_err(ToolError::invalid)?;
+    let path = ws.app_dir().join(&rel);
     let mut rec = accuracy::read_toolchain(&path).map_err(|why| {
         ToolError::new(ErrorCode::FeatureMissing, format!("The setup is recorded in toolchain.json beside the original's compiler, and {why}."))
             .with_remediation("Run native_toolchain_identify with save first.")
@@ -276,7 +289,7 @@ fn save_setup(ctx: &mut Ctx<'_>, change: impl FnOnce(&mut SetupRecord)) -> Resul
     rec.setup = Some(setup);
     let text = serde_json::to_string_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
     write_checked(ctx, &path, &text)?;
-    Ok(format!("app/{}/{}", accuracy::DIR, accuracy::TOOLCHAIN))
+    Ok(format!("app/{rel}"))
 }
 
 fn cancel_of(ctx: &Ctx<'_>) -> craft_anything_platform::process::Cancel {
@@ -301,13 +314,13 @@ fn engines_compilers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     if p.seconds == 0 || p.seconds > MAX_SECONDS {
         return Err(ToolError::invalid(format!("seconds can be 1 to {MAX_SECONDS}")));
     }
-    let want = wanted(ctx, &p.family, &p.version)?;
+    let want = wanted(ctx, &p.family, &p.version, p.module.as_deref())?;
     let mut folders: Vec<PathBuf> = p.folders.iter().map(PathBuf::from).collect();
     if let Some(f) = folders.iter().find(|f| !f.is_absolute() && compilers::wsl_folder(f).is_none()) {
         return Err(ToolError::invalid(format!("{} isn't an absolute folder", f.display())));
     }
     // The folder the person gave before.
-    if let Some(given) = record_of(ctx).and_then(|r| r.setup).and_then(|s| s.got).and_then(|g| g.folder) {
+    if let Some(given) = record_of(ctx, p.module.as_deref()).and_then(|r| r.setup).and_then(|s| s.got).and_then(|g| g.folder) {
         folders.push(PathBuf::from(given));
     }
     let store = ctx.session.settings.engine_store_dir();
@@ -365,7 +378,7 @@ fn engines_compilers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             return Err(ToolError::new(ErrorCode::NotFound, format!("{summary} Nothing was recorded.")));
         };
         let chosen = findings.found[b].clone();
-        let saved = save_setup(ctx, |s| s.compiler = Some(chosen))?;
+        let saved = save_setup(ctx, p.module.as_deref(), |s| s.compiler = Some(chosen))?;
         result["saved"] = json!(saved);
     }
     Ok(ToolOutput::Value(result))
@@ -447,7 +460,7 @@ fn engines_compiler_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
             folder: None,
             at_ms: now_ms(),
         };
-        let saved = save_setup(ctx, |s| {
+        let saved = save_setup(ctx, p.module.as_deref(), |s| {
             s.compiler = Some(found);
             s.got = Some(got);
         })?;
@@ -492,7 +505,7 @@ fn engines_compiler_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if p.wait_seconds == 0 || p.wait_seconds > MAX_WAIT {
         return Err(ToolError::invalid(format!("wait_seconds can be 1 to {MAX_WAIT}")));
     }
-    let want = wanted(ctx, &p.family, &p.version)?;
+    let want = wanted(ctx, &p.family, &p.version, p.module.as_deref())?;
     let Some(family) = want.family.as_deref().and_then(static_family) else {
         return Err(ToolError::invalid("say which compiler: family (and version), or run native_toolchain_identify with save first"));
     };
@@ -579,7 +592,7 @@ fn engines_compiler_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             folder: Some(folder.clone()),
             at_ms: now_ms(),
         };
-        let saved = save_setup(ctx, |s| {
+        let saved = save_setup(ctx, p.module.as_deref(), |s| {
             s.compiler = Some(chosen);
             s.got = Some(got);
         })?;

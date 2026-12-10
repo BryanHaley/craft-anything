@@ -17,5 +17,6 @@ pub mod reasm;
 pub mod reasm_context;
 pub mod reasm_portable;
 pub mod standin;
+pub mod unit_match;
 pub mod web_har;
 pub mod web_scripts;

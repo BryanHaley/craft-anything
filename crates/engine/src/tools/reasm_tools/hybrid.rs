@@ -219,9 +219,9 @@ fn is_arm(m: &Manifest) -> bool {
 /// The compiler toolchain.json sets up, its flags and where they came from, once its probe passed
 /// (or, for an original's compiler the person stated, didn't but may go ahead as best effort,
 /// with why).
-fn set_up(ctx: &Ctx<'_>) -> Result<(Compiler, Vec<String>, String, Option<String>), ToolError> {
+fn set_up(ctx: &Ctx<'_>, folder: &Path) -> Result<(Compiler, Vec<String>, String, Option<String>), ToolError> {
     let ws = workspace(ctx)?;
-    let path = ws.app_dir().join(accuracy::DIR).join(accuracy::TOOLCHAIN);
+    let path = accuracy::toolchain_for_folder(&ws.app_dir(), folder);
     let rec = accuracy::read_toolchain(&path).map_err(|e| {
         ToolError::new(ErrorCode::FeatureMissing, format!("There's no toolchain.json to build C with ({e})")).with_remediation(
             "Run native_toolchain_identify with save, set a compiler up (engines_compilers_list with save) and probe it (native_compiler_probe).",
@@ -263,7 +263,7 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let deadline = started + Duration::from_secs(p.seconds);
     let folder = folder_of(&p.folder)?;
     let mut m = load_manifest(&folder)?;
-    let (compiler, flags, flags_from, best_effort) = set_up(ctx)?;
+    let (compiler, flags, flags_from, best_effort) = set_up(ctx, &folder)?;
     let mut rec = load_record(&folder)?.unwrap_or(Record {
         version: RECORD_VERSION,
         compiler: compiler.clone(),
@@ -339,7 +339,7 @@ fn native_reasm_swap(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     // The compiler may have been set up again since: the build uses what toolchain.json says now.
     if rec.functions.iter().any(|f| f.from == "c") {
-        let (compiler, flags, flags_from, best_effort) = set_up(ctx)?;
+        let (compiler, flags, flags_from, best_effort) = set_up(ctx, &folder)?;
         rec.compiler = compiler;
         rec.flags = flags;
         rec.flags_from = flags_from;

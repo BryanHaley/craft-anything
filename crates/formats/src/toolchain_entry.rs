@@ -66,6 +66,10 @@ pub struct Entry {
     pub runtime_modules: Vec<String>,
     pub debug: Vec<String>,
     pub trial: String,
+    /// Option sets the trial tries, best guess first, for a whole-module rebuild whose options
+    /// the module doesn't record (C and C++ take theirs from the tells instead).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Vec<String>>,
 }
 
 /// Every entry, in catalogue order.
@@ -204,6 +208,8 @@ mod tests {
         assert!(runtime_of("libstdc++-6.dll").is_some());
         assert!(runtime_of("MSVBVM60.DLL").is_some_and(|e| e.families.iter().any(|f| f == "vb6")));
         assert!(runtime_of("sort.exe").is_none());
+        // A program's own jar isn't a runtime because it is a jar.
+        assert!(runtime_of("app.jar").is_none() && runtime_of("kotlin-stdlib-1.9.0.jar").is_some());
         assert!(glob("api-ms-win-crt-*.dll", "api-ms-win-crt-runtime-l1-1-0.dll"));
         assert!(!glob("msvcr*.dll", "msvcrt.exe"));
         assert!(glob("*", ""));

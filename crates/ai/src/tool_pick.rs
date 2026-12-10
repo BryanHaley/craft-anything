@@ -92,6 +92,7 @@ pub const HIGH_ACCURACY_KIT: &[&str] = &["native_function_emulate"];
 /// What an instruction matching build of a program adds: the tools its brief's phases name, so a
 /// local model that takes only some of them is never without one.
 pub const MATCHING_KIT: &[&str] = &[
+    "native_modules_inventory",
     "native_toolchain_identify",
     "engines_compilers_list",
     "native_compiler_probe",

@@ -290,6 +290,13 @@ fn native_instructions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     if p.max_file_bytes > MAX_PROGRAM {
         return Err(ToolError::invalid(format!("max_file_bytes can be at most {MAX_PROGRAM}")));
     }
+    // Code that isn't machine code (IL, bytecode, P-code) is compared unit by unit.
+    if p.original_raw.is_none() {
+        let orig = static_input::load_path(&p.original, p.max_file_bytes)?;
+        if let Some(code) = super::unit_compare::bytecode_of(&orig.bytes) {
+            return super::unit_compare::compare(ctx, &p, orig, code);
+        }
+    }
     // The original's functions the pairs name by address are analysed even where discovery
     // wouldn't reach them (called only through a vtable the engine can't follow).
     let seeds: Vec<u64> = p.pairs.iter().filter_map(|w| named_address(&w.original)).collect();

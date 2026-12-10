@@ -854,6 +854,7 @@ library = "the framework's own assemblies (mscorlib, System.*, Microsoft.*) and 
 runtime_modules = ["mscorlib.dll", "netstandard.dll", "System.*.dll", "System.dll", "Microsoft.*.dll", "Newtonsoft.Json.dll"]
 debug = ["portable_pdb", "pdb"]
 trial = "csc (or vbc) with each candidate option set (/optimize, /debug, /deterministic, language version) compiles the module, and its methods' IL is scored against the original's"
+candidates = [["/optimize+"], ["/optimize-"], ["/optimize+", "/debug:pdbonly"], ["/optimize-", "/debug:full"], ["/optimize+", "/deterministic"]]
 [[toolchain]]
 families = ["vb6"]
 name = "Visual Basic 5 and 6"
@@ -951,9 +952,10 @@ rebuild = "whole"
 writes = "Java (.java), Kotlin (.kt) or Scala (.scala), with a build naming the dependencies"
 versions = "javac 1.1 onward (the class file's major version names the release), kotlinc, scalac"
 library = "the JDK's classes and Maven dependencies, which the program references by package: not compiled into its own classes"
-runtime_modules = ["kotlin-stdlib*.jar", "scala-library*.jar", "*.jar"]
+runtime_modules = ["kotlin-stdlib*.jar", "kotlin-reflect*.jar", "scala-library*.jar", "scala-reflect*.jar"]
 debug = ["jvm_debug"]
 trial = "javac with each candidate option set (-g variants, --release or -target) compiles the classes, and their methods' bytecode is scored against the original's"
+candidates = [["--release", "8"], ["--release", "11"], ["--release", "17"], ["-g"], ["-g:none"]]
 [[toolchain]]
 families = ["d8"]
 name = "Android's dex compilers (d8 and R8; dx before them)"
@@ -965,6 +967,7 @@ writes = "Java or Kotlin, compiled to class files and then to dex"
 library = "the Android framework (not in the app) and the libraries the app bundles (AndroidX, Kotlin's), which are listed by package"
 debug = ["jvm_debug"]
 trial = "javac then d8 (or R8) with each candidate option set (--release, --min-api, minification) builds the dex, and its methods are scored against the original's"
+candidates = [["--release"], ["--debug"], ["--release", "--min-api", "21"], ["--release", "--min-api", "26"]]
 [[get]]
 family = "watcom"
 how = "steps"

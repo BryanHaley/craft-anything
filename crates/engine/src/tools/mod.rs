@@ -28,6 +28,7 @@ pub mod native_flags_trial;
 pub mod native_formats;
 pub mod native_function;
 pub mod native_listing;
+pub mod native_modules;
 pub mod native_toolchain;
 pub mod native_workflows;
 pub mod report_tools;
@@ -114,6 +115,7 @@ pub mod byte_search;
 pub mod rust_tools;
 // Imports, exports, signature blocks, AI model headers, matching builds, exporting pseudo-C.
 pub mod program_facts_tools;
+pub mod unit_compare;
 // Electron fuse wire in a packaged Electron executable.
 pub mod electron_fuse_tools;
 // Interface diff between two WebAssembly modules.
@@ -173,6 +175,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_debuginfo::specs());
     v.extend(native_toolchain::specs());
     v.extend(native_flags_trial::specs());
+    v.extend(native_modules::specs());
     v.extend(apple_tools::specs());
     v.extend(android_tools::specs());
     v.extend(java_tools::specs());

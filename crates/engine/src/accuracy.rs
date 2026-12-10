@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The files' current version; a file without one is read as this version.
 pub const ACCURACY_VERSION: u32 = 1;
@@ -531,6 +531,41 @@ pub const TOOLCHAIN: &str = "toolchain.json";
 /// files are read as the current version with what they lack not yet done ([`read_toolchain`]).
 pub const TOOLCHAIN_VERSION: u32 = 3;
 
+/// Where a build of many modules keeps each module's matching folder: `app/match/<module>`.
+pub const MATCH_DIR: &str = "match";
+/// Longest module name kept as a folder.
+const MAX_MODULE_NAME: usize = 200;
+
+/// A module's name as its folder under `app/match`: a file name, nothing that leaves the folder.
+pub fn module_dir(module: &str) -> Result<&str, String> {
+    let m = module.trim();
+    if m.is_empty() || m.len() > MAX_MODULE_NAME || m == "." || m == ".." || m.contains(['/', '\\', ':']) || m.chars().any(char::is_control) {
+        return Err(format!("{module:?} isn't a module's file name (like sort.exe or msvcrt.dll)"));
+    }
+    Ok(m)
+}
+
+/// `toolchain.json`, relative to the app folder: the program's (`accuracy/toolchain.json`), or in
+/// a build of many modules one module's (`match/<module>/toolchain.json`).
+pub fn toolchain_rel(module: Option<&str>) -> Result<String, String> {
+    Ok(match module {
+        None => format!("{DIR}/{TOOLCHAIN}"),
+        Some(m) => format!("{MATCH_DIR}/{}/{TOOLCHAIN}", module_dir(m)?),
+    })
+}
+
+/// [`toolchain_rel`] under the app folder `app`.
+pub fn toolchain_path(app: &Path, module: Option<&str>) -> Result<PathBuf, String> {
+    Ok(app.join(toolchain_rel(module)?))
+}
+
+/// The `toolchain.json` a split in `folder` builds with: the folder's own when it has one (a
+/// module of a build of many), else the program's.
+pub fn toolchain_for_folder(app: &Path, folder: &Path) -> PathBuf {
+    let own = folder.join(TOOLCHAIN);
+    if own.is_file() { own } else { app.join(DIR).join(TOOLCHAIN) }
+}
+
 fn toolchain_version() -> u32 {
     TOOLCHAIN_VERSION
 }
@@ -911,6 +946,24 @@ mod tests {
         assert!(read::<Routines>(&p).unwrap_err().contains("newer"));
         std::fs::write(&p, "{").unwrap();
         assert!(read::<Routines>(&p).unwrap_err().contains("valid JSON"));
+    }
+
+    /// A module's toolchain.json stays in its own folder under app/match, a name can't leave it,
+    /// and a split folder without one builds with the program's.
+    #[test]
+    fn a_modules_toolchain_is_kept_in_its_own_folder() {
+        let app = tempfile::tempdir().unwrap();
+        let own = toolchain_path(app.path(), Some("cmd.dll")).unwrap();
+        assert!(own.starts_with(app.path().join(MATCH_DIR).join("cmd.dll")));
+        assert_ne!(own, toolchain_path(app.path(), None).unwrap());
+        for bad in ["..", "a/b", r"a\b", "c:x", "", " "] {
+            assert!(toolchain_path(app.path(), Some(bad)).is_err(), "{bad:?}");
+        }
+        let folder = app.path().join(MATCH_DIR).join("cmd.dll");
+        assert_eq!(toolchain_for_folder(app.path(), &folder), toolchain_path(app.path(), None).unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&own, "{}").unwrap();
+        assert_eq!(toolchain_for_folder(app.path(), &folder), own);
     }
 }
 
