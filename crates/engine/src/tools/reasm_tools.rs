@@ -350,15 +350,21 @@ fn skeleton_compiler(ctx: &Ctx<'_>, mode: Mode, deadline: Instant) -> Result<Ass
     }
 }
 
-/// The folder to write: absolute, and empty or an earlier split's.
+/// What a module's folder holds before its split (a matching build of many modules writes them
+/// first): its toolchain record, export list, library list and measured size.
+const MODULE_RECORDS: &[&str] = &["toolchain.json", "exports.def", "library.json", "size.json"];
+
+/// The folder to write: absolute, and empty, an earlier split's, or holding only its module's
+/// records.
 fn checked_folder(folder: &str) -> Result<PathBuf, ToolError> {
     let f = PathBuf::from(folder);
     if !f.is_absolute() {
         return Err(ToolError::invalid(format!("{folder:?} is not an absolute path")).with_remediation("Pass the full path of a folder."));
     }
     if f.exists() {
-        let mut entries = std::fs::read_dir(&f).map_err(|e| ToolError::io(f.display(), e))?;
-        if entries.next().is_some() && !f.join(MANIFEST).is_file() {
+        let entries = std::fs::read_dir(&f).map_err(|e| ToolError::io(f.display(), e))?;
+        let mut others = entries.filter_map(Result::ok).filter(|e| !(e.path().is_file() && MODULE_RECORDS.iter().any(|r| e.file_name() == *r)));
+        if others.next().is_some() && !f.join(MANIFEST).is_file() {
             return Err(ToolError::invalid(format!("{} isn't empty and isn't a split's folder", f.display())).with_remediation("Pass an empty or new folder."));
         }
     }
@@ -1227,6 +1233,25 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module's folder that holds only the records a matching build of many modules writes
+    /// before its split (toolchain.json, exports.def) is split into; one holding anything else
+    /// isn't.
+    #[test]
+    fn a_modules_folder_with_only_its_records_is_split_into() {
+        let dir = crate::testing::temp_dir().join("fmifs.dll");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.display().to_string();
+        assert!(checked_folder(&path).is_ok(), "empty");
+        std::fs::write(dir.join("toolchain.json"), "{}").unwrap();
+        std::fs::write(dir.join("exports.def"), "EXPORTS\n").unwrap();
+        assert!(checked_folder(&path).is_ok(), "only its records");
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        assert!(checked_folder(&path).is_err(), "something else");
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("toolchain.json.d")).unwrap();
+        assert!(checked_folder(&path).is_err(), "a folder isn't a record");
+    }
 
     /// A byte the per-instruction labels didn't show still finds its instruction, by its place in
     /// the file; a byte outside any instruction finds none.
