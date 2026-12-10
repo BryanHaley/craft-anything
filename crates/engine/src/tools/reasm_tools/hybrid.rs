@@ -39,7 +39,7 @@ const KEPT: &str =
     ".text .text.* .text$* .rodata .rodata.* .rodata1 .rdata .rdata$* .srodata .srodata.* .sdata2 .sdata2.* .lit4 .lit8 .data.rel.ro .data.rel.ro.*";
 /// Its sections the build leaves out: writable data (a second copy of the original's, so the C
 /// must declare it extern), unwind tables, debug information and notes.
-const DROPPED: &str = ".data .data.* .data$* .sdata .sdata.* .bss .bss.* .bss$* .sbss .sbss.* COMMON .scommon .eh_frame .debug* .comment .note* .mdebug* .reginfo .options .MIPS.* .pdr .gnu.attributes .ARM.* .llvm_addrsig .drectve .chks64 .xdata .pdata";
+const DROPPED: &str = ".data .data.* .data$* .sdata .sdata.* .bss .bss.* .bss$* .sbss .sbss.* COMMON .scommon .eh_frame .debug* .comment .note* .mdebug* .reginfo .options .MIPS.* .pdr .gnu.attributes .ARM.* .llvm_addrsig .drectve .chks64 .xdata .pdata .rtc$*";
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -538,9 +538,31 @@ fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) ->
 /// One C function compiled to an ELF object the linker takes: its path, or why not.
 struct Compiled {
     object: Option<String>,
+    /// The function's name as the object defines it.
+    symbol: String,
     commands: Vec<Vec<String>>,
     lines: Vec<String>,
     failed: Option<String>,
+}
+
+/// The global names an ELF object defines; none when it can't be read.
+fn defined_globals(path: &Path) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let Ok(data) = std::fs::read(path) else { return Vec::new() };
+    let Ok(file) = object::File::parse(&*data) else { return Vec::new() };
+    file.symbols().filter(|s| s.is_global() && s.is_definition()).filter_map(|s| s.name().ok().map(str::to_string)).take(100_000).collect()
+}
+
+/// The name an object defines for a function called `want`: `want` itself, else its stdcall
+/// (`_f@12`, from `_f`) or fastcall (`@f@8`) decoration.
+fn decorated_name(want: &str, defined: &[String]) -> Option<String> {
+    if defined.iter().any(|d| d == want) {
+        return Some(want.to_string());
+    }
+    let bare = want.strip_prefix('_').unwrap_or(want);
+    let sized =
+        |d: &str, head: &str| d.strip_prefix(head).and_then(|r| r.strip_prefix('@')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    defined.iter().find(|d| sized(d, want) || d.strip_prefix('@').is_some_and(|r| sized(r, bare))).cloned()
 }
 
 /// `symbol`: the function's name in the object, the one name it keeps global: the object's other
@@ -563,7 +585,7 @@ fn compile(
     let stem = format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry);
     let compiled = format!("{stem}{}", prog.output);
     let source = if wsl { wsl_path(Path::new(&f.source)) } else { f.source.clone() };
-    let mut out = Compiled { object: None, commands: Vec::new(), lines: Vec::new(), failed: None };
+    let mut out = Compiled { object: None, symbol: symbol.to_string(), commands: Vec::new(), lines: Vec::new(), failed: None };
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
@@ -623,6 +645,12 @@ fn compile(
         out.failed = Some(format!("{object} can't be read as an ELF object: {why}"));
         return Ok(out);
     }
+    // A 32-bit Microsoft compiler decorates a stdcall or fastcall function's name with its
+    // arguments' size (`_f@12`, `@f@8`): the name the object really defines is the one kept.
+    let defined = defined_globals(&folder.join(&object));
+    let symbol = decorated_name(symbol, &defined).unwrap_or_else(|| symbol.to_string());
+    let symbol = symbol.as_str();
+    out.symbol = symbol.to_string();
     let kept = format!("{stem}.kept.o");
     let argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}"), object.clone(), kept.clone()];
     let _ = std::fs::remove_file(folder.join(&kept));
@@ -934,9 +962,11 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let msvc_x86 = rec.compiler.family == "msvc" && m.processor.eq_ignore_ascii_case("x86");
     // A cdecl function's name in a 32-bit Microsoft object starts with _.
     let symbol_of = |f: &Function| if msvc_x86 { format!("_{}", f.symbol) } else { f.symbol.clone() };
+    let mut symbols = Vec::new();
     for f in &from_c {
         ctx.cancel.check()?;
         let c = compile(folder, m, rec, f, &symbol_of(f), deadline, &cancel)?;
+        symbols.push(c.symbol.clone());
         first.extend(c.commands);
         compile_lines.extend(c.lines);
         match (c.object, c.failed) {
@@ -980,11 +1010,11 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     m.hybrid_objects = objects.clone();
     write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&*m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
     let mut placed = Vec::new();
-    for (f, object) in from_c.iter().zip(&objects) {
+    for ((f, object), symbol) in from_c.iter().zip(&objects).zip(&symbols) {
         let file = files.iter().find(|(_, e)| **e == f.entry).map(|(n, _)| n.clone()).unwrap_or_default();
         let text = std::fs::read_to_string(folder.join(&file)).map_err(|e| ToolError::io(folder.join(&file).display(), e))?;
         let name = object.rsplit('/').next().unwrap_or(object).to_string();
-        placed.push(Placed { entry: f.entry, sections: sections_of(&text), object: format!("*{name}"), symbol: symbol_of(f) });
+        placed.push(Placed { entry: f.entry, sections: sections_of(&text), object: format!("*{name}"), symbol: symbol.clone() });
     }
     let mut provide = Vec::new();
     let mut unnamed = Vec::new();
@@ -1121,6 +1151,29 @@ mod tests {
     use super::*;
 
     const MOVED: &str = "SECTIONS\n{\n  .o0 0x1000 : AT(0x0) {\n    *(.f_0)\n  }\n  .moved 0x9000 : AT(0x8000) {\n    __moved_start = .;\n    *(.p_0)\n    . += 0x10;\n    *(.p_40)\n    *(.p_48)\n    . += 0x10;\n    __moved_end = .;\n  }\n  __moved_vma = ADDR(.moved);\n  /DISCARD/ : { *(.comment) }\n}\n";
+
+    /// A 32-bit Microsoft stdcall or fastcall function is defined under its decorated name, and
+    /// that is the name placed; a plain cdecl name, or another function's, isn't mistaken for it.
+    #[test]
+    fn a_decorated_function_is_found_under_its_decorated_name() {
+        let defined = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(decorated_name("_Len", &defined(&["_LenW@12", "_Len@12", "_Other"])).as_deref(), Some("_Len@12"));
+        assert_eq!(decorated_name("_Len", &defined(&["@Len@8"])).as_deref(), Some("@Len@8"));
+        assert_eq!(decorated_name("_Len", &defined(&["_Len", "_Len@4"])).as_deref(), Some("_Len"));
+        assert_eq!(decorated_name("_Len", &defined(&["_Len@", "_Len@x4", "_LenW@4"])), None);
+        assert_eq!(decorated_name("len", &defined(&["len@4"])).as_deref(), Some("len@4"));
+    }
+
+    /// /RTC1 objects carry entries for the runtime checks' start and end (`.rtc$IMZ`, `.rtc$TMZ`)
+    /// that the original's own table already runs: the hybrid drops them from C objects.
+    #[test]
+    fn a_c_objects_runtime_check_table_entries_are_dropped() {
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "_f@4".into() };
+        let s = hybrid_script(MOVED, &[p], &[]).unwrap();
+        let discard = s.lines().find(|l| l.contains("/DISCARD/")).unwrap();
+        assert!(discard.contains("*c_*.o(") && discard.contains(".rtc$*"), "{discard}");
+        assert!(s.contains("L_1040 = \"_f@4\";"), "{s}");
+    }
 
     /// The C object takes the place of its function's first section, the function's other
     /// sections go, its label becomes the C function, and nothing else moves.
