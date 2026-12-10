@@ -235,6 +235,29 @@ pub(super) fn recorded_build(img: &Image, program: &Path) -> Result<Option<accur
     let Some(found) = super::native_debuginfo::pdb_candidates(Some(program), &named.path).into_iter().find(|c| c.is_file()) else { return Ok(None) };
     let bytes = craft_anything_platform::fs::read_file_capped(&found, MAX_FILE)
         .map_err(|e| Limitation::new("pdb_unread", format!("The PDB ({}) wasn't read: {e}", found.display())))?;
+    if bytes.starts_with(b"BSJB") {
+        let (options, id) =
+            debuginfo::portable_pdb_options(&bytes).map_err(|e| Limitation::new("pdb_unread", format!("The PDB ({}) can't be read: {e}", found.display())))?;
+        if !id.guid.eq_ignore_ascii_case(&named.guid) {
+            return Err(Limitation::new(
+                "pdb_mismatch",
+                format!("{} isn't the PDB the program was built with, so what it records wasn't used.", found.display()),
+            ));
+        }
+        if options.is_empty() {
+            return Ok(None);
+        }
+        let get = |k: &str| options.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        return Ok(Some(accuracy::RecordedBuild {
+            from: found.display().to_string(),
+            compiler: get("language").map(|l| format!("{l} compiler")),
+            version: get("compiler-version"),
+            flags: debuginfo::dotnet_option_flags(&options),
+            objects: 1,
+            of: 1,
+            others: Vec::new(),
+        }));
+    }
     let (all, id) =
         debuginfo::pdb_compilands(&bytes).map_err(|e| Limitation::new("pdb_unread", format!("The PDB ({}) can't be read: {e}", found.display())))?;
     if id.guid != named.guid || id.age < named.age {

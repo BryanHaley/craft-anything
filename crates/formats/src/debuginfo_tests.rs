@@ -229,3 +229,55 @@ fn how_this_programs_objects_were_compiled_is_read_from_its_pdb() {
         all.iter().take(5).collect::<Vec<_>>()
     );
 }
+
+/// A portable PDB of two streams: `#Pdb` (its id) and `#Blob` (the given blobs).
+fn portable_pdb(guid: [u8; 16], blobs: &[&[u8]]) -> Vec<u8> {
+    let mut heap = vec![0u8];
+    for b in blobs {
+        assert!(b.len() < 0x80);
+        heap.push(b.len() as u8);
+        heap.extend_from_slice(b);
+    }
+    while !heap.len().is_multiple_of(4) {
+        heap.push(0);
+    }
+    let mut pdb_stream = guid.to_vec();
+    pdb_stream.extend_from_slice(&[1, 2, 3, 4]);
+    let version = b"PDB v1.0\0\0\0\0";
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BSJB");
+    out.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&(version.len() as u32).to_le_bytes());
+    out.extend_from_slice(version);
+    out.extend_from_slice(&[0, 0, 2, 0]);
+    let headers = 8 + 8 + 8 + 8;
+    let pdb_at = out.len() + headers;
+    let blob_at = pdb_at + pdb_stream.len();
+    out.extend_from_slice(&(pdb_at as u32).to_le_bytes());
+    out.extend_from_slice(&(pdb_stream.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"#Pdb\0\0\0\0");
+    out.extend_from_slice(&(blob_at as u32).to_le_bytes());
+    out.extend_from_slice(&(heap.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"#Blob\0\0\0");
+    out.extend_from_slice(&pdb_stream);
+    out.extend_from_slice(&heap);
+    out
+}
+
+#[test]
+fn a_portable_pdbs_recorded_compiler_options_are_read() {
+    let guid = [0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 1, 2, 3, 4, 5, 6, 7, 8];
+    let options: &[u8] = b"language\0C#\0language-version\x0010.0\0compiler-version\x004.8.0-7.23572.1+abc\0optimization\0release\0checked\0False\0";
+    let (got, id) = portable_pdb_options(&portable_pdb(guid, &[b"\x01\x02", options, b"\x05"])).unwrap();
+    assert_eq!(id.guid, "12345678-9ABC-DEF0-0102-030405060708");
+    assert!(got.contains(&("compiler-version".into(), "4.8.0-7.23572.1+abc".into())), "{got:?}");
+    assert_eq!(dotnet_option_flags(&got), ["/optimize+", "/langversion:10.0"]);
+    // An older compiler writes no options; a metadata file without #Pdb isn't a PDB.
+    assert!(portable_pdb_options(&portable_pdb(guid, &[b"\x01"])).unwrap().0.is_empty());
+    assert!(portable_pdb_options(b"Microsoft C/C++ MSF 7.00").is_err());
+    let mut cut = portable_pdb(guid, &[options]);
+    for n in [3usize, 20, 40, 60, 90] {
+        cut.truncate(cut.len().min(n));
+        let _ = portable_pdb_options(&cut);
+    }
+}

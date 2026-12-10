@@ -811,6 +811,101 @@ pub fn pdb_compilands(bytes: &[u8]) -> Result<(Vec<PdbCompiland>, PdbIdentity), 
     Ok((out, identity))
 }
 
+/// What a portable PDB (the .NET compilers' own format) records about the build: its identity,
+/// and the compilation options the compiler wrote (`compiler-version`, `language`,
+/// `language-version`, `optimization`, `define`, `checked`, `nullable`…), as given. Empty options
+/// when the compiler wrote none (older compilers).
+pub fn portable_pdb_options(bytes: &[u8]) -> Result<(Vec<(String, String)>, PdbIdentity), String> {
+    let u16_at = |o: usize| bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if u32_at(0) != Some(0x424a_5342) {
+        return Err("not a portable PDB (no BSJB signature)".into());
+    }
+    let vlen = u32_at(12).ok_or("truncated")? as usize;
+    if vlen > 256 {
+        return Err(format!("a version string of {vlen} bytes"));
+    }
+    let mut off = 16 + vlen;
+    let count = u16_at(off + 2).ok_or("truncated")?;
+    if count > 16 {
+        return Err(format!("{count} streams"));
+    }
+    off += 4;
+    let (mut pdb, mut blob) = (None, None);
+    for _ in 0..count {
+        let (at, size) = (u32_at(off).ok_or("truncated")? as usize, u32_at(off + 4).ok_or("truncated")? as usize);
+        let name_bytes = bytes.get(off + 8..).ok_or("truncated")?;
+        let len = name_bytes.iter().take(32).position(|&b| b == 0).ok_or("a stream name without an end")?;
+        let name = &name_bytes[..len];
+        let stream = bytes.get(at..at.checked_add(size).ok_or("a stream past the end")?).ok_or("a stream past the end")?;
+        match name {
+            b"#Pdb" => pdb = Some(stream),
+            b"#Blob" => blob = Some(stream),
+            _ => {}
+        }
+        off += 8 + ((len + 1 + 3) & !3);
+    }
+    let pdb = pdb.filter(|p| p.len() >= 20).ok_or("no #Pdb stream: a metadata file, not a PDB")?;
+    let g = &pdb[..16];
+    let guid = format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{}",
+        u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+        u16::from_le_bytes([g[4], g[5]]),
+        u16::from_le_bytes([g[6], g[7]]),
+        g[8],
+        g[9],
+        g[10..16].iter().map(|b| format!("{b:02X}")).collect::<String>()
+    );
+    // A portable PDB's CodeView entry always says age 1.
+    let identity = PdbIdentity { guid, age: 1 };
+    // The options are one blob of NUL-ended key and value pairs; the heap is walked blob by blob
+    // (each led by its compressed length), and the one that reads as pairs naming the compiler's
+    // version is taken.
+    let mut options = Vec::new();
+    if let Some(heap) = blob {
+        let mut at = 1usize;
+        let mut walked = 0usize;
+        while at < heap.len() && walked < 10_000_000 {
+            walked += 1;
+            let Some((len, head)) = crate::dotnet::meta::compressed_u32(heap, at) else { break };
+            let start = at + head;
+            let Some(b) = heap.get(start..start.saturating_add(len as usize)) else { break };
+            at = start + len as usize;
+            if b.ends_with(&[0]) && b.windows(17).any(|w| w == b"compiler-version\0") {
+                let parts: Vec<&[u8]> = b[..b.len() - 1].split(|&c| c == 0).collect();
+                if parts.len().is_multiple_of(2) {
+                    options = parts
+                        .chunks(2)
+                        .take(256)
+                        .map(|kv| (String::from_utf8_lossy(kv[0]).into_owned(), String::from_utf8_lossy(kv[1]).into_owned()))
+                        .collect();
+                    break;
+                }
+            }
+        }
+    }
+    Ok((options, identity))
+}
+
+/// The C# or VB compiler options a portable PDB's recorded options stand for, as candidate
+/// flags: `optimization` (`release` is `/optimize+`) and the language version.
+pub fn dotnet_option_flags(options: &[(String, String)]) -> Vec<String> {
+    let get = |k: &str| options.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let mut flags = Vec::new();
+    match get("optimization") {
+        Some(v) if v.starts_with("release") => flags.push("/optimize+".to_string()),
+        Some(v) if v.starts_with("debug") => flags.push("/optimize-".to_string()),
+        _ => {}
+    }
+    if let Some(v) = get("language-version").filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')) {
+        flags.push(format!("/langversion:{v}"));
+    }
+    if get("checked") == Some("True") {
+        flags.push("/checked+".to_string());
+    }
+    flags
+}
+
 /// The flags in a compile command line that shape the code it makes: include folders, macros,
 /// output and listing names, precompiled headers, warnings and the source file itself are left out.
 /// `/x` is written `-x`.

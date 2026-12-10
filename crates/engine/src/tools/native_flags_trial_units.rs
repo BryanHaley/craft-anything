@@ -92,7 +92,12 @@ pub(super) fn trial(ctx: &mut Ctx<'_>, p: &Params, params: Value, orig: Input, c
             return Err(ToolError::invalid("the original's compiler has no catalogue entry with candidates: give candidates"));
         };
         let mut c = e.candidates.clone();
-        if let Some(first) = recorded.as_ref().map(|r| r.stated_flags.clone()).filter(|f| !f.is_empty()) {
+        // What the person states, and before it what the original's own PDB records.
+        for first in [recorded.as_ref().map(|r| r.stated_flags.clone()), recorded.as_ref().and_then(|r| r.recorded.as_ref()).map(|b| b.flags.clone())]
+            .into_iter()
+            .flatten()
+            .filter(|f| !f.is_empty())
+        {
             c.retain(|x| *x != first);
             c.insert(0, first);
         }
