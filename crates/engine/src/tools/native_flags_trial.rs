@@ -300,15 +300,16 @@ fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             c.insert(0, first);
             c.truncate(max_candidates);
         }
-        // What the original's own PDB records goes first of all: it is how it was built.
+        // What the original's own debug information records goes first of all: it is how it was
+        // built (a PDB's command lines, else DWARF producers' switches).
         let mut said = said;
-        if let Ok(Some(r)) = native_toolchain::recorded_build(&oimg, Path::new(&p.original))
+        if let Some(r) = native_toolchain::recorded_build(&oimg, Path::new(&p.original)).ok().flatten().or_else(|| native_toolchain::dwarf_recorded(&producers))
             && !r.flags.is_empty()
         {
             c.retain(|x| *x != r.flags);
             c.insert(0, r.flags.clone());
             c.truncate(max_candidates.max(1));
-            said = format!("{said}; first, the flags its PDB records for {} of its {} own objects", r.objects, r.of);
+            said = format!("{said}; first, the flags {} record for {} of its {} compile units", r.from, r.objects, r.of);
         }
         if c.is_empty() {
             return Err(ToolError::invalid(format!("the catalogue has no optimisation levels for {family}: give candidates")));

@@ -173,6 +173,30 @@ pub fn elf_flags(b: &Binary, data: &[u8]) -> Option<u32> {
     Some(if *data.get(5)? == 1 { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) })
 }
 
+/// Of the switches a producer recorded, those that shape the code: debug-information, include,
+/// macro, warning, path-mapping and dependency switches are left out.
+pub fn codegen_switches(switches: &[String]) -> Vec<String> {
+    const PREFIX: &[&str] = &[
+        "-g",
+        "-I",
+        "-D",
+        "-U",
+        "-W",
+        "-M",
+        "-fdebug-prefix-map",
+        "-ffile-prefix-map",
+        "-fmacro-prefix-map",
+        "-fdiagnostics",
+        "-iquote",
+        "-isystem",
+        "-include",
+        "-dumpbase",
+        "-auxbase",
+    ];
+    const EXACT: &[&str] = &["-c", "-o", "-pipe", "-quiet"];
+    switches.iter().filter(|s| !EXACT.contains(&s.as_str()) && !PREFIX.iter().any(|d| s.starts_with(d))).cloned().collect()
+}
+
 /// The switches a compile unit's producer recorded (GCC writes its command line's switches after
 /// its version: `GNU C17 13.3.0 -mtune=generic -O2 -g`).
 pub fn recorded_switches(producer: &str) -> Vec<String> {
@@ -917,6 +941,13 @@ mod tests {
         o.append_section_data(text, &[0x90; 16], 4);
         let bytes = o.write().unwrap();
         (crate::binary::parse_binary(&bytes).unwrap(), bytes)
+    }
+
+    #[test]
+    fn a_producers_switches_keep_only_those_that_shape_code() {
+        let p = "GNU C17 13.3.0 -mtune=generic -march=x86-64 -g -gdwarf-4 -O2 -I/inc -DNDEBUG -Wall -fno-omit-frame-pointer -ffile-prefix-map=/a=/b -c -o x.o -fstack-protector-strong";
+        assert_eq!(codegen_switches(&recorded_switches(p)), ["-mtune=generic", "-march=x86-64", "-O2", "-fno-omit-frame-pointer", "-fstack-protector-strong"]);
+        assert!(codegen_switches(&recorded_switches("clang version 17.0.1")).is_empty());
     }
 
     /// A PE whose Rich header counts `entries` (product id, build, count), key 0.

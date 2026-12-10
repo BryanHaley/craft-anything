@@ -302,6 +302,36 @@ pub(super) fn recorded_build(img: &Image, program: &Path) -> Result<Option<accur
     }))
 }
 
+/// What a program's DWARF records about how it was built: the code-shaping switches most of its
+/// compile units' producers name (GCC writes them after its version), and that producer.
+pub(super) fn dwarf_recorded(producers: &[String]) -> Option<accuracy::RecordedBuild> {
+    let mut sets: Vec<(Vec<String>, usize, &String)> = Vec::new();
+    for p in producers.iter().take(4096) {
+        let s = toolchain::flags::codegen_switches(&toolchain::flags::recorded_switches(p));
+        if s.is_empty() {
+            continue;
+        }
+        match sets.iter_mut().find(|(x, _, _)| *x == s) {
+            Some(e) => e.1 += 1,
+            None => sets.push((s, 1, p)),
+        }
+    }
+    sets.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let mut it = sets.into_iter();
+    let (flags, objects, producer) = it.next()?;
+    // The producer's words before its switches: `GNU C17 13.3.0`.
+    let named: Vec<&str> = producer.split_whitespace().take_while(|w| !w.starts_with('-')).collect();
+    Some(accuracy::RecordedBuild {
+        from: "the DWARF compile units' producers".into(),
+        compiler: (!named.is_empty()).then(|| named[..named.len().saturating_sub(1)].join(" ")).filter(|s| !s.is_empty()),
+        version: named.last().map(|v| (*v).to_string()),
+        flags,
+        objects,
+        of: producers.len(),
+        others: it.take(5).map(|(flags, objects, _)| accuracy::RecordedFlags { flags, objects }).collect(),
+    })
+}
+
 /// The processor's name as records keep it; none for one the reader doesn't know.
 pub fn processor_of(arch: craft_anything_formats::binary::Arch) -> Option<String> {
     (arch != craft_anything_formats::binary::Arch::Other).then(|| arch.name().to_string())
@@ -435,7 +465,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         None => Ok(None),
     };
     let recorded_note = recorded.as_ref().err().cloned();
-    rec.recorded = recorded.ok().flatten();
+    rec.recorded = recorded.ok().flatten().or_else(|| dwarf_recorded(&producers));
     let said = crate::tools::interaction_tools::inbox(ctx).and_then(|i| crate::tools::interaction_tools::compiler_answer(i.dir()));
     let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s, said.as_deref()));
     let base = p.raw.as_ref().and_then(|r| address(&r.base));
@@ -459,7 +489,8 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         + &format!(" Flags: {}.", flag_words.join("; "))
         + &rec.recorded.as_ref().map_or_else(String::new, |r| {
             format!(
-                " Its PDB records how {} of its {} own objects were compiled{}: {} (recorded, so used over the guesses).",
+                " Its debug information ({}) records how {} of its {} compile units were compiled{}: {} (recorded, so used over the guesses).",
+                r.from,
                 r.objects,
                 r.of,
                 r.compiler.as_ref().map_or_else(String::new, |c| format!(", by {c} {}", r.version.as_deref().unwrap_or_default())),
