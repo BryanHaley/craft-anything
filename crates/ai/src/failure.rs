@@ -82,6 +82,8 @@ impl TurnFailure {
         let kind = match (status, provider) {
             _ if never_fits => FailureKind::Configuration,
             _ if unreachable => FailureKind::Unreachable,
+            // A connection that broke mid-answer (LiteLLM's APIConnectionError) is sent again.
+            _ if said("connection_dropped") => FailureKind::Transient,
             (Some(401 | 403), _) | (_, Some("authentication_error" | "permission_error" | "invalid_api_key")) => FailureKind::Authentication,
             (Some(402), _) | (_, Some("billing_error" | "insufficient_quota")) => FailureKind::Billing,
             (Some(429), _) | (_, Some("rate_limit_error" | "rate_limit_exceeded")) => FailureKind::RateLimited,
@@ -200,6 +202,16 @@ mod tests {
             let event = crate::http::SseEvent { event: None, data: json!({"error":{"code":provider,"message":"服务返回错误"}}).to_string() };
             let error = stream.apply(&event, &mut |_| {}).unwrap_err();
             assert_eq!(TurnFailure::from_api(&error).kind, kind);
+        }
+        // LiteLLM's own error mid-stream: a status sent as a string, and a dropped connection to
+        // the model, are both sent again (a VB.NET matching build stopped on the latter).
+        for error in [
+            json!({"error":{"code":"500","message":"服务返回错误"}}),
+            json!({"error":{"code":"x","type":null,"message":"litellm.APIConnectionError: APIConnectionError: OpenAIException - streamed tool call did not complete safely"}}),
+        ] {
+            let event = crate::http::SseEvent { event: None, data: error.to_string() };
+            let e = crate::openai::ChatStream::default().apply(&event, &mut |_| {}).unwrap_err();
+            assert!(TurnFailure::from_api(&e).retryable(), "{error}");
         }
     }
 

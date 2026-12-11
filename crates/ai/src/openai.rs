@@ -586,9 +586,13 @@ impl ChatStream {
         if let Some(err) = v.get("error") {
             let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
             let provider = err.get("code").and_then(Value::as_str).or_else(|| err.get("type").and_then(Value::as_str));
-            let status = err.get("code").and_then(Value::as_u64);
-            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}"))
-                .with_details(json!({"provider_error": provider, "status": status, "request_too_large": http::request_too_large(msg)})));
+            // LiteLLM sends a status as a string (`"code": "500"`).
+            let status = err.get("code").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.trim().parse().ok())));
+            // A proxy whose connection to the model broke mid-answer: sending it again usually works.
+            let dropped = msg.contains("APIConnectionError") || msg.contains("did not complete safely");
+            return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Stream error: {msg}")).with_details(
+                json!({"provider_error": provider, "status": status, "request_too_large": http::request_too_large(msg), "connection_dropped": dropped}),
+            ));
         }
         if let Some(m) = v.get("model").and_then(Value::as_str) {
             self.model = m.to_string();
