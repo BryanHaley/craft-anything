@@ -84,8 +84,17 @@ fn parse_pattern(s: &str) -> Result<Pat, ToolError> {
         ToolError::invalid(format!("pattern {s:?} is not hex byte pairs with ? wildcards"))
             .with_remediation("Write it like \"48 8B ?? 24\", or \"2?7C\" for any digit in one place.")
     };
-    if compact.is_empty() || !compact.len().is_multiple_of(2) {
+    if compact.is_empty() {
         return Err(bad());
+    }
+    if let Some(c) = compact.iter().find(|c| **c != '?' && !c.is_ascii_hexdigit()) {
+        return Err(ToolError::invalid(format!("pattern {s:?} has {c:?}, which is neither a hex digit nor ?"))
+            .with_remediation("Write it like \"48 8B ?? 24\", or \"2?7C\" for any digit in one place."));
+    }
+    if !compact.len().is_multiple_of(2) {
+        let last = s.split_whitespace().last().unwrap_or_default();
+        return Err(ToolError::invalid(format!("pattern {s:?} has {} hex digits, an odd number, so its last byte is half written", compact.len()))
+            .with_remediation(format!("Give every byte two digits: \"{last}?\" or \"?{last}\" if one digit may be anything, or \"0{last}\".")));
     }
     let nibble = |c: char| if c == '?' { Some((0u8, 0u8)) } else { c.to_digit(16).map(|d| (d as u8, 0xf)) };
     let mut out = Vec::with_capacity(compact.len() / 2);
@@ -376,6 +385,18 @@ mod tests {
         assert!(parse_pattern("4").is_err());
         assert!(parse_pattern("zz").is_err());
         assert!(parse_pattern("").is_err());
+    }
+
+    /// The System 6 builder's `1D 7C ?? 0C 2` was refused as "not hex byte pairs", and it left the
+    /// tool for a script of its own. The refusal says which byte is half written and how to finish it.
+    #[test]
+    fn a_half_written_last_byte_is_named_with_its_fixes() {
+        let e = parse_pattern("1D 7C ?? 0C 2").unwrap_err();
+        assert!(e.message.contains("odd"), "{e:?}");
+        let fix = e.remediation.unwrap_or_default();
+        assert!(fix.contains("\"2?\"") && fix.contains("\"02\""), "{fix}");
+        let e = parse_pattern("1D 7G").unwrap_err();
+        assert!(e.message.contains("'G'"), "{e:?}");
     }
 
     #[test]
