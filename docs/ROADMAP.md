@@ -85,6 +85,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.7, R2.8 | — | Small gaps left in finished work |
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R1.5 | — | Small leftovers |
+| 3 | R5.13 Instruction matching | — | A first version works; its shares need library code left out before they can be trusted for whole rebuilds |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI, R4.2 Managed tier | **decision** | Not before M5 |
 
@@ -1144,6 +1145,39 @@ yet, and the quick start is how every new person begins.
 - [ ] Stand-in backend: a browser-made HAR and a real front end talking to it (only a hand-written
       HAR so far); GraphQL and tRPC on real bundles (only hand-written minified shapes)
 - [ ] Check the Kimi Code, Factory Droid and WorkBuddy registrations in the real apps
+
+### R5.13 Rebuilds that compile to the original's own instructions
+Owner: open · Status: first version
+Instruction matching mode (`--matching`, Settings' Instruction matching): a rebuild written so
+that it compiles to the original's own instructions, scored as the share of the program's own
+instructions that match, to a goal. What works is in STATUS.md, "Instruction matching". A first
+version covers one program and many modules (each module in its own folder, one share), and
+toolchains as catalogue entries: C and C++ split and written back function by function; .NET
+IL, Java and dex bytecode and VB P-code compared by units; Rust, Go and the rest rebuilt whole.
+Live so far, on a local model, short runs: ReactOS chkdsk.exe + fmifs.dll 52.7% then 60.3%;
+C# 80.6%, VB.NET 89.3%, Java 100% byte-identical.
+- [ ] Leave library code out of a whole rebuild's score. A Rust rebuild of tally.exe scored
+      96.0% of all instructions (23,721 of 24,688, 333 of 401 functions exact), but most of
+      them are Rust's standard library; the program's own functions match about 40% (321 of
+      797), and its biggest not at all. A module rebuilt whole (`native_reasm_whole`) counts
+      every instruction, so Rust's std and crates, the .NET framework, the JDK and Go's runtime
+      inflate its share. Find them as library code (by name and version, built with the same
+      toolchain) and leave them out, as the split's `native_reasm_library` does
+- [ ] Live matching runs of Go, Free Pascal, VB6 native, VB6 P-code and Delphi (the bench has a
+      program and the toolchain for each; none has run yet)
+- [ ] A matching run to its goal, and a many-module run whose check round compares the rebuilt
+      modules' runs with the original's (the ReactOS run's Study kept no runs, so none was
+      compared)
+- [ ] A matching builder's first turn used each language's 90-minute window, so no language
+      run reached a check round; scores so far are `native_instructions_compare` on the
+      builder's last build
+- [ ] A target mixing .NET and native modules, scored as one
+- [ ] VB P-code compared by opcode (today byte by byte), VB6 forms and Delphi DFMs rebuilt from
+      the original's form data
+- [ ] Machine code built twice, so what varies between builds is left out there too (done for
+      bytecode)
+- [ ] Swift (no toolchain on the test machine yet) and Delphi's TD32 debug information (no
+      reader; Delphi's map is read)
 
 ---
 
