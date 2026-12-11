@@ -163,6 +163,10 @@ const ASKED_AS: &[(&str, &[&str])] = &[
     ("native_strings_find", &["find a string", "find strings", "where is the string", "text in the program"]),
     ("native_bytes_find", &["find bytes", "byte pattern", "search the bytes"]),
     ("native_data_show", &["read a value", "constant at", "float at", "data at"]),
+    // A .NET method's IL listing is managed_members_list's include_il: a C# matching builder that
+    // asked for "managed IL instructions disassemble method body bytes" got the native
+    // disassembler first and read the IL as raw bytes.
+    ("managed_members_list", &["managed il", ".net il", "il listing", "il instructions", "method body", "method bodies"]),
 ];
 
 /// The bonus a phrase from [`ASKED_AS`] adds: more than any word match.
@@ -442,6 +446,8 @@ mod tests {
             ("who writes this global", "native_xrefs_list"),
             ("function containing an address", "native_function_find"),
             ("decompile a function", "native_function_pseudocode"),
+            ("managed IL instructions disassemble method body bytes", "managed_members_list"),
+            ("the IL listing of a .NET method", "managed_members_list"),
         ] {
             let found = search(&entries, &BTreeSet::new(), &json!({"query": query}));
             assert_eq!(ids(&found)[0], first, "{query}: {:?}", &ids(&found)[..3.min(ids(&found).len())]);
