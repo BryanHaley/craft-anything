@@ -1824,3 +1824,10 @@ otherwise a missed click looks like a backend mutation that never completed.
 jobs, focus and cursors need layout-independent identities. Test continued typing without
 refocusing and tab activation across both rail orientations. On resize, egui keeps only the last
 scroll request: combine selection and focus when both fit, otherwise keep focus visible.
+
+**A limit on failing checks stopped a long build that was getting somewhere.** The System 6
+rebuild's own check fails by design until its rebuilt ROM boots, weeks of work away. The run
+stopped after ten such rounds, although each one followed a commit of measured, tested work. A
+round now counts toward `NOT_WORKING_CHECK_LIMIT` unless the only check that failed is the
+person's own and the builder's turn before it changed the build. A build that fails Craft
+Anything's own checks, or that the builder leaves unchanged, still counts.

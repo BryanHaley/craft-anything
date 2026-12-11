@@ -1382,7 +1382,13 @@ impl Worker {
             ws.manifest.awaiting_check = false;
             // A round in which every check works (built and served) ends the streak; any other
             // round adds to it, across runs, until the limit stops the build.
-            ws.manifest.not_working_checks = if checks.iter().all(|c| c.passed) { 0 } else { ws.manifest.not_working_checks.saturating_add(1) };
+            ws.manifest.not_working_checks = if checks.iter().all(|c| c.passed) {
+                0
+            } else if moving_toward_the_persons_check(&checks, progress_available, &progress) {
+                ws.manifest.not_working_checks
+            } else {
+                ws.manifest.not_working_checks.saturating_add(1)
+            };
             ws.save()?;
             // Kept for the next prompt when every check worked; saved after craft.json has the round.
             progress.checked = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).saved_for(round);
@@ -2148,6 +2154,20 @@ fn unchecked_build_error(e: ToolError) -> ToolError {
         out = out.with_details(details);
     }
     out
+}
+
+/// Whether a failed round is a long build still on its way to the person's own check, which
+/// doesn't count toward [`NOT_WORKING_CHECK_LIMIT`]: the only checks that failed are the person's
+/// own (the bar they set, which may be weeks of work away), and the builder's turn before it
+/// changed the build. A build that fails any of Craft Anything's own checks, or that the builder
+/// left as it was, still counts. The System 6 rebuild's check, which fails by design until the
+/// rebuilt ROM boots, stopped the run after ten rounds although every one of them followed a
+/// commit of measured, tested work.
+fn moving_toward_the_persons_check(checks: &[CheckResult], progress_available: bool, progress: &BuildProgress) -> bool {
+    let failed: Vec<&CheckResult> = checks.iter().filter(|c| !c.passed).collect();
+    let only_theirs = !failed.is_empty() && failed.iter().all(|c| c.check == kinds::project_check::ProjectCommandCheck::ID);
+    let changed = progress_available && progress.fingerprint.is_some() && progress.unchanged_turns == 0;
+    only_theirs && changed
 }
 
 fn not_working(ws: &Workspace) -> ToolError {

@@ -135,6 +135,11 @@ impl ChatModel for Busy {
 /// One run of the build (a request, or "Try again" when `message` is `None`), with a builder
 /// that keeps changing files and a check that never passes.
 fn run_busy_builder(ws: &mut Workspace, seen: &Arc<Mutex<usize>>, message: Option<&str>) -> ToolError {
+    run_busy_builder_of(ws, seen, message, Arc::new(NeverBuilt))
+}
+
+/// [`run_busy_builder`] with the kind of build it is.
+fn run_busy_builder_of(ws: &mut Workspace, seen: &Arc<Mutex<usize>>, message: Option<&str>, kind: Arc<dyn TargetKind>) -> ToolError {
     let mut worker = check_worker(ws, false);
     let model = Busy { app: ws.app_dir(), turn: 0, seen: Arc::clone(seen) };
     let slot = ModelSlot {
@@ -161,7 +166,7 @@ fn run_busy_builder(ws: &mut Workspace, seen: &Arc<Mutex<usize>>, message: Optio
         options: Default::default(),
     };
     let mut kinds = KindRegistry::built_in();
-    kinds.register(Arc::new(NeverBuilt));
+    kinds.register(kind);
     let opts = RunOptions { message: message.map(str::to_string), continuing: message.is_none(), kinds, max_rounds: 6, ..RunOptions::default() };
     worker.run(ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap_err()
 }
@@ -195,6 +200,74 @@ fn try_again_does_not_restart_a_build_that_never_works() {
     assert!(restarted.message.contains("isn't working yet"), "{restarted:?}");
     assert!(ws.manifest.checks.len() > total, "a new request runs checks again");
     assert!(ws.manifest.not_working_checks <= NOT_WORKING_CHECK_LIMIT, "{}", ws.manifest.not_working_checks);
+}
+
+/// A kind whose own check always passes: the build works, and only the person's own check says
+/// it isn't there yet.
+struct Builds;
+
+struct BuildsCheck;
+
+impl Check for BuildsCheck {
+    fn id(&self) -> &'static str {
+        "builds"
+    }
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        Ok(CheckResult::new(self.id(), cx.round, true, "Built."))
+    }
+}
+
+impl TargetKind for Builds {
+    fn id(&self) -> &'static str {
+        "builds"
+    }
+    fn words(&self) -> KindWords {
+        KindWords { button: "Build it", icon: "code", ready: "It's ready", change_hint: "Ask for a change" }
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        Some(1000)
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Scripted stack"
+    }
+    fn goal(&self) -> &'static str {
+        "a scripted app"
+    }
+    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
+        vec![Box::new(BuildsCheck)]
+    }
+}
+
+/// The System 6 rebuild's own check fails by design until its rebuilt ROM boots, weeks of work
+/// away; the run stopped after ten such rounds although each followed a commit of tested work. A
+/// build the builder keeps changing, which only the person's own check holds back, isn't stopped
+/// by the limit on checks that find no working build.
+#[test]
+fn a_changing_build_held_back_only_by_the_persons_own_check_goes_on_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Long build", "Build an app", TargetRef::None).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.manifest.check = Some(craft_anything_engine::workspace::ProjectCheck { command: "exit 1".into(), minutes: 1 });
+    ws.save().unwrap();
+    let seen = Arc::new(Mutex::new(0));
+    let mut last = run_busy_builder_of(&mut ws, &seen, Some("Build the app"), Arc::new(Builds));
+    for _ in 0..3 {
+        last = run_busy_builder_of(&mut ws, &seen, None, Arc::new(Builds));
+    }
+    let theirs = ws.manifest.checks.iter().filter(|c| c.check == kinds::project_check::ProjectCommandCheck::ID).count();
+    assert!(theirs > NOT_WORKING_CHECK_LIMIT as usize, "only {theirs} rounds of the person's check ran: {last:?}");
+    assert!(!last.message.contains("in a row"), "{last:?}");
+    assert_eq!(ws.manifest.not_working_checks, 0, "no round counted");
+
+    // A round in which one of Craft Anything's own checks failed too, or after a turn that changed
+    // nothing, still counts.
+    let mut progress = BuildProgress { fingerprint: Some("f".into()), ..BuildProgress::default() };
+    let theirs = CheckResult::new(kinds::project_check::ProjectCommandCheck::ID, 1, false, "exit 1");
+    let ours = CheckResult::new("build", 1, false, "didn't build");
+    assert!(moving_toward_the_persons_check(std::slice::from_ref(&theirs), true, &progress));
+    assert!(!moving_toward_the_persons_check(&[theirs.clone(), ours], true, &progress));
+    progress.unchanged_turns = 1;
+    assert!(!moving_toward_the_persons_check(&[theirs], true, &progress));
 }
 
 /// A minimal kind that runs the real [`super::super::check::build_check`] against a test-controlled
