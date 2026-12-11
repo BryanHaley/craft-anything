@@ -1181,6 +1181,74 @@ Also, checked live 2026-12-09:
   instruction count (8 or more) is unique on both sides. LEGO1 retail against ReproBit's PDB
   build: 95.8% → 96.6%, 669 of 942 functions exact; 260 still unpaired (100% with pairs).
 
+### Instruction matching: many modules
+
+A target of many binaries is matched as one. `native_modules_inventory` lists its modules
+(format, code, imports, exports with ordinals) and whose each is: the person's word, the
+catalogue's runtimes, else the version information's company against the main program's; an
+unclear one becomes a question. With `save` it writes `app/match/modules.json`, the program's own
+in rebuild order (dependencies first), and each own library's `exports.def` (names, ordinals,
+forwarders). Every phase takes `module`, and each module has its own folder,
+`app/match/<module>`, with its own `toolchain.json`, split, library code and hybrid; a module
+built whole by its toolchain (IL, bytecode) is built by `native_reasm_whole`.
+
+Each round the match check builds and scores every module of the program's own. The share is
+their instructions matched across all of them, weighted by each module's own; a module not
+started counts 0 of all of its, and one whose compiler has no catalogue entry is listed as not
+matched yet with the reason. The note has a line per module, and each module's share is a score
+beside the total. A stall names the modules with the most instructions left, each with the
+compiler its own `toolchain.json` names. The rebuilt modules are put in their originals' place in
+a copy of the target's folder, and Study's runs run the main program there. A moved or hybrid
+library gets a new base relocation table, so it loads wherever there's room.
+
+Checked live 2026-12-10, on a local model (Qwen), ReactOS's chkdsk.exe with the fmifs.dll it uses
+(MSVC 19.29, both PDBs given): the PDBs named the functions and recorded the flags (/Ob0 /Od /GF
+/Gy /GS- /arch:IA32 /Zl /hotpatch /RTC1), which the trial scored 100%. Two check rounds scored
+52.7% of 3,117 instructions (fmifs 67.7%, chkdsk 28.1%), then 60.3% (fmifs 80.0%, 25 of 71
+functions in C; chkdsk 28.1%, 5 of 77). The builder read ReactOS's own sources and build tree,
+so this isn't a blind share. The moved fmifs.dll, run under the original chkdsk.exe, prints the
+same for "C: -V", "Z:" and no arguments. Not checked live: a check round comparing runs (Study
+kept none, so the round said nothing compared them), a stall across modules, a run to the goal,
+and a target mixing .NET and native modules.
+
+### Instruction matching: every language
+
+Each toolchain is a catalogue entry (`toolchains.toml`): what it writes (machine code, .NET IL,
+Java or Dalvik bytecode, VB P-code), the unit matched, whether units go into the split one at a
+time or the module is rebuilt whole, the language written back, its library and runtime, the
+debug information it leaves and how a flag trial compiles a unit. There are entries for MSVC,
+GCC, Clang, agbcc, IDO, CodeWarrior, Watcom, Borland, csc, vbc, VB6, Rust, Go, gccgo, Swift,
+Delphi, Free Pascal, javac, kotlinc, scalac and d8. `native_toolchain_identify` reports the entry,
+or that there isn't one.
+
+Code that isn't machine code is compared unit by unit: a .NET method's IL, a class file's or
+jar's methods, a dex's Dalvik bytecode, each instruction as its opcode and what its operand names
+(a token or pool index as the member it stands for), so renumbered tables still match. VB P-code
+procedures are compared byte by byte (no P-code instruction table yet), and the result says so.
+Where the harness builds bytecode (the flags trial, `native_reasm_whole`) it builds twice and
+blanks what the two builds disagree on (old csc's GUID-named class), so an identical rebuild
+scores 100%. Debug information is read and its recorded build tried first: a PDB's compiland
+command lines, a portable PDB's options, DWARF producer switches, linker maps (GNU ld, Delphi,
+MSVC) for names and bounds, Go's build information, javac's version and debug attributes.
+
+Checked live 2026-12-11, one short matching build each on Qwen (90 minutes; no builder's first
+turn ended inside it, so each was scored with `native_instructions_compare` on its last build):
+- C# (tally.exe): 80.6% of its IL, 162 of 201 (a scratch build).
+- VB.NET (numbers.exe): 89.3%, 175 of 196, 16 of 19 methods exact (its `app/match` build).
+- Java (Wrap.class): 100%, byte-identical; the builder found `javac -g:none`.
+- Rust (tally.exe): 96.0% of all its instructions, 23,721 of 24,688, 333 of 401 functions
+  exact (its `app/match` build with `cargo build --release`). That is mostly Rust's standard
+  library, which a whole rebuild doesn't yet leave out as library code; the functions at the
+  start of its code, where the program's own are, match 321 of 797 instructions (40%), and the
+  biggest (312 instructions) not at all.
+
+The runs found and fixed: a resumed project losing matching mode, a first turn running hours
+with no check round (a matching builder's turn now ends after 90 minutes so the checks score
+it), the IL listing not found by how builders ask for it, a generic .NET type not found by its
+C# or VB spelling, and a dropped model connection ending the run. Not checked live: Go, Free
+Pascal, VB6 (native and P-code) and Delphi, whose bench programs and toolchains are ready; Swift
+(no toolchain here); Delphi's TD32 debug information (no reader; its map is read).
+
 ## Known limits
 
 - Locks: every mutex but the browser viewer's goes through `platform::sync`. A deadlock on one thread or across
