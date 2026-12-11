@@ -439,6 +439,38 @@ pub fn stall_message(ws: &Workspace, best: (f64, u32), round: u32, goal: MatchGo
         out.push_str(&format!(" Furthest off: {}.", off.join("; ")));
     }
     out.push_str(" A stall like this usually means the compiler or the build or link flags are wrong.");
+    // Many modules (step 9): the round's match.json has a row per module, not functions. The
+    // modules with the most instructions left go first, each with the compiler its own
+    // toolchain.json names, since one module's toolchain can be wrong while the others' are right.
+    let mut modules: Vec<(String, u64, u64, String)> = latest
+        .as_ref()
+        .and_then(|v| v.get("modules"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let out_of = m.get("out_of").and_then(Value::as_u64)?;
+            let matched = m.get("matched").and_then(Value::as_u64).unwrap_or(0).min(out_of);
+            let state = m.get("state").and_then(Value::as_str).unwrap_or("?").replace('_', " ");
+            Some((m.get("name").and_then(Value::as_str)?.to_string(), matched, out_of, state))
+        })
+        .collect();
+    modules.sort_by_key(|(_, matched, out_of, _)| std::cmp::Reverse(out_of - matched));
+    if !modules.is_empty() {
+        let lines: Vec<String> = modules
+            .iter()
+            .take(SHOWN)
+            .map(|(name, matched, out_of, state)| {
+                let file = ws.app_dir().join(MATCH_DIR).join(name).join(craft_anything_engine::accuracy::TOOLCHAIN);
+                let compiler = craft_anything_engine::accuracy::read_toolchain(&file).ok().and_then(|t| t.compiler).map_or_else(
+                    || "its toolchain.json names no compiler".to_string(),
+                    |c| format!("built with {} {} ({} confidence)", c.name, c.version.as_deref().unwrap_or("(no version)"), c.confidence),
+                );
+                format!("{name}: {matched} of {out_of} instructions match ({state}; {compiler})")
+            })
+            .collect();
+        out.push_str(&format!(" Modules furthest off, most instructions left first: {}.", lines.join("; ")));
+    }
     let tc = craft_anything_engine::accuracy::read_toolchain(
         &ws.app_dir().join(craft_anything_engine::accuracy::DIR).join(craft_anything_engine::accuracy::TOOLCHAIN),
     )
@@ -563,6 +595,34 @@ mod tests {
         assert_eq!(stalled(&rose, 6, 3), None, "it rose");
         assert_eq!(stalled(&[round(1, None)], 200, 1), None, "nothing scored yet: no best to stall at");
         assert_eq!(stalled(&checks, 2, 0), None, "0 rounds still waits one");
+    }
+
+    /// With many modules, the stop names the modules with the most instructions left, most
+    /// first, each with the compiler its own folder's toolchain.json names.
+    #[test]
+    fn a_stall_across_modules_names_the_modules_furthest_off_and_their_compilers() {
+        let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let ws = Workspace::create(d.path(), "m", "r", TargetRef::None).unwrap_or_else(|e| panic!("{e:?}"));
+        let at = ws.checks_dir().join("round-3");
+        std::fs::create_dir_all(&at).unwrap_or_default();
+        let rows = json!({"modules": [
+            {"name": "fmifs.dll", "state": "hybrid", "matched": 1500, "out_of": 1900},
+            {"name": "chkdsk.exe", "state": "hybrid", "matched": 300, "out_of": 1200},
+        ]});
+        std::fs::write(at.join("match.json"), rows.to_string()).unwrap_or_default();
+        let folder = ws.app_dir().join(MATCH_DIR).join("chkdsk.exe");
+        std::fs::create_dir_all(&folder).unwrap_or_default();
+        std::fs::write(
+            folder.join(craft_anything_engine::accuracy::TOOLCHAIN),
+            json!({"original": "chkdsk.exe", "sha256": "", "compiler": {"family": "msvc", "name": "MSVC", "version": "19.29", "confidence": "high"}})
+                .to_string(),
+        )
+        .unwrap_or_default();
+        let s = stall_message(&ws, (60.0, 1), 3, MatchGoal { goal: 99.0, stall_rounds: 2 });
+        let (Some(chk), Some(fm)) = (s.find("chkdsk.exe: 300 of 1200"), s.find("fmifs.dll: 1500 of 1900")) else { panic!("modules not named: {s}") };
+        assert!(chk < fm, "the module with more left comes first: {s}");
+        assert!(s.contains("built with MSVC 19.29"), "{s}");
+        assert!(s.contains("fmifs.dll: 1500 of 1900 instructions match (hybrid; its toolchain.json names no compiler)"), "{s}");
     }
 
     /// The stop says it isn't a pass, gives the best share and its round, the furthest-off
