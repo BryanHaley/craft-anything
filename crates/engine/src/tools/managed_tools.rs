@@ -309,6 +309,41 @@ fn managed_assembly_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     Ok(ToolOutput::evidence(ev))
 }
 
+/// A type name as C# or VB writes a generic one (`Outer/Provider<T>`, `Map(Of K, V)`) in the
+/// metadata's own form (``Outer/Provider`1``, ``Map`2``), which is how types are listed and
+/// filtered; other names are unchanged. A VB.NET builder asked for
+/// `My.MyProject/ThreadSafeObjectProvider<T>` and was told there was no such type.
+fn metadata_type_name(name: &str) -> String {
+    name.split('/')
+        .map(|seg| {
+            let seg = seg.trim();
+            let (open, close) = if seg.ends_with('>') {
+                ('<', '>')
+            } else if seg.ends_with(')') && seg.contains("(Of ") {
+                ('(', ')')
+            } else {
+                return seg.to_string();
+            };
+            // A name comes before its arguments (`<Module>` is a name, not a generic).
+            let Some(start) = seg.find(open).filter(|&i| i > 0) else { return seg.to_string() };
+            let args = &seg[start + 1..seg.len() - close.len_utf8()];
+            let args = args.strip_prefix("Of ").unwrap_or(args);
+            let mut depth = 0i32;
+            let mut count = 1;
+            for c in args.chars() {
+                match c {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' | ')' | ']' => depth -= 1,
+                    ',' if depth == 0 => count += 1,
+                    _ => {}
+                }
+            }
+            format!("{}`{count}", &seg[..start])
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn managed_members_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: MembersParams = parse_params(params)?;
     if !(1..=1_000_000).contains(&p.max_instructions) {
@@ -317,7 +352,8 @@ fn managed_members_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let input = load(ctx, p.path.as_deref(), MAX_ASSEMBLY)?;
     let a = open_assembly(&input)?;
     ctx.report(None, format!("Reading members of {}", input.name));
-    let m = dotnet::members(&a, &member_options(p.type_names.clone(), p.include_il, p.max_instructions));
+    let wanted = p.type_names.as_ref().map(|names| names.iter().map(|n| metadata_type_name(n)).collect());
+    let m = dotnet::members(&a, &member_options(wanted, p.include_il, p.max_instructions));
     if let Some(names) = &p.type_names
         && m.types.is_empty()
     {
@@ -1085,6 +1121,20 @@ mod tests {
     use crate::Engine;
     use craft_anything_testkit::managed as fx;
     use serde_json::{Value, json};
+
+    /// A generic type asked for as C# or VB writes it is the metadata's arity-named type; other
+    /// names, and the parts of a nested name, are left as they are.
+    #[test]
+    fn a_generic_type_written_as_in_source_is_found_by_its_metadata_name() {
+        let m = super::metadata_type_name;
+        assert_eq!(m("My.MyProject/ThreadSafeObjectProvider<T>"), "My.MyProject/ThreadSafeObjectProvider`1");
+        assert_eq!(m("Ns.Map<K, List<V>>"), "Ns.Map`2", "commas inside a nested argument don't count");
+        assert_eq!(m("Ns.Map(Of K, V)"), "Ns.Map`2");
+        assert_eq!(m("Outer<T>/Inner<U, V>"), "Outer`1/Inner`2");
+        for kept in ["Program", "Ns.Type", "My.MyProject/ThreadSafeObjectProvider`1", "<Module>", "Program/<>c__DisplayClass1"] {
+            assert_eq!(m(kept), kept);
+        }
+    }
 
     fn retained(v: &Value) -> Value {
         json!({"kind": "saved", "evidence_id": v["id"]})
