@@ -1506,6 +1506,7 @@ impl AiHub {
             code_dir: project.as_deref().and_then(agent::builder_code_dir),
             pictures: project.filter(|_| entry.sees_pictures()),
             required_tools: Some(tool_pick::RequiredTools::default()),
+            turn_limit: self.engine.session().matching().then_some(agent::MATCH_TURN_LIMIT),
             ..LoopConfig::default()
         };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;

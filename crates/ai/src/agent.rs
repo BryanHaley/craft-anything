@@ -483,7 +483,16 @@ pub struct LoopConfig {
     /// Tools the build requires in every offer ([`crate::tool_pick::RequiredTools`]): kept when a
     /// server's tool limit trims the list.
     pub required_tools: Option<crate::tool_pick::RequiredTools>,
+    /// The longest one message's turn may run before it ends at its next step, so the run's
+    /// checks can score what it has done ([`MATCH_TURN_LIMIT`] for an instruction matching build).
+    /// None: the turn runs until the model ends it.
+    pub turn_limit: Option<Duration>,
 }
+
+/// How long a matching build's builder works before its turn ends for a check round: a local
+/// model's turn on ReactOS chkdsk + fmifs ran over six hours with no round, so its share was never
+/// scored and its goal and stall count never applied.
+pub const MATCH_TURN_LIMIT: Duration = Duration::from_secs(90 * 60);
 
 /// How long a builder may go without updating its checklist before the next step reminds it: the
 /// person watches the checklist, and a local model kept working for hours without touching it.
@@ -607,6 +616,7 @@ impl Default for LoopConfig {
             pictures: None,
             required_tools: None,
             logs: None,
+            turn_limit: None,
         }
     }
 }
@@ -803,6 +813,9 @@ pub struct AgentLoop {
     /// When the checklist was last updated, or the reminder last given (see
     /// [`LoopConfig::plan_nudge`]); set at the first step that could need one.
     plan_touched: Option<Instant>,
+    /// When the person's (or the run's) current message started this turn, kept across retries
+    /// after a rate limit (see [`LoopConfig::turn_limit`]).
+    turn_since: Option<Instant>,
     /// Tool calls in a row that wrote nothing to app/ (see [`STUDY_NUDGE_CALLS`]).
     calls_without_app: u32,
     /// The builder's checklist as last sent (step text and status), for [`AgentLoop::work_nudges`].
@@ -1009,6 +1022,10 @@ impl AgentLoop {
         if let Some(text) = text {
             context::push_user_text(&mut self.history, text);
         }
+        // A retry (no new message) carries on the same turn's clock.
+        if text.is_some() || self.turn_since.is_none() {
+            self.turn_since = Some(Instant::now());
+        }
         let max_turns = self.chain.get(self.current).map(|s| s.max_turns).unwrap_or(DEFAULT_MAX_TURNS).max(1);
         let mut msg_usage = Usage::default();
         let mut msg_cost: Option<f64> = Some(0.0);
@@ -1023,6 +1040,15 @@ impl AgentLoop {
         loop {
             if self.stop.is_stopped() {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
+                break;
+            }
+            if turns > 0
+                && let (Some(limit), Some(since)) = (self.cfg.turn_limit, self.turn_since)
+                && since.elapsed() >= limit
+            {
+                self.emit(AgentEvent::Status {
+                    text: format!("This turn has run {} min, so it ends here and the checks score what it has done.", since.elapsed().as_secs() / 60),
+                });
                 break;
             }
             if turns >= max_turns {
@@ -2301,6 +2327,7 @@ impl ApiConversation {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            turn_since: None,
             calls_without_app: 0,
             checklist,
             plan_moved_told: None,
@@ -2868,6 +2895,40 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("timed out: {all:?}");
+    }
+
+    /// A turn past its limit ends at its next step, saying why, so the run's checks can score it;
+    /// without a limit the same script runs to the model's own end.
+    #[test]
+    fn a_turn_past_its_limit_ends_at_its_next_step() {
+        let run = |limit: Option<Duration>| {
+            let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let look = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+            let script = Scripted {
+                turns: VecDeque::from([look("a"), look("b"), look("c"), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
+                seen: seen.clone(),
+            };
+            let slot = ModelSlot {
+                tools: Default::default(),
+                name: "Fake".into(),
+                model: Box::new(script),
+                local: true,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { turn_limit: limit, ..LoopConfig::default() }).unwrap();
+            c.send("Build it.");
+            let events = drain_until_done(&mut c, |_, _| {});
+            let requests = seen.lock().unwrap().len();
+            let said = events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("checks score")));
+            (requests, said)
+        };
+        assert_eq!(run(None), (4, false), "no limit: every step, to the model's end");
+        assert_eq!(run(Some(Duration::ZERO)), (1, true), "past its limit: one step, then the turn ends and says why");
     }
 
     #[test]
@@ -3954,6 +4015,7 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            turn_since: None,
             calls_without_app: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
@@ -4543,6 +4605,7 @@ pub(crate) mod tests {
             server_windows: BTreeMap::new(),
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            turn_since: None,
             calls_without_app: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
@@ -4611,6 +4674,7 @@ pub(crate) mod tests {
             facts_nudged: false,
             tool_limits: BTreeMap::new(),
             plan_touched: None,
+            turn_since: None,
             calls_without_app: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
