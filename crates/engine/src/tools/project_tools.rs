@@ -199,7 +199,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_match_set",
             title: "Project match goal",
-            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. The builder isn't offered this tool, so it can't change the bar it's held to.",
             beginner: "Sets how closely this project's rebuild must match the original.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -429,7 +429,18 @@ pub struct MatchParams {
     /// Check rounds without a better share before the build gives up (at least 1).
     #[serde(default)]
     pub stall_rounds: Option<u32>,
+    /// Modules to leave out of matching: file names such as D3DDrv.dll, or patterns with * and ?
+    /// (D3D*.dll), any case. They aren't rebuilt and don't count in the share.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Exclusions to take back, written as they were added.
+    #[serde(default)]
+    pub include: Vec<String>,
 }
+
+/// Longest module name or pattern kept, and most kept.
+const MAX_EXCLUDE_LEN: usize = 260;
+const MAX_EXCLUDES: usize = 1000;
 
 fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: MatchParams = parse_params(params)?;
@@ -445,16 +456,53 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     {
         return Err(ToolError::invalid(format!("stall_rounds is {r}: from 1 to {max} rounds.")));
     }
+    for e in &p.exclude {
+        let e = e.trim();
+        if e.is_empty() || e.len() > MAX_EXCLUDE_LEN || e.contains(['/', '\\']) || e.chars().any(char::is_control) {
+            return Err(ToolError::invalid(format!(
+                "exclude {e:?} isn't a module's file name: give a name such as D3DDrv.dll, or a pattern such as D3D*.dll."
+            )));
+        }
+    }
     let now = ctx.session.match_goal_for(ws.manifest.matching);
     if p.goal.is_some() || p.stall_rounds.is_some() {
         let next = crate::workspace::MatchGoal { goal: p.goal.unwrap_or(now.goal), stall_rounds: p.stall_rounds.unwrap_or(now.stall_rounds) };
         ws.set_person(|m| m.matching = Some(next))?;
     }
+    let mut not_listed = Vec::new();
+    if !p.exclude.is_empty() || !p.include.is_empty() {
+        let mut list = ws.manifest.match_exclude.clone();
+        for e in &p.exclude {
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(e.trim())) {
+                list.push(e.trim().to_string());
+            }
+        }
+        for i in &p.include {
+            let before = list.len();
+            list.retain(|x| !x.eq_ignore_ascii_case(i.trim()));
+            if list.len() == before {
+                not_listed.push(i.trim().to_string());
+            }
+        }
+        if list.len() > MAX_EXCLUDES {
+            return Err(ToolError::invalid(format!(
+                "That's {} exclusions; a project keeps at most {MAX_EXCLUDES}. Use a pattern such as D3D*.dll.",
+                list.len()
+            )));
+        }
+        ws.set_person(|m| m.match_exclude = list)?;
+    }
     let recorded = ws.manifest.matching;
-    Ok(ToolOutput::Value(json!({
+    let mut out = json!({
         "matching": recorded.unwrap_or(now),
         "from": if recorded.is_some() { "the project" } else { "Settings (the project records them when its first matching build starts)" },
-    })))
+        "exclude": ws.manifest.match_exclude,
+    });
+    if !not_listed.is_empty() {
+        out["not_excluded"] = json!(not_listed);
+        out["note"] = json!(format!("These weren't excluded, so nothing was taken back: {}", not_listed.join(", ")));
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1023,6 +1071,18 @@ mod tests {
         assert_eq!(e.session().match_goal_for(kept).stall_rounds, 12);
         assert!(call(json!({"project": root, "goal": 101})).is_err());
         assert!(call(json!({"project": root, "stall_rounds": 0})).is_err());
+        // Modules left out: added once in any case, kept across a builder's save of an older copy,
+        // taken back as written, and a path is refused.
+        let r = call(json!({"project": root, "exclude": ["D3DDrv.dll", "d3ddrv.DLL", "Core*.dll"]})).unwrap();
+        assert_eq!(r["exclude"], json!(["D3DDrv.dll", "Core*.dll"]), "{r}");
+        let mut older = Workspace::open(&ws.root).unwrap();
+        older.manifest.match_exclude.clear();
+        older.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.match_exclude, ["D3DDrv.dll", "Core*.dll"], "an older copy was saved");
+        let r = call(json!({"project": root, "include": ["core*.dll", "Engine.dll"]})).unwrap();
+        assert_eq!(r["exclude"], json!(["D3DDrv.dll"]), "{r}");
+        assert_eq!(r["not_excluded"], json!(["Engine.dll"]), "{r}");
+        assert!(call(json!({"project": root, "exclude": ["System/D3DDrv.dll"]})).is_err());
         let spec = crate::tools::all().into_iter().find(|s| s.id == "project_match_set").unwrap();
         assert_eq!(spec.toolset, Toolset::Projects, "never offered to a builder");
     }

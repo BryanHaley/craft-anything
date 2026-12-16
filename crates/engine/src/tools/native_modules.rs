@@ -27,6 +27,8 @@ pub const MODULES: &str = "modules.json";
 pub const EXPORTS_DEF: &str = "exports.def";
 /// `modules.json`'s version.
 pub const MODULES_VERSION: u32 = 1;
+/// A module the person left out of matching (the project's `match_exclude`).
+pub const EXCLUDED: &str = "excluded";
 /// Most files looked at, and most modules kept.
 const MAX_FILES: usize = 20_000;
 const DEFAULT_MODULES: usize = 500;
@@ -42,7 +44,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         INVENTORY_TOOL,
         "List a target's modules",
-        "List every program and library of a target for instruction matching: each module (an .exe, .dll, .ocx, .sys, .so, .dylib, a .NET assembly, a jar, a dex) in the target's folder (folder, or the open project's target's folder), with its format, the code it carries, the libraries it imports and the names and ordinals it exports, and whose it is: own (the program's), runtime (a toolchain's runtime the catalogue names, such as MSVBVM60.DLL or VCRUNTIME140.dll), third_party (its version information names another company than the main program's) or unclear (nothing tells; ask the person with core_person_ask, then give their answers as owners). Libraries a module imports that aren't in the folder are listed as outside (the system's, or not shipped). order lists the program's own modules dependencies first, which is the order to rebuild them in. save writes app/match/modules.json and, for each own library, app/match/<module>/exports.def (LIBRARY, each export's name and ordinal, NONAME for one exported by ordinal only, forwarders kept), from which `lib /def:exports.def /out:<name>.lib` makes the import library its dependents link against. Reads files only.",
+        "List every program and library of a target for instruction matching: each module (an .exe, .dll, .ocx, .sys, .so, .dylib, a .NET assembly, a jar, a dex) in the target's folder (folder, or the open project's target's folder), with its format, the code it carries, the libraries it imports and the names and ordinals it exports, and whose it is: own (the program's), runtime (a toolchain's runtime the catalogue names, such as MSVBVM60.DLL or VCRUNTIME140.dll), third_party (its version information names another company than the main program's) or unclear (nothing tells; ask the person with core_person_ask, then give their answers as owners), or excluded (the person left it out of matching with project_match_set; it is never rebuilt or scored). Libraries a module imports that aren't in the folder are listed as outside (the system's, or not shipped). order lists the program's own modules dependencies first, which is the order to rebuild them in. save writes app/match/modules.json and, for each own library, app/match/<module>/exports.def (LIBRARY, each export's name and ordinal, NONAME for one exported by ordinal only, forwarders kept), from which `lib /def:exports.def /out:<name>.lib` makes the import library its dependents link against. Reads files only.",
         "List the target's programs and libraries, whose each one is, and the order to rebuild them in.",
         Toolset::Native,
         Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -104,7 +106,7 @@ pub struct Module {
     /// The compiler family the file itself names (a .NET assembly, a VB program), when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
-    /// own, runtime, third_party or unclear.
+    /// own, runtime, third_party, unclear or excluded (the person left it out of matching).
     pub owner: String,
     pub because: String,
     /// The libraries it imports, as it names them.
@@ -140,6 +142,12 @@ impl Inventory {
     /// The modules in scope for matching: the program's own, in rebuild order.
     pub fn own(&self) -> Vec<&Module> {
         self.order.iter().filter_map(|n| self.modules.iter().find(|m| m.name == *n)).collect()
+    }
+
+    /// [`Self::own`] without the modules the person excluded (the project's `match_exclude`),
+    /// so a list saved before an exclusion still leaves it out.
+    pub fn own_except(&self, exclude: &[String]) -> Vec<&Module> {
+        self.own().into_iter().filter(|m| !crate::workspace::match_excluded(exclude, &m.name)).collect()
     }
 }
 
@@ -354,10 +362,15 @@ fn native_modules_inventory(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let main_company = main.as_ref().and_then(|n| modules.iter().find(|m| m.name.eq_ignore_ascii_case(n))).and_then(|m| m.company.clone());
     let said: BTreeMap<String, String> = p.owners.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
     let names: BTreeMap<String, String> = modules.iter().map(|m| (m.name.to_ascii_lowercase(), m.name.clone())).collect();
+    let exclude = workspace(ctx).map(|ws| ws.manifest.match_exclude.clone()).unwrap_or_default();
     let mut outside = BTreeSet::new();
     for m in &mut modules {
         let is_main = main.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&m.name));
-        let (o, why) = owner_of(&m.name, m.company.as_deref(), main_company.as_deref(), is_main, said.get(&m.name.to_ascii_lowercase()).map(String::as_str));
+        let (o, why) = if crate::workspace::match_excluded(&exclude, &m.path) {
+            (EXCLUDED, "the person left it out of matching (project_match_set's exclude)".to_string())
+        } else {
+            owner_of(&m.name, m.company.as_deref(), main_company.as_deref(), is_main, said.get(&m.name.to_ascii_lowercase()).map(String::as_str))
+        };
         m.owner = o.into();
         m.because = why;
         for i in &m.imports {
@@ -409,13 +422,14 @@ fn native_modules_inventory(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     }
     let own_n = inv.order.len();
     let summary = format!(
-        "{total} module(s) in {}: {own_n} the program's own (rebuild order: {}), {} runtime, {} third-party, {} unclear{}; {} imported librar(ies) aren't in the folder.",
+        "{total} module(s) in {}: {own_n} the program's own (rebuild order: {}), {} runtime, {} third-party, {} unclear{}, {} left out at the person's word; {} imported librar(ies) aren't in the folder.",
         folder.display(),
         if inv.order.is_empty() { "none".to_string() } else { inv.order.join(", ") },
         inv.modules.iter().filter(|m| m.owner == "runtime").count(),
         inv.modules.iter().filter(|m| m.owner == "third_party").count(),
         unclear.len(),
         if unclear.is_empty() { String::new() } else { " (ask the person: the result's ask)".to_string() },
+        inv.modules.iter().filter(|m| m.owner == EXCLUDED).count(),
         inv.outside.len()
     );
     let mut limits = vec![Limitation::new(
@@ -534,5 +548,34 @@ mod tests {
         let def = std::fs::read_to_string(ws.app_dir().join(accuracy::MATCH_DIR).join("facts.dll").join(EXPORTS_DEF)).unwrap();
         assert!(def.contains("Alpha @5") && def.contains("Beta = NTDLL.RtlBeta @6") && def.contains("NONAME"), "{def}");
         assert!(read_inventory(&ws.app_dir()).is_some_and(|i| i.own().len() == 1), "the last saved inventory is kept");
+    }
+
+    /// A module the person left out of matching (the project's match_exclude, a name or a
+    /// pattern in any case) is listed as excluded and never rebuilt, and a list saved before they
+    /// excluded it leaves it out too.
+    #[test]
+    fn a_module_the_person_excluded_is_listed_as_excluded_and_never_rebuilt() {
+        let dir = crate::testing::temp_dir();
+        let lib = craft_anything_testkit::program_facts::pe_facts();
+        std::fs::write(dir.join("app.exe"), &lib).unwrap();
+        std::fs::write(dir.join("D3DDrv.dll"), &lib).unwrap();
+        let mut ws = crate::workspace::Workspace::create(&dir.join("p"), "p", "r", crate::workspace::TargetRef::Local { path: dir.join("app.exe") }).unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(crate::inbox::InboxDir(ws.inbox_dir())));
+        let call = || {
+            e.call(INVENTORY_TOOL, json!({"folder": dir, "save": true}), crate::CallOptions::new(crate::Caller::Agent))
+                .map(|o| o.to_json())
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        };
+        let before = call();
+        assert_eq!(before["result"]["order"].as_array().map(Vec::len), Some(2), "both are the program's own at first: {before}");
+        let saved = read_inventory(&ws.app_dir()).unwrap();
+        ws.set_person(|m| m.match_exclude = vec!["d3d*.DLL".into()]).unwrap();
+        let ex = &ws.manifest.match_exclude;
+        assert_eq!(saved.own_except(ex).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["app.exe"], "an older list leaves it out");
+        let after = call();
+        let d3d = after["result"]["modules"].as_array().unwrap().iter().find(|m| m["name"] == "D3DDrv.dll").cloned().unwrap();
+        assert_eq!(d3d["owner"], EXCLUDED, "{after}");
+        assert_eq!(after["result"]["order"], json!(["app.exe"]), "{after}");
     }
 }

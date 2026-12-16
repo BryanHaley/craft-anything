@@ -178,7 +178,16 @@ fn swapped(cx: &CheckCx, inv: &Inventory, rows: &[ModuleShare], round: u32) -> R
 pub fn run(cx: &mut CheckCx, inv: &Inventory) -> Result<CheckResult, ToolError> {
     let round = cx.round;
     let goal = cx.match_goal();
-    let own: Vec<Module> = inv.own().into_iter().cloned().collect();
+    // A module the person excluded isn't built or scored, and its original stays in place, even
+    // when the list was saved before they excluded it.
+    let exclude = cx.ws.manifest.match_exclude.clone();
+    let own: Vec<Module> = inv.own_except(&exclude).into_iter().cloned().collect();
+    let left_out: Vec<String> = inv
+        .modules
+        .iter()
+        .filter(|m| m.owner == craft_anything_engine::tools::native_modules::EXCLUDED || inv.order.contains(&m.name) && !own.iter().any(|o| o.name == m.name))
+        .map(|m| m.name.clone())
+        .collect();
     cx.say(&format!("Building and scoring {} modules…", own.len()));
     let mut rows = Vec::new();
     for m in &own {
@@ -208,6 +217,9 @@ pub fn run(cx: &mut CheckCx, inv: &Inventory) -> Result<CheckResult, ToolError> 
         goal.goal,
         lines.join("\n- ")
     );
+    if !left_out.is_empty() {
+        r.note.push_str(&format!("\nLeft out at the person's word (not rebuilt, not counted): {}.", left_out.join(", ")));
+    }
     let failed: Vec<&str> = rows.iter().filter(|r| r.state == "failed").map(|r| r.name.as_str()).collect();
     if !failed.is_empty() {
         r.claims.push(Claim::new("Every started module builds", false, format!("These didn't: {}", failed.join(", "))));

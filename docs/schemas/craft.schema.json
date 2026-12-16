@@ -146,6 +146,13 @@
       "description": "How the project's folders are laid out ([`Layout`]): the usual app/ when left out.",
       "$ref": "#/$defs/Layout"
     },
+    "match_exclude": {
+      "description": "Modules an instruction matching build leaves out, at the person's word: file names such as\n`D3DDrv.dll`, or patterns with `*` and `?` (`D3D*.dll`), any case. They aren't rebuilt and\ndon't count in the share. The person's, like the goal.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "matching": {
       "description": "Instruction matching's bar for this project ([`MatchGoal`]): recorded from Settings when\nits first matching build starts, so a later change there doesn't change this project's\nverdict. The person's, like the budget.",
       "anyOf": [

@@ -1259,7 +1259,7 @@ impl Worker {
             prompt.push_str(if matching { kinds::accuracy::accuracy_phases() } else { kinds::accuracy::ACCURACY_BRIEF });
         }
         if matching {
-            prompt.push_str(&kinds::matching::missing_match_phases(&ws.app_dir()));
+            prompt.push_str(&kinds::matching::missing_match_phases_except(&ws.app_dir(), &ws.manifest.match_exclude));
         }
         // Whenever it starts or carries on, it's told which phases' files are still missing.
         if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {

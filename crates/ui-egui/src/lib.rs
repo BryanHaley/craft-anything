@@ -1203,7 +1203,9 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow" | "project_tools_always" | "project_check_set", Ok(_)) => self.assets_changed(),
+            ("project_assets_budget" | "project_assets_allow" | "project_tools_always" | "project_check_set" | "project_match_set", Ok(_)) => {
+                self.assets_changed()
+            }
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {

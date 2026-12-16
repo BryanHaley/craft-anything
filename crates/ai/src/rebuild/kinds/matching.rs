@@ -154,13 +154,19 @@ pub fn matching_brief(folder: &Path, goal: MatchGoal) -> String {
 /// What a matching build still lacks of its own phases, in order, when it starts or carries on;
 /// empty when it has them all.
 pub fn missing_match_phases(app: &Path) -> String {
+    missing_match_phases_except(app, &[])
+}
+
+/// [`missing_match_phases`], leaving out the modules the person excluded (the project's
+/// `match_exclude`).
+pub fn missing_match_phases_except(app: &Path, exclude: &[String]) -> String {
     use craft_anything_engine::accuracy as acc;
     use craft_anything_engine::tools::native_modules as nm;
     let Some(inv) = nm::read_inventory(app) else {
         return "\n\nStill missing for instruction matching, first: the target's modules listed (native_modules_inventory with save).".to_string();
     };
     if inv.order.len() > 1 {
-        return missing_module_phases(app, &inv);
+        return missing_module_phases(app, &inv, exclude);
     }
     let tc = acc::read_toolchain(&app.join(acc::DIR).join(acc::TOOLCHAIN)).ok();
     let mut missing = Vec::new();
@@ -193,10 +199,10 @@ Still missing for instruction matching, in this order: {}. Finish these before w
 
 /// What each of a target's own modules still lacks, in rebuild order: its compiler, set up and
 /// probed, and a split or a whole build in its folder.
-fn missing_module_phases(app: &Path, inv: &craft_anything_engine::tools::native_modules::Inventory) -> String {
+fn missing_module_phases(app: &Path, inv: &craft_anything_engine::tools::native_modules::Inventory, exclude: &[String]) -> String {
     use craft_anything_engine::accuracy as acc;
     let mut lines = Vec::new();
-    for m in inv.own() {
+    for m in inv.own_except(exclude) {
         let folder = app.join(MATCH_DIR).join(&m.name);
         let tc = acc::toolchain_path(app, Some(&m.name)).ok().and_then(|p| acc::read_toolchain(&p).ok());
         let mut missing = Vec::new();

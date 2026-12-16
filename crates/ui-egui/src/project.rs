@@ -1182,7 +1182,48 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     // project's actions, so they stay where they were.
     ui.add_space(theme::space::MD);
     project_check_line(app, ui, ws);
+    if ws.manifest.matching.is_some() || !ws.manifest.match_exclude.is_empty() {
+        match_exclude_line(app, ui, ws);
+    }
     ui.add_space(theme::space::LG);
+}
+
+/// The modules an instruction matching build of this project leaves out, at the person's word
+/// (project_match_set's exclude and include): a file name such as D3DDrv.dll, or a pattern.
+fn match_exclude_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let t = Tokens::get(ui.ctx());
+    widgets::caption(ui, "Modules left out of matching");
+    ui.add_space(theme::space::XXS);
+    ui.label(RichText::new(tr("Not rebuilt and not counted in the share. A file name, or a pattern such as D3D*.dll.")).size(theme::SMALL).color(t.text_faint));
+    ui.add_space(theme::space::XS);
+    let mut include: Option<String> = None;
+    for name in &ws.manifest.match_exclude {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).font(theme::mono(theme::CODE)).color(t.text_dim));
+            if widgets::link(ui, &tr("Remove")).on_hover_text(trf("Match {name} again", &[("name", name)])).clicked() {
+                include = Some(name.clone());
+            }
+        });
+    }
+    let mut add = false;
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut app.state.match_exclude_draft)
+                .hint_text(tr("For example: D3DDrv.dll"))
+                .desired_width(170.0)
+                .font(theme::mono(theme::CODE))
+                .frame(widgets::text_field_frame(&t)),
+        );
+        widgets::named(field.clone(), "Module to leave out");
+        add = (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | widgets::link(ui, &tr("Leave out")).clicked();
+    });
+    let root = ws.root.clone();
+    if let Some(name) = include {
+        app.act("project_match_set", serde_json::json!({"project": root, "include": [name]}), tr("Change the modules left out of matching"));
+    } else if add && !app.state.match_exclude_draft.trim().is_empty() {
+        let name = std::mem::take(&mut app.state.match_exclude_draft).trim().to_string();
+        app.act("project_match_set", serde_json::json!({"project": root, "exclude": [name]}), tr("Change the modules left out of matching"));
+    }
 }
 
 /// How to see what was made: open the built site, or start the built program.

@@ -57,6 +57,17 @@
         "null"
       ]
     },
+    "recorded": {
+      "description": "What the original's own debug information records about how it was built (a PDB's\nper-object compiler and command line): used over guesses.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecordedBuild"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "setup": {
       "description": "The compiler on this computer the build uses, and how it was got (version 3 on).",
       "anyOf": [
@@ -425,6 +436,79 @@
         "flags_from",
         "commands",
         "at_ms"
+      ]
+    },
+    "RecordedBuild": {
+      "description": "How the original's debug information says it was built: the flags most of the program's own\nobjects were compiled with, and the compiler that recorded them.",
+      "type": "object",
+      "properties": {
+        "compiler": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flags": {
+          "description": "The code-shaping flags (include folders, macros, output names and warnings left out).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "from": {
+          "description": "Where it was read (the PDB's path).",
+          "type": "string"
+        },
+        "objects": {
+          "description": "How many of the program's own objects were compiled with them, of how many recorded.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "of": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "others": {
+          "description": "Other flag sets some of its objects were compiled with, most used first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecordedFlags"
+          }
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "flags",
+        "objects",
+        "of"
+      ]
+    },
+    "RecordedFlags": {
+      "type": "object",
+      "properties": {
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "objects": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "flags",
+        "objects"
       ]
     },
     "SetupRecord": {

@@ -457,6 +457,9 @@ pub struct UiState {
     /// A tool id being typed for the open project's always-offered tools.
     #[serde(default)]
     pub always_tool_draft: String,
+    /// A module name being typed for the open project's modules left out of matching.
+    #[serde(default)]
+    pub match_exclude_draft: String,
     /// The open project's own check being edited: its command, its minutes, and the project
     /// they're for (a different project starts again from what it has saved).
     #[serde(default)]
@@ -689,6 +692,7 @@ impl Default for UiState {
             toasts: Vec::new(),
             make: MakeDraft::default(),
             always_tool_draft: String::new(),
+            match_exclude_draft: String::new(),
             check_draft: None,
             feed: Vec::new(),
             project_input: String::new(),

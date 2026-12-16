@@ -619,6 +619,44 @@ pub struct Manifest {
     /// verdict. The person's, like the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching: Option<MatchGoal>,
+    /// Modules an instruction matching build leaves out, at the person's word: file names such as
+    /// `D3DDrv.dll`, or patterns with `*` and `?` (`D3D*.dll`), any case. They aren't rebuilt and
+    /// don't count in the share. The person's, like the goal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_exclude: Vec<String>,
+}
+
+/// Whether `name` (a module's file name, or its path in the target, whose last part is used) is one
+/// of the person's exclusions: a file name or a pattern with `*` (any run) and `?` (one
+/// character), compared in any case.
+pub fn match_excluded(exclude: &[String], name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    exclude.iter().any(|p| wildcard(&p.trim().to_lowercase().chars().collect::<Vec<_>>(), &file.chars().collect::<Vec<_>>()))
+}
+
+fn wildcard(p: &[char], s: &[char]) -> bool {
+    // The last `*` seen and where in `s` it was tried, so it can take one more character.
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < s.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    !p.is_empty() && i == p.len()
 }
 
 /// What an instruction matching build of a project is held to: the share of the original's
@@ -699,6 +737,7 @@ impl Manifest {
             always_tools: Vec::new(),
             check: None,
             matching: None,
+            match_exclude: Vec::new(),
         }
     }
 
@@ -726,6 +765,7 @@ impl Manifest {
         self.always_tools.clone_from(&other.always_tools);
         self.check.clone_from(&other.check);
         self.matching = other.matching;
+        self.match_exclude.clone_from(&other.match_exclude);
     }
 }
 
@@ -1939,6 +1979,21 @@ pub fn default_projects_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module is left out by its file name or a pattern, in any case, wherever it sits in the
+    /// target; a pattern must cover the whole name.
+    #[test]
+    fn a_module_is_excluded_by_its_name_or_a_pattern_in_any_case() {
+        let ex = vec!["D3DDrv.dll".to_string(), "Core*.u?x".to_string()];
+        for name in ["D3DDrv.dll", "d3ddrv.DLL", "System/D3DDrv.dll", "System\\d3ddrv.dll", "Core.utx", "CoreFonts.uax"] {
+            assert!(match_excluded(&ex, name), "{name}");
+        }
+        for name in ["D3DDrv.dll.bak", "MyD3DDrv.dll", "Engine.dll", "Core.u", "Core.uaxx"] {
+            assert!(!match_excluded(&ex, name), "{name}");
+        }
+        assert!(!match_excluded(&[String::new()], "x.dll"), "an empty pattern leaves nothing out");
+        assert!(match_excluded(&["*".to_string()], "x.dll"));
+    }
 
     /// An OS project in an empty folder gets all six folders, rebuild/ as a git repository, the
     /// original copied into source/, and a manifest that reads back as the OS layout.
