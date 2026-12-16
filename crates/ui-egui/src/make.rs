@@ -143,6 +143,7 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         let d = &app.state.make;
         let hint = match &d.target {
             TargetRef::Local { .. } if d.os => "For example: the same system, written in Rust",
+            TargetRef::Local { .. } if d.matching => "For example: rebuild it in C so it compiles to the same instructions",
             TargetRef::Local { .. } if d.game => "For example: the same game, with a high-score table",
             TargetRef::Local { .. } => "For example: the same app, but simpler",
             TargetRef::Website { .. } => "For example: recreate this website",
@@ -380,12 +381,13 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
     let d = &app.state.make;
     let local = matches!(d.target, TargetRef::Local { .. }).then_some(d.game);
     let os = local.is_some() && d.os;
+    let matching = local.is_some() && d.matching;
     let website = local.is_none() && (d.editing_url || !d.url.is_empty());
     let scratch = local.is_none() && !website;
     let gap = theme::space::MD;
-    // One row of five wherever there's room, so Start stays in view.
-    let cols = if ui.available_width() > 700.0 {
-        5
+    // One row of six wherever there's room, so Start stays in view.
+    let cols = if ui.available_width() > 840.0 {
+        6
     } else if ui.available_width() > 480.0 {
         3
     } else {
@@ -398,9 +400,10 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
         for (i, (icon, label, on)) in [
             ("globe", "A website", website),
-            ("app-window", "An app", local == Some(false) && !os),
+            ("app-window", "An app", local == Some(false) && !os && !matching),
             ("puzzle", "A game", local == Some(true)),
             ("hard-drive", "An OS", os),
+            ("binary", "Instruction-matching rebuild", matching),
             ("sparkles", "Nothing — start fresh", scratch),
         ]
         .into_iter()
@@ -412,11 +415,11 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         }
     });
     let m = &mut app.state.make;
-    if matches!(pick, Some(0) | Some(4)) {
+    if matches!(pick, Some(0) | Some(5)) {
         // A different kind of start: forget the last game's engine and the engine picked for it.
         m.found = None;
         m.builder = None;
-        (m.os, m.os_here) = (false, false);
+        (m.os, m.os_here, m.matching) = (false, false, false);
     }
     match pick {
         Some(0) => {
@@ -426,6 +429,11 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         Some(1) => app.pick(Pick::TargetFile),
         Some(2) => app.pick(Pick::TargetFolder),
         Some(3) => app.pick(Pick::OsFolder),
+        // Matching reads the original's code, so it needs Deep mode, as the Deep tile sets it.
+        Some(4) => {
+            app.set_deep(true);
+            app.pick(Pick::MatchFile);
+        }
         Some(_) => {
             m.target = TargetRef::None;
             m.url.clear();
@@ -445,6 +453,17 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             ui.add(egui::Label::new(RichText::new(name.clone()).font(theme::semibold(theme::BODY))).truncate()).on_hover_text(name);
             ui.add(egui::Label::new(RichText::new(crate::short_path(&path)).color(t.text_faint).size(theme::SMALL)).truncate());
         });
+        if m.matching {
+            let goal = app.settings.match_goal();
+            ui.label(
+                RichText::new(crate::i18n::trf(
+                    "It's rebuilt in Deep mode with the original's own compiler and flags, and each check scores the share of its instructions matched (goal {goal}%).",
+                    &[("goal", &format!("{goal:.0}"))],
+                ))
+                .size(theme::SMALL)
+                .color(t.text_dim),
+            );
+        }
         if m.os {
             // What the project will hold (workspace::Layout::Os); a folder already laid out so is used as it is.
             ui.label(

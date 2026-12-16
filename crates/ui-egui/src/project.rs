@@ -102,6 +102,10 @@ impl CraftApp {
         let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
+        // An instruction-matching rebuild records its goal now, so each of its runs matches
+        // (`Session::carry_on_matching`) whatever the Settings switch says later.
+        let match_goal = (draft.matching && matches!(target, TargetRef::Local { .. }))
+            .then(|| craft_anything_engine::workspace::MatchGoal { goal: self.settings.match_goal(), stall_rounds: self.settings.match_stall_rounds() });
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -119,6 +123,9 @@ impl CraftApp {
             if !attached && let Some((command, minutes)) = check {
                 ws.set_person(|m| m.check = Some(craft_anything_engine::workspace::ProjectCheck { command, minutes: minutes.clamp(1, 1440) }))
                     .map_err(|e| e.for_people())?;
+            }
+            if !attached && let Some(goal) = match_goal {
+                ws.set_person(|m| m.matching = Some(goal)).map_err(|e| e.for_people())?;
             }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached })

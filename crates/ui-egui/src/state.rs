@@ -89,6 +89,10 @@ pub struct MakeDraft {
     /// saved with the project when it starts; an empty command is none.
     #[serde(default)]
     pub check: Option<(String, u32)>,
+    /// The original picked is to be rebuilt to its own instructions ("An instruction-matching
+    /// rebuild"): the project records its match goal, so its builds run in matching mode.
+    #[serde(default)]
+    pub matching: bool,
 }
 
 impl Default for MakeDraft {
@@ -115,6 +119,7 @@ impl Default for MakeDraft {
             os: false,
             os_here: false,
             check: None,
+            matching: false,
         }
     }
 }
