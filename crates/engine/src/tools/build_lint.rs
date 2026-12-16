@@ -50,7 +50,7 @@ pub struct LintParams {
 /// Where Clippy's settings for a project's lint runs are kept: a folder of Craft Anything's in
 /// the project, never the app.
 pub fn conf_dir(ws: &Workspace) -> std::path::PathBuf {
-    ws.root.join("checks").join("lint-settings")
+    ws.checks_dir().join("lint-settings")
 }
 
 /// What a fix needs to know, after a run with findings.

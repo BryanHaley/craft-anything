@@ -202,12 +202,12 @@ fn program_path(ctx: &Ctx<'_>, ws: &Workspace, program: &str) -> Result<PathBuf,
         return Ok(p.to_path_buf());
     }
     let given = program.replace('\\', "/");
-    if given.starts_with("scratch/") || (given.starts_with("app/") && ws.manifest.layout != crate::workspace::Layout::Os) {
+    if given.starts_with("scratch/") || (given.starts_with("app/") && !ws.manifest.layout.is_laid_out()) {
         return Ok(ws.root.join(&given));
     }
     // An OS project's own folders by name: rebuild/ (or app/), bin/ and tools/; source/ holds the
     // original, which only Deep mode runs.
-    if ws.manifest.layout == crate::workspace::Layout::Os {
+    if ws.manifest.layout.is_laid_out() {
         let first = given.split('/').next().unwrap_or_default();
         if first == "app" {
             return in_project(ws, &given);
@@ -557,15 +557,16 @@ pub(super) fn workspace(ctx: &Ctx<'_>) -> Result<Workspace, ToolError> {
 /// Models often write the project's folders from the root (`/app/src/main.rs`): a path like that
 /// whose first folder the project has is read inside the project, where it was meant (#24).
 fn in_project(ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
-    // An OS project's build is rebuild/: `app/...`, as briefs and checks name the app, means it.
+    // A laid-out project's build is rebuild/: `app/...`, as briefs and checks name the app, means
+    // it, from the top or not. Craft Anything's records the brief names (capture/, reference/,
+    // checks/, attachments/) are in scratch/craft/ when the project has no such folder of its own.
     let aliased;
-    let rel = match ws.manifest.layout {
-        crate::workspace::Layout::Os if rel.replace('\\', "/").trim_end_matches('/') == "app" => crate::workspace::OS_REBUILD,
-        crate::workspace::Layout::Os if rel.replace('\\', "/").starts_with("app/") => {
-            aliased = format!("{}/{}", crate::workspace::OS_REBUILD, rel.get(4..).unwrap_or_default());
+    let rel = match records_alias(ws, rel) {
+        Some(a) => {
+            aliased = a;
             aliased.as_str()
         }
-        _ => rel,
+        None => rel,
     };
     let from_root = rel.trim_start_matches(['/', '\\']);
     let names_a_folder = from_root != rel
@@ -575,21 +576,43 @@ fn in_project(ws: &Workspace, rel: &str) -> Result<PathBuf, ToolError> {
     )
 }
 
+/// Where `rel` really is when it names the app as app/ in a laid-out project (rebuild/), or a
+/// record the brief names by its old place (capture/…, now in scratch/craft/). `None`: as given.
+pub(crate) fn records_alias(ws: &Workspace, rel: &str) -> Option<String> {
+    const RECORDS_NAMED: [&str; 5] = ["capture", "reference", "checks", "attachments", "CODE-STANDARDS.md"];
+    let norm = rel.replace('\\', "/");
+    let mut trimmed = norm.trim_start_matches('/');
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest.trim_start_matches('/');
+    }
+    let (first, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    let join = |dir: &str| if rest.is_empty() { dir.to_string() } else { format!("{dir}/{rest}") };
+    if ws.manifest.layout.is_laid_out() && first == "app" && !ws.root.join("app").exists() {
+        return Some(join(crate::workspace::OS_REBUILD));
+    }
+    let records = ws.records_dir();
+    if records != ws.root && RECORDS_NAMED.contains(&first) && !ws.root.join(first).exists() {
+        let under = records.strip_prefix(&ws.root).ok()?.to_string_lossy().replace('\\', "/");
+        return Some(join(&format!("{under}/{first}")));
+    }
+    None
+}
+
 /// How the builder names the original program's own folder when reading it in Deep mode.
 pub const ORIGINAL_PREFIX: &str = "original/";
 
 /// The original program's folder, for reading in Deep mode: the folder of a program the project
-/// was made from (a file's own folder, or the folder itself). `None` in Clean room, which never
-/// looks inside the original, and for a website or no target.
+/// was made from (a file's own folder, or the folder itself). A program copied into source/ is
+/// read in the folder it came from, with the files beside it (a game's data beside its .exe),
+/// while it's still there. `None` in Clean room, which never looks inside the original, and for
+/// a website or no target.
 fn original_dir(ctx: &Ctx<'_>, ws: &Workspace) -> Option<PathBuf> {
     if ctx.session.clean_room() {
         return None;
     }
-    match &ws.manifest.target {
-        crate::workspace::TargetRef::Local { path } if path.is_dir() => Some(path.clone()),
-        crate::workspace::TargetRef::Local { path } => path.parent().map(Path::to_path_buf),
-        _ => None,
-    }
+    let crate::workspace::TargetRef::Local { path } = &ws.manifest.target else { return None };
+    let path = ws.manifest.original_from.as_ref().filter(|p| p.exists()).unwrap_or(path);
+    if path.is_dir() { Some(path.clone()) } else { path.parent().map(Path::to_path_buf) }
 }
 
 /// `rel` for reading: inside the project, or, in Deep mode, inside the original's own folder,
@@ -1074,7 +1097,11 @@ fn place_note(ws: &Workspace, path: &Path) -> Option<&'static str> {
         return None;
     }
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
-    (!inside(&ws.app_dir(), path)).then_some("This file is outside app/: the app's own files go in app/ (paths like app/package.json).")
+    (!inside(&ws.app_dir(), path)).then_some(if ws.manifest.layout.is_laid_out() {
+        "This file is outside rebuild/: the rebuild's own files go in rebuild/ (paths like rebuild/package.json), your notes and scripts in scratch/."
+    } else {
+        "This file is outside app/: the app's own files go in app/ (paths like app/package.json)."
+    })
 }
 
 fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1369,7 +1396,7 @@ fn stop_machines_left_by(ctx: &mut Ctx<'_>, ws: &Workspace, command: &str, began
 pub fn stop_machines_started_since(settings: &crate::settings::Settings, ws: &Workspace, command: &str, began: std::time::SystemTime) -> Vec<String> {
     use craft_anything_engines::qvm;
     let Some(program) = settings.engine_path(qvm::ID) else { return Vec::new() };
-    let log = std::fs::read_to_string(ws.root.join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
+    let log = std::fs::read_to_string(ws.records_dir().join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
     let mut homes = qvm::homes_named(command);
     for h in qvm::homes_named(&log).into_iter().chain([settings.qvm_home()]) {
         if !homes.contains(&h) {
@@ -1798,7 +1825,7 @@ mod tests {
         let found = call(&e, "build_files_search", json!({"text": "form-popup:set-db"})).unwrap();
         let m = found["matches"].as_array().unwrap();
         assert_eq!(m.len(), 1, "dependencies aren't searched: {found}");
-        assert_eq!(m[0]["path"], "app/electron/main.cjs");
+        assert_eq!(m[0]["path"], "rebuild/electron/main.cjs");
         let page = call(&e, "build_file_read", json!({"path": m[0]["path"], "offset": m[0]["offset"], "limit": 1})).unwrap();
         assert!(page["text"].as_str().unwrap().contains("form-popup:set-db"), "{page}");
         let capped = call(&e, "build_files_search", json!({"text": "// line", "limit": 3})).unwrap();
@@ -1807,7 +1834,7 @@ mod tests {
         // project" as a refusal).
         let missing = call(&e, "build_files_search", json!({"text": "x", "path": "app/missing"})).unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound, "{}", missing.message);
-        assert!(missing.message.contains("Nothing is at app/missing") && !missing.message.contains("isn't in the project"), "{}", missing.message);
+        assert!(missing.message.contains("Nothing is at rebuild/missing") && !missing.message.contains("isn't in the project"), "{}", missing.message);
     }
 
     #[test]
@@ -1819,8 +1846,8 @@ mod tests {
         call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "\"hi\"", "new_text": "\"hello\""})).unwrap();
         assert!(std::fs::read_to_string(ws.app_dir().join("src/main.rs")).unwrap().contains("hello"));
         let list = call(&e, "build_files_list", json!({})).unwrap();
-        assert_eq!(list["root"], "app");
-        assert!(list["entries"].to_string().contains("app/src/main.rs"), "{list}");
+        assert_eq!(list["root"], "rebuild");
+        assert!(list["entries"].to_string().contains("rebuild/src/main.rs"), "{list}");
         let page = call(&e, "build_file_read", json!({"path": "app/src/main.rs", "offset": 1, "limit": 1})).unwrap();
         assert_eq!(page["text"], "    println!(\"hello\");\n");
         assert_eq!(page["more"], true);
@@ -1898,7 +1925,7 @@ mod tests {
             .call("build_file_read", json!({"path": "app/src/finder/src/placement.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("app/src/system/support/src/placement.rs")), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("rebuild/src/system/support/src/placement.rs")), "{err:?}");
         // A name found nowhere still says the file can't be found.
         let none = e.call("build_file_read", json!({"path": "app/nowhere.rs"}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err();
         assert!(!none.remediation.as_deref().unwrap_or("").contains("is at"), "{none:?}");
@@ -2039,12 +2066,12 @@ mod tests {
         let mut s = crate::testing::session();
         let ws = Workspace::create_at(d.path(), "Mine", "Add a page", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
         // checks/ isn't a Craft Anything record the builder must avoid: it keeps its own notes there.
-        std::fs::create_dir_all(d.path().join("checks")).unwrap();
-        std::fs::write(d.path().join("checks/notes.md"), "note\n").unwrap();
+        std::fs::create_dir_all(ws.checks_dir()).unwrap();
+        std::fs::write(ws.checks_dir().join("notes.md"), "note\n").unwrap();
         // capture/ is an own record in the root listing, but the brief tells the builder to read it.
-        std::fs::create_dir_all(d.path().join("capture/pages")).unwrap();
-        std::fs::write(d.path().join("capture/README.md"), "evidence\n").unwrap();
-        std::fs::write(d.path().join("capture/pages/index.html"), "<p>evidence</p>\n").unwrap();
+        std::fs::create_dir_all(ws.capture_dir().join("pages")).unwrap();
+        std::fs::write(ws.capture_dir().join("README.md"), "evidence\n").unwrap();
+        std::fs::write(ws.capture_dir().join("pages/index.html"), "<p>evidence</p>\n").unwrap();
         // A dependency tree bigger than the entry cap must not crowd out the app's own files.
         std::fs::create_dir_all(d.path().join("vendor")).unwrap();
         for i in 0..MAX_ENTRIES + 10 {
@@ -2066,11 +2093,11 @@ mod tests {
 
         // The brief tells the builder to read capture/, so an explicit listing is allowed.
         let capture = call(&e, "build_files_list", json!({"path": "capture"})).unwrap();
-        assert_eq!(capture["root"], "capture");
+        assert!(capture["root"].as_str().is_some_and(|r| r.ends_with("capture")), "{capture}");
         assert!(capture["entries"].to_string().contains("capture/README.md"), "{capture}");
         assert!(capture["entries"].to_string().contains("capture/pages/"), "{capture}");
         let pages = call(&e, "build_files_list", json!({"path": "capture/pages"})).unwrap();
-        assert_eq!(pages["root"], "capture/pages");
+        assert!(pages["root"].as_str().is_some_and(|r| r.ends_with("capture/pages")), "{pages}");
         assert!(pages["entries"].to_string().contains("capture/pages/index.html"), "{pages}");
         std::fs::create_dir_all(d.path().join("reference")).unwrap();
         std::fs::write(d.path().join("reference/look.png"), "x").unwrap();
@@ -2099,7 +2126,7 @@ mod tests {
         let e = Engine::new(s);
 
         let capture = call(&e, "build_files_list", json!({"path": "capture"})).unwrap();
-        assert_eq!(capture["root"], "capture");
+        assert!(capture["root"].as_str().is_some_and(|r| r.ends_with("capture")), "{capture}");
         let entries = capture["entries"].to_string();
         assert!(entries.contains("capture/README.md"), "{capture}");
         let absolute = base.path().to_string_lossy().into_owned();
@@ -2133,7 +2160,7 @@ mod tests {
         assert!(!outside.path().join("new.txt").exists() && !outside.path().join("deeper").exists());
         // Listing shows the link but doesn't walk into it.
         let list = call(&e, "build_files_list", json!({})).unwrap();
-        assert!(list["entries"].as_array().unwrap().iter().any(|x| x["path"] == "app/out" && x["link"] == true), "{list}");
+        assert!(list["entries"].as_array().unwrap().iter().any(|x| x["path"] == "rebuild/out" && x["link"] == true), "{list}");
         assert!(!list.to_string().contains("secret.txt"), "{list}");
         assert!(call(&e, "build_files_list", json!({"path": "app/out"})).is_err());
         // A link that stays inside the project still works.
@@ -2161,18 +2188,18 @@ mod tests {
     fn paths_from_the_root_name_the_project_folders() {
         let (_d, ws, e) = building();
         let r = call(&e, "build_file_write", json!({"path": "/app/package.json", "content": "{}"})).unwrap();
-        assert_eq!((r["written"].as_str(), r.get("note")), (Some("app/package.json"), None));
+        assert_eq!((r["written"].as_str(), r.get("note")), (Some("rebuild/package.json"), None));
         assert!(ws.app_dir().join("package.json").is_file());
         // Backslashes separate folders only on Windows; elsewhere they're part of a name.
         let read = if cfg!(windows) { "\\app\\package.json" } else { "/app/package.json" };
         assert_eq!(call(&e, "build_file_read", json!({"path": read})).unwrap()["text"], "{}\n");
-        assert!(call(&e, "build_files_list", json!({"path": "/app"})).unwrap()["entries"].to_string().contains("app/package.json"));
+        assert!(call(&e, "build_files_list", json!({"path": "/app"})).unwrap()["entries"].to_string().contains("rebuild/package.json"));
         // A folder the project doesn't have stays outside it.
         assert!(call(&e, "build_file_read", json!({"path": "/etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "/nowhere/x.txt", "content": "x"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "/../outside.txt", "content": "x"})).is_err());
         let stray = call(&e, "build_file_write", json!({"path": "index.html", "content": "<p>hi</p>"})).unwrap();
-        assert!(stray["note"].as_str().unwrap().contains("outside app/"), "{stray}");
+        assert!(stray["note"].as_str().unwrap().contains("outside rebuild/"), "{stray}");
     }
 
     #[test]
@@ -2344,7 +2371,7 @@ mod tests {
         assert!(note("scratch/facts-codec.md").contains("Only scratch/FACTS.md"));
         assert_eq!(note("scratch/FACTS.md"), "");
         assert_eq!(note("scratch/probe.ps1"), "", "scratch is where helper scripts go");
-        assert!(note("notes.txt").contains("outside app/"));
+        assert!(note("notes.txt").contains("outside rebuild/"));
         assert_eq!(note("app/src/main.rs"), "");
     }
 
@@ -2407,7 +2434,7 @@ mod tests {
         // `arguments`, as the System 6 builder called them, is read as `args`.
         let named = call(&e, "build_program_run", json!({"program": me, "arguments": ["--list", name]})).unwrap();
         assert!(named["stdout"].as_str().unwrap().contains(name), "{named}");
-        assert_eq!(one["ran_in"], "app/");
+        assert_eq!(one["ran_in"], "rebuild/");
         assert!(one["files"].as_array().unwrap().is_empty());
         let err = call(&e, "build_program_run", json!({"program": "original"})).unwrap_err();
         assert!(err.message.contains("original"), "{}", err.message);
@@ -2546,17 +2573,17 @@ mod tests {
     fn a_command_says_where_it_ran() {
         let (_d, _ws, e) = building();
         let ok = call(&e, "build_command_run", json!({"command": "echo built"})).unwrap();
-        assert_eq!((ok["ran_in"].as_str(), ok["succeeded"].as_bool(), ok.get("note")), (Some("app/"), Some(true), None));
+        assert_eq!((ok["ran_in"].as_str(), ok["succeeded"].as_bool(), ok.get("note")), (Some("rebuild/"), Some(true), None));
         let lost = call(&e, "build_command_run", json!({"command": "cd app && echo built"})).unwrap();
         assert_eq!(lost["succeeded"], false, "{lost}");
-        assert!(lost["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lost}");
+        assert!(lost["note"].as_str().is_some_and(|n| n.contains("already run in rebuild/")), "{lost}");
         let lines = call(&e, "build_command_run", json!({"command": "cd app\necho built"}));
         if cfg!(windows) {
             // cmd would run only the first line: refused (see multi_line_refusal).
             assert!(lines.unwrap_err().message.contains("first line break"));
         } else {
             let lines = lines.unwrap();
-            assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in app/")), "{lines}");
+            assert!(lines["note"].as_str().is_some_and(|n| n.contains("already run in rebuild/")), "{lines}");
         }
         // Live, its first command was `cargo new app`, which made a project in app/app/.
         let nested = call(&e, "build_command_run", json!({"command": "mkdir app && cd app && echo [package]> Cargo.toml"})).unwrap();
@@ -2593,32 +2620,32 @@ mod tests {
 
         // Compiler errors from build_command_run emit paths relative to app/ (without app/ prefix).
         let r = call(&e, "build_file_read", json!({"path": "crates/example/src/board.rs"})).unwrap();
-        assert_eq!(r["path"], "app/crates/example/src/board.rs");
+        assert_eq!(r["path"], "rebuild/crates/example/src/board.rs");
         assert_eq!(r["text"], "pub struct Board;\n");
 
         // build_file_edit falls back to the existing file in app/.
         let ed = call(&e, "build_file_edit", json!({"path": "crates/example/src/board.rs", "old_text": "Board", "new_text": "CanvasBoard"})).unwrap();
-        assert_eq!(ed["edited"], "app/crates/example/src/board.rs");
+        assert_eq!(ed["edited"], "rebuild/crates/example/src/board.rs");
         assert!(std::fs::read_to_string(ws.app_dir().join("crates/example/src/board.rs")).unwrap().contains("CanvasBoard"));
 
         // build_files_list falls back when listing an app-relative subdirectory.
         let list = call(&e, "build_files_list", json!({"path": "crates/example"})).unwrap();
-        assert_eq!(list["root"], "app/crates/example");
-        assert!(list["entries"].to_string().contains("app/crates/example/src/board.rs"), "{list}");
+        assert_eq!(list["root"], "rebuild/crates/example");
+        assert!(list["entries"].to_string().contains("rebuild/crates/example/src/board.rs"), "{list}");
 
         // build_file_write writes inside app/ when the parent folder already exists in app/ and not at root.
         let wr = call(&e, "build_file_write", json!({"path": "crates/example/src/new_mod.rs", "content": "pub struct NewMod;\n"})).unwrap();
-        assert_eq!((wr["written"].as_str(), wr.get("note")), (Some("app/crates/example/src/new_mod.rs"), None));
+        assert_eq!((wr["written"].as_str(), wr.get("note")), (Some("rebuild/crates/example/src/new_mod.rs"), None));
         assert!(ws.app_dir().join("crates/example/src/new_mod.rs").is_file());
         assert!(!ws.root.join("crates/example/src/new_mod.rs").exists());
 
         // Overwriting an existing file via build_file_write without app/ also targets app/.
         let ov = call(&e, "build_file_write", json!({"path": "crates/example/src/board.rs", "content": "pub struct Updated;\n"})).unwrap();
-        assert_eq!(ov["written"], "app/crates/example/src/board.rs");
+        assert_eq!(ov["written"], "rebuild/crates/example/src/board.rs");
 
         // Root-level stray file without an app-specific parent still writes to root with the note.
         let stray = call(&e, "build_file_write", json!({"path": "README.md", "content": "hi"})).unwrap();
-        assert!(stray["note"].as_str().unwrap().contains("outside app/"), "{stray}");
+        assert!(stray["note"].as_str().unwrap().contains("outside rebuild/"), "{stray}");
 
         // Explicit app/ paths (including ./app/...) must never fall back into a nested app/app/.
         call(&e, "build_file_write", json!({"path": "app/app/page.tsx", "content": "nested"})).unwrap();
@@ -2626,7 +2653,7 @@ mod tests {
         let err_dot = call(&e, "build_file_read", json!({"path": "./app/page.tsx"})).unwrap_err();
         assert_eq!(err_plain.code, err_dot.code);
         let written = call(&e, "build_file_write", json!({"path": "./app/page.tsx", "content": "top"})).unwrap();
-        assert_eq!(written["written"], "app/page.tsx");
+        assert_eq!(written["written"], "rebuild/page.tsx");
         assert_eq!(std::fs::read_to_string(ws.app_dir().join("app/page.tsx")).unwrap(), "nested");
         assert_eq!(std::fs::read_to_string(ws.app_dir().join("page.tsx")).unwrap(), "top");
     }

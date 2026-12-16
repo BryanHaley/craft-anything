@@ -393,7 +393,9 @@ fn image_source(ws: &Workspace, image: &str) -> Result<String, ToolError> {
     if image.starts_with("https://") || image.starts_with("http://") {
         return Ok(image.to_string());
     }
-    let path = resolve(&ws.root, image)
+    // app/… names the rebuild, as the build tools read it.
+    let image = super::build_tools::records_alias(ws, image).unwrap_or_else(|| image.to_string());
+    let path = resolve(&ws.root, &image)
         .filter(|p| inside(&ws.root, p))
         .ok_or_else(|| ToolError::invalid("image must be a web address or a picture inside the project"))?;
     let media = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
@@ -688,7 +690,7 @@ mod tests {
         std::fs::create_dir_all(w.app_dir().join("Assets")).unwrap();
         std::fs::write(w.app_dir().join("Assets/source.png"), b"\x89PNG").unwrap();
         // `image` is project-relative, so a picture in app/ carries the app/ prefix.
-        assert!(w.root.join("app/Assets/source.png").exists());
+        assert!(w.app_dir().join("Assets/source.png").exists());
         let mut providers = AssetProviders::built_in();
         providers.register(std::sync::Arc::new(RateLimited { picture: false }));
         let mut session = crate::testing::session();

@@ -95,7 +95,7 @@ fn words(query: Option<&str>) -> Result<Vec<String>, ToolError> {
 }
 
 fn conversation(root: &Path, s: &Search, words: &[String], limit: usize) -> Result<Value, ToolError> {
-    let transcript = root.join("transcript.json");
+    let transcript = craft_anything_engine::workspace::records_in(root).join("transcript.json");
     let archive = context::archive_path(&transcript);
     let mut hidden = 0usize;
     let mut messages: Vec<(bool, Msg)> = Vec::new();
@@ -204,7 +204,7 @@ fn activity(root: &Path, s: &Search, words: &[String], limit: usize) -> Result<V
     }
     let mut lines: Vec<String> = Vec::new();
     for name in [ACTIVITY_LOG_OLD, ACTIVITY_LOG] {
-        lines.extend(read_tail(&root.join(name))?.lines().map(str::to_string));
+        lines.extend(read_tail(&craft_anything_engine::workspace::records_in(root).join(name))?.lines().map(str::to_string));
     }
     let matched: Vec<(usize, &String)> = lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty() && matches(&l.to_lowercase(), words)).collect();
     let total = matched.len();
@@ -212,7 +212,7 @@ fn activity(root: &Path, s: &Search, words: &[String], limit: usize) -> Result<V
     let page: Vec<Value> = ordered.skip(s.offset).take(limit).map(|(n, l)| json!({"n": n, "line": cut(l, MAX_LINE_CHARS)})).collect();
     let mut out = json!({
         "source": "activity",
-        "files": [root.join(ACTIVITY_LOG_OLD).display().to_string(), root.join(ACTIVITY_LOG).display().to_string()],
+        "files": [craft_anything_engine::workspace::records_in(root).join(ACTIVITY_LOG_OLD).display().to_string(), craft_anything_engine::workspace::records_in(root).join(ACTIVITY_LOG).display().to_string()],
         "query": words.join(" "),
         "total": total,
         "offset": s.offset,

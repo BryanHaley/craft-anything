@@ -363,7 +363,7 @@ impl ActivityFile {
     }
 
     fn open(&mut self) -> std::io::Result<&mut std::fs::File> {
-        let path = self.root.join(ACTIVITY_LOG);
+        let path = craft_anything_engine::workspace::records_in(&self.root).join(ACTIVITY_LOG);
         if self.file.is_none() {
             let mut options = std::fs::OpenOptions::new();
             options.create(true).append(true);
@@ -386,7 +386,10 @@ impl ActivityFile {
         if self.written >= LOG_LIMIT {
             self.file = None;
             self.written = 0;
-            std::fs::rename(self.root.join(ACTIVITY_LOG), self.root.join(ACTIVITY_LOG_OLD))?;
+            {
+                let r = craft_anything_engine::workspace::records_in(&self.root);
+                std::fs::rename(r.join(ACTIVITY_LOG), r.join(ACTIVITY_LOG_OLD))
+            }?;
         }
         let (_, _, time) = journal::now_utc();
         let text: String = lines.iter().map(|l| format!("{time} {:<5} {}\n", l.kind.tag(), l.text)).collect();
@@ -412,7 +415,7 @@ impl ActivityFile {
 pub(super) fn read_log(root: &Path, skip: usize, limit: usize) -> Result<(Vec<String>, usize), ToolError> {
     use std::io::{Read, Seek, SeekFrom};
     const MOST_READ: u64 = 4 << 20;
-    let path = root.join(ACTIVITY_LOG);
+    let path = craft_anything_engine::workspace::records_in(root).join(ACTIVITY_LOG);
     let mut file = match std::fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),

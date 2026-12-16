@@ -21,7 +21,7 @@ pub fn standards() -> String {
 /// Write CODE-STANDARDS.md into the project, replacing an older copy, so the builder always reads
 /// the standards this version of Craft Anything checks.
 pub fn write_standards(ws: &Workspace) -> Result<(), ToolError> {
-    craft_anything_engine::project::write_atomic(&ws.root.join(CODE_STANDARDS), standards().as_bytes())
+    craft_anything_engine::project::write_atomic(&ws.records_dir().join(CODE_STANDARDS), standards().as_bytes())
 }
 
 /// The app's own code passes the lint rulesets. Code no linter here can read is said, not failed.
@@ -76,9 +76,9 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
-        std::fs::write(ws.root.join(CODE_STANDARDS), "old").unwrap();
+        std::fs::write(ws.records_dir().join(CODE_STANDARDS), "old").unwrap();
         write_standards(&ws).unwrap();
-        assert_eq!(std::fs::read_to_string(ws.root.join(CODE_STANDARDS)).unwrap(), s, "an older copy is replaced");
-        assert!(ws.is_own_record(&ws.root.join(CODE_STANDARDS)), "the builder can't change it");
+        assert_eq!(std::fs::read_to_string(ws.records_dir().join(CODE_STANDARDS)).unwrap(), s, "an older copy is replaced");
+        assert!(ws.is_own_record(&ws.records_dir().join(CODE_STANDARDS)), "the builder can't change it");
     }
 }

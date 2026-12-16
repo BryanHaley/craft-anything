@@ -1192,7 +1192,38 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     if ws.manifest.matching.is_some() || !ws.manifest.match_exclude.is_empty() {
         match_exclude_line(app, ui, ws);
     }
+    layout_line(ui, ws);
     ui.add_space(theme::space::LG);
+}
+
+/// Whether the project's folder is laid out as every project is (`project_layout`), and what's out
+/// of place. Read from disk at most every few seconds, not every frame.
+fn layout_line(ui: &mut Ui, ws: &Workspace) {
+    if ws.manifest.app_in_root && ws.manifest.layout.is_legacy() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let id = egui::Id::new(("project-layout", &ws.root));
+    let now = ui.input(|i| i.time);
+    let cached: Option<(f64, Vec<String>)> = ui.data(|d| d.get_temp(id));
+    let problems = match cached {
+        Some((at, p)) if now - at < 5.0 => p,
+        _ => {
+            let p = craft_anything_engine::tools::project_layout::problems(ws);
+            ui.data_mut(|d| d.insert_temp(id, (now, p.clone())));
+            p
+        }
+    };
+    ui.add_space(theme::space::MD);
+    widgets::caption(ui, "Project layout");
+    ui.add_space(theme::space::XXS);
+    if problems.is_empty() {
+        ui.label(RichText::new(tr("Tidy: craft.json, rebuild, bin, scratch, source, supporting and tools.")).size(theme::SMALL).color(t.text_dim));
+    } else {
+        for p in &problems {
+            ui.label(RichText::new(p).size(theme::SMALL).color(t.warning));
+        }
+    }
 }
 
 /// The modules an instruction matching build of this project leaves out, at the person's word

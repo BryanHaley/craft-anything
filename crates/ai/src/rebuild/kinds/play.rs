@@ -329,7 +329,7 @@ impl Check for PlayCheck {
             ));
         };
         let steps = if script.steps.is_empty() { default_steps() } else { script.steps.clone() };
-        let dir = cx.ws.root.join("checks").join(format!("round-{}", cx.round)).join("play");
+        let dir = cx.ws.checks_dir().join(format!("round-{}", cx.round)).join("play");
         let params = json!({
             "original": {"program": original, "args": script.args},
             "rebuild": {"build": true},

@@ -218,7 +218,9 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
 /// colour alone). It grows taller when the words need it.
 pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str, on: bool) -> Response {
     let t = Tokens::get(ui.ctx());
-    let wrap = size.x - 84.0;
+    // The icon's column on the left and a margin on the right; the tick of a chosen tile sits on
+    // the icon's corner, so narrow tiles (six in a row) keep room for their words.
+    let wrap = size.x - 58.0;
     let g = ui.painter().layout(tr(label), theme::medium(theme::BODY), t.text, wrap);
     let sub = (!blurb.is_empty()).then(|| ui.painter().layout(tr(blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, wrap));
     let text_h = g.size().y + sub.as_ref().map_or(0.0, |s| s.size().y + 3.0);
@@ -230,22 +232,18 @@ pub fn choice_tile(ui: &mut Ui, size: Vec2, icon: &str, label: &str, blurb: &str
         (theme::mix(t.field, t.hover, h), Stroke::new(1.0, theme::mix(t.card_border, t.field_border, h)))
     };
     ui.painter().rect(rect, t.radius, fill, stroke, egui::StrokeKind::Inside);
-    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), Vec2::splat(24.0));
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0, rect.center().y), Vec2::splat(24.0));
     icons::paint(ui, icon_rect, icon, theme::icon::XL, if on { t.accent_ink } else { t.icon });
-    let top = egui::pos2(icon_rect.right() + 12.0, rect.center().y - text_h / 2.0);
+    let top = egui::pos2(icon_rect.right() + 10.0, rect.center().y - text_h / 2.0);
     let title_h = g.size().y;
     ui.painter().galley(top, g, t.text);
     if let Some(s) = sub {
         ui.painter().galley(top + Vec2::new(0.0, title_h + 3.0), s, t.text_dim);
     }
     if on {
-        icons::paint(
-            ui,
-            egui::Rect::from_center_size(egui::pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(18.0)),
-            "check",
-            theme::icon::LG,
-            t.accent_ink,
-        );
+        let badge = icon_rect.right_bottom() + Vec2::new(2.0, 2.0);
+        ui.painter().circle(badge, 9.0, fill, Stroke::new(1.5, t.accent));
+        icons::paint(ui, egui::Rect::from_center_size(badge, Vec2::splat(12.0)), "check", theme::icon::SM, t.accent_ink);
     }
     focus_ring(ui, &resp, rect);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, resp.enabled(), on, tr(label)));

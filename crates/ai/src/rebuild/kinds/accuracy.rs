@@ -108,9 +108,10 @@ impl Check for AccuracyCheck {
                 if !gaps.is_empty() {
                     // All of them, where the builder can read them: the note shows 8, and the xv6
                     // builder spent an hour working out the other 169 from its own scripts.
-                    let listed = format!("checks/round-{round}/map-gaps.txt");
+                    let file = cx.ws.checks_dir().join(format!("round-{round}")).join("map-gaps.txt");
+                    let listed = file.strip_prefix(&cx.ws.root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
                     let written = std::fs::create_dir_all(cx.ws.checks_dir().join(format!("round-{round}")))
-                        .and_then(|()| std::fs::write(cx.ws.root.join(&listed), gaps.join("\n") + "\n"))
+                        .and_then(|()| std::fs::write(&file, gaps.join("\n") + "\n"))
                         .is_ok();
                     problems.push(format!(
                         "{} gaps between the build's functions and the original's{}: {}.",

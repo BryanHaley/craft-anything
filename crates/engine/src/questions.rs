@@ -60,7 +60,7 @@ static WRITING: Mutex<()> = Mutex::new(());
 
 fn save(ws: &Workspace, items: Vec<AskedQuestion>) -> Result<(), ToolError> {
     let json = serde_json::to_vec_pretty(&File { version: QUESTIONS_VERSION, items }).map_err(|e| ToolError::internal(e.to_string()))?;
-    crate::project::write_atomic(&ws.root.join(QUESTIONS_FILE), &json)
+    crate::project::write_atomic(&ws.records_dir().join(QUESTIONS_FILE), &json)
 }
 
 /// Remember that the builder was told these. Nothing is written when none of them is there, so a
@@ -95,7 +95,7 @@ struct File {
 
 /// A project's questions, oldest first; none when there are none or the file can't be read.
 pub fn load(ws: &Workspace) -> Vec<AskedQuestion> {
-    let Ok(bytes) = std::fs::read(ws.root.join(QUESTIONS_FILE)) else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(ws.records_dir().join(QUESTIONS_FILE)) else { return Vec::new() };
     match serde_json::from_slice::<File>(&bytes) {
         Ok(f) => f.items,
         Err(e) => {
@@ -145,9 +145,9 @@ mod tests {
     fn marking_nothing_leaves_a_file_it_could_not_read() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Snake", "a snake game", TargetRef::None).unwrap();
-        std::fs::write(ws.root.join(QUESTIONS_FILE), "not json").unwrap();
+        std::fs::write(ws.records_dir().join(QUESTIONS_FILE), "not json").unwrap();
         mark_told(&ws, &[asked("q", 0)]).unwrap();
-        assert_eq!(std::fs::read_to_string(ws.root.join(QUESTIONS_FILE)).unwrap(), "not json");
+        assert_eq!(std::fs::read_to_string(ws.records_dir().join(QUESTIONS_FILE)).unwrap(), "not json");
     }
 
     /// Kept before the mode was recorded: it may have come from inside the original.
@@ -173,7 +173,7 @@ mod tests {
     fn an_unreadable_file_is_no_questions_and_they_go_with_the_project() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Snake", "a snake game", TargetRef::None).unwrap();
-        std::fs::write(ws.root.join(QUESTIONS_FILE), "{").unwrap();
+        std::fs::write(ws.records_dir().join(QUESTIONS_FILE), "{").unwrap();
         assert!(load(&ws).is_empty());
         add(&ws, asked("where", 0)).unwrap();
         assert_eq!(load(&ws).len(), 1);

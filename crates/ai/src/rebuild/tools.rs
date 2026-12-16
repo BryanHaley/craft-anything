@@ -548,7 +548,7 @@ fn rebuild_activity_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let (lines, total) = super::activity::read_log(&ws.root, p.offset.unwrap_or(0), limit)?;
     Ok(ToolOutput::Value(json!({
         "project": ws.root.display().to_string(),
-        "log": ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG).display().to_string(),
+        "log": ws.records_dir().join(craft_anything_engine::workspace::ACTIVITY_LOG).display().to_string(),
         "lines": lines,
         "total_lines_read": total,
     })))
@@ -559,7 +559,7 @@ fn rebuild_conversation_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     // The tool server is started with the project's inbox (<project>/inbox).
     let project = p
         .project
-        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
+        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(craft_anything_engine::workspace::project_of_records)))
         .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
     let ws = open(&project)?;
     let search = super::recall::Search {
@@ -627,7 +627,7 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     // The tool server is started with the project's inbox (<project>/inbox).
     let project = p
         .project
-        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
+        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(craft_anything_engine::workspace::project_of_records)))
         .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
     let ws = open(&project)?;
     if self_check::building_here(&ws.root) {
@@ -656,7 +656,7 @@ fn rebuild_kernel_boot(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let p: KernelBootParams = parse_params(params)?;
     let project = p
         .project
-        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(Path::to_path_buf)))
+        .or_else(|| ctx.session.ext.get::<InboxDir>().and_then(|d| d.0.parent().map(craft_anything_engine::workspace::project_of_records)))
         .ok_or_else(|| ToolError::invalid("No project given.").with_remediation("Pass project: the project's folder (it holds craft.json)."))?;
     let ws = open(&project)?;
     let qemu = craft_anything_engines::locate("qemu", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir()).ok_or_else(|| {
@@ -810,7 +810,7 @@ mod tests {
         // A project's activity reads through the tool, none yet being no lines, not an error.
         let shown = e.call("rebuild_activity_show", json!({"project": ws.root}), ok()).unwrap().to_json();
         assert_eq!(shown["result"]["lines"], json!([]), "{shown}");
-        std::fs::write(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(ws.records_dir().join(craft_anything_engine::workspace::ACTIVITY_LOG), "one\ntwo\nthree\n").unwrap();
         let shown = e.call("rebuild_activity_show", json!({"project": ws.root, "limit": 1, "offset": 1}), ok()).unwrap().to_json();
         assert_eq!(shown["result"]["lines"], json!(["two"]), "{shown}");
         // A project's conversation reads through the tool: none kept is said, not an error.

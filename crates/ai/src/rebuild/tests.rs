@@ -1693,7 +1693,11 @@ fn the_website_check_with_no_site_says_where_it_looked() {
         )
         .unwrap();
         ws.manifest.app_in_root = in_root;
-        let place = if in_root { "the project folder" } else { "app/" };
+        if in_root {
+            // An app edited in place keeps its files at the top.
+            ws.manifest.layout = craft_anything_engine::workspace::Layout::App;
+        }
+        let place = if in_root { "the project folder" } else { "rebuild/" };
         let r = check_worker(&ws, false).run_checks(&ws, &kinds::WebsiteKind, 1).unwrap();
         assert_eq!(r.len(), 1);
         assert!(!r[0].passed && r[0].check == CheckResult::WEB_VISUAL, "{:?}", r[0]);
@@ -2210,7 +2214,7 @@ mod picking_up_a_build {
     fn a_direct_start_recovers_the_queued_request_without_duplicating_waiting_notes() {
         let b = bench();
         let ws = worked_on(&b);
-        let picture = ws.root.join("attachments/search.png");
+        let picture = ws.attachments_dir().join("search.png");
         let words = "Add a search box and keep the current layout";
         let left = notes::Left { text: "Add a search box".into(), shown: "Add search".into(), pictures: vec![picture.clone()], added: None };
         // The UI already carries these old waiting notes in the queued message. Recovery must
@@ -2243,7 +2247,7 @@ mod picking_up_a_build {
         for version in [1, 2, 3] {
             let b = bench();
             let ws = worked_on(&b);
-            let picture = ws.root.join("attachments/colors.png");
+            let picture = ws.attachments_dir().join("colors.png");
             let left = notes::Left { text: "Make the header blue".into(), shown: "Use this blue".into(), pictures: vec![picture.clone()], added: None };
             notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 7, &left.text, Some(&left)).unwrap();
             if version == 1 {
@@ -2279,7 +2283,7 @@ mod picking_up_a_build {
         let root = ws.root.clone();
         drop(ws);
         deep::stop_for(&root).unwrap();
-        let marker = std::fs::read(root.join(deep::STOPPED)).unwrap();
+        let marker = std::fs::read(craft_anything_engine::workspace::records_in(&root).join(deep::STOPPED)).unwrap();
         let reopened = Workspace::open(&root).unwrap();
         let opts = RunOptions { asked: std::time::SystemTime::now() + Duration::from_secs(1), ..Default::default() };
 
@@ -2287,7 +2291,7 @@ mod picking_up_a_build {
 
         assert!(ok);
         assert!(deep::stopped(&root), "the real worker must not mistake a restored request for one made after the stop");
-        assert_eq!(std::fs::read(root.join(deep::STOPPED)).unwrap(), marker);
+        assert_eq!(std::fs::read(craft_anything_engine::workspace::records_in(&root).join(deep::STOPPED)).unwrap(), marker);
         assert!(std::fs::read_to_string(&b.prompts).unwrap().contains("Keep the earlier request"));
         assert!(queued_request::restore(&reopened, &mut RunOptions::default()).unwrap().is_none());
     }
@@ -3860,7 +3864,10 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let local = Workspace::create(d.path(), "Copy", "Copy this game", TargetRef::Local { path: exe.clone() }).unwrap();
     let notes = game.follow_up_sections(&cx(&local, false)).join(" ");
     assert!(notes.contains("runtime_games_compare") && notes.contains("core_media_view") && notes.contains("{build: true}"), "{notes}");
-    assert!(notes.contains(&format!("{:?}", exe.display().to_string())), "the original's program, quoted: {notes}");
+    // The project's own copy of the program (in its source/), quoted.
+    let TargetRef::Local { path: program } = &local.manifest.target else { panic!("{:?}", local.manifest.target) };
+    assert!(program.ends_with("Game.exe"), "{}", program.display());
+    assert!(notes.contains(&format!("{:?}", program.display().to_string())), "the original's program, quoted: {notes}");
 }
 
 #[test]
@@ -4927,7 +4934,7 @@ fn a_persons_own_project_is_asked_for_nothing_it_would_add_for_our_sake() {
 fn a_website_brief_offers_a_stand_in_backend_only_when_the_capture_has_a_recording() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Site", "Rebuild this", TargetRef::Website { url: "https://example.com".into() }).unwrap();
-    let capture = ws.root.join("capture");
+    let capture = ws.capture_dir();
     std::fs::create_dir_all(&capture).unwrap();
     let without = brief(&ws, "website", true, false, None, false, None);
     assert!(!without.contains("web_standin_build"), "no recording, no stand-in: {without}");
@@ -5431,7 +5438,10 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
         w.reopen_target(&mut ws, app.as_ref(), false, deep).unwrap();
         let opened: Vec<PathBuf> = w.engine.session().shared_targets().into_iter().map(|t| t.path).collect();
         if deep {
-            assert_eq!(opened, std::slice::from_ref(&program), "the builder's tool server is handed the program");
+            // The project's copy of the program, in its source/.
+            let TargetRef::Local { path: program } = &ws.manifest.target else { panic!("{:?}", ws.manifest.target) };
+            assert!(program.starts_with(&ws.root) && program.ends_with("game.bin"), "{}", program.display());
+            assert_eq!(opened, std::slice::from_ref(program), "the builder's tool server is handed the program");
             w.reopen_target(&mut ws, app.as_ref(), false, deep).unwrap();
             assert_eq!(w.engine.session().shared_targets().len(), 1, "an open program isn't opened twice");
         } else {
@@ -5539,7 +5549,10 @@ fn a_later_run_opens_what_the_builder_opened_last_as_it_opened_it() {
     let (mut w, rx) = worker(&ws);
     w.reopen_target(&mut ws, app.as_ref(), false, true).unwrap();
     let opened: Vec<PathBuf> = w.engine.session().shared_targets().into_iter().map(|t| t.path).collect();
-    assert_eq!(opened, std::slice::from_ref(&program));
+    // The study's program is the project's copy of it, in its source/.
+    let TargetRef::Local { path: program } = &ws.manifest.target else { panic!("{:?}", ws.manifest.target) };
+    assert!(program.ends_with("System.rsrc"), "{}", program.display());
+    assert_eq!(opened, std::slice::from_ref(program));
     let said: Vec<String> = rx
         .try_iter()
         .filter_map(|e| match e {
@@ -5800,8 +5813,11 @@ fn every_map_gap_is_written_where_the_builder_can_read_it() {
     let w = check_worker(&ws, true);
     w.engine.session().settings.accurate_mode = true;
     let r = w.run_checks(&ws, &AccuracyKind, 1).unwrap().remove(0);
-    assert!(!r.passed && r.note.contains("12 gaps") && r.note.contains("(all of them in checks/round-1/map-gaps.txt)"), "{}", r.note);
-    let listed = std::fs::read_to_string(ws.checks_dir().join("round-1").join("map-gaps.txt")).unwrap();
+    // The note names the file by its place in the project.
+    let file = ws.checks_dir().join("round-1").join("map-gaps.txt");
+    let named = file.strip_prefix(&ws.root).unwrap().to_string_lossy().replace('\\', "/");
+    assert!(!r.passed && r.note.contains("12 gaps") && r.note.contains(&format!("(all of them in {named})")), "{}", r.note);
+    let listed = std::fs::read_to_string(&file).unwrap();
     assert_eq!(listed.lines().count(), 12, "{listed}");
     assert!(listed.contains("unmapped_11 (src/extra.rs) isn't in map.json"), "{listed}");
 }
@@ -6366,15 +6382,16 @@ fn an_os_folder_is_its_own_project_with_its_folders_in_the_brief() {
     }
     assert!(!d.path().join("projects").exists(), "no second folder");
     let b = brief(&ws, "os", true, false, None, false, None);
-    assert!(b.contains("say app/, use rebuild/") && b.contains("- support/ holds supporting material") && b.contains("- tools/ holds the toolchain"), "{b}");
+    assert!(b.contains("say app/, use rebuild/") && b.contains("- support/ holds supporting material") && b.contains("- tools/ holds a toolchain"), "{b}");
     assert!(b.contains("source/ holds the original (its binaries"), "{b}");
     assert!(brief(&ws, "os", false, false, None, false, None).contains("Clean room never opens, lists or reads it"));
     // Starting it again opens the same project.
     let again = project::new_project(&settings, &target, "Carry on", project::Place::Projects, None, false, None).unwrap();
     assert_eq!((again.root, again.manifest.request), (os.clone(), "Rebuild this OS in Rust".to_string()));
-    // An ordinary project's brief says nothing of it.
+    // An ordinary project's brief has its own layout, not an operating system's.
     let usual = project::new_project(&settings, "-", "A notes app", project::Place::In(d.path()), None, false, None).unwrap();
-    assert!(!brief(&usual, "app", false, false, None, false, None).contains("use rebuild/"));
+    let plain = brief(&usual, "app", false, false, None, false, None);
+    assert!(plain.contains("use rebuild/") && !plain.contains("laid out for an operating system") && !plain.contains("rebuilt OS"), "{plain}");
 
     // A new OS project from a kernel: its own folder, with the kernel copied into source/.
     let kernel = d.path().join("kernel");
@@ -6415,7 +6432,7 @@ fn an_os_picked_in_the_app_gets_its_folders_whatever_the_words() {
     assert!(ws.root.starts_with(&projects) && ws.root.join("source").join("System").is_file(), "{}", ws.root.display());
     // Without the choice, the same words make an ordinary project.
     let plain = project::create_workspace(&projects, "a", request, target, project::Place::Projects, false).unwrap();
-    assert_eq!(plain.manifest.layout, Layout::App);
+    assert_eq!(plain.manifest.layout, Layout::Standard);
 }
 
 /// The person's own check runs first in every round, from the project's folder: it passes on
@@ -6572,7 +6589,7 @@ fn a_busy_stop_lock_never_fails_a_request() {
     let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "a game", TargetRef::None).unwrap();
     craft_anything_engine::tools::deep::stop_for(&ws.root).unwrap();
-    let lock = std::fs::OpenOptions::new().read(true).write(true).open(ws.root.join(craft_anything_engine::tools::deep::STOP_LOCK)).unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(ws.records_dir().join(craft_anything_engine::tools::deep::STOP_LOCK)).unwrap();
     lock.lock().unwrap();
     super::let_ghidra_run_again(&ws.root, std::time::SystemTime::now());
     assert!(craft_anything_engine::tools::deep::stopped(&ws.root), "couldn't take the lock, so it stays off");

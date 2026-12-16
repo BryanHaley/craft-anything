@@ -70,7 +70,7 @@ fn consumed_notes_wait_for_turn_done_before_accessing_progress() {
         let mut agent = NotesDuringPoll {
             notes: worker.notes.clone(),
             notes_dir: notes::notes_dir(&ws.inbox_dir()),
-            progress: ws.root.join(BUILD_PROGRESS_FILE),
+            progress: ws.records_dir().join(BUILD_PROGRESS_FILE),
             directory,
             polls: 0,
             sends: 0,
@@ -133,7 +133,7 @@ fn consumed_note_progress_errors_preserve_the_completed_turn() {
             },
             notes: worker.notes.clone(),
             notes_dir: notes::notes_dir(&ws.inbox_dir()),
-            progress: ws.root.join(BUILD_PROGRESS_FILE),
+            progress: ws.records_dir().join(BUILD_PROGRESS_FILE),
             directory,
         };
         let slot = ModelSlot {
@@ -238,7 +238,7 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                 let model = InterruptedNote {
                     notes: worker.notes.clone(),
                     notes_dir: notes::notes_dir(&ws.inbox_dir()),
-                    progress: ws.root.join(BUILD_PROGRESS_FILE),
+                    progress: ws.records_dir().join(BUILD_PROGRESS_FILE),
                     text,
                     record,
                     cancelled,
@@ -290,7 +290,7 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                     assert_eq!(recovered.fingerprint, progress.fingerprint, "the interrupted turn does not change the comparison baseline");
                     assert_eq!(recovered.unchanged_turns, u32::from(text.trim().is_empty()), "a consumed new request survives reopening");
                 } else {
-                    assert_eq!(std::fs::read_to_string(ws.root.join(BUILD_PROGRESS_FILE)).unwrap(), record, "never replace a broken or newer record");
+                    assert_eq!(std::fs::read_to_string(ws.records_dir().join(BUILD_PROGRESS_FILE)).unwrap(), record, "never replace a broken or newer record");
                     let reported = events
                         .iter()
                         .any(|event| matches!(event, RunEvent::Agent(AgentEvent::Status { text }) if text.contains("couldn't reset the unchanged-turn count")));

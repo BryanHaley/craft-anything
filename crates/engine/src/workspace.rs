@@ -1,35 +1,28 @@
-//! A workspace is one thing the person is making: a folder under their projects directory that
-//! holds what we learned about the target and what we built from it.
+//! A workspace is one thing the person is making: a folder that holds what we learned about the
+//! target and what we built from it. Every project is laid out the same way ([`Layout::Standard`]):
 //!
 //! ```text
-//! <projects>/<slug>/
-//!   craft.json           the manifest (request, target, status, history)
-//!   investigation.cany/  evidence, memory and journal (a regular project)
-//!   capture/             what we recorded from the target (screenshots, blueprint)
-//!   reference/           pictures of the original the person added (the look to match)
-//!   app/                 the generated project (its own git repository)
-//!   checks/              comparisons of the build against the target, one folder per round
-//!   inbox/               questions and approvals waiting for the person
-//!   build-activity.log   what the runs did, line by line (with .old.log, the one before it)
+//! <project>/
+//!   craft.json   the manifest (request, target, status, history): the only file at the top
+//!   rebuild/     the rebuilt source, versioned in the project's history (an OS's: its own git
+//!                repository); the builder reads, writes and runs here
+//!   bin/         what the rebuild builds, ready to run (read, write, run)
+//!   scratch/     the builder's own scripts, notes and experiments, never part of the rebuild
+//!     craft/     Craft Anything's records, which the builder reads but never changes:
+//!                investigation.cany/, capture/, reference/, checks/, inbox/, transcript.json,
+//!                feed.json, usage.json, build-activity.log…
+//!   source/      the original (copied in when it's under 2 GB): read only, and only in Deep mode
+//!   supporting/  material that's neither the original nor the rebuild: documentation, related code,
+//!                symbols for similar programs (read only; support/ when the folder already names it so)
+//!   tools/       a toolchain the rebuild needs that isn't on the PATH (read and run, never written)
 //! ```
 //!
-//! A project can also start in a folder the person picks ([`Workspace::create_at`]). When it
-//! already has their files, they're either the app itself (`app_in_root`: the builder edits them in
-//! place and the folders above sit beside them) or material to start from, with the app in app/.
-//!
-//! An operating system's project is laid out its own way ([`Layout::Os`], [`Workspace::create_os`]):
-//!
-//! ```text
-//!   rebuild/     the rebuilt OS, a git repository (the builder reads, writes and runs here)
-//!   bin/         what the rebuild builds (read, write, run)
-//!   scratch/     the builder's own scripts and notes, never part of the rebuild (read, write, run)
-//!   source/      the original: binaries, debug symbols (read only, and only in Deep mode)
-//!   supporting/  related projects, documentation, symbols for similar things (read only);
-//!                `support/` when the person's folder already names it that
-//!   tools/       the toolchain the rebuild is built with (read and run, never written)
-//! ```
-//!
-//! with Craft Anything's own records (`craft.json`, `checks/`, `inbox/`…) beside them.
+//! Anything else at the top is loose: `tools::project_layout` lists it, each run says so, and the
+//! builder sorts it into the folders (`build_project_sort`). An operating system's project
+//! ([`Layout::Os`]) has the same folders and is built as an OS. A project from before
+//! version 9 ([`Layout::App`]: app/ and its records beside craft.json) is moved when opened. A
+//! project started in the person's own app folder to edit in place keeps their files where they
+//! are; only its records go in scratch/craft/.
 
 use crate::inbox::{next_counter, now_ms};
 use crate::project::write_atomic;
@@ -99,11 +92,20 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 8;
+pub const MANIFEST_VERSION: u32 = 9;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
-const MANIFEST_STEPS: &[versioned::Step<Value>] =
-    &[manifest_v0_to_v1, manifest_v1_to_v2, manifest_v2_to_v3, manifest_v3_to_v4, manifest_v4_to_v5, manifest_v5_to_v6, manifest_v6_to_v7, manifest_v7_to_v8];
+const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
+    manifest_v0_to_v1,
+    manifest_v1_to_v2,
+    manifest_v2_to_v3,
+    manifest_v3_to_v4,
+    manifest_v4_to_v5,
+    manifest_v5_to_v6,
+    manifest_v6_to_v7,
+    manifest_v7_to_v8,
+    manifest_v8_to_v9,
+];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -164,6 +166,14 @@ fn manifest_v6_to_v7(doc: &mut Value) -> Result<(), String> {
 /// by default. The number is new so an older build, which would drop it when it saves (and a
 /// Java port's checks could go back to Maven), opens such a project read-only instead.
 fn manifest_v7_to_v8(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 9 projects keep their records in scratch/craft/ and their build in rebuild/
+/// ([`Layout::Standard`]); the folders move when the project is next opened ([`Workspace::open`]).
+/// The number changes so an older Craft Anything, which looks for them beside craft.json, opens a
+/// moved project read only instead of starting its records again.
+fn manifest_v8_to_v9(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
@@ -561,7 +571,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_in_root: bool,
     /// How the project's folders are laid out ([`Layout`]): the usual app/ when left out.
-    #[serde(default, skip_serializing_if = "Layout::is_app")]
+    #[serde(default, skip_serializing_if = "Layout::is_legacy")]
     pub layout: Layout,
     /// The names in the person's folder when the project started there (at most
     /// [`START_FILES_SHOWN`]), so the builder knows what to start from.
@@ -624,6 +634,10 @@ pub struct Manifest {
     /// don't count in the share. The person's, like the goal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_exclude: Vec<String>,
+    /// Where the original was when it was copied into source/: Clean room keeps the builder away
+    /// from it there too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_from: Option<PathBuf>,
 }
 
 /// Whether `name` (a module's file name, or its path in the target, whose last part is used) is one
@@ -724,7 +738,7 @@ impl Manifest {
             asset_budget_usd: ASSET_BUDGET_USD,
             generate_assets: false,
             app_in_root: false,
-            layout: Layout::App,
+            layout: Layout::Standard,
             start_files: Vec::new(),
             builder: None,
             questions: None,
@@ -738,6 +752,7 @@ impl Manifest {
             check: None,
             matching: None,
             match_exclude: Vec::new(),
+            original_from: None,
         }
     }
 
@@ -876,7 +891,7 @@ impl ProjectUsage {
     /// Read the saved usage of the project at `root`. Only a missing file means nothing was used;
     /// any other failure, or a file that doesn't parse, is [`UsageRead::Unreadable`].
     pub fn read(root: &Path) -> UsageRead {
-        match read_file_capped(&root.join(USAGE_FILE), MAX_USAGE_BYTES) {
+        match read_file_capped(&records_in(root).join(USAGE_FILE), MAX_USAGE_BYTES) {
             Err(e) if e.code == ErrorCode::NotFound => UsageRead::None,
             Err(_) => UsageRead::Unreadable,
             Ok(bytes) => serde_json::from_slice(&bytes).map_or(UsageRead::Unreadable, UsageRead::Known),
@@ -896,7 +911,7 @@ impl ProjectUsage {
         f(&mut u);
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&root.join(USAGE_FILE), &json)
+        write_atomic(&records_in(root).join(USAGE_FILE), &json)
     }
 
     /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
@@ -988,7 +1003,11 @@ impl Workspace {
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
         let root = Self::new_folder(projects_dir, name, &target)?;
-        let ws = Workspace { root, manifest: Manifest::new(name, request, target) };
+        let from = target.clone();
+        let target = lay_out(&root, target)?;
+        let mut manifest = Manifest::new(name, request, target);
+        manifest.original_from = copied_from(&from, &manifest.target);
+        let ws = Workspace { root, manifest };
         ws.save()?;
         Ok(ws)
     }
@@ -1049,12 +1068,13 @@ impl Workspace {
         let in_place = m.app_in_root;
         let app = self.app_dir();
         if app.is_dir() {
-            copy_tree(&app, &copy.app_dir(), &|p| rebuilt(p) || (in_place && self.is_own_record(p)), 0)?;
+            let scratch = self.scratch_dir();
+            copy_tree(&app, &copy.app_dir(), &|p| rebuilt(p) || (in_place && (self.is_own_record(p) || inside(&scratch, p))), 0)?;
         }
         for dir in ["reference", "capture"] {
-            let from = self.root.join(dir);
+            let from = self.records_dir().join(dir);
             if from.is_dir() {
-                copy_tree(&from, &copy.root.join(dir), &rebuilt, 0)?;
+                copy_tree(&from, &copy.records_dir().join(dir), &rebuilt, 0)?;
             }
         }
         copy.manifest.stack.clone_from(&m.stack);
@@ -1093,13 +1113,22 @@ impl Workspace {
         if !self.manifest.app_in_root {
             gone(&self.app_dir())?;
         }
+        if let Some(bin) = self.bin_dir() {
+            gone(&bin)?;
+        }
         // craft.json last: a delete that stops part-way leaves a project that can be deleted again.
+        let records = self.records_dir();
         for name in OWN_NAMES.iter().filter(|n| **n != MANIFEST) {
-            gone(&self.root.join(name))?;
+            gone(&records.join(name))?;
         }
         gone(&self.root.join(MANIFEST))?;
-        if std::fs::read_dir(&self.root).is_ok_and(|mut d| d.next().is_none()) {
-            let _ = std::fs::remove_dir(&self.root);
+        // The layout's folders it made go when nothing of the person's is left in them.
+        let empty = |d: &Path| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_none());
+        for d in [records.clone(), self.root.join("scratch"), self.root.join(OS_SOURCE), supporting_in(&self.root), self.root.join(OS_TOOLS), self.root.clone()]
+        {
+            if d != self.root.join(MANIFEST) && empty(&d) {
+                let _ = std::fs::remove_dir(&d);
+            }
         }
         Ok(())
     }
@@ -1112,7 +1141,12 @@ impl Workspace {
     pub fn create_at(folder: &Path, name: &str, request: &str, target: TargetRef, existing: Option<ExistingFiles>) -> Result<Workspace, ToolError> {
         let mut manifest = Manifest::new(name, request, target);
         match folder_state(folder)? {
-            FolderState::Empty => std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?,
+            FolderState::Empty => {
+                std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?;
+                let from = manifest.target.clone();
+                manifest.target = lay_out(folder, manifest.target)?;
+                manifest.original_from = copied_from(&from, &manifest.target);
+            }
             FolderState::Project => {
                 return Err(ToolError::invalid(format!("{} is already a project.", folder.display()))
                     .with_remediation("Open it to keep working on it, or pick another folder for a new one."));
@@ -1134,6 +1168,17 @@ impl Workspace {
                 }
                 manifest.app_in_root = existing == ExistingFiles::Edit;
                 manifest.start_files = names;
+                if manifest.app_in_root {
+                    // The person's own app stays where it is; only the records go in scratch/craft/.
+                    manifest.layout = Layout::App;
+                    made_dir(&folder.join("scratch").join(RECORDS))?;
+                } else {
+                    // Their files are material to start from: loose at the top until the builder sorts
+                    // them into the layout (`project_sort`).
+                    let from = manifest.target.clone();
+                    manifest.target = lay_out(folder, manifest.target)?;
+                    manifest.original_from = copied_from(&from, &manifest.target);
+                }
             }
         }
         let ws = Workspace { root: folder.to_path_buf(), manifest };
@@ -1163,6 +1208,7 @@ impl Workspace {
         for name in [OS_REBUILD, OS_BIN, "scratch", OS_SOURCE, OS_TOOLS] {
             made(&folder.join(name))?;
         }
+        made(&folder.join("scratch").join(RECORDS))?;
         made(&supporting_in(folder))?;
         let source = folder.join(OS_SOURCE);
         if let Some(original) = original.filter(|o| !inside(folder, o)) {
@@ -1194,7 +1240,60 @@ impl Workspace {
         let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
         let manifest = read_manifest(&bytes)
             .map_err(|e| if e.code == ErrorCode::NotSupported { e } else { ToolError::invalid(format!("{} is unreadable: {}", path.display(), e.message)) })?;
-        Ok(Workspace { root: root.to_path_buf(), manifest })
+        let mut ws = Workspace { root: root.to_path_buf(), manifest };
+        if ws.manifest.layout.is_legacy() && !ws.is_read_only() {
+            // Never fails the open: what couldn't move now is tried again next time.
+            if let Err(e) = ws.move_to_layout() {
+                log::warn!("{} wasn't moved to the project layout yet: {}", root.display(), e.message);
+            }
+        }
+        Ok(ws)
+    }
+
+    /// Bring a project from before version 9 ([`Layout::App`]) to the layout every project has:
+    /// its records into scratch/craft/ (all of them or, when one is in use, none), then app/ to
+    /// rebuild/ and the other folders made. An app edited in place stays where it is. Opening does
+    /// this ([`Workspace::open`]); it's done once.
+    fn move_to_layout(&mut self) -> Result<(), ToolError> {
+        let root = self.root.clone();
+        let records = root.join("scratch").join(RECORDS);
+        if !records.is_dir() {
+            let staging = root.join("scratch").join("craft-moving");
+            made_dir(&staging)?;
+            let mut moved: Vec<&str> = Vec::new();
+            for name in OWN_NAMES.iter().copied().filter(|n| *n != MANIFEST) {
+                let from = root.join(name);
+                if !from.exists() {
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(&from, staging.join(name)) {
+                    // Put back what moved, so the records stay together.
+                    for back in moved {
+                        let _ = std::fs::rename(staging.join(back), root.join(back));
+                    }
+                    let _ = std::fs::remove_dir(&staging);
+                    return Err(ToolError::io(from.display(), e));
+                }
+                moved.push(name);
+            }
+            std::fs::rename(&staging, &records).map_err(|e| ToolError::io(staging.display(), e))?;
+        }
+        if self.manifest.app_in_root {
+            return Ok(());
+        }
+        let (app, rebuild) = (root.join("app"), root.join(OS_REBUILD));
+        if app.exists() {
+            if rebuild.exists() {
+                return Err(ToolError::invalid(format!("{} has both app/ and rebuild/, so neither is moved.", root.display())));
+            }
+            std::fs::rename(&app, &rebuild).map_err(|e| ToolError::io(app.display(), e))?;
+        }
+        // The original keeps its path (what was learned names it); sorting it into source/ is the
+        // builder's (`project_sort`).
+        lay_out(&root, TargetRef::None)?;
+        self.manifest.layout = Layout::Standard;
+        // Not save(), which reads the project back through open().
+        self.write_manifest(&self.manifest)
     }
 
     /// Made by a newer Craft Anything: it can be looked at but not changed (saving is refused, so
@@ -1263,17 +1362,21 @@ impl Workspace {
         self.save()
     }
 
+    /// Where Craft Anything keeps its records: scratch/craft/ ([`records_in`]).
+    pub fn records_dir(&self) -> PathBuf {
+        records_in(&self.root)
+    }
     pub fn investigation_dir(&self) -> PathBuf {
-        self.root.join("investigation.cany")
+        self.records_dir().join("investigation.cany")
     }
     pub fn capture_dir(&self) -> PathBuf {
-        self.root.join("capture")
+        self.records_dir().join("capture")
     }
     /// The app: app/, or the project folder itself when the person's files are edited in place,
     /// or rebuild/ for an operating system's project.
     pub fn app_dir(&self) -> PathBuf {
         match self.manifest.layout {
-            Layout::Os => self.root.join(OS_REBUILD),
+            Layout::Os | Layout::Standard => self.root.join(OS_REBUILD),
             Layout::App if self.manifest.app_in_root => self.root.clone(),
             Layout::App => self.root.join("app"),
         }
@@ -1281,30 +1384,30 @@ impl Workspace {
     /// Where the app is, in words for messages: "app/", "rebuild/", or "the project folder" (#174).
     pub fn app_place(&self) -> &'static str {
         match self.manifest.layout {
-            Layout::Os => "rebuild/",
+            Layout::Os | Layout::Standard => "rebuild/",
             Layout::App if self.manifest.app_in_root => "the project folder",
             Layout::App => "app/",
         }
     }
-    /// An OS project's folder for what the rebuild builds (bin/).
+    /// The folder for what the rebuild builds (bin/); none for a project not yet moved.
     pub fn bin_dir(&self) -> Option<PathBuf> {
-        (self.manifest.layout == Layout::Os).then(|| self.root.join(OS_BIN))
+        self.manifest.layout.is_laid_out().then(|| self.root.join(OS_BIN))
     }
-    /// An OS project's folder holding the original (source/).
+    /// The folder holding the original (source/); none for a project not yet moved.
     pub fn source_dir(&self) -> Option<PathBuf> {
-        (self.manifest.layout == Layout::Os).then(|| self.root.join(OS_SOURCE))
+        self.manifest.layout.is_laid_out().then(|| self.root.join(OS_SOURCE))
     }
-    /// An OS project's supporting material: supporting/, or support/ when that's what the
-    /// person's folder has.
+    /// Supporting material (documentation, related code, symbols for similar programs): supporting/,
+    /// or support/ when that's what the person's folder has; none for a project not yet moved.
     pub fn supporting_dir(&self) -> Option<PathBuf> {
-        (self.manifest.layout == Layout::Os).then(|| supporting_in(&self.root))
+        self.manifest.layout.is_laid_out().then(|| supporting_in(&self.root))
     }
-    /// An OS project's toolchain (tools/).
+    /// The project's own toolchain, not on the PATH (tools/).
     pub fn tools_dir(&self) -> Option<PathBuf> {
-        (self.manifest.layout == Layout::Os).then(|| self.root.join(OS_TOOLS))
+        self.manifest.layout.is_laid_out().then(|| self.root.join(OS_TOOLS))
     }
-    /// The folders the builder reads but never writes, each with what it is in words: an OS
-    /// project's source/, supporting/ and tools/. None for the usual layout.
+    /// The folders the builder reads but never writes, each with what it is in words: source/,
+    /// supporting/ and tools/. None for a project not yet moved.
     pub fn read_only_dirs(&self) -> Vec<(PathBuf, &'static str)> {
         [
             self.source_dir().map(|d| (d, "the original")),
@@ -1315,8 +1418,7 @@ impl Workspace {
         .flatten()
         .collect()
     }
-    /// The folders the builder writes in without asking: the app, scratch/ and, for an OS
-    /// project, bin/.
+    /// The folders the builder writes in without asking: rebuild/ (the app), scratch/ and bin/.
     pub fn writable_dirs(&self) -> Vec<PathBuf> {
         [Some(self.app_dir()), Some(self.scratch_dir()), self.bin_dir()].into_iter().flatten().collect()
     }
@@ -1325,9 +1427,13 @@ impl Workspace {
     /// the person's pictures…), which the builder never changes, even when the app is the
     /// project folder itself. checks/ isn't one: the builder keeps its notes there.
     pub fn is_own_record(&self, p: &Path) -> bool {
-        let own = |root: &Path, p: &Path| OWN_NAMES.iter().filter(|n| **n != "checks").any(|n| inside(&root.join(n), p));
+        let records = self.records_dir();
+        let own = |root: &Path, records: &Path, p: &Path| {
+            inside(&root.join(MANIFEST), p) || OWN_NAMES.iter().filter(|n| **n != "checks").any(|n| inside(&records.join(n), p))
+        };
         // Also where a link would really take it.
-        own(&self.root, p) || matches!((real_path(&self.root), real_path(p)), (Some(root), Some(p)) if own(&root, &p))
+        own(&self.root, &records, p)
+            || matches!((real_path(&self.root), real_path(&records), real_path(p)), (Some(root), Some(r), Some(p)) if own(&root, &r, &p))
     }
     /// The builder's own helper scripts and notes, outside the app so they never ship in it (a
     /// SCZ build kept its measuring scripts and notes in app/tools and app/notes). Writes there go
@@ -1337,7 +1443,7 @@ impl Workspace {
     }
     /// Separate from capture/, which a website study replaces.
     pub fn reference_dir(&self) -> PathBuf {
-        self.root.join("reference")
+        self.records_dir().join("reference")
     }
 
     /// The person's pictures of the original, in the order they were added.
@@ -1354,7 +1460,7 @@ impl Workspace {
 
     /// Every generated asset so far, oldest first.
     pub fn assets(&self) -> Vec<AssetRecord> {
-        std::fs::read(self.root.join(ASSETS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(self.records_dir().join(ASSETS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     /// What the builds have taken and used so far, or that it can't be known.
@@ -1373,13 +1479,13 @@ impl Workspace {
         let mut all = self.assets();
         all.push(rec);
         let json = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&self.root.join(ASSETS), &json)
+        write_atomic(&self.records_dir().join(ASSETS), &json)
     }
 
     /// Pictures attached to messages (what the person wants changed), kept apart from the
     /// pictures of the original.
     pub fn attachments_dir(&self) -> PathBuf {
-        self.root.join("attachments")
+        self.records_dir().join("attachments")
     }
 
     /// Copy a message's files into attachments/: pictures as picture-N.ext (up to 20 MB), any
@@ -1407,14 +1513,14 @@ impl Workspace {
         Ok(added)
     }
     pub fn checks_dir(&self) -> PathBuf {
-        self.root.join("checks")
+        self.records_dir().join("checks")
     }
     /// The builder's sheet of how the rebuild plays (`crate::mechanics`).
     pub fn mechanics_path(&self) -> PathBuf {
         self.app_dir().join(crate::mechanics::MECHANICS)
     }
     pub fn inbox_dir(&self) -> PathBuf {
-        self.root.join("inbox")
+        self.records_dir().join("inbox")
     }
     /// A coding agent's session saved for this project in `deep` mode. A session saved before the
     /// mode was kept counts as Deep, since it may have read inside the original.
@@ -1424,13 +1530,13 @@ impl Workspace {
 
     /// The API builder's conversation, kept so a follow-up continues it (`ai::context`).
     pub fn transcript_path(&self) -> PathBuf {
-        self.root.join("transcript.json")
+        self.records_dir().join("transcript.json")
     }
 
     /// A copy of the coding agent's own session (Claude Code's), kept after every turn so the
     /// conversation travels with the project folder to another computer.
     pub fn agent_session_path(&self) -> PathBuf {
-        self.root.join(AGENT_SESSION_FILE)
+        self.records_dir().join(AGENT_SESSION_FILE)
     }
 
     /// Every workspace under `projects_dir`, most recently updated first. Folders without a
@@ -1697,18 +1803,53 @@ impl Manifest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Layout {
-    /// The usual: the build in app/ (or the project folder itself, `app_in_root`).
+    /// Before version 9: the build in app/ (or the project folder itself, `app_in_root`) and the
+    /// records beside craft.json. Moved to [`Layout::Standard`] when opened.
     #[default]
     App,
+    /// Every project's: rebuild/, bin/, scratch/ (with Craft Anything's records in scratch/craft/),
+    /// source/, supporting/ and tools/, and craft.json, nothing else, at the top.
+    Standard,
     /// An operating system's: rebuild/, bin/, scratch/, source/, supporting/ and tools/ (see the
     /// module's notes for what each holds and what the builder may do in it).
     Os,
 }
 
 impl Layout {
+    /// Not an operating system's project.
     pub fn is_app(&self) -> bool {
+        *self != Layout::Os
+    }
+    /// Left out of craft.json when it's the old default, which a missing field reads as.
+    pub fn is_legacy(&self) -> bool {
         *self == Layout::App
     }
+    /// Laid out in rebuild/, bin/, scratch/, source/, supporting/ and tools/.
+    pub fn is_laid_out(&self) -> bool {
+        *self != Layout::App
+    }
+}
+
+/// Where Craft Anything keeps its own records in a project: scratch/craft/.
+pub const RECORDS: &str = "craft";
+
+/// The folder holding the records of the project at `root`: scratch/craft/, or, for a project not
+/// yet moved to [`Layout::Standard`] (and the bare folders tests make), `root` itself.
+/// The project whose records folder is `records` ([`records_in`]): two folders up from
+/// scratch/craft/, or `records` itself for a project not yet moved.
+pub fn project_of_records(records: &Path) -> PathBuf {
+    let up = records.parent().and_then(Path::parent);
+    match up {
+        Some(root) if records.file_name().is_some_and(|n| n == RECORDS) && records.parent().and_then(Path::file_name).is_some_and(|n| n == "scratch") => {
+            root.to_path_buf()
+        }
+        _ => records.to_path_buf(),
+    }
+}
+
+pub fn records_in(root: &Path) -> PathBuf {
+    let dir = root.join("scratch").join(RECORDS);
+    if dir.is_dir() { dir } else { root.to_path_buf() }
 }
 
 /// An OS project's folders, by name.
@@ -1719,6 +1860,93 @@ pub const OS_SUPPORTING: &str = "supporting";
 /// The name a person's folder may already use for supporting material.
 pub const OS_SUPPORT: &str = "support";
 pub const OS_TOOLS: &str = "tools";
+
+/// The largest original copied into a new project's source/ (2 GB); a bigger one is studied where
+/// it is, and the project says so ([`Workspace::layout_problems`]).
+pub const MAX_SOURCE_COPY: u64 = 2 << 30;
+
+fn made_dir(d: &Path) -> Result<(), ToolError> {
+    std::fs::create_dir_all(d).map_err(|e| ToolError::io(d.display(), e))
+}
+
+/// Make [`Layout::Standard`]'s folders in `root` (the ones it has are kept) and copy a local
+/// original into source/ when it fits ([`MAX_SOURCE_COPY`]) and isn't
+/// already inside the project. Returns the target: the copy in source/, or `target` as it was.
+fn lay_out(root: &Path, target: TargetRef) -> Result<TargetRef, ToolError> {
+    for name in [OS_REBUILD, OS_BIN, "scratch", OS_SOURCE, OS_TOOLS] {
+        made_dir(&root.join(name))?;
+    }
+    made_dir(&supporting_in(root))?;
+    made_dir(&root.join("scratch").join(RECORDS))?;
+    // rebuild/ is kept in the project's own history (snapshots before each build command, which
+    // bring back a file a command broke: `crate::history`), so it isn't a repository of its own,
+    // which that history couldn't see inside. An operating system's is ([`Workspace::create_os`]).
+    let TargetRef::Local { path: original } = &target else { return Ok(target) };
+    let source = root.join(OS_SOURCE);
+    if inside(root, original) || !original.exists() {
+        return Ok(target);
+    }
+    // A program is copied with its folder, its distribution (a game's data, an app's resources
+    // beside its .exe), unless that folder is one of the person's own (Downloads, Desktop…): then
+    // the file alone, or one that holds the project, which its copy would hold too.
+    let folder = if original.is_dir() { Some(original.as_path()) } else { original.parent().filter(|f| !personal_folder(f) && !inside(f, root)) };
+    let copied = folder.unwrap_or(original);
+    if inside(copied, root) || size_over(copied, MAX_SOURCE_COPY) {
+        return Ok(target);
+    }
+    let Some(name) = copied.file_name() else { return Ok(target) };
+    let to = source.join(name);
+    if !to.exists() {
+        if copied.is_dir() {
+            copy_tree(copied, &to, &|_| false, 0)?;
+        } else {
+            std::fs::copy(copied, &to).map_err(|e| ToolError::io(copied.display(), e))?;
+        }
+    }
+    let path = match original.strip_prefix(copied) {
+        Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+        _ => to,
+    };
+    Ok(TargetRef::Local { path })
+}
+
+/// A folder of the person's own that holds much besides a program: their home folder, a drive's
+/// top, or Downloads, Desktop or Documents in it.
+fn personal_folder(f: &Path) -> bool {
+    if f.parent().is_none() {
+        return true;
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    home.is_some_and(|h| {
+        let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+        same(f, &h) || ["Downloads", "Desktop", "Documents"].iter().any(|d| same(f, &h.join(d)))
+    })
+}
+
+/// The original's own path, when [`lay_out`] copied it into source/ (`before` was it, `after` is
+/// the copy).
+fn copied_from(before: &TargetRef, after: &TargetRef) -> Option<PathBuf> {
+    match (before, after) {
+        (TargetRef::Local { path: a }, TargetRef::Local { path: b }) if a != b => Some(a.clone()),
+        _ => None,
+    }
+}
+
+/// Whether the file or folder at `p` holds more than `cap` bytes (stops counting once it does).
+fn size_over(p: &Path, cap: u64) -> bool {
+    fn walk(p: &Path, total: &mut u64, cap: u64, depth: usize) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(p) else { return false };
+        if meta.is_file() {
+            *total += meta.len();
+            return *total > cap;
+        }
+        if !meta.is_dir() || depth > COPY_DEPTH {
+            return false;
+        }
+        std::fs::read_dir(p).into_iter().flatten().flatten().any(|e| walk(&e.path(), total, cap, depth + 1))
+    }
+    walk(p, &mut 0, cap, 0)
+}
 
 /// The supporting-material folder in `folder`: support/ when that's what it has (and no
 /// supporting/), else supporting/.
@@ -1744,8 +1972,8 @@ pub enum ExistingFiles {
 
 /// What's already in `folder` under a name Craft Anything would keep its own files in (app/ too
 /// when the app goes beside the person's files). A project can start there only when it's empty.
-pub fn clashes(folder: &Path, existing: ExistingFiles) -> Vec<&'static str> {
-    OWN_NAMES.iter().copied().chain((existing == ExistingFiles::StartFrom).then_some("app")).filter(|n| folder.join(n).exists()).collect()
+pub fn clashes(folder: &Path, _existing: ExistingFiles) -> Vec<&'static str> {
+    [MANIFEST, "scratch/craft"].into_iter().filter(|n| folder.join(n).exists()).collect()
 }
 
 /// What `folder` holds, for starting a project there.
@@ -2019,10 +2247,10 @@ mod tests {
         assert_eq!(back.manifest.layout, Layout::Os);
         assert_eq!(back.read_only_dirs().iter().map(|(_, w)| *w).collect::<Vec<_>>(), ["the original", "supporting material", "the toolchain"]);
         assert_eq!(back.writable_dirs().len(), 3);
-        // An ordinary project says nothing of a layout in its manifest.
+        // Any other project has the same folders, without being an OS.
         let app = Workspace::create(&dir.path().join("apps"), "a", "An app", TargetRef::None).unwrap();
-        assert!(!std::fs::read_to_string(app.root.join(MANIFEST)).unwrap().contains("layout"));
-        assert!(app.bin_dir().is_none() && app.read_only_dirs().is_empty());
+        assert_eq!(app.manifest.layout, Layout::Standard);
+        assert!(app.bin_dir().is_some_and(|b| b.is_dir()) && app.read_only_dirs().len() == back.read_only_dirs().len());
     }
 
     /// A folder already laid out that way keeps everything it has: its rebuild, its own
@@ -2429,7 +2657,7 @@ mod tests {
         let ws = Workspace::open(dir.path()).unwrap();
         assert_eq!(ws.manifest.version, MANIFEST_VERSION);
         assert_eq!(ws.manifest.agent_session_deep, Some(true), "a session from before the mode was kept counts as Deep");
-        assert_eq!(ws.manifest.layout, Layout::App, "a project from before layouts is laid out the usual way");
+        assert_eq!(ws.manifest.layout, Layout::Standard, "a project from before layouts is moved into the layout when opened");
         assert_eq!(ws.manifest.capture_deep, Some(true), "a capture from before the mode was kept counts as Deep");
         assert_eq!(ws.manifest.agent_session_for_mode("claude-code", false), None);
         assert_eq!(ws.manifest.status, Status::Ready);
@@ -2493,7 +2721,7 @@ mod tests {
         assert_eq!(Workspace::list(dir.path().parent().unwrap()).iter().filter(|w| w.root == dir.path()).count(), 1, "still listed");
 
         // A newer manifest whose shape this build can't read at all is refused, in plain words.
-        std::fs::write(dir.path().join(MANIFEST), r#"{"version": 9, "name": {"parts": []}}"#).unwrap();
+        std::fs::write(dir.path().join(MANIFEST), format!(r#"{{"version": {}, "name": {{"parts": []}}}}"#, MANIFEST_VERSION + 1)).unwrap();
         let err = Workspace::open(dir.path()).unwrap_err();
         assert_eq!(err.code, ErrorCode::NotSupported);
         assert!(err.message.contains("newer Craft Anything") && err.remediation.is_some());
@@ -2546,7 +2774,7 @@ mod tests {
             assert_eq!(folder_state(&folder).unwrap(), FolderState::Empty);
             let ws = Workspace::create_at(&folder, "Notes", "A notes app", TargetRef::None, None).unwrap();
             assert_eq!(ws.root, folder, "the folder itself, not a new one inside it");
-            assert_eq!(ws.app_dir(), folder.join("app"));
+            assert_eq!(ws.app_dir(), folder.join(OS_REBUILD));
             assert!(ws.manifest.start_files.is_empty() && !ws.manifest.app_in_root);
             assert_eq!(folder_state(&folder).unwrap(), FolderState::Project);
             let again = Workspace::create_at(&folder, "Notes", "x", TargetRef::None, None).unwrap_err();
@@ -2581,26 +2809,29 @@ mod tests {
         let start = mine("start");
         let ws = Workspace::create_at(&start, "Mine", "Add tabs", TargetRef::None, Some(ExistingFiles::StartFrom)).unwrap();
         assert!(!ws.manifest.app_in_root);
-        assert_eq!(ws.app_dir(), start.join("app"), "the app goes beside them");
+        assert_eq!(ws.app_dir(), start.join(OS_REBUILD), "the app goes in rebuild/, beside them");
         assert_eq!(ws.manifest.start_files, ["Cargo.toml", "src"]);
+        assert!(start.join("Cargo.toml").is_file() && start.join("src/main.rs").is_file(), "their files stay until the builder sorts them");
     }
 
     #[test]
     fn a_folder_with_names_craft_anything_uses_is_refused() {
         let d = tempfile::tempdir().unwrap();
-        let checks = d.path().join("checks-here");
-        std::fs::create_dir_all(checks.join("checks")).unwrap();
+        // Records already where Craft Anything keeps its own (scratch/craft/) are never replaced.
+        let checks = d.path().join("records-here");
+        std::fs::create_dir_all(checks.join("scratch").join(RECORDS)).unwrap();
         for how in [ExistingFiles::Edit, ExistingFiles::StartFrom] {
-            assert_eq!(clashes(&checks, how), ["checks"]);
+            assert_eq!(clashes(&checks, how), ["scratch/craft"]);
             let e = Workspace::create_at(&checks, "x", "x", TargetRef::None, Some(how)).unwrap_err();
-            assert!(e.message.contains("checks"), "{}", e.message);
+            assert!(e.message.contains("scratch/craft"), "{}", e.message);
         }
-        // Their own app/ is only in the way when the app would be built in app/.
+        // A folder of theirs named like an old record (checks/, app/) is just theirs: loose, to sort.
         let app = d.path().join("app-here");
         std::fs::create_dir_all(app.join("app")).unwrap();
-        assert_eq!(clashes(&app, ExistingFiles::StartFrom), ["app"]);
-        assert!(clashes(&app, ExistingFiles::Edit).is_empty());
-        assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::Edit)).is_ok());
+        std::fs::create_dir_all(app.join("checks")).unwrap();
+        assert!(clashes(&app, ExistingFiles::StartFrom).is_empty());
+        assert!(Workspace::create_at(&app, "x", "x", TargetRef::None, Some(ExistingFiles::StartFrom)).is_ok());
+        assert!(app.join("checks").is_dir() && app.join("app").is_dir(), "kept");
         assert!(!checks.join(MANIFEST).exists());
     }
 
@@ -2642,10 +2873,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
-            assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
+        assert!(ws.is_own_record(&ws.root.join("craft.json")));
+        for own in ["feed.json", "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+            assert!(ws.is_own_record(&ws.records_dir().join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak"] {
+        assert!(ws.records_dir().starts_with(ws.root.join("scratch")), "the records are in scratch/, out of their files' way");
+        for theirs in ["index.html", "src/main.rs", "scratch/craft/checks/round-1/notes.md", "craft.json.bak", "feed.json"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -2824,7 +3057,7 @@ mod tests {
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
         let copy = ws.duplicate("Site copy").unwrap();
-        assert!(copy.app_dir().join("index.html").is_file() && !copy.manifest.app_in_root, "the copy's app is in its app/");
+        assert!(copy.app_dir().join("index.html").is_file() && !copy.manifest.app_in_root, "the copy's app is in its rebuild/");
         assert!(!copy.app_dir().join(MANIFEST).exists(), "without the original's records");
         ws.delete().unwrap();
         assert_eq!(std::fs::read_to_string(mine.join("index.html")).unwrap(), "<p>hi</p>");

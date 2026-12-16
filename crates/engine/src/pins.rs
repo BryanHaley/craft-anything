@@ -170,12 +170,12 @@ impl Pin {
 }
 
 fn pin_dir(ws: &Workspace, id: u32) -> PathBuf {
-    ws.root.join(PINNED).join(id.to_string())
+    ws.records_dir().join(PINNED).join(id.to_string())
 }
 
 /// Where Play's output goes.
 pub fn play_log(ws: &Workspace) -> PathBuf {
-    ws.root.join(PINNED).join("play.log")
+    ws.records_dir().join(PINNED).join("play.log")
 }
 
 /// Read a `pin.json` of any version this build understands; a newer one is read as far as its
@@ -203,7 +203,7 @@ fn save(ws: &Workspace, pin: &Pin) -> Result<(), ToolError> {
 /// A project's pins, oldest first. Folders without a readable pin.json (a copy still being made,
 /// or one that stopped part-way) are skipped.
 pub fn list(ws: &Workspace) -> Vec<Pin> {
-    let mut pins: Vec<Pin> = std::fs::read_dir(ws.root.join(PINNED))
+    let mut pins: Vec<Pin> = std::fs::read_dir(ws.records_dir().join(PINNED))
         .into_iter()
         .flatten()
         .flatten()
@@ -446,7 +446,7 @@ pub fn create(ws: &Workspace, mode: PinMode, name: Option<&str>, godot: Option<&
     }
     let (program, args) = start_of(&ws.app_dir(), godot)?;
     let recorded_program = if args.is_empty() { pin_program(&ws.app_dir(), &program) } else { None };
-    let parent = ws.root.join(PINNED);
+    let parent = ws.records_dir().join(PINNED);
     std::fs::create_dir_all(&parent).map_err(|e| ToolError::io(parent.display(), e))?;
     let mut id = list(ws).iter().map(|p| p.id).max().unwrap_or(0).saturating_add(1);
     // create_dir (not _all) fails if the folder exists, so two pins never share one.
@@ -846,7 +846,7 @@ mod tests {
         let dup = ws.duplicate("Snake 2").unwrap();
         assert!(!dup.root.join(PINNED).exists() && !dup.app_dir().join(PINNED).exists());
         ws.clone().delete().unwrap();
-        assert!(!ws.root.join(PINNED).exists());
+        assert!(!ws.records_dir().join(PINNED).exists());
     }
 
     #[test]
@@ -1052,7 +1052,7 @@ mod tests {
         let e = create(&ws, PinMode::Frozen, None, None, &mut |_, _| false).unwrap_err();
         assert_eq!(e.code, ErrorCode::Cancelled);
         assert!(list(&ws).is_empty());
-        assert_eq!(std::fs::read_dir(ws.root.join(PINNED)).unwrap().count(), 0, "the half-made copy is gone");
+        assert_eq!(std::fs::read_dir(ws.records_dir().join(PINNED)).unwrap().count(), 0, "the half-made copy is gone");
 
         let empty = Workspace::create(d.path(), "Empty", "nothing yet", TargetRef::None).unwrap();
         assert_eq!(create(&empty, PinMode::Frozen, None, None, &mut |_, _| true).unwrap_err().code, ErrorCode::NotFound);
@@ -1073,8 +1073,8 @@ mod tests {
         std::fs::write(&file, &newer).unwrap();
         assert_eq!(rename(&ws, pin.id, "Other").unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(std::fs::read(&file).unwrap(), newer, "a newer pin is left as it was");
-        std::fs::create_dir_all(ws.root.join(PINNED).join("7")).unwrap();
-        std::fs::write(ws.root.join(PINNED).join("7").join(PIN_FILE), "{").unwrap();
+        std::fs::create_dir_all(ws.records_dir().join(PINNED).join("7")).unwrap();
+        std::fs::write(ws.records_dir().join(PINNED).join("7").join(PIN_FILE), "{").unwrap();
         assert_eq!(list(&ws).len(), 1);
         delete(&ws, pin.id).unwrap();
         assert!(list(&ws).is_empty() && !pin.dir(&ws).exists());

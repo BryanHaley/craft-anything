@@ -100,7 +100,7 @@ pub(crate) fn inbox(ctx: &Ctx<'_>) -> Option<Inbox> {
 }
 
 pub(crate) fn workspace_of(inbox: &Inbox) -> Option<Workspace> {
-    inbox.dir().parent().and_then(|root| Workspace::open(root).ok())
+    inbox.dir().parent().and_then(|records| Workspace::open(&crate::workspace::project_of_records(records)).ok())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,7 +491,7 @@ pub(crate) fn approve(ctx: &mut Ctx<'_>, tool: &str, input: &Value) -> Result<Re
                 return Ok(Err(why));
             }
             if let Some(w) = &ws {
-                let log = std::fs::read_to_string(w.root.join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
+                let log = std::fs::read_to_string(w.records_dir().join(crate::workspace::ACTIVITY_LOG)).unwrap_or_default();
                 let mut roots = vec![w.root.clone(), ctx.session.settings.qvm_home()];
                 roots.extend(craft_anything_engines::qvm::homes_named(command));
                 roots.extend(craft_anything_engines::qvm::homes_named(&log));
@@ -610,15 +610,32 @@ pub fn off_limits(ws: Option<&Workspace>, tool: &str, input: &Value) -> Option<S
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let refused = match &ws.manifest.target {
         crate::workspace::TargetRef::Local { path } => {
-            // The original and, when it's one file, the folder it sits in.
-            let root = if path.is_file() { path.parent().unwrap_or(path) } else { path.as_path() };
+            // The original and, when it's one file, the folder it sits in: where it is now and,
+            // when it was copied into source/, where it came from. Inside the project only
+            // source/ is off limits (the original copied there); the rest of the project is the
+            // builder's.
+            let folder_of = |p: &Path| if p.is_file() { p.parent().unwrap_or(p).to_path_buf() } else { p.to_path_buf() };
+            let source = ws.source_dir();
+            let roots: Vec<(PathBuf, bool)> = [Some(path.as_path()), ws.manifest.original_from.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(|p| match &source {
+                    Some(s) if really_inside(s, p) => (s.clone(), true),
+                    _ => (folder_of(p), false),
+                })
+                .collect();
             // Followed through links, so a link in the project to the original doesn't open it.
-            let touches = |p: &str| !p.is_empty() && resolve_as_opened(&ws.root, p).is_some_and(|p| may_reach(root, &p) && !really_inside(&ws.root, &p));
+            let touches = |p: &str| {
+                !p.is_empty()
+                    && resolve_as_opened(&ws.root, p)
+                        .is_some_and(|p| roots.iter().any(|(root, in_project)| may_reach(root, &p) && (*in_project || !really_inside(&ws.root, &p))))
+            };
+            let named = |text: &str| roots.iter().any(|(root, _)| mentions(text, root));
             match tool {
                 "Read" | "Write" | "Edit" | "MultiEdit" => touches(&s("file_path")),
                 "NotebookRead" | "NotebookEdit" => touches(&s("notebook_path")),
-                "Glob" | "Grep" | "LS" => touches(&s("path")) || mentions(&s("pattern"), root) || mentions(&s("glob"), root),
-                "Bash" | "PowerShell" => mentions(&s("command"), root),
+                "Glob" | "Grep" | "LS" => touches(&s("path")) || named(&s("pattern")) || named(&s("glob")),
+                "Bash" | "PowerShell" => named(&s("command")),
                 _ => false,
             }
         }
@@ -1776,15 +1793,16 @@ mod tests {
         let (head, tail) = (head.replace('/', "\\"), tail.replace('/', "\\"));
         let cmd = format!("Set-Content -Path {head}'{tail}'\\1.answer.json -Value yes");
         assert_eq!(kind_of(Some(&w), "PowerShell", &json!({"command": cmd})), ActionKind::System, "{cmd}");
-        // Relative, from the project folder or from app/, however it's quoted or attached.
+        // Relative, from the project folder or from rebuild/, however it's quoted or attached (the
+        // inbox is in scratch/craft/).
         for cmd in [
-            "echo yes > in'box'/1.answer.json",
-            "cd app && echo yes > ../inbox/1.answer.json",
-            "echo yes >inbox/1.answer.json",
-            "tool --out=./inbox/x",
-            "echo yes > inb\\ox/1.answer.json",
-            "Set-Content -Path:inbox/1.answer.json -Value yes",
-            "Set-Content -Path:..\\inbox\\1.answer.json -Value yes",
+            "echo yes > scratch/craft/in'box'/1.answer.json",
+            "cd rebuild && echo yes > ../scratch/craft/inbox/1.answer.json",
+            "echo yes >scratch/craft/inbox/1.answer.json",
+            "tool --out=./scratch/craft/inbox/x",
+            "echo yes > scratch/craft/inb\\ox/1.answer.json",
+            "Set-Content -Path:scratch/craft/inbox/1.answer.json -Value yes",
+            "Set-Content -Path:..\\scratch\\craft\\inbox\\1.answer.json -Value yes",
         ] {
             assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
             assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
@@ -1800,13 +1818,13 @@ mod tests {
         // Agents start in the project folder: `craft.json` there is the manifest, not app/craft.json.
         let (_d, w) = ws();
         let write = |p: &str| json!({"file_path": p});
-        for record in ["craft.json", "inbox/1.answer.json", "./craft.json"] {
+        for record in ["craft.json", "scratch/craft/inbox/1.answer.json", "./craft.json"] {
             assert!(matches!(decide(Some(&w), "Write", &write(record)), Decision::Ask { .. }), "{record}");
             assert_eq!(kind_of(Some(&w), "Write", &write(record)), ActionKind::System, "{record}");
             assert!(matches!(outcome(Some(&w), true, "Write", &write(record)), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{record}");
         }
         // Inside app/ from either folder, or written in full, it's the builder's own work.
-        assert_eq!(decide(Some(&w), "Write", &write("app/src/main.rs")), Decision::Allow);
+        assert_eq!(decide(Some(&w), "Write", &write("rebuild/src/main.rs")), Decision::Allow);
         let full = w.app_dir().join("src/main.rs");
         assert_eq!(decide(Some(&w), "Write", &write(&full.display().to_string())), Decision::Allow);
         // A bare name could be the project folder's or app/'s: asked about, not refused.
@@ -2438,8 +2456,8 @@ mod tests {
         let file = |rel: &str| json!({"file_path": w.root.join(rel).display().to_string()});
         assert_eq!(decide(Some(&w), "Edit", &file("index.html")), Decision::Allow);
         assert_eq!(decide(Some(&w), "Write", &file("src/app.js")), Decision::Allow);
-        assert_eq!(decide(Some(&w), "Write", &file("checks/round-1/notes.md")), Decision::Allow);
-        for own in ["craft.json", "inbox/a.json", "feed.json"] {
+        assert_eq!(decide(Some(&w), "Write", &file("scratch/craft/checks/round-1/notes.md")), Decision::Allow);
+        for own in ["craft.json", "scratch/craft/inbox/a.json", "scratch/craft/feed.json"] {
             assert!(matches!(decide(Some(&w), "Write", &file(own)), Decision::Ask { .. }), "{own}");
         }
     }

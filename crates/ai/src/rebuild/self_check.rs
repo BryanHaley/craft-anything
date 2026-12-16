@@ -15,7 +15,7 @@ pub const SELF_CHECK_LIMIT: Duration = Duration::from_secs(90 * 60);
 
 /// Where `rebuild_check` asks a project's run for a check.
 pub fn asks_dir(project: &Path) -> PathBuf {
-    project.join("checks").join("asks")
+    craft_anything_engine::workspace::records_in(project).join("checks").join("asks")
 }
 
 /// What a builder's check gets when the build is stopped while it runs.

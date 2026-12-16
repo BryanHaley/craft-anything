@@ -252,7 +252,7 @@ mod tests {
         let options = BackendOptions { command: Some(program.display().to_string()), cli_model: cli_model.map(str::to_string), ..Default::default() };
         let mut spec = CliSpec::new(kimi_config(), options, false, None);
         spec.deep = true;
-        spec.project = inbox.parent().map(Path::to_path_buf);
+        spec.project = inbox.parent().map(craft_anything_engine::workspace::project_of_records);
         spec.builder = Some(super::super::super::Builder { investigation: None, inbox: inbox.to_path_buf() });
         spec
     }

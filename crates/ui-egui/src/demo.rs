@@ -264,6 +264,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             check: None,
             matching: None,
             match_exclude: Vec::new(),
+            original_from: None,
         },
     }
 }

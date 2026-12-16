@@ -139,6 +139,8 @@ fn write_excludes(ws: &Workspace, root: &Path) {
     // The app's folder as the repository names it (app/, or an OS project's rebuild/).
     let app = ws.app_dir().strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| "app".into());
     let mut lines = vec![format!("# Written by Craft Anything: the history keeps {app}/ and scratch/."), "/*".into(), format!("!/{app}/"), "!/scratch/".into()];
+    // Craft Anything's own records in scratch/craft/ are not the builder's to bring back.
+    lines.push(format!("/scratch/{}/", crate::workspace::RECORDS));
     lines.extend(BUILD_DIRS.iter().map(|d| (*d).to_string()));
     // An app with its own repository (started from the person's, or an OS project's rebuild/) is
     // theirs: keep only scratch/.
@@ -260,14 +262,15 @@ mod tests {
         assert_eq!(first.why, "Before running: cargo build");
         assert_eq!(snapshot(&ws, true, "again").unwrap(), None, "nothing changed");
         let files = run(&ws.root, &["ls-files"]).unwrap();
-        assert!(files.contains("app/src/main.rs") && files.contains("scratch/FACTS.md"), "{files}");
+        assert!(files.contains("rebuild/src/main.rs") && files.contains("scratch/FACTS.md"), "{files}");
+        assert!(!files.contains("scratch/craft"), "the records stay out: {files}");
         assert!(!files.contains("target") && !files.contains("craft.json"), "build output and the project's records stay out: {files}");
         // A script breaks the file; the snapshot brings it back.
         let main = ws.app_dir().join("src").join("main.rs");
         std::fs::write(&main, "fn main*) {}\n").unwrap();
-        let (snap, bytes) = contents(&ws, true, "app/src/main.rs", None, Some(b"fn main*) {}\n")).unwrap().unwrap();
+        let (snap, bytes) = contents(&ws, true, "rebuild/src/main.rs", None, Some(b"fn main*) {}\n")).unwrap().unwrap();
         assert_eq!((snap.id, bytes.as_slice()), (first.id.clone(), b"fn main() {}\n".as_slice()));
-        assert_eq!(snapshots_of(&ws, true, "app/src/main.rs").unwrap().len(), 1);
+        assert_eq!(snapshots_of(&ws, true, "rebuild/src/main.rs").unwrap().len(), 1);
         // The same contents as now: nothing older to bring back.
         assert!(contents(&ws, true, "scratch/FACTS.md", None, Some(b"- magic 0x10203040\n")).unwrap().is_none());
     }

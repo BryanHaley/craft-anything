@@ -74,7 +74,7 @@ fn unreadable(reason: impl std::fmt::Display) -> ToolError {
 }
 
 fn load(ws: &Workspace) -> Result<Option<QueuedRequest>, ToolError> {
-    let path = ws.root.join(FILE);
+    let path = ws.records_dir().join(FILE);
     let bytes = match read_file_capped(&path, MAX_BYTES) {
         Ok(bytes) => bytes,
         // A dangling link also reads as not found. Only an absent path can be replaced without
@@ -129,7 +129,7 @@ pub(super) fn save(ws: &Workspace, opts: &RunOptions) -> Result<(), ToolError> {
         return Err(ToolError::new(ErrorCode::OverLimit, "The queued request is too large to keep.")
             .with_remediation("Shorten the request or attach its material as files."));
     }
-    let path = ws.root.join(FILE);
+    let path = ws.records_dir().join(FILE);
     std::fs::create_dir_all(ws.inbox_dir()).map_err(|e| ToolError::io(ws.inbox_dir().display(), e))?;
     write_atomic(&path, &bytes)
 }
@@ -140,7 +140,7 @@ pub(super) fn finished(ws: &Workspace, saved: Option<&QueuedRequest>) {
     let Some(saved) = saved else { return };
     let remove = || -> Result<(), ToolError> {
         if load(ws)?.as_ref() == Some(saved) {
-            let path = ws.root.join(FILE);
+            let path = ws.records_dir().join(FILE);
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -173,8 +173,11 @@ mod tests {
     fn a_literal_v1_record_restores_words_and_pictures_without_old_run_settings() {
         let (_dir, ws) = project();
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
-        std::fs::write(ws.root.join(FILE), br#"{"version":1,"message":"Add a search box","shown":"Add search","shown_pictures":["attachments/search.png"]}"#)
-            .unwrap();
+        std::fs::write(
+            ws.records_dir().join(FILE),
+            br#"{"version":1,"message":"Add a search box","shown":"Add search","shown_pictures":["attachments/search.png"]}"#,
+        )
+        .unwrap();
         let mut opts = RunOptions { backend: Some("Current builder".into()), max_rounds: 2, clean_room: Some(true), ..Default::default() };
         restore(&ws, &mut opts).unwrap();
         assert_eq!(opts.message.as_deref(), Some("Add a search box"));
@@ -218,12 +221,12 @@ mod tests {
         ] {
             let (_dir, ws) = project();
             std::fs::create_dir_all(ws.inbox_dir()).unwrap();
-            let path = ws.root.join(FILE);
+            let path = ws.records_dir().join(FILE);
             std::fs::write(&path, bytes).unwrap();
             let root = ws.root.clone();
             drop(ws);
             deep::stop_for(&root).unwrap();
-            let marker = std::fs::read(root.join(deep::STOPPED)).unwrap();
+            let marker = std::fs::read(craft_anything_engine::workspace::records_in(&root).join(deep::STOPPED)).unwrap();
             let ws = Workspace::open(&root).unwrap();
             let after_stop = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
             let mut restored = RunOptions { asked: after_stop, ..Default::default() };
@@ -232,7 +235,7 @@ mod tests {
             deep::resume_for(&root, restored.asked).unwrap();
 
             assert!(deep::stopped(&root), "an unknown original time must not become a new request after restart");
-            assert_eq!(std::fs::read(root.join(deep::STOPPED)).unwrap(), marker);
+            assert_eq!(std::fs::read(craft_anything_engine::workspace::records_in(&root).join(deep::STOPPED)).unwrap(), marker);
             assert_eq!(restored.message.as_deref(), Some("Old request"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes, "migration on read does not consume or rewrite the backup");
 
@@ -249,13 +252,13 @@ mod tests {
     fn an_explicit_new_request_wins_but_failed_starts_leave_the_backup() {
         let (_dir, ws) = project();
         save(&ws, &request("Earlier request")).unwrap();
-        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let before = std::fs::read(ws.records_dir().join(FILE)).unwrap();
         let mut opts = request("New request");
         let saved = restore(&ws, &mut opts).unwrap();
         assert_eq!(opts.message.as_deref(), Some("New request"));
-        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before, "reading is not consumption");
+        assert_eq!(std::fs::read(ws.records_dir().join(FILE)).unwrap(), before, "reading is not consumption");
         finished(&ws, saved.as_ref());
-        assert!(!ws.root.join(FILE).exists(), "a successful explicit replacement retires the old request");
+        assert!(!ws.records_dir().join(FILE).exists(), "a successful explicit replacement retires the old request");
     }
 
     #[test]
@@ -287,11 +290,11 @@ mod tests {
             r#"{"version":3,"message":"Invalid request time","asked":null}"#,
             r#"{"version":3,"message":"Invalid request time","asked":{"secs_since_epoch":-1,"nanos_since_epoch":0}}"#,
         ] {
-            std::fs::write(ws.root.join(FILE), bytes).unwrap();
+            std::fs::write(ws.records_dir().join(FILE), bytes).unwrap();
             let mut opts = request("Do not replace unreadable words");
             assert!(restore(&ws, &mut opts).is_err(), "{bytes}");
             assert!(save(&ws, &opts).is_err(), "{bytes}");
-            assert_eq!(std::fs::read_to_string(ws.root.join(FILE)).unwrap(), bytes);
+            assert_eq!(std::fs::read_to_string(ws.records_dir().join(FILE)).unwrap(), bytes);
         }
     }
 
@@ -299,19 +302,19 @@ mod tests {
     fn oversized_and_non_file_records_are_not_replaced() {
         let (_dir, ws) = project();
         save(&ws, &request("Keep me")).unwrap();
-        let before = std::fs::read(ws.root.join(FILE)).unwrap();
+        let before = std::fs::read(ws.records_dir().join(FILE)).unwrap();
         let oversized = request(&"x".repeat(MAX_BYTES as usize));
         assert_eq!(save(&ws, &oversized).unwrap_err().code, ErrorCode::OverLimit);
-        assert_eq!(std::fs::read(ws.root.join(FILE)).unwrap(), before);
-        std::fs::write(ws.root.join(FILE), vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(std::fs::read(ws.records_dir().join(FILE)).unwrap(), before);
+        std::fs::write(ws.records_dir().join(FILE), vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
         assert!(restore(&ws, &mut RunOptions::default()).is_err());
         assert!(save(&ws, &request("Replacement")).is_err());
-        assert_eq!(std::fs::metadata(ws.root.join(FILE)).unwrap().len(), MAX_BYTES + 1);
-        std::fs::remove_file(ws.root.join(FILE)).unwrap();
-        std::fs::create_dir(ws.root.join(FILE)).unwrap();
+        assert_eq!(std::fs::metadata(ws.records_dir().join(FILE)).unwrap().len(), MAX_BYTES + 1);
+        std::fs::remove_file(ws.records_dir().join(FILE)).unwrap();
+        std::fs::create_dir(ws.records_dir().join(FILE)).unwrap();
         assert!(restore(&ws, &mut RunOptions::default()).is_err());
         assert!(save(&ws, &request("Replacement")).is_err());
-        assert!(ws.root.join(FILE).is_dir());
+        assert!(ws.records_dir().join(FILE).is_dir());
     }
 
     #[cfg(unix)]
@@ -319,7 +322,7 @@ mod tests {
     fn a_dangling_request_link_is_not_treated_as_an_absent_request() {
         let (_dir, ws) = project();
         std::fs::create_dir_all(ws.inbox_dir()).unwrap();
-        let path = ws.root.join(FILE);
+        let path = ws.records_dir().join(FILE);
         std::os::unix::fs::symlink("missing-request.json", &path).unwrap();
         assert!(restore(&ws, &mut RunOptions::default()).is_err());
         assert!(save(&ws, &request("Replacement")).is_err());

@@ -71,7 +71,7 @@ impl BuildProgress {
     /// Read a project's progress. Broken or newer records stop the run rather than quietly
     /// giving it another budget. Version 0 has the same shape; version 1 adds the version number.
     pub fn load(root: &Path) -> Result<Self, ToolError> {
-        let path = root.join(BUILD_PROGRESS_FILE);
+        let path = crate::workspace::records_in(root).join(BUILD_PROGRESS_FILE);
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -107,7 +107,7 @@ impl BuildProgress {
         let mut current = self.clone();
         current.version = BUILD_PROGRESS_VERSION;
         let bytes = serde_json::to_vec_pretty(&current).map_err(|e| ToolError::internal(e.to_string()))?;
-        crate::project::write_atomic(&root.join(BUILD_PROGRESS_FILE), &bytes)
+        crate::project::write_atomic(&crate::workspace::records_in(root).join(BUILD_PROGRESS_FILE), &bytes)
     }
 
     /// A fresh request starts a new attempt; a plain retry keeps the existing count.
@@ -348,7 +348,10 @@ fn fingerprint_tree(
         let entry = entry.map_err(|e| ToolError::io(dir.display(), e))?;
         let path = entry.path();
         let name = entry.file_name();
-        if name == ".git" || (ws.manifest.app_in_root && dir == root && OWN_NAMES.iter().any(|n| name == *n)) {
+        // Craft Anything's records (scratch/craft/, or beside the app in an older project) aren't the app.
+        let records = ws.manifest.app_in_root
+            && ((dir == root && OWN_NAMES.iter().any(|n| name == *n)) || (dir == root.join("scratch") && name == crate::workspace::RECORDS));
+        if name == ".git" || records {
             continue;
         }
         let kind = entry.file_type().map_err(|e| ToolError::io(path.display(), e))?;
@@ -731,7 +734,7 @@ mod tests {
             assert!(!copy.app_dir().join(BUILD_PROGRESS_FILE).exists());
             ws.delete().unwrap();
             assert_eq!(std::fs::read_to_string(&app_file).unwrap(), data, "removing Craft's records must keep the app's data");
-            assert!(!root.join(BUILD_PROGRESS_FILE).exists());
+            assert!(!crate::workspace::records_in(&root).join(BUILD_PROGRESS_FILE).exists());
         }
     }
 

@@ -134,6 +134,8 @@ pub mod gdb_tools;
 pub mod java_decompile_tools;
 pub mod radio_tools;
 pub mod rizin_session_tools;
+// Every project's folder layout: what's out of place, and the builder's sorting of it.
+pub mod project_layout;
 
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
@@ -148,6 +150,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(standin_tools::specs());
     v.extend(interaction_tools::specs());
     v.extend(project_tools::specs());
+    v.extend(project_layout::specs());
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
     v.extend(compiler_tools::specs());

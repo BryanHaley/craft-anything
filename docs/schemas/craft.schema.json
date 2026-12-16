@@ -178,6 +178,13 @@
       "type": "string",
       "default": ""
     },
+    "original_from": {
+      "description": "Where the original was when it was copied into source/: Clean room keeps the builder away\nfrom it there too.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "questions": {
       "description": "What the builder's questions get in this project; none: the app's default\n(`Settings::questions`). The person's, like the budget.",
       "anyOf": [
@@ -410,9 +417,14 @@
       "description": "How a project's folders are laid out.",
       "oneOf": [
         {
-          "description": "The usual: the build in app/ (or the project folder itself, `app_in_root`).",
+          "description": "Before version 9: the build in app/ (or the project folder itself, `app_in_root`) and the\nrecords beside craft.json. Moved to [`Layout::Standard`] when opened.",
           "type": "string",
           "const": "app"
+        },
+        {
+          "description": "Every project's: rebuild/, bin/, scratch/ (with Craft Anything's records in scratch/craft/),\nsource/, supporting/ and tools/, and craft.json, nothing else, at the top.",
+          "type": "string",
+          "const": "standard"
         },
         {
           "description": "An operating system's: rebuild/, bin/, scratch/, source/, supporting/ and tools/ (see the\nmodule's notes for what each holds and what the builder may do in it).",

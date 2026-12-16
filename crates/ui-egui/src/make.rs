@@ -384,9 +384,10 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
     let matching = local.is_some() && d.matching;
     let website = local.is_none() && (d.editing_url || !d.url.is_empty());
     let scratch = local.is_none() && !website;
-    let gap = theme::space::MD;
-    // One row of six wherever there's room, so Start stays in view.
-    let cols = if ui.available_width() > 840.0 {
+    // One row of six wherever there's room, so Start stays in view, close together to keep room
+    // for their words.
+    let gap = theme::space::SM;
+    let cols = if ui.available_width() > 700.0 {
         6
     } else if ui.available_width() > 480.0 {
         3
@@ -403,7 +404,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             ("app-window", "An app", local == Some(false) && !os && !matching),
             ("puzzle", "A game", local == Some(true)),
             ("hard-drive", "An OS", os),
-            ("binary", "Instruction-matching rebuild", matching),
+            ("binary", "Matching rebuild", matching),
             ("sparkles", "Nothing — start fresh", scratch),
         ]
         .into_iter()

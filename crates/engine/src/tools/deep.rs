@@ -306,7 +306,7 @@ fn stopped_at(text: &str) -> Option<u128> {
 
 /// Whether Ghidra was stopped for `project`'s builds.
 pub fn stopped(project: &Path) -> bool {
-    project.join(STOPPED).is_file()
+    crate::workspace::records_in(project).join(STOPPED).is_file()
 }
 
 /// Stop Ghidra for `project`'s builds: the analyses its builds asked [`prepare`] for end at their
@@ -321,7 +321,7 @@ pub fn stop_for(project: &Path) -> Result<bool, ToolError> {
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let record = StopRecord { version: STOP_VERSION, stopped_at_ns: u64::try_from(at).unwrap_or(u64::MAX) };
     let bytes = serde_json::to_vec(&record).map_err(|e| ToolError::internal(e.to_string()))?;
-    craft_anything_platform::fs::write_atomic(&project.join(STOPPED), &bytes)?;
+    craft_anything_platform::fs::write_atomic(&crate::workspace::records_in(project).join(STOPPED), &bytes)?;
     let mut asked = PREPARING.lock().unwrap_or_else(PoisonError::into_inner);
     let before = asked.len();
     asked.retain(|(_, p)| p != project);
@@ -338,7 +338,7 @@ pub fn resume(project: &Path) -> std::io::Result<()> {
 /// (an older version's) is cleared.
 pub fn resume_for(project: &Path, asked: std::time::SystemTime) -> std::io::Result<()> {
     let at = asked.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let marker = project.join(STOPPED);
+    let marker = crate::workspace::records_in(project).join(STOPPED);
     // Judged in place under the lock: the stop stays visible to `stopped` the whole time, and a stop
     // or another resume (from any process) waits for this one instead of interleaving with it. No
     // lock file: never stopped, and a stop creates it before taking its time, so any stop to come
@@ -384,7 +384,7 @@ impl Drop for StopLock {
 /// one small file, and the system frees a lock whose process ended, so a short wait is enough.
 /// `create` false: no lock file means no stop (NotFound).
 fn marker_lock(project: &Path, create: bool) -> std::io::Result<StopLock> {
-    let path = project.join(STOP_LOCK);
+    let path = crate::workspace::records_in(project).join(STOP_LOCK);
     let started = std::time::Instant::now();
     let busy = || std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} is held by another program", path.display()));
     loop {

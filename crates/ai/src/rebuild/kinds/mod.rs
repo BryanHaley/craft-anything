@@ -504,7 +504,7 @@ impl Gates {
                 text: format!("High accuracy checks on a quiet machine: stopped the build's emulated machines still running ({}).", stopped.join(", ")),
             }));
         }
-        let record_path = ws.root.join(gates::GATES_FILE);
+        let record_path = ws.records_dir().join(gates::GATES_FILE);
         let held_path = gates::holdout_file(&store, &ws.root);
         Gates {
             record: gates::GateRecord::load(&record_path),
@@ -612,7 +612,7 @@ impl Worker {
             (s.settings.engine_path(craft_anything_engines::qvm::ID), s.settings.qvm_home(), s.settings.engines.mame_roms.clone())
         };
         let Some(program) = program else { return Vec::new() };
-        let Ok(log) = std::fs::read_to_string(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return Vec::new() };
+        let Ok(log) = std::fs::read_to_string(ws.records_dir().join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return Vec::new() };
         let mut homes = craft_anything_engines::qvm::homes_named(&log);
         if !homes.contains(&own_home) {
             homes.push(own_home);

@@ -358,8 +358,8 @@ impl RebuildRun {
         let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
         let extractor = match extractor_entry {
             Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
-                crate::context::forget(&ws.root.join(EXTRACT_TRANSCRIPT));
-                Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)))?))
+                crate::context::forget(&ws.records_dir().join(EXTRACT_TRANSCRIPT));
+                Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.records_dir().join(EXTRACT_TRANSCRIPT)))?))
             }
             _ => None,
         };
@@ -591,7 +591,7 @@ impl RebuildRun {
 
     /// The file with all of it.
     pub fn activity_log(&self) -> PathBuf {
-        self.root.join(craft_anything_engine::workspace::ACTIVITY_LOG)
+        craft_anything_engine::workspace::records_in(&self.root).join(craft_anything_engine::workspace::ACTIVITY_LOG)
     }
 
     pub fn preview_url(&self) -> Option<String> {
@@ -1080,7 +1080,7 @@ impl Worker {
                     crate::cli_agents::builder_conversation(spec, self.approver(ws))
                 }
                 Some(limit) => {
-                    let path = ws.root.join(TOOL_SELECTION_FILE);
+                    let path = ws.records_dir().join(TOOL_SELECTION_FILE);
                     // A pick left by an earlier run is replaced before the first message.
                     let _ = std::fs::remove_file(&path);
                     spec.tool_selection = Some(path.clone());
@@ -1165,6 +1165,12 @@ impl Worker {
         // SSH builds here, so only a coding agent on the other computer skips it.
         if !study::tools_run_remotely(remote, api.is_some()) && stacks::toolchain_in(&ws.app_dir()).is_none() {
             missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some())?;
+        }
+        // Every project is laid out the same way: what's out of place is said where the person sees
+        // it, and the builder's brief has it sort the loose files first.
+        let layout = craft_anything_engine::tools::project_layout::problems(ws);
+        if !layout.is_empty() {
+            self.emit(RunEvent::Step { step: Step::Build, text: format!("Project layout: {}", layout.join(" ")) });
         }
         let api_resumed = api.as_ref().is_some_and(crate::agent::ApiConversation::resumed);
         let kept = KeptHistory { in_mode: kept_without_api.in_mode || api_resumed, elsewhere: kept_without_api.elsewhere };
@@ -1937,7 +1943,7 @@ impl Worker {
             (s.settings.engine_path(craft_anything_engines::qvm::ID), s.settings.qvm_home(), s.settings.engines.mame_roms.clone())
         };
         let Some(program) = program else { return };
-        let Ok(log) = std::fs::read_to_string(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return };
+        let Ok(log) = std::fs::read_to_string(ws.records_dir().join(craft_anything_engine::workspace::ACTIVITY_LOG)) else { return };
         let mut homes = craft_anything_engines::qvm::homes_named(&log);
         if !homes.contains(&own_home) {
             homes.push(own_home);
@@ -2214,9 +2220,10 @@ fn app_is_empty(ws: &Workspace) -> bool {
     !ws.manifest.app_in_root && folder_is_empty(&ws.app_dir())
 }
 
-/// Whether a folder holds nothing: no files or folders, or no folder at all.
+/// Whether a folder holds nothing: no files or folders, or no folder at all. Its git repository
+/// (.git, which every new rebuild/ starts with) isn't something the builder wrote.
 fn folder_is_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(true)
+    std::fs::read_dir(dir).map(|entries| entries.flatten().all(|e| e.file_name() == ".git")).unwrap_or(true)
 }
 
 /// Said when app/ is empty, so a builder that claims it built the project can't hide that nothing

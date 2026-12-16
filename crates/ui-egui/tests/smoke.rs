@@ -540,8 +540,8 @@ fn the_prompt_box_sends_on_enter_with_its_pictures() {
     h.run_steps(1);
     // The pictures are copied on a worker; the message goes once they're in.
     assert!(wait(&mut h, |a| a.state.feed.len() > 1));
-    assert!(root.join("attachments/picture-1.png").is_file(), "the picture is copied into the project");
-    assert!(root.join("attachments/notes.txt").is_file(), "and the file, under its own name");
+    assert!(craft_anything_engine::workspace::records_in(&root).join("attachments/picture-1.png").is_file(), "the picture is copied into the project");
+    assert!(craft_anything_engine::workspace::records_in(&root).join("attachments/notes.txt").is_file(), "and the file, under its own name");
     assert!(h.state().state.project_input.is_empty() && h.state().state.project_attachments.is_empty());
     assert!(
         h.state()
@@ -695,7 +695,7 @@ fn pictures_of_the_original_go_with_the_draft_then_into_the_project() {
     h.get_by_label("Add pictures of the original");
     h.state_mut().add_pictures(vec![pic]);
     assert!(wait(&mut h, |a| a.facts.references == 1), "copied on a worker, then counted again");
-    assert!(root.join("reference/picture-1.webp").is_file());
+    assert!(craft_anything_engine::workspace::records_in(&root).join("reference/picture-1.webp").is_file());
     h.run_steps(2);
     h.get_by_label("1 picture(s) to match.");
 }
@@ -770,7 +770,7 @@ fn a_finished_build_can_be_pinned_and_opened_from_the_sidebar() {
     h.get_by_label("Pin it").click();
     assert!(wait(&mut h, |a| !a.pins.is_empty()), "the pin shows up in the sidebar");
     h.run_steps(2);
-    assert!(root.join("pinned/1/app").is_dir(), "a frozen copy was made");
+    assert!(craft_anything_engine::workspace::records_in(&root).join("pinned/1/app").is_dir(), "a frozen copy was made");
     h.get_by_label("Snake · pin 1");
     // The section folds away and opens again.
     h.get_by_label("Pinned builds").click();
@@ -3175,7 +3175,7 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     h.get_by_label("Open log");
     h.get_by_label("Reading src/main.rs: fn main");
     h.get_by_label("Running cargo test --quiet");
-    assert!(ws.root.join(craft_anything_engine::workspace::ACTIVITY_LOG).is_file());
+    assert!(ws.records_dir().join(craft_anything_engine::workspace::ACTIVITY_LOG).is_file());
     // Finished: the record stays, named for what it is now.
     assert!(runs.finish(&ws.root));
     h.run_steps(3);

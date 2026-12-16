@@ -1170,7 +1170,7 @@ mod tests {
         assert_eq!((none["usage_unreadable"].clone(), none["usage"]["cost_usd"].clone()), (json!(false), json!(0.0)), "{none}");
         assert!(none.get("usage_note").is_none());
 
-        std::fs::write(ws.root.join(USAGE_FILE), b"{ not json").unwrap();
+        std::fs::write(ws.records_dir().join(USAGE_FILE), b"{ not json").unwrap();
         let bad = show();
         assert_eq!(bad["usage_unreadable"], true, "{bad}");
         assert!(bad["usage"].is_null(), "no zeros stand in for it: {bad}");
@@ -1178,7 +1178,7 @@ mod tests {
         let list = e.call("project_list", json!({"projects_dir": d.path()}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(list["result"]["projects"][0]["usage_unreadable"], true);
 
-        std::fs::write(ws.root.join(USAGE_FILE), br#"{"version":1,"cost_usd":2.5,"priced":true}"#).unwrap();
+        std::fs::write(ws.records_dir().join(USAGE_FILE), br#"{"version":1,"cost_usd":2.5,"priced":true}"#).unwrap();
         let known = show();
         assert_eq!((known["usage_unreadable"].clone(), known["usage"]["cost_usd"].clone()), (json!(false), json!(2.5)), "{known}");
     }
@@ -1251,7 +1251,7 @@ mod tests {
     fn a_pinned_builds_folder_is_opened_from_its_project() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
-        let pin = ws.root.join(crate::pins::PINNED).join("7");
+        let pin = ws.records_dir().join(crate::pins::PINNED).join("7");
         std::fs::create_dir_all(pin.join("app")).unwrap();
         std::fs::write(pin.join(crate::pins::PIN_FILE), r#"{"version":1,"id":7,"name":"Pinned","mode":"frozen","created_ms":0}"#).unwrap();
         assert_eq!(folder_to_open(&ws, false, Some(7)).unwrap(), pin);

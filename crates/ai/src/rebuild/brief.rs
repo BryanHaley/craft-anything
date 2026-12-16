@@ -20,10 +20,10 @@ Rules:
 - Finish with 3-5 plain sentences for the person: what you built, what differs from the original or is still unknown, and one idea for what to ask next. No code and no file paths in that summary.";
 
 /// Where the code standards are and what holds the build to them, in the first brief.
-pub(super) const STANDARDS_RULE: &str = "Code standards: CODE-STANDARDS.md in the project folder says how every line in app/ is written (it comes from reviews of earlier rebuilds; Craft Anything keeps it current, and it's read-only) and lists the lint rulesets. Read it before your first code. Before you call any step done, go through its checklist and run build_lint_run: the lint check after each build requires it to pass, so fix findings as you go rather than at the end.";
+pub(super) const STANDARDS_RULE: &str = "Code standards: scratch/craft/CODE-STANDARDS.md says how every line in app/ is written (it comes from reviews of earlier rebuilds; Craft Anything keeps it current, and it's read-only) and lists the lint rulesets. Read it before your first code. Before you call any step done, go through its checklist and run build_lint_run: the lint check after each build requires it to pass, so fix findings as you go rather than at the end.";
 
 /// The same, for a follow-up or a run carrying on: the file may be newer than the conversation.
-pub(super) const STANDARDS_REMINDER: &str = "Code standards: hold every change to CODE-STANDARDS.md in the project folder (read it again: Craft Anything keeps it current, and it may have changed since you last read it), and run build_lint_run before you finish: the lint check after the build requires it to pass.";
+pub(super) const STANDARDS_REMINDER: &str = "Code standards: hold every change to scratch/craft/CODE-STANDARDS.md (read it again: Craft Anything keeps it current, and it may have changed since you last read it), and run build_lint_run before you finish: the lint check after the build requires it to pass.";
 
 /// How the builder works, for every kind: it leads, the tools answer with evidence, it tests its
 /// build against the original itself, and nothing unknown is passed off as known.
@@ -102,7 +102,7 @@ fn website_from_outside(sees: bool) -> String {
 /// stand-in backend its own front end talks to, rather than calling an API that isn't there.
 fn standin_words(ws: &Workspace) -> String {
     let has_recording =
-        std::fs::read_dir(ws.root.join("capture")).is_ok_and(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("har"))));
+        std::fs::read_dir(ws.capture_dir()).is_ok_and(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("har"))));
     if !has_recording {
         return String::new();
     }
@@ -206,25 +206,45 @@ pub(super) fn check_note(m: &craft_anything_engine::workspace::Manifest) -> Opti
     ))
 }
 
-/// An operating system's folders ([`Layout::Os`](craft_anything_engine::workspace::Layout)): what
-/// each holds and what the builder may do with it.
+/// The project's folders ([`Layout::Standard`](craft_anything_engine::workspace::Layout), or an
+/// operating system's): what each holds, what the builder may do with it, and what's loose at the
+/// top for it to sort first.
 pub(super) fn layout_note(ws: &Workspace, deep: bool) -> Option<String> {
-    let supporting = ws.supporting_dir()?;
-    let supporting = supporting.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !ws.manifest.layout.is_laid_out() {
+        return None;
+    }
+    let os = ws.manifest.layout == craft_anything_engine::workspace::Layout::Os;
+    let supporting = ws.supporting_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "supporting".into());
     let source = if deep {
-        "source/ holds the original (its binaries, debug symbols and anything else that came with it): read and study it, never change it"
+        "source/ holds the original (its binaries, debug symbols, installer or distribution): read and study it, never change it"
     } else {
         "source/ holds the original: Clean room never opens, lists or reads it"
     };
-    Some(format!(
-        "This project is laid out for an operating system, in six folders beside Craft Anything's own records. Wherever these instructions say app/, use rebuild/.\n\
-         - rebuild/ is the rebuilt OS's own git repository: its source and build files. Read, write and run there, and commit your work to it as you go.\n\
-         - bin/ is for what the rebuild builds (kernels, disk and ROM images): read, write and run.\n\
-         - scratch/ is for what the build needs but isn't part of the rebuild (scripts, notes, FACTS.md): read, write and run.\n\
-         - {source}.\n\
-         - {supporting}/ holds supporting material (related projects, documentation, debug symbols for similar systems): read it, never change it.\n\
-         - tools/ holds the toolchain for building the rebuild: read and run it (build_program_run with tools/<path>), never change it; when a tool you need is missing, ask the person with core_person_ask rather than installing one into tools/."
-    ))
+    let what = if os { "an operating system" } else { "this rebuild" };
+    let repo = if os {
+        "rebuild/ is the rebuilt OS's own git repository: its source and build files only. Read, write and run there, and commit your work to it as you go."
+    } else {
+        "rebuild/ is the rebuild itself: its source and build files only. Read, write and run there; Craft Anything keeps it in the project's history (a snapshot before each build command, which build_file_restore brings files back from)."
+    };
+    let mut note = format!(
+        "This project is laid out for {what}: craft.json and these folders at the top, nothing else. Wherever these instructions say app/, use rebuild/.\n\
+         - {repo}\n\
+         - bin/ is for what the rebuild builds (programs, libraries, kernels, disk images): set the build to put its output there, and run it from there. Read, write and run.\n\
+         - scratch/ is for everything else you make that isn't part of the rebuild (scripts, notes, logs, experiments, FACTS.md): read, write and run. scratch/craft/ is Craft Anything's own records (its log, conversation, checks and inbox): read them, never change them.\n\
+         - {source}.\n"
+    );
+    note.push_str(&format!(
+        "- {supporting}/ holds supporting material that's neither the original nor the rebuild (documentation, related code and projects, debug symbols for similar programs): read it, never change it.\n"
+    ));
+    note.push_str("- tools/ holds a toolchain the rebuild needs that isn't on the PATH (a specific compiler or SDK): read and run it (build_program_run with tools/<path>), never change it; when a tool you need is missing, ask the person with core_person_ask rather than installing one into tools/.");
+    let loose = craft_anything_engine::tools::project_layout::loose(ws);
+    if !loose.is_empty() {
+        note.push_str(&format!(
+            "\nLoose at the top of the project now, outside these folders: {}. Before anything else, sort every one of them into the layout with build_project_sort (the original and its distribution into source/, documentation and related code into supporting/, a toolchain into tools/, the rebuild's own source into rebuild/, everything else into scratch/), so nothing but craft.json and the folders is left at the top.",
+            loose.join(", ")
+        ));
+    }
+    Some(note)
 }
 
 /// The person's own files, when the project started in a folder that had them: the app to edit
@@ -238,11 +258,11 @@ pub(super) fn start_files_note(m: &craft_anything_engine::workspace::Manifest) -
     Some(if m.app_in_root {
         let checked = if m.own_project() { " It's checked by running its own build and tests: add nothing to it for Craft Anything's sake." } else { "" };
         format!(
-            "This project's app is the person's own folder, the project workspace itself, and it already has their files ({names}). Wherever these instructions say app/, use the workspace folder itself (./): work on their files in place, keep what works and change only what the request needs; never start over, delete or replace their work, and don't create an app/ folder. Craft Anything keeps its own records beside their files ({own}): leave those alone.{checked}"
+            "This project's app is the person's own folder, the project workspace itself, and it already has their files ({names}). Wherever these instructions say app/, use the workspace folder itself (./): work on their files in place, keep what works and change only what the request needs; never start over, delete or replace their work, and don't create an app/ folder. Craft Anything keeps its own records in scratch/craft/ ({own}): leave those alone.{checked}"
         )
     } else {
         format!(
-            "The person started this project in a folder of their own, which already had these files: {names}. They're material to start from: read them first (code, notes, pictures, designs), build on what they show and bring into app/ whatever the app uses. Leave the originals where they are, unchanged."
+            "The person started this project in a folder of their own, which already had these files: {names}. They're material to start from: read them first (code, notes, pictures, designs), build on what they show and bring into app/ whatever the app uses. Sort them into the project's folders with build_project_sort (they move unchanged); never edit or delete them."
         )
     })
 }

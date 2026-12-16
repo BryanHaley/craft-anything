@@ -1737,7 +1737,11 @@ fn picture_path(ctx: &Ctx<'_>, path: &str, what: &str) -> Result<std::path::Path
         return Ok(p);
     }
     let ws = super::interaction_tools::inbox(ctx).and_then(|i| super::interaction_tools::workspace_of(&i));
-    match ws.and_then(|w| super::interaction_tools::resolve(&w.root, path.trim()).filter(|r| super::interaction_tools::inside(&w.root, r))) {
+    let in_project = |w: &crate::workspace::Workspace| {
+        let rel = super::build_tools::records_alias(w, path.trim()).unwrap_or_else(|| path.trim().to_string());
+        super::interaction_tools::resolve(&w.root, &rel).filter(|r| super::interaction_tools::inside(&w.root, r))
+    };
+    match ws.as_ref().and_then(in_project) {
         Some(r) => Ok(r),
         None => super::artifact_tools::abs_path(path, &format!("{what}.path")),
     }

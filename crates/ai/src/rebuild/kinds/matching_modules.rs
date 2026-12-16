@@ -133,16 +133,24 @@ fn not_matched_yet(folder: &Path) -> Option<String> {
 }
 
 /// Copy the original's folder and put each rebuilt module in its original's place: the main
-/// program, run from there, then runs among the others. `None` when there's nothing rebuilt or
-/// the folder is too big to copy.
+/// program, run from there, then runs among the others. In the project's bin/, so it always holds
+/// the latest rebuild ready to run (a project from before the layout: the round's checks folder).
+/// `None` when there's nothing rebuilt or the folder is too big to copy.
 fn swapped(cx: &CheckCx, inv: &Inventory, rows: &[ModuleShare], round: u32) -> Result<Option<PathBuf>, String> {
     let rebuilt: Vec<(&Module, &PathBuf)> = rows.iter().filter_map(|r| Some((inv.modules.iter().find(|m| m.name == r.name)?, r.built.as_ref()?))).collect();
     if rebuilt.is_empty() {
         return Ok(None);
     }
     let from = PathBuf::from(&inv.folder);
-    let to = cx.ws.checks_dir().join(format!("round-{round}")).join("modules");
-    let _ = std::fs::remove_dir_all(&to);
+    let to = match cx.ws.bin_dir() {
+        // Copied over what's there: bin/ may hold what the builder put there too.
+        Some(bin) => bin,
+        None => {
+            let to = cx.ws.checks_dir().join(format!("round-{round}")).join("modules");
+            let _ = std::fs::remove_dir_all(&to);
+            to
+        }
+    };
     let mut copied = 0u64;
     let mut stack = vec![from.clone()];
     while let Some(d) = stack.pop() {
@@ -225,11 +233,12 @@ pub fn run(cx: &mut CheckCx, inv: &Inventory) -> Result<CheckResult, ToolError> 
         r.claims.push(Claim::new("Every started module builds", false, format!("These didn't: {}", failed.join(", "))));
     }
     let dir = cx.ws.checks_dir().join(format!("round-{round}"));
-    let listed = format!("checks/round-{round}/match.json");
+    let file = dir.join("match.json");
+    let listed = file.strip_prefix(&cx.ws.root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
     if std::fs::create_dir_all(&dir)
         .and_then(|()| {
             std::fs::write(
-                cx.ws.root.join(&listed),
+                &file,
                 serde_json::to_vec_pretty(&json!({"share": share, "goal": goal.goal, "instructions": out_of, "modules": rows})).unwrap_or_default(),
             )
         })

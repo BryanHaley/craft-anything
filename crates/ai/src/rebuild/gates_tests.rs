@@ -72,7 +72,7 @@ fn high_accuracy_counts_a_pass_only_from_a_check_that_can_fail_and_holds_scores_
     let off = check_worker(&ws, true);
     let plain = off.run_checks(&ws, &Kind, 1).unwrap();
     assert!(plain.iter().all(|r| r.good(0.0)), "{plain:?}");
-    assert!(!ws.root.join(gates::GATES_FILE).exists());
+    assert!(!ws.records_dir().join(gates::GATES_FILE).exists());
 
     let w = check_worker(&ws, true);
     w.engine.session().settings.accurate_mode = true;
@@ -81,7 +81,7 @@ fn high_accuracy_counts_a_pass_only_from_a_check_that_can_fail_and_holds_scores_
     assert!(scored.good(0.0), "fails on an empty app, so its pass counts: {scored:?}");
     assert!(!blind.good(0.0), "passes on an empty app too, so its pass doesn't: {blind:?}");
     assert!(blind.failed_claims().any(|c| c.title == gates::UNPROVEN_CLAIM));
-    let record = GateRecord::load(&ws.root.join(gates::GATES_FILE));
+    let record = GateRecord::load(&ws.records_dir().join(gates::GATES_FILE));
     assert!(record.proven.contains_key("scored") && !record.proven.contains_key("blind"), "{record:?}");
     assert!(record.twinned.contains("scored"), "its first pass with scores ran twice");
     assert_eq!(record.best.get("scored/speed"), Some(&10.0));
@@ -93,7 +93,7 @@ fn high_accuracy_counts_a_pass_only_from_a_check_that_can_fail_and_holds_scores_
     // Better: a pass, and the new best.
     built(&ws, 12.0);
     assert!(w.run_checks(&ws, &Kind, 4).unwrap()[0].passed);
-    assert_eq!(GateRecord::load(&ws.root.join(gates::GATES_FILE)).best.get("scored/speed"), Some(&12.0));
+    assert_eq!(GateRecord::load(&ws.records_dir().join(gates::GATES_FILE)).best.get("scored/speed"), Some(&12.0));
 }
 
 #[test]

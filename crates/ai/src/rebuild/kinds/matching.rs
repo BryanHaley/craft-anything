@@ -276,14 +276,14 @@ impl Check for MatchCheck {
 
         // Everything, where the builder can read it.
         let dir = cx.ws.checks_dir().join(format!("round-{round}"));
-        let listed = format!("checks/round-{round}/match.json");
+        let file = dir.join("match.json");
+        let listed = file.strip_prefix(&cx.ws.root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
         let all = json!({
             "share": share, "goal": goal.goal, "instructions": out_of,
             "furthest_off": furthest_off(&functions), "still_assembly": still_assembly(&functions),
             "library_functions": library.len(),
         });
-        let written =
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(cx.ws.root.join(&listed), serde_json::to_vec_pretty(&all).unwrap_or_default())).is_ok();
+        let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, serde_json::to_vec_pretty(&all).unwrap_or_default())).is_ok();
 
         let mut r = CheckResult::new(ID, round, true, String::new());
         r.similarity = Some(share);
@@ -330,6 +330,15 @@ impl Check for MatchCheck {
 /// Whether the hybrid behaves like the original: each of the original's kept runs repeated with
 /// the hybrid and compared. With none kept, and no check of the person's, nothing compares it.
 fn behaviour(cx: &CheckCx, folder: &Path, hybrid: &Value, r: &mut CheckResult) -> Result<(), ToolError> {
+    // The rebuilt program goes in bin/ under the original's name, so bin/ holds the latest rebuild.
+    if let (Some(bin), Some(program), craft_anything_engine::workspace::TargetRef::Local { path }) =
+        (cx.ws.bin_dir(), hybrid.get("program").and_then(Value::as_str).map(|p| folder.join(p)), &cx.ws.manifest.target)
+        && program.is_file()
+        && let Some(name) = path.file_name()
+        && let Err(e) = std::fs::create_dir_all(&bin).and_then(|()| std::fs::copy(&program, bin.join(name)))
+    {
+        r.unknowns.push(format!("The rebuilt program couldn't be put in bin/: {e}"));
+    }
     let originals = runs::captured(cx.ws);
     if originals.is_empty() {
         if cx.ws.manifest.check.is_none() {

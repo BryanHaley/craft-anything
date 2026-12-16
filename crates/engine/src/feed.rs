@@ -167,7 +167,7 @@ struct Saved {
 /// The feed for a project: what was saved, else rebuilt from its manifest. Questions still
 /// waiting in its inbox are always there.
 pub fn load(ws: &Workspace) -> Vec<FeedItem> {
-    let saved = std::fs::read(ws.root.join(FEED_FILE)).ok().and_then(|b| {
+    let saved = std::fs::read(ws.records_dir().join(FEED_FILE)).ok().and_then(|b| {
         serde_json::from_slice::<Saved>(&b)
             .ok()
             .filter(|s| s.version <= FEED_VERSION)
@@ -208,7 +208,7 @@ pub fn save(root: &Path, feed: &[FeedItem]) -> Result<(), ToolError> {
     if !root.is_dir() {
         return Ok(());
     }
-    let newer = std::fs::read(root.join(FEED_FILE))
+    let newer = std::fs::read(crate::workspace::records_in(root).join(FEED_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("version").and_then(Value::as_u64))
@@ -218,7 +218,7 @@ pub fn save(root: &Path, feed: &[FeedItem]) -> Result<(), ToolError> {
             .with_remediation("Update Craft Anything to keep its conversation up to date."));
     }
     let json = serde_json::to_vec(&Saved { version: FEED_VERSION, items: feed.to_vec() }).map_err(|e| ToolError::internal(e.to_string()))?;
-    crate::project::write_atomic(&root.join(FEED_FILE), &json)
+    crate::project::write_atomic(&crate::workspace::records_in(root).join(FEED_FILE), &json)
 }
 
 /// Record an answer given while no run is going (straight into the saved feed). `request` is the
@@ -272,7 +272,7 @@ mod tests {
         assert!(matches!(&loaded[0], FeedItem::User(u) if u.text() == "Make it blue" && u.pictures() == pictures.as_slice()));
         // A prompt with no pictures is still saved as the plain string older feeds hold.
         save(&ws.root, &[FeedItem::User(UserItem::new("Add tags".into(), Vec::new()))]).unwrap();
-        let raw: Value = serde_json::from_slice(&std::fs::read(ws.root.join(FEED_FILE)).unwrap()).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(ws.records_dir().join(FEED_FILE)).unwrap()).unwrap();
         assert_eq!(raw["items"][0]["User"], "Add tags");
         assert!(raw["items"][0]["User"].is_string());
     }
@@ -293,7 +293,8 @@ mod tests {
         assert!(!dismiss_plan_saved(&ws).unwrap(), "folding again changes nothing");
         save(&ws.root, &[FeedItem::User(UserItem::Text("Hi".into()))]).unwrap();
         assert!(!dismiss_plan_saved(&ws).unwrap(), "a conversation with no plan has nothing to fold");
-        std::fs::write(ws.root.join(FEED_FILE), br#"{"version":3,"items":[{"Plan":[{"text":"Lay out","doing":"Laying out","status":"Doing"}]}]}"#).unwrap();
+        std::fs::write(ws.records_dir().join(FEED_FILE), br#"{"version":3,"items":[{"Plan":[{"text":"Lay out","doing":"Laying out","status":"Doing"}]}]}"#)
+            .unwrap();
         assert!(visible_plan(&load(&ws)).is_some(), "a version 3 plan still shows");
     }
 
@@ -319,10 +320,10 @@ mod tests {
         let ws = Workspace::create(d.path(), "x", "Clone it", TargetRef::None).unwrap();
         save(&ws.root, &[FeedItem::User(UserItem::Text("Clone it".into())), FeedItem::Agent { text: "Done.".into(), streaming: true }]).unwrap();
         assert!(matches!(load(&ws).as_slice(), [FeedItem::User(_), FeedItem::Agent { streaming: false, .. }]), "nothing streams after a restart");
-        let raw: Value = serde_json::from_slice(&std::fs::read(ws.root.join(FEED_FILE)).unwrap()).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(ws.records_dir().join(FEED_FILE)).unwrap()).unwrap();
         assert_eq!(raw["version"], FEED_VERSION);
         // A feed saved before versioning (the bare list) still loads.
-        std::fs::write(ws.root.join(FEED_FILE), br#"[{"User":"Old request"}]"#).unwrap();
+        std::fs::write(ws.records_dir().join(FEED_FILE), br#"[{"User":"Old request"}]"#).unwrap();
         assert!(matches!(load(&ws).as_slice(), [FeedItem::User(r)] if r.text() == "Old request"));
         // Answers given with no run going are saved too.
         let inbox = Inbox::new(ws.inbox_dir());
@@ -330,7 +331,7 @@ mod tests {
         let question = inbox.pending().into_iter().find(|r| r.id == id).unwrap();
         inbox.answer(&id, &crate::inbox::Answer { choice: Some("Blue".into()), ..Default::default() }).unwrap();
         record_answer(&ws, &question, "Blue").unwrap();
-        assert!(std::fs::read_to_string(ws.root.join(FEED_FILE)).unwrap().contains("\"Blue\""));
+        assert!(std::fs::read_to_string(ws.records_dir().join(FEED_FILE)).unwrap().contains("\"Blue\""));
         // #176: one the saved conversation never had (posted from outside a run, answered before
         // anything saved it) is kept with its answer, once, and still after the inbox forgets it.
         save(&ws.root, &[FeedItem::User(UserItem::Text("Clone it".into()))]).unwrap();
@@ -346,8 +347,8 @@ mod tests {
         assert_eq!(asks(&load(&ws)), 1, "not twice");
         // One from a newer Craft Anything is shown as far as we can, never written over.
         let newer = br#"{"version":99,"items":[{"User":"From the future"}],"extra":1}"#;
-        std::fs::write(ws.root.join(FEED_FILE), newer).unwrap();
+        std::fs::write(ws.records_dir().join(FEED_FILE), newer).unwrap();
         assert!(save(&ws.root, &[FeedItem::User(UserItem::Text("x".into()))]).is_err());
-        assert_eq!(std::fs::read(ws.root.join(FEED_FILE)).unwrap(), newer);
+        assert_eq!(std::fs::read(ws.records_dir().join(FEED_FILE)).unwrap(), newer);
     }
 }
