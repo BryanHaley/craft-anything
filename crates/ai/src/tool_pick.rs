@@ -559,6 +559,8 @@ pub enum PickedBy {
     /// The last pick was kept (the checklist hasn't changed), with this many tools swapped in
     /// for the new message, without asking session B.
     Kept(usize),
+    /// The run's first pick, kept unchanged ([`Picker::with_kept_pick`]).
+    Fixed,
 }
 
 /// The last full pick, which later messages keep while the work stays on the same step.
@@ -592,12 +594,14 @@ pub struct Picker {
     pub required: Vec<String>,
     /// The most tokens the picked tools may take ([`PickPlan::budget`]).
     pub budget: Option<usize>,
+    /// Keep the run's first pick for every later message ([`Picker::with_kept_pick`]).
+    pub keep: bool,
     last: Mutex<Option<LastPick>>,
 }
 
 impl Picker {
     pub fn new(backend: String, catalog: Vec<ToolBrief>, limit: usize, sink: Box<dyn SelectionSink>, session_b: SessionB, wait: Duration) -> Self {
-        Picker { backend, catalog, limit, sink, session_b, wait, kit: Vec::new(), required: Vec::new(), budget: None, last: Mutex::new(None) }
+        Picker { backend, catalog, limit, sink, session_b, wait, kit: Vec::new(), required: Vec::new(), budget: None, keep: false, last: Mutex::new(None) }
     }
 
     /// The same picker, always keeping `kit` too.
@@ -609,6 +613,19 @@ impl Picker {
     /// The same picker, always offering `required` too, before the kit and whatever the budget.
     pub fn with_required(mut self, required: Vec<String>) -> Self {
         self.required = required;
+        self
+    }
+
+    /// The same picker, keeping its first pick for every later message when `keep`: no second
+    /// session and no swaps after it. For a server that reads one request at a time and reuses
+    /// what it read only when the prompt starts the same (llama.cpp behind an OpenAI-style API),
+    /// each pick asked its second session a 24,000-token question that pushed the builder's
+    /// prompt out of the server's memory, and a changed tool list (which comes first in the
+    /// prompt) made it read the whole conversation again: minutes per message on a slow machine
+    /// (the FDNY build on Qwen4). The tools left out stay in reach through search_tools and
+    /// call_tool.
+    pub fn with_kept_pick(mut self, keep: bool) -> Self {
+        self.keep = keep;
         self
     }
 
@@ -646,6 +663,10 @@ impl Picker {
     pub fn pick(&self, notes: &SessionNotes, session_a: Option<String>, message: &str, cancel: &CancelToken) -> Result<Picked, ToolError> {
         let recent = notes.recent_tools();
         let last = self.last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(first) = last.as_ref().filter(|_| self.keep) {
+            self.sink.apply(&first.tools)?;
+            return Ok(Picked { tools: first.tools.clone(), by: PickedBy::Fixed });
+        }
         if let Some(last) = last.filter(|l| l.checklist_rev == notes.checklist_rev() && l.since < REPICK_AFTER) {
             let fresh: Vec<String> =
                 rank_by_words(message, &self.catalog).into_iter().filter(|id| !last.tools.contains(id) && !recent.contains(id)).take(MAX_SWAPS).collect();
@@ -798,6 +819,7 @@ impl ToolPicking {
                         PickedBy::Words(why) => format!("matched to the words of the message, since the second session couldn't choose ({why})"),
                         PickedBy::Kept(0) => "the same as the last step's, as the checklist hasn't changed".to_string(),
                         PickedBy::Kept(n) => format!("the last step's with {n} changed for this message, as the checklist hasn't changed"),
+                        PickedBy::Fixed => "the same as the first step's, so the AI's server can reuse what it has already read".to_string(),
                     };
                     let _ = tx.send(AgentEvent::Status { text: format!("Offering {} tools, {how}.", p.tools.len()) });
                     true

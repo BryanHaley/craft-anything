@@ -1060,6 +1060,9 @@ impl Worker {
                 .with_required(required.clone())
                 .with_kit(kit.clone())
                 .with_budget(budget)
+                // An OpenAI-style server (llama.cpp, vLLM, LiteLLM) reuses what it read only for
+                // the same prompt, and the tools come first in it: the first pick is kept.
+                .with_kept_pick(entry.config.kind == crate::BackendKind::OpenaiCompatible)
         };
         match api {
             Some(mut a) => {

@@ -451,6 +451,29 @@ fn a_later_message_on_the_same_step_keeps_the_pick_without_asking_again() {
     assert_eq!(spy.sessions.lock().unwrap().len(), 2);
 }
 
+/// A kept pick (an OpenAI-style server that reuses what it read only for the same prompt) offers
+/// the first pick's tools to every later message, on a new checklist too, without asking session
+/// B again: each question pushed the builder's prompt out of the server, and each changed list
+/// made it read the whole conversation again.
+#[test]
+fn a_kept_pick_offers_the_first_tools_for_good_without_asking_again() {
+    let sel = SharedSelection::default();
+    let (b, spy) = session_b(Some("{\"tools\": [\"filler_tool_7\", \"filler_tool_8\"]}"), None);
+    let p = picker(40, b, sel.clone(), Duration::from_secs(5)).with_kept_pick(true);
+    let mut notes = SessionNotes::default();
+    notes.saw(&started("build_checklist"));
+    let first = p.pick(&notes, None, "Build the game", &CancelToken::default()).unwrap();
+    assert_eq!(first.by, PickedBy::SessionB);
+    notes.saw(&started("mcp__craft-anything__android_apk_open"));
+    notes.saw(&started("build_checklist"));
+    for message in ["Capture the web page of the shop", "Next step"] {
+        let later = p.pick(&notes, None, message, &CancelToken::default()).unwrap();
+        assert_eq!((later.by, &later.tools), (PickedBy::Fixed, &first.tools));
+        assert_eq!(sel.lock().unwrap().clone().unwrap(), first.tools.iter().cloned().collect::<BTreeSet<_>>());
+    }
+    assert_eq!(spy.sessions.lock().unwrap().len(), 1, "session B was asked once");
+}
+
 #[test]
 fn session_b_is_asked_again_after_a_few_messages_on_one_step() {
     let (b, spy) = session_b(Some("{\"tools\": [\"filler_tool_1\"]}"), None);
