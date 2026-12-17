@@ -3,6 +3,7 @@
 
 use super::*;
 use craft_anything_engines::assets::{Catalogue, ImageModel, Shape, about_usd, openai_images};
+use std::collections::BTreeSet;
 
 pub(super) const RULES: &str = "\
 Rules:
@@ -245,6 +246,68 @@ pub(super) fn layout_note(ws: &Workspace, deep: bool) -> Option<String> {
         ));
     }
     Some(note)
+}
+
+/// Folders in rebuild/ that Craft Anything's own tools write (the matching split, the accuracy
+/// records), so not the person's starting point.
+const REBUILD_OWN: &[&str] = &["match", "accuracy"];
+
+/// Source the person put in rebuild/ before the project started (a laid-out project whose
+/// rebuild/ already existed): the starting point, to adapt rather than consult. Supporting
+/// material goes in supporting/, so what's in rebuild/ is meant to be built on; keeping it keeps
+/// its comments, names and structure, which a rewrite loses. `None` when rebuild/ wasn't given or
+/// holds no source.
+pub(super) fn given_rebuild_note(ws: &Workspace, matching: bool) -> Option<String> {
+    let m = &ws.manifest;
+    if !m.layout.is_laid_out() || !m.start_files.iter().any(|f| f == "rebuild") {
+        return None;
+    }
+    let root = ws.app_dir();
+    let is_source = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["c", "cc", "cpp", "cxx", "h", "hpp", "hh", "inl", "asm", "s", "rs", "go", "java", "cs", "py", "js", "ts", "pas", "bas"]
+                .contains(&e.to_ascii_lowercase().as_str())
+        })
+    };
+    let mut count = 0usize;
+    let mut tops: BTreeSet<String> = BTreeSet::new();
+    let mut dirs = vec![root.clone()];
+    let mut seen = 0usize;
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                break;
+            }
+            let p = e.path();
+            let rel = p.strip_prefix(&root).unwrap_or(&p);
+            let top = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+            if REBUILD_OWN.contains(&top.as_str()) || top.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                dirs.push(p);
+            } else if is_source(&p) {
+                count += 1;
+                tops.insert(top);
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let shown: Vec<&str> = tops.iter().map(String::as_str).take(12).collect();
+    let more = if tops.len() > shown.len() { format!(" and {} more", tops.len() - shown.len()) } else { String::new() };
+    let how = if matching {
+        " In instruction matching: before translating any function from its disassembly, look for it in this source; compile that source with the original's compiler and flags (toolchain.json) and register its functions in the hybrid (native_reasm_hybrid with each function's own source file and symbol, and /I for its headers), then adapt it (names, types, signatures, the version's changes) until it matches. Write a function from the disassembly only when the source has nothing it can be adapted from."
+    } else {
+        ""
+    };
+    Some(format!(
+        "rebuild/ already held the person's own source when this project started ({count} source files: {}{more}). It's the starting point the person gave you, not reference material (that goes in supporting/): build on it first and adapt as much of it as you can to the request, keeping its code, comments, names and project structure. Replace a part only when it can't be adapted, and say in your notes which and why.{how}",
+        shown.join(", ")
+    ))
 }
 
 /// The person's own files, when the project started in a folder that had them: the app to edit

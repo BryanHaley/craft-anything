@@ -1272,6 +1272,15 @@ impl Worker {
         if matching {
             prompt.push_str(&kinds::matching::missing_match_phases_except(&ws.app_dir(), &ws.manifest.match_exclude));
         }
+        // Source the person put in rebuild/ is the starting point, said whenever it starts or
+        // carries on (a build begun before this note was written gets it too).
+        if let Some(note) = brief::given_rebuild_note(ws, matching) {
+            prompt.push_str(&format!("\n\n{note}"));
+        }
+        // Where each function's C starts from: the first brief has it; carrying on, it's said again.
+        if matching && !first {
+            prompt.push_str(&format!("\n\n{}", kinds::matching::HEAD_START));
+        }
         // Whenever it starts or carries on, it's told which phases' files are still missing.
         if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {
             prompt.push_str(&kinds::accuracy::missing_phase_files(&ws.app_dir()));

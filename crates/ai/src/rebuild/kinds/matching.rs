@@ -132,6 +132,11 @@ impl CheckCx<'_> {
 
 /// What a matching build of a program is told first (step 7): its own phases before High
 /// accuracy's, then the C, function by function into the hybrid, broad strokes first, to the goal.
+/// Where a function's C starts from, said in the brief and again whenever a matching build starts
+/// or carries on: the person's own source when they gave some, else the decompiler's C, and only
+/// then the disassembly by hand, which keeps nothing of the original's shape.
+pub const HEAD_START: &str = "Start each function's C from what's already written, not from the assembly by hand: first the person's own source in rebuild/ when it has the function (adapt it); otherwise the decompiled C (core_target_open with the module, then native_function_pseudocode with the function's address), reworked into C the original's compiler accepts (its types, names and calls made real, its control flow kept) and adjusted until it matches. Write from the disassembly alone only when neither gives a start.";
+
 const MATCHING_BRIEF: &str = "\n\nInstruction matching mode is on: the rebuild is the original program itself, taken apart into assembly in app/match and rewritten in C one function at a time, compiled with the original's own compiler and flags, until the share of the program's own instructions that compile to the original's reaches the goal ({goal}%). Don't start a new program or choose another stack: app/match is the build, and the check builds it.\n\
 Work in these phases first, each its own checklist step, in this order, before High accuracy's three below:\n\
 1. Compiler: native_toolchain_identify with save: true names the original's compiler, its version and flags from its tells. If it names none or isn't sure (confidence none or low), ask the person with core_person_ask and compiler: true (it reaches them even when they let you decide other questions): give its best guess and how sure it is, and its question (the result's guess.ask). Then record their answer, as they give it, with native_toolchain_identify's stated (family, version, flags, and because: what they said), even if it's approximate, and build on it.\n\
@@ -141,6 +146,7 @@ Work in these phases first, each its own checklist step, in this order, before H
 Before them, the modules: native_modules_inventory with save lists the target's programs and libraries and whose each is (ask the person about the unclear ones with core_person_ask, and give their answers as owners). With one module of the program's own, the phases above are for it. With more, each is rebuilt in its own folder, {folder}/<module>, in the inventory's order (dependencies first): the phases with module: <its file name> and the split's folder {folder}/<module>; a module whose toolchain rebuilds it whole (native_toolchain_identify's matching.rebuild says whole: Rust, Go, Swift, Delphi, Visual Basic 6, .NET, Java) is built from its rewritten source by its own build with native_reasm_whole in its folder instead of a split, and a library keeps the names and ordinals in its exports.def. Broad strokes across modules too: every module building and roughly matching before any one is polished. The share is across all of them, weighted by each one's own instructions, and the rebuilt modules run in the originals' place among the others.\n\
 Then High accuracy's three phases, then the C:\n\
 - Write each function as a C file under app/match/src/ and add it with native_reasm_hybrid (folder {folder}, functions: [{entry, source, symbol}]): it builds the hybrid and scores each C function against the original's instructions (matched of out_of, and the first difference). native_instructions_compare and native_reasm_swap show what differs; a function the hybrid refuses stays assembly for now.\n\
+- {head_start}\n\
 - Broad strokes first: get every function of the program's own into C, building and roughly matching, biggest first (the check lists them), before polishing any one. Each pass raises the share across the board.\n\
 - Then refine the functions furthest off. One that hasn't improved after a few tries waits for the next pass; don't retry it in a loop.\n\
 - Each round the check builds the hybrid, scores the share against the goal and runs it like the original. The build is done at the goal once it behaves like the original: aim for 100%, but stop there. If the best share doesn't rise for {stall} rounds the build stops, as that usually means the compiler or the flags are wrong.";
@@ -148,6 +154,7 @@ Then High accuracy's three phases, then the C:\n\
 /// The brief for a matching build whose split goes in `folder`, held to `goal`.
 pub fn matching_brief(folder: &Path, goal: MatchGoal) -> String {
     MATCHING_BRIEF
+        .replace("{head_start}", HEAD_START)
         .replace("{folder}", &folder.display().to_string())
         .replace("{goal}", &format!("{:.1}", goal.goal))
         .replace("{stall}", &goal.stall_rounds.to_string())

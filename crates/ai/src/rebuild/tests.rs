@@ -6620,3 +6620,26 @@ fn a_matching_build_is_held_to_the_match_before_the_persons_additional_check() {
     let checks = w.run_checks(&ws, &GameKind, 2).unwrap();
     assert_eq!(checks[0].check, kinds::matching::ID, "{:?}", checks.iter().map(|c| &c.check).collect::<Vec<_>>());
 }
+
+/// Source the person put in rebuild/ is named as the starting point to adapt, counting only their
+/// files (not the split Craft Anything writes in rebuild/match); a rebuild/ they didn't give gets
+/// no note.
+#[test]
+fn source_given_in_rebuild_is_the_starting_point() {
+    use craft_anything_engine::workspace::ExistingFiles::StartFrom;
+    let d = tempfile::tempdir().unwrap();
+    for f in ["rebuild/Engine/ge.c", "rebuild/Engine/ge.h", "source/game.exe"] {
+        std::fs::create_dir_all(d.path().join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.path().join(f), "x").unwrap();
+    }
+    let mut ws =
+        Workspace::create_at(d.path(), "Game", "The same instructions", TargetRef::Local { path: d.path().join("source/game.exe") }, Some(StartFrom)).unwrap();
+    std::fs::create_dir_all(ws.app_dir().join("match/src")).unwrap();
+    std::fs::write(ws.app_dir().join("match/src/unit_1000.c"), "x").unwrap();
+    let note = super::brief::given_rebuild_note(&ws, true)
+        .unwrap_or_else(|| panic!("no note; layout {:?}, start files {:?}", ws.manifest.layout, ws.manifest.start_files));
+    assert!(note.contains("2 source files") && note.contains("Engine") && note.contains("native_reasm_hybrid"), "{note}");
+    assert!(!super::brief::given_rebuild_note(&ws, false).unwrap().contains("native_reasm_hybrid"));
+    ws.manifest.start_files.retain(|f| f != "rebuild");
+    assert!(super::brief::given_rebuild_note(&ws, true).is_none());
+}
