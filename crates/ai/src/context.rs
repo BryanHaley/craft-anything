@@ -188,6 +188,17 @@ struct Transcript {
     #[serde(default = "deep_by_default")]
     deep: bool,
     history: Vec<Msg>,
+    /// The system prompt the conversation was sent with, and whether it was written for the lean
+    /// tool list, so a resumed conversation is sent with the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system: Option<KeptSystem>,
+}
+
+/// A conversation's system prompt, as [`save_with`] keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptSystem {
+    pub text: String,
+    pub lean: bool,
 }
 
 /// A transcript saved before the mode was kept may have read the original, so it counts as Deep.
@@ -197,7 +208,12 @@ fn deep_by_default() -> bool {
 
 /// Write the conversation to `path`, recording the mode it ran in.
 pub fn save(path: &Path, history: &[Msg], deep: bool) -> Result<(), ToolError> {
-    let text = serde_json::to_vec(&Transcript { version: TRANSCRIPT_VERSION, deep, history: history.to_vec() })
+    save_with(path, history, deep, None)
+}
+
+/// [`save`], keeping the system prompt the conversation is sent with too.
+pub fn save_with(path: &Path, history: &[Msg], deep: bool, system: Option<KeptSystem>) -> Result<(), ToolError> {
+    let text = serde_json::to_vec(&Transcript { version: TRANSCRIPT_VERSION, deep, history: history.to_vec(), system })
         .map_err(|e| ToolError::internal(format!("couldn't write the transcript: {e}")))?;
     craft_anything_engine::project::write_atomic(path, &text)
 }
@@ -267,6 +283,16 @@ pub fn forget(transcript: &Path) {
 pub fn read_kept(path: &Path) -> Option<(bool, Vec<Msg>)> {
     let t: Transcript = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     (t.version <= TRANSCRIPT_VERSION).then_some((t.deep, t.history))
+}
+
+/// The system prompt a saved conversation in `deep` mode was sent with, when it kept one. The
+/// prompt holds the investigation as it was when the conversation started; writing it afresh on
+/// a resume changes the start of every request, and a server that reuses what it read for a
+/// prompt that starts the same reads the whole conversation again (18 minutes for the FDNY
+/// builder on Qwen4). The builder's own messages hold what it found since.
+pub fn kept_system(path: &Path, deep: bool) -> Option<KeptSystem> {
+    let t: Transcript = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (t.version <= TRANSCRIPT_VERSION && t.deep == deep).then_some(t.system).flatten()
 }
 
 /// A saved conversation, ready to continue in `deep` mode: `None` when there is none, it's

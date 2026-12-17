@@ -1413,7 +1413,8 @@ impl AgentLoop {
     /// Keep the conversation in its transcript file, when it has one.
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript
-            && let Err(e) = context::save(p, &self.history, self.cfg.deep)
+            && let Err(e) =
+                context::save_with(p, &self.history, self.cfg.deep, self.system.clone().map(|text| context::KeptSystem { text, lean: self.system_lean }))
         {
             log::warn!("couldn't keep the conversation in {}: {}", p.display(), e.message);
         }
@@ -2297,6 +2298,9 @@ impl ApiConversation {
         let mut history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
         crate::picture::make_sendable(&mut history);
         let resumed = !history.is_empty();
+        // A resumed conversation is sent with the system prompt it had (`context::kept_system`);
+        // `fit_system` writes another only if the tool list it was written for changed.
+        let kept = cfg.transcript.as_deref().filter(|_| resumed).and_then(|p| context::kept_system(p, cfg.deep));
         // A resumed builder's checklist, so its reminders count from now, not from its next update.
         let checklist = crate::compact::checklist_of(&history);
         // A new conversation replaces the kept one at its first save: the old one's archive goes
@@ -2309,8 +2313,8 @@ impl ApiConversation {
             chain,
             current: 0,
             history,
-            system: None,
-            system_lean: false,
+            system_lean: kept.as_ref().is_some_and(|k| k.lean),
+            system: kept.map(|k| k.text),
             enabled,
             cfg,
             events: etx.clone(),
@@ -3705,6 +3709,68 @@ pub(crate) mod tests {
         let seen2 = seen2.lock().unwrap();
         assert!(seen2[0][0].text().contains("Made index.html") && seen2[0].last().unwrap().text().contains("Make it blue"));
         assert!(crate::context::load(&path, true).unwrap().last().unwrap().text().contains("blue now"), "kept after every message");
+    }
+
+    /// A host whose investigation is whatever it holds now.
+    struct Investigating(Mutex<String>);
+
+    impl ToolHost for Investigating {
+        fn tools(&self, _enabled: &BTreeSet<Toolset>) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        fn toolset_of(&self, _id: &str) -> Option<Toolset> {
+            Some(Toolset::Core)
+        }
+        fn call(&self, _id: &str, _input: Value, _consent: bool, _c: CancelToken) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::Value(json!({})))
+        }
+        fn journal(&self, _kind: &str, _entry: Value) {}
+        fn investigation(&self) -> String {
+            self.0.lock().unwrap().clone()
+        }
+        fn clean_room(&self) -> bool {
+            false
+        }
+        fn title(&self, id: &str) -> String {
+            id.into()
+        }
+    }
+
+    /// The FDNY builder on Qwen4 waited 18 minutes after each resume: the system prompt, which
+    /// holds the investigation, was written afresh from one that had grown, so the start of the
+    /// request changed and the server read the whole conversation again. A resumed conversation
+    /// is sent with the prompt it had.
+    #[test]
+    fn a_resumed_conversation_keeps_its_system_prompt_when_the_investigation_grew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.json");
+        let host = Arc::new(Investigating(Mutex::new("{\"findings\": 1}".into())));
+        let run = |host: Arc<Investigating>, words: &str| -> String {
+            let seen: Requests = Arc::default();
+            let model = RequestLog { turns: VecDeque::from([turn(vec![Block::Text { text: "ok".into() }], StopReason::EndTurn)]), seen: seen.clone() };
+            let slot = ModelSlot {
+                tools: Default::default(),
+                name: "Fake".into(),
+                model: Box::new(model),
+                local: false,
+                effort: None,
+                max_turns: 10,
+                context_tokens: 0,
+                compact: None,
+                stall: None,
+            };
+            let mut c = ApiConversation::start(host, vec![slot], LoopConfig { transcript: Some(path.clone()), deep: true, ..LoopConfig::default() }).unwrap();
+            c.send(words);
+            drain_until_done(&mut c, |_, _| {});
+            seen.lock().unwrap()[0].0.clone()
+        };
+        let first = run(host.clone(), "Build it");
+        assert!(first.contains("\"findings\": 1"), "the prompt holds the investigation");
+        *host.0.lock().unwrap() = "{\"findings\": 2}".into();
+        assert_eq!(run(host.clone(), "Carry on"), first, "the same prompt after a resume");
+        // A new conversation is written from the investigation as it is now.
+        crate::context::forget(&path);
+        assert!(run(host, "Start again").contains("\"findings\": 2"));
     }
 
     #[test]
