@@ -457,6 +457,20 @@ impl Worker {
             // Said before the check runs, so a stall names the check it is in. The builder's own
             // checks are part of its working turn; a real round's are the Check stage the feed,
             // the CLI and the progress panel show.
+            // In instruction matching the person's check judges the finished rebuild: until the
+            // share reaches the goal the program is still mostly the original's assembly, so
+            // passing it says little and failing it isn't what to work on. It waits for the goal.
+            if c.id() == project_check::ProjectCommandCheck::ID
+                && matching_checks(ws, matching)
+                && let Some(m) = out.iter_mut().find(|r| r.check == matching::ID)
+                && let (Some(share), Some(goal)) = (m.similarity, m.good_enough)
+                && share < goal
+            {
+                let said =
+                    format!("The project's additional check runs once the match reaches its goal ({goal:.1}%); at {share:.1}% it wasn't run this round.");
+                m.note = if m.note.is_empty() { said } else { format!("{}\n{said}", m.note) };
+                continue;
+            }
             let (step, doing) = if round == self_check::SELF_CHECK_ROUND { (Step::Build, "Checking its work") } else { (Step::Check, "Checking the build") };
             self.emit(RunEvent::Step { step, text: format!("{doing} ({} of {}): {}…", i + 1, checks.len(), c.id()) });
             let mut r = c.run(&mut cx)?;

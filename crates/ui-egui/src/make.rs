@@ -229,12 +229,13 @@ fn check_line(app: &mut CraftApp, ui: &mut Ui) {
 }
 
 /// The person's own check's name and what it does: in an instruction-matching rebuild it's in
-/// addition to the instruction match, which every round checks first whatever it says.
+/// addition to the instruction match, which every round checks first whatever it says; it runs
+/// once the match reaches its goal.
 pub fn check_words(matching: bool) -> (&'static str, &'static str) {
     if matching {
         (
             "Additional check",
-            "Optional. A command run in the project's folder after the instruction match, in every round; it passes when it exits 0. The instruction match is always checked, and the build succeeds only when both pass.",
+            "Optional. A command run in the project's folder once the instruction match reaches its goal, after the match in each round from then on; it passes when it exits 0. The instruction match is always checked, and the build succeeds only when both pass.",
         )
     } else {
         ("Project check", "A command every build must pass, run in the project's folder. It passes when it exits 0.")

@@ -6,7 +6,8 @@
 //! (`native_reasm_library`) isn't the program's, so it isn't counted either way. The hybrid also
 //! is run as the original was: its runs are compared with the original's when Study kept them. The
 //! share is always taken, first in every round; the person's own check is in addition to it, run
-//! after it, and both must pass. With neither runs nor a check of theirs, nothing compares its
+//! after it once the share reaches the goal (before then the program is mostly the original's
+//! assembly, so it says little), and both must pass. With neither runs nor a check of theirs, nothing compares its
 //! behaviour: that's said, and the share alone decides.
 
 use super::*;
@@ -27,7 +28,7 @@ const BUILD_SECONDS: u64 = 3600;
 /// How long one run of the hybrid may take (as Study ran the original).
 const RUN_MS: u64 = 8_000;
 
-/// Matching mode's checks for a program: only this one (the person's own, when they set one, runs after it).
+/// Matching mode's checks for a program: only this one (the person's own, when they set one, runs after it once the share is at the goal).
 pub fn checks() -> Vec<Box<dyn Check>> {
     vec![Box::new(MatchCheck)]
 }
