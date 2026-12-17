@@ -155,7 +155,9 @@ pub fn create_workspace(projects_dir: &Path, name: &str, request: &str, target_r
     let made = match (place, os_folder.as_deref()) {
         (_, Some(folder)) if opened(folder) => Some(Workspace::open(folder)),
         (_, Some(folder)) => Some(Workspace::create_os(folder, name, request, None)),
-        (Place::At(folder, _), None) if !opened(folder) && (is_os_layout(folder) || (empty(folder) && os_kind())) => {
+        // Only an operating system's: any other project in a folder already laid out (an
+        // instruction-matching rebuild's, its program in source/) is laid out as every project is.
+        (Place::At(folder, _), None) if !opened(folder) && os_kind() && (is_os_layout(folder) || empty(folder)) => {
             Some(Workspace::create_os(folder, name, request, original.as_deref()))
         }
         (Place::Projects, None) => os_in(projects_dir),

@@ -2,13 +2,13 @@
 //! ("What do you want to recreate?", "Say what you want"), big targets and one big Start button. Below it,
 //! the projects made so far.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::state::{MakeDraft, Screen};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Pick, icons, widgets};
 use craft_anything_engine::Mode;
 use craft_anything_engine::tools::web_common;
-use craft_anything_engine::workspace::{ExistingFiles, Status, TargetRef};
+use craft_anything_engine::workspace::{self, ExistingFiles, FolderState, Status, TargetRef};
 use egui::{RichText, Sense, Ui, Vec2};
 
 const SUGGESTIONS_WEB: &[&str] = &["Recreate this website", "Recreate it with darker colours"];
@@ -16,6 +16,7 @@ const SUGGESTIONS_APP: &[&str] = &["Make my own version of this app", "Recreate 
 const SUGGESTIONS_GAME: &[&str] = &["Make a game that plays like this", "Make a simpler version of this game"];
 const SUGGESTIONS_NONE: &[&str] = &["A website for my bakery", "A simple snake game"];
 const SUGGESTIONS_OS: &[&str] = &["Rebuild this operating system", "Rebuild just its kernel"];
+const SUGGESTIONS_MATCH: &[&str] = &["Rebuild it so it compiles to the same instructions", "Rebuild it in C so it compiles to the same instructions"];
 
 /// The first http(s) address in some text.
 pub fn find_url(text: &str) -> Option<String> {
@@ -363,6 +364,57 @@ fn look(app: &mut CraftApp, ui: &mut Ui, w: f32) {
     });
 }
 
+/// "Matching rebuild" picked `folder`, the project's own: the program to match is found in it
+/// (its source/, or loose at the top for the builder to sort in), and the project is made in the
+/// folder itself, laid out as every project is. A folder that's already a project carries on
+/// there. Matching reads the original's code and checks it, so Deep and High accuracy go on.
+pub fn match_folder_picked(app: &mut CraftApp, folder: std::path::PathBuf) {
+    let programs = workspace::programs_in(&folder);
+    let Some(program) = programs.first().cloned() else {
+        let place = folder.display().to_string();
+        return app.toast(
+            trf("No program was found in {folder}. Put the program to rebuild in its source folder, then pick the folder again.", &[("folder", &place)]),
+            true,
+        );
+    };
+    let (files, existing) = match workspace::folder_state(&folder) {
+        Ok(FolderState::HasFiles { names, count }) => {
+            let clash = workspace::clashes(&folder, ExistingFiles::StartFrom);
+            if !clash.is_empty() {
+                let names = clash.join(", ");
+                return app.toast(
+                    trf(
+                        "That folder already has {names}, where Craft Anything keeps its own files. Pick another folder, or move those out first.",
+                        &[("names", &names)],
+                    ),
+                    true,
+                );
+            }
+            (Some((names, count)), Some(ExistingFiles::StartFrom))
+        }
+        Ok(FolderState::Project | FolderState::Empty) => (None, None),
+        Err(e) => return app.toast(e.for_people(), true),
+    };
+    let m = &mut app.state.make;
+    m.target = TargetRef::Local { path: program };
+    (m.matching, m.match_programs) = (true, programs);
+    (m.game, m.os, m.os_here, m.editing_url, m.builder, m.found) = (false, false, false, false, None, None);
+    m.url.clear();
+    (m.folder, m.folder_files, m.folder_stack, m.existing) = (Some(folder), files, None, existing);
+    if m.request.trim().is_empty() {
+        m.request = tr(SUGGESTIONS_MATCH[0]);
+    }
+    app.set_accurate(true);
+}
+
+/// Another kind of start than "Matching rebuild": its folder was the project's, so it goes too.
+pub fn leave_matching(m: &mut MakeDraft) {
+    if std::mem::take(&mut m.matching) {
+        (m.folder, m.folder_files, m.folder_stack, m.existing) = (None, None, None, None);
+        m.match_programs.clear();
+    }
+}
+
 /// "1  What do you want to recreate?" — a numbered circle and a plain question.
 fn step_title(ui: &mut Ui, n: u32, text: &str) {
     let t = Tokens::get(ui.ctx());
@@ -420,7 +472,8 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         // A different kind of start: forget the last game's engine and the engine picked for it.
         m.found = None;
         m.builder = None;
-        (m.os, m.os_here, m.matching) = (false, false, false);
+        (m.os, m.os_here) = (false, false);
+        leave_matching(m);
     }
     match pick {
         Some(0) => {
@@ -430,11 +483,8 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         Some(1) => app.pick(Pick::TargetFile),
         Some(2) => app.pick(Pick::TargetFolder),
         Some(3) => app.pick(Pick::OsFolder),
-        // Matching reads the original's code, so it needs Deep mode, as the Deep tile sets it.
-        Some(4) => {
-            app.set_deep(true);
-            app.pick(Pick::MatchFile);
-        }
+        // The project's folder, its program found in it (`match_folder_picked`).
+        Some(4) => app.pick(Pick::MatchFolder),
         Some(_) => {
             m.target = TargetRef::None;
             m.url.clear();
@@ -454,11 +504,28 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             ui.add(egui::Label::new(RichText::new(name.clone()).font(theme::semibold(theme::BODY))).truncate()).on_hover_text(name);
             ui.add(egui::Label::new(RichText::new(crate::short_path(&path)).color(t.text_faint).size(theme::SMALL)).truncate());
         });
+        if m.matching && m.match_programs.len() > 1 {
+            // More than one program in the folder: the likeliest is picked, and any other can be.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Program to match:")).size(theme::SMALL).color(t.text_dim));
+                let name = |p: &std::path::Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let mut chosen = path.clone();
+                let combo = egui::ComboBox::from_id_salt("match-program").selected_text(name(&chosen)).show_ui(ui, |ui| {
+                    for p in &m.match_programs {
+                        ui.selectable_value(&mut chosen, p.clone(), name(p)).on_hover_text(p.display().to_string());
+                    }
+                });
+                widgets::named(combo.response, "Program to match");
+                if chosen != path {
+                    m.target = TargetRef::Local { path: chosen };
+                }
+            });
+        }
         if m.matching {
             let goal = app.settings.match_goal();
             ui.label(
                 RichText::new(crate::i18n::trf(
-                    "It's rebuilt in Deep mode with the original's own compiler and flags, and each check scores the share of its instructions matched (goal {goal}%).",
+                    "It's rebuilt with Deep and High accuracy on, using the original's own compiler and flags, and each check scores the share of its instructions matched (goal {goal}%).",
                     &[("goal", &format!("{goal:.0}"))],
                 ))
                 .size(theme::SMALL)
@@ -579,9 +646,18 @@ pub fn site_name(params: &serde_json::Value) -> String {
     host.strip_suffix('/').unwrap_or(host).to_string()
 }
 
+/// Why Clean room and High accuracy can't be changed for a matching rebuild.
+const LOCKED: &str = "A matching rebuild always uses Deep and High accuracy.";
+
 /// Clean room or Deep for what is recreated: the title bar's switch, as a plain choice.
 fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    // A matching rebuild reads the original's code and proves each routine matches: Deep and
+    // High accuracy stay on while it's picked, whatever else turned them off.
+    let locked = app.state.make.matching && matches!(app.state.make.target, TargetRef::Local { .. });
+    if locked && !(app.settings.deep_mode && app.settings.accurate_mode) {
+        app.set_accurate(true);
+    }
     // The app's one setting (the title bar's switch), not this project's: said where it's chosen.
     let mut accurate = None;
     ui.horizontal(|ui| {
@@ -593,7 +669,9 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut on = app.settings.accurate_mode;
                 let blurb = tr("Deep, and the build proves it matches the original: its names, interfaces and important routines.");
-                if widgets::toggle(ui, &mut on, "High accuracy").on_hover_text(blurb).changed() {
+                let toggle = ui.add_enabled_ui(!locked, |ui| widgets::toggle(ui, &mut on, "High accuracy")).inner;
+                let toggle = if locked { toggle.on_disabled_hover_text(tr(LOCKED)) } else { toggle.on_hover_text(blurb) };
+                if toggle.changed() {
                     accurate = Some(on);
                 }
             });
@@ -613,11 +691,20 @@ fn look_inside(app: &mut CraftApp, ui: &mut Ui) {
             (false, "shield-check", "Clean room", "Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art."),
             (true, "microscope", "Deep", "Craft Anything reads its code and files with every tool it has. For your private use."),
         ] {
-            if widgets::choice_tile(ui, size, icon, label, blurb, deep == on).clicked() {
+            let tile = ui.add_enabled_ui(on || !locked, |ui| widgets::choice_tile(ui, size, icon, label, blurb, deep == on)).inner;
+            let tile = if locked { tile.on_disabled_hover_text(tr(LOCKED)) } else { tile };
+            if tile.clicked() {
                 pick = Some(on);
             }
         }
     });
+    if locked {
+        ui.add_space(theme::space::XS);
+        ui.horizontal(|ui| {
+            icons::show(ui, "lock", theme::icon::SM, t.text_faint);
+            ui.label(RichText::new(tr(LOCKED)).size(theme::SMALL).color(t.text_dim));
+        });
+    }
     match pick {
         // Clean room here is a plain choice: High accuracy (which needs Deep) goes off with it.
         Some(false) => {
@@ -660,6 +747,7 @@ fn suggestions(app: &mut CraftApp, ui: &mut Ui) {
     let list = match resolve_target(&app.state.make) {
         TargetRef::Website { .. } => SUGGESTIONS_WEB,
         TargetRef::Local { .. } if app.state.make.os => SUGGESTIONS_OS,
+        TargetRef::Local { .. } if app.state.make.matching => SUGGESTIONS_MATCH,
         TargetRef::Local { .. } if app.state.make.game => SUGGESTIONS_GAME,
         TargetRef::Local { .. } => SUGGESTIONS_APP,
         TargetRef::None => SUGGESTIONS_NONE,

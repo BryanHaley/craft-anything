@@ -4651,6 +4651,53 @@ fn start_makes_an_os_folder_its_own_project() {
     assert!(folder.join("bin").is_dir() && folder.join("scratch").is_dir() && !folder.join("supporting").exists(), "support/ is used as it is");
 }
 
+/// "Matching rebuild" takes the project's folder: its program is found in source/, the request is
+/// filled in, Deep and High accuracy stay on (Clean room can't be picked), and Start makes the
+/// project in that folder with the usual layout, not an operating system's, and a match goal.
+#[test]
+fn a_matching_rebuild_is_its_folder_with_deep_and_high_accuracy_locked() {
+    use craft_anything_ai::rebuild::StandIns;
+    use craft_anything_engine::workspace::{Layout, TargetRef};
+    let (d, f) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let folder = f.path().join("game");
+    for sub in ["source/Data", "supporting", "scratch"] {
+        std::fs::create_dir_all(folder.join(sub)).unwrap();
+    }
+    let mut exe = b"MZ".to_vec();
+    exe.resize(4096, 0);
+    std::fs::write(folder.join("source").join("Game.exe"), &exe).unwrap();
+    std::fs::write(folder.join("source").join("Engine.dll"), &exe).unwrap();
+    std::fs::write(folder.join("source").join("Data").join("level.dat"), b"data").unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
+        let mut a = stand_in_app(dir, &r);
+        (a.settings.deep_mode, a.settings.accurate_mode) = (false, false);
+        a.state.make.skip_ghidra = true;
+        a
+    });
+    h.run_steps(2);
+    craft_anything_ui_egui::make::match_folder_picked(h.state_mut(), folder.clone());
+    h.state_mut().state.modal = None;
+    h.run_steps(3);
+    let a = h.state();
+    assert_eq!(a.state.make.target, TargetRef::Local { path: folder.join("source").join("Game.exe") }, "the program, not a library");
+    assert!(!a.state.make.request.trim().is_empty(), "the request is filled in");
+    assert!(a.settings.deep_mode && a.settings.accurate_mode);
+    h.get_by_label("Program to match");
+    // Clean room and the switch can't turn them off while it's picked.
+    h.state_mut().settings.accurate_mode = false;
+    h.run_steps(2);
+    assert!(h.state().settings.accurate_mode, "High accuracy is put back");
+    h.get_by_label("Start").click();
+    let made = |a: &CraftApp| a.workspace.as_ref().is_some_and(|w| w.manifest.matching.is_some());
+    assert!(wait(&mut h, made), "{:?}", h.state().state.toasts);
+    let ws = h.state().workspace.clone().unwrap();
+    assert_eq!(ws.root, folder, "the folder picked is the project");
+    assert_eq!(ws.manifest.layout, Layout::Standard);
+    assert!(folder.join("rebuild").is_dir() && folder.join("bin").is_dir() && folder.join("tools").is_dir());
+}
+
 /// A long request grows the box (it once stayed at three lines with a scroll bar), and "Make the
 /// box taller" gives it most of the window, and back.
 #[test]

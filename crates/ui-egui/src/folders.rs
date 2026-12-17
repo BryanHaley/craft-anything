@@ -33,6 +33,30 @@ pub fn make_line(app: &mut CraftApp, ui: &mut Ui) {
         });
         return;
     }
+    // A matching rebuild's folder is the project, picked with its program.
+    if let (true, Some(folder)) = (d.matching, &d.folder) {
+        let place = folder.display().to_string();
+        let opened = d.folder_files.is_none() && folder.join(workspace::MANIFEST).is_file();
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "folder", theme::icon::SM, t.text_faint);
+            ui.label(RichText::new(tr("Saved in")).size(theme::SMALL).color(t.text_dim));
+            ui.add(egui::Label::new(RichText::new(&place).size(theme::SMALL).color(t.text)).truncate()).on_hover_text(&place);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(theme::space::XL);
+            let how = if opened {
+                tr("the project already there carries on")
+            } else {
+                tr("the folder you picked: its project is made there, in rebuild, bin, scratch, source, supporting and tools, with loose files sorted into them")
+            };
+            ui.label(RichText::new(how).size(theme::SMALL).color(t.text_dim));
+            ui.label(RichText::new("·").size(theme::SMALL).color(t.text_faint));
+            if widgets::link(ui, "Pick another folder…").clicked() {
+                app.pick(Pick::MatchFolder);
+            }
+        });
+        return;
+    }
     let (place, how) = match &d.folder {
         Some(f) => (
             f.display().to_string(),

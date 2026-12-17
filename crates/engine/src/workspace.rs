@@ -1960,6 +1960,46 @@ pub fn is_os_layout(folder: &Path) -> bool {
     folder.join(OS_SOURCE).is_dir() && [OS_REBUILD, OS_BIN, "scratch", OS_SUPPORTING, OS_SUPPORT, OS_TOOLS].iter().any(|n| folder.join(n).is_dir())
 }
 
+/// The programs in a project folder picked for an instruction-matching rebuild, likeliest first:
+/// those in its source/ (the original), else those loose at its top, which the builder sorts
+/// into source/. A program is a Windows, ELF or Mach-O executable or library, told by its first
+/// bytes; .exe files come before libraries, then larger before smaller. The walk is bounded
+/// (depth and entries), so a huge folder can't stall the caller.
+pub fn programs_in(folder: &Path) -> Vec<PathBuf> {
+    fn is_program(p: &Path) -> bool {
+        let mut magic = [0u8; 4];
+        let read = std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
+        read.is_ok()
+            && (magic.starts_with(b"MZ")
+                || magic == *b"\x7fELF"
+                || matches!(u32::from_le_bytes(magic), 0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe | 0xbeba_feca))
+    }
+    fn walk(dir: &Path, depth: usize, budget: &mut usize, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_file() && is_program(&p) => out.push(p),
+                Ok(t) if t.is_dir() && depth > 0 => walk(&p, depth - 1, budget, out),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&folder.join(OS_SOURCE), 4, &mut 5000, &mut found);
+    if found.is_empty() {
+        walk(folder, 0, &mut 5000, &mut found);
+    }
+    let exe = |p: &PathBuf| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
+    let size = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    found.sort_by_key(|p| (!exe(p), std::cmp::Reverse(size(p))));
+    found
+}
+
 /// What the files already in a picked folder are to a new project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -2207,6 +2247,36 @@ pub fn default_projects_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A matching rebuild's folder: its programs are found by their first bytes in source/ (data
+    /// and text beside them aren't), an .exe before a larger library; with no source/ the loose
+    /// files at the top are looked at.
+    #[test]
+    fn a_folders_programs_are_found_in_source_exe_first() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join(OS_SOURCE);
+        std::fs::create_dir_all(src.join("Drivers")).unwrap();
+        let program = |len: usize| {
+            let mut b = b"MZ".to_vec();
+            b.resize(len, 0);
+            b
+        };
+        std::fs::write(src.join("Game.exe"), program(100)).unwrap();
+        std::fs::write(src.join("Big.dll"), program(1000)).unwrap();
+        std::fs::write(src.join("Drivers").join("kernel"), b"\x7fELF\x02").unwrap();
+        std::fs::write(src.join("game.cfg"), b"MZ is how it starts").unwrap();
+        std::fs::write(src.join("notes.txt"), b"hello").unwrap();
+        std::fs::write(d.path().join("Loose.exe"), program(5000)).unwrap();
+        let found = programs_in(d.path());
+        assert_eq!(found.first(), Some(&src.join("Game.exe")), "{found:?}");
+        assert!(found.contains(&src.join("Big.dll")) && found.contains(&src.join("Drivers").join("kernel")), "{found:?}");
+        assert!(!found.iter().any(|p| p.ends_with("notes.txt") || p.ends_with("Loose.exe")), "{found:?}");
+
+        let loose = tempfile::tempdir().unwrap();
+        std::fs::write(loose.path().join("Tool.EXE"), program(10)).unwrap();
+        std::fs::write(loose.path().join("readme.md"), b"#").unwrap();
+        assert_eq!(programs_in(loose.path()), vec![loose.path().join("Tool.EXE")]);
+    }
 
     /// A module is left out by its file name or a pattern, in any case, wherever it sits in the
     /// target; a pattern must cover the whole name.

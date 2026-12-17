@@ -93,6 +93,10 @@ pub struct MakeDraft {
     /// rebuild"): the project records its match goal, so its builds run in matching mode.
     #[serde(default)]
     pub matching: bool,
+    /// The programs found in the matching rebuild's folder (`workspace::programs_in`), read once
+    /// when it's picked: the target is one of them, and another can be chosen.
+    #[serde(default)]
+    pub match_programs: Vec<PathBuf>,
 }
 
 impl Default for MakeDraft {
@@ -120,6 +124,7 @@ impl Default for MakeDraft {
             os_here: false,
             check: None,
             matching: false,
+            match_programs: Vec::new(),
         }
     }
 }

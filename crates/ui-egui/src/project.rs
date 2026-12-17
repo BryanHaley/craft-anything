@@ -99,7 +99,13 @@ impl CraftApp {
             return;
         }
         // The person's own project keeps its folder's name; anything else is named for what's made.
-        let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
+        // A matching rebuild's project is the folder picked for it, so it's named for it too.
+        let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine || draft.matching);
+        // A matching rebuild reads the original's code and proves each routine: never without
+        // Deep and High accuracy.
+        if draft.matching {
+            self.set_accurate(true);
+        }
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         // An instruction-matching rebuild records its goal now, so each of its runs matches
@@ -124,7 +130,10 @@ impl CraftApp {
                 ws.set_person(|m| m.check = Some(craft_anything_engine::workspace::ProjectCheck { command, minutes: minutes.clamp(1, 1440) }))
                     .map_err(|e| e.for_people())?;
             }
-            if !attached && let Some(goal) = match_goal {
+            // A project already there becomes a matching one too, unless it has its own goal.
+            if (!attached || ws.manifest.matching.is_none())
+                && let Some(goal) = match_goal
+            {
                 ws.set_person(|m| m.matching = Some(goal)).map_err(|e| e.for_people())?;
             }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);

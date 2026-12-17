@@ -349,8 +349,9 @@ pub enum Pick {
     /// The app, game or file to rebuild.
     TargetFile,
     TargetFolder,
-    /// A program to rebuild to its own instructions (an instruction-matching rebuild).
-    MatchFile,
+    /// An instruction-matching rebuild's project folder: its program in source/ (or loose at
+    /// the top), and the project made there.
+    MatchFolder,
     /// An operating system's folder: one laid out for it, its files, or an empty one to start in.
     OsFolder,
     ProjectsDir,
@@ -1396,7 +1397,9 @@ impl CraftApp {
                 Pick::GhidraDir => pollster::block_on(d.set_title(tr("Where is Ghidra installed?")).pick_folder()),
                 Pick::TargetFile => pollster::block_on(d.set_title(tr("Pick the app, game or file to rebuild")).pick_file()),
                 Pick::TargetFolder => pollster::block_on(d.set_title(tr("Pick the app or game folder")).pick_folder()),
-                Pick::MatchFile => pollster::block_on(d.set_title(tr("Pick the program to rebuild to its own instructions")).pick_file()),
+                Pick::MatchFolder => {
+                    pollster::block_on(d.set_title(tr("Pick the project's folder (the program to rebuild is in its source folder)")).pick_folder())
+                }
                 Pick::OsFolder => pollster::block_on(d.set_title(tr("Pick the operating system's folder")).pick_folder()),
                 Pick::ProjectsDir => pollster::block_on(d.set_title(tr("Where should new projects go?")).pick_folder()),
                 Pick::ProjectFolder => pollster::block_on(d.set_title(tr("Pick the folder for this project")).pick_folder()),
@@ -2026,10 +2029,11 @@ impl CraftApp {
                             self.settings.engines.ghidra.install_dir = Some(path);
                             self.settings_changed();
                         }
-                        Pick::TargetFile | Pick::TargetFolder | Pick::MatchFile => {
+                        Pick::MatchFolder => make::match_folder_picked(self, path),
+                        Pick::TargetFile | Pick::TargetFolder => {
                             self.state.make.target = craft_anything_engine::workspace::TargetRef::Local { path: path.clone() };
                             self.state.make.game = pick == Pick::TargetFolder;
-                            self.state.make.matching = pick == Pick::MatchFile;
+                            make::leave_matching(&mut self.state.make);
                             (self.state.make.os, self.state.make.os_here) = (false, false);
                             self.state.make.editing_url = false;
                             self.state.make.builder = None;
@@ -2037,11 +2041,12 @@ impl CraftApp {
                         }
                         Pick::OsFolder => {
                             let m = &mut self.state.make;
+                            make::leave_matching(m);
                             // Where the project will be, as project::create_workspace decides it.
                             let empty = std::fs::read_dir(&path).map(|mut e| e.next().is_none()).unwrap_or(false);
                             m.os_here = path.is_dir() && (craft_anything_engine::workspace::is_os_layout(&path) || empty);
                             m.target = craft_anything_engine::workspace::TargetRef::Local { path };
-                            (m.os, m.game, m.editing_url, m.builder, m.found, m.matching) = (true, false, false, None, None, false);
+                            (m.os, m.game, m.editing_url, m.builder, m.found) = (true, false, false, None, None);
                         }
                         Pick::ProjectsDir => {
                             self.settings.projects_dir = Some(path);
