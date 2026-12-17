@@ -848,7 +848,8 @@ fn moved_check(folder: &Path, split: &Split, original: &[u8], port: &reasm::Port
         let i = i as u64;
         let b = built.get(i as usize).copied();
         if in_any(&old, i) {
-            if b != Some(fill) {
+            // The old place is filled, or kept as the original's code (`Facts::keep_old`).
+            if b != Some(if port.facts.keep_old { o } else { fill }) {
                 not_filled += 1;
             }
         } else if !in_any(&rewritten, i) && !in_data_field(i) && b != Some(o) {
@@ -900,10 +901,39 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let extents = craft_anything_formats::eh_frame::fde_ranges(&img.bin, &img.data);
     let mut all: BTreeSet<u64> = seeds.iter().copied().collect();
     let mut pending: Vec<u64> = extents.iter().map(|&(s, _)| s).collect();
+    // Code the container's relocated fields point to (a function only called through a pointer)
+    // is a start too: left as bytes, its relative calls would keep their old distances when the
+    // moved build moves what they call.
+    let pointed: BTreeSet<u64> = {
+        let spans = reasm::code_spans(&img);
+        let in_code = |a: u64| {
+            let i = spans.partition_point(|&(s, _)| s <= a);
+            i > 0 && a < spans[i - 1].1
+        };
+        let facts = craft_anything_analysis::reasm_portable::facts(&img, &in_code);
+        // The values the proven fields hold (a relocated pointer's target), and the code the
+        // header's fields name.
+        let mut v: BTreeSet<u64> = facts
+            .sites
+            .iter()
+            .filter_map(|(&at, &width)| {
+                let b = img.read(at, usize::from(width))?;
+                match *b {
+                    [b0, b1, b2, b3] => Some(u64::from(u32::from_le_bytes([b0, b1, b2, b3]))),
+                    [b0, b1, b2, b3, b4, b5, b6, b7] => Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
+                    _ => None,
+                }
+            })
+            .filter(|&a| in_code(a))
+            .collect();
+        v.extend(facts.names);
+        v
+    };
     for _ in 0..SEED_ROUNDS {
         let before = all.len();
         all.extend(pending.drain(..));
         all.extend(reasm::gap_seeds(&img, &prog, &extents, MAX_SEEDS));
+        all.extend(reasm::pointer_seeds(&img, &prog, &extents, &pointed, MAX_SEEDS));
         if all.len() == before || Instant::now() >= deadline {
             break;
         }

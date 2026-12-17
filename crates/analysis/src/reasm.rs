@@ -312,6 +312,32 @@ pub fn gap_seeds(img: &Image, prog: &Program, extents: &[(u64, u64)], max: usize
     seeds
 }
 
+/// More functions: the code addresses the container proves a field holds (`names`: a relocated
+/// pointer in data, a pointer operand), where no instruction found starts or runs and an
+/// instruction decodes, outside jump tables; at most `max`. Code reached only through a pointer
+/// (FDNY's D3DDrv.dll: the C runtime's floating-point set-up, called through `_FPinit`) was left
+/// as bytes, and the relative calls in it kept their old distances when the moved build moved
+/// what they call, so the DLL failed to start.
+pub fn pointer_seeds(img: &Image, prog: &Program, extents: &[(u64, u64)], names: &BTreeSet<u64>, max: usize) -> Vec<u64> {
+    if img.mode.is_none() || img.bin.format == craft_anything_formats::Format::Raw {
+        return Vec::new();
+    }
+    let starts = instruction_starts(img, prog, extents);
+    let tables: Vec<(u64, u64)> =
+        prog.functions.values().flat_map(|f| f.jump_tables.iter().map(|t| (t.table, t.table + u64::from(t.entry_size) * t.targets.len() as u64))).collect();
+    let in_code: Vec<(u64, u64)> = code_ranges(img).into_iter().map(|(_, a, l)| (a, a + l)).collect();
+    names
+        .iter()
+        .copied()
+        .filter(|&a| in_code.iter().any(|&(s, e)| a >= s && a < e))
+        .filter(|&a| !tables.iter().any(|&(s, e)| a >= s && a < e))
+        // Not where a found instruction starts or runs.
+        .filter(|&a| starts.range(..=a).next_back().is_none_or(|(&s, &l)| a >= s + u64::from(l)))
+        .filter(|&a| img.decode(a, false).is_some())
+        .take(max)
+        .collect()
+}
+
 /// The Thumb functions found code names: words its PC-relative loads read (a literal pool) that
 /// point into the program with the Thumb bit set, where a Thumb instruction decodes. That is how
 /// ARM code reaches Thumb code (`ldr r0, =f+1; bx r0`) and how Thumb code passes a function by
@@ -463,6 +489,11 @@ struct Naming {
     fields: BTreeMap<u64, Field>,
     /// Absolute symbols named.
     absolutes: RefCell<BTreeSet<u64>>,
+    /// x86 relative calls and jumps in bytes no instruction found covers (code reached only some
+    /// way the analysis didn't follow): their 32-bit distance's address → the piece they reach.
+    /// Written as distances to that piece's label, so they follow it when code moves; copied,
+    /// they kept their old distances and FDNY's moved game crashed.
+    branches: BTreeMap<u64, u64>,
 }
 
 impl Naming {
@@ -828,7 +859,8 @@ impl Writer<'_> {
         let label = labels_from.and_then(|f| n.needs.range(f..vma + len).next().map(|&a| a - vma));
         let field = n.fields.range(lma..lma + len).next().map(|(&o, _)| o - lma);
         let site = if self.unloaded { None } else { n.sites.range(vma..vma + len).next().map(|(&a, _)| a - vma) };
-        [label, field, site].into_iter().flatten().min()
+        let branch = if self.unloaded { None } else { n.branches.range(vma..vma + len).next().map(|(&a, _)| a - vma) };
+        [label, field, site, branch].into_iter().flatten().min()
     }
 
     /// What is at `at`: its label (when `labels`), then a field or an address field that fits in
@@ -860,9 +892,15 @@ impl Writer<'_> {
             self.record(code, vma, lma, w);
             return u64::from(w);
         }
+        if let Some(&t) = n.branches.get(&vma).filter(|_| !self.unloaded && left >= 4) {
+            let _ = writeln!(out, "\t.long L_{t:x} - . - 4");
+            *lines += 1;
+            self.record(code, vma, lma, 4);
+            return 4;
+        }
         // Only a label here: the bytes go on from it. Past a field or address field that didn't
         // fit, one byte at a time.
-        if !n.fields.contains_key(&lma) && (self.unloaded || !n.sites.contains_key(&vma)) {
+        if !n.fields.contains_key(&lma) && (self.unloaded || !n.sites.contains_key(&vma) && !n.branches.contains_key(&vma)) {
             return 0;
         }
         let start = usize::try_from(lma).unwrap_or(usize::MAX);
@@ -896,6 +934,30 @@ impl Writer<'_> {
             }
             k = e + self.event(img, out, &mut lines, Span { vma: vma + e, lma: lma + e, len: len - e }, false, false).max(1);
         }
+    }
+}
+
+/// The x86 `call rel32` and `jmp rel32` in [`start`, `end`)'s bytes that no instruction found
+/// covers, whose target is another piece's start, into `n.branches`. Only a whole piece's start
+/// counts, so bytes that only look like a branch (data) are very unlikely to be taken for one.
+fn gap_branches(img: &Image, starts: &BTreeMap<u64, u8>, start: u64, end: u64, n: &mut Naming) {
+    let covered = |a: u64| starts.range(..=a).next_back().is_some_and(|(&s, &l)| a < s + u64::from(l));
+    let mut a = start;
+    while a + 5 <= end {
+        if covered(a) {
+            a = starts.range(..=a).next_back().map_or(a + 1, |(&s, &l)| s + u64::from(l));
+            continue;
+        }
+        let Some(&[op, b0, b1, b2, b3]) = img.read(a, 5) else { break };
+        if (op == 0xE8 || op == 0xE9) && !(a + 1..a + 5).any(covered) && n.sites.range(a.saturating_sub(7)..a + 5).next().is_none() {
+            let target = (a + 5).wrapping_add_signed(i64::from(i32::from_le_bytes([b0, b1, b2, b3])));
+            if n.pieces.contains_key(&target) && !(start..end).contains(&target) {
+                n.branches.insert(a + 1, target);
+                a += 5;
+                continue;
+            }
+        }
+        a += 1;
     }
 }
 
@@ -1129,7 +1191,10 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
         for (i, s) in sections.iter().enumerate() {
             let _ = writeln!(script, "  {} {:#x} : AT({:#x}) {{", s.name, s.vma, s.lma);
             for p in pieces.iter().filter(|p| p.out == i) {
-                if moving(p) {
+                if moving(p) && port.facts.keep_old {
+                    let _ = writeln!(filler, "\t.section .f_{:x},\"ax\"\n\t.incbin \"{}\", {:#x}, {:#x}", p.lma, opts.original, p.lma, p.len);
+                    let _ = writeln!(script, "    *(.f_{:x})", p.lma);
+                } else if moving(p) {
                     let _ = writeln!(filler, "\t.section .f_{:x},\"ax\"\n\t.fill {:#x}, 1, {fill:#x}", p.lma, p.len);
                     let _ = writeln!(script, "    *(.f_{:x})", p.lma);
                 } else {
@@ -1207,6 +1272,7 @@ fn naming_for(
         sites: port.facts.sites.clone(),
         fields: port.facts.fields.clone(),
         absolutes: RefCell::new(BTreeSet::new()),
+        branches: BTreeMap::new(),
     };
     let Some(first) = parts.first() else { return n };
     let img = first.img;
@@ -1218,6 +1284,16 @@ fn naming_for(
     };
     for p in plan {
         n.needs.insert(p.span.vma);
+    }
+    for p in plan {
+        let part = p.func.as_ref().map_or(0, |f| f.1);
+        if let Some(&Part { img: pimg, mode, starts, .. }) = parts.get(part)
+            && mode.is_x86()
+        {
+            gap_branches(pimg, starts, p.span.vma, p.span.vma + p.span.len, &mut n);
+        }
+    }
+    for p in plan {
         let part = p.func.as_ref().map_or(0, |f| f.1);
         let Some(&Part { img: pimg, mode, starts, .. }) = parts.get(part) else { continue };
         for (&a, &l) in starts.range(p.span.vma..p.span.vma + p.span.len) {
@@ -1393,6 +1469,22 @@ mod tests {
         assert!(gap_seeds(&raw, &rprog, &[], 10).is_empty());
     }
 
+    /// Code reached only through a pointer the container proves starts a function, so its
+    /// calls are decoded and named rather than copied as bytes with their old distances (FDNY's
+    /// D3DDrv.dll failed to start once its moved build moved what those calls reach).
+    #[test]
+    fn code_a_proven_pointer_reaches_starts_a_function() {
+        // f: xor eax, eax; ret. g, which only a pointer reaches: call f; ret.
+        let code = vec![0x31, 0xC0, 0xC3, 0xE8, 0xF8, 0xFF, 0xFF, 0xFF, 0xC3];
+        let (img, prog) = analysed(code.clone(), Mode::X32, 0x1000, &[0x1000], true);
+        let names: BTreeSet<u64> = [0x1000, 0x1001, 0x1003, 0x9000].into_iter().collect();
+        // Not f, already found; not inside f's xor; not outside the code.
+        assert_eq!(pointer_seeds(&img, &prog, &[], &names, 10), vec![0x1003]);
+        // A cartridge's raw image gets none, as for gaps.
+        let (raw, rprog) = analysed(code, Mode::X32, 0x1000, &[0x1000], false);
+        assert!(pointer_seeds(&raw, &rprog, &[], &names, 10).is_empty());
+    }
+
     #[test]
     fn a_known_function_range_is_decoded_where_the_analysis_stops() {
         // jmp eax, which the analysis can't follow, then the rest of the function.
@@ -1512,6 +1604,25 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         assert!(s.data_fields.is_empty(), "{:?}", s.data_fields);
+    }
+
+    #[test]
+    fn a_call_in_bytes_no_instruction_covers_follows_the_function_it_reaches() {
+        // f: ret. g: ret, then a call to f the analysis never reached (code only a pointer it
+        // can't see leads to), then padding up to h: ret. Copied as bytes, the call kept its old
+        // distance when the code moved and ran into the filled old place.
+        let mut code = vec![0xC3, 0xC3, 0xE8, 0xF9, 0xFF, 0xFF, 0xFF];
+        code.resize(0x10, 0xCC);
+        code.push(0xC3);
+        let (img, prog) = analysed(code, Mode::X32, 0x1000, &[0x1000, 0x1001, 0x1010], true);
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts: crate::reasm_portable::Facts::default(), pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        let all: String = s.files.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(all.contains("L_1000 - . - 4"), "{all}");
+        assert_eq!(s.address_fields.get(&0x1003), Some(&4));
     }
 
     #[test]

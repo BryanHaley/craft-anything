@@ -36,6 +36,10 @@ pub struct Facts {
     pub script: Vec<String>,
     /// What the moved layout can't do, said plainly.
     pub notes: Vec<String>,
+    /// The moved build keeps the code's old place as the original's code rather than filling
+    /// it: a program with no base relocations proves no pointer to its code, so a pointer it
+    /// keeps (a vtable, a callback, the C runtime's start-up tables) still reaches working code.
+    pub keep_old: bool,
 }
 
 fn u16_at(d: &[u8], at: usize) -> Option<u64> {
@@ -213,6 +217,14 @@ fn pe(d: &[u8], in_code: &dyn Fn(u64) -> bool) -> Facts {
         f.moving = code;
         f.moved_at = Some((vma, lma));
         f.moved_align = file_align.max(1);
+        // FDNY's game has no base relocations: every function pointer in its data kept its old
+        // value and ran into the filled old place.
+        if dir(5).is_none_or(|(r, s)| r == 0 || s == 0) {
+            f.keep_old = true;
+            f.notes.push(
+                "The program has no base relocations, so nothing proves which numbers in it are addresses of its code: the moved build keeps the original code in its old place, where a pointer it can't name (a vtable, a callback) still leads. Code reached that way is the original's, not the rebuild's.".into(),
+            );
+        }
         f.script.push(format!("__moved_fsize = ALIGN(__moved_size, {:#x});", file_align.max(1)));
         f.script.push(format!("__moved_image = ALIGN(__moved_vma + __moved_size - {base:#x}, {:#x});", sect_align.max(1)));
         let keep = |at: usize, len: usize, moved: String, f: &mut Facts| {
