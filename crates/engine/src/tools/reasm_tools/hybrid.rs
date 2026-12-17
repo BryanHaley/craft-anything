@@ -228,7 +228,7 @@ fn set_up(ctx: &Ctx<'_>, folder: &Path) -> Result<(Compiler, Vec<String>, String
         )
     })?;
     let setup_rec = rec.setup.as_ref();
-    let found = setup_rec.and_then(|s| s.compiler.clone()).ok_or_else(|| {
+    let found = rec.set_up_compiler().ok_or_else(|| {
         ToolError::new(ErrorCode::FeatureMissing, "toolchain.json sets up no compiler")
             .with_remediation("Set one up: engines_compilers_list, engines_compiler_install or engines_compiler_ask, with save.")
     })?;

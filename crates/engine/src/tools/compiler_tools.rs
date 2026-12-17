@@ -186,7 +186,21 @@ fn wanted(ctx: &Ctx<'_>, family: &Option<String>, version: &Option<String>, modu
         if setup::program(&f).is_none() {
             return Err(ToolError::invalid(format!("{f:?} isn't a compiler family the catalogue can find: {}", setup::families().join(", "))));
         }
-        let processor = record_of(ctx, module).and_then(|r| r.processor);
+        let rec = record_of(ctx, module);
+        let processor = rec.as_ref().and_then(|r| r.processor.clone());
+        // The family given is the original's: its version comes from toolchain.json unless one
+        // is given. The FDNY builder gave msvc alone, every compiler found came out unclear, and
+        // save took Visual Studio 2022 (it names x86) over the original's 13.00.9466 in tools/.
+        if let Some(c) = rec.and_then(|r| r.compiler).filter(|c| c.family == f) {
+            return Ok(Wanted {
+                stated: c.confidence == "stated",
+                family: Some(f),
+                version: version.clone().or(c.version),
+                product: if version.is_some() { None } else { c.product },
+                processor,
+                from: "given, with toolchain.json's version (the original's)".into(),
+            });
+        }
         return Ok(Wanted { family: Some(f), version: version.clone(), product: None, processor, from: "given".into(), stated: false });
     }
     let rec = record_of(ctx, module);
@@ -609,6 +623,32 @@ fn engines_compiler_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A family given alone is the original's when toolchain.json says so: its version is wanted,
+    /// so the original's compiler counts as the same, not as one of many unclear ones (FDNY's
+    /// builder gave msvc, and save took Visual Studio 2022 over Visual C++ 13.00.9466).
+    #[test]
+    fn a_family_given_alone_wants_the_originals_version() {
+        let dir = crate::testing::temp_dir();
+        let ws = crate::workspace::Workspace::create(&dir, "rom", "r", crate::workspace::TargetRef::None).unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(crate::inbox::InboxDir(ws.inbox_dir())));
+        let tc = ws.app_dir().join(accuracy::DIR);
+        std::fs::create_dir_all(&tc).unwrap();
+        let compiler = json!({"family": "msvc", "name": "Microsoft Visual C++", "version": "13.00.9466", "product": "Visual Studio .NET 2002", "confidence": "high", "because": []});
+        std::fs::write(
+            tc.join(accuracy::TOOLCHAIN),
+            json!({"version": 3, "original": "game.exe", "sha256": "", "compiler": compiler, "tells": []}).to_string(),
+        )
+        .unwrap();
+        let list = |p: Value| e.call(LIST_TOOL, p, crate::CallOptions::new(crate::Caller::Agent)).unwrap_or_else(|e| panic!("{e:?}")).to_json();
+        let summary = |v: &Value| v["result"]["summary"].as_str().unwrap_or_default().to_string();
+        let alone = list(json!({"family": "msvc", "seconds": 1, "folders": [dir.display().to_string()]}));
+        assert!(summary(&alone).contains("13.00.9466"), "{alone}");
+        // A version given is the one wanted.
+        let given = list(json!({"family": "msvc", "version": "19.38", "seconds": 1, "folders": [dir.display().to_string()]}));
+        assert!(summary(&given).contains("19.38") && !summary(&given).contains("13.00.9466"), "{given}");
+    }
 
     /// The question says why it can't be downloaded, the steps, and what to give back.
     #[test]

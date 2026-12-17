@@ -230,15 +230,8 @@ fn set_up_command(ctx: &Ctx<'_>, module: Option<&str>, env: &mut BTreeMap<String
     };
     let ws = workspace(ctx).map_err(|_| none())?;
     let rec = accuracy::read_toolchain(&accuracy::toolchain_path(&ws.app_dir(), module).map_err(ToolError::invalid)?).map_err(|_| none())?;
-    let setup = rec.setup.as_ref();
-    let (program, family, runs_in) = match setup.and_then(|s| s.compiler.as_ref()) {
-        Some(c) => (c.program.clone(), c.family.clone(), c.runs_in.clone()),
-        None => {
-            let probe = setup.and_then(|s| s.probe.as_ref()).ok_or_else(none)?;
-            let family = rec.compiler.as_ref().map(|c| c.family.clone()).ok_or_else(none)?;
-            (probe.program.clone(), family, probe.runs_in.clone())
-        }
-    };
+    let found = rec.set_up_compiler().ok_or_else(none)?;
+    let (program, family, runs_in) = (found.program, found.family, found.runs_in);
     if runs_in != "host" {
         return Err(ToolError::invalid(format!("give command: the compiler set up runs in {runs_in}, and only one on this computer is filled in")));
     }

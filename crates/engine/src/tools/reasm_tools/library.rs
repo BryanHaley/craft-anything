@@ -154,7 +154,7 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                 ToolError::new(ErrorCode::FeatureMissing, format!("The libraries are the set-up compiler's, and there's no toolchain.json ({e})"))
                     .with_remediation("Set a compiler up first (engines_compilers_list with save), or give archives.")
             })?;
-            let found = rec.setup.and_then(|s| s.compiler).ok_or_else(|| {
+            let found = rec.set_up_compiler().ok_or_else(|| {
                 ToolError::new(ErrorCode::FeatureMissing, "toolchain.json sets up no compiler, so its libraries aren't known")
                     .with_remediation("Set one up (engines_compilers_list with save), or give archives.")
             })?;

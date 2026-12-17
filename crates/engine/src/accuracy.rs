@@ -633,6 +633,40 @@ pub struct ToolchainRecord {
     pub setup: Option<SetupRecord>,
 }
 
+impl ToolchainRecord {
+    /// The compiler the build uses: the program a passed probe ran (it compiled like the
+    /// original), else the one set up (`setup.compiler`), else the program the last probe ran; a
+    /// probe's is of the family it named (or the original's). The FDNY builder gave
+    /// native_compiler_probe the program itself, so only the probe named it, and the trial, the
+    /// library pass and the hybrid build each refused for want of a compiler set up; then a save
+    /// set up Visual Studio 2022 beside the probe that passed with Visual C++ 13.00.9466, and the
+    /// library pass read 2022's libraries.
+    pub fn set_up_compiler(&self) -> Option<FoundCompiler> {
+        let setup = self.setup.as_ref()?;
+        let probe = setup.probe.as_ref();
+        let passed = probe.filter(|p| p.result == "passed");
+        match (&setup.compiler, passed) {
+            (Some(c), Some(p)) if c.program != p.program || c.runs_in != p.runs_in => {}
+            (Some(c), _) => return Some(c.clone()),
+            (None, _) => {}
+        }
+        let probe = probe?;
+        let named = probe.named.as_ref();
+        let family = named.map(|n| n.family.clone()).or_else(|| self.compiler.as_ref().map(|c| c.family.clone()))?;
+        Some(FoundCompiler {
+            family,
+            program: probe.program.clone(),
+            runs_in: probe.runs_in.clone(),
+            found_by: "given".into(),
+            target: None,
+            version: named.and_then(|n| n.version.clone()),
+            product: named.and_then(|n| n.product.clone()),
+            banner: String::new(),
+            sameness: None,
+        })
+    }
+}
+
 /// How the original's debug information says it was built: the flags most of the program's own
 /// objects were compiled with, and the compiler that recorded them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -878,6 +912,26 @@ fn schema<T: JsonSchema>() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compiler a passed probe ran is the build's, over another set up beside it; a probe
+    /// that didn't pass leaves the one set up (FDNY: a save set up Visual Studio 2022 beside a
+    /// probe that passed with Visual C++ 13.00.9466).
+    #[test]
+    fn the_build_uses_the_compiler_its_probe_passed_with() {
+        let rec = |result: &str| -> ToolchainRecord {
+            serde_json::from_value(serde_json::json!({
+                "version": 3, "original": "D3DDrv.dll", "sha256": "",
+                "compiler": {"family": "msvc", "name": "Microsoft Visual C++", "version": "13.00.9466", "confidence": "high", "because": []},
+                "setup": {
+                    "compiler": {"family": "msvc", "program": "C:/VS2022/cl.exe", "runs_in": "host", "found_by": "vswhere", "version": "19.38.33134"},
+                    "probe": {"result": result, "why": "", "program": "D:/fdny/tools/VC7/bin/CL.EXE", "runs_in": "host", "flags": [], "flags_from": "", "commands": [], "at_ms": 0},
+                },
+            }))
+            .unwrap()
+        };
+        assert_eq!(rec("passed").set_up_compiler().unwrap().program, "D:/fdny/tools/VC7/bin/CL.EXE");
+        assert_eq!(rec("failed").set_up_compiler().unwrap().program, "C:/VS2022/cl.exe");
+    }
     use serde_json::json;
 
     /// An audit reads one function at a time: its whole body, braces in strings, characters and
