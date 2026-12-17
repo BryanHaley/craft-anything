@@ -1433,9 +1433,10 @@ impl Worker {
             let kind_checks = kinds::checks_for(kind, ws, self.engine.session().matching());
             let not_good = checks.iter().find(|c| !c.good(opts.good_enough) && kinds::can_refine(&kind_checks, c));
             // A matching build whose best share hasn't risen in the project's stall limit stops,
-            // and says why: never a pass.
+            // and says why: never a pass. Only while the share is what falls short: at the goal,
+            // the person's additional check failing isn't the share stalling.
             if matching
-                && not_good.is_some()
+                && not_good.is_some_and(|c| c.check == kinds::matching::ID)
                 && let Some(best) = kinds::matching::stalled(&ws.manifest.checks, round, match_goal.stall_rounds)
             {
                 return Err(ToolError::new(ErrorCode::OverLimit, kinds::matching::stall_message(ws, best, round, match_goal)).with_remediation(

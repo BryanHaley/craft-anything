@@ -6605,3 +6605,18 @@ fn the_stop_files_are_the_projects_own() {
     use craft_anything_engine::workspace::OWN_NAMES;
     assert!(OWN_NAMES.contains(&craft_anything_engine::tools::deep::STOPPED) && OWN_NAMES.contains(&craft_anything_engine::tools::deep::STOP_LOCK));
 }
+
+/// In instruction matching the share is always taken, first: a check of the person's is in
+/// addition to it, so one that would fail doesn't come before the match or stand in for it.
+#[test]
+fn a_matching_build_is_held_to_the_match_before_the_persons_additional_check() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Game", "The same instructions", TargetRef::Local { path: d.path().join("Game.exe") }).unwrap();
+    ws.set_person(|m| m.check = Some(craft_anything_engine::workspace::ProjectCheck { command: "exit 1".into(), minutes: 1 })).unwrap();
+    let plain = check_worker(&ws, true).run_checks(&ws, &GameKind, 1).unwrap();
+    assert_eq!(plain[0].check, kinds::project_check::ProjectCommandCheck::ID, "outside matching the person's check is first");
+    let w = check_worker(&ws, true);
+    w.engine.session().settings.matching_mode = true;
+    let checks = w.run_checks(&ws, &GameKind, 2).unwrap();
+    assert_eq!(checks[0].check, kinds::matching::ID, "{:?}", checks.iter().map(|c| &c.check).collect::<Vec<_>>());
+}

@@ -4,9 +4,10 @@
 //! scores every C function against the original's instructions, and holds the share of the
 //! program's own instructions that match to the project's goal. The toolchain's library code
 //! (`native_reasm_library`) isn't the program's, so it isn't counted either way. The hybrid also
-//! has to behave like the original: its runs are compared with the original's when Study kept
-//! them, and the person's own check runs first; with neither, nothing compares its behaviour, which
-//! is said and keeps it from passing.
+//! is run as the original was: its runs are compared with the original's when Study kept them. The
+//! share is always taken, first in every round; the person's own check is in addition to it, run
+//! after it, and both must pass. With neither runs nor a check of theirs, nothing compares its
+//! behaviour: that's said, and the share alone decides.
 
 use super::*;
 use craft_anything_engine::tools::reasm_tools::read_library;
@@ -26,7 +27,7 @@ const BUILD_SECONDS: u64 = 3600;
 /// How long one run of the hybrid may take (as Study ran the original).
 const RUN_MS: u64 = 8_000;
 
-/// Matching mode's checks for a program: only this one (behind the person's own).
+/// Matching mode's checks for a program: only this one (the person's own, when they set one, runs after it).
 pub fn checks() -> Vec<Box<dyn Check>> {
     vec![Box::new(MatchCheck)]
 }
@@ -341,12 +342,7 @@ fn behaviour(cx: &CheckCx, folder: &Path, hybrid: &Value, r: &mut CheckResult) -
     }
     let originals = runs::captured(cx.ws);
     if originals.is_empty() {
-        if cx.ws.manifest.check.is_none() {
-            r.unknowns.push(
-                "Nothing compares the hybrid's behaviour with the original's: Study kept no runs of it, and the project has no check of the person's (project_check_set) to run it."
-                    .into(),
-            );
-        }
+        no_behaviour_compared(cx, r);
         return Ok(());
     }
     let Some(program) = hybrid.get("program").and_then(Value::as_str).map(|p| folder.join(p)) else {
@@ -356,17 +352,22 @@ fn behaviour(cx: &CheckCx, folder: &Path, hybrid: &Value, r: &mut CheckResult) -
     behaviour_of(cx, &program, r)
 }
 
+/// Said when nothing compares the rebuild's behaviour (Study kept no runs, and the person set no
+/// check of their own): the share alone decides, as the instruction match always does, and the
+/// note says so rather than keeping a build at its goal from passing.
+fn no_behaviour_compared(cx: &CheckCx, r: &mut CheckResult) {
+    if cx.ws.manifest.check.is_none() {
+        let said = "Nothing compared the rebuild's behaviour with the original's (Study kept no runs of it, and the project has no additional check of the person's), so the instruction match alone decides.";
+        r.note = if r.note.is_empty() { said.to_string() } else { format!("{}\n{said}", r.note) };
+    }
+}
+
 /// Each of the original's kept runs repeated with `program` (the hybrid, or the main program
 /// among rebuilt modules) and compared with the original's.
 pub fn behaviour_of(cx: &CheckCx, program: &Path, r: &mut CheckResult) -> Result<(), ToolError> {
     let originals = runs::captured(cx.ws);
     if originals.is_empty() {
-        if cx.ws.manifest.check.is_none() {
-            r.unknowns.push(
-                "Nothing compares the rebuild's behaviour with the original's: Study kept no runs of it, and the project has no check of the person's (project_check_set) to run it."
-                    .into(),
-            );
-        }
+        no_behaviour_compared(cx, r);
         return Ok(());
     }
     let names: Vec<String> = [Some(runs::original_name(&cx.ws.manifest.target, true)), program.file_stem().map(|s| s.to_string_lossy().into_owned())]

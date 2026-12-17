@@ -189,19 +189,21 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
 /// long it may run (the project panel's Project check, set before the project starts).
 fn check_line(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    // A matching rebuild's own check is in addition to the instruction match, which always runs.
+    let matching = app.state.make.matching && matches!(app.state.make.target, TargetRef::Local { .. });
     let Some((command, minutes)) = app.state.make.check.as_mut() else {
         ui.horizontal(|ui| {
             ui.add_space(theme::space::XL);
-            if widgets::link(ui, "Add a check of your own…").clicked() {
+            let add = if matching { "Add a check in addition to the instruction match…" } else { "Add a check of your own…" };
+            if widgets::link(ui, add).clicked() {
                 app.state.make.check = Some((String::new(), craft_anything_engine::workspace::CHECK_MINUTES));
             }
         });
         return;
     };
-    widgets::caption(ui, "Project check");
-    ui.label(
-        RichText::new(tr("A command every build must pass, run in the project's folder. It passes when it exits 0.")).size(theme::SMALL).color(t.text_faint),
-    );
+    let (caption, about) = check_words(matching);
+    widgets::caption(ui, caption);
+    ui.label(RichText::new(tr(about)).size(theme::SMALL).color(t.text_faint));
     ui.add_space(theme::space::XS);
     let field = ui.add(
         egui::TextEdit::singleline(command)
@@ -219,6 +221,19 @@ fn check_line(app: &mut CraftApp, ui: &mut Ui) {
     });
     if remove {
         app.state.make.check = None;
+    }
+}
+
+/// The person's own check's name and what it does: in an instruction-matching rebuild it's in
+/// addition to the instruction match, which every round checks first whatever it says.
+pub fn check_words(matching: bool) -> (&'static str, &'static str) {
+    if matching {
+        (
+            "Additional check",
+            "Optional. A command run in the project's folder after the instruction match, in every round; it passes when it exits 0. The instruction match is always checked, and the build succeeds only when both pass.",
+        )
+    } else {
+        ("Project check", "A command every build must pass, run in the project's folder. It passes when it exits 0.")
     }
 }
 
@@ -395,8 +410,11 @@ pub fn match_folder_picked(app: &mut CraftApp, folder: std::path::PathBuf) {
         Ok(FolderState::Project | FolderState::Empty) => (None, None),
         Err(e) => return app.toast(e.for_people(), true),
     };
+    // A folder that's already a matching project shows the goal it's held to.
+    let held = workspace::Workspace::open(&folder).ok().and_then(|w| w.manifest.matching).map(|g| g.goal);
     let m = &mut app.state.make;
     m.target = TargetRef::Local { path: program };
+    m.match_goal = held;
     (m.matching, m.match_programs) = (true, programs);
     (m.game, m.os, m.os_here, m.editing_url, m.builder, m.found) = (false, false, false, false, None, None);
     m.url.clear();
@@ -407,11 +425,34 @@ pub fn match_folder_picked(app: &mut CraftApp, folder: std::path::PathBuf) {
     app.set_accurate(true);
 }
 
+/// What an instruction-matching rebuild is held to: the share of the original's instructions its
+/// build compiles to, in percent, checked in every round whatever other check is added. True in
+/// the response's `changed` when the person changed it.
+pub fn match_goal_field(ui: &mut Ui, goal: &mut f64) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let field = ui
+        .horizontal(|ui| {
+            ui.label(RichText::new(tr("Instruction match goal")).size(theme::BODY).color(t.text));
+            let field = ui.add(egui::DragValue::new(goal).range(0.0..=100.0).speed(0.1).max_decimals(1).suffix("%"));
+            widgets::named(field, "Instruction match goal")
+        })
+        .inner;
+    ui.label(
+        RichText::new(tr(
+            "The share of the original's instructions the rebuild must compile to. It's checked in every round, and the build succeeds only once it's reached.",
+        ))
+        .size(theme::SMALL)
+        .color(t.text_faint),
+    );
+    field
+}
+
 /// Another kind of start than "Matching rebuild": its folder was the project's, so it goes too.
 pub fn leave_matching(m: &mut MakeDraft) {
     if std::mem::take(&mut m.matching) {
         (m.folder, m.folder_files, m.folder_stack, m.existing) = (None, None, None, None);
         m.match_programs.clear();
+        m.match_goal = None;
     }
 }
 
@@ -522,15 +563,16 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             });
         }
         if m.matching {
-            let goal = app.settings.match_goal();
             ui.label(
-                RichText::new(crate::i18n::trf(
-                    "It's rebuilt with Deep and High accuracy on, using the original's own compiler and flags, and each check scores the share of its instructions matched (goal {goal}%).",
-                    &[("goal", &format!("{goal:.0}"))],
-                ))
-                .size(theme::SMALL)
-                .color(t.text_dim),
+                RichText::new(tr("It's rebuilt with Deep and High accuracy on, using the original's own compiler and flags."))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
             );
+            ui.add_space(theme::space::XS);
+            let mut goal = m.match_goal.unwrap_or_else(|| app.settings.match_goal());
+            if match_goal_field(ui, &mut goal).changed() {
+                m.match_goal = Some(goal);
+            }
         }
         if m.os {
             // What the project will hold (workspace::Layout::Os); a folder already laid out so is used as it is.

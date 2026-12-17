@@ -110,8 +110,10 @@ impl CraftApp {
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         // An instruction-matching rebuild records its goal now, so each of its runs matches
         // (`Session::carry_on_matching`) whatever the Settings switch says later.
-        let match_goal = (draft.matching && matches!(target, TargetRef::Local { .. }))
-            .then(|| craft_anything_engine::workspace::MatchGoal { goal: self.settings.match_goal(), stall_rounds: self.settings.match_stall_rounds() });
+        let match_goal = (draft.matching && matches!(target, TargetRef::Local { .. })).then(|| craft_anything_engine::workspace::MatchGoal {
+            goal: draft.match_goal.filter(|g| g.is_finite()).map_or_else(|| self.settings.match_goal(), |g| g.clamp(0.0, 100.0)),
+            stall_rounds: self.settings.match_stall_rounds(),
+        });
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -130,11 +132,12 @@ impl CraftApp {
                 ws.set_person(|m| m.check = Some(craft_anything_engine::workspace::ProjectCheck { command, minutes: minutes.clamp(1, 1440) }))
                     .map_err(|e| e.for_people())?;
             }
-            // A project already there becomes a matching one too, unless it has its own goal.
-            if (!attached || ws.manifest.matching.is_none())
-                && let Some(goal) = match_goal
-            {
-                ws.set_person(|m| m.matching = Some(goal)).map_err(|e| e.for_people())?;
+            // The goal shown on Make (a project already there showed its own): a project already
+            // there keeps its own stall limit.
+            if let Some(goal) = match_goal {
+                let stall_rounds = ws.manifest.matching.map_or(goal.stall_rounds, |g| g.stall_rounds);
+                ws.set_person(|m| m.matching = Some(craft_anything_engine::workspace::MatchGoal { goal: goal.goal, stall_rounds }))
+                    .map_err(|e| e.for_people())?;
             }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached })
@@ -956,11 +959,10 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
 /// which passes when it exits 0. Edited here and saved with Save; the builder can't change it.
 fn project_check_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
-    widgets::caption(ui, "Project check");
+    let (caption, about) = crate::make::check_words(ws.manifest.matching.is_some());
+    widgets::caption(ui, caption);
     ui.add_space(theme::space::XXS);
-    ui.label(
-        RichText::new(tr("A command every build must pass, run in the project's folder. It passes when it exits 0.")).size(theme::SMALL).color(t.text_faint),
-    );
+    ui.label(RichText::new(tr(about)).size(theme::SMALL).color(t.text_faint));
     ui.add_space(theme::space::XS);
     let saved = ws.manifest.check.clone();
     let from_saved = || {
@@ -1003,6 +1005,30 @@ fn project_check_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     // Kept while it differs from what's saved; once saved (or matching), the saved one shows.
     app.state.check_draft = (!save).then_some((root, command, minutes));
+    ui.add_space(theme::space::MD);
+}
+
+/// What a matching project is held to: the share of the original's instructions its build must
+/// compile to, checked every round (project_match_set's goal). Saved when the field is left.
+fn match_goal_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let Some(held) = ws.manifest.matching else { return };
+    widgets::caption(ui, "Instruction match");
+    ui.add_space(theme::space::XXS);
+    // While it's edited the field holds its own value, and it's saved once, when the edit ends;
+    // after that it shows what the project holds (the saved goal, or the old one if it failed).
+    let id = egui::Id::new(("match-goal-draft", &ws.root));
+    let mut goal: f64 = ui.data(|d| d.get_temp(id)).unwrap_or(held.goal);
+    let field = crate::make::match_goal_field(ui, &mut goal);
+    let editing = field.dragged() || field.has_focus();
+    let ended = field.drag_stopped() || field.lost_focus() || (field.changed() && !editing);
+    if editing {
+        ui.data_mut(|d| d.insert_temp(id, goal));
+    } else {
+        ui.data_mut(|d| d.remove::<f64>(id));
+    }
+    if ended && (goal - held.goal).abs() > f64::EPSILON {
+        app.act("project_match_set", serde_json::json!({"project": ws.root, "goal": goal}), tr("Change the instruction match goal"));
+    }
     ui.add_space(theme::space::MD);
 }
 
@@ -1197,6 +1223,10 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     // The person's own bar for the build, in every mode, as it's theirs to set. Last, below the
     // project's actions, so they stay where they were.
     ui.add_space(theme::space::MD);
+    // A matching project's goal first: it's always checked, and the project check is in addition.
+    if ws.manifest.matching.is_some() {
+        match_goal_line(app, ui, ws);
+    }
     project_check_line(app, ui, ws);
     if ws.manifest.matching.is_some() || !ws.manifest.match_exclude.is_empty() {
         match_exclude_line(app, ui, ws);

@@ -97,6 +97,10 @@ pub struct MakeDraft {
     /// when it's picked: the target is one of them, and another can be chosen.
     #[serde(default)]
     pub match_programs: Vec<PathBuf>,
+    /// The share of the original's instructions a matching rebuild is held to, in percent, as
+    /// set on Make; `None`: Settings' match goal.
+    #[serde(default)]
+    pub match_goal: Option<f64>,
 }
 
 impl Default for MakeDraft {
@@ -125,6 +129,7 @@ impl Default for MakeDraft {
             check: None,
             matching: false,
             match_programs: Vec::new(),
+            match_goal: None,
         }
     }
 }

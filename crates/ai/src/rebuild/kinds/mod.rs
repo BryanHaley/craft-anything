@@ -387,11 +387,16 @@ impl CheckCx<'_> {
 pub(super) fn checks_for(kind: &dyn TargetKind, ws: &Workspace, matching: bool) -> Vec<Box<dyn Check>> {
     if ws.manifest.own_project() {
         own::checks()
-    } else if matching && matches!(ws.manifest.target, TargetRef::Local { .. }) {
+    } else if matching_checks(ws, matching) {
         matching::checks()
     } else {
         kind.checks(ws)
     }
+}
+
+/// Whether this project's build is held to the instruction match ([`matching::MatchCheck`]).
+fn matching_checks(ws: &Workspace, matching: bool) -> bool {
+    !ws.manifest.own_project() && matching && matches!(ws.manifest.target, TargetRef::Local { .. })
 }
 
 /// The ids of the WASM plugins' checks that join `kind`'s.
@@ -428,12 +433,16 @@ impl Worker {
             .into_iter()
             .filter(|c| c.kinds.is_empty() || c.kinds.iter().any(|k| k == kind.id()))
             .map(|check| Box::new(plugin_check::PluginJudge { check, kind: kind.id() }) as Box<dyn Check>);
-        let all = checks_for(kind, ws, self.engine.session().matching());
-        // The person's own check comes first: it's the bar they set, and its output is what the
-        // builder most needs when it fails.
+        let matching = self.engine.session().matching();
+        let all = checks_for(kind, ws, matching);
         let theirs = std::iter::once(Box::new(project_check::ProjectCommandCheck) as Box<dyn Check>);
+        // The person's own check comes first: it's the bar they set, and its output is what the
+        // builder most needs when it fails. In instruction matching the share comes first instead:
+        // it's taken every round, and their check is in addition to it, so a check of theirs that
+        // fails can't keep the share from being scored.
+        let ordered: Vec<Box<dyn Check>> = if matching_checks(ws, matching) { all.into_iter().chain(theirs).collect() } else { theirs.chain(all).collect() };
         // A check that doesn't run in this run leaves no result, and isn't numbered or named.
-        let checks: Vec<Box<dyn Check>> = theirs.chain(all).chain(plugin_checks).filter(|c| c.applies(&cx)).collect();
+        let checks: Vec<Box<dyn Check>> = ordered.into_iter().chain(plugin_checks).filter(|c| c.applies(&cx)).collect();
         let mut out = Vec::new();
         for (i, c) in checks.iter().enumerate() {
             // Pause, or a round past its limit, stops before this check starts. A check that
