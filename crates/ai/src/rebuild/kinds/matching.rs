@@ -300,7 +300,7 @@ impl Check for MatchCheck {
             format!(" {} functions of the toolchain's library code aren't counted.", library.len())
         };
         let mut note = format!(
-            "{share:.1}% of the program's own instructions match (goal {:.1}%): {in_c} of {own} functions are in C, {exact} of them exactly, out of {out_of} instructions.{lib_note}",
+            "{share:.1}% of the program's own instructions match (goal {:.1}%): {in_c} of {own} functions are in C, {exact} of them exactly, out of {out_of} instructions. A function still built from the split's assembly counts as none matched, however identical its bytes: only the instructions the compiler makes from C count.{lib_note}",
             goal.goal
         );
         let off = furthest_off(&functions);

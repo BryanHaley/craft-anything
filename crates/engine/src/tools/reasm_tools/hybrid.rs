@@ -1203,7 +1203,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let scores = score(ctx, folder, m, &from_c)?;
     let total_c = from_c.len();
     Ok(json!({
-        "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly", Layout::Hybrid.dir())
+        "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly (the match counts only those from C; one from assembly counts as none matched)", Layout::Hybrid.dir())
             + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}"))
             + if m.moved_layout < super::MOVED_LAYOUT {
                 ". The split was made by an older native_reasm_split whose moved layout can leave code only a pointer reaches unmoved, so the program may not start (a Windows DLL fails with 0xc0000142) whatever its C; native_reasm_split made again gives the current layout and keeps the C files in src/ and include/ that aren't its own"
