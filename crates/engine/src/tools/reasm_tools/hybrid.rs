@@ -658,6 +658,21 @@ fn compile(
     let symbol = object_name(symbol, &f.symbol, &defined);
     let symbol = symbol.as_str();
     out.symbol = symbol.to_string();
+    // A function registered earlier whose source no longer defines it: say so, rather than leave
+    // the linker to report a symbol the link script names as not found.
+    if !defined.is_empty() && !defined.iter().any(|d| d == symbol) {
+        let mut names: Vec<&str> = defined.iter().map(String::as_str).take(12).collect();
+        names.sort_unstable();
+        out.failed = Some(format!(
+            "{} ({:#x}) is in the hybrid from {}, but compiled, that file doesn't define {}: it defines {}",
+            f.name,
+            f.entry,
+            f.source,
+            f.symbol,
+            names.join(", ")
+        ));
+        return Ok(out);
+    }
     let kept = format!("{stem}.kept.o");
     let argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}"), object.clone(), kept.clone()];
     let _ = std::fs::remove_file(folder.join(&kept));
