@@ -55,7 +55,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
-mod hybrid;
+pub(crate) mod hybrid;
 mod library;
 pub mod whole;
 pub use library::{LIBRARY, LIBRARY_TOOL, LibraryRecord, read_library};

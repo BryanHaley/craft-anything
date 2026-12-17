@@ -227,9 +227,14 @@ pub(super) fn layout_note(ws: &Workspace, deep: bool) -> Option<String> {
     } else {
         "rebuild/ is the rebuild itself: its source and build files only. Read, write and run there; Craft Anything keeps it in the project's history (a snapshot before each build command, which build_file_restore brings files back from)."
     };
+    let no_assembly = if os {
+        "Write it in the OS's own language: assembly only for the boot code that can't be anything else, never for the rest."
+    } else {
+        "Write no assembly there, inline or in a file: write the rebuild in the program's own language (a write that adds assembly there is refused). Inline assembly already in the person's own source is theirs: keep it or adapt it as it is."
+    };
     let mut note = format!(
         "This project is laid out for {what}: craft.json and these folders at the top, nothing else. Wherever these instructions say app/, use rebuild/.\n\
-         - {repo}\n\
+         - {repo} {no_assembly}\n\
          - bin/ is for what the rebuild builds (programs, libraries, kernels, disk images): set the build to put its output there, and run it from there. Read, write and run.\n\
          - scratch/ is for everything else you make that isn't part of the rebuild (scripts, notes, logs, experiments, FACTS.md): read, write and run. scratch/craft/ is Craft Anything's own records (its log, conversation, checks and inbox): read them, never change them.\n\
          - {source}.\n"

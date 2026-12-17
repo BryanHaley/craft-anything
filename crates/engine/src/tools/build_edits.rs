@@ -261,6 +261,9 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         return Ok(ToolOutput::Value(json!({"dry_run": true, "edits": done, "files": files.keys().map(|f| shown(&ws, f)).collect::<Vec<_>>()})));
     }
     // A change to many places is kept in the project's history first, so it can be undone.
+    for (path, text) in &files {
+        super::build_tools::assembly_refused(&ws, path, std::fs::read_to_string(path).ok().as_deref(), text)?;
+    }
     let _ = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before {} edits in {} file(s)", p.edits.len(), files.len()));
     let mut kept = None;
     for (path, text) in &files {

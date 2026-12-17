@@ -964,6 +964,69 @@ fn same_name_in_project(root: &Path, name: &std::ffi::OsStr) -> Vec<PathBuf> {
     found
 }
 
+/// Files that are assembly by their extension.
+const ASSEMBLY_FILES: &[&str] = &["s", "asm", "nasm", "masm", "a51"];
+
+/// The rebuild is the program's code in its own language: a builder's write in rebuild/ may not
+/// add assembly, either an assembly file or inline assembly in C or C++ (more uses than the file
+/// had). An operating system's project may, for the boot code that can only be assembly. The
+/// person's own inline assembly is theirs: a line of it ([`persons_assembly`]) can be kept,
+/// adapted, or brought with its function into another file, and doesn't count as added. Craft
+/// Anything's own tools (the matching split) write their assembly without this check.
+///
+/// [`persons_assembly`]: super::reasm_tools::hybrid::persons_assembly
+pub(super) fn assembly_refused(ws: &Workspace, path: &Path, before: Option<&str>, after: &str) -> Result<(), ToolError> {
+    use crate::workspace::Layout;
+    if !ws.manifest.layout.is_laid_out() || ws.manifest.layout == Layout::Os || !really_inside(&ws.app_dir(), path) {
+        return Ok(());
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    let shown_path = shown(ws, path);
+    let remedy = "Write it in the program's own language (C here), as its author would have: start from the person's source or the decompiled C (native_function_pseudocode) and give it real names and types. Only an operating system's boot code may be assembly.";
+    if ASSEMBLY_FILES.contains(&ext.as_str()) && before != Some(after) {
+        return Err(ToolError::invalid(format!("{shown_path} is an assembly file, and the rebuild has no assembly of its own.")).with_remediation(remedy));
+    }
+    use super::reasm_tools::hybrid::{C_FAMILY, assembly_in, persons_assembly};
+    if C_FAMILY.contains(&ext.as_str()) {
+        let now = assembly_in(after);
+        if now.is_empty() {
+            return Ok(());
+        }
+        let persons = persons_assembly(&ws.app_dir());
+        // Uses on a line of the person's own assembly don't count.
+        let not_theirs = |text: &str, uses: Vec<(usize, String)>| -> Vec<(usize, String)> {
+            let lines: Vec<&str> = text.lines().collect();
+            uses.into_iter()
+                .filter(|(n, _)| {
+                    let line = n.checked_sub(1).and_then(|i| lines.get(i)).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                    !persons.contains(&line)
+                })
+                .collect()
+        };
+        // In the person's own files (outside Craft Anything's folders), their assembly is adapted
+        // in place: an edit may change it as long as it adds no more of it.
+        let own_tree = path
+            .strip_prefix(ws.app_dir())
+            .ok()
+            .and_then(|r| r.components().next())
+            .is_some_and(|c| !matches!(c.as_os_str().to_str(), Some("match" | "accuracy")));
+        if own_tree && before.is_some_and(|b| now.len() <= assembly_in(b).len()) {
+            return Ok(());
+        }
+        let had = before.map_or(0, |b| not_theirs(b, assembly_in(b)).len());
+        let now = not_theirs(after, now);
+        if now.len() > had
+            && let Some((line, word)) = now.first()
+        {
+            return Err(ToolError::invalid(format!(
+                "This would add inline assembly to {shown_path} (`{word}`, first at line {line}), and the rebuild has no assembly of its own."
+            ))
+            .with_remediation(remedy));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
     if content.len() > MAX_WRITE {
         return Err(ToolError::invalid("That file is too big to write in one go (8 MB at most)."));
@@ -1127,6 +1190,7 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         appended_instead = Some(old.len());
         content = appended(old);
     }
+    assembly_refused(&ws, &path, before.as_deref(), &content)?;
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
@@ -1257,6 +1321,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
         }
     };
+    assembly_refused(&ws, &path, Some(&text), &new)?;
     let kept = keep_facts_version(&ws, &path, &new);
     write_checked(ctx, &path, &new)?;
     let mut out = json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }});
@@ -2738,5 +2803,33 @@ mod tests {
         assert!(quoted[0]["line"].as_str().unwrap().contains("(*int *)") && quoted[0]["message"].as_str().unwrap().contains("C2059"));
         assert_eq!(quoted[1]["line"], "int f(void)");
         assert!(quoted_lines("cl /c x.c", d.path(), "all good").is_empty());
+    }
+
+    /// In a laid-out rebuild a write may not add assembly, as a file or inline; assembly a file
+    /// already had can stay while it's edited, and an OS project may write its boot code.
+    #[test]
+    fn a_write_that_adds_assembly_to_the_rebuild_is_refused() {
+        use crate::workspace::{ExistingFiles, Layout};
+        let d = tempfile::tempdir().unwrap();
+        for f in ["rebuild/a.c", "source/p.exe"] {
+            std::fs::create_dir_all(d.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let mut ws = Workspace::create_at(d.path(), "P", "Same", crate::workspace::TargetRef::None, Some(ExistingFiles::StartFrom)).unwrap();
+        assert!(ws.manifest.layout.is_laid_out());
+        let c = ws.app_dir().join("a.c");
+        assert!(assembly_refused(&ws, &ws.app_dir().join("boot.asm"), None, "mov eax, 1").is_err());
+        assert!(assembly_refused(&ws, &c, Some("int f(void) { return 1; }"), "int f(void) { __asm { nop } return 1; }").is_err());
+        let had = "void g(void) { __asm { nop } }\n";
+        assert!(assembly_refused(&ws, &c, Some(had), &format!("{had}int h(void) {{ return 2; }}\n")).is_ok());
+        assert!(assembly_refused(&ws, &ws.scratch_dir().join("probe.asm"), None, "nop").is_ok());
+        // The person's own line of assembly can go with its function into the matching build;
+        // a line of the builder's own can't.
+        std::fs::write(&c, had).unwrap();
+        let unit = ws.app_dir().join("match").join("src").join("g.c");
+        assert!(assembly_refused(&ws, &unit, None, had).is_ok());
+        assert!(assembly_refused(&ws, &unit, None, "void k(void) { __asm { int 3 } }\n").is_err());
+        ws.manifest.layout = Layout::Os;
+        assert!(assembly_refused(&ws, &ws.app_dir().join("boot.asm"), None, "cli").is_ok());
     }
 }

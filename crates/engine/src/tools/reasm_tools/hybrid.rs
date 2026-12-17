@@ -553,11 +553,67 @@ const ASSEMBLY_WORDS: &[&str] = &["asm", "_asm", "__asm", "__asm__", "_emit", "_
 /// Where a C file, or a header it includes with quotes, first uses inline assembly ("file:line:
 /// word"), if it does. A macro whose definition holds assembly counts only where it is used, so a
 /// header that merely defines one (the split's `INCLUDE_ASM`) is fine to include.
-fn inline_assembly(source: &Path) -> Option<String> {
+/// A line as compared with the person's source: its words, single-spaced.
+fn same_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// C and C++ files, where inline assembly could be written.
+pub(crate) const C_FAMILY: &[&str] = &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "inl"];
+
+/// Folders in the rebuild that Craft Anything's own tools write, not the person.
+const OWN_FOLDERS: &[&str] = &["match", "accuracy"];
+
+/// The lines of the person's own source in `rebuild` (outside Craft Anything's folders) that use
+/// inline assembly, as [`same_line`] gives them. The person's assembly is theirs to keep: kept or
+/// adapted where it is, or brought with its function into the matching build, it isn't the
+/// builder writing assembly, and C built around it still counts as C.
+pub(crate) fn persons_assembly(rebuild: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut dirs = vec![rebuild.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                return found;
+            }
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !name.starts_with('.') && !(dir == rebuild && OWN_FOLDERS.contains(&name.as_str())) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let c_family = path.extension().and_then(|x| x.to_str()).is_some_and(|x| C_FAMILY.contains(&x.to_ascii_lowercase().as_str()));
+            if !c_family || e.metadata().map_or(true, |m| m.len() > 4 * 1024 * 1024) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            for (n, _) in assembly_in(&text) {
+                if let Some(line) = n.checked_sub(1).and_then(|i| lines.get(i)) {
+                    found.insert(same_line(line));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The rebuild folder a matching build's `folder` is in (`<rebuild>/match/<module>`).
+fn rebuild_of(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|a| a.file_name().is_some_and(|n| n == "match")).and_then(Path::parent)
+}
+
+fn inline_assembly(source: &Path, persons: &BTreeSet<String>) -> Option<String> {
     let mut files = vec![source.to_path_buf()];
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut macros: BTreeSet<String> = BTreeSet::new();
-    let mut uses: Vec<(String, String)> = Vec::new();
+    let mut uses: Vec<(String, String, String)> = Vec::new();
     let include = regex::Regex::new(r#"^\s*#\s*include\s*"([^"]+)""#).ok()?;
     let define = regex::Regex::new(r"^\s*#\s*define\s+([A-Za-z_]\w*)").ok()?;
     let word = regex::Regex::new(r"[A-Za-z_]\w*").ok()?;
@@ -566,6 +622,7 @@ fn inline_assembly(source: &Path) -> Option<String> {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let raw: Vec<&str> = text.lines().collect();
         for (n, line) in strip_comments(&text).lines().enumerate() {
             if let Some(c) = include.captures(line) {
                 if let Some(dir) = file.parent() {
@@ -580,12 +637,116 @@ fn inline_assembly(source: &Path) -> Option<String> {
                 }
                 continue;
             }
+            let whole = same_line(raw.get(n).copied().unwrap_or(line));
             for w in word.find_iter(&without_strings(line)) {
-                uses.push((w.as_str().to_string(), at.clone()));
+                uses.push((w.as_str().to_string(), at.clone(), whole.clone()));
             }
         }
     }
-    uses.into_iter().find(|(w, _)| ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)).map(|(w, at)| format!("{at}: {w}"))
+    uses.into_iter()
+        .find(|(w, _, whole)| (ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)) && !persons.contains(whole))
+        .map(|(w, at, _)| format!("{at}: {w}"))
+}
+
+/// The processor's register names, which name nothing in a program's own source.
+const REGISTER_NAMES: &[&str] = &[
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "ax", "bx", "cx", "dx", "al", "ah", "bl",
+    "bh", "cl", "ch", "dl", "dh", "st0",
+];
+
+/// How many reads or writes through a raw offset (`*(int *)(p + 0x14)`, `*((int *)p + 5)`) one
+/// function may make before it counts as the machine's memory rather than the program's types.
+const RAW_OFFSETS_ALLOWED: usize = 2;
+
+/// Where `symbol`'s body in `source` reads as the disassembly put into C rather than C as its
+/// author wrote it, if it does: a variable or parameter named after a register (`edi`, `esi`), or
+/// more than [`RAW_OFFSETS_ALLOWED`] reads and writes through a cast pointer plus a number instead
+/// of a structure's field. Such a function may compile to the original's instructions, but it
+/// isn't the program's code rebuilt; the decompiler's C or the person's source, given names and
+/// types, is. `None` when the body can't be found (the compiler then says what's wrong).
+fn machine_shaped(source: &Path, symbol: &str) -> Option<String> {
+    let text = std::fs::read_to_string(source).ok()?;
+    let clean: String = strip_comments(&text).lines().map(without_strings).collect::<Vec<_>>().join("\n");
+    // The symbol as the source spells it: `_name`, `@name@8` and `_name@8` are cdecl, fastcall
+    // and stdcall decorations of `name`.
+    let bare = symbol.trim_start_matches(['_', '@']).split('@').next().unwrap_or(symbol);
+    let word = regex::Regex::new(&format!(r"\b(?:{}|{})\s*\(", regex::escape(symbol), regex::escape(bare))).ok()?;
+    let bytes = clean.as_bytes();
+    let (start, end) = word.find_iter(&clean).find_map(|m| {
+        // Past the parameter list: a body follows a definition, a `;` a declaration or a call.
+        let mut depth = 0usize;
+        let mut i = m.end() - 1;
+        while i < bytes.len() {
+            match bytes.get(i) {
+                Some(b'(') => depth += 1,
+                Some(b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let open = i + 1 + clean.get(i + 1..)?.find(|c: char| !c.is_whitespace())?;
+        if bytes.get(open) != Some(&b'{') {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (j, b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((m.start(), j + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })?;
+    let body = clean.get(start..end)?;
+    let first_line = clean.get(..start).map_or(1, |b| b.matches('\n').count() + 1);
+    let line_of = |at: usize| first_line + body.get(..at).map_or(0, |b| b.matches('\n').count());
+    let name = regex::Regex::new(r"[A-Za-z_]\w*").ok()?;
+    let block = regex::Regex::new(r"(?s)\b(?:__asm__|__asm|_asm|asm)\b\s*(?:volatile\s*)?(?:\{.*?\}|\(.*?\)\s*;|[^\n]*)").ok()?;
+    let body = &block.replace_all(body, |c: &regex::Captures| c[0].chars().map(|ch| if ch == '\n' { '\n' } else { ' ' }).collect::<String>()).into_owned();
+    if let Some(w) = name.find_iter(body).find(|w| REGISTER_NAMES.contains(&w.as_str())) {
+        return Some(format!("{}:{} names a value `{}`, after a register", source.display(), line_of(w.start()), w.as_str()));
+    }
+    // A dereference of a cast pointer with a number added, either side of the cast.
+    let raw = regex::Regex::new(r"\*\s*\(\s*\(?\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)?\s*\*+\s*\)\s*\(?\s*[A-Za-z_][\w.>-]*\s*\)?\s*[+-]\s*(?:0x[0-9A-Fa-f]+|\d+)").ok()?;
+    let found: Vec<usize> = raw.find_iter(body).map(|m| m.start()).collect();
+    if found.len() > RAW_OFFSETS_ALLOWED {
+        return Some(format!(
+            "{}:{} and {} more places read or write memory at a raw offset from a cast pointer",
+            source.display(),
+            line_of(found.first().copied().unwrap_or(0)),
+            found.len() - 1
+        ));
+    }
+    None
+}
+
+/// Words that write assembly into C or C++ text itself: inline assembly in either compiler's
+/// spelling, and bytes emitted as instructions.
+const INLINE_ASSEMBLY: &[&str] = &["asm", "_asm", "__asm", "__asm__", "_emit", "__emit"];
+
+/// Each use of inline assembly in C or C++ `text` (outside comments and strings): its line
+/// (counted from 1) and the word.
+pub(crate) fn assembly_in(text: &str) -> Vec<(usize, String)> {
+    let Ok(word) = regex::Regex::new(r"[A-Za-z_]\w*") else { return Vec::new() };
+    strip_comments(text)
+        .lines()
+        .enumerate()
+        .flat_map(|(n, line)| {
+            let line = without_strings(line);
+            word.find_iter(&line).filter(|w| INLINE_ASSEMBLY.contains(&w.as_str())).map(|w| (n + 1, w.as_str().to_string())).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// C text with its comments blanked (line breaks kept, so line numbers hold).
@@ -696,9 +857,17 @@ fn compile(
     let compiled = format!("{stem}{}", prog.output);
     let source = if wsl { wsl_path(Path::new(&f.source)) } else { f.source.clone() };
     let mut out = Compiled { object: None, symbol: symbol.to_string(), commands: Vec::new(), lines: Vec::new(), failed: None };
-    if let Some(at) = inline_assembly(Path::new(&f.source)) {
+    let persons = rebuild_of(folder).map(persons_assembly).unwrap_or_default();
+    if let Some(at) = inline_assembly(Path::new(&f.source), &persons) {
         out.failed = Some(format!(
             "{} ({:#x}) is in the hybrid from {}, which uses inline assembly ({at}): a function built from C counts toward the match only when it is C the compiler translated, so a file with assembly in it isn't built",
+            f.name, f.entry, f.source
+        ));
+        return Ok(out);
+    }
+    if let Some(at) = machine_shaped(Path::new(&f.source), symbol) {
+        out.failed = Some(format!(
+            "{} ({:#x}) is in the hybrid from {}, but its C is the disassembly written out in C ({at}): a function counts toward the match only when it's the program's own code rebuilt, with its values named for what they hold and its memory reached through the program's types (structures and their fields), as its author wrote it. Start from the person's source or the decompiled C, give it real names and types, and adapt it until it matches",
             f.name, f.entry, f.source
         ));
         return Ok(out);
@@ -1303,9 +1472,10 @@ mod tests {
         put("clean.c", "#include \"ctx.h\"\n/* __asm here is a comment */\nconst char *s = \"_emit\";\nint f(void) { return g; }\n");
         put("direct.c", "int f(void) {\n  __asm { mov eax, 1 }\n}\n");
         put("macro.c", "#include \"ctx.h\"\nINCLUDE_ASM(\"asm/f.s\");\n");
-        assert_eq!(inline_assembly(&f.join("clean.c")), None);
-        assert!(inline_assembly(&f.join("direct.c")).is_some_and(|w| w.ends_with(":2: __asm")));
-        assert!(inline_assembly(&f.join("macro.c")).is_some_and(|w| w.ends_with("INCLUDE_ASM")));
+        let none = BTreeSet::new();
+        assert_eq!(inline_assembly(&f.join("clean.c"), &none), None);
+        assert!(inline_assembly(&f.join("direct.c"), &none).is_some_and(|w| w.ends_with(":2: __asm")));
+        assert!(inline_assembly(&f.join("macro.c"), &none).is_some_and(|w| w.ends_with("INCLUDE_ASM")));
     }
 
     const MOVED: &str = "SECTIONS\n{\n  .o0 0x1000 : AT(0x0) {\n    *(.f_0)\n  }\n  .moved 0x9000 : AT(0x8000) {\n    __moved_start = .;\n    *(.p_0)\n    . += 0x10;\n    *(.p_40)\n    *(.p_48)\n    . += 0x10;\n    __moved_end = .;\n  }\n  __moved_vma = ADDR(.moved);\n  /DISCARD/ : { *(.comment) }\n}\n";
@@ -1535,5 +1705,26 @@ mod tests {
     fn only_global_labels_count_as_uses() {
         let text = "\tjmp .L_401066\n\tcall L_401000\n\t.long L_40a0+4, SL_5, L_77x\n";
         assert_eq!(label_uses(text).collect::<Vec<_>>(), vec!["L_401000", "L_40a0"]);
+    }
+
+    /// C that names registers, or reaches memory by casts and offsets, is the disassembly written
+    /// out and is refused; the same function with names and a structure isn't.
+    #[test]
+    fn c_that_is_the_disassembly_written_out_is_told_apart_from_real_c() {
+        let d = tempfile::tempdir().unwrap();
+        let shaped = d.path().join("shaped.c");
+        std::fs::write(&shaped, "/* edi is the driver */\nint __cdecl f(int edi)\n{\n    return *((int *)edi + 0x14);\n}\n").unwrap();
+        assert!(machine_shaped(&shaped, "_f").is_some_and(|w| w.contains(":2") && w.contains("edi")));
+        let offsets = d.path().join("offsets.c");
+        std::fs::write(&offsets, "int g(char *p)\n{\n    *(int *)(p + 0x10) = 1;\n    *(int *)(p + 0x14) = 2;\n    return *(int *)(p + 0x18);\n}\n").unwrap();
+        assert!(machine_shaped(&offsets, "g").is_some_and(|w| w.contains("raw offset")));
+        let real = d.path().join("real.c");
+        std::fs::write(&real, "typedef struct Driver { int a, b, width; } Driver;\nint g(Driver *drv);\nint g(Driver *drv)\n{\n    drv->a = 1;\n    drv->b = 2;\n    return drv->width; /* was edi + 0x18 */\n}\n").unwrap();
+        assert_eq!(machine_shaped(&real, "g"), None);
+        // Registers inside an assembly block are the block's own.
+        let block = d.path().join("block.c");
+        std::fs::write(&block, "int h(int n)\n{\n    __asm {\n        mov eax, n\n    }\n    return n;\n}\n").unwrap();
+        assert_eq!(machine_shaped(&block, "h"), None);
+        assert_eq!(assembly_in("int x; /* __asm */\nvoid f(void) { __asm { int 3 } }\n"), vec![(2, "__asm".to_string())]);
     }
 }
