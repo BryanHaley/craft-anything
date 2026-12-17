@@ -65,7 +65,7 @@ pub fn stream_agent(limit: Option<Duration>, stopped: StopCheck) -> ureq::Agent 
 /// [`stream_agent`] with the silence limit given (tests use a short one).
 fn stream_agent_idle(limit: Option<Duration>, stopped: StopCheck, idle: Duration) -> ureq::Agent {
     use ureq::unversioned::resolver::DefaultResolver;
-    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, RustlsConnector, TcpConnector};
+    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, RustlsConnector};
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
@@ -75,8 +75,126 @@ fn stream_agent_idle(limit: Option<Duration>, stopped: StopCheck, idle: Duration
         .build();
     // The default chain (no SOCKS: ureq is built without it), with the stop between the socket
     // and TLS so a wait at either level ends.
-    let connector = ().chain(ConnectProxyConnector::default()).chain(TcpConnector::default()).chain(Stoppable(stopped, idle)).chain(RustlsConnector::default());
+    let connector = ().chain(ConnectProxyConnector::default()).chain(KeepAliveTcp).chain(Stoppable(stopped, idle)).chain(RustlsConnector::default());
     ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// When a model connection that has sent nothing starts its TCP keep-alive probes, and how far
+/// apart they are. A server reading a long prompt sends nothing until it has read it all (seven
+/// minutes for the FDNY build's first turn on a slow machine). A router or firewall on the way
+/// forgets a connection that quiet, so the answer sent after it never arrived and the build
+/// waited out its whole silence limit; the probes keep the connection known on the way.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(30);
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+
+/// Opens model connections as ureq's own TCP connector does, with TCP keep-alive on
+/// ([`KEEPALIVE_AFTER`]).
+#[derive(Debug)]
+struct KeepAliveTcp;
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for KeepAliveTcp {
+    type Out = ureq::unversioned::transport::Either<In, KeepAliveTransport>;
+
+    fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        use ureq::unversioned::transport::{Either, LazyBuffers};
+        // A proxy's connection, opened before this, is the one used.
+        if let Some(c) = chained {
+            return Ok(Some(Either::A(c)));
+        }
+        let started = std::time::Instant::now();
+        let limit = details.timeout.not_zero().map(|d| *d);
+        let mut last = None;
+        for addr in details.addrs.iter() {
+            let left = limit.map(|l| l.saturating_sub(started.elapsed()));
+            if left.is_some_and(|l| l.is_zero()) {
+                break;
+            }
+            let tried = match left {
+                Some(l) => std::net::TcpStream::connect_timeout(addr, l),
+                None => std::net::TcpStream::connect(addr),
+            };
+            match tried {
+                Ok(stream) => {
+                    if details.config.no_delay() {
+                        stream.set_nodelay(true)?;
+                    }
+                    keep_alive(&stream)?;
+                    let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+                    return Ok(Some(Either::B(KeepAliveTransport { stream, buffers, read_limit: None, write_limit: None })));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(match last {
+            Some(e) if !matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => e.into(),
+            _ => ureq::Error::Timeout(ureq::Timeout::Connect),
+        })
+    }
+}
+
+/// Turn TCP keep-alive on for a connection ([`KEEPALIVE_AFTER`], [`KEEPALIVE_EVERY`]).
+fn keep_alive(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    let params = socket2::TcpKeepalive::new().with_time(KEEPALIVE_AFTER).with_interval(KEEPALIVE_EVERY);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&params)
+}
+
+/// A TCP connection with keep-alive on, as ureq's own transport reads and writes one.
+struct KeepAliveTransport {
+    stream: std::net::TcpStream,
+    buffers: ureq::unversioned::transport::LazyBuffers,
+    read_limit: Option<Option<Duration>>,
+    write_limit: Option<Option<Duration>>,
+}
+
+impl std::fmt::Debug for KeepAliveTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeepAliveTransport").field("peer", &self.stream.peer_addr().ok()).finish()
+    }
+}
+
+/// An I/O wait that ran out, as the timeout ureq was waiting for.
+fn timed_out(e: std::io::Error, reason: ureq::Timeout) -> ureq::Error {
+    if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) { ureq::Error::Timeout(reason) } else { e.into() }
+}
+
+impl ureq::unversioned::transport::Transport for KeepAliveTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: ureq::unversioned::transport::NextTimeout) -> Result<(), ureq::Error> {
+        use std::io::Write;
+        use ureq::unversioned::transport::Buffers;
+        let limit = timeout.not_zero().map(|d| *d);
+        if self.write_limit != Some(limit) {
+            self.stream.set_write_timeout(limit)?;
+            self.write_limit = Some(limit);
+        }
+        let out = self.buffers.output().get(..amount).unwrap_or_default();
+        self.stream.write_all(out).map_err(|e| timed_out(e, timeout.reason))
+    }
+
+    fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> Result<bool, ureq::Error> {
+        use ureq::unversioned::transport::Buffers;
+        let limit = timeout.not_zero().map(|d| *d);
+        if self.read_limit != Some(limit) {
+            self.stream.set_read_timeout(limit)?;
+            self.read_limit = Some(limit);
+        }
+        let n = self.stream.read(self.buffers.input_append_buf()).map_err(|e| timed_out(e, timeout.reason))?;
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+
+    /// A pooled connection is reused only when nothing is waiting on it and it isn't closed.
+    fn is_open(&mut self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        let open = matches!(self.stream.peek(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        self.stream.set_nonblocking(false).is_ok() && open
+    }
 }
 
 /// Whether the request's owner has stopped it.

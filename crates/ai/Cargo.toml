@@ -29,6 +29,9 @@ log = { workspace = true }
 regex = { workspace = true }
 toml = { workspace = true }
 ureq = "3"
+# TCP keep-alive on model connections: a router drops a connection silent for minutes while a
+# slow server reads a long prompt, and the answer after it is lost.
+socket2 = "0.6"
 dirs = "6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
