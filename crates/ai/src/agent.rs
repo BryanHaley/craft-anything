@@ -2172,7 +2172,18 @@ impl AgentLoop {
                         (json!({"enabled": id, "tools_added": n}).to_string(), true, format!("Enabled {}", t.title()), None)
                     }
                     None => {
-                        let e = ToolError::invalid(format!("No toolset {id:?}")).with_remediation("Call list_toolsets for the ids.");
+                        // The ids themselves, as list_toolsets may not be offered; and with a picked
+                        // list, call_tool already reaches every toolset's tools.
+                        let ids: Vec<&str> = self.host.toolsets().iter().map(|t| t.id()).collect();
+                        let remedy = if self.picked().is_some() {
+                            format!(
+                                "No toolset needs enabling: call_tool runs any tool by its id (search_tools finds it). The toolsets are {}.",
+                                ids.join(", ")
+                            )
+                        } else {
+                            format!("Pass toolset= one of {}.", ids.join(", "))
+                        };
+                        let e = ToolError::invalid(format!("No toolset {id:?}")).with_remediation(remedy);
                         (error_text(&e), false, e.message, None)
                     }
                 };
@@ -2934,6 +2945,38 @@ pub(crate) mod tests {
         };
         assert_eq!(run(None), (4, false), "no limit: every step, to the model's end");
         assert_eq!(run(Some(Duration::ZERO)), (1, true), "past its limit: one step, then the turn ends and says why");
+    }
+
+    /// A toolset that doesn't exist (FDNY's builder asked for "" after a compaction) is answered
+    /// with the ids, not only a pointer to list_toolsets, which may not be offered.
+    #[test]
+    fn an_unknown_toolset_is_answered_with_the_ids() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Scripted {
+            turns: VecDeque::from([
+                turn(vec![Block::ToolUse { id: "a".into(), name: "enable_toolset".into(), input: json!({"toolset": ""}) }], StopReason::ToolUse),
+                turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn),
+            ]),
+            seen: seen.clone(),
+        };
+        let slot = ModelSlot {
+            tools: Default::default(),
+            name: "Fake".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            compact: None,
+            stall: None,
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        c.send("Go.");
+        drain_until_done(&mut c, |_, _| {});
+        let seen = seen.lock().unwrap();
+        let r = seen[1].last().unwrap();
+        assert!(matches!(&r.blocks[0], Block::ToolResult { is_error: true, content, .. } if content.contains("runtime")), "{:?}", r.blocks[0]);
     }
 
     #[test]
