@@ -271,6 +271,10 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         write_checked(ctx, path, text)?;
     }
     let mut out = json!({"edited": files.keys().map(|f| shown(&ws, f)).collect::<Vec<_>>(), "edits": done});
+    let syntax: serde_json::Map<String, Value> = files.keys().filter_map(|f| super::build_tools::syntax_said(&ws, f).map(|s| (shown(&ws, f), s))).collect();
+    if !syntax.is_empty() {
+        out["syntax"] = Value::Object(syntax);
+    }
     if let Some(kept) = kept {
         out["kept_earlier"] = json!(kept);
     }

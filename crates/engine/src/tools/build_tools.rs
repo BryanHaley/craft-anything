@@ -1027,6 +1027,20 @@ pub(super) fn assembly_refused(ws: &Workspace, path: &Path, before: Option<&str>
     Ok(())
 }
 
+/// What clang's syntax check says about a C or C++ source just written in the app's folder, when
+/// it says anything: its errors, or why it couldn't check. Nothing for a clean file, a file
+/// elsewhere or another kind of file, or without clang. The builder sees bad C as it writes it,
+/// in clang's words, instead of later as an older compiler's terse message (FDNY's builder read
+/// VC7's "syntax error : 'type'" on a `(*int *)` cast as an optimizer bug for half an hour).
+pub(super) fn syntax_said(ws: &Workspace, path: &Path) -> Option<Value> {
+    if !really_inside(&ws.app_dir(), path) {
+        return None;
+    }
+    let said = crate::lint::c_syntax(path, ws.tools_dir().as_deref())?;
+    let clean = said["checked"] == true && said["errors"].as_array().is_some_and(Vec::is_empty);
+    (!clean).then_some(said)
+}
+
 pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
     if content.len() > MAX_WRITE {
         return Err(ToolError::invalid("That file is too big to write in one go (8 MB at most)."));
@@ -1194,6 +1208,9 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
+    if let Some(s) = syntax_said(&ws, &path) {
+        out["syntax"] = s;
+    }
     if let Some(old) = appended_instead {
         out["appended_instead"] = json!(true);
         out["note"] = json!(format!(
@@ -1325,6 +1342,9 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let kept = keep_facts_version(&ws, &path, &new);
     write_checked(ctx, &path, &new)?;
     let mut out = json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }});
+    if let Some(s) = syntax_said(&ws, &path) {
+        out["syntax"] = s;
+    }
     if let Some(kept) = kept {
         out["kept_earlier"] = json!(kept);
     }
@@ -1388,6 +1408,9 @@ const FAILURE_TEXT: &[&str] = &[
     "fatal error",
     "build failed",
 ];
+
+/// What a failed compile says in instruction matching, beside the lines it names.
+pub(crate) const MATCHING_COMPILER_NOTE: &str = "The original was built by this compiler, so it isn't the thing to get around: an error here is in the C, never a compiler bug. Read each line beside its message and write C this compiler accepts, the way the program's author did; don't rewrite it to dodge the compiler.";
 
 /// The most source lines a failed command's result quotes.
 const QUOTED_LINES: usize = 16;
@@ -1746,6 +1769,12 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         let quoted = quoted_lines(&p.command, &app, &format!("{}\n{}", out.stdout_text(), out.stderr_text()));
         if !quoted.is_empty() {
             v["source_lines"] = json!(quoted);
+            // Instruction matching: the original's compiler made the original, so its errors are
+            // the C's (FDNY's builder spent half an hour on a "VC7 optimizer bug" that was its
+            // own invalid cast, then rewrote the C to dodge it).
+            if ctx.session.matching() {
+                v["compiler_note"] = json!(MATCHING_COMPILER_NOTE);
+            }
         }
     }
     if let Some(ran) = &utf8_command {

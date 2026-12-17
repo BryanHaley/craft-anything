@@ -754,3 +754,147 @@ all: {}",
         println!("{}:{} [{}] {}", f.file, f.line, f.rule, f.message);
     }
 }
+
+/// C and C++ sources (not headers, which only parse within a file that includes them) that a
+/// syntax check reads.
+const SYNTAX_CHECKED: &[&str] = &["c", "cc", "cpp", "cxx"];
+
+/// The most errors one syntax check reports.
+const SYNTAX_ERRORS: usize = 10;
+
+/// What clang's syntax check says about `file`, a C or C++ source: its errors in that file, each
+/// with clang's own picture of the line (the caret under the spot, and a fix it suggests), or why
+/// it couldn't check. Only errors: no warnings and no style, since neither changes what a compiler
+/// makes. It reads Microsoft's dialect (the extensions MSVC accepts), with the file's folder, an
+/// `include` folder beside or above it and each `include` folder in `toolchains` (system headers)
+/// on the include path. `None` for another kind of file or when clang isn't installed.
+pub(crate) fn c_syntax(file: &Path, toolchains: Option<&Path>) -> Option<serde_json::Value> {
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    if !SYNTAX_CHECKED.contains(&ext.as_str()) {
+        return None;
+    }
+    let clang = craft_anything_platform::which::which("clang")?;
+    let dir = file.parent()?;
+    let mut args: Vec<String> = vec![
+        "-fsyntax-only".into(),
+        "-fno-color-diagnostics".into(),
+        "-fms-extensions".into(),
+        "-fms-compatibility".into(),
+        "--target=i686-pc-windows-msvc".into(),
+        "-w".into(),
+        format!("-ferror-limit={SYNTAX_ERRORS}"),
+        "-x".into(),
+        if ext == "c" { "c".into() } else { "c++".into() },
+    ];
+    let mut local = vec![dir.to_path_buf()];
+    for up in dir.ancestors().take(3) {
+        local.push(up.join("include"));
+    }
+    for d in local.iter().filter(|d| d.is_dir()) {
+        args.push(format!("-I{}", d.display()));
+    }
+    // A toolchain's own headers, as system headers, from folders named include a few levels down.
+    let mut stack: Vec<(PathBuf, usize)> = toolchains.map(|t| vec![(t.to_path_buf(), 0)]).unwrap_or_default();
+    let mut systems = 0;
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case("include") && systems < 8 {
+                args.push("-isystem".into());
+                args.push(e.path().display().to_string());
+                systems += 1;
+            } else if depth < 3 {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    args.push(file.display().to_string());
+    let out = Process::new(&clang)
+        .args(&args)
+        .env("PATH", own_dir_first(&clang))
+        .cwd(dir)
+        .timeout(Duration::from_secs(30))
+        .stdout_cap(1 << 20)
+        .stderr_cap(1 << 20)
+        .label("the C syntax check")
+        .run();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return Some(serde_json::json!({"checked": false, "why": format!("clang couldn't run: {}", e.message)})),
+    };
+    if out.success {
+        return Some(serde_json::json!({"checked": true, "errors": []}));
+    }
+    syntax_report(file, &out.stderr_text())
+}
+
+/// [`c_syntax`]'s report from clang's diagnostics `text` for `file`: the errors in `file` itself
+/// with the lines clang shows under each, or why nothing was checked.
+fn syntax_report(file: &Path, text: &str) -> Option<serde_json::Value> {
+    let name = file.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+    let mut missing = None;
+    let mut current: Option<(String, String, Vec<String>)> = None;
+    let at = regex::Regex::new(r"^(.*?):(\d+):(\d+): (fatal error|error|warning|note): (.*)$").ok()?;
+    let flush = |c: Option<(String, String, Vec<String>)>, errors: &mut Vec<serde_json::Value>| {
+        if let Some((place, message, shown)) = c
+            && errors.len() < SYNTAX_ERRORS
+        {
+            errors.push(serde_json::json!({"at": place, "message": message, "shown": shown.join("\n")}));
+        }
+    };
+    for line in text.lines() {
+        if let Some(c) = at.captures(line) {
+            let in_file = Path::new(&c[1]).file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == name);
+            let kind = &c[4];
+            flush(current.take(), &mut errors);
+            // A header it can't find stops clang: that's not checked, not an error in the C.
+            if kind == "fatal error" && c[5].contains("file not found") {
+                missing = Some(c[5].to_string());
+                continue;
+            }
+            if kind.ends_with("error") && in_file {
+                current = Some((format!("{}:{}:{}", file.file_name()?.to_string_lossy(), &c[2], &c[3]), c[5].to_string(), Vec::new()));
+            }
+        } else if let Some((_, _, shown)) = current.as_mut()
+            && shown.len() < 4
+            && !line.trim().is_empty()
+            && !line.contains(" errors generated")
+            && !line.contains(" error generated")
+        {
+            shown.push(line.to_string());
+        }
+    }
+    flush(current.take(), &mut errors);
+    if errors.is_empty() {
+        let why = missing.map_or_else(
+            || "clang stopped with errors outside this file".to_string(),
+            |m| format!("clang couldn't find a header ({m}), so it checked nothing past it"),
+        );
+        return Some(serde_json::json!({"checked": false, "why": why}));
+    }
+    Some(
+        serde_json::json!({"checked": true, "errors": errors, "note": "Errors in this file's C or C++ as clang reads it (Microsoft's dialect; syntax only, no style). Fix the C itself; the original's compiler will refuse the same."}),
+    )
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    /// Clang's errors in the file come with the lines it draws under them; a note, a warning and
+    /// an error in another file don't count, and a missing header says nothing was checked.
+    #[test]
+    fn a_syntax_report_keeps_the_files_own_errors_with_their_picture() {
+        let file = Path::new("D:/p/rebuild/match/m/src/drv.c");
+        let text = "D:/p/rebuild/match/m/src/drv.c:147:21: error: expected expression\n  147 |     ip = (int *)(*((*int *)slot));\n      |                     ^\nD:/p/include/other.h:3:1: error: unknown type name 'x'\nsrc\\drv.c:150:5: warning: unused\n2 errors generated.\n";
+        let r = syntax_report(file, text).unwrap();
+        let errors = r["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{r}");
+        assert_eq!(errors[0]["at"], "drv.c:147:21");
+        assert!(errors[0]["shown"].as_str().unwrap().contains("(*int *)") && errors[0]["shown"].as_str().unwrap().contains('^'));
+        let missing = syntax_report(file, "D:/p/rebuild/match/m/src/drv.c:1:10: fatal error: 'windows.h' file not found\n").unwrap();
+        assert_eq!(missing["checked"], false);
+        assert!(missing["why"].as_str().unwrap().contains("windows.h"));
+    }
+}
