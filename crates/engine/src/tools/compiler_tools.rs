@@ -323,6 +323,11 @@ fn engines_compilers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     if let Some(given) = record_of(ctx, p.module.as_deref()).and_then(|r| r.setup).and_then(|s| s.got).and_then(|g| g.folder) {
         folders.push(PathBuf::from(given));
     }
+    // The project's own tools folder, where the person keeps the original's toolchain (FDNY's
+    // Visual C++ .NET 2002 in tools\VisualStudioNET2002 wasn't found without it).
+    if let Some(tools) = workspace(ctx).ok().and_then(|ws| ws.tools_dir()).filter(|t| t.is_dir() && !folders.contains(t)) {
+        folders.push(tools);
+    }
     let store = ctx.session.settings.engine_store_dir();
     ctx.report(None, format!("Looking for {}", want.shown()));
     let search = Search {
