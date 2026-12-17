@@ -63,8 +63,12 @@ pub fn resolve_target(d: &MakeDraft) -> TargetRef {
 }
 
 /// A game is being copied or made, so it's built with a game engine ("Build with").
+/// Never a matching rebuild: it's built with the original's own compiler, not an engine.
 pub fn is_game(kinds: &craft_anything_ai::rebuild::KindRegistry, d: &MakeDraft) -> bool {
     use craft_anything_ai::rebuild::GameKind;
+    if d.matching && matches!(d.target, TargetRef::Local { .. }) {
+        return false;
+    }
     if let Some(stack) = own_stack(kinds, d) {
         return craft_anything_engines::game::Builder::from_stack(stack).is_some();
     }
