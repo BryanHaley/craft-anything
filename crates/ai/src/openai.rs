@@ -630,8 +630,9 @@ impl ChatStream {
                 if let Some(n) = c.pointer("/function/name").and_then(Value::as_str) {
                     acc.name.push_str(n);
                 }
-                if let Some(a) = c.pointer("/function/arguments").and_then(Value::as_str) {
+                if let Some(a) = c.pointer("/function/arguments").and_then(Value::as_str).filter(|a| !a.is_empty()) {
                     acc.args.push_str(a);
+                    on_delta(Delta::ToolInput);
                 }
                 if let Some(extra) = c.get("extra_content") {
                     acc.extra = Some(extra.clone());
@@ -1606,7 +1607,7 @@ mod tests {
                 st.apply(&SseEvent { event: None, data: chunk.to_string() }, &mut |d| match d {
                     Delta::Text(t) => shown.push_str(&t),
                     Delta::Thinking(t) => thought.push_str(&t),
-                    Delta::Status(_) => {}
+                    Delta::Status(_) | Delta::ToolInput => {}
                 })
                 .unwrap();
             }
@@ -1640,14 +1641,17 @@ mod tests {
         ];
         let mut st = ChatStream::default();
         let mut text = String::new();
+        let mut input = 0;
         for c in chunks {
-            st.apply(&SseEvent { event: None, data: c.to_string() }, &mut |d| {
-                if let Delta::Text(t) = d {
-                    text.push_str(&t)
-                }
+            st.apply(&SseEvent { event: None, data: c.to_string() }, &mut |d| match d {
+                Delta::Text(t) => text.push_str(&t),
+                Delta::ToolInput => input += 1,
+                _ => {}
             })
             .unwrap();
         }
+        // Each piece of a call's input is heard, so a long call isn't taken for silence.
+        assert_eq!(input, 3);
         st.apply(&SseEvent { event: None, data: "[DONE]".into() }, &mut |_| {}).unwrap();
         let r = st.finish("m").unwrap();
         assert_eq!(text, "Let me look");

@@ -290,6 +290,7 @@ impl StreamState {
                     ("signature_delta", Partial::Thinking(_, sig)) => sig.push_str(&s("signature")),
                     ("input_json_delta", Partial::Tool { json, .. }) => {
                         json.push_str(&s("partial_json"));
+                        on_delta(Delta::ToolInput);
                         if json.len() > 4 * 1024 * 1024 {
                             return Err(ToolError::new(ErrorCode::OverLimit, "The model sent oversized tool input."));
                         }

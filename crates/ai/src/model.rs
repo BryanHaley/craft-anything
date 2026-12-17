@@ -310,6 +310,11 @@ pub struct TurnResult {
 pub enum Delta {
     Text(String),
     Thinking(String),
+    /// A piece of a tool call's input arrived. Nothing to show, but the model is still answering:
+    /// the FDNY builder on Qwen4 spent more than ten minutes writing one file through
+    /// build_file_write, and its feed said "nothing from it" the whole time, as a reply written as
+    /// a tool call raised no other event, and at the silence limit it would be asked again.
+    ToolInput,
     /// A line for the feed about the request itself, not the model's words (a wait for its rate limit).
     Status(String),
 }

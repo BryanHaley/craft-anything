@@ -1951,7 +1951,8 @@ impl AgentLoop {
                             Delta::Status(text) => {
                                 let _ = events.send(AgentEvent::Status { text });
                             }
-                            Delta::Thinking(_) => {}
+                            // Heard above, which is all these are for.
+                            Delta::Thinking(_) | Delta::ToolInput => {}
                         }
                     },
                     &stop,
