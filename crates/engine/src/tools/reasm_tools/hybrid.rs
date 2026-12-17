@@ -169,7 +169,7 @@ fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
 }
 
-fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
+pub(super) fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
     let mpath = folder.join(MANIFEST);
     let raw = std::fs::read(&mpath).map_err(|e| ToolError::io(mpath.display(), e))?;
     let m: Manifest = serde_json::from_slice(&raw).map_err(|e| ToolError::invalid(format!("{} isn't a split's record: {e}", mpath.display())))?;
@@ -183,7 +183,7 @@ fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
     Ok(m)
 }
 
-fn load_record(folder: &Path) -> Result<Option<Record>, ToolError> {
+pub(super) fn load_record(folder: &Path) -> Result<Option<Record>, ToolError> {
     let path = folder.join(RECORD);
     if !path.is_file() {
         return Ok(None);
@@ -1370,6 +1370,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let _ = std::fs::copy(dir.join("out.bin"), dir.join(&name));
     ctx.report(None, "Scoring the C functions against their assembly");
     let scores = score(ctx, folder, m, &from_c)?;
+    // Each function's score and the roadmap the builder works through one function at a time.
+    super::roadmap::record_scores(folder, &scores);
+    let _ = super::roadmap::write_roadmap(folder);
     let total_c = from_c.len();
     Ok(json!({
         "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly (the match counts only those from C; one from assembly counts as none matched)", Layout::Hybrid.dir())

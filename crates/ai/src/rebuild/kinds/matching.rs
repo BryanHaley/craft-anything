@@ -131,7 +131,7 @@ impl CheckCx<'_> {
 }
 
 /// What a matching build of a program is told first (step 7): its own phases before High
-/// accuracy's, then the C, function by function into the hybrid, broad strokes first, to the goal.
+/// accuracy's, then the C, one function at a time into the hybrid (native_match_next's roadmap), each until it matches, to the goal.
 /// Where a function's C starts from, said in the brief and again whenever a matching build starts
 /// or carries on: the person's own source when they gave some, else the decompiler's C, and only
 /// then the disassembly by hand, which keeps nothing of the original's shape.
@@ -143,12 +143,11 @@ Work in these phases first, each its own checklist step, in this order, before H
 2. Set it up: engines_compilers_list with save: true picks that compiler on this computer (or says how to get it); native_compiler_probe compiles a probe with it. A compiler the person stated goes ahead as best effort when its probe doesn't confirm it.\n\
 3. Flags: native_flags_trial with save: true compiles one of the original's functions you have in C with candidate flag sets (from the tells, or the person's stated flags first) and keeps the best.\n\
 4. Split: native_reasm_split with the original program, folder {folder} and moved: true; it must build back byte-identical. Then native_reasm_library with the same folder finds the toolchain's own library code (its C runtime), which isn't scored and isn't yours to write.\n\
-Before them, the modules: native_modules_inventory with save lists the target's programs and libraries and whose each is (ask the person about the unclear ones with core_person_ask, and give their answers as owners). With one module of the program's own, the phases above are for it. With more, each is rebuilt in its own folder, {folder}/<module>, in the inventory's order (dependencies first): the phases with module: <its file name> and the split's folder {folder}/<module>; a module whose toolchain rebuilds it whole (native_toolchain_identify's matching.rebuild says whole: Rust, Go, Swift, Delphi, Visual Basic 6, .NET, Java) is built from its rewritten source by its own build with native_reasm_whole in its folder instead of a split, and a library keeps the names and ordinals in its exports.def. Broad strokes across modules too: every module building and roughly matching before any one is polished. The share is across all of them, weighted by each one's own instructions, and the rebuilt modules run in the originals' place among the others.\n\
+Before them, the modules: native_modules_inventory with save lists the target's programs and libraries and whose each is (ask the person about the unclear ones with core_person_ask, and give their answers as owners). With one module of the program's own, the phases above are for it. With more, each is rebuilt in its own folder, {folder}/<module>, in the inventory's order (dependencies first): the phases with module: <its file name> and the split's folder {folder}/<module>; a module whose toolchain rebuilds it whole (native_toolchain_identify's matching.rebuild says whole: Rust, Go, Swift, Delphi, Visual Basic 6, .NET, Java) is built from its rewritten source by its own build with native_reasm_whole in its folder instead of a split, and a library keeps the names and ordinals in its exports.def. One module at a time too, in that order, its functions one at a time. The share is across all of them, weighted by each one's own instructions, and the rebuilt modules run in the originals' place among the others.\n\
 Then High accuracy's three phases, then the C:\n\
 - Write each function as a C file under app/match/src/ and add it with native_reasm_hybrid (folder {folder}, functions: [{entry, source, symbol}]): it builds the hybrid and scores each C function against the original's instructions (matched of out_of, and the first difference). native_instructions_compare and native_reasm_swap show what differs; a function the hybrid refuses stays assembly for now.\n\
 - {head_start}\n\
-- Broad strokes first: get every function of the program's own into C, building and roughly matching, biggest first (the check lists them), before polishing any one. Each pass raises the share across the board.\n\
-- Then refine the functions furthest off. One that hasn't improved after a few tries waits for the next pass; don't retry it in a loop.\n\
+- One function at a time, each until it matches: native_match_next (folder {folder}) gives the function to work on now and writes ROADMAP.md in the folder with every function of the program's own and where it stands (the hybrid refreshes it after each build). The cycle: read that function's disassembly once, and the person's source for it when it has one; write its C; add it with native_reasm_hybrid and read its score and first difference; change the C where it differs and build again until it matches. Read anything else only to finish that function, and don't reread files you've read for it. Then native_match_next again. One that hasn't improved after a few builds waits, and native_match_next moves on by itself; don't retry it in a loop.\n\
 - Each round the check builds the hybrid, scores the share against the goal and runs it like the original. The build is done at the goal once it behaves like the original: aim for 100%, but stop there. If the best share doesn't rise for {stall} rounds the build stops, as that usually means the compiler or the flags are wrong.";
 
 /// The brief for a matching build whose split goes in `folder`, held to `goal`.
@@ -530,7 +529,7 @@ mod tests {
 
     /// The brief puts the compiler (asking the person when it's unknown), its set-up, the flags
     /// and the split before the C, names the project's split folder, goal and stall limit, and
-    /// says broad strokes first and stop at the goal.
+    /// says one function at a time and stop at the goal.
     #[test]
     fn the_matching_brief_puts_its_phases_first_and_stops_at_the_goal() {
         let b = matching_brief(Path::new("C:/p/app/match"), MatchGoal { goal: 97.5, stall_rounds: 40 });
@@ -539,7 +538,7 @@ mod tests {
         assert!(at("native_flags_trial") < at("native_reasm_split") && at("native_reasm_split") < at("native_reasm_hybrid"));
         assert!(at("core_person_ask") < at("stated"), "an unknown compiler is asked about, then stated");
         assert!(b.contains("C:/p/app/match") && b.contains("97.5%") && b.contains("40 rounds"), "{b}");
-        assert!(at("Broad strokes first") < at("stop there"));
+        assert!(at("native_match_next") < at("stop there") && !b.contains("Broad strokes"), "one function at a time, never broad strokes");
         assert!(b.contains("native_modules_inventory") && b.contains("native_reasm_whole") && b.contains("C:/p/app/match/<module>"), "many modules: {b}");
         assert!(!b.contains("{folder}") && !b.contains("{goal}") && !b.contains("{stall}"));
     }

@@ -1056,7 +1056,10 @@ impl AgentLoop {
             // The pick names every tool offered: adding toolsets would only go over the limit. Two
             // more reach the tools it left out (the pick leaves room for them).
             let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
-            let mut tools: Vec<ToolDef> = self.host.tools(&every).into_iter().filter(|t| picked.contains(&t.name)).collect();
+            let all = self.host.tools(&every);
+            let total = all.len();
+            let mut tools: Vec<ToolDef> = all.into_iter().filter(|t| picked.contains(&t.name)).collect();
+            let more = total.saturating_sub(tools.len());
             // A local model's context is small: each picked tool says only its first sentence.
             if self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| s.local) {
                 for t in &mut tools {
@@ -1066,7 +1069,7 @@ impl AgentLoop {
             }
             tools.push(ToolDef {
                 name: tool_selection::SEARCH_TOOL.into(),
-                description: tool_selection::search_description(),
+                description: tool_selection::search_description_with(more),
                 schema: tool_selection::search_schema(),
             });
             tools.push(ToolDef {

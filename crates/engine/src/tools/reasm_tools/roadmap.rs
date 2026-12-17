@@ -1,0 +1,340 @@
+//! The matching build's roadmap: one function at a time. `native_match_next` gives the builder
+//! the function to work on now (its disassembly, its score, the person's own source for it if
+//! they gave some) and the cycle to follow, and writes `ROADMAP.md` in the split's folder with
+//! every function of the program's own and where it stands. The hybrid build keeps each
+//! function's latest score in `scores.json` and refreshes the roadmap after each run.
+//!
+//! FDNY's builder read the same twenty disassembly files over and over (four times for one)
+//! without writing C between them: the cycle is read one function, write its C, build, compare,
+//! adjust until it matches, and read anything else only to finish that function.
+
+use super::hybrid::{load_manifest, load_record};
+use super::read_library;
+use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_evidence::ToolError;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const NEXT_TOOL: &str = "native_match_next";
+/// Each function's latest score, in the split's folder.
+pub const SCORES: &str = "scores.json";
+/// The roadmap, in the split's folder.
+pub const ROADMAP: &str = "ROADMAP.md";
+/// Hybrid runs a function's score may stay where it is before it waits for the others.
+const TRIES: u32 = 5;
+/// The most functions the roadmap lists one per line.
+const LISTED: usize = 2000;
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        id: NEXT_TOOL,
+        title: "Next function to match",
+        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the biggest of the program's own not yet in C (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
+        beginner: "Says which function to make match next, and lists them all with how far each has got.",
+        toolset: Toolset::Native,
+        effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+        requires: Requires::Nothing,
+        input_schema: schema_of::<NextParams>,
+        run: native_match_next,
+    }]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextParams {
+    /// Absolute path of a split's folder (native_reasm_split's, with its hybrid build).
+    pub folder: String,
+}
+
+/// A function's latest score from the hybrid build, and how many builds it has gone without rising.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Score {
+    pub matched: u64,
+    pub out_of: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_difference: Option<Value>,
+    /// Hybrid builds since its best score last rose.
+    #[serde(default)]
+    pub flat: u32,
+    #[serde(default)]
+    pub best: u64,
+}
+
+impl Score {
+    fn matches(&self) -> bool {
+        self.out_of > 0 && self.matched == self.out_of
+    }
+}
+
+/// Where one function stands.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    Matched,
+    InProgress,
+    Waiting,
+    NotStarted,
+}
+
+struct Row {
+    entry: u64,
+    name: String,
+    file: String,
+    insns: u32,
+    state: State,
+    score: Option<Score>,
+    source: Option<String>,
+}
+
+fn read_scores(folder: &Path) -> BTreeMap<String, Score> {
+    std::fs::read(folder.join(SCORES)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Keep the hybrid build's `scored` functions (its `functions` result) in scores.json: each one's
+/// score, and how many builds its best hasn't risen in. A function no longer from C is dropped.
+pub(crate) fn record_scores(folder: &Path, scored: &[Value]) {
+    let old = read_scores(folder);
+    let mut new = BTreeMap::new();
+    for s in scored {
+        let (Some(entry), Some(matched), Some(out_of)) = (s["entry"].as_str(), s["matched"].as_u64(), s["out_of"].as_u64()) else { continue };
+        let before = old.get(entry);
+        let best = before.map_or(0, |b| b.best);
+        let (best, flat) = if matched > best || before.is_none() { (matched, 0) } else { (best, before.map_or(0, |b| b.flat).saturating_add(1)) };
+        let first_difference = s.get("first_difference").filter(|d| !d.is_null()).cloned();
+        new.insert(entry.to_string(), Score { matched, out_of, first_difference, flat, best });
+    }
+    if let Ok(text) = serde_json::to_vec_pretty(&new) {
+        let _ = craft_anything_platform::fs::write_atomic(&folder.join(SCORES), &text);
+    }
+}
+
+/// The folder the person's own source is in: the rebuild folder holding `match/`.
+fn persons_tree(folder: &Path) -> Option<PathBuf> {
+    folder.ancestors().find(|a| a.file_name().is_some_and(|n| n == "match")).and_then(Path::parent).map(Path::to_path_buf)
+}
+
+/// Where the person's source (outside Craft Anything's folders) defines each of `names`: the first
+/// file and line with `name(` at the start of a definition.
+fn persons_definitions(tree: &Path, names: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    if names.is_empty() {
+        return found;
+    }
+    let Ok(word) = regex::Regex::new(r"([A-Za-z_]\w*)\s*\(") else { return found };
+    let mut dirs = vec![tree.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return found;
+            }
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !name.starts_with('.') && !(dir == tree && ["match", "accuracy"].contains(&name.as_str())) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let ext = path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+            if !["c", "cc", "cpp", "cxx"].contains(&ext.as_str()) || e.metadata().map_or(true, |m| m.len() > 4 << 20) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            for (n, line) in text.lines().enumerate() {
+                // A definition starts its line (return type first) and doesn't end in `;`.
+                if line.starts_with([' ', '\t']) || line.trim_end().ends_with(';') {
+                    continue;
+                }
+                for c in word.captures_iter(line) {
+                    let w = &c[1];
+                    if names.contains(w) && !found.contains_key(w) {
+                        let rel = path.strip_prefix(tree).unwrap_or(&path).display().to_string().replace('\\', "/");
+                        found.insert(w.to_string(), format!("rebuild/{rel}:{}", n + 1));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every function of the program's own in the split at `folder`, with where it stands, matched
+/// first, then the one in progress, the rest not started biggest first, and those waiting last.
+fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
+    let m = load_manifest(folder)?;
+    let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+    let from_c: BTreeSet<u64> = load_record(folder)?.map(|r| r.functions.iter().filter(|f| f.from == "c").map(|f| f.entry).collect()).unwrap_or_default();
+    let scores = read_scores(folder);
+    let own: Vec<_> = m.functions.iter().filter(|f| !library.contains(&f.entry)).collect();
+    // Names the split didn't make up (`sub_…`) may be the person's own function names.
+    let named: BTreeSet<String> = own.iter().filter(|f| !f.name.starts_with("sub_")).map(|f| f.name.clone()).collect();
+    let sources = persons_tree(folder).map(|t| persons_definitions(&t, &named)).unwrap_or_default();
+    let mut out: Vec<Row> = own
+        .iter()
+        .map(|f| {
+            let score = scores.get(&format!("{:#x}", f.entry)).cloned();
+            let state = match (&score, from_c.contains(&f.entry)) {
+                (Some(s), true) if s.matches() => State::Matched,
+                (Some(s), true) if s.flat >= TRIES => State::Waiting,
+                (_, true) => State::InProgress,
+                _ => State::NotStarted,
+            };
+            Row { entry: f.entry, name: f.name.clone(), file: f.file.clone(), insns: f.insns, state, score, source: sources.get(&f.name).cloned() }
+        })
+        .collect();
+    out.sort_by(|a, b| a.state.cmp(&b.state).then(b.insns.cmp(&a.insns)).then(a.entry.cmp(&b.entry)));
+    Ok(out)
+}
+
+fn state_words(r: &Row) -> String {
+    let score = r.score.as_ref().map(|s| format!(" {}/{}", s.matched, s.out_of)).unwrap_or_default();
+    match r.state {
+        State::Matched => "matched".into(),
+        State::InProgress => format!("in C{score}"),
+        State::Waiting => format!("waiting{score} (no better in {TRIES} builds)"),
+        State::NotStarted => "not started".into(),
+    }
+}
+
+/// ROADMAP.md for the split at `folder`, written there; the rows it was made from.
+fn rows_written(folder: &Path) -> Result<Vec<Row>, ToolError> {
+    let rows = rows(folder)?;
+    let matched = rows.iter().filter(|r| r.state == State::Matched).count();
+    let mut text = format!(
+        "# Roadmap: one function at a time\n\nCraft Anything writes this file from the split's records ({}); it's refreshed after each hybrid build and each native_match_next. {matched} of {} functions of the program's own match.\n\nThe cycle, for the function native_match_next gives:\n\n{}\n\n| | Address | Function | Instructions | State | Person's source |\n|---|---|---|---|---|---|\n",
+        folder.display(),
+        rows.len(),
+        CYCLE.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n"),
+    );
+    for r in rows.iter().take(LISTED) {
+        let mark = if r.state == State::Matched { "x" } else { " " };
+        text.push_str(&format!("| [{mark}] | {:#x} | {} | {} | {} | {} |\n", r.entry, r.name, r.insns, state_words(r), r.source.as_deref().unwrap_or("")));
+    }
+    if rows.len() > LISTED {
+        text.push_str(&format!("\n…and {} more.\n", rows.len() - LISTED));
+    }
+    craft_anything_platform::fs::write_atomic(&folder.join(ROADMAP), text.as_bytes())?;
+    Ok(rows)
+}
+
+/// Write ROADMAP.md for the split at `folder` (after a hybrid build).
+pub(crate) fn write_roadmap(folder: &Path) -> Result<(), ToolError> {
+    rows_written(folder).map(|_| ())
+}
+
+/// The steps for one function, said by native_match_next and in the roadmap.
+pub const CYCLE: &[&str] = &[
+    "Read this function's disassembly once (its file below), and the person's source for it when it has one.",
+    "Write its C: adapt the person's source, or start from the decompiled C (native_function_pseudocode with its address), with real names, types and structures.",
+    "Add it with native_reasm_hybrid and read its score and first difference.",
+    "Change the C where the difference is and build again, until it matches. Read anything else only to finish this function.",
+    "Then call native_match_next for the next one. One that won't improve after a few builds waits; native_match_next moves on by itself.",
+];
+
+/// The next function, and the rows after it, for the result.
+fn next_of(rows: &[Row]) -> Option<&Row> {
+    rows.iter()
+        .find(|r| r.state == State::InProgress)
+        .or_else(|| rows.iter().find(|r| r.state == State::NotStarted))
+        .or_else(|| rows.iter().find(|r| r.state == State::Waiting))
+}
+
+fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: NextParams = parse_params(params)?;
+    let folder = PathBuf::from(&p.folder);
+    if !folder.is_absolute() {
+        return Err(ToolError::invalid("folder must be an absolute path (a split's folder)"));
+    }
+    let rows = rows_written(&folder)?;
+    let matched = rows.iter().filter(|r| r.state == State::Matched).count();
+    let roadmap = folder.join(ROADMAP).display().to_string();
+    let Some(next) = next_of(&rows) else {
+        return Ok(ToolOutput::Value(json!({
+            "summary": format!("All {} functions of the program's own match.", rows.len()),
+            "matched": matched,
+            "total": rows.len(),
+            "roadmap": roadmap,
+        })));
+    };
+    let why = match next.state {
+        State::InProgress => "It's from C and doesn't match yet: finish it before starting another.",
+        State::NotStarted => "The biggest function of the program's own not yet in C.",
+        _ => "Every other function is matched or waiting; this one waited longest.",
+    };
+    Ok(ToolOutput::Value(json!({
+        "summary": format!("Next: {} at {:#x} ({} instructions, {}). {why}", next.name, next.entry, next.insns, state_words(next)),
+        "function": {
+            "entry": format!("{:#x}", next.entry),
+            "name": next.name,
+            "disassembly": folder.join(&next.file).display().to_string(),
+            "instructions": next.insns,
+            "state": state_words(next),
+            "matched": next.score.as_ref().map(|s| s.matched),
+            "out_of": next.score.as_ref().map(|s| s.out_of),
+            "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
+            "persons_source": next.source,
+        },
+        "cycle": CYCLE,
+        "matched": matched,
+        "total": rows.len(),
+        "roadmap": roadmap,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A score that rises resets the count; one that stays where it is counts up until the
+    /// function waits.
+    #[test]
+    fn a_function_whose_score_stays_put_waits_and_one_that_rises_doesnt() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |matched: u64| record_scores(d.path(), &[json!({"entry": "0x10", "matched": matched, "out_of": 40})]);
+        run(10);
+        for _ in 0..TRIES {
+            run(10);
+        }
+        assert!(read_scores(d.path())["0x10"].flat >= TRIES);
+        run(12);
+        let s = &read_scores(d.path())["0x10"];
+        assert_eq!((s.flat, s.best), (0, 12));
+        // A function no longer from C leaves the record.
+        record_scores(d.path(), &[]);
+        assert!(read_scores(d.path()).is_empty());
+    }
+
+    /// The function in progress comes before any not started, and an unfinished one before
+    /// one that waits.
+    #[test]
+    fn the_next_function_is_the_one_in_progress_then_the_biggest_not_started() {
+        let row = |entry: u64, insns: u32, state: State| Row { entry, name: format!("f{entry}"), file: String::new(), insns, state, score: None, source: None };
+        let mut rows = vec![row(1, 500, State::NotStarted), row(2, 20, State::InProgress), row(3, 900, State::Waiting), row(4, 50, State::Matched)];
+        rows.sort_by(|a, b| a.state.cmp(&b.state).then(b.insns.cmp(&a.insns)));
+        assert_eq!(next_of(&rows).map(|r| r.entry), Some(2));
+        rows.retain(|r| r.state != State::InProgress);
+        assert_eq!(next_of(&rows).map(|r| r.entry), Some(1));
+        rows.retain(|r| r.state != State::NotStarted);
+        assert_eq!(next_of(&rows).map(|r| r.entry), Some(3));
+    }
+
+    /// The person's own definition of a named function is found; a call or a declaration isn't one.
+    #[test]
+    fn the_persons_definition_of_a_function_is_found() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Engine")).unwrap();
+        std::fs::write(
+            d.path().join("Engine/drv.c"),
+            "BOOL DriverHook(DRV_Driver **d);\nvoid f(void)\n{\n    DriverHook(0);\n}\nBOOL DriverHook(DRV_Driver **d)\n{\n    return 1;\n}\n",
+        )
+        .unwrap();
+        let names: BTreeSet<String> = ["DriverHook".to_string()].into();
+        assert_eq!(persons_definitions(d.path(), &names).get("DriverHook").map(String::as_str), Some("rebuild/Engine/drv.c:6"));
+    }
+}

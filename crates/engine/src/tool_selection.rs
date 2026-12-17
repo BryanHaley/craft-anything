@@ -99,6 +99,13 @@ pub struct ToolEntry {
     pub schema: Value,
 }
 
+/// The search tool's description beside a pick that left out `more` tools: the count first, so a
+/// builder knows its list isn't all there is (FDNY's Qwen builder never searched for the decompiler
+/// it wasn't offered).
+pub fn search_description_with(more: usize) -> String {
+    format!("{more} more tools are available than the ones in your list: search for them here. {}", search_description())
+}
+
 pub fn search_description() -> String {
     format!(
         "Search every tool you may use, including the many not in your list this step (your list holds only those picked for it). \

@@ -81,6 +81,10 @@ pub const MATCHING_KIT: &[&str] = &[
     "native_instructions_compare",
     "core_person_ask",
 ];
+/// What an instruction matching build of a program is always offered, however small its tool
+/// budget: the decompiler each function's C starts from, opening the module it decompiles, and the
+/// roadmap that gives the next function to match.
+pub const MATCHING_REQUIRED: &[&str] = &["core_target_open", "native_function_pseudocode", "native_match_next"];
 /// What a High accuracy build of a .NET program adds too: its methods called by reflection.
 pub const DOTNET_ACCURACY_KIT: &[&str] = &["managed_method_run"];
 

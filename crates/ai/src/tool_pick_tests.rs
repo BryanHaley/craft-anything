@@ -91,6 +91,9 @@ fn a_deep_catalogue_is_over_the_default_limit_and_clean_room_is_smaller() {
     for id in DEEP_PROGRAM_KIT {
         assert!(deep.iter().any(|t| t.id == *id), "{id} in the Deep kit is a real tool");
     }
+    for id in MATCHING_REQUIRED {
+        assert!(deep.iter().any(|t| t.id == *id), "{id}, always offered in matching, is a real tool");
+    }
 }
 
 /// A renamed or removed tool would quietly drop out of every limited offer: the ranking names

@@ -1054,7 +1054,15 @@ impl Worker {
             kit.extend(tool_pick::MATCHING_KIT.iter().map(|s| s.to_string()));
         }
         // The kind's own tools (an OS build's boot) are always offered, whatever the budget.
-        let required: Vec<String> = kind_tools.iter().map(|t| t.to_string()).collect();
+        let mut required: Vec<String> = kind_tools.iter().map(|t| t.to_string()).collect();
+        // Instruction matching starts each function's C from the decompiler's ([`HEAD_START`]):
+        // kept whatever the budget, as the kit's tools aren't (FDNY's Qwen builder wasn't offered
+        // it, and translated D3DDrv.dll from its disassembly by hand).
+        //
+        // [`HEAD_START`]: kinds::matching::HEAD_START
+        if program && self.engine.session().matching() {
+            required.extend(tool_pick::MATCHING_REQUIRED.iter().map(|s| s.to_string()));
+        }
         // One list for the whole run (`tool_pick::offer`), so the prompt starts the same each time.
         let offer = |limit: usize| {
             let tools = tool_pick::offer(&catalog, limit, &required, &kit, budget);
