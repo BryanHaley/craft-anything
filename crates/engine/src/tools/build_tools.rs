@@ -1324,6 +1324,64 @@ const FAILURE_TEXT: &[&str] = &[
     "build failed",
 ];
 
+/// The most source lines a failed command's result quotes.
+const QUOTED_LINES: usize = 16;
+
+/// The lines a failed compile's messages point at (`file(12) : error C2059`, `file:12:3: error`),
+/// read from disk as they are now, each with the message: one per line, at most [`QUOTED_LINES`].
+/// The paths are taken from the folder the command changed to (`cd /d <dir> &&`), else the app's
+/// folder. A builder that reads a message as being about something else sees what the line holds;
+/// one told its file "doesn't match" what the compiler says sees that it does.
+pub(crate) fn quoted_lines(command: &str, app: &Path, output: &str) -> Vec<Value> {
+    static AT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?m)^\s*((?:[A-Za-z]:)?[^\s:(][^:(\r\n]*?\.[A-Za-z0-9+]{1,4})(?:\((\d+)(?:,\d+)?\)\s*:|:(\d+):(?:\d+:)?)\s*((?:fatal )?error[^\r\n]*)",
+        )
+        .ok()
+    });
+    let Some(at) = AT.as_ref() else { return Vec::new() };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for step in command.split("&&") {
+        let words: Vec<&str> = step.split_whitespace().collect();
+        if let Some(first) = words.first()
+            && first.eq_ignore_ascii_case("cd")
+        {
+            let rest: Vec<&str> = words.iter().skip(1).copied().filter(|w| !w.eq_ignore_ascii_case("/d")).collect();
+            let dir = PathBuf::from(rest.join(" ").trim_matches('"'));
+            dirs.insert(0, if dir.is_absolute() { dir } else { dirs.first().cloned().unwrap_or_else(|| app.to_path_buf()).join(dir) });
+        }
+    }
+    dirs.push(app.to_path_buf());
+    let mut files: std::collections::HashMap<PathBuf, Option<Vec<String>>> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for c in at.captures_iter(output) {
+        if out.len() >= QUOTED_LINES {
+            break;
+        }
+        let (Some(file), Some(message)) = (c.get(1), c.get(4)) else { continue };
+        let Some(line) = c.get(2).or_else(|| c.get(3)).and_then(|m| m.as_str().parse::<usize>().ok()) else { continue };
+        let file = file.as_str().trim();
+        if !seen.insert((file.to_string(), line)) {
+            continue;
+        }
+        let path = Path::new(file);
+        let Some(found) = (if path.is_absolute() { Some(path.to_path_buf()) } else { dirs.iter().map(|d| d.join(path)).find(|p| p.is_file()) }) else {
+            continue;
+        };
+        let text = files.entry(found.clone()).or_insert_with(|| {
+            let meta = std::fs::metadata(&found).ok()?;
+            (meta.len() <= 16 * 1024 * 1024)
+                .then(|| std::fs::read(&found).ok())
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).lines().map(str::to_string).collect())
+        });
+        let Some(source) = text.as_ref().and_then(|t| line.checked_sub(1).and_then(|i| t.get(i))) else { continue };
+        out.push(json!({"at": format!("{file}({line})"), "message": message.as_str().trim(), "line": source.chars().take(240).collect::<String>()}));
+    }
+    out
+}
+
 /// What a builder could misread in a command's result: a build piped into a filter (the exit code
 /// is the filter's), and failure text in a run that exited 0. Kinds: `exit_code_not_the_builds`,
 /// `failure_text`.
@@ -1617,6 +1675,13 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     });
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
+    }
+    // A failed compile: the lines its messages name, as they are on disk now.
+    if !out.success {
+        let quoted = quoted_lines(&p.command, &app, &format!("{}\n{}", out.stdout_text(), out.stderr_text()));
+        if !quoted.is_empty() {
+            v["source_lines"] = json!(quoted);
+        }
     }
     if let Some(ran) = &utf8_command {
         v["ran"] = json!(ran);
@@ -2656,5 +2721,22 @@ mod tests {
         assert_eq!(written["written"], "rebuild/page.tsx");
         assert_eq!(std::fs::read_to_string(ws.app_dir().join("app/page.tsx")).unwrap(), "nested");
         assert_eq!(std::fs::read_to_string(ws.app_dir().join("page.tsx")).unwrap(), "top");
+    }
+
+    /// A failed compile's result quotes the lines its messages name, as they are on disk, from the
+    /// folder the command changed to: MSVC's and GCC's forms, each line once.
+    #[test]
+    fn a_failed_compile_quotes_the_lines_it_names() {
+        let d = tempfile::tempdir().unwrap();
+        let module = d.path().join("match").join("m");
+        std::fs::create_dir_all(module.join("src")).unwrap();
+        std::fs::write(module.join("src").join("a.c"), "int f(void)\n{\n    return (*int *)0;\n}\n").unwrap();
+        let command = format!("cd /d {} && cl /c src\\a.c", module.display());
+        let output = "a.c\nsrc\\a.c(3) : error C2059: syntax error : 'type'\nsrc\\a.c(3) : error C2059: syntax error : ')'\nsrc/a.c:1:5: error: expected\nnot.c(9) : error C1: gone\n";
+        let quoted = quoted_lines(&command, d.path(), output);
+        assert_eq!(quoted.len(), 2, "{quoted:?}");
+        assert!(quoted[0]["line"].as_str().unwrap().contains("(*int *)") && quoted[0]["message"].as_str().unwrap().contains("C2059"));
+        assert_eq!(quoted[1]["line"], "int f(void)");
+        assert!(quoted_lines("cl /c x.c", d.path(), "all good").is_empty());
     }
 }
