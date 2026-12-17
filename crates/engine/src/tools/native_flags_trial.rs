@@ -64,9 +64,12 @@ pub struct Params {
     pub original_raw: Option<RawLoad>,
     /// The functions compared: the original's (an address or a name), and the build's name when it differs.
     pub functions: Vec<TrialFunction>,
-    /// The source file that defines them (absolute path).
+    /// The source file that defines them (absolute, or in the project folder).
     pub source: String,
-    /// The compiler's program and arguments, with {flags}, {source} and {output}.
+    /// The compiler's program and arguments, with {flags}, {source} and {output}. Left out: the
+    /// compiler set up for the build (toolchain.json, or the program native_compiler_probe saved),
+    /// with its usual compile arguments.
+    #[serde(default)]
     pub command: Vec<String>,
     /// Environment the compiler needs (INCLUDE for Microsoft's, a PATH).
     #[serde(default)]
@@ -215,10 +218,56 @@ pub fn best_and_ties(scored: &[(usize, u64, u64)]) -> Option<(usize, Vec<usize>)
     Some((best, ties))
 }
 
+/// The compile command for the compiler set up for the build (`module`'s toolchain.json): its
+/// chosen compiler, else the program its last probe ran, with the catalogue's compile arguments,
+/// and its own folder first on PATH (as the probe runs it) unless `env` names a PATH. The FDNY
+/// builder left `command` out twice after its probes had passed, as the probe takes the set-up
+/// compiler when it isn't given.
+fn set_up_command(ctx: &Ctx<'_>, module: Option<&str>, env: &mut BTreeMap<String, String>) -> Result<Vec<String>, ToolError> {
+    let none = || {
+        ToolError::invalid("give command: no compiler is set up for the build")
+            .with_remediation("Give command (the compiler and its arguments, with {flags}, {source} and {output}), or set one up with engines_compilers_list or native_compiler_probe with save.")
+    };
+    let ws = workspace(ctx).map_err(|_| none())?;
+    let rec = accuracy::read_toolchain(&accuracy::toolchain_path(&ws.app_dir(), module).map_err(ToolError::invalid)?).map_err(|_| none())?;
+    let setup = rec.setup.as_ref();
+    let (program, family, runs_in) = match setup.and_then(|s| s.compiler.as_ref()) {
+        Some(c) => (c.program.clone(), c.family.clone(), c.runs_in.clone()),
+        None => {
+            let probe = setup.and_then(|s| s.probe.as_ref()).ok_or_else(none)?;
+            let family = rec.compiler.as_ref().map(|c| c.family.clone()).ok_or_else(none)?;
+            (probe.program.clone(), family, probe.runs_in.clone())
+        }
+    };
+    if runs_in != "host" {
+        return Err(ToolError::invalid(format!("give command: the compiler set up runs in {runs_in}, and only one on this computer is filled in")));
+    }
+    let prog =
+        toolchain::setup::program(&family).ok_or_else(|| ToolError::invalid(format!("give command: the catalogue has no compile arguments for {family}")))?;
+    if !env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
+        && let Some(dir) = Path::new(&program).parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(j) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest))) {
+            env.insert("PATH".into(), j.to_string_lossy().into_owned());
+        }
+    }
+    Ok(std::iter::once(program).chain(prog.compile.iter().cloned()).collect())
+}
+
 fn native_flags_trial(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: Params = parse_params(params.clone())?;
+    let mut p: Params = parse_params(params.clone())?;
     if p.functions.is_empty() || p.functions.len() > MAX_FUNCTIONS {
         return Err(ToolError::invalid(format!("give between 1 and {MAX_FUNCTIONS} functions")));
+    }
+    if p.command.is_empty() {
+        p.command = set_up_command(ctx, p.module.as_deref(), &mut p.env)?;
+    }
+    // A source in the project folder, named as the build's own tools name files.
+    if Path::new(&p.source).is_relative()
+        && let Ok(ws) = workspace(ctx)
+    {
+        p.source = ws.root.join(&p.source).display().to_string();
     }
     if p.command.is_empty() || p.command.len() > MAX_ARGS || p.candidates.iter().any(|c| c.len() > MAX_ARGS) {
         return Err(ToolError::invalid(format!("command needs a program, and it and each candidate at most {MAX_ARGS} arguments")));
@@ -559,6 +608,37 @@ mod tests {
         let from = v["result"]["candidates_from"].as_str().unwrap_or_default();
         assert!(from.contains("toolchain.json") && from.contains("gcc") && from.contains("the person's word"), "{v}");
         assert_eq!(v["result"]["tried"][0]["flags"], json!(["-O1"]), "the stated flags first: {v}");
+    }
+
+    /// The FDNY builder left command out after its probe had passed, as the probe takes the
+    /// set-up compiler: the trial runs the program the probe saved, with the catalogue's compile
+    /// arguments, and finds a source named as the build's tools name files, in the project.
+    #[test]
+    fn a_trial_without_a_command_runs_the_compiler_set_up_for_the_build() {
+        let dir = crate::testing::temp_dir();
+        let ws = crate::workspace::Workspace::create(&dir, "rom", "r", crate::workspace::TargetRef::None).unwrap();
+        let rom = dir.join("game.bin");
+        std::fs::write(&rom, [0x55, 0x48, 0x89, 0xe5, 0x8d, 0x47, 0x01, 0x5d, 0xc3]).unwrap();
+        std::fs::write(ws.root.join("f.c"), "int f(int x) { return x + 1; }\n").unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.session().ext.insert(std::sync::Arc::new(crate::inbox::InboxDir(ws.inbox_dir())));
+        let p = json!({
+            "original": rom, "original_raw": {"processor": "x86_64", "base": "0x1000"}, "functions": [{"original": "0x1000", "rebuild": "f"}],
+            "source": "f.c", "candidates": [["-O1"]], "compile_seconds": 1, "total_seconds": 30,
+        });
+        let call = || e.call(TRIAL_TOOL, p.clone(), crate::CallOptions::new(crate::Caller::Agent));
+        let refused = call().unwrap_err();
+        assert!(refused.message.contains("give command"), "nothing set up yet: {refused:?}");
+        let tc = ws.app_dir().join(accuracy::DIR);
+        std::fs::create_dir_all(&tc).unwrap();
+        let probe = json!({"result": "passed", "why": "", "program": "craft-anything-no-such-compiler", "runs_in": "host", "flags": [], "flags_from": "", "commands": [], "at_ms": 0});
+        std::fs::write(
+            tc.join(accuracy::TOOLCHAIN),
+            json!({"version": 3, "original": "game.bin", "sha256": "", "compiler": {"family": "gcc", "name": "GCC", "confidence": "high", "because": []}, "tells": [], "setup": {"probe": probe}}).to_string(),
+        )
+        .unwrap();
+        let v = call().unwrap_or_else(|e| panic!("{e:?}")).to_json();
+        assert_eq!(statuses(&v), ["compiler_missing"], "the probe's program was run: {v}");
     }
 
     /// A compiler that isn't there is said in words, and stops the trial; nothing is scored.
