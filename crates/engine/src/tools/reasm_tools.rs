@@ -29,6 +29,9 @@ pub const BUILD_TOOL: &str = "native_reasm_build";
 /// The split's own record in its folder.
 const MANIFEST: &str = "reasm.json";
 const MANIFEST_VERSION: u32 = 1;
+/// How the moved build is made, raised when a split made before can't be trusted to run: 1, code
+/// only a pointer reaches is relinked too (before, a moved Windows DLL failed to start).
+pub(crate) const MOVED_LAYOUT: u32 = 1;
 /// The original's copy, which `.incbin` reads.
 const ORIGINAL: &str = "original.bin";
 /// Most files assembled in one run of the assembler.
@@ -199,6 +202,9 @@ pub struct Manifest {
     pub functions: Vec<ManifestFunction>,
     /// Instructions written as bytes, by address.
     pub as_bytes: Vec<u64>,
+    /// The [`MOVED_LAYOUT`] the split was made with (0 before it was recorded).
+    #[serde(default)]
+    pub moved_layout: u32,
 }
 
 /// The C skeletons' build: each source compiled to assembly (`<compiler> <args> -o <unit>.s
@@ -725,6 +731,7 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
         skeleton: None,
         hybrid_units: Vec::new(),
         hybrid_objects: Vec::new(),
+        moved_layout: MOVED_LAYOUT,
         functions: split
             .functions
             .iter()
@@ -781,6 +788,43 @@ fn script_with(m: &Manifest, layout: Layout, first: Vec<Vec<String>>) -> (String
         }
         (format!("{}.sh", layout.dir()), s)
     }
+}
+
+/// Removes the files an earlier split wrote in `src/` and `include/` (its skeletons, by the names
+/// its record lists and the names a split gives them) and keeps the rest, such as a hybrid's C.
+/// Returns what was kept, as paths under the folder.
+fn clear_own_sources(folder: &Path) -> Result<Vec<String>, ToolError> {
+    let old_sources: BTreeSet<String> = std::fs::read(folder.join(MANIFEST))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Manifest>(&raw).ok())
+        .and_then(|m| m.skeleton)
+        .map(|s| s.sources.into_iter().collect())
+        .unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut dirs = vec![folder.join("src"), folder.join("include")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let rel = path.strip_prefix(folder).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            if split_source(&rel) || old_sources.contains(&rel) {
+                std::fs::remove_file(&path).map_err(|err| ToolError::io(path.display(), err))?;
+            } else {
+                kept.push(rel);
+            }
+        }
+    }
+    kept.sort();
+    Ok(kept)
+}
+
+/// Whether a path under a split's folder is a name the split gives its own skeleton files.
+fn split_source(rel: &str) -> bool {
+    rel == "src/data.c" || rel == "include/context.h" || rel.strip_prefix("src/unit_").is_some_and(|r| r.ends_with(".c") && !r.contains('/'))
 }
 
 fn write_split(folder: &Path, split: &Split) -> Result<(), ToolError> {
@@ -971,12 +1015,15 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let cancel = cancel_of(ctx);
     std::fs::create_dir_all(&folder).map_err(|e| ToolError::io(folder.display(), e))?;
     // What an earlier split wrote goes, so no stale file is left among the new ones.
-    for sub in ["asm", "build", "build-moved", "build-skeleton", "build-hybrid", "src", "include", "context"] {
+    for sub in ["asm", "build", "build-moved", "build-skeleton", "build-hybrid", "context"] {
         let d = folder.join(sub);
         if d.is_dir() {
             std::fs::remove_dir_all(&d).map_err(|e| ToolError::io(d.display(), e))?;
         }
     }
+    // In src/ and include/ only the split's own files go: C written there since (a hybrid's
+    // functions) stays, as a split made again would otherwise delete the work.
+    let kept = clear_own_sources(&folder)?;
     write(&folder.join(ORIGINAL), &input.bytes)?;
     let sha = hex(&Sha256::digest(&input.bytes));
     // Portable: what the container proves about its addresses, for the symbols and the moved build.
@@ -1155,6 +1202,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "rounds": rounds,
         "build": result,
         "context": context,
+        "kept_sources": kept,
         "portable": opts.portable.as_ref().map(|_| json!({
             "labels": split.files.iter().map(|(_, t)| t.matches("\n\t.globl L_").count()).sum::<usize>(),
             "address_fields": split.address_fields.len(),
@@ -1263,6 +1311,37 @@ fn native_reasm_build(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A split made again removes its own skeletons but keeps C written beside them (a hybrid's
+    /// functions), which deleting all of src/ lost.
+    #[test]
+    fn a_split_made_again_keeps_c_that_isnt_its_own() {
+        let Ok(dir) = tempfile::tempdir() else { panic!("no temporary folder") };
+        let f = dir.path();
+        for (name, text) in [
+            ("src/unit_1000.c", "x"),
+            ("src/data.c", "x"),
+            ("src/Camera.c", "x"),
+            ("src/mine.c", "int f;"),
+            ("include/context.h", "x"),
+            ("include/mine.h", "x"),
+        ] {
+            if let Err(e) = write(&f.join(name), text.as_bytes()) {
+                panic!("{e}");
+            }
+        }
+        // The record names an evidence-named skeleton.
+        let record = r#"{"version":1,"program":"p","original_sha256":"","processor":"x86","file_len":0,"assembler":{"kind":"clang","program":"","runs_in":"host","args":[]},"linker":"","objcopy":"","units":[],"skeleton":{"compiler":{"kind":"clang","program":"","runs_in":"host","args":[]},"sources":["src/Camera.c"],"units":[]},"functions":[],"as_bytes":[]}"#;
+        if let Err(e) = write(&f.join(MANIFEST), record.as_bytes()) {
+            panic!("{e}");
+        }
+        let kept = match clear_own_sources(f) {
+            Ok(k) => k,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(kept, ["include/mine.h", "src/mine.c"]);
+        assert!(f.join("src/mine.c").is_file() && !f.join("src/Camera.c").exists() && !f.join("src/unit_1000.c").exists());
+    }
 
     /// A module's folder that holds only the records a matching build of many modules writes
     /// before its split (toolchain.json, exports.def) is split into; one holding anything else

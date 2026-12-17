@@ -545,6 +545,109 @@ struct Compiled {
     failed: Option<String>,
 }
 
+/// Words that put assembly, or bytes, where a compiler's own code should be: inline assembly in
+/// either compiler's spelling, emitted bytes, functions with no compiler-made prologue, and code
+/// placed in a section by hand.
+const ASSEMBLY_WORDS: &[&str] = &["asm", "_asm", "__asm", "__asm__", "_emit", "__emit", "naked", "code_seg", "allocate"];
+
+/// Where a C file, or a header it includes with quotes, first uses inline assembly ("file:line:
+/// word"), if it does. A macro whose definition holds assembly counts only where it is used, so a
+/// header that merely defines one (the split's `INCLUDE_ASM`) is fine to include.
+fn inline_assembly(source: &Path) -> Option<String> {
+    let mut files = vec![source.to_path_buf()];
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut macros: BTreeSet<String> = BTreeSet::new();
+    let mut uses: Vec<(String, String)> = Vec::new();
+    let include = regex::Regex::new(r#"^\s*#\s*include\s*"([^"]+)""#).ok()?;
+    let define = regex::Regex::new(r"^\s*#\s*define\s+([A-Za-z_]\w*)").ok()?;
+    let word = regex::Regex::new(r"[A-Za-z_]\w*").ok()?;
+    while let Some(file) = files.pop() {
+        if seen.len() >= 64 || !seen.insert(file.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        for (n, line) in strip_comments(&text).lines().enumerate() {
+            if let Some(c) = include.captures(line) {
+                if let Some(dir) = file.parent() {
+                    files.push(dir.join(&c[1]));
+                }
+                continue;
+            }
+            let at = format!("{}:{}", file.display(), n + 1);
+            if let Some(c) = define.captures(line) {
+                if word.find_iter(&line[c.get(0).map_or(0, |m| m.end())..]).any(|w| ASSEMBLY_WORDS.contains(&w.as_str())) {
+                    macros.insert(c[1].to_string());
+                }
+                continue;
+            }
+            for w in word.find_iter(&without_strings(line)) {
+                uses.push((w.as_str().to_string(), at.clone()));
+            }
+        }
+    }
+    uses.into_iter().find(|(w, _)| ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)).map(|(w, at)| format!("{at}: {w}"))
+}
+
+/// C text with its comments blanked (line breaks kept, so line numbers hold).
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A line with its string and character literals blanked.
+fn without_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+                out.push(' ');
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                out.push(' ');
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// The global names an ELF object defines; none when it can't be read.
 fn defined_globals(path: &Path) -> Vec<String> {
     use object::{Object, ObjectSymbol};
@@ -593,6 +696,13 @@ fn compile(
     let compiled = format!("{stem}{}", prog.output);
     let source = if wsl { wsl_path(Path::new(&f.source)) } else { f.source.clone() };
     let mut out = Compiled { object: None, symbol: symbol.to_string(), commands: Vec::new(), lines: Vec::new(), failed: None };
+    if let Some(at) = inline_assembly(Path::new(&f.source)) {
+        out.failed = Some(format!(
+            "{} ({:#x}) is in the hybrid from {}, which uses inline assembly ({at}): a function built from C counts toward the match only when it is C the compiler translated, so a file with assembly in it isn't built",
+            f.name, f.entry, f.source
+        ));
+        return Ok(out);
+    }
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
@@ -1094,7 +1204,12 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let total_c = from_c.len();
     Ok(json!({
         "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly", Layout::Hybrid.dir())
-            + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}")),
+            + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}"))
+            + if m.moved_layout < super::MOVED_LAYOUT {
+                ". The split was made by an older native_reasm_split whose moved layout can leave code only a pointer reaches unmoved, so the program may not start (a Windows DLL fails with 0xc0000142) whatever its C; native_reasm_split made again gives the current layout and keeps the C files in src/ and include/ that aren't its own"
+            } else {
+                ""
+            },
         "built": true,
         "program": format!("{}/{name}", Layout::Hybrid.dir()),
         "from_c": total_c,
@@ -1171,6 +1286,27 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C with assembly in it, directly or through a macro from a header it includes, isn't built
+    /// as C (it would match by being the original's instructions); a header that only defines
+    /// such a macro, comments and strings that name assembly, are fine.
+    #[test]
+    fn c_with_inline_assembly_is_found_and_c_without_it_isnt() {
+        let Ok(dir) = tempfile::tempdir() else { panic!("no temporary folder") };
+        let f = dir.path();
+        let put = |name: &str, text: &str| {
+            if let Err(e) = std::fs::write(f.join(name), text) {
+                panic!("{e}");
+            }
+        };
+        put("ctx.h", "#define INCLUDE_ASM(file) __asm__(\".include \" file)\nint g;\n");
+        put("clean.c", "#include \"ctx.h\"\n/* __asm here is a comment */\nconst char *s = \"_emit\";\nint f(void) { return g; }\n");
+        put("direct.c", "int f(void) {\n  __asm { mov eax, 1 }\n}\n");
+        put("macro.c", "#include \"ctx.h\"\nINCLUDE_ASM(\"asm/f.s\");\n");
+        assert_eq!(inline_assembly(&f.join("clean.c")), None);
+        assert!(inline_assembly(&f.join("direct.c")).is_some_and(|w| w.ends_with(":2: __asm")));
+        assert!(inline_assembly(&f.join("macro.c")).is_some_and(|w| w.ends_with("INCLUDE_ASM")));
+    }
 
     const MOVED: &str = "SECTIONS\n{\n  .o0 0x1000 : AT(0x0) {\n    *(.f_0)\n  }\n  .moved 0x9000 : AT(0x8000) {\n    __moved_start = .;\n    *(.p_0)\n    . += 0x10;\n    *(.p_40)\n    *(.p_48)\n    . += 0x10;\n    __moved_end = .;\n  }\n  __moved_vma = ADDR(.moved);\n  /DISCARD/ : { *(.comment) }\n}\n";
 
