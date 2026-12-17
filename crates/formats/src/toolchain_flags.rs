@@ -508,7 +508,7 @@ fn stack_protector(fam: &str, b: &Binary, data: &[u8], shape: Option<&CodeShape>
                 Some("/GS (the default)".into()),
                 "medium",
                 vec![
-                    format!("{} of {} functions read the security cookie at {va:#x} the load configuration names", s.cookie_checks, s.functions),
+                    format!("{} of {} functions read the security cookie at {va:#x}", s.cookie_checks, s.functions),
                     "the static runtime checks it in its own functions too, so a few could be the runtime's".into(),
                 ],
             ),
@@ -518,7 +518,7 @@ fn stack_protector(fam: &str, b: &Binary, data: &[u8], shape: Option<&CodeShape>
                 "/GS off, or a compiler older than /GS",
                 Some("/GS-".into()),
                 "low",
-                vec!["the load configuration names no security cookie".into()],
+                vec!["the load configuration names no security cookie, and no check of one was found".into()],
             ),
         };
     }
@@ -553,12 +553,14 @@ fn stack_protector(fam: &str, b: &Binary, data: &[u8], shape: Option<&CodeShape>
     }
 }
 
-/// The /GS security cookie's address, from a PE's load configuration.
+/// The /GS security cookie's address, from a PE's load configuration, or for a 32-bit program
+/// whose linker didn't record it there, from the runtime's own check of it
+/// ([`cookie_from_check`]).
 pub fn security_cookie(b: &Binary, data: &[u8]) -> Option<u64> {
     let h = crate::pe::headers(data).ok()?;
     let (rva, size) = *h.data_dirs.get(10)?;
     if rva == 0 || size == 0 {
-        return None;
+        return if h.pe32_plus { None } else { cookie_from_check(b, data) };
     }
     let off = h.rva_to_offset(rva)?;
     let (at, wide) = if h.pe32_plus { (0x58, 8) } else { (0x3c, 4) };
@@ -569,6 +571,31 @@ pub fn security_cookie(b: &Binary, data: &[u8]) -> Option<u64> {
     let raw = data.get(off + at..off + at + wide)?;
     let va = if wide == 8 { u64::from_le_bytes(raw.try_into().ok()?) } else { u64::from(u32::from_le_bytes(raw.try_into().ok()?)) };
     (va != 0 && b.is_mapped(va)).then_some(va)
+}
+
+/// The cookie a 32-bit program's `__security_check_cookie` compares with: `cmp ecx, [cookie]`,
+/// `jne`, `ret`. Visual C++ .NET 2002 (linker 7.0) had /GS but didn't name the cookie in the
+/// load configuration, so FDNY Firefighter's /GS read as off. Only one address, compared so in
+/// the program's code and mapped, counts.
+fn cookie_from_check(b: &Binary, data: &[u8]) -> Option<u64> {
+    const CHECK: [u8; 2] = [0x3b, 0x0d];
+    const THEN: [u8; 3] = [0x75, 0x01, 0xc3];
+    let mut found: Option<u64> = None;
+    for sec in b.sections.iter().filter(|s| s.exec) {
+        let start = usize::try_from(sec.file_offset?).ok()?;
+        let len = usize::try_from(sec.file_size).ok()?;
+        let code = data.get(start..start.checked_add(len)?)?;
+        for w in code.windows(9) {
+            if w.get(..2) == Some(&CHECK[..]) && w.get(6..) == Some(&THEN[..]) {
+                let va = u64::from(u32::from_le_bytes(w.get(2..6)?.try_into().ok()?));
+                if !b.is_mapped(va) || found.is_some_and(|f| f != va) {
+                    return None;
+                }
+                found = Some(va);
+            }
+        }
+    }
+    found
 }
 
 fn control_flow(b: &Binary, shape: Option<&CodeShape>, recorded: &[String], x86: bool) -> Option<Finding> {
@@ -963,6 +990,35 @@ mod tests {
         assert!(0x40 + rich.len() <= 0x80);
         d[0x40..0x40 + rich.len()].copy_from_slice(&rich);
         (crate::binary::parse_binary(&d).unwrap(), d)
+    }
+
+    /// A 32-bit program whose linker didn't name the /GS cookie in a load configuration (Visual
+    /// C++ .NET 2002's) still has one: the runtime's check compares with it. Two different
+    /// addresses so compared name none.
+    #[test]
+    fn a_cookie_no_load_configuration_names_is_found_from_its_check() {
+        let check = |cookie: u32| {
+            let mut c = vec![0x3b, 0x0d];
+            c.extend_from_slice(&cookie.to_le_bytes());
+            c.extend_from_slice(&[0x75, 0x01, 0xc3]);
+            c
+        };
+        let program = |body: &[u8]| {
+            let mut d = crate::vb6::tests::image(body, 0x1000);
+            // The code section is code, executable and readable.
+            let flags = 0x80 + 24 + 0xE0 + 36;
+            d[flags..flags + 4].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+            (crate::binary::parse_binary(&d).unwrap(), d)
+        };
+        let mut body = vec![0x90; 0x40];
+        body.extend(check(0x40_1100));
+        let (b, d) = program(&body);
+        assert_eq!(security_cookie(&b, &d), Some(0x40_1100));
+        body.extend(check(0x40_1180));
+        let (b, d) = program(&body);
+        assert_eq!(security_cookie(&b, &d), None, "two cookies is no cookie");
+        let (b, d) = program(&[0xC3; 16]);
+        assert_eq!(security_cookie(&b, &d), None);
     }
 
     #[test]
