@@ -582,6 +582,32 @@ pub struct LoopConfig {
 /// scored and its goal and stall count never applied.
 pub const MATCH_TURN_LIMIT: Duration = Duration::from_secs(90 * 60);
 
+/// Reads whose answer, when it's word for word one still in the conversation, is pointed back to
+/// instead of given again: FDNY's Qwen builder read the same disassembly files three and four
+/// times each, every copy still in its context, and wrote no C between them.
+/// File reads only: an evidence result carries a new id each time, so it never repeats exactly.
+const REREAD_GUARDED: &[&str] = &["build_file_read"];
+
+/// Said instead of a read that answers exactly as one still above.
+const REREAD_NOTE: &str = "Unchanged: you made this same read earlier in this conversation and its answer, word for word, is still above. Use that one instead of reading again; read again only after it changes. Then move on to writing or changing code with what you have.";
+
+/// Whether `history` still holds a call of `name` with `input` whose result is `content`.
+fn read_still_above(history: &[Msg], name: &str, input: &Value, content: &str) -> bool {
+    let ids: Vec<&str> = history
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            Block::ToolUse { id, name: n, input: i } if n == name && i == input => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    !ids.is_empty()
+        && history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| matches!(b, Block::ToolResult { tool_use_id, content: c, is_error: false } if ids.contains(&tool_use_id.as_str()) && c == content))
+}
+
 /// How long a builder may go without updating its checklist before the next step reminds it: the
 /// person watches the checklist, and a local model kept working for hours without touching it.
 pub const PLAN_NUDGE_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -2197,6 +2223,12 @@ impl AgentLoop {
             let content = match &asked {
                 Some(asked) => format!("{}\n{content}", crate::tool_alias::note(asked, name)),
                 None => content,
+            };
+            // The same read with the same answer still in the conversation is pointed back to.
+            let content = if ok && REREAD_GUARDED.contains(&name.as_str()) && read_still_above(&self.history, name, input, &content) {
+                REREAD_NOTE.to_string()
+            } else {
+                content
             };
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });

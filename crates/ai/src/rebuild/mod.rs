@@ -42,6 +42,7 @@ pub mod activity;
 mod brief;
 mod check;
 pub mod feed;
+mod function_jobs;
 pub mod gates;
 #[cfg(test)]
 mod gates_tests;
@@ -403,6 +404,12 @@ impl RebuildRun {
                 }
             })
             .flatten();
+        // Instruction matching's function jobs each start a conversation of their own.
+        let job_maker: Option<function_jobs::JobMaker> = api.as_ref().map(|_| {
+            let (twin, entry, root, beginner) = (hub.twin(), entry.clone(), ws.root.clone(), opts.beginner);
+            Box::new(move |transcript: &Path| twin.start_builder(&entry, beginner, Some(transcript.to_path_buf()), run_deep, None, Some(root.clone())))
+                as function_jobs::JobMaker
+        });
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -422,6 +429,8 @@ impl RebuildRun {
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
             judge,
+            job_maker,
+            offered: Mutex::default(),
         };
         // A pause asked from outside (`project_run_control`) is watched for here, so it lands
         // wherever the run is (the app, minimized or not, or the CLI) and whatever it's doing.
@@ -716,6 +725,12 @@ struct Worker {
     /// The builder's own model, judging the play check's pictures (an API builder that sees
     /// pictures, when the play check is on).
     judge: Option<Mutex<kinds::play::Judge>>,
+    /// Starts a fresh conversation with the builder's backend, for instruction matching's
+    /// function jobs (an API builder only).
+    job_maker: Option<function_jobs::JobMaker>,
+    /// The tools the builder is offered and those it must keep, when they're limited: a job's
+    /// conversation is offered the same.
+    offered: Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
 
 /// The project a run records its usage in, and when it last did.
@@ -1079,8 +1094,10 @@ impl Worker {
             Some(mut a) => {
                 a.require_tools(required.clone());
                 if let (Some(limit), Some(picked)) = (picks, a.take_tool_picking()) {
+                    let tools = offer(limit);
+                    *self.offered.lock().unwrap_or_else(PoisonError::into_inner) = Some((tools.clone(), required.clone()));
                     // A shared set can't refuse.
-                    let _ = tool_pick::SharedSink(picked).apply(&offer(limit));
+                    let _ = tool_pick::SharedSink(picked).apply(&tools);
                 }
                 Box::new(a)
             }
@@ -1322,6 +1339,11 @@ impl Worker {
         }
         let mut refinements = 0;
         let mut reminded = false;
+        // The one conversation is told once that the function-by-function phase is over, and
+        // gets this run's first prompt (the person's message with it) at its next turn, however
+        // many rounds of function jobs come first.
+        let mut functions_over_said = false;
+        let mut unsent = Some(prompt.clone());
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
         loop {
@@ -1342,7 +1364,22 @@ impl Worker {
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
                 let language_files = stacks::language_files(&ws.app_dir());
-                let reply = self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take());
+                // Instruction matching goes function by function, each in a job of its own, until
+                // every function is matched or waiting; then this conversation does the rest.
+                let phase = if matching && api_loop { self.function_phase(ws, deep) } else { Ok(function_jobs::Phase::NotYet) };
+                let reply = match phase {
+                    Ok(function_jobs::Phase::Ran(done)) => Ok(done),
+                    Ok(phase) => {
+                        if phase == function_jobs::Phase::Over && !std::mem::replace(&mut functions_over_said, true) {
+                            prompt.push_str(&format!("\n\n{}", function_jobs::AFTER_FUNCTIONS));
+                        }
+                        if let Some(first) = unsent.take().filter(|f| !prompt.starts_with(f.as_str())) {
+                            prompt.insert_str(0, &format!("{first}\n\n"));
+                        }
+                        self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take())
+                    }
+                    Err(e) => Err(e),
+                };
                 // Kept even when the turn failed: the conversation is still worth carrying.
                 if let Some(a) = &keeper {
                     self.keep_session(ws, a.as_ref());
