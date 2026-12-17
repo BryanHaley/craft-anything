@@ -474,8 +474,8 @@ pub struct LoopConfig {
     /// finished it's reminded to commit that step's work there ([`commit_note`]). None when the
     /// build has none.
     pub commit_to: Option<String>,
-    /// A thinking level for every request, in place of the backend's own (a tool pick's
-    /// `pick_effort`). None keeps the backend's.
+    /// A thinking level for every request, in place of the backend's own. None keeps the
+    /// backend's.
     pub reasoning: Option<Effort>,
     /// The project folder of a builder whose model can see (`vision`): `build_file_read` on a
     /// picture in it sends the picture. None reads pictures as any other file (refused as binary).
@@ -1999,7 +1999,7 @@ impl AgentLoop {
                     {
                         self.emit(AgentEvent::Status {
                             text: format!(
-                                "{name} takes at most {limit} tools; offering the {limit} that best match the request. Turn on pick_tools for {name} to have a second session choose them."
+                                "{name} takes at most {limit} tools; offering the {limit} that best match the request. Turn on pick_tools for {name} to offer the most used tools, the same for every request."
                             ),
                         });
                         continue;
@@ -2268,9 +2268,9 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
-    /// The set this loop offers from and the session that picks it, for a backend with
-    /// `pick_tools` on ([`crate::tool_pick`]); taken by whoever runs the build.
-    picking: Option<(crate::tool_pick::SharedSelection, crate::tool_pick::SessionB)>,
+    /// The set this loop offers from, for a backend with `pick_tools` on ([`crate::tool_pick`]);
+    /// taken by whoever runs the build, which fills it.
+    picking: Option<crate::tool_pick::SharedSelection>,
     required: Option<crate::tool_pick::RequiredTools>,
 }
 
@@ -2363,10 +2363,10 @@ impl ApiConversation {
         self.resumed
     }
 
-    /// Offer the tools in `picked` once a pick is made, picked by `session_b` (the set must be the
-    /// one this loop's [`LoopConfig::picked_tools`] holds).
-    pub fn set_tool_picking(&mut self, picked: crate::tool_pick::SharedSelection, session_b: crate::tool_pick::SessionB) {
-        self.picking = Some((picked, session_b));
+    /// Offer only the tools in `picked` once it's filled (the set must be the one this loop's
+    /// [`LoopConfig::picked_tools`] holds).
+    pub fn set_tool_picking(&mut self, picked: crate::tool_pick::SharedSelection) {
+        self.picking = Some(picked);
     }
 
     /// Tools this build requires in every offer: kept even when a server's tool limit trims the
@@ -2377,9 +2377,9 @@ impl ApiConversation {
         }
     }
 
-    /// The set and the picking session, when this backend picks its tools (see
+    /// The set to fill, when this backend is offered only some tools (see
     /// [`ApiConversation::set_tool_picking`]).
-    pub fn take_tool_picking(&mut self) -> Option<(crate::tool_pick::SharedSelection, crate::tool_pick::SessionB)> {
+    pub fn take_tool_picking(&mut self) -> Option<crate::tool_pick::SharedSelection> {
         self.picking.take()
     }
 
@@ -4397,8 +4397,7 @@ pub(crate) mod tests {
 
     /// `compact_effort` reaches the compaction requests that read the rendered conversation; the
     /// one after the conversation as sent asks for the loop's own levels, or the server renders a
-    /// different prompt and reads none of it from its cache. A loop's own level (a tool pick's
-    /// `pick_effort`) reaches its turns; unset, neither request names one, so the backend's applies.
+    /// different prompt and reads none of it from its cache. A loop's own level reaches its turns; unset, neither request names one, so the backend's applies.
     #[test]
     fn compaction_and_a_loops_chosen_level_reach_the_request() {
         // A long result kept at the end leaves room for the request after the conversation.

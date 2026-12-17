@@ -2734,7 +2734,7 @@ fn long_build_options(ui: &mut Ui, name: &str, o: &craft_anything_ai::BackendOpt
     egui::CollapsingHeader::new(tr("Long builds")).id_salt(("long-builds", name)).show(ui, |ui| {
         egui::Grid::new(("long-builds-grid", name)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             c.vision = on_off(ui, "Sees pictures", ("vision", name), o.vision);
-            c.pick_tools = on_off(ui, "Picks its tools", ("pick_tools", name), o.pick_tools);
+            c.pick_tools = on_off(ui, "Offers only its most used tools", ("pick_tools", name), o.pick_tools);
             c.tool_limit = long_number(ui, "Most tools", ("tool_limit", name), small(o.tool_limit)).map(back);
             c.tool_budget_tokens = long_number(ui, "Tokens for tool descriptions", ("tool_budget", name), small(o.tool_budget_tokens)).map(back);
             c.auto_compact = on_off(ui, "Summarises long conversations", ("auto_compact", name), o.auto_compact);

@@ -13,8 +13,8 @@
 //! context_tokens = 120000
 //! # For a service that limits requests: wait so that no more than this many are sent a minute.
 //! requests_per_minute = 60
-//! # For an agent whose model takes only so many tools (GitHub Copilot: 128): before each
-//! # message a second session picks the tools it needs, up to tool_limit (default 128).
+//! # For an agent whose model takes only so many tools (GitHub Copilot: 128): offer at most
+//! # tool_limit (default 128), the build's own then the most used, the same for every message.
 //! pick_tools = true
 //! tool_limit = 128
 //! # Past context_tokens, read the oldest part in chunks and replace it with notes, keeping the
@@ -22,11 +22,9 @@
 //! auto_compact = true
 //! compact_chunk_tokens = 16000
 //! compact_keep = 2
-//! # How hard the model thinks while compacting (low unless set) and picking tools (its own
-//! # level unless set). Notes are copying, not reasoning: on a self-hosted Qwen only "none"
+//! # How hard the model thinks while compacting (low unless set). Notes are copying, not reasoning: on a self-hosted Qwen only "none"
 //! # turns its thinking off ("low" still thinks, and wrote twice the notes' length in thought).
 //! compact_effort = "none"
-//! pick_effort = "low"
 //! # The model can look at pictures (API backends): builders are sent the ones they open.
 //! vision = true
 //! # Which tools a builder on it is offered: auto (the default), lean or full.
@@ -152,16 +150,17 @@ pub struct BackendOptions {
     /// for two a second). Requests wait their turn. Omitted or zero sends them as they come.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requests_per_minute: Option<u32>,
-    /// Before each message to a builder, a second session reads the conversation and the message
-    /// and picks the tools it needs, up to [`tool_limit`](BackendOptions::tool_limit), and only
-    /// those are offered (for models that refuse more tools than a fixed number). Off unless set.
+    /// A builder is offered at most [`tool_limit`](BackendOptions::tool_limit) tools: the ones its
+    /// build always keeps, then the ones builders use most, the same list for the whole build (for
+    /// models that refuse more tools than a fixed number, or read them all in every request). Off
+    /// unless set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pick_tools: Option<bool>,
     /// The most Craft Anything tools offered when `pick_tools` is on; 128 unless set (GitHub
     /// Copilot's models take 128). Zero counts as unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_limit: Option<u32>,
-    /// With `pick_tools`, the most tokens the picked tools' descriptions and input schemas may take
+    /// With `pick_tools`, the most tokens the offered tools' descriptions and input schemas may take
     /// (estimated as characters / 4), as well as at most `tool_limit` tools: for a model whose
     /// context is small rather than its tool count. The always-offered tools are counted but never
     /// left out. Zero counts as unset.
@@ -187,10 +186,6 @@ pub struct BackendOptions {
     /// compactions wrote 12,000-15,000 tokens of thought beside 10,000 of notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_effort: Option<Effort>,
-    /// How hard the second session thinks while picking tools (`pick_tools`). Unset uses the
-    /// backend's own level.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pick_effort: Option<Effort>,
     /// API backends: the model can look at pictures. A builder is told so, and `build_file_read`
     /// on a PNG, JPEG, GIF or WebP file sends it the picture itself. Unset: on for Claude, off for
     /// the rest (a model that can't see would refuse the request); see [`BackendEntry::sees_pictures`].
@@ -552,7 +547,6 @@ mod tests {
         a.options.compact_chunk_tokens = Some(8_000);
         a.options.compact_keep = Some(0);
         a.options.compact_effort = Some(Effort::Low);
-        a.options.pick_effort = Some(Effort::Minimal);
         a.options.vision = Some(true);
         c.upsert(a);
         c.upsert(entry("Local", BackendKind::OpenaiCompatible));
@@ -571,7 +565,7 @@ mod tests {
         assert!(text.contains("pick_tools = true") && text.contains("tool_limit = 100"), "{text}");
         assert!(text.contains("auto_compact = true") && text.contains("compact_chunk_tokens = 8000") && text.contains("compact_keep = 0"), "{text}");
         assert!(text.contains("vision = true"), "{text}");
-        assert!(text.contains("compact_effort = \"low\"") && text.contains("pick_effort = \"minimal\""), "{text}");
+        assert!(text.contains("compact_effort = \"low\""), "{text}");
     }
 
     #[test]

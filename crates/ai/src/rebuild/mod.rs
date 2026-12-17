@@ -1027,7 +1027,7 @@ impl Worker {
         remote: bool,
         kind_tools: &[&str],
     ) -> Box<dyn Conversation> {
-        use crate::tool_pick::{self, Picker, ToolPicking};
+        use crate::tool_pick::{self, SelectionSink};
         let catalog = tool_pick::catalog(self.engine.registry(), !spec.deep, None);
         if let Some(note) = deep_effort_note(entry, spec.deep) {
             self.emit(RunEvent::Agent(AgentEvent::Status { text: note }));
@@ -1041,9 +1041,9 @@ impl Worker {
         if let Some(note) = plan.note {
             self.emit(RunEvent::Agent(AgentEvent::Status { text: note }));
         }
-        // The pick leaves room for search_tools and call_tool, which reach the tools it leaves out.
-        let picks = plan.limit.filter(|l| Picker::needed(catalog.len(), *l)).map(tool_pick::pick_size);
-        // A Deep build of a program keeps the tools it reads the original with in every pick.
+        // The offer leaves room for search_tools and call_tool, which reach the tools it leaves out.
+        let picks = plan.limit.filter(|l| catalog.len() > *l).map(tool_pick::pick_size);
+        // A Deep build of a program keeps the tools it reads the original with.
         let program = matches!(ws.manifest.target, TargetRef::Local { .. });
         let accurate = self.engine.session().accurate();
         let dotnet = accurate && matches!(&ws.manifest.target, TargetRef::Local { path } if tool_pick::is_dotnet(path));
@@ -1053,43 +1053,45 @@ impl Worker {
         if program && self.engine.session().matching() {
             kit.extend(tool_pick::MATCHING_KIT.iter().map(|s| s.to_string()));
         }
-        // The kind's own tools (an OS build's boot) are offered in every pick, whatever the budget.
+        // The kind's own tools (an OS build's boot) are always offered, whatever the budget.
         let required: Vec<String> = kind_tools.iter().map(|t| t.to_string()).collect();
-        let picker = |limit: usize, sink: Box<dyn tool_pick::SelectionSink>, session_b: tool_pick::SessionB| {
-            Picker::new(entry.config.name.clone(), catalog.clone(), limit, sink, session_b, tool_pick::PICK_WAIT)
-                .with_required(required.clone())
-                .with_kit(kit.clone())
-                .with_budget(budget)
-                // An OpenAI-style server (llama.cpp, vLLM, LiteLLM) reuses what it read only for
-                // the same prompt, and the tools come first in it: the first pick is kept.
-                .with_kept_pick(entry.config.kind == crate::BackendKind::OpenaiCompatible)
+        // One list for the whole run (`tool_pick::offer`), so the prompt starts the same each time.
+        let offer = |limit: usize| {
+            let tools = tool_pick::offer(&catalog, limit, &required, &kit, budget);
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!(
+                    "Offering {} of {} tools for the whole build: the ones it always keeps, then the ones builders use most. search_tools and call_tool reach the rest.",
+                    tools.len(),
+                    catalog.len()
+                ),
+            }));
+            tools
         };
         match api {
             Some(mut a) => {
                 a.require_tools(required.clone());
-                let picking = a.take_tool_picking();
-                match (picks, picking) {
-                    (Some(limit), Some((picked, session_b))) => {
-                        Box::new(ToolPicking::new(Box::new(a), picker(limit, Box::new(tool_pick::SharedSink(picked)), session_b)))
-                    }
-                    _ => Box::new(a),
+                if let (Some(limit), Some(picked)) = (picks, a.take_tool_picking()) {
+                    // A shared set can't refuse.
+                    let _ = tool_pick::SharedSink(picked).apply(&offer(limit));
                 }
+                Box::new(a)
             }
             None => match picks {
                 Some(_) if remote => {
                     self.emit(RunEvent::Agent(AgentEvent::Status {
-                        text: format!("{} runs on another computer, so its tools can't be picked for each step: it's offered them all.", entry.config.name),
+                        text: format!("{} runs on another computer, so its tools can't be limited: it's offered them all.", entry.config.name),
                     }));
                     crate::cli_agents::builder_conversation(spec, self.approver(ws))
                 }
                 Some(limit) => {
                     let path = ws.records_dir().join(TOOL_SELECTION_FILE);
-                    // A pick left by an earlier run is replaced before the first message.
-                    let _ = std::fs::remove_file(&path);
-                    spec.tool_selection = Some(path.clone());
-                    let session_b = tool_pick::cli_session_b(spec.clone());
-                    let conv = crate::cli_agents::builder_conversation(spec, self.approver(ws));
-                    Box::new(ToolPicking::new(conv, picker(limit, Box::new(tool_pick::FileSink(path)), session_b)))
+                    match tool_pick::FileSink(path.clone()).apply(&offer(limit)) {
+                        Ok(()) => spec.tool_selection = Some(path),
+                        Err(e) => self.emit(RunEvent::Agent(AgentEvent::Status {
+                            text: format!("Couldn't save the list of tools to offer ({}), so {} is offered them all.", e.message, entry.config.name),
+                        })),
+                    }
+                    crate::cli_agents::builder_conversation(spec, self.approver(ws))
                 }
                 None => crate::cli_agents::builder_conversation(spec, self.approver(ws)),
             },

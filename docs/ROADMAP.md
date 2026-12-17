@@ -689,8 +689,7 @@ been run live.
       `/props` modalities) rather than leaving it to config.toml; say so when a server refuses a
       picture (llama.cpp started without `--mmproj`)
 - [ ] Send pictures to a chat or question on an API backend that can see, not only to a builder
-- [ ] Offer `compact_effort` and `pick_effort` in Settings → AI (with `auto_compact` and
-      `pick_tools`, which are config-only too), and refuse a level the backend's API doesn't take
+- [ ] Offer `compact_effort` in Settings → AI, and refuse a level the backend's API doesn't take
 - [ ] Send a request's own `max_tokens` to OpenAI-style servers when it's a deliberate cap (a
       compaction's notes, a tool pick): only `answer_cap` is sent today, so the System 6 builder's
       merges ran to 15,000-19,000 tokens against a cap of 10,000; a cut-off answer then needs its
@@ -1365,6 +1364,10 @@ Owner: open · Status: in progress
       conversation and the latest prompt and pick up to N tools, which our MCP server
       (`--tool-selection`) and the API loop then list; words of the message rank them when it
       can't. Unit tests only — claimed: Claude, branch feature/r2.2-tool-picker
+- [x] A limited builder is offered one list for the whole build: its own tools, then the ones
+      builders used most (`tool_use_rank.txt`, from 26 builds' activity logs), instead of a
+      second session picking for each message, which on Qwen4 pushed the builder's prompt out of
+      the server and changed the tool list, so each message reread the whole conversation
 - [ ] Run a Deep build live with `pick_tools` on Copilot (ACP keeps one MCP connection: does it
       refresh its tools on `notifications/tools/list_changed`?) and with an API backend
 - [x] A pick that missed a tool no longer hides it: every picked list also offers

@@ -1,11 +1,11 @@
-//! The tools an agent is offered this turn, when its model takes only so many.
+//! The tools an agent is offered, when its model takes only so many.
 //!
 //! Some agents refuse more tools than a fixed number (GitHub Copilot's models take 128), and a Deep
-//! build lists every tool. A second session picks the ones the latest prompt needs and writes them
-//! here; our MCP server reads the file each time it lists its tools, and says the list changed when
+//! build lists every tool. The build writes the ones it offers here, once (the build's own, then
+//! the most used); our MCP server reads the file each time it lists its tools, and says the list changed when
 //! the file does. One writer (the picker in the AI crate), one reader (the MCP server).
 //!
-//! A pick can miss a tool the agent turns out to need, so every picked list also offers
+//! The list can miss a tool the agent turns out to need, so every limited list also offers
 //! [`SEARCH_TOOL`] (search all the tools, the left-out ones too) and [`CALL_TOOL`] (run any of them
 //! by id). The MCP server and the API loop both offer them, from the definitions here.
 

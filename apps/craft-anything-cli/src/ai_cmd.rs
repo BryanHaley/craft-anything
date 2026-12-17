@@ -121,13 +121,13 @@ pub enum AiCommand {
         /// The model can look at pictures (on for Claude unless set).
         #[arg(long)]
         vision: Option<String>,
-        /// A second session picks the tools each message is offered, up to --tool-limit.
+        /// Offer at most --tool-limit tools: the build's own, then the most used, the same all build.
         #[arg(long)]
         pick_tools: Option<String>,
-        /// The most tools offered when tools are picked (128 unless set).
+        /// The most tools offered with --pick-tools on (128 unless set).
         #[arg(long)]
         tool_limit: Option<String>,
-        /// The most tokens the picked tools' descriptions may take.
+        /// The most tokens the offered tools' descriptions may take.
         #[arg(long)]
         tool_budget_tokens: Option<String>,
         /// Summarise the oldest part of a long conversation into notes instead of cutting it.

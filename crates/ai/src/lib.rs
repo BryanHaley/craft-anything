@@ -658,11 +658,6 @@ impl AiHub {
         self.settings_path.clone().unwrap_or_else(Settings::path)
     }
 
-    /// Another handle on the same engine, settings file and keys (for work that outlives a call).
-    pub(crate) fn share(&self) -> AiHub {
-        AiHub { engine: self.engine.clone(), settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
-    }
-
     /// Where a failed model turn writes its log: `logs/` beside the settings file, as an agent
     /// CLI's failures do (see [`failure_log`]).
     fn failure_logs(&self) -> Option<PathBuf> {
@@ -1490,7 +1485,7 @@ impl AiHub {
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        // When the tools are picked (`tool_pick::plan_for`), the run picks them for each message,
+        // When only some tools are offered (`tool_pick::plan_for`), the run fills this set once,
         // counted the same way the builder counts them.
         let catalog_len = tool_pick::catalog(self.engine.registry(), !deep, None).len();
         let picked = tool_pick::plan_for(entry, catalog_len).limit.map(|_| tool_pick::SharedSelection::default());
@@ -1511,7 +1506,7 @@ impl AiHub {
         };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;
         if let Some(picked) = picked {
-            conv.set_tool_picking(picked, tool_pick::api_session_b(self.share(), entry.clone()));
+            conv.set_tool_picking(picked);
         }
         Ok(conv)
     }

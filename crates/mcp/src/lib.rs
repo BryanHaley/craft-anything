@@ -61,7 +61,7 @@ pub struct ServerOptions {
     pub all_tools: bool,
     /// List only the tools named in this file ([`ToolSelection`]), re-read on every `tools/list`;
     /// a change to it is announced with `notifications/tools/list_changed`. For agents whose model
-    /// takes at most so many tools: a second session picks them for each prompt. A file that is
+    /// takes at most so many tools: the build writes the ones it offers. A file that is
     /// missing or can't be read lists as if none were given.
     pub tool_selection: Option<std::path::PathBuf>,
     /// Treat every call as consented (the user started the server with `--allow-run`).
