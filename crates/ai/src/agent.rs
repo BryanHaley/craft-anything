@@ -355,18 +355,102 @@ pub fn truncate_json(v: &Value, budget: usize) -> String {
     format!("{}… [truncated: {} of {} bytes shown; page with offset/limit or fetch the evidence by id]", s.get(..cut).unwrap_or_default(), cut, s.len())
 }
 
+/// The smallest share of a result a round still shows, however full the conversation is.
+const MIN_RESULT_BUDGET: usize = 2 * 1024;
+
+/// How many bytes each of a round's `calls` results may show: [`RESULT_BUDGET`], or, once the room
+/// left in the conversation's budget is small, a quarter of that room (taken as about four bytes a
+/// token) shared among them, but never under [`MIN_RESULT_BUDGET`]. So a large read late in a
+/// conversation comes as a smaller page instead of filling what's left.
+pub(crate) fn result_budget(budget_tokens: u64, used_tokens: u64, calls: usize) -> usize {
+    // The room left in tokens, at four bytes a token, and a quarter of that.
+    let room_bytes = budget_tokens.saturating_sub(used_tokens).saturating_mul(4) / 4;
+    let each = usize::try_from(room_bytes).unwrap_or(usize::MAX) / calls.max(1);
+    each.clamp(MIN_RESULT_BUDGET, RESULT_BUDGET)
+}
+
+/// A paged text read (`text`, `offset`, `lines`, `more`, as build_file_read returns) larger than
+/// `budget`, cut at a line's end to a page that fits, with `more` and `next_offset` saying where the
+/// rest starts; `None` for anything else, or a read that already fits. A cut in the middle of the
+/// JSON would leave `more: false` above it and the builder thinking it had read the whole file.
+fn page_read(v: &Value, budget: usize) -> Option<Value> {
+    let o = v.as_object()?;
+    let text = o.get("text")?.as_str()?;
+    let offset = o.get("offset")?.as_u64()?;
+    o.get("lines")?.as_u64()?;
+    o.get("more")?.as_bool()?;
+    if v.to_string().len() <= budget {
+        return None;
+    }
+    let mut rest = o.clone();
+    rest.remove("text");
+    // What the other fields, the page's own additions and the JSON around the text take.
+    let room = budget.saturating_sub(Value::Object(rest).to_string().len() + 300);
+    let (mut kept, mut size, mut lines) = (0usize, 0usize, 0u64);
+    for line in text.split_inclusive('\n') {
+        // Its length as JSON text: quotes, backslashes and control characters grow when escaped.
+        let grown = Value::String(line.to_string()).to_string().len() - 2;
+        if size + grown > room {
+            break;
+        }
+        size += grown;
+        kept += line.len();
+        lines += 1;
+    }
+    let mut page = o.clone();
+    if lines == 0 {
+        // One line longer than the page: its start, so reading still moves on.
+        let mut end = room.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        page.insert("text".into(), json!(text.get(..end).unwrap_or_default()));
+        page.insert("lines".into(), json!(1));
+        page.insert("more".into(), json!(true));
+        page.insert("next_offset".into(), json!(offset + 1));
+        page.insert(
+            "note".into(),
+            json!(format!(
+                "Line {} is longer than this page can show ({} bytes), so only its start is here; the next read starts at the line after it.",
+                offset + 1,
+                budget
+            )),
+        );
+        return Some(Value::Object(page));
+    }
+    page.insert("text".into(), json!(text.get(..kept).unwrap_or_default()));
+    page.insert("lines".into(), json!(lines));
+    page.insert("more".into(), json!(true));
+    page.insert("next_offset".into(), json!(offset + lines));
+    page.insert(
+        "note".into(),
+        json!(format!(
+            "A page of {lines} lines (from line {}) is what fits in one result now; the file goes on. Read the rest with offset {} (and a limit, to take it in parts).",
+            offset + 1,
+            offset + lines
+        )),
+    );
+    Some(Value::Object(page))
+}
+
 /// What the model sees for a tool's output: evidence summary + id + (bounded) result.
 pub fn compact(out: &ToolOutput) -> (String, String, Option<String>) {
+    compact_within(out, RESULT_BUDGET)
+}
+
+/// [`compact`] within `budget` bytes: a paged read larger than that comes as a page that fits
+/// ([`page_read`]); anything else is cut with a note.
+pub fn compact_within(out: &ToolOutput, budget: usize) -> (String, String, Option<String>) {
     match out {
         ToolOutput::Evidence(ev) => {
             let mut v = ev.summary_view();
             let result_text = ev.result.to_string();
             let summary_len = v.to_string().len();
             if let Some(o) = v.as_object_mut() {
-                if result_text.len() + summary_len <= RESULT_BUDGET {
+                if result_text.len() + summary_len <= budget {
                     o.insert("result".into(), ev.result.clone());
                 } else {
-                    o.insert("result_preview".into(), json!(truncate_json(&ev.result, RESULT_BUDGET.saturating_sub(summary_len).max(512))));
+                    o.insert("result_preview".into(), json!(truncate_json(&ev.result, budget.saturating_sub(summary_len).max(512))));
                     o.insert(
                         "note".into(),
                         json!("Result is large: this is a preview. Page with offset/limit, or get the full record with core_evidence_show {evidence_id}."),
@@ -374,10 +458,14 @@ pub fn compact(out: &ToolOutput) -> (String, String, Option<String>) {
                 }
             }
             let summary = if ev.summary.is_empty() { ev.operation.clone() } else { ev.summary.clone() };
-            (truncate_json(&v, RESULT_BUDGET + 1024), summary, Some(ev.id.clone()))
+            (truncate_json(&v, budget + 1024), summary, Some(ev.id.clone()))
         }
         ToolOutput::Value(v) => {
-            let text = truncate_json(&out.to_json(), RESULT_BUDGET);
+            // {"result": …} wrapped as to_json does, less the wrapper's own bytes.
+            let text = match page_read(v, budget.saturating_sub(16)) {
+                Some(page) => json!({"result": page}).to_string(),
+                None => truncate_json(&out.to_json(), budget),
+            };
             let summary: String = v.to_string().chars().take(160).collect();
             (text, summary, None)
         }
@@ -798,6 +886,9 @@ pub struct AgentLoop {
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
+    /// The most bytes one tool result may show the model this round: [`RESULT_BUDGET`], less
+    /// as the conversation nears its budget (see [`result_budget`]).
+    result_budget: usize,
     /// A thinking level for the next request only, after a reply spent the whole output limit
     /// thinking (see [`less_thinking`]); the request after it goes back to the usual level.
     think_less_once: Option<Effort>,
@@ -2059,6 +2150,8 @@ impl AgentLoop {
 
     /// Run every tool call of one assistant message; all results go back in one user message.
     fn run_tools(&mut self, uses: &[(String, String, Value)]) -> Vec<Block> {
+        let used = (context::estimate_tokens(&self.history) as f64 * self.token_scale.max(1.0)) as u64;
+        self.result_budget = result_budget(self.context_budget(), used, uses.len());
         let mut out = Vec::with_capacity(uses.len());
         let mut shown = Vec::new();
         for (id, name, input) in uses {
@@ -2232,7 +2325,7 @@ impl AgentLoop {
                         None => {}
                     }
                 }
-                let (text, summary, ev) = compact(&out);
+                let (text, summary, ev) = compact_within(&out, self.result_budget);
                 (text, true, summary, ev)
             }
             Err(e) => (error_text(&e), false, e.message.clone(), None),
@@ -2338,6 +2431,7 @@ impl ApiConversation {
             token_scale: 1.0,
             failure: failure.clone(),
             failed_builds: 0,
+            result_budget: RESULT_BUDGET,
             think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
@@ -4120,6 +4214,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            result_budget: RESULT_BUDGET,
             think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
@@ -4709,6 +4804,7 @@ pub(crate) mod tests {
             token_scale: 1.0,
             failure: Arc::default(),
             failed_builds: 0,
+            result_budget: RESULT_BUDGET,
             think_less_once: None,
             facts_nudged: false,
             server_windows: BTreeMap::new(),
@@ -4819,6 +4915,7 @@ pub(crate) mod tests {
             last_history_estimate: 0,
             failure: Arc::default(),
             failed_builds: 0,
+            result_budget: RESULT_BUDGET,
             think_less_once: None,
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
@@ -5563,5 +5660,61 @@ pub(crate) mod tests {
         assert!(text.contains("\"k\""));
         assert!(id.is_none());
         assert!(truncate_json(&json!("é".repeat(50_000)), 1000).len() < 1100);
+    }
+
+    /// A read bigger than a result can show comes as a page that ends at a line, says there's
+    /// more and where it starts, and reading on from there covers the file without a gap.
+    #[test]
+    fn a_read_too_big_for_one_result_comes_as_a_page_that_says_where_the_rest_starts() {
+        let file: String = (0..4000).map(|i| format!("line {i} \"quoted\" \\\\ text\n")).collect();
+        let total = file.lines().count() as u64;
+        let read = |offset: u64| {
+            let text: String = file.split_inclusive('\n').skip(offset as usize).collect();
+            let lines = text.lines().count();
+            ToolOutput::Value(json!({"path": "a.c", "offset": offset, "lines": lines, "total_lines": total, "more": false, "text": text}))
+        };
+        let (mut offset, mut seen, mut pages) = (0u64, String::new(), 0);
+        while offset < total && pages < 100 {
+            let (shown, _, _) = compact_within(&read(offset), 8 * 1024);
+            assert!(shown.len() <= 8 * 1024, "{} bytes", shown.len());
+            let page: Value = serde_json::from_str(&shown).expect("a page is whole JSON");
+            let r = &page["result"];
+            let text = r["text"].as_str().unwrap();
+            assert!(text.ends_with('\n'));
+            seen.push_str(text);
+            let next = r["next_offset"].as_u64().unwrap_or(total);
+            assert_eq!(r["more"].as_bool(), Some(next < total));
+            assert!(next > offset);
+            offset = next;
+            pages += 1;
+        }
+        assert!(pages > 1);
+        assert_eq!(seen, file);
+        // One that fits is shown as it is.
+        let small = ToolOutput::Value(json!({"path": "b.c", "offset": 0, "lines": 1, "more": false, "text": "x\n"}));
+        assert_eq!(compact_within(&small, 8 * 1024).0, small.to_json().to_string());
+    }
+
+    /// A line longer than the page shows its start, and the next read moves on past it.
+    #[test]
+    fn a_line_longer_than_a_page_shows_its_start_and_reading_moves_on() {
+        let out = ToolOutput::Value(json!({"path": "a.min.js", "offset": 3, "lines": 1, "more": false, "text": format!("{}\n", "x".repeat(50_000))}));
+        let (shown, _, _) = compact_within(&out, 4 * 1024);
+        assert!(shown.len() <= 4 * 1024);
+        let r = &serde_json::from_str::<Value>(&shown).unwrap()["result"];
+        assert!(r["text"].as_str().is_some_and(|t| !t.is_empty()));
+        assert_eq!(r["next_offset"].as_u64(), Some(4));
+    }
+
+    /// Results are as large as usual while there's room, smaller as the conversation fills, shared
+    /// among a round's calls, and never too small to read.
+    #[test]
+    fn results_shrink_as_the_conversation_nears_its_budget() {
+        let roomy = result_budget(200_000, 10_000, 1);
+        let late = result_budget(200_000, 195_000, 1);
+        let full = result_budget(200_000, 210_000, 1);
+        assert_eq!(roomy, RESULT_BUDGET);
+        assert!(late < roomy && full <= late && full > 0);
+        assert!(result_budget(200_000, 190_000, 4) < result_budget(200_000, 190_000, 1));
     }
 }
