@@ -753,6 +753,24 @@ const REREADS_IN_A_ROW: usize = 4;
 /// Said instead of running a read after [`REREADS_IN_A_ROW`] reads answered "still above".
 const REREADS_STOP_NOTE: &str = "Not run: your last several reads were all of files whose contents are still above, unchanged, so reading more won't add anything. Stop reading now. Pick one function, write its change (build_file_write or build_file_edit), and build it; read again only after something has changed.";
 
+/// Reads refused by [`REREADS_STOP_NOTE`] in a row, after which the turn ends: FDNY's Qwen builder
+/// was refused 200 reads in a row over 21 minutes, never writing, until its conversation filled.
+const REREADS_REFUSED_END_TURN: usize = 8;
+
+/// How many of the latest tool results in `history`, in a row, are [`REREADS_STOP_NOTE`].
+fn rereads_refused(history: &[Msg]) -> usize {
+    history
+        .iter()
+        .rev()
+        .flat_map(|m| m.blocks.iter().rev())
+        .filter_map(|b| match b {
+            Block::ToolResult { content, .. } => Some(content == REREADS_STOP_NOTE),
+            _ => None,
+        })
+        .take_while(|&refused| refused)
+        .count()
+}
+
 /// Whether the latest tool results in `history` are [`REREADS_IN_A_ROW`] or more reread notes (or
 /// stops) in a row, nothing else answered between.
 fn rereading_in_a_row(history: &[Msg]) -> bool {
@@ -1495,6 +1513,13 @@ impl AgentLoop {
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     context::keep_recent_pictures(&mut self.history);
                     self.save_transcript();
+                    if rereads_refused(&self.history) >= REREADS_REFUSED_END_TURN {
+                        self.emit(AgentEvent::Status {
+                            text: format!("Ending the builder's turn: {REREADS_REFUSED_END_TURN} reads in a row were refused as rereads of unchanged files, with nothing written."),
+                        });
+                        self.host.journal("rereads_end_turn", json!({"refused": REREADS_REFUSED_END_TURN}));
+                        break;
+                    }
                     if self.failed_builds >= MAX_FAILED_BUILDS {
                         self.emit(AgentEvent::Error {
                             message: format!("The build command failed {} times in a row, so this step stopped before spending more.", self.failed_builds),
@@ -6122,6 +6147,24 @@ mod reread_tests {
         let note = call_shape_note("native_match_next", Some(&schema));
         assert!(note.contains("\"arguments\"") && note.contains("native_match_next") && note.contains("\"folder\""), "{note}");
         assert!(call_shape_note("x", None).contains(tool_selection::SEARCH_TOOL));
+    }
+
+    /// Refused rereads are counted in a row; anything else answered between starts again.
+    #[test]
+    fn refused_rereads_are_counted_in_a_row() {
+        let pair = |id: &str, answer: &str| {
+            [
+                Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_read".into(), input: json!({"path": id}) }] },
+                Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: answer.into(), is_error: true }] },
+            ]
+        };
+        let mut h: Vec<Msg> = pair("a", REREAD_NOTE).into_iter().collect();
+        for i in 0..REREADS_REFUSED_END_TURN {
+            h.extend(pair(&format!("r{i}"), REREADS_STOP_NOTE));
+        }
+        assert_eq!(rereads_refused(&h), REREADS_REFUSED_END_TURN);
+        h.extend(pair("w", "written"));
+        assert_eq!(rereads_refused(&h), 0);
     }
 
     /// After four rereads in a row a read is stopped but a write isn't: the 3:06 AM build refused
