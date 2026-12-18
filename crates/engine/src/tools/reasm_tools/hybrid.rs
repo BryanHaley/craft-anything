@@ -969,6 +969,9 @@ fn compile(
             if let Some(note) = std::fs::read_to_string(&f.source).ok().and_then(|t| keyword_before_type(&t)) {
                 why.push_str(&format!(" ({note})"));
             }
+            if let Some(note) = missing_header_note(folder, &ran.output) {
+                why.push_str(&format!(" ({note})"));
+            }
             out.failed = Some(why);
             return Ok(out);
         }
@@ -1672,6 +1675,54 @@ fn not_a_function(m: &Manifest, f: &Function) -> String {
     why
 }
 
+/// Where the person's source has the headers a compile couldn't open (MSVC's C1083, gcc's and
+/// clang's "file not found"), so the folders go on the include path at once: FDNY's builder found
+/// Genesis3D's Basetype.h, then vfile.h, one failed build at a time.
+fn missing_header_note(folder: &Path, output: &str) -> Option<String> {
+    let re = regex::Regex::new(
+        r#"(?:Cannot open include file: '([^']+)'|fatal error: '?([^':\s]+)'?:? (?:'[^']*' )?file not found|fatal error: ([^:\s]+): No such file)"#,
+    )
+    .ok()?;
+    let wanted: BTreeSet<String> =
+        re.captures_iter(output).filter_map(|c| c.get(1).or(c.get(2)).or(c.get(3)).map(|m| m.as_str().replace('\\', "/").to_ascii_lowercase())).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let (project, trees) = super::roadmap::persons_trees(folder)?;
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let mut dirs: Vec<PathBuf> = trees;
+    let mut seen = 0usize;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                break;
+            }
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') && !(dir.file_name().is_some_and(|n| n == "rebuild") && ["match", "accuracy"].contains(&name.as_str())) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let rel = path.strip_prefix(&project).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            for w in &wanted {
+                if !found.contains_key(w) && rel.to_ascii_lowercase().ends_with(&format!("/{w}")) {
+                    let dir_of = project.join(&rel[..rel.len() - w.len()]).display().to_string();
+                    found.insert(w.clone(), dir_of.trim_end_matches(['/', '\\']).to_string());
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let list = found.iter().map(|(h, d)| format!("{h} is in {d}")).collect::<Vec<_>>().join("; ");
+    Some(format!("{list}: put the folder on the include path (flags /I). The person's project file names every include folder it builds with"))
+}
+
 /// How many of a function's first instructions are its prologue: a first difference there gets
 /// the original's calling convention beside it.
 const PROLOGUE: u64 = 8;
@@ -1812,6 +1863,20 @@ fn keyword_before_type(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header a compile couldn't open is found in the person's source, whatever its case.
+    #[test]
+    fn a_missing_header_is_found_in_the_persons_source() {
+        let d = tempfile::tempdir().unwrap();
+        let split = d.path().join("rebuild/match/G.dll");
+        std::fs::create_dir_all(&split).unwrap();
+        std::fs::create_dir_all(d.path().join("supporting/genesis3d/Support")).unwrap();
+        std::fs::write(d.path().join("supporting/genesis3d/Support/Basetype.h"), "").unwrap();
+        let out = "Genesis.h(28) : fatal error C1083: Cannot open include file: 'BaseType.h': No such file or directory";
+        let note = missing_header_note(&split, out).unwrap_or_default();
+        assert!(note.starts_with("basetype.h is in ") && note.contains("Support"), "{note}");
+        assert_eq!(missing_header_note(&split, "error C2059: syntax error"), None);
+    }
 
     /// hybrid.json read back takes addresses as numbers or hex strings alike.
     #[test]

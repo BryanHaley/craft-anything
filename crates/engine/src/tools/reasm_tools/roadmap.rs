@@ -118,7 +118,7 @@ pub(crate) fn record_scores(folder: &Path, scored: &[Value]) {
 /// person's own source may be: the rebuild folder outside Craft Anything's folders in it, and the
 /// project's supporting/ folder. FDNY's Genesis3D source started in rebuild/ and moved to
 /// supporting/genesis3d, as source to adapt from rather than the rebuild itself.
-fn persons_trees(folder: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+pub(super) fn persons_trees(folder: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let rebuild = folder.ancestors().find(|a| a.file_name().is_some_and(|n| n == "match")).and_then(Path::parent)?;
     let project = rebuild.parent()?;
     let trees = [rebuild.to_path_buf(), project.join("supporting")].into_iter().filter(|t| t.is_dir()).collect();
