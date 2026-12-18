@@ -312,7 +312,7 @@ impl RebuildRun {
 
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
     /// Reading the saved request again here could retire a newer request than the one starting.
-    fn start_prepared(hub: &AiHub, mut ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
+    fn start_prepared(hub: &AiHub, mut ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
         let cfg = hub.config();
         let entry = builder_backend(&cfg, opts.backend.as_deref().or_else(|| project_builder(&cfg, &ws)))?;
         // The person's choice of mode is a session setting. A run that waited its turn uses the mode
@@ -339,6 +339,11 @@ impl RebuildRun {
         let hub = &run_hub;
         // An API backend builds with our own agent loop and the Build tools; its conversation is
         // kept in the project and continued by follow-ups (a fresh build starts a new one).
+        // The person's request as it reads now replaces the one a kept conversation began with,
+        // before the builder's loop loads it (it keeps its own copy, saved over the file), so
+        // compaction, which keeps the first message, keeps it too.
+        let request_refreshed =
+            entry.config.kind != BackendKind::AgentCli && kept_without_api.in_mode && refresh_request(&ws.transcript_path(), &ws.manifest.request);
         let api = match entry.config.kind {
             BackendKind::AgentCli => None,
             _ => {
@@ -353,6 +358,13 @@ impl RebuildRun {
                 Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes), Some(ws.root.clone()))?)
             }
         };
+        // A changed request is told like a follow-up from the person, with whatever they said now.
+        if request_refreshed && api.is_some() {
+            opts.message = Some(match opts.message.take().filter(|m| !m.trim().is_empty()) {
+                Some(m) => format!("{REQUEST_CHANGED}\n\n{m}"),
+                None => REQUEST_CHANGED.to_string(),
+            });
+        }
         // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh
         // study; the run only uses it in Deep mode on a game (see Worker::extract).
         let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
@@ -1233,9 +1245,6 @@ impl Worker {
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);
-        // The person's request as it reads now replaces the one the kept conversation began with,
-        // before the builder loads it, so compaction (which keeps the first message) keeps it too.
-        let request_changed = has_history && api_loop && !first && refresh_request(&ws.transcript_path(), &ws.manifest.request);
         let mut agent = self.builder_agent(ws, &entry, api, spec, remote, kind.builder_tools());
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
@@ -1291,9 +1300,6 @@ impl Worker {
         // carries on (a build begun before this note was written gets it too).
         if let Some(note) = brief::given_rebuild_note(ws, matching) {
             prompt.push_str(&format!("\n\n{note}"));
-        }
-        if request_changed {
-            prompt.push_str(&format!("\n\n{REQUEST_CHANGED}"));
         }
         // Where each function's C starts from: the first brief has it; carrying on, it's said again.
         if matching && !first {
