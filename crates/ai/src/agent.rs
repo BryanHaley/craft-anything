@@ -472,6 +472,17 @@ pub fn compact_within(out: &ToolOutput, budget: usize) -> (String, String, Optio
     }
 }
 
+/// What a tool reached through `call_tool` is told when its input was wrong: the call's shape and
+/// the tool's input schema. FDNY's Qwen builder called native_match_next through call_tool with no
+/// `arguments` four times, told only "missing field `folder`" and to match a schema it never saw.
+fn call_shape_note(name: &str, schema: Option<&Value>) -> String {
+    let schema = schema.map_or_else(|| format!("{} shows it.", tool_selection::SEARCH_TOOL), |s| format!("Its input schema: {s}"));
+    format!(
+        "Through {}, the tool's input goes in `arguments`: {{\"tool\": \"{name}\", \"arguments\": {{...}}}}, with every field the schema requires. {schema}",
+        tool_selection::CALL_TOOL
+    )
+}
+
 fn error_text(e: &ToolError) -> String {
     serde_json::to_string(&json!({"error": e})).unwrap_or_else(|_| e.message.clone())
 }
@@ -1747,6 +1758,13 @@ impl AgentLoop {
         }
     }
 
+    /// `content` with [`call_shape_note`] for `name` after it.
+    fn with_call_shape(&self, name: &str, content: String) -> String {
+        let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+        let schema = self.host.tools(&every).into_iter().find(|t| t.name == name).map(|t| t.schema);
+        format!("{content}\n{}", call_shape_note(name, schema.as_ref()))
+    }
+
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript
             && let Err(e) =
@@ -2427,6 +2445,7 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: SAME_CALLS_NOTE.into(), is_error: true });
                 continue;
             }
+            let through_call = name == tool_selection::CALL_TOOL;
             // `call_tool` runs the tool it names: the feed, the checks and the stall count see that tool.
             let (name, input) = if name == tool_selection::CALL_TOOL {
                 match tool_selection::unwrap_call(input) {
@@ -2463,6 +2482,7 @@ impl AgentLoop {
                 Some(asked) => format!("{}\n{content}", crate::tool_alias::note(asked, name)),
                 None => content,
             };
+            let content = if through_call && !ok && content.contains("invalid params") { self.with_call_shape(name, content) } else { content };
             // The same read with the same answer still in the conversation is pointed back to.
             let content = if ok
                 && REREAD_GUARDED.contains(&name.as_str())
@@ -6047,6 +6067,15 @@ mod reread_tests {
         let mut last_changed = msgs(5);
         last_changed[4] = Msg::user_text("results and a note");
         assert_eq!(last.reread(&Opening::of("sys", &[tool("a")], None, &last_changed)), None, "the message replied to may grow");
+    }
+
+    /// A tool's input refused through call_tool is answered with the call's shape and the schema.
+    #[test]
+    fn a_call_through_call_tool_with_wrong_input_is_shown_its_schema() {
+        let schema = json!({"type": "object", "required": ["folder"], "properties": {"folder": {"type": "string"}}});
+        let note = call_shape_note("native_match_next", Some(&schema));
+        assert!(note.contains("\"arguments\"") && note.contains("native_match_next") && note.contains("\"folder\""), "{note}");
+        assert!(call_shape_note("x", None).contains(tool_selection::SEARCH_TOOL));
     }
 
     /// Reads answered "still above" four times in a row stop further reads, whatever files they
