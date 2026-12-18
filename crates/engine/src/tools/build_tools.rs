@@ -1406,6 +1406,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     accuracy_gate(ctx.session.accurate(), &ws, &path)?;
     let text = read_text_for_edit(&path, &p.path)?;
     let (old, new_text) = super::build_edits::as_meant(&text, &p.old_text, &p.new_text);
+    let old = super::build_edits::at_end(&text, old);
     let count = if old.is_empty() { 0 } else { text.matches(old.as_ref()).count() };
     let new = match (count, p.replace_all) {
         (0, _) => {

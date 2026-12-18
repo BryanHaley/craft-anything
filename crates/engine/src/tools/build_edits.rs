@@ -156,6 +156,7 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
         };
     }
     let (old, new) = as_meant(text, &e.old_text, &e.new_text);
+    let old = at_end(text, old);
     let count = text.matches(old.as_ref()).count();
     match (count, e.replace_all) {
         (0, _) => Err(match closest(text, &e.old_text) {
@@ -189,6 +190,18 @@ pub fn as_meant<'a>(text: &str, old: &'a str, new: &'a str) -> (std::borrow::Cow
         }
     }
     (Cow::Borrowed(old), Cow::Borrowed(new))
+}
+
+/// `old` without the line break it ends with, when the file ends without one: old_text copied
+/// through a file's last line ends `}\n` whether or not the file does, and FDNY's builder's edit of
+/// a C file with no line break at its end failed three times on that one character.
+pub fn at_end<'a>(text: &str, old: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    let bare = old.trim_end_matches(['\r', '\n']);
+    if bare.len() < old.len() && !bare.is_empty() && !text.contains(old.as_ref()) && text.ends_with(bare) {
+        std::borrow::Cow::Owned(bare.to_string())
+    } else {
+        old
+    }
 }
 
 /// What to say of the file's line most like `wanted`: its number, then the line itself, whole and
@@ -566,6 +579,17 @@ mod tests {
         call(&e, "build_files_edit", json!({"edits": [{"path": "app/gen.py", "old_text": "^ +\"`moveb.*$", "new_text": "    \"moved\",", "regex": true}]}))
             .unwrap();
         assert_eq!(std::fs::read_to_string(&py).unwrap(), "CASES = [\n    \"moved\",\n]\n");
+    }
+
+    /// An edit through the last line of a file that ends without a line break applies.
+    #[test]
+    fn an_edit_through_the_last_line_applies_when_the_file_ends_without_a_line_break() {
+        let (ws, e) = building();
+        let a = ws.app_dir().join("a.c");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(&a, "int f(void)\n{\n    return 0;\n}").unwrap();
+        call(&e, "build_file_edit", json!({"path": "app/a.c", "old_text": "    return 0;\n}\n", "new_text": "    return 1;\n}\n"})).unwrap();
+        assert!(std::fs::read_to_string(&a).unwrap().contains("return 1;"));
     }
 
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes
