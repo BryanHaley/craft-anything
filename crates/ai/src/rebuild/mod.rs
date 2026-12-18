@@ -1281,6 +1281,22 @@ impl Worker {
                 if api_loop { format!("{API_BUILDER}{}\n\n{b}", if sees_pictures { SIGHTED_BUILDER } else { BLIND_BUILDER }) } else { b }
             }
         };
+        // A kept conversation begins with the brief as it was then, and compaction keeps it word for
+        // word: the brief as it reads now takes its place (FDNY's builder still had a day-old brief
+        // telling it to work biggest first and to run the person's check whenever it liked).
+        if api_loop && has_history && !first {
+            let mut now_brief = format!("{API_BUILDER}{}\n\n{}", if sees_pictures { SIGHTED_BUILDER } else { BLIND_BUILDER }, brief(kind, &cx, None));
+            if matching {
+                now_brief.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal));
+            }
+            if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {
+                now_brief.push_str(if matching { kinds::accuracy::accuracy_phases() } else { kinds::accuracy::ACCURACY_BRIEF });
+            }
+            if kept_brief(&ws.transcript_path()).is_some_and(|kept| kept != now_brief) {
+                agent.refresh_first(&now_brief);
+                prompt.insert_str(0, &format!("{BRIEF_CHANGED}\n\n"));
+            }
+        }
         // The extraction step left the original's files in app/Original/: the builder starts from them.
         if first && ws.app_dir().join(ORIGINALS_MANIFEST).is_file() {
             prompt.push_str(ORIGINALS_READY);
@@ -2313,6 +2329,15 @@ fn kept_session(ws: &Workspace) -> Option<String> {
 
 /// What an API-backend builder is told first: its tools differ from an agent app's.
 /// Told to a builder carrying on after the person changed their request.
+/// Said to a builder carrying on whose first message now holds the brief as it reads now.
+const BRIEF_CHANGED: &str = "Your first message now holds Craft Anything's brief as it reads today, in place of the one this conversation began with: its rules and the request in it may have changed. Where it differs from what you understood before, it stands; the notes after it are still yours.";
+
+/// The brief a kept conversation began with: its first message's first text.
+fn kept_brief(path: &Path) -> Option<String> {
+    let t: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    t.pointer("/history/0/blocks")?.as_array()?.iter().find(|b| b["type"] == "text")?["text"].as_str().map(str::to_string)
+}
+
 const REQUEST_CHANGED: &str = "The person has changed their request since this conversation began: the first message now quotes it as it reads now. Where it differs from what you understood before, the request as it reads now stands; reread it there.";
 
 /// Replace the request quoted in a kept conversation's first message (`Their request: "…"` in

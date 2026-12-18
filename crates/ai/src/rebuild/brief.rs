@@ -201,6 +201,15 @@ pub(super) fn check_note(m: &craft_anything_engine::workspace::Manifest) -> Opti
     let c = m.check.as_ref().filter(|c| !c.command.trim().is_empty())?;
     // build_command_run runs in the app's folder; the check runs in the workspace above it.
     let yours = if m.app_in_root { c.command.clone() } else { format!("cd .. && {}", c.command) };
+    // Instruction matching holds the build to the match first: the person's check runs once the
+    // match reaches its goal, and until then says nothing about the match (FDNY's builder spent a
+    // resume's first 14 minutes on it, then left the game to chase what it found).
+    if let Some(goal) = m.matching.as_ref().map(|g| g.goal) {
+        return Some(format!(
+            "The person has set their own check for this project: `{}`, in the project's folder (the workspace), for up to {} minutes. It's theirs: you can't change it, and changing what it reads to make it pass isn't fixing the build. In instruction matching it runs once the match reaches its goal ({goal:.1}%), after the match: until then the rebuilt modules are mostly assembly and it tells you nothing about the match, so don't run it yourself before then. When it does run, its output is what you're shown if it fails.",
+            c.command, c.minutes
+        ));
+    }
     Some(format!(
         "The person has set their own check for this project, and it runs first in every check: `{}`, in the project's folder (the workspace), for up to {} minutes. It passes when it exits 0, and its output is what you're shown when it fails. It's theirs: you can't change it, and changing what it reads to make it pass isn't fixing the build. Run it yourself whenever you want to know where you stand: build_command_run with `{yours}` (build_command_run starts in the app's folder) and a timeout_secs long enough for it.",
         c.command, c.minutes

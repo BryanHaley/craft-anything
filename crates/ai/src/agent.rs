@@ -1242,6 +1242,8 @@ pub struct AgentLoop {
     stop: Stop,
     cancel: Arc<Mutex<CancelToken>>,
     pub meter: Meter,
+    /// A brief to put in place of the first message's at the next turn.
+    first: Arc<Mutex<Option<String>>>,
     /// The last turn's real input size (tokens), 0 before the first or after making room.
     last_input: u64,
     /// Estimated history size sent with that turn, before its reply and tool results were added.
@@ -1479,6 +1481,9 @@ impl AgentLoop {
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
         if let Some(text) = text {
             self.host.journal("user_message", json!({"text": crate::journal_text(text)}));
+        }
+        if let Some(brief) = self.first.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            replace_first_text(&mut self.history, brief);
         }
         if let Some(text) = text {
             context::push_user_text(&mut self.history, text);
@@ -2926,6 +2931,8 @@ pub struct ApiConversation {
     waiters: Waiters,
     queued: Vec<AgentEvent>,
     resumed: bool,
+    /// A brief to put in place of the first message's before the next turn ([`Conversation::refresh_first`]).
+    first: Arc<Mutex<Option<String>>>,
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// The set this loop offers from, for a backend with `pick_tools` on ([`crate::tool_pick`]);
     /// taken by whoever runs the build, which fills it.
@@ -2950,6 +2957,7 @@ impl ApiConversation {
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
         let waiters: Waiters = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
+        let first: Arc<Mutex<Option<String>>> = Arc::default();
         let required = cfg.required_tools.clone();
         // A kept conversation continues where it stopped, in the mode it ran in.
         let mut history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
@@ -2978,6 +2986,7 @@ impl ApiConversation {
             waiters: waiters.clone(),
             stop: stop.clone(),
             cancel: cancel.clone(),
+            first: first.clone(),
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
@@ -3018,7 +3027,7 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure, picking: None, required })
+        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, first, failure, picking: None, required })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -3060,9 +3069,26 @@ impl ApiConversation {
     }
 }
 
+/// Put `brief` in place of the first message's first text (the brief a conversation began with);
+/// the rest of that message (notes compaction added) stays. Returns whether it changed.
+pub(crate) fn replace_first_text(history: &mut [Msg], brief: String) -> bool {
+    let Some(Msg { role: Speaker::User, blocks }) = history.first_mut() else { return false };
+    match blocks.iter_mut().find(|b| matches!(b, Block::Text { .. })) {
+        Some(Block::Text { text }) if *text != brief => {
+            *text = brief;
+            true
+        }
+        _ => false,
+    }
+}
+
 impl Conversation for ApiConversation {
     fn send(&mut self, text: &str) {
         self.submit(Some(text.to_string()));
+    }
+
+    fn refresh_first(&mut self, brief: &str) {
+        *self.first.lock().unwrap_or_else(PoisonError::into_inner) = Some(brief.to_string());
     }
 
     fn retry(&mut self, _text: &str) {
@@ -4761,6 +4787,21 @@ pub(crate) mod tests {
         assert_eq!(agent.searched_call_note(&json!({"tool": "search_tools"})), None);
     }
 
+    /// A refreshed brief takes the first message's first text; the notes compaction added after
+    /// it, and every later message, stay.
+    #[test]
+    fn a_refreshed_brief_replaces_only_the_first_text() {
+        let mut history = vec![
+            Msg { role: Speaker::User, blocks: vec![Block::Text { text: "old brief".into() }, Block::Text { text: "notes".into() }] },
+            Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "ok".into() }] },
+        ];
+        assert!(replace_first_text(&mut history, "new brief".into()));
+        assert!(!replace_first_text(&mut history, "new brief".into()), "the same brief changes nothing");
+        let texts: Vec<&str> =
+            history.iter().flat_map(|m| &m.blocks).filter_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["new brief", "notes", "ok"]);
+    }
+
     fn compacting_loop(history: Vec<Msg>, budget: u64, keep: usize, answers: Vec<&str>) -> (AgentLoop, std::sync::mpsc::Receiver<AgentEvent>, Arc<FakeHost>) {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let turns = answers.into_iter().map(|a| turn(vec![Block::Text { text: a.into() }], StopReason::EndTurn)).collect();
@@ -4791,6 +4832,7 @@ pub(crate) mod tests {
             waiters: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
+            first: Arc::default(),
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
@@ -5381,6 +5423,7 @@ pub(crate) mod tests {
             waiters: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
+            first: Arc::default(),
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,
@@ -5493,6 +5536,7 @@ pub(crate) mod tests {
             waiters: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
+            first: Arc::default(),
             meter: Meter::default(),
             last_input: 0,
             last_history_estimate: 0,

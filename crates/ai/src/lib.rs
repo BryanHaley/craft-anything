@@ -495,6 +495,13 @@ pub trait Conversation: Send {
     fn session_lost(&self) -> bool {
         false
     }
+    /// Replace the brief a kept conversation began with by `brief`, before its next turn: compaction
+    /// keeps the first message word for word, so a brief Craft Anything has changed since would
+    /// otherwise never reach a builder carrying on. Only a conversation that keeps its own
+    /// history has one to replace.
+    fn refresh_first(&mut self, brief: &str) {
+        let _ = brief;
+    }
     /// Drain new events (non-blocking).
     fn poll(&mut self) -> Vec<AgentEvent>;
     fn answer_consent(&mut self, call_id: &str, allow: bool);
