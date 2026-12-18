@@ -302,7 +302,10 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
 }
 
 /// The tool and input a [`CALL_TOOL`] call names. Its `arguments` may come as an object or as
-/// JSON text (some models send it that way); missing is no input.
+/// JSON text (some models send it that way), text with a Windows path's backslashes left single
+/// (`"D:\Projects\…"`, which isn't JSON), or as the tool's own fields beside `tool`: FDNY's Qwen
+/// builder's calls of native_reasm_hybrid arrived with no `arguments` at all eleven times in a
+/// row, its folder a Windows path. Missing is no input.
 pub fn unwrap_call(input: &Value) -> Result<(String, Value), ToolError> {
     let tool = input.get("tool").and_then(Value::as_str).map(str::trim).unwrap_or_default();
     if tool.is_empty() {
@@ -313,8 +316,16 @@ pub fn unwrap_call(input: &Value) -> Result<(String, Value), ToolError> {
     if tool == CALL_TOOL || tool == SEARCH_TOOL {
         return Err(ToolError::invalid(format!("Call {tool} directly, not through {CALL_TOOL}.")));
     }
+    let beside: serde_json::Map<String, Value> =
+        input.as_object().into_iter().flatten().filter(|(k, _)| !matches!(k.as_str(), "tool" | "arguments")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let arguments = match input.get("arguments") {
+        None | Some(Value::Null) if !beside.is_empty() => Value::Object(beside),
         None | Some(Value::Null) => json!({}),
+        Some(Value::String(text))
+            if serde_json::from_str::<Value>(text).is_err() && serde_json::from_str::<Value>(&single_backslashes_doubled(text)).is_ok() =>
+        {
+            serde_json::from_str::<Value>(&single_backslashes_doubled(text)).unwrap_or_default()
+        }
         Some(Value::String(text)) if text.trim().is_empty() => json!({}),
         Some(Value::String(text)) => serde_json::from_str::<Value>(text).map_err(|e| {
             ToolError::invalid(format!("{CALL_TOOL}'s `arguments` for {tool} isn't valid JSON: {e}"))
@@ -327,6 +338,31 @@ pub fn unwrap_call(input: &Value) -> Result<(String, Value), ToolError> {
             .with_remediation(format!("Pass the tool's input as a JSON object; {SEARCH_TOOL} shows its input schema.")));
     }
     Ok((tool.to_string(), arguments))
+}
+
+/// `text` with each backslash doubled that isn't `\\`, `\"`, `\/` or `\u` and four hex digits:
+/// `"D:\Projects\fdny"` as a model writes a Windows path inside JSON text, where `\f` would
+/// otherwise be read as a form feed. Only for text that isn't JSON as it came.
+fn single_backslashes_doubled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let hex4 = chars.clone().skip(1).take(4).filter(char::is_ascii_hexdigit).count() == 4;
+        match chars.peek() {
+            Some('\\') => {
+                out.push_str("\\\\");
+                chars.next();
+            }
+            Some('"' | '/') => out.push('\\'),
+            Some('u') if hex4 => out.push('\\'),
+            _ => out.push_str("\\\\"),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -432,6 +468,9 @@ mod tests {
         assert!(unwrap_call(&json!({"tool": CALL_TOOL})).is_err(), "no calls through itself");
         assert!(unwrap_call(&json!({"tool": "x", "arguments": "{broken"})).is_err());
         assert!(unwrap_call(&json!({"tool": "x", "arguments": [1]})).is_err());
+        // The tool's fields beside `tool`, and a Windows path left with single backslashes.
+        assert_eq!(unwrap_call(&json!({"tool": "native_reasm_hybrid", "folder": "D:\\p"})).unwrap().1, json!({"folder": "D:\\p"}));
+        assert_eq!(unwrap_call(&json!({"tool": "x", "arguments": "{\"folder\": \"D:\\Projects\\fdny\"}"})).unwrap().1, json!({"folder": "D:\\Projects\\fdny"}));
     }
 
     /// A builder wrote scripts for callers, references and "which function is this in" because a

@@ -478,7 +478,7 @@ pub fn compact_within(out: &ToolOutput, budget: usize) -> (String, String, Optio
 fn call_shape_note(name: &str, schema: Option<&Value>) -> String {
     let schema = schema.map_or_else(|| format!("{} shows it.", tool_selection::SEARCH_TOOL), |s| format!("Its input schema: {s}"));
     format!(
-        "Through {}, the tool's input goes in `arguments`: {{\"tool\": \"{name}\", \"arguments\": {{...}}}}, with every field the schema requires. {schema}",
+        "Through {}, the tool's input goes in `arguments`: {{\"tool\": \"{name}\", \"arguments\": {{...}}}}, with every field the schema requires; its fields may also go beside `tool` instead ({{\"tool\": \"{name}\", \"folder\": \"…\"}}). {schema}",
         tool_selection::CALL_TOOL
     )
 }
