@@ -115,7 +115,8 @@ pub struct FunctionParam {
     pub entry: String,
     /// Absolute path of the C file that defines it.
     pub source: String,
-    /// Its name in the C file (not static).
+    /// The name the C file gives the function (not static), e.g. `THandle_Create`: not the
+    /// split's name for it (`sub_10008990`) unless the C uses that name.
     pub symbol: String,
 }
 
@@ -995,7 +996,7 @@ fn compile(
         let mut names: Vec<&str> = defined.iter().map(String::as_str).take(12).collect();
         names.sort_unstable();
         out.failed = Some(format!(
-            "{} ({:#x}) is in the hybrid from {}, but compiled, that file doesn't define {}: it defines {}",
+            "{} ({:#x}) is in the hybrid from {}, but compiled, that file doesn't define {}: it defines {}. A function's `symbol` is the name its C gives it (one of those, without a leading _ or @), not the split's name for it; give the entry, the file and that name again",
             f.name,
             f.entry,
             f.source,
