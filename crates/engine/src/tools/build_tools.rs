@@ -999,6 +999,29 @@ fn same_name_in_project(root: &Path, name: &std::ffi::OsStr) -> Vec<PathBuf> {
     found
 }
 
+/// A split's file in `src/` holds a line for every function still in assembly (`INCLUDE_ASM`): a
+/// write of the whole file that drops more than one loses those functions from it (FDNY's builder
+/// wrote SArray.h over with one function's declaration, dropping the 745 others). A function's C
+/// takes the place of its own line, by an edit.
+fn split_lines_kept(ws: &Workspace, path: &Path, before: Option<&str>, after: &str) -> Result<(), ToolError> {
+    let macro_line = |text: &str| -> std::collections::BTreeSet<String> {
+        text.lines().map(str::trim).filter(|l| l.starts_with(super::reasm_tools::hybrid::SPLIT_ASM_MACRO)).map(str::to_string).collect()
+    };
+    let Some(before) = before else { return Ok(()) };
+    let had = macro_line(before);
+    let now = macro_line(after);
+    let dropped = had.difference(&now).count();
+    if dropped <= 1 {
+        return Ok(());
+    }
+    Err(ToolError::invalid(format!(
+        "{} holds {} functions still in assembly (their INCLUDE_ASM lines); writing it whole as given would drop {dropped} of them from it, so nothing was written.",
+        shown(ws, path),
+        had.len()
+    ))
+    .with_remediation("Put one function's C in place of its own INCLUDE_ASM line with build_file_edit (old_text: that line), and leave the others: they stay assembly until their turn."))
+}
+
 /// Files that are assembly by their extension.
 const ASSEMBLY_FILES: &[&str] = &["s", "asm", "nasm", "masm", "a51"];
 
@@ -1286,6 +1309,7 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         content = appended(old);
     }
     assembly_refused(&ws, &path, before.as_deref(), &content)?;
+    split_lines_kept(&ws, &path, before.as_deref(), &content)?;
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": content.len()});
@@ -2975,6 +2999,13 @@ mod tests {
         assert!(ws.manifest.layout.is_laid_out());
         let c = ws.app_dir().join("a.c");
         assert!(assembly_refused(&ws, &ws.app_dir().join("boot.asm"), None, "mov eax, 1").is_err());
+        // A split's file keeps its functions still in assembly: one line may give way to a
+        // function's C, more may not.
+        let split = "#include \"../include/context.h\"\nINCLUDE_ASM(\"asm/a.s\");\nINCLUDE_ASM(\"asm/b.s\");\nINCLUDE_ASM(\"asm/c.s\");\n";
+        let unit = ws.app_dir().join("match/p.exe/src/SArray.h");
+        assert!(split_lines_kept(&ws, &unit, Some(split), &split.replace("INCLUDE_ASM(\"asm/b.s\");", "int b(void) { return 1; }")).is_ok());
+        assert!(split_lines_kept(&ws, &unit, Some(split), "#include \"../include/context.h\"\nint b(void);\n").is_err());
+        assert!(split_lines_kept(&ws, &unit, None, "int b(void);\n").is_ok());
         assert!(assembly_refused(&ws, &c, Some("int f(void) { return 1; }"), "int f(void) { __asm { nop } return 1; }").is_err());
         let had = "void g(void) { __asm { nop } }\n";
         assert!(assembly_refused(&ws, &c, Some(had), &format!("{had}int h(void) {{ return 2; }}\n")).is_ok());
