@@ -950,6 +950,12 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     }
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
+    if p.offset.is_none()
+        && p.limit.is_none()
+        && let Some(v) = outline_read(&ws, &path, &lines)
+    {
+        return Ok(ToolOutput::Value(v));
+    }
     let start = p.offset.unwrap_or(0).min(lines.len());
     let mut out = String::new();
     let mut n = 0usize;
@@ -970,6 +976,56 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         v["note"] = json!(format!("Line {} is longer than {} KiB, so only its start is shown.", start + 1, MAX_READ / 1024));
     }
     Ok(ToolOutput::Value(v))
+}
+
+/// Above this many lines, a whole read of scratch/FACTS.md gives its outline.
+const FACTS_OUTLINE_LINES: usize = 300;
+
+/// A matching roadmap's rows a whole read gives: the functions next in line.
+const ROADMAP_ROWS_SHOWN: usize = 10;
+
+/// What a whole read (no offset, no limit) of a long file the builder rereads gives instead of
+/// all of it: a matching roadmap's cycle and its next rows, or a long scratch/FACTS.md's parts
+/// with where each starts and its newest part in full. FDNY's builder read the exe's 2,016-line
+/// ROADMAP.md and its 1,176-line FACTS.md whole before writing one function's C; reading them
+/// costs a slow local model minutes each time. Any part still reads with offset and limit.
+fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
+    let shown_path = shown(ws, path);
+    let reply = |text: String, note: String| json!({"path": shown_path, "offset": 0, "total_lines": lines.len(), "more": true, "text": text, "note": note});
+    let in_match = path.parent().and_then(Path::parent).is_some_and(|m| m == ws.app_dir().join("match"));
+    if in_match && path.file_name().is_some_and(|n| n == "ROADMAP.md") {
+        let table = lines.iter().position(|l| l.starts_with("|---"))?;
+        let end = (table + 1 + ROADMAP_ROWS_SHOWN).min(lines.len());
+        if end >= lines.len() {
+            return None;
+        }
+        let rest = lines.len() - end;
+        return Some(reply(
+            lines[..end].join("\n"),
+            format!(
+                "These are the cycle and the next {ROADMAP_ROWS_SHOWN} functions; native_match_next gives the one to work on now. The other {rest} rows start at line {end}: read on with offset {end} only if you need one of them."
+            ),
+        ));
+    }
+    if path == ws.scratch_dir().join("FACTS.md") && lines.len() > FACTS_OUTLINE_LINES {
+        let parts: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("## ")).map(|(i, l)| (i, l.trim())).collect();
+        let &(newest, _) = parts.last()?;
+        let mut text = String::from("Its parts, and the line each starts at:\n");
+        for (i, (at, heading)) in parts.iter().enumerate() {
+            let next = parts.get(i + 1).map_or(lines.len(), |n| n.0);
+            text.push_str(&format!("- line {at} ({} lines): {heading}\n", next - at));
+        }
+        text.push_str(&format!("\nIts newest part, from line {newest}:\n"));
+        text.push_str(&lines[newest..].join("\n"));
+        return Some(reply(
+            text,
+            format!(
+                "scratch/FACTS.md is {} lines, so a whole read gives its parts and its newest part. Read the part you need with offset (its line) and limit (its lines).",
+                lines.len()
+            ),
+        ));
+    }
+    None
 }
 
 /// Up to three files called `name` in the project, outside build output and dependencies, looked
@@ -2120,6 +2176,27 @@ mod tests {
         let (taken, failed, cut) = take_entries(entries.take(100_000), &mut left);
         assert!(taken.is_empty() && failed && cut && left == 0);
         assert!(reads.get() < 10, "{} reads for a budget of 5", reads.get());
+    }
+
+    /// A whole read of a matching roadmap gives its cycle and next rows, and of a long FACTS.md its
+    /// parts and newest part; a read with an offset still gives the lines asked for.
+    #[test]
+    fn a_long_roadmap_or_facts_file_read_whole_gives_its_outline() {
+        let (_d, ws, e) = building();
+        let folder = ws.app_dir().join("match").join("p.exe");
+        std::fs::create_dir_all(&folder).unwrap();
+        let rows: String = (0..50).map(|i| format!("| [ ] | {i:#x} | f{i} | 9 | not started |  |\n")).collect();
+        std::fs::write(folder.join("ROADMAP.md"), format!("# Roadmap\n\nThe cycle\n\n| | Address |\n|---|---|\n{rows}")).unwrap();
+        let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/ROADMAP.md"})).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("The cycle") && text.contains("| f0 |") && !text.contains("| f40 |"), "{text}");
+        let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/ROADMAP.md", "offset": 40})).unwrap();
+        assert!(v["text"].as_str().unwrap().contains("f38"));
+        let facts: String = (0..400).map(|i| if i % 100 == 0 { format!("## part {i}\n") } else { format!("- fact {i}\n") }).collect();
+        std::fs::write(ws.scratch_dir().join("FACTS.md"), facts).unwrap();
+        let v = call(&e, "build_file_read", json!({"path": "scratch/FACTS.md"})).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("line 100") && text.contains("- fact 399") && !text.contains("- fact 150"), "{text}");
     }
 
     /// #2251: a builder that can only find byte offsets rereads the same page until it runs out
