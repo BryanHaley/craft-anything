@@ -1149,10 +1149,25 @@ const SYSTEM_COMMANDS: &[&str] = &[
 /// `powershell -Command "…"`); quoted words given to a program are its data. The System 6 builder's
 /// `git commit -m "… calls _ShutDown …"` was refused four times as shutting the computer down, and it
 /// reworded its own history to get past. Keywords that name their own quote (`-path 'hk`) are read
-/// in the whole line.
+/// in the whole line. A keyword counts as a word of its own, not inside a longer name: FDNY's
+/// builder's compile of `src\THandle_Shutdown.c` was refused twice as shutting the computer down.
 fn changes_system(c: &str) -> bool {
     let run = run_text(c, 0);
-    SYSTEM_COMMANDS.iter().any(|k| if k.contains(['\'', '"']) { c.contains(k) } else { run.contains(k) })
+    SYSTEM_COMMANDS.iter().any(|k| if k.contains(['\'', '"']) { has_word(c, k) } else { has_word(&run, k) })
+}
+
+/// Whether `k` is in `text` with no letter, digit or `_` joined on to either end of it (an end of
+/// `k` that is itself no letter or digit, as in `sudo ` or `format c:`, may touch anything). A
+/// switch's start of a path (`-path hk`) is a prefix, and its end may run on (`-path hkcu:`).
+fn has_word(text: &str, k: &str) -> bool {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(k).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + k.len()..].chars().next();
+        let prefix = k.starts_with('-');
+        !(word(k.chars().next()) && joins(before)) && !(!prefix && word(k.chars().next_back()) && joins(after))
+    })
 }
 
 /// The text of a command line that runs as commands: everything outside quotes, with a quoted
@@ -2124,6 +2139,7 @@ mod tests {
             "git commit -m \"finder: menu item 7 flushes the volumes and calls ShutDown\"",
             "python -I scratch/find.py 'shutdown' 'reg add'",
             "findstr /n /c:\"ShutDown\" src\\finder\\toolbox.c",
+            "cd /d D:\\p\\match && CL.EXE /c src\\THandle_UnLock.c src\\THandle_Shutdown.c",
         ] {
             assert!(!system(cmd), "{cmd}");
         }
