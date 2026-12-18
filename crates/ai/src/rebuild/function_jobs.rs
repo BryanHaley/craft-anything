@@ -167,7 +167,7 @@ pub(super) fn job_prompt(split: &Split, function: &Value, parts: &JobParts<'_>) 
     let folder = split.folder.display();
     let mut p = format!(
         "This conversation has one job: make one function of {module} match the original, instruction for instruction, in real C. Only this function: the rest of the program is done in jobs of their own.\n\n\
-Function: {name} at {entry} ({insns} instructions), {state}.\nSplit folder: {folder}\nIts disassembly: {asm_file}\n",
+Function: {name} at {entry} ({insns} instructions), {state}.\nSplit folder: {folder}\nIts disassembly: {asm_file}\n{module} is the program open for the native tools (native_function_disassemble, native_function_pseudocode and the rest take its addresses).\n",
         module = split.module,
         insns = function["instructions"].as_u64().unwrap_or(0),
         state = s("state"),
@@ -286,6 +286,10 @@ impl Worker {
         let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
         let (entry, name) = (s("entry"), s("name"));
         let asm = std::fs::read_to_string(s("disassembly")).unwrap_or_default();
+        // The job reads its module with the native tools, so it's the one open, whether or not
+        // its decompiled C was written before (FDNY's job, resumed in a new app, found another
+        // program open and couldn't disassemble the functions its function calls).
+        self.open_module(split, opened);
         let pseudo = self.decompiled(split, &entry, &name, opened);
         let persons = f["persons_source"].as_str().and_then(|at| persons_function(&ws.app_dir(), at));
         let header_text = std::fs::read_to_string(split.folder.join("include").join("context.h")).unwrap_or_default();
@@ -342,6 +346,14 @@ impl Worker {
         Ok(format!("{} (no match yet; after {JOB_TRIES} such jobs it waits)", job_line(&name, after)))
     }
 
+    /// Open the split's original module, unless this round already did.
+    fn open_module(&self, split: &Split, opened: &mut Option<PathBuf>) {
+        let Some(original) = &split.original else { return };
+        if opened.as_ref() != Some(original) && self.call("core_target_open", json!({"path": original.display().to_string()})).is_ok() {
+            *opened = Some(original.clone());
+        }
+    }
+
     /// The function's decompiled C, from `decompiled/` in the split's folder or decompiled now
     /// (and written there); `None` when the decompiler gives none.
     fn decompiled(&self, split: &Split, entry: &str, name: &str, opened: &mut Option<PathBuf>) -> Option<String> {
@@ -349,11 +361,8 @@ impl Worker {
         if let Ok(text) = std::fs::read_to_string(&path) {
             return Some(text);
         }
-        let original = split.original.as_ref()?;
-        if opened.as_ref() != Some(original) {
-            self.call("core_target_open", json!({"path": original.display().to_string()})).ok()?;
-            *opened = Some(original.clone());
-        }
+        self.open_module(split, opened);
+        opened.as_ref().filter(|o| split.original.as_ref() == Some(*o))?;
         let out = self.call(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL, json!({"function": entry, "limit": 5000})).ok()?.to_json();
         let code = out["result"]["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?.to_string();
         let text = format!("/* {name} at {entry}: the decompiler's C, a starting point for its job (not the source). */\n{code}\n");
