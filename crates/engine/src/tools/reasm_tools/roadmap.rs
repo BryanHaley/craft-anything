@@ -25,9 +25,6 @@ pub const SCORES: &str = "scores.json";
 pub const ROADMAP: &str = "ROADMAP.md";
 /// Hybrid runs a function's score may stay where it is before it waits for the others.
 const TRIES: u32 = 5;
-/// Jobs on one function (the rebuild's small conversations, one function each) that may end
-/// without it matching before it waits for the others.
-pub const JOB_TRIES: u32 = 2;
 /// The most functions the roadmap lists one per line.
 const LISTED: usize = 2000;
 
@@ -35,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: NEXT_TOOL,
         title: "Next function to match",
-        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the biggest of the program's own not yet in C (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. ended counts a job that stopped on a function without a match (after 2, it waits). Reads the split's records only.",
+        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the biggest of the program's own not yet in C (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
         beginner: "Says which function to make match next, and lists them all with how far each has got.",
         toolset: Toolset::Native,
         effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -50,10 +47,6 @@ pub fn specs() -> Vec<ToolSpec> {
 pub struct NextParams {
     /// Absolute path of a split's folder (native_reasm_split's, with its hybrid build).
     pub folder: String,
-    /// The address of a function whose job just ended without it matching: counted, so one that
-    /// doesn't come right in a few jobs waits for the others.
-    #[serde(default)]
-    pub ended: Option<String>,
 }
 
 /// A function's latest score from the hybrid build, and how many builds it has gone without rising.
@@ -68,9 +61,6 @@ pub struct Score {
     pub flat: u32,
     #[serde(default)]
     pub best: u64,
-    /// Jobs that ended on it without a match.
-    #[serde(default)]
-    pub jobs: u32,
 }
 
 impl Score {
@@ -108,39 +98,18 @@ fn write_scores(folder: &Path, scores: &BTreeMap<String, Score>) {
     }
 }
 
-/// `0x10008200`, `10008200` or `0X10008200` as the key scores.json uses.
-fn key_of(address: &str) -> Option<String> {
-    let t = address.trim();
-    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
-    u64::from_str_radix(hex, 16).ok().map(|a| format!("{a:#x}"))
-}
-
-/// Count a job that ended on the function at `address` without it matching.
-fn count_job(folder: &Path, address: &str) {
-    let Some(key) = key_of(address) else { return };
-    let mut scores = read_scores(folder);
-    let s = scores.entry(key).or_default();
-    if !s.matches() {
-        s.jobs = s.jobs.saturating_add(1);
-    }
-    write_scores(folder, &scores);
-}
-
 /// Keep the hybrid build's `scored` functions (its `functions` result) in scores.json: each one's
-/// score, and how many builds its best hasn't risen in. A function no longer from C is dropped,
-/// unless jobs have ended on it (their count is kept).
+/// score, and how many builds its best hasn't risen in. A function no longer from C is dropped.
 pub(crate) fn record_scores(folder: &Path, scored: &[Value]) {
     let old = read_scores(folder);
-    let mut new: BTreeMap<String, Score> =
-        old.iter().filter(|(_, s)| s.jobs > 0).map(|(k, s)| (k.clone(), Score { jobs: s.jobs, ..Score::default() })).collect();
+    let mut new = BTreeMap::new();
     for s in scored {
         let (Some(entry), Some(matched), Some(out_of)) = (s["entry"].as_str(), s["matched"].as_u64(), s["out_of"].as_u64()) else { continue };
         let before = old.get(entry);
         let best = before.map_or(0, |b| b.best);
         let (best, flat) = if matched > best || before.is_none() { (matched, 0) } else { (best, before.map_or(0, |b| b.flat).saturating_add(1)) };
         let first_difference = s.get("first_difference").filter(|d| !d.is_null()).cloned();
-        let jobs = before.map_or(0, |b| b.jobs);
-        new.insert(entry.to_string(), Score { matched, out_of, first_difference, flat, best, jobs });
+        new.insert(entry.to_string(), Score { matched, out_of, first_difference, flat, best });
     }
     write_scores(folder, &new);
 }
@@ -216,7 +185,7 @@ fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
             let score = scores.get(&format!("{:#x}", f.entry)).cloned();
             let state = match (&score, from_c.contains(&f.entry)) {
                 (Some(s), true) if s.matches() => State::Matched,
-                (Some(s), _) if !s.matches() && (s.flat >= TRIES || s.jobs >= JOB_TRIES) => State::Waiting,
+                (Some(s), true) if s.flat >= TRIES => State::Waiting,
                 (_, true) => State::InProgress,
                 _ => State::NotStarted,
             };
@@ -232,7 +201,7 @@ fn state_words(r: &Row) -> String {
     match r.state {
         State::Matched => "matched".into(),
         State::InProgress => format!("in C{score}"),
-        State::Waiting => format!("waiting{score} (no better in {TRIES} builds, or {JOB_TRIES} jobs ended without a match)"),
+        State::Waiting => format!("waiting{score} (no better in {TRIES} builds)"),
         State::NotStarted => "not started".into(),
     }
 }
@@ -286,9 +255,6 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if !folder.is_absolute() {
         return Err(ToolError::invalid("folder must be an absolute path (a split's folder)"));
     }
-    if let Some(a) = &p.ended {
-        count_job(&folder, a);
-    }
     let rows = rows_written(&folder)?;
     let matched = rows.iter().filter(|r| r.state == State::Matched).count();
     let roadmap = folder.join(ROADMAP).display().to_string();
@@ -335,10 +301,6 @@ mod tests {
     fn a_function_whose_score_stays_put_waits_and_one_that_rises_doesnt() {
         let d = tempfile::tempdir().unwrap();
         let run = |matched: u64| record_scores(d.path(), &[json!({"entry": "0x10", "matched": matched, "out_of": 40})]);
-        // A job that ended on a function not in C is kept, and counts.
-        count_job(d.path(), "20");
-        count_job(d.path(), "0x20");
-        assert_eq!(read_scores(d.path())["0x20"].jobs, 2);
         run(10);
         for _ in 0..TRIES {
             run(10);
@@ -347,10 +309,9 @@ mod tests {
         run(12);
         let s = &read_scores(d.path())["0x10"];
         assert_eq!((s.flat, s.best), (0, 12));
-        // A function no longer from C leaves the record, unless jobs ended on it.
+        // A function no longer from C leaves the record.
         record_scores(d.path(), &[]);
-        let kept = read_scores(d.path());
-        assert!(!kept.contains_key("0x10") && kept["0x20"].jobs == 2);
+        assert!(read_scores(d.path()).is_empty());
     }
 
     /// The function in progress comes before any not started, and an unfinished one before

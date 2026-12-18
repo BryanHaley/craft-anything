@@ -636,13 +636,6 @@ impl AiHub {
         AiHub { engine, settings_path: None, keys: KeyStore::system(), backend_edits: Mutex::new(()) }
     }
 
-    /// Another hub on the same engine, settings and keys: for a run's worker, which starts
-    /// conversations of its own after the call that started it returned (instruction matching's
-    /// function jobs).
-    pub(crate) fn twin(&self) -> AiHub {
-        AiHub { engine: self.engine.clone(), settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
-    }
-
     /// A hub with explicit settings file and key store (tests, portable installs).
     pub fn with_stores(engine: Arc<Engine>, settings_path: PathBuf, keys: KeyStore) -> Self {
         AiHub { engine, settings_path: Some(settings_path), keys, backend_edits: Mutex::new(()) }
