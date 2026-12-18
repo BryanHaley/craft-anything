@@ -654,7 +654,10 @@ fn unbuilt_note(history: &[Msg]) -> Option<String> {
     let mut files = BTreeSet::new();
     for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
         if let Block::ToolUse { name, input, .. } = b {
-            if name == "native_reasm_hybrid" {
+            // A build reached through call_tool counts too: FDNY's builder built that way after
+            // every write and was still told 13 files were unbuilt.
+            let reached = (name == tool_selection::CALL_TOOL).then(|| input.get("tool").and_then(Value::as_str).map(str::trim)).flatten();
+            if name == "native_reasm_hybrid" || reached == Some("native_reasm_hybrid") {
                 break;
             }
             if name == "build_file_write" && split_c_file(input) {
@@ -6295,5 +6298,14 @@ mod reread_tests {
         h.push(call("native_reasm_hybrid", ""));
         h.push(call("build_file_write", "rebuild/match/M/src/d.c"));
         assert!(unbuilt_note(&h).is_none());
+        // A build through call_tool resets them too.
+        h.extend(["e", "f"].iter().map(|f| call("build_file_write", &format!("rebuild/match/M/src/{f}.c"))));
+        assert!(unbuilt_note(&h).is_some());
+        h.push(Msg {
+            role: Speaker::Assistant,
+            blocks: vec![Block::ToolUse { id: "y".into(), name: "call_tool".into(), input: json!({"tool": "native_reasm_hybrid"}) }],
+        });
+        h.push(call("build_file_write", "rebuild/match/M/src/g.c"));
+        assert!(unbuilt_note(&h).is_none(), "{:?}", unbuilt_note(&h));
     }
 }
