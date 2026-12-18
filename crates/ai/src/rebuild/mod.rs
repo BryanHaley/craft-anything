@@ -1233,6 +1233,9 @@ impl Worker {
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);
+        // The person's request as it reads now replaces the one the kept conversation began with,
+        // before the builder loads it, so compaction (which keeps the first message) keeps it too.
+        let request_changed = has_history && api_loop && !first && refresh_request(&ws.transcript_path(), &ws.manifest.request);
         let mut agent = self.builder_agent(ws, &entry, api, spec, remote, kind.builder_tools());
         // The builder's tool server is started in this run's mode (`--deep` or `--clean-room`).
         let s = self.engine.session();
@@ -1288,6 +1291,9 @@ impl Worker {
         // carries on (a build begun before this note was written gets it too).
         if let Some(note) = brief::given_rebuild_note(ws, matching) {
             prompt.push_str(&format!("\n\n{note}"));
+        }
+        if request_changed {
+            prompt.push_str(&format!("\n\n{REQUEST_CHANGED}"));
         }
         // Where each function's C starts from: the first brief has it; carrying on, it's said again.
         if matching && !first {
@@ -2300,6 +2306,35 @@ fn kept_session(ws: &Workspace) -> Option<String> {
 }
 
 /// What an API-backend builder is told first: its tools differ from an agent app's.
+/// Told to a builder carrying on after the person changed their request.
+const REQUEST_CHANGED: &str = "The person has changed their request since this conversation began: the first message now quotes it as it reads now. Where it differs from what you understood before, the request as it reads now stands; reread it there.";
+
+/// Replace the request quoted in a kept conversation's first message (`Their request: "…"` in
+/// the brief) with `request` as it reads now: FDNY's person moved the engine source and wrote the
+/// standing hints into the request, and the builder, carrying on, still had the old one, which
+/// compaction keeps word for word. Whether it changed anything.
+fn refresh_request(path: &Path, request: &str) -> bool {
+    const OPEN: &str = "Their request: \"";
+    const CLOSE: &str = "\"\nTarget: ";
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let Ok(mut t) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    let Some(text) = t
+        .pointer_mut("/history/0/blocks")
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.iter_mut().find_map(|b| b.get_mut("text").filter(|x| x.as_str().is_some_and(|x| x.contains(OPEN)))))
+    else {
+        return false;
+    };
+    let Some(old) = text.as_str() else { return false };
+    let Some(start) = old.find(OPEN).map(|i| i + OPEN.len()) else { return false };
+    let Some(len) = old[start..].find(CLOSE) else { return false };
+    if &old[start..start + len] == request {
+        return false;
+    }
+    *text = Value::String(format!("{}{request}{}", &old[..start], &old[start + len..]));
+    serde_json::to_vec(&t).is_ok_and(|b| craft_anything_engine::project::write_atomic(path, &b).is_ok())
+}
+
 const API_BUILDER: &str = "Your tools: build_files_list, build_files_search, build_file_read, build_file_write and build_file_edit for the project's files (paths relative to the project folder, e.g. app/src/main.rs), and build_command_run for commands, which run in app/ (never start dev servers or watchers). Where the steps below mention Read, Write, Edit or Bash, use these. For the checklist step use build_checklist (the same shape as TodoWrite: todos with content, activeForm and status) and call it again as you go. Ask the person with core_person_ask only when a choice really changes the result. Other Craft Anything tools are available too; enable a toolset with enable_toolset when you need it. rebuild_check isn't available in this loop: Craft Anything checks your build after each turn instead.";
 
 /// Added to the API loop's note for a builder whose model can see (`vision`).

@@ -6662,3 +6662,20 @@ fn source_given_in_rebuild_is_the_starting_point() {
     ws.manifest.start_files.retain(|f| f != "rebuild");
     assert!(super::brief::given_rebuild_note(&ws, true).is_none());
 }
+
+/// A kept conversation's first message is given the person's request as it reads now.
+#[test]
+fn a_changed_request_replaces_the_one_a_kept_conversation_began_with() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("transcript.json");
+    let first = "Rules.\n\nTheir request: \"Rebuild it from rebuild\\.\"\nTarget: the program\nMore.";
+    let t = serde_json::json!({"version": 1, "deep": true, "history": [{"role": "user", "blocks": [{"type": "text", "text": first}]}], "system": {"text": "s", "lean": false}});
+    std::fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+    assert!(!refresh_request(&path, "Rebuild it from rebuild\\."), "unchanged");
+    assert!(refresh_request(&path, "Rebuild it from supporting\\genesis3d."));
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let text = after["history"][0]["blocks"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("Their request: \"Rebuild it from supporting\\genesis3d.\"\nTarget: the program\nMore.") && text.starts_with("Rules."), "{text}");
+    assert_eq!(after["system"]["text"], "s", "the rest is kept");
+    assert!(!refresh_request(&d.path().join("none.json"), "x"));
+}
