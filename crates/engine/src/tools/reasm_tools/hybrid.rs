@@ -1490,7 +1490,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     } else {
         format!(". {} set aside and built from assembly this time, each with why (fix its C and build again)", set_aside.len())
     };
-    Ok(json!({
+    let mut v = json!({
         "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly (the match counts only those from C; one from assembly counts as none matched)", Layout::Hybrid.dir())
             + &aside
             + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}"))
@@ -1509,7 +1509,63 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         "names_without_a_place_count": unnamed_count,
         "compiler": compiler,
         "commands": compile_lines.len() + built.commands.len(),
-    }))
+    });
+    let placeholders = placeholder_calls(&from_c);
+    if !placeholders.is_empty() {
+        v["placeholder_names"] = json!(placeholders);
+        v["placeholder_fix"] = json!(PLACEHOLDER_FIX);
+    }
+    Ok(v)
+}
+
+/// Said when C calls a function by the split's placeholder name.
+const PLACEHOLDER_FIX: &str = "These C files call functions by the split's placeholder names (sub_ and the address), which say nothing of what they do. Name each for what it does (its decompiled C shows it), give that name its address in hybrid.json's `symbols` (\"D3DCache_TypeCreate\": \"0x10005bd0\"), and call it by that name.";
+
+/// The split's placeholder names (`sub_10005bd0`) each C file uses outside its comments, by file:
+/// FDNY's builder called `sub_10005bd0` and `sub_10002040` from its C rather than name them.
+fn placeholder_calls(from_c: &[&Function]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for f in from_c {
+        if !seen.insert(f.source.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f.source) else { continue };
+        let names = placeholders_in(&text);
+        if !names.is_empty() {
+            let file = Path::new(&f.source).file_name().map_or_else(|| f.source.clone(), |n| n.to_string_lossy().into_owned());
+            out.push(json!({"file": file, "names": names}));
+        }
+    }
+    out
+}
+
+/// `sub_` followed by hex digits, as a word of its own, in C with its comments left out.
+fn placeholders_in(text: &str) -> Vec<String> {
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |e| &after[e + 2..]);
+        } else if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |e| &after[e..]);
+        } else {
+            let c = rest.chars().next().unwrap_or(' ');
+            code.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let mut names = Vec::new();
+    for word in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if let Some(hex) = word.strip_prefix("sub_")
+            && !hex.is_empty()
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && !names.iter().any(|n| n == word)
+        {
+            names.push(word.to_string());
+        }
+    }
+    names
 }
 
 /// The names a link error says nothing defines.
@@ -1770,6 +1826,15 @@ mod tests {
             put(&mut d, e + 8, 4, 8);
         }
         d
+    }
+
+    /// Placeholder names called from C are found, once each; ones only in comments, and names
+    /// that only start like one, are not.
+    #[test]
+    fn placeholder_names_in_c_are_found_outside_comments() {
+        let c = "/* 0x10008540 = sub_10008540 */\nextern unsigned long sub_10005bd0(int);\n// sub_10002040 later\nint f(void) { return sub_10005bd0(1) + sub_10002040x(2) + my_sub_10(3) + sub_10002040(4); }\n";
+        assert_eq!(super::placeholders_in(c), ["sub_10005bd0", "sub_10002040"]);
+        assert!(super::placeholders_in("int f(void) { return D3DCache_TypeCreate(1); }").is_empty());
     }
 
     /// A 32-bit MIPS object with no ABI in its header is marked o32; one that names its ABI, and
