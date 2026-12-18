@@ -76,7 +76,9 @@ fn select<'a>(findings: &'a [lint::Finding], rule: Option<&str>, file: Option<&s
 
 /// How many findings each file has, most first. A builder wrote its own lint script for this,
 /// and with it the old rules, so its count went on including a rule the check no longer applies.
-fn by_file(findings: &[lint::Finding]) -> Vec<Value> {
+/// Only the findings asked for count: FDNY's builder linted match/Genesis.dll/src and was shown
+/// D3DDrv's files at the top.
+fn by_file<'a>(findings: impl IntoIterator<Item = &'a lint::Finding>) -> Vec<Value> {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for f in findings {
         *counts.entry(f.file.as_str()).or_default() += 1;
@@ -168,7 +170,7 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         "passed": report.passed(),
         "total": report.total,
         "by_rule": report.by_rule,
-        "by_file": by_file(&report.findings),
+        "by_file": by_file(chosen.iter().copied()),
         "findings": page,
         "ran": report.ran,
     });
@@ -234,6 +236,8 @@ mod tests {
         assert_eq!(super::select(&all, None, Some("./kernel/src/")).len(), 3);
         assert_eq!(files(super::select(&all, Some("clippy::a"), Some("kernel/src/bio.rs"))), ["kernel/src/bio.rs"]);
         assert_eq!(super::select(&all, None, None).len(), 4);
+        let in_kernel = super::by_file(super::select(&all, None, Some("kernel")));
+        assert!(in_kernel.iter().all(|r| r["file"].as_str().is_some_and(|f| f.starts_with("kernel/"))), "{in_kernel:?}");
         assert!(super::select(&all, None, Some("kernel/src/bio")).is_empty(), "a name that only starts the same isn't a folder");
     }
     use crate::workspace::{TargetRef, Workspace};
