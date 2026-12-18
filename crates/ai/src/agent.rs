@@ -780,7 +780,7 @@ fn rereading_in_a_row(history: &[Msg]) -> bool {
     let mut n = 0;
     for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
         if let Block::ToolResult { content, .. } = b {
-            if content != REREAD_NOTE && content != REREADS_STOP_NOTE {
+            if !is_reread(content) && content != REREADS_STOP_NOTE {
                 break;
             }
             n += 1;
@@ -820,7 +820,7 @@ fn same_call_again(history: &[Msg], name: &str, input: &Value) -> bool {
             Block::ToolResult { tool_use_id, content, .. } if ids.contains(&tool_use_id.as_str()) => Some(content.as_str()),
             _ => None,
         })
-        .filter(|c| *c != REREAD_NOTE && *c != SAME_CALLS_NOTE)
+        .filter(|c| !is_reread(c) && *c != SAME_CALLS_NOTE)
         .collect();
     answers.windows(2).all(|w| same_answer(w[0], w[1]))
 }
@@ -835,7 +835,27 @@ fn noted_last_time(history: &[Msg], name: &str, input: &Value) -> bool {
     }) else {
         return false;
     };
-    history.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id && content == REREAD_NOTE))
+    history.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id && is_reread(content)))
+}
+
+/// Whether a tool result is the reread note, with or without [`reread_note`]'s page line.
+fn is_reread(content: &str) -> bool {
+    content.starts_with(REREAD_NOTE)
+}
+
+/// The reread note for a read whose answer is `content`: when that answer is one page of a longer
+/// file, it also says where the next page starts. FDNY's builder read the first 470 of engine.c's
+/// 2,366 lines, then asked for the same first page again and again, looking for a function at
+/// line 1937, and was only told to use the copy above.
+fn reread_note(content: &str) -> String {
+    let v: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    let page = if v["result"].is_object() { &v["result"] } else { &v };
+    match page["next_offset"].as_u64().filter(|_| page["more"].as_bool() != Some(false)) {
+        Some(next) => format!(
+            "{REREAD_NOTE} That answer is one page and the file goes on: to read past it, ask with offset {next} (and a limit), or the offset of the line you want."
+        ),
+        None => REREAD_NOTE.to_string(),
+    }
 }
 
 /// Whether `history` still holds a call of `name` with `input` whose result is `content`.
@@ -2584,7 +2604,7 @@ impl AgentLoop {
                 && !noted_last_time(&self.history, name, input)
                 && read_still_above(&self.history, name, input, &content)
             {
-                REREAD_NOTE.to_string()
+                reread_note(&content)
             } else {
                 content
             };
@@ -6184,6 +6204,17 @@ mod reread_tests {
         let note = call_shape_note("native_match_next", Some(&schema));
         assert!(note.contains("\"arguments\"") && note.contains("native_match_next") && note.contains("\"folder\""), "{note}");
         assert!(call_shape_note("x", None).contains(tool_selection::SEARCH_TOOL));
+    }
+
+    /// A refused reread of one page of a longer file says where the next page starts, and still
+    /// counts as a reread; a whole file's doesn't add it.
+    #[test]
+    fn a_refused_reread_of_a_page_says_where_the_next_starts() {
+        let page = json!({"result": {"lines": 470, "more": true, "next_offset": 470, "total_lines": 2366}}).to_string();
+        let note = reread_note(&page);
+        assert!(note.contains("offset 470") && is_reread(&note), "{note}");
+        let whole = json!({"result": {"lines": 40, "more": false, "total_lines": 40}}).to_string();
+        assert_eq!(reread_note(&whole), REREAD_NOTE);
     }
 
     /// Refused rereads are counted in a row; anything else answered between starts again.
