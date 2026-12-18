@@ -96,6 +96,11 @@ pub struct OpenAi {
 /// The levels an OpenAI-style API takes as `reasoning_effort`.
 pub const REASONING_EFFORTS: [Effort; 5] = [Effort::None, Effort::Minimal, Effort::Low, Effort::Medium, Effort::High];
 
+/// The longest answer asked of a self-hosted server: with no cap Qwen4 thought for 61,723 tokens
+/// in one answer, an hour of its only slot, until it filled the whole window and wrote nothing. A
+/// reply cut off while thinking is asked again with less ([`crate::agent`]).
+pub const SELF_HOSTED_ANSWER_CAP: u64 = 32_768;
+
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
 const MIN_AFFORDABLE_ANSWER: u64 = 4096;
 

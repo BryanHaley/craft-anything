@@ -1413,6 +1413,7 @@ impl AiHub {
                 o.thinking_switch = true;
                 o.asks_window = true;
                 o.on_this_network = local;
+                o.answer_cap = Some(openai::SELF_HOSTED_ANSWER_CAP);
                 with_limit(o)
             }
             BackendKind::AgentCli => return Err(ToolError::invalid(format!("{} is an agent app, not an API backend.", c.name))),

@@ -638,6 +638,58 @@ fn unbuilt_note(history: &[Msg]) -> Option<String> {
     })
 }
 
+/// Beside the transcript: what the last request started with ([`Opening`]).
+const OPENING_FILE: &str = "request-opening.json";
+
+/// What a request starts with, as hashes: a server reads afresh everything from the first change.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Opening {
+    system: u64,
+    tools: u64,
+    reasoning: Option<String>,
+    messages: Vec<u64>,
+}
+
+fn hash_of(t: &impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(t)
+}
+
+impl Opening {
+    fn of(system: &str, tools: &[ToolDef], reasoning: Option<Effort>, history: &[Msg]) -> Self {
+        let tools: Vec<String> = tools.iter().map(|t| format!("{}\n{}\n{}", t.name, t.description, t.schema)).collect();
+        Opening {
+            system: hash_of(&system),
+            tools: hash_of(&tools),
+            reasoning: reasoning.map(|r| r.as_str().to_string()),
+            messages: history.iter().map(|m| hash_of(&serde_json::to_string(m).unwrap_or_default())).collect(),
+        }
+    }
+
+    /// Where `now` stops starting the way this one did, when that's before this one's end (a
+    /// request that only adds to the last one is read on from there), in words.
+    fn reread(&self, now: &Opening) -> Option<String> {
+        if self.system != now.system {
+            return Some("the start: the system prompt changed".into());
+        }
+        if self.tools != now.tools {
+            return Some("the start: the tools offered changed".into());
+        }
+        if self.reasoning != now.reasoning {
+            let level = |r: &Option<String>| r.clone().unwrap_or_else(|| "unset".into());
+            return Some(format!(
+                "the start: the thinking level changed ({} to {}), which some servers put in the prompt",
+                level(&self.reasoning),
+                level(&now.reasoning)
+            ));
+        }
+        let same = self.messages.iter().zip(&now.messages).take_while(|(a, b)| a == b).count();
+        // The last message is the one the reply was to: a tool's results or a note added to it can
+        // change it without changing what came before.
+        (same + 1 < self.messages.len()).then(|| format!("message {} of {}: an earlier message changed", same + 1, now.messages.len()))
+    }
+}
+
 /// Calls in a row, the same and answered the same, after which the next isn't run: FDNY's Qwen
 /// builder read one file over 90 times in a row with nothing said between.
 const SAME_CALLS: usize = 3;
@@ -1643,6 +1695,25 @@ impl AgentLoop {
     }
 
     /// Keep the conversation in its transcript file, when it has one.
+    /// Says where this request first differs from the last one sent (kept beside the transcript,
+    /// so a restart compares too), when that's before the last one's end: a server that keeps
+    /// what it read (llama.cpp's prompt cache) reads everything after it again. FDNY's Qwen4
+    /// builder waited 50 minutes at a time while 200,000 tokens were read afresh, and nothing said why.
+    fn note_opening(&mut self, system: &str, tools: &[ToolDef], reasoning: Option<Effort>) {
+        let Some(path) = self.cfg.transcript.as_ref().map(|p| p.with_file_name(OPENING_FILE)) else { return };
+        let now = Opening::of(system, tools, reasoning, &self.history);
+        let before: Option<Opening> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if let Some(why) = before.as_ref().and_then(|b| b.reread(&now)) {
+            self.emit(AgentEvent::Status { text: format!("The model reads this request afresh from {why}.") });
+            self.host.journal("prompt_reread", json!({"from": why}));
+        }
+        if let Ok(bytes) = serde_json::to_vec(&now)
+            && let Err(e) = craft_anything_engine::project::write_atomic(&path, &bytes)
+        {
+            log::warn!("couldn't keep the request's opening in {}: {}", path.display(), e.message);
+        }
+    }
+
     fn save_transcript(&self) {
         if let Some(p) = &self.cfg.transcript
             && let Err(e) =
@@ -2136,6 +2207,7 @@ impl AgentLoop {
             let mut produced = false;
             let mut markup = CallMarkupFilter::default();
             let stop = self.stop.clone();
+            self.note_opening(system, tools, reasoning);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, reasoning };
             let slot = self.chain.get_mut(self.current)?;
             let slot_name = slot.name.clone();
@@ -5902,6 +5974,25 @@ mod reread_tests {
         assert!(same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) {}")));
         assert!(!same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) { return 1; }")));
         assert!(!same_answer(r#"{"result":{"text":"a"}}"#, r#"{"result":{"text":"b"}}"#));
+    }
+
+    /// A request that only adds to the last one isn't read afresh; one whose system prompt, tools,
+    /// thinking level or an earlier message changed is, and says which.
+    #[test]
+    fn a_request_says_where_it_stops_starting_like_the_last() {
+        let tool = |d: &str| ToolDef { name: "t".into(), description: d.into(), schema: json!({}) };
+        let msgs = |n: usize| (0..n).map(|i| Msg::user_text(format!("m{i}"))).collect::<Vec<_>>();
+        let last = Opening::of("sys", &[tool("a")], None, &msgs(5));
+        assert_eq!(last.reread(&Opening::of("sys", &[tool("a")], None, &msgs(8))), None, "only added to");
+        assert!(last.reread(&Opening::of("sys2", &[tool("a")], None, &msgs(8))).is_some_and(|w| w.contains("system prompt")));
+        assert!(last.reread(&Opening::of("sys", &[tool("b")], None, &msgs(8))).is_some_and(|w| w.contains("tools")));
+        assert!(last.reread(&Opening::of("sys", &[tool("a")], Some(Effort::Low), &msgs(8))).is_some_and(|w| w.contains("thinking level")));
+        let mut changed = msgs(8);
+        changed[1] = Msg::user_text("other");
+        assert!(last.reread(&Opening::of("sys", &[tool("a")], None, &changed)).is_some_and(|w| w.starts_with("message 2 ")));
+        let mut last_changed = msgs(5);
+        last_changed[4] = Msg::user_text("results and a note");
+        assert_eq!(last.reread(&Opening::of("sys", &[tool("a")], None, &last_changed)), None, "the message replied to may grow");
     }
 
     /// The same call answered the same three times in a row isn't run a fourth; a call whose
