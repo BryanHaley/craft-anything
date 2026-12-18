@@ -1466,6 +1466,19 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             provide.push((f.library_name, v));
         }
     }
+    // A function the split knows by a real name (an export, or a name the binary carries) is there
+    // under that name for the C too, without a symbol for it: FDNY's Genesis C calling
+    // geErrorLog_AddExplicit, one of the DLL's exports, failed to link (`_geErrorLog_AddExplicit`,
+    // "did you mean: geErrorLog_AddExplicit"). PROVIDE only defines what the C leaves undefined.
+    for f in m.functions.iter().filter(|f| has_own_name(&f.name)) {
+        let name = if msvc_x86 { format!("_{}", f.name) } else { f.name.clone() };
+        if provide.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        if let Ok(v) = symbol_value(m, f.entry) {
+            provide.push((name, v));
+        }
+    }
     let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
     let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
@@ -1723,6 +1736,13 @@ fn missing_header_note(folder: &Path, output: &str) -> Option<String> {
     Some(format!("{list}: put the folder on the include path (flags /I). The person's project file names every include folder it builds with"))
 }
 
+/// Whether a split's function name is the program's own (an export's, or one it carries), not one
+/// the split made up from its address.
+fn has_own_name(name: &str) -> bool {
+    !(name.is_empty() || name.starts_with("sub_") || name.starts_with("L_") || name.starts_with("FUN_") || name.starts_with("thunk_"))
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// How many of a function's first instructions are its prologue: a first difference there gets
 /// the original's calling convention beside it.
 const PROLOGUE: u64 = 8;
@@ -1876,6 +1896,14 @@ mod tests {
         let note = missing_header_note(&split, out).unwrap_or_default();
         assert!(note.starts_with("basetype.h is in ") && note.contains("Support"), "{note}");
         assert_eq!(missing_header_note(&split, "error C2059: syntax error"), None);
+    }
+
+    /// An export's name is the program's own; the split's address names aren't.
+    #[test]
+    fn a_functions_own_name_is_told_from_a_made_up_one() {
+        assert!(has_own_name("geErrorLog_AddExplicit"));
+        assert!(!has_own_name("sub_10028240") && !has_own_name("L_1002c240") && !has_own_name(""));
+        assert!(!has_own_name("geTClip_Triangle@8"), "not a plain C name");
     }
 
     /// hybrid.json read back takes addresses as numbers or hex strings alike.
