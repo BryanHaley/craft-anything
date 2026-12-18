@@ -1330,6 +1330,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // from its assembly this time and listed with why, so the others still link and are scored
     // (FDNY's builder went an hour without a score while one function at a time stopped the build).
     let mut compiled: Vec<&Function> = Vec::new();
+    let mut aside: Vec<&Function> = Vec::new();
     let mut set_aside: Vec<Value> = Vec::new();
     for f in &from_c {
         ctx.cancel.check()?;
@@ -1342,12 +1343,15 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 symbols.push(c.symbol.clone());
                 compiled.push(f);
             }
-            (_, why) => set_aside.push(json!({
-                "entry": format!("{:#x}", f.entry),
-                "symbol": f.symbol,
-                "source": f.source,
-                "why": why.unwrap_or_default(),
-            })),
+            (_, why) => {
+                aside.push(f);
+                set_aside.push(json!({
+                    "entry": format!("{:#x}", f.entry),
+                    "symbol": f.symbol,
+                    "source": f.source,
+                    "why": why.unwrap_or_default(),
+                }));
+            }
         }
     }
     if compiled.is_empty() {
@@ -1417,6 +1421,17 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             }
         }
     }
+    // A function set aside is its assembly again, under its label: the C that calls it by the
+    // name its own C gave it (FDNY's sub_10008740 calling _sub_100086c0) is given that label.
+    for f in &aside {
+        let name = symbol_of(f);
+        if provide.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        if let Ok(v) = symbol_value(m, f.entry) {
+            provide.push((name, v));
+        }
+    }
     let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
     let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
@@ -1432,6 +1447,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             "failed": line,
             "why": why,
             "undefined": undefined_names(why),
+            "set_aside": set_aside,
             "names_without_a_place": unnamed,
             "names_without_a_place_count": unnamed_count,
             "compiler": compiler,
