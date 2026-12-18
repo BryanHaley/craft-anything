@@ -792,6 +792,50 @@ fn rereading_in_a_row(history: &[Msg]) -> bool {
     false
 }
 
+/// How many of the latest calls [`same_call_lately`] looks back over.
+const LATELY: usize = 12;
+
+/// Said instead of running a call made [`SAME_CALLS`] times among the last [`LATELY`] with the
+/// same answer, other calls between.
+const CIRCLE_NOTE: &str = "Not run: you've made this exact call several times in your last few steps, with other calls between, and it answered the same each time; its answers are all still above. You're going round in a circle. Use what those answers said: write or change the code or the file you were getting it for, build, or move on.";
+
+/// Whether `name` with `input` was made [`SAME_CALLS`] or more times among the last [`LATELY`]
+/// calls, each answered the same: a circle of a few calls, which [`same_call_again`] (the same
+/// call in a row) doesn't see. FDNY's Qwen builder went round `findstr` over context.json, a read
+/// of it and an edit of hybrid.json for ten minutes, each the same as before. A command counts
+/// too, since the same answer means nothing it looks at changed.
+fn same_call_lately(history: &[Msg], name: &str, input: &Value) -> bool {
+    if !SAME_CALLS_READS.contains(&name) && name != "build_command_run" {
+        return false;
+    }
+    let mut ids = Vec::new();
+    let mut seen = 0;
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        if let Block::ToolUse { id, name: n, input: i } = b {
+            seen += 1;
+            if seen > LATELY {
+                break;
+            }
+            if n == name && i == input {
+                ids.push(id.as_str());
+            }
+        }
+    }
+    if ids.len() < SAME_CALLS {
+        return false;
+    }
+    let answers: Vec<&str> = history
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, content, .. } if ids.contains(&tool_use_id.as_str()) => Some(content.as_str()),
+            _ => None,
+        })
+        .filter(|c| !is_reread(c) && *c != SAME_CALLS_NOTE && *c != CIRCLE_NOTE)
+        .collect();
+    answers.len() >= 2 && answers.windows(2).all(|w| same_answer(w[0], w[1]))
+}
+
 /// Whether the last [`SAME_CALLS`] calls in `history` were all `name` with `input`, nothing else
 /// between, each answered the same (a reread note or a refusal counts as the same answer).
 fn same_call_again(history: &[Msg], name: &str, input: &Value) -> bool {
@@ -2547,6 +2591,17 @@ impl AgentLoop {
                     evidence_id: None,
                 });
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: SAME_CALLS_NOTE.into(), is_error: true });
+                continue;
+            }
+            if same_call_lately(&self.history, name, input) {
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: id.clone(),
+                    tool: name.clone(),
+                    ok: false,
+                    summary: "Not run: the same call again, going round in a circle".into(),
+                    evidence_id: None,
+                });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: CIRCLE_NOTE.into(), is_error: true });
                 continue;
             }
             let through_call = name == tool_selection::CALL_TOOL;
@@ -6204,6 +6259,32 @@ mod reread_tests {
         let note = call_shape_note("native_match_next", Some(&schema));
         assert!(note.contains("\"arguments\"") && note.contains("native_match_next") && note.contains("\"folder\""), "{note}");
         assert!(call_shape_note("x", None).contains(tool_selection::SEARCH_TOOL));
+    }
+
+    /// A call made three times among the last few, answered the same, with others between, is
+    /// a circle; one whose answer changed isn't, and neither is one made only twice.
+    #[test]
+    fn the_same_call_round_a_circle_is_seen() {
+        let mut h: Vec<Msg> = Vec::new();
+        let mut n = 0;
+        let mut add = |h: &mut Vec<Msg>, name: &str, input: Value, answer: &str| {
+            n += 1;
+            let id = format!("c{n}");
+            h.push(Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.clone(), name: name.into(), input }] });
+            h.push(Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id, content: answer.into(), is_error: false }] });
+        };
+        let find = json!({"command": "findstr /n 0x100234f0 context.json"});
+        let read = json!({"path": "context.json", "offset": 5380});
+        for _ in 0..2 {
+            add(&mut h, "build_command_run", find.clone(), r#"{"stdout":"5384: x"}"#);
+            add(&mut h, "build_file_read", read.clone(), r#"{"text":"y"}"#);
+        }
+        assert!(!same_call_lately(&h, "build_command_run", &find), "twice");
+        add(&mut h, "build_command_run", find.clone(), r#"{"stdout":"5384: x"}"#);
+        assert!(same_call_lately(&h, "build_command_run", &find), "three times, the same");
+        add(&mut h, "build_command_run", find.clone(), r#"{"stdout":"5384: changed"}"#);
+        assert!(!same_call_lately(&h, "build_command_run", &find), "its answer changed");
+        assert!(!same_call_lately(&h, "native_reasm_hybrid", &json!({})), "a build isn't held to it");
     }
 
     /// A refused reread of one page of a longer file says where the next page starts, and still
