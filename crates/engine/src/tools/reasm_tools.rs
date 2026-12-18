@@ -813,7 +813,9 @@ fn clear_own_sources(folder: &Path) -> Result<Vec<String>, ToolError> {
                 continue;
             }
             let rel = path.strip_prefix(folder).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-            if split_source(&rel) || old_sources.contains(&rel) {
+            let skeleton_only = std::fs::read_to_string(&path).is_ok_and(|t| reasm_context::is_skeleton_text(&t));
+            // Only what is still the split's own goes: a file the person has written in stays.
+            if rel == "include/context.h" || skeleton_only && (split_source(&rel) || old_sources.contains(&rel) || rel.starts_with("src/")) {
                 std::fs::remove_file(&path).map_err(|err| ToolError::io(path.display(), err))?;
             } else {
                 kept.push(rel);
@@ -1102,14 +1104,21 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         write(&folder.join("context/context.json"), &serde_json::to_vec_pretty(&cx).map_err(|e| ToolError::invalid(e.to_string()))?)?;
         let files = reasm_context::skeleton(&cx, &split, mode, &[reasm::MOVED_FILE]);
         let mut sources = Vec::new();
+        let skeleton_dir = format!("{}/", reasm_context::SKELETON_DIR);
         for (name, text) in &files {
-            write(&folder.join(name), text.as_bytes())?;
-            if name.ends_with(".c") {
-                sources.push(name.clone());
+            // A file in src/ the person has written in is theirs: a split again doesn't
+            // overwrite it.
+            let at = folder.join(name);
+            if name.starts_with("src/") && std::fs::read_to_string(&at).is_ok_and(|t| !reasm_context::is_skeleton_text(&t)) {
+                continue;
+            }
+            write(&at, text.as_bytes())?;
+            if let Some(stem) = name.strip_prefix(&skeleton_dir).and_then(|n| n.strip_suffix(".c")) {
+                sources.push((name.clone(), stem.to_string()));
             }
         }
-        let units: Vec<String> =
-            sources.iter().map(|s| format!("{}/{}", Layout::Skeleton.dir(), s.trim_start_matches("src/").trim_end_matches(".c"))).collect();
+        let units: Vec<String> = sources.iter().map(|(_, stem)| format!("{}/{stem}", Layout::Skeleton.dir())).collect();
+        let sources: Vec<String> = sources.into_iter().map(|(s, _)| s).collect();
         let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
         for n in &cx.functions {
             *by_source.entry(n.source.split(" at 0x").next().unwrap_or(&n.source).split(" (").next().unwrap_or("").to_string()).or_default() += 1;
@@ -1320,10 +1329,13 @@ mod tests {
     fn a_split_made_again_keeps_c_that_isnt_its_own() {
         let Ok(dir) = tempfile::tempdir() else { panic!("no temporary folder") };
         let f = dir.path();
+        let skeleton = "/* Camera.c: x */\n#include \"../include/context.h\"\n\n/* f */\nINCLUDE_ASM(\"asm/f.s\");\n";
         for (name, text) in [
-            ("src/unit_1000.c", "x"),
-            ("src/data.c", "x"),
-            ("src/Camera.c", "x"),
+            ("src/unit_1000.c", skeleton),
+            ("src/data.c", skeleton),
+            ("src/Camera.c", skeleton),
+            ("src/evergame.cpp", skeleton),
+            ("src/Reader.cpp", "/* Reader.cpp */\nint Reader::Read() { return 0; }\n"),
             ("src/mine.c", "int f;"),
             ("include/context.h", "x"),
             ("include/mine.h", "x"),
@@ -1341,8 +1353,9 @@ mod tests {
             Ok(k) => k,
             Err(e) => panic!("{e}"),
         };
-        assert_eq!(kept, ["include/mine.h", "src/mine.c"]);
+        assert_eq!(kept, ["include/mine.h", "src/Reader.cpp", "src/mine.c"], "a skeleton file written in is the person's");
         assert!(f.join("src/mine.c").is_file() && !f.join("src/Camera.c").exists() && !f.join("src/unit_1000.c").exists());
+        assert!(!f.join("src/evergame.cpp").exists(), "a skeleton still only the split's goes");
     }
 
     /// A module's folder that holds only the records a matching build of many modules writes

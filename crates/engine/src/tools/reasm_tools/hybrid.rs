@@ -910,7 +910,80 @@ fn decorated_name(want: &str, defined: &[String]) -> Option<String> {
 /// decoration, else the name as given (which may already be `_f` or `_f@12`) or its decoration;
 /// the expected one when the object defines neither.
 fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
-    decorated_name(expected, defined).or_else(|| decorated_name(given, defined)).unwrap_or_else(|| expected.to_string())
+    decorated_name(expected, defined)
+        .or_else(|| decorated_name(given, defined))
+        .or_else(|| mangled_name(given, defined))
+        .unwrap_or_else(|| expected.to_string())
+}
+
+/// The name Microsoft's C++ compiler gave a function the C++ names `given` (`ByteStream::Read`,
+/// or `Read` when only one function is called that): a C++ function's name in the object carries
+/// its class and its types (`?Read@ByteStream@@QAEHXZ`), which nobody writes by hand.
+fn mangled_name(given: &str, defined: &[String]) -> Option<String> {
+    let given = given.trim();
+    let tail = format!("::{given}");
+    let found: Vec<&String> = defined.iter().filter(|d| msvc_qualified(d).is_some_and(|q| q == given || q.ends_with(&tail))).collect();
+    match found.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    }
+}
+
+/// A Microsoft C++ name's function with its classes and namespaces (`?Read@ByteStream@@QAEHXZ`
+/// is `ByteStream::Read`; `??0X@@…` and `??1X@@…` are `X::X` and `X::~X`); `None` for other names,
+/// and for templates and operators.
+fn msvc_qualified(decorated: &str) -> Option<String> {
+    let rest = decorated.strip_prefix('?')?;
+    let (special, rest) = match rest.get(..2) {
+        Some("?0") => (Some(false), &rest[2..]),
+        Some("?1") => (Some(true), &rest[2..]),
+        _ => (None, rest),
+    };
+    let names = rest.split("@@").next()?;
+    let parts: Vec<&str> = names.split('@').collect();
+    if parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+        return None;
+    }
+    let mut q: Vec<String> = parts.iter().rev().map(|p| p.to_string()).collect();
+    match special {
+        Some(false) => q.push(parts[0].to_string()),
+        Some(true) => q.push(format!("~{}", parts[0])),
+        None => {}
+    }
+    Some(q.join("::"))
+}
+
+/// Whether a split's own source is C++: its files in `src/` are named for the program's source
+/// files, so one of them `.cpp` (or `.cc`, `.cxx`) says the program was written in C++.
+fn split_is_cpp(folder: &Path) -> bool {
+    std::fs::read_dir(folder.join("src"))
+        .map(|d| d.flatten().any(|e| craft_anything_analysis::reasm_context::is_cpp_file(&e.file_name().to_string_lossy())))
+        .unwrap_or(false)
+}
+
+/// Whether a source file is compiled as C++: a C++ file's, and a header's in a C++ program.
+fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
+    let ext = Path::new(source).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => true,
+        "h" => program_cpp,
+        _ => false,
+    }
+}
+
+/// The flags that say a source file's language where its name doesn't (a header, or C++ in a
+/// `.h`): Microsoft's compiler takes anything but `.c` and `.cpp` as a file to link.
+fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> {
+    let cpp = compiled_as_cpp(source, program_cpp);
+    let ext = Path::new(source).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if family == "msvc" {
+        return vec![if cpp { "/TP" } else { "/TC" }.to_string()];
+    }
+    let gnu = family.starts_with("gcc") || family.starts_with("clang") || family.starts_with("mingw");
+    if gnu && !matches!(ext.as_str(), "c" | "cpp" | "cc" | "cxx") {
+        return vec!["-x".to_string(), if cpp { "c++" } else { "c" }.to_string()];
+    }
+    Vec::new()
 }
 
 /// `symbol`: the function's name in the object, the one name it keeps global: the object's other
@@ -949,7 +1022,10 @@ fn compile(
         ));
         return Ok(out);
     }
-    let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
+    let mut flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
+    // Its language, from its name: FDNY's game is C++, and its files are named as its authors
+    // named them (`evergame.cpp`, `SArray.h`).
+    flags.extend(language_flags(&rec.compiler.family, &f.source, split_is_cpp(folder)));
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
     let mut steps: Vec<(Vec<String>, Runs, String)> = vec![(command_for(&template, &flags, &source, &compiled), runs.clone(), compiled.clone())];
@@ -1943,6 +2019,26 @@ mod tests {
         assert!(has_own_name("geErrorLog_AddExplicit"));
         assert!(!has_own_name("sub_10028240") && !has_own_name("L_1002c240") && !has_own_name(""));
         assert!(!has_own_name("geTClip_Triangle@8"), "not a plain C name");
+    }
+
+    /// A C++ function is found in its object by the name its C++ gives it, and each file is
+    /// compiled in its own language.
+    #[test]
+    fn a_cpp_function_is_found_by_its_cpp_name_and_compiled_as_cpp() {
+        let defined: Vec<String> = ["?Read@ByteStream@@QAEHXZ", "??0ByteStream@@QAE@XZ", "??1ByteStream@@QAE@XZ", "?Read@Reader@@QAEHXZ", "_helper"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(object_name("_ByteStream::Read", "ByteStream::Read", &defined), "?Read@ByteStream@@QAEHXZ");
+        assert_eq!(object_name("_ByteStream::ByteStream", "ByteStream::ByteStream", &defined), "??0ByteStream@@QAE@XZ");
+        assert_eq!(object_name("_ByteStream::~ByteStream", "ByteStream::~ByteStream", &defined), "??1ByteStream@@QAE@XZ");
+        assert_eq!(object_name("_Read", "Read", &defined), "_Read", "two functions called Read: neither is guessed");
+        assert_eq!(object_name("_helper", "helper", &defined), "_helper");
+        assert_eq!(language_flags("msvc", "src/evergame.cpp", true), ["/TP"]);
+        assert_eq!(language_flags("msvc", "src/SArray.h", true), ["/TP"]);
+        assert_eq!(language_flags("msvc", "src/drv.c", false), ["/TC"]);
+        assert_eq!(language_flags("gcc", "src/a.h", true), ["-x", "c++"]);
+        assert!(language_flags("gcc", "src/a.c", false).is_empty());
     }
 
     /// hybrid.json read back takes addresses as numbers or hex strings alike.

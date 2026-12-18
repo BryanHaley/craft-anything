@@ -503,9 +503,12 @@ fn source_file(text: &str) -> Option<String> {
     (ok_ext && ok_stem && !t.contains(' ')).then(|| last.to_string())
 }
 
-/// The skeleton: `include/context.h` and one C file per unit, each function its assembly
-/// included by a macro (in address order), and `src/data.c` for the rest of the files. The paths
-/// are relative to the split's folder, where the compiler runs.
+/// The skeleton: `include/context.h`; the skeleton build's own files in [`SKELETON_DIR`], one C
+/// file per unit in link order, each function its assembly included by a macro (in address
+/// order), and `data.c` for the rest of the files; and, for the person, one file in `src/` per
+/// source file of the program's own, named as its author named it (`evergame.cpp`, `SArray.h`)
+/// with every piece of it the split found, and `src/data.c`. The paths are relative to the
+/// split's folder, where the compiler runs.
 pub fn skeleton(cx: &Context, split: &Split, mode: Mode, extra: &[&str]) -> Vec<(String, String)> {
     let names: BTreeMap<u64, &Named> = cx.functions.iter().map(|n| (n.addr, n)).collect();
     let protos: BTreeMap<u64, &Prototype> = cx.prototypes.iter().map(|p| (p.entry, p)).collect();
@@ -560,26 +563,96 @@ pub fn skeleton(cx: &Context, split: &Split, mode: Mode, extra: &[&str]) -> Vec<
     }
     h.push_str("#endif\n");
     let mut files = vec![("include/context.h".to_string(), h)];
+    // A program with C++ source files of its own: its files without a name are C++ too.
+    let cpp = cx.units.iter().any(|u| is_cpp_file(&u.name));
     let mut placed: BTreeSet<u64> = BTreeSet::new();
+    let mut stems: BTreeSet<String> = BTreeSet::new();
+    let mut persons: Vec<(String, String)> = Vec::new();
+    let mut person_at: BTreeMap<String, usize> = BTreeMap::new();
     for u in &cx.units {
-        let file = format!("src/{}.c", safe_file(&u.name));
-        let mut c = format!("/* {}: {} */\n#include \"../include/context.h\"\n\n", u.name, u.source);
+        let mut body = String::new();
         for e in &u.functions {
             let Some(f) = by_entry.get(e) else { continue };
             if !placed.insert(*e) {
                 continue;
             }
-            let _ = writeln!(c, "/* {} */\nINCLUDE_ASM(\"{}\");\n", c_of.get(e).map_or("", String::as_str), f.file);
+            let _ = writeln!(body, "/* {} */\nINCLUDE_ASM(\"{}\");\n", c_of.get(e).map_or("", String::as_str), f.file);
         }
-        files.push((file, c));
+        // The skeleton build compiles each unit on its own, in link order: a file the program
+        // has in several places (a header's inline code) is a unit for each, under names of
+        // their own, as one name written twice kept only the last.
+        let base = safe_file(&u.name);
+        let mut stem = base.clone();
+        let mut n = 1;
+        while !stems.insert(stem.to_ascii_lowercase()) {
+            n += 1;
+            stem = format!("{base}_{n}");
+        }
+        files.push((format!("{SKELETON_DIR}/{stem}.c"), format!("/* {}: {} */\n#include \"../../include/context.h\"\n\n{body}", u.name, u.source)));
+        // The person's: one file per source file, every piece of it in one place.
+        let file = format!("src/{}", unit_file(&u.name, cpp));
+        match person_at.get(&file.to_ascii_lowercase()) {
+            Some(&i) => {
+                if !body.is_empty() {
+                    let _ = write!(persons[i].1, "/* More of {}, further on in the program */\n{body}", u.name);
+                }
+            }
+            None => {
+                person_at.insert(file.to_ascii_lowercase(), persons.len());
+                persons.push((file, format!("/* {}: {} */\n#include \"../include/context.h\"\n\n{body}", u.name, u.source)));
+            }
+        }
     }
     let fn_files: BTreeSet<&str> = split.functions.iter().map(|f| f.file.as_str()).collect();
-    let mut d = String::from("/* Everything that isn't a function: data, headers, absolute symbols */\n#include \"../include/context.h\"\n\n");
+    let mut d = String::from("/* Everything that isn't a function: data, headers, absolute symbols */\n");
     for (name, _) in split.files.iter().filter(|(n, _)| !fn_files.contains(n.as_str()) && !extra.contains(&n.as_str())) {
         let _ = writeln!(d, "INCLUDE_ASM(\"{name}\");");
     }
-    files.push(("src/data.c".into(), d));
+    files.push((format!("{SKELETON_DIR}/data.c"), d.replacen("*/\n", "*/\n#include \"../../include/context.h\"\n\n", 1)));
+    files.extend(persons);
+    files.push(("src/data.c".into(), d.replacen("*/\n", "*/\n#include \"../include/context.h\"\n\n", 1)));
     files
+}
+
+/// Where the skeleton build's own C files are, apart from the person's in `src/`.
+pub const SKELETON_DIR: &str = "context/skeleton";
+
+/// The extensions of source and header files a unit's name may carry.
+const SOURCE_EXTENSIONS: &[&str] = &["c", "cpp", "cc", "cxx", "c++", "h", "hpp", "hh", "hxx", "inl"];
+
+/// Whether a file name is a C++ source file's (not a header's, which C uses too).
+pub fn is_cpp_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| matches!(e.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx" | "c++"))
+}
+
+/// The file in `src/` for a unit: the name its author gave it (`evergame.cpp`, `SArray.h`), else
+/// the unit's name as a C++ file in a C++ program and a C file in a C one.
+fn unit_file(unit: &str, cpp: bool) -> String {
+    let last = unit.rsplit(['/', '\\']).next().unwrap_or(unit);
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && SOURCE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) => {
+            format!("{}.{}", safe_file(stem), ext.to_ascii_lowercase().replace('+', "p"))
+        }
+        _ => format!("{}.{}", safe_file(unit), if cpp { "cpp" } else { "c" }),
+    }
+}
+
+/// Whether a file's text is only a skeleton's: comments, includes and functions still in
+/// assembly, with nothing a person wrote.
+pub fn is_skeleton_text(text: &str) -> bool {
+    let mut in_comment = false;
+    text.lines().all(|l| {
+        let t = l.trim();
+        if in_comment {
+            in_comment = !t.contains("*/");
+            return true;
+        }
+        if t.starts_with("/*") {
+            in_comment = !t.contains("*/");
+            return true;
+        }
+        t.is_empty() || t.starts_with("#include \"../include/context.h\"") || (t.starts_with("INCLUDE_ASM(\"") && t.ends_with("\");"))
+    })
 }
 
 /// A unit's name as a file name.
@@ -592,6 +665,20 @@ fn safe_file(n: &str) -> String {
 mod tests {
     use super::*;
     use crate::reasm::{Options, split};
+
+    /// A unit's file in src/ keeps its author's name and language; one without a name takes the
+    /// program's language.
+    #[test]
+    fn a_units_file_is_named_as_its_author_named_it() {
+        assert_eq!(unit_file("evergame.cpp", true), "evergame.cpp");
+        assert_eq!(unit_file("SArray.h", true), "SArray.h");
+        assert_eq!(unit_file("..\\Source\\Engine.C", false), "Engine.c");
+        assert_eq!(unit_file("unit_401000", true), "unit_401000.cpp");
+        assert_eq!(unit_file("unit_401000", false), "unit_401000.c");
+        assert!(is_cpp_file("evergame.cpp") && !is_cpp_file("SArray.h") && !is_cpp_file("drv.c"));
+        assert!(is_skeleton_text("/* a.cpp: x */\n#include \"../include/context.h\"\n\n/* f */\nINCLUDE_ASM(\"asm/f.s\");\n"));
+        assert!(!is_skeleton_text("/* a */\nint f(void) { return 1; }\n"));
+    }
     use craft_anything_disasm::{Limits, NoControl};
     use std::sync::Arc;
 
