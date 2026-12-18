@@ -98,14 +98,33 @@ fn lint_scope(app: &std::path::Path, file: Option<&str>) -> (std::path::PathBuf,
     if inside && app.join(SPLIT).is_dir() { (app.join(SPLIT), Some(SPLIT)) } else { (app.to_path_buf(), None) }
 }
 
+/// A file or folder as the findings name it, relative to the app: one given from the project
+/// (`rebuild/match/M/src`, with the app folder's own name first) or as a whole path is made
+/// relative to the app. FDNY's builder asked for `rebuild/match/D3DDrv.dll/src`, which matched no
+/// finding and lint_scope didn't read as under `match/`, so the whole app was linted again.
+fn in_app(app: &std::path::Path, file: &str) -> String {
+    let f = file.trim().replace('\\', "/");
+    let app_path = app.to_string_lossy().replace('\\', "/");
+    let app_path = app_path.trim_end_matches('/');
+    if let Some(rest) = f.strip_prefix(app_path).filter(|r| r.is_empty() || r.starts_with('/')) {
+        return rest.trim_start_matches('/').to_string();
+    }
+    let f = f.trim_start_matches("./");
+    match app.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        Some(name) => f.strip_prefix(&format!("{name}/")).unwrap_or(f).to_string(),
+        None => f.to_string(),
+    }
+}
+
 fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: LintParams = parse_params(params)?;
     let ws = workspace(ctx)?;
+    let file = p.file.as_deref().map(|f| in_app(&ws.app_dir(), f));
     approve(ctx, "Bash", &json!({"command": "cargo clippy"}))?.map_err(|why| ToolError::new(ErrorCode::ConsentRequired, why))?;
     let cancel = ctx.cancel.clone();
     ctx.report(None, "Linting the app's code…");
     let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws), clang_tidy: true, compiler: None };
-    let (root, prefix) = lint_scope(&ws.app_dir(), p.file.as_deref());
+    let (root, prefix) = lint_scope(&ws.app_dir(), file.as_deref());
     let mut report = lint::lint(&root, &run);
     crate::cited::add_to(&mut report, &root, &crate::cited::originals(ctx.session));
     if let Some(prefix) = prefix {
@@ -113,7 +132,7 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
             f.file = format!("{prefix}/{}", f.file);
         }
     }
-    let chosen = select(&report.findings, p.rule.as_deref(), p.file.as_deref());
+    let chosen = select(&report.findings, p.rule.as_deref(), file.as_deref());
     let offset = p.offset.unwrap_or(0);
     let page: Vec<&&lint::Finding> = chosen.iter().skip(offset).take(PAGE).collect();
     let mut v = json!({
@@ -189,6 +208,12 @@ mod tests {
         assert_eq!(super::lint_scope(app, None), (app.join("match"), Some("match")));
         assert_eq!(super::lint_scope(app, Some("match\\M.dll\\src")).0, app.join("match"));
         assert_eq!(super::lint_scope(app, Some("Engine/")), (app.to_path_buf(), None), "asked for the person's source");
+        // A path given from the project, or whole, is read inside the app.
+        let rebuild = dir.path().join("rebuild");
+        assert_eq!(super::in_app(&rebuild, "rebuild/match/M.dll/src"), "match/M.dll/src");
+        assert_eq!(super::in_app(&rebuild, &format!("{}\\match", rebuild.display())), "match");
+        assert_eq!(super::in_app(&rebuild, "match/M.dll"), "match/M.dll", "already inside the app");
+        assert_eq!(super::in_app(&rebuild, "rebuilder/x.c"), "rebuilder/x.c", "a name that only starts the same");
     }
 
     /// A project with only a web page: nothing to lint, so it passes with nothing run.
