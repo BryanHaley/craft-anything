@@ -710,6 +710,32 @@ const SAME_CALLS_READS: &[&str] = &[
 /// Said instead of running a call made [`SAME_CALLS`] times in a row with the same answer.
 const SAME_CALLS_NOTE: &str = "Not run: you've made this exact call several times in a row and got the same answer each time, and it's all still above. Repeating it won't change it. Take the next step instead: write or change code, build, or move on to the next part of the work.";
 
+/// Reads in a row, each answered with the reread note (or this stop), after which no more reads
+/// are run until something else is done: FDNY's Qwen builder, told each file was still above, read
+/// nine of its files one after another again with nothing said between.
+const REREADS_IN_A_ROW: usize = 4;
+
+/// Said instead of running a read after [`REREADS_IN_A_ROW`] reads answered "still above".
+const REREADS_STOP_NOTE: &str = "Not run: your last several reads were all of files whose contents are still above, unchanged, so reading more won't add anything. Stop reading now. Pick one function, write its change (build_file_write or build_file_edit), and build it; read again only after something has changed.";
+
+/// Whether the latest tool results in `history` are [`REREADS_IN_A_ROW`] or more reread notes (or
+/// stops) in a row, nothing else answered between.
+fn rereading_in_a_row(history: &[Msg]) -> bool {
+    let mut n = 0;
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        if let Block::ToolResult { content, .. } = b {
+            if content != REREAD_NOTE && content != REREADS_STOP_NOTE {
+                break;
+            }
+            n += 1;
+            if n >= REREADS_IN_A_ROW {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the last [`SAME_CALLS`] calls in `history` were all `name` with `input`, nothing else
 /// between, each answered the same (a reread note or a refusal counts as the same answer).
 fn same_call_again(history: &[Msg], name: &str, input: &Value) -> bool {
@@ -2377,6 +2403,17 @@ impl AgentLoop {
         for (id, name, input) in uses {
             if self.stop.is_stopped() {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
+                continue;
+            }
+            if SAME_CALLS_READS.contains(&name.as_str()) && rereading_in_a_row(&self.history) {
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: id.clone(),
+                    tool: name.clone(),
+                    ok: false,
+                    summary: "Not run: reads of unchanged files in a row".into(),
+                    evidence_id: None,
+                });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: REREADS_STOP_NOTE.into(), is_error: true });
                 continue;
             }
             if same_call_again(&self.history, name, input) {
@@ -6010,6 +6047,28 @@ mod reread_tests {
         let mut last_changed = msgs(5);
         last_changed[4] = Msg::user_text("results and a note");
         assert_eq!(last.reread(&Opening::of("sys", &[tool("a")], None, &last_changed)), None, "the message replied to may grow");
+    }
+
+    /// Reads answered "still above" four times in a row stop further reads, whatever files they
+    /// name; a result of anything else between starts the count again.
+    #[test]
+    fn reads_of_unchanged_files_in_a_row_stop() {
+        let mut h = Vec::new();
+        let add = |h: &mut Vec<Msg>, id: &str, answer: &str| {
+            h.push(Msg {
+                role: Speaker::Assistant,
+                blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_read".into(), input: json!({"path": id}) }],
+            });
+            h.push(Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: answer.into(), is_error: false }] });
+        };
+        for i in 0..3 {
+            add(&mut h, &format!("f{i}"), REREAD_NOTE);
+        }
+        assert!(!rereading_in_a_row(&h));
+        add(&mut h, "f3", REREAD_NOTE);
+        assert!(rereading_in_a_row(&h));
+        add(&mut h, "w", "written");
+        assert!(!rereading_in_a_row(&h), "something else done starts the count again");
     }
 
     /// The same call answered the same three times in a row isn't run a fourth; a call whose
