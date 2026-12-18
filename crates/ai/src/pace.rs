@@ -59,6 +59,10 @@ impl ChatModel for Paced {
         self.inner.model()
     }
 
+    fn keeps_thinking_level(&self) -> bool {
+        self.inner.keeps_thinking_level()
+    }
+
     fn context_window(&self) -> Option<crate::window::Window> {
         self.inner.context_window()
     }

@@ -555,6 +555,10 @@ impl ChatModel for Tunneled {
         self.inner.model()
     }
 
+    fn keeps_thinking_level(&self) -> bool {
+        self.inner.keeps_thinking_level()
+    }
+
     fn context_window(&self) -> Option<window::Window> {
         self.inner.context_window()
     }

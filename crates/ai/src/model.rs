@@ -393,6 +393,13 @@ pub trait ChatModel: Send {
     fn context_window(&self) -> Option<crate::window::Window> {
         None
     }
+    /// Whether a conversation's requests keep one thinking level: a self-hosted server's chat
+    /// template can put the level in the prompt's first line (Qwen4's does), and its prompt cache
+    /// reuses only an unchanged start, so a request at another level reads the whole conversation
+    /// afresh (FDNY's builder: 200,000 tokens, 50 minutes).
+    fn keeps_thinking_level(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

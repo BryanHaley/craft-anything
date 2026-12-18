@@ -416,6 +416,10 @@ impl ChatModel for OpenAi {
         }
     }
 
+    fn keeps_thinking_level(&self) -> bool {
+        self.thinking_switch
+    }
+
     fn model(&self) -> String {
         self.model.clone()
     }

@@ -1465,9 +1465,16 @@ impl AgentLoop {
                 StopReason::MaxTokens if cut_offs < MAX_CUT_OFFS && result.message.text().trim().is_empty() => {
                     cut_offs += 1;
                     let usual = self.cfg.reasoning.or_else(|| self.chain.get(self.current).and_then(|s| s.effort));
-                    self.think_less_once = less_thinking(usual);
+                    // A server whose cache needs the level unchanged is only told to think less.
+                    let keeps_level = self.chain.get(self.current).is_some_and(|s| s.model.keeps_thinking_level());
+                    self.think_less_once = if keeps_level { None } else { less_thinking(usual) };
                     let level = self.think_less_once.map(Effort::as_str);
-                    self.emit(AgentEvent::Status { text: "It spent the whole answer thinking and wrote nothing; asking again with less thinking…".into() });
+                    let text = if keeps_level {
+                        "It spent the whole answer thinking and wrote nothing; asking again, told to think less (at the same thinking level, so the server can reuse what it has read)…"
+                    } else {
+                        "It spent the whole answer thinking and wrote nothing; asking again with less thinking…"
+                    };
+                    self.emit(AgentEvent::Status { text: text.into() });
                     self.host.journal("thought_to_the_limit", json!({"in_a_row": cut_offs, "retry_effort": level}));
                     match self.history.last_mut() {
                         Some(last) if last.role == Speaker::User => last.blocks.push(Block::Text { text: THOUGHT_NOTE.to_string() }),
@@ -3825,6 +3832,7 @@ pub(crate) mod tests {
     struct ScriptedLevels {
         turns: VecDeque<Result<TurnResult, ToolError>>,
         seen: LevelsSeen,
+        keeps_level: bool,
     }
 
     impl ChatModel for ScriptedLevels {
@@ -3834,6 +3842,9 @@ pub(crate) mod tests {
         }
         fn model(&self) -> String {
             "scripted-levels".into()
+        }
+        fn keeps_thinking_level(&self) -> bool {
+            self.keeps_level
         }
     }
 
@@ -3846,13 +3857,13 @@ pub(crate) mod tests {
             || turn(vec![Block::Thinking { thinking: "Let me re-decode the branch opcode…".into(), signature: String::new() }], StopReason::MaxTokens);
         let look = || turn(vec![Block::ToolUse { id: "a".into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
         let done = || turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
-        let run = |turns: Vec<Result<TurnResult, ToolError>>, reasoning: Option<Effort>| {
+        let run_on = |turns: Vec<Result<TurnResult, ToolError>>, reasoning: Option<Effort>, keeps_level: bool| {
             let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
             let seen: LevelsSeen = Arc::default();
             let slot = ModelSlot {
                 tools: Default::default(),
                 name: "Fake".into(),
-                model: Box::new(ScriptedLevels { turns: VecDeque::from(turns), seen: seen.clone() }),
+                model: Box::new(ScriptedLevels { turns: VecDeque::from(turns), seen: seen.clone(), keeps_level }),
                 local: true,
                 effort: None,
                 max_turns: 50,
@@ -3867,6 +3878,7 @@ pub(crate) mod tests {
             let seen = seen.lock().unwrap().clone();
             (events, seen)
         };
+        let run = |turns, reasoning| run_on(turns, reasoning, false);
         let (events, seen) = run(vec![thought(), look(), done()], None);
         let levels: Vec<_> = seen.iter().map(|(r, _)| *r).collect();
         assert_eq!(levels, [None, Some(Effort::Low), None], "low for the retry only, then the backend's own again");
@@ -3882,6 +3894,11 @@ pub(crate) mod tests {
         let (_, seen) = run((0..10).map(|_| thought()).collect(), Some(Effort::Low));
         assert_eq!(seen.len() as u32, MAX_CUT_OFFS + 1, "not forever");
         assert!(seen.iter().all(|(r, _)| *r == Some(Effort::Low)), "{:?}", seen.iter().map(|(r, _)| *r).collect::<Vec<_>>());
+        // A server whose cache needs the level unchanged (Qwen4's template puts it first) is told
+        // to think less, at the same level.
+        let (_, seen) = run_on(vec![thought(), look(), done()], Some(Effort::Medium), true);
+        assert!(seen.iter().all(|(r, _)| *r == Some(Effort::Medium)), "{:?}", seen.iter().map(|(r, _)| *r).collect::<Vec<_>>());
+        assert!(seen[1].1.last().is_some_and(|m| m.text().contains("spent the whole output limit thinking")));
     }
 
     /// Each model request in a turn is followed by the turn's tokens so far and the request's size,
