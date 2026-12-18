@@ -10,6 +10,7 @@ use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -85,6 +86,34 @@ fn by_file(findings: &[lint::Finding]) -> Vec<Value> {
     rows.into_iter().map(|(file, n)| json!({"file": file, "findings": n})).collect()
 }
 
+/// The C files each split's hybrid.json builds, by split folder (`match/<module>`), as paths
+/// relative to the app; a split without one is absent. FDNY's D3DDrv had 32 C files in src/ and
+/// built 19: the lint's top findings were in two of the other 13.
+fn split_sources(app: &std::path::Path) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    let Ok(dirs) = std::fs::read_dir(app.join(SPLIT)) else { return out };
+    for d in dirs.flatten() {
+        let Ok(text) = std::fs::read_to_string(d.path().join("hybrid.json")) else { continue };
+        let Ok(record) = serde_json::from_str::<Value>(&text) else { continue };
+        let split = format!("{SPLIT}/{}", d.file_name().to_string_lossy());
+        let sources = record["functions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["source"].as_str())
+            .filter_map(|s| std::path::Path::new(s).strip_prefix(app).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+            .collect();
+        out.insert(split, sources);
+    }
+    out
+}
+
+/// A C file in a split with a hybrid.json that isn't among the files it builds.
+fn not_built(built: &BTreeMap<String, BTreeSet<String>>, file: &str) -> bool {
+    let c = [".c", ".cpp", ".cc", ".cxx"].iter().any(|x| file.to_ascii_lowercase().ends_with(x));
+    c && built.iter().any(|(split, sources)| file.starts_with(&format!("{split}/")) && !sources.contains(file))
+}
+
 /// The folder a split's own C is written in (`match/<module>/`), as the hybrid build names it.
 const SPLIT: &str = "match";
 
@@ -145,6 +174,21 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     });
     if !report.unlinted.is_empty() {
         v["unlinted"] = json!(report.unlinted);
+    }
+    if prefix.is_some() {
+        let built = split_sources(&ws.app_dir());
+        let mut unbuilt = 0;
+        for row in v["by_file"].as_array_mut().into_iter().flatten() {
+            if row["file"].as_str().is_some_and(|f| not_built(&built, f)) {
+                row["built"] = json!(false);
+                unbuilt += 1;
+            }
+        }
+        if unbuilt > 0 {
+            v["not_built"] = json!(format!(
+                "{unbuilt} of these files (built: false) are in a split that has a hybrid.json but aren't among its functions' sources, so no build compiles them and their findings don't touch the match: earlier versions, or the split's own units."
+            ));
+        }
     }
     if let Some(prefix) = prefix {
         v["scope"] = json!(format!(
@@ -214,6 +258,23 @@ mod tests {
         assert_eq!(super::in_app(&rebuild, &format!("{}\\match", rebuild.display())), "match");
         assert_eq!(super::in_app(&rebuild, "match/M.dll"), "match/M.dll", "already inside the app");
         assert_eq!(super::in_app(&rebuild, "rebuilder/x.c"), "rebuilder/x.c", "a name that only starts the same");
+    }
+
+    /// A C file in a split that its hybrid.json doesn't build is told apart; one it builds, a
+    /// header, and a split with no hybrid.json aren't.
+    #[test]
+    fn c_files_a_split_does_not_build_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        std::fs::create_dir_all(app.join("match/M.dll/src")).unwrap();
+        std::fs::create_dir_all(app.join("match/N.dll/src")).unwrap();
+        let used = app.join("match/M.dll/src/used.c");
+        std::fs::write(app.join("match/M.dll/hybrid.json"), json!({"functions": [{"source": used.to_string_lossy()}]}).to_string()).unwrap();
+        let built = super::split_sources(app);
+        assert!(!super::not_built(&built, "match/M.dll/src/used.c"));
+        assert!(super::not_built(&built, "match/M.dll/src/sub_10008380.c"));
+        assert!(!super::not_built(&built, "match/M.dll/include/fork_types.h"), "a header");
+        assert!(!super::not_built(&built, "match/N.dll/src/any.c"), "no hybrid.json");
     }
 
     /// A project with only a web page: nothing to lint, so it passes with nothing run.
