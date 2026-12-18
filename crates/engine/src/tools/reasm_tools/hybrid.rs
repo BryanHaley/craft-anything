@@ -1308,7 +1308,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let by_entry: BTreeMap<u64, &super::ManifestFunction> = m.functions.iter().map(|f| (f.entry, f)).collect();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
     for f in &from_c {
-        let mf = by_entry.get(&f.entry).ok_or_else(|| ToolError::invalid(format!("{:#x} (in hybrid.json) isn't a function of this split", f.entry)))?;
+        let mf = by_entry.get(&f.entry).ok_or_else(|| ToolError::invalid(not_a_function(m, f)))?;
         files.insert(mf.file.clone(), f.entry);
     }
     let used = used_labels(folder, &files)?;
@@ -1636,6 +1636,24 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
         }));
     }
     Ok(out)
+}
+
+/// Why a hybrid.json function's entry isn't the split's, and where the split has a function of its
+/// name: FDNY's builder gave geEngine_EndFrame 268580320 (0x100235e0), a wrong decimal for
+/// 0x100260e0, and was told only that the address isn't a function.
+fn not_a_function(m: &Manifest, f: &Function) -> String {
+    let mut why = format!("{:#x} (in hybrid.json, for {}) isn't a function of this split", f.entry, f.symbol);
+    let named = m.functions.iter().find(|x| x.name == f.symbol || x.name == f.name);
+    match named {
+        Some(x) => why.push_str(&format!(": the split has {} at {:#x}", x.name, x.entry)),
+        None => {
+            if let Some(x) = m.functions.iter().filter(|x| x.entry < f.entry).max_by_key(|x| x.entry) {
+                why.push_str(&format!(": it falls after {} at {:#x}", x.name, x.entry));
+            }
+        }
+    }
+    why.push_str(". Give entries as hex strings (\"0x100260e0\") from the split's asm/ file names or reasm.json, not converted to decimal by hand.");
+    why
 }
 
 /// How many of a function's first instructions are its prologue: a first difference there gets

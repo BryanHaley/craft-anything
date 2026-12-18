@@ -266,6 +266,45 @@ pub(crate) fn write_roadmap(folder: &Path) -> Result<(), ToolError> {
     rows_written(folder).map(|_| ())
 }
 
+/// What native_match_next's `calls` and `data` are for.
+const CALLS_NOTE: &str = "calls: the original's direct calls in order (address, the name it goes by); data: the addresses it reads or writes directly. Pair them with the functions and globals the person's source calls and uses, in the same order, and give each name its address in native_reasm_hybrid's symbols: functions the binary doesn't name (sub_…) aren't in reasm.json under the source's names.";
+
+/// The direct call targets in a function's disassembly (AT&T, as the split writes it), in order,
+/// each once, with the name the roadmap gives it. FDNY's builder, adapting geEngine_EndFrame from
+/// Genesis3D, searched reasm.json for SubLarge and Engine_Tick, names the binary never had, when
+/// the addresses were in the function's own call instructions.
+fn calls_in_order(asm: &str, rows: &[Row]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in asm.lines() {
+        let Some((_, insn)) = line.trim_start().strip_prefix("/*").and_then(|r| r.split_once("*/")) else { continue };
+        let mut parts = insn.split_whitespace();
+        let (Some(op), Some(target)) = (parts.next(), parts.next()) else { continue };
+        if !(op == "call" || op == "calll") || target.starts_with('*') {
+            continue;
+        }
+        let Some(addr) = label_address(target) else { continue };
+        if seen.insert(addr) {
+            let name = rows.iter().find(|r| r.entry == addr).map_or_else(|| target.to_string(), |r| r.name.clone());
+            out.push(json!({"address": format!("{addr:#x}"), "name": name}));
+        }
+    }
+    out
+}
+
+/// The data addresses a function's disassembly names directly (`A_…` and `DAT_…` labels), each once.
+fn data_used(asm: &str) -> Vec<String> {
+    let Ok(re) = regex::Regex::new(r"\b(?:A|DAT)_([0-9a-fA-F]{6,16})\b") else { return Vec::new() };
+    let mut seen = BTreeSet::new();
+    re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter(|a| seen.insert(*a)).map(|a| format!("{a:#x}")).take(64).collect()
+}
+
+/// The address in a code label the split writes (`L_1002c240`, `sub_1002c240`).
+fn label_address(label: &str) -> Option<u64> {
+    let hex = label.strip_prefix("L_").or_else(|| label.strip_prefix("sub_"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
 /// The steps for one function, said by native_match_next and in the roadmap.
 pub const CYCLE: &[&str] = &[
     "Read this function's disassembly once (its file below), and the person's source for it when it has one.",
@@ -317,6 +356,9 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "out_of": next.score.as_ref().map(|s| s.out_of),
             "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
+            "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
+            "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
+            "calls_note": CALLS_NOTE,
             "persons_source": next.source,
         },
         "cycle": CYCLE,
@@ -390,6 +432,18 @@ mod tests {
         assert_eq!(names.get(&0x5b70).map(String::as_str), Some("D3DCache_TypeCreate"));
         assert!(!names.contains_key(&0x8990) && !names.contains_key(&0x5480), "made-up names: {names:?}");
         assert!(!names.contains_key(&0x9000), "only C functions' own names");
+    }
+
+    /// Direct calls come in order, each once, under the roadmap's names; indirect calls don't, and
+    /// data labels are listed once.
+    #[test]
+    fn a_functions_calls_and_data_are_listed_in_order() {
+        let asm = "/* 1 */\tcall L_1002c240\n/* 2 */\tcall L_100234f0\n/* 3 */\tcalll *0x60(%eax)\n/* 4 */\tcall L_1002c240\n/* 5 */\tcalll *A_10051094\n/* 6 */\tmov A_10051094,%eax\n/* 7 */\tmov %eax,DAT_10060000\n";
+        let rows =
+            vec![Row { entry: 0x100234f0, name: "Engine_Tick".into(), file: String::new(), insns: 1, state: State::NotStarted, score: None, source: None }];
+        let calls = calls_in_order(asm, &rows);
+        assert_eq!(calls, vec![json!({"address": "0x1002c240", "name": "L_1002c240"}), json!({"address": "0x100234f0", "name": "Engine_Tick"})]);
+        assert_eq!(data_used(asm), vec!["0x10051094".to_string(), "0x10060000".to_string()]);
     }
 
     /// The person's own definition of a named function is found; a call or a declaration isn't one.
