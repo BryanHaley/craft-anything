@@ -727,8 +727,10 @@ impl Opening {
 const SAME_CALLS: usize = 3;
 
 /// The calls [`SAME_CALLS`] applies to: ones that only read, whose answer can't change unless
-/// something else does. A build, a command or a check may be run again as it is (a failing build
-/// has a limit of its own, [`MAX_FAILED_BUILDS`]).
+/// something else does, and a file write, which the same content again leaves as it was (FDNY's
+/// builder wrote one C file with the same 3,294 bytes ten times in a row, each answer saying to
+/// build). A build, a command or a check may be run again as it is (a failing build has a limit of
+/// its own, [`MAX_FAILED_BUILDS`]).
 const SAME_CALLS_READS: &[&str] = &[
     "build_file_read",
     "build_files_list",
@@ -737,6 +739,7 @@ const SAME_CALLS_READS: &[&str] = &[
     "native_function_pseudocode",
     "native_functions_search",
     "native_match_next",
+    "build_file_write",
 ];
 
 /// Said instead of running a call made [`SAME_CALLS`] times in a row with the same answer.
