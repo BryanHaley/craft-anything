@@ -1807,6 +1807,30 @@ impl AgentLoop {
         }
     }
 
+    /// The input a bare `call_tool` call of `name` is run with: only the fields the tool requires,
+    /// each from the builder's own last call of it that had input, and what to tell it. FDNY's Qwen
+    /// builder called native_match_next and native_reasm_hybrid through call_tool with no input
+    /// over twenty times, shown the schema and its own last call each time. `None` when the tool
+    /// requires nothing, or that call lacked one of the fields.
+    fn fill_bare(&self, name: &str) -> Option<(Value, String)> {
+        let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+        let schema = self.host.tools(&every).into_iter().find(|t| t.name == name)?.schema;
+        let required: Vec<String> = schema.get("required")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        if required.is_empty() {
+            return None;
+        }
+        let last = last_input_of(&self.history, name)?;
+        let mut given = serde_json::Map::new();
+        for field in &required {
+            given.insert(field.clone(), last.get(field)?.clone());
+        }
+        let given = Value::Object(given);
+        let note = format!(
+            "This call of {name} came with no input, so it ran with what it requires from your last call of it: {given}. Next time give its input in `arguments`."
+        );
+        Some((given, note))
+    }
+
     /// `content` with [`call_shape_note`] for `name` after it.
     fn with_call_shape(&self, name: &str, content: String, bare: bool) -> String {
         let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
@@ -2516,6 +2540,12 @@ impl AgentLoop {
             } else {
                 (name.clone(), input.clone())
             };
+            // A bare call is given the fields its tool requires from the builder's own last call of
+            // it, and told so.
+            let (input, filled) = match bare_call.then(|| self.fill_bare(&name)).flatten() {
+                Some((given, note)) => (given, Some(note)),
+                None => (input, None),
+            };
             // Another agent's name for one of our tools (`read`, `Bash`) runs as ours, and says so.
             let loop_tool = |n: &str| matches!(n, "list_toolsets" | "enable_toolset") || n == tool_selection::SEARCH_TOOL || n == tool_selection::CALL_TOOL;
             let (name, input, asked) = match crate::tool_alias::ours(&name, &input, |n| loop_tool(n) || self.host.toolset_of(n).is_some()) {
@@ -2541,6 +2571,10 @@ impl AgentLoop {
                 None => content,
             };
             let content = if through_call && !ok && content.contains("invalid params") { self.with_call_shape(name, content, bare_call) } else { content };
+            let content = match &filled {
+                Some(note) => format!("{note}\n{content}"),
+                None => content,
+            };
             // The same read with the same answer still in the conversation is pointed back to.
             let content = if ok
                 && REREAD_GUARDED.contains(&name.as_str())
