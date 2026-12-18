@@ -1432,6 +1432,17 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             provide.push((name, v));
         }
     }
+    // The toolchain's library code the split found (library.json) is there under the library's
+    // name: FDNY's D3DDrv C calling malloc failed to link (`undefined symbol: _malloc`) though
+    // LIBCMT's malloc is in the original at 0x10009c35.
+    for f in super::library::read_library(folder).map(|r| r.functions).unwrap_or_default() {
+        if f.library_name.is_empty() || provide.iter().any(|(n, _)| *n == f.library_name) {
+            continue;
+        }
+        if let Ok(v) = symbol_value(m, f.entry) {
+            provide.push((f.library_name, v));
+        }
+    }
     let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
     let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
