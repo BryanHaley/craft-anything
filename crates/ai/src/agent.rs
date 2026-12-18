@@ -483,6 +483,27 @@ fn call_shape_note(name: &str, schema: Option<&Value>) -> String {
     )
 }
 
+/// The input of the latest call of `name` in `history` that had one, made directly or through
+/// `call_tool`: what a builder that left out `arguments` (FDNY's, nine times in a row, after being
+/// shown the schema) can copy from.
+fn last_input_of(history: &[Msg], name: &str) -> Option<Value> {
+    history.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|b| {
+        let Block::ToolUse { name: called, input, .. } = b else { return None };
+        let given = if called == name {
+            Some(input)
+        } else if called == tool_selection::CALL_TOOL && input.get("tool").and_then(Value::as_str).map(str::trim) == Some(name) {
+            input.get("arguments")
+        } else {
+            None
+        }?;
+        let given = match given {
+            Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+            v => v.clone(),
+        };
+        given.as_object().is_some_and(|o| !o.is_empty()).then_some(given)
+    })
+}
+
 fn error_text(e: &ToolError) -> String {
     serde_json::to_string(&json!({"error": e})).unwrap_or_else(|_| e.message.clone())
 }
@@ -1759,10 +1780,17 @@ impl AgentLoop {
     }
 
     /// `content` with [`call_shape_note`] for `name` after it.
-    fn with_call_shape(&self, name: &str, content: String) -> String {
+    fn with_call_shape(&self, name: &str, content: String, bare: bool) -> String {
         let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
         let schema = self.host.tools(&every).into_iter().find(|t| t.name == name).map(|t| t.schema);
-        format!("{content}\n{}", call_shape_note(name, schema.as_ref()))
+        let mut note = call_shape_note(name, schema.as_ref());
+        if bare {
+            let last = last_input_of(&self.history, name)
+                .map(|a| format!(" Your last call of {name} with its input, in this conversation, was {}.", json!({"tool": name, "arguments": a})))
+                .unwrap_or_default();
+            note = format!("You sent no `arguments`, so {name} got no input at all.{last} {note}");
+        }
+        format!("{content}\n{note}")
     }
 
     fn save_transcript(&self) {
@@ -2446,6 +2474,7 @@ impl AgentLoop {
                 continue;
             }
             let through_call = name == tool_selection::CALL_TOOL;
+            let bare_call = through_call && input.get("arguments").is_none_or(|a| a.is_null() || a.as_object().is_some_and(serde_json::Map::is_empty));
             // `call_tool` runs the tool it names: the feed, the checks and the stall count see that tool.
             let (name, input) = if name == tool_selection::CALL_TOOL {
                 match tool_selection::unwrap_call(input) {
@@ -2482,7 +2511,7 @@ impl AgentLoop {
                 Some(asked) => format!("{}\n{content}", crate::tool_alias::note(asked, name)),
                 None => content,
             };
-            let content = if through_call && !ok && content.contains("invalid params") { self.with_call_shape(name, content) } else { content };
+            let content = if through_call && !ok && content.contains("invalid params") { self.with_call_shape(name, content, bare_call) } else { content };
             // The same read with the same answer still in the conversation is pointed back to.
             let content = if ok
                 && REREAD_GUARDED.contains(&name.as_str())
@@ -6067,6 +6096,19 @@ mod reread_tests {
         let mut last_changed = msgs(5);
         last_changed[4] = Msg::user_text("results and a note");
         assert_eq!(last.reread(&Opening::of("sys", &[tool("a")], None, &last_changed)), None, "the message replied to may grow");
+    }
+
+    /// A call through call_tool that left out its input is shown its own last call with one.
+    #[test]
+    fn a_bare_call_is_shown_its_last_call_with_input() {
+        let call = |id: &str, input: Value| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: "call_tool".into(), input }] };
+        let h = vec![
+            call("a", json!({"tool": "native_reasm_hybrid", "arguments": {"folder": "rebuild/match/D3DDrv.dll"}})),
+            call("b", json!({"tool": "native_match_next", "arguments": {"folder": "x"}})),
+            call("c", json!({"tool": "native_reasm_hybrid"})),
+        ];
+        assert_eq!(last_input_of(&h, "native_reasm_hybrid"), Some(json!({"folder": "rebuild/match/D3DDrv.dll"})));
+        assert_eq!(last_input_of(&h, "native_roadmap"), None);
     }
 
     /// A tool's input refused through call_tool is answered with the call's shape and the schema.
