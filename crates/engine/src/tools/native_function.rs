@@ -393,8 +393,14 @@ fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
     })
 }
 
+/// How far past the start a branch read straight from an address may reach and still be followed
+/// over a return: farther is another function's code (a tail call).
+const STRAIGHT_REACH: u64 = 0x4000;
+
 /// An address in code that no function the analysis found contains, disassembled straight from
-/// there, one instruction after the next: to `to` when given, else to the first return or jump.
+/// there, one instruction after the next: to `to` when given, else to the first return or jump
+/// that no earlier branch in the read jumps past. FDNY's D3DDrv `SnapToPower2` (57 instructions,
+/// in no function the analysis found) read as its first 7, to a `ret` its own `jle` and `jg` skip.
 /// None when the address is in a function, isn't an address, or doesn't decode (those are answered
 /// as before). The System 6 builder asked for `{"function": "0x40812346", "to": "0x408123a0"}`, a
 /// stretch of ROM the analysis hadn't made a function of, was told there was no function there, and
@@ -417,6 +423,8 @@ fn disassemble_straight(ctx: &mut Ctx<'_>, params: &Value) -> Result<Option<Tool
     let offset = p.offset.unwrap_or(0);
     let limit = p.limit.unwrap_or(DISASM_PAGE).clamp(1, DISASM_MAX_PAGE);
     let (mut text, mut shown, mut seen, mut va) = (String::new(), 0usize, 0usize, start);
+    // The farthest address a branch read so far goes to: the code goes on at least that far.
+    let mut reach = start;
     // Why it stopped: the end asked for, a return or jump, bytes that aren't an instruction, or the page.
     let mut ended = "end";
     loop {
@@ -441,7 +449,13 @@ fn disassemble_straight(ctx: &mut Ctx<'_>, params: &Value) -> Result<Option<Tool
         }
         seen += 1;
         va = i.addr.saturating_add(u64::from(i.len.max(1)));
-        if to.is_none() && matches!(i.flow, Flow::Return | Flow::Stop | Flow::Jump { .. } | Flow::IndirectJump { .. }) {
+        if let Flow::Cond { target } | Flow::Jump { target } = i.flow
+            && target > reach
+            && target <= start.saturating_add(STRAIGHT_REACH)
+        {
+            reach = target;
+        }
+        if to.is_none() && va > reach && matches!(i.flow, Flow::Return | Flow::Stop | Flow::Jump { .. } | Flow::IndirectJump { .. }) {
             break;
         }
     }
@@ -1272,6 +1286,21 @@ mod tests {
         // A function the analysis found is read as before.
         let r = call(&e, "native_function_disassemble", json!({"function": "0x1000"}));
         assert!(r["result"].get("straight_from_address").is_none(), "{r}");
+    }
+
+    /// A straight read goes on past a return that an earlier branch in it jumps over, to the end of
+    /// the code those branches reach.
+    #[test]
+    fn a_straight_read_goes_past_a_return_its_branches_skip() {
+        // 0x1000 rts (the entry); 0x1002 beq.s 0x1008 / rts / nop / 0x1008 moveq #2,d0 / rts / 0x100c moveq #3,d0.
+        let code = [0x4e, 0x75, 0x67, 0x04, 0x4e, 0x75, 0x4e, 0x71, 0x70, 0x02, 0x4e, 0x75, 0x70, 0x03];
+        let blob = tk::temp_file("rom.bin", &code);
+        let e = crate::Engine::new(crate::testing::session());
+        call(&e, "core_target_open", json!({"path": blob.to_string_lossy(), "format": "raw-binary", "architecture": "m68k", "entry_point": "0x1000"}));
+        let r = call(&e, "native_function_disassemble", json!({"function": "0x1002"}));
+        let asm = r["result"]["assembly"].as_str().unwrap();
+        assert!(asm.contains("0x1008") && asm.contains("0x100a"), "on to the branch's target and its rts: {asm}");
+        assert!(!asm.contains("0x100c"), "not past the last rts no branch skips: {asm}");
     }
 
     /// A table of pointers reads as every entry with what it points to (a table of names reads as
