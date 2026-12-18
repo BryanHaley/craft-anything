@@ -1779,6 +1779,23 @@ pub fn whole_disk_find_refusal(command: &str) -> Option<ToolError> {
     })
 }
 
+/// A failed command that couldn't find a path: where it ran, as relative paths in it start there
+/// (FDNY's builder listed `rebuild\\match` three times from inside rebuild/).
+fn not_found_here(success: bool, output: &str, place: &str, ran_in: &Path, root: &Path) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    let missing = ["file not found", "cannot find the path", "cannot find the file", "no such file or directory", "the system cannot find"];
+    if success || !missing.iter().any(|m| lower.contains(m)) || ran_in == root {
+        return None;
+    }
+    let up = ran_in.strip_prefix(root).map(|r| r.components().count()).unwrap_or(0);
+    Some(format!(
+        "Something it names wasn't found. The command ran in {place} ({}), so a relative path in it starts there, not at the project folder ({}): from here the project folder is {}, or give the full path.",
+        ran_in.display(),
+        root.display(),
+        if up == 0 { ".".to_string() } else { vec![".."; up].join(if cfg!(windows) { "\\" } else { "/" }) }
+    ))
+}
+
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let mut p: CommandParams = parse_params(params)?;
     // A Python program on the lines after `-c "` runs from a file, where cmd would drop it.
@@ -1830,6 +1847,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         s.get(start..).unwrap_or_default().to_string()
     };
     let mut warnings = command_warnings(&p.command, &out.stdout_text(), &out.stderr_text(), out.success);
+    if let Some(w) = not_found_here(out.success, &format!("{}\n{}", out.stdout_text(), out.stderr_text()), ws.app_place(), &app, &ws.root) {
+        warnings.push(json!(w));
+    }
     let new_top: Vec<String> = top_files(&app).difference(&before_top).cloned().collect();
     let stray = stray_files(&app, &new_top);
     if !stray.is_empty() {
@@ -1899,6 +1919,19 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that fails to find a path is told where it ran; one that worked, or failed for
+    /// another reason, isn't.
+    #[test]
+    fn a_path_not_found_is_told_where_the_command_ran() {
+        let root = Path::new("p");
+        let here = root.join("rebuild");
+        let told = not_found_here(false, "File Not Found\r\n", "rebuild/", &here, root).unwrap_or_default();
+        assert!(told.contains("rebuild/") && told.contains(".."), "{told}");
+        assert!(not_found_here(true, "File Not Found", "rebuild/", &here, root).is_none());
+        assert!(not_found_here(false, "error C2065: undeclared", "rebuild/", &here, root).is_none());
+        assert!(not_found_here(false, "File Not Found", "the project folder", root, root).is_none());
+    }
 
     /// Comments that narrate the disassembly or the decompiler are found; ones about what the code
     /// does, and the same words outside a comment, aren't.
