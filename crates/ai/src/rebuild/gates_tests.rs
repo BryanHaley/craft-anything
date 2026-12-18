@@ -109,6 +109,11 @@ fn a_score_within_its_noise_is_no_worse_and_lower_can_be_better() {
     assert!(gates::ratchet(&at(vec![Score::lower("pixels", 40.0)]), &mut record, &mut held, false).0.is_empty());
     assert_eq!(record.best.get("c/pixels"), Some(&40.0), "fewer is the new best");
     assert_eq!(record.best.get("c/likeness"), Some(&0.9), "a worse round never lowers the best");
+    // The same score summed another way, a last bit lower, is the same, with no noise known.
+    let share = 0.114_337_228_861_355_13_f64;
+    assert!(gates::ratchet(&at(vec![Score::higher("share", share)]), &mut record, &mut held, false).0.is_empty());
+    assert!(gates::ratchet(&at(vec![Score::higher("share", share - 2e-17)]), &mut record, &mut held, false).0.is_empty(), "rounding isn't worse");
+    assert_eq!(gates::ratchet(&at(vec![Score::higher("share", share - 1e-4)]), &mut record, &mut held, false).0.len(), 1, "a real drop is");
 }
 
 #[test]

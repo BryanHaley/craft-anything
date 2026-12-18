@@ -112,6 +112,9 @@ pub struct Regression {
     pub best: f64,
 }
 
+/// How near (relative to the score, at least 1) a score is to its best to count as the same.
+const SAME_SCORE: f64 = 1e-9;
+
 /// Compare `r`'s scores with their best in `record` (and `held` for held-out ones), keeping any
 /// that are better as the new best. Returns the regressions, shown ones and held-out ones.
 pub fn ratchet(r: &CheckResult, record: &mut GateRecord, held: &mut GateRecord, holdout: bool) -> (Vec<Regression>, usize) {
@@ -126,6 +129,9 @@ pub fn ratchet(r: &CheckResult, record: &mut GateRecord, held: &mut GateRecord, 
         let rec = if hide { &mut *held } else { &mut *record };
         let noise = rec.noise.get(&key).copied().unwrap_or(0.0).max(s.noise.unwrap_or(0.0));
         match rec.best.get(&key).copied() {
+            // The same score summed another way differs in its last bits: FDNY's match check was
+            // failed as "0.114 where its best was 0.114" with nothing changed.
+            Some(best) if (s.value - best).abs() <= SAME_SCORE * best.abs().max(1.0) => {}
             Some(best) if s.worse_than(best, noise) => {
                 if hide {
                     hidden += 1;
