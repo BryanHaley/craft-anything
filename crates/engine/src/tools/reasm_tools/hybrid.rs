@@ -949,7 +949,11 @@ fn compile(
         out.lines.push(ran.line.clone());
         let missing = !folder.join(&made).is_file();
         if ran.failed.is_some() || missing {
-            out.failed = Some(format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&ran.output)));
+            let mut why = format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&ran.output));
+            if let Some(note) = std::fs::read_to_string(&f.source).ok().and_then(|t| keyword_before_type(&t)) {
+                why.push_str(&format!(" ({note})"));
+            }
+            out.failed = Some(why);
             return Ok(out);
         }
     }
@@ -1612,6 +1616,10 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
     for f in from_c {
         let p = pairs.iter().find(|p| p.0.entry == f.entry);
         let fs = p.and_then(|p| s.functions.iter().find(|x| x.original.entry == even(p.1)));
+        let first = fs.and_then(|x| x.first_difference.clone());
+        let in_prologue = first.as_ref().and_then(|d| serde_json::to_value(d).ok()).and_then(|d| d["index"].as_u64()).is_some_and(|i| i < PROLOGUE);
+        let convention =
+            if in_prologue { m.functions.iter().find(|x| x.entry == f.entry).and_then(|x| calling_convention_of(&folder.join(&x.file))) } else { None };
         out.push(json!({
             "entry": format!("{:#x}", f.entry),
             "name": f.name,
@@ -1623,15 +1631,180 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
             "out_of": fs.map(|x| x.out_of),
             "instructions_assembly": fs.map(|x| x.original.insns),
             "instructions_c": fs.and_then(|x| x.rebuild.as_ref().map(|r| r.insns)),
-            "first_difference": fs.and_then(|x| x.first_difference.clone()),
+            "first_difference": first,
+            "calling_convention": convention,
         }));
     }
     Ok(out)
 }
 
+/// How many of a function's first instructions are its prologue: a first difference there gets
+/// the original's calling convention beside it.
+const PROLOGUE: u64 = 8;
+
+/// The calling convention of a 32-bit x86 function, read from its disassembly in the split (AT&T,
+/// as native_reasm_split writes it): which of ecx and edx it reads before setting them, and how
+/// many bytes its `ret` pops. FDNY's builder wrote THandle_GetInfo, which takes its arguments in
+/// ecx and edx, as cdecl and its prologue never matched; it had concluded from a compile error
+/// that C can't declare `__fastcall`.
+pub(super) fn calling_convention(asm: &str) -> Option<String> {
+    if !asm.contains(".code32") {
+        return None;
+    }
+    let insns: Vec<(String, Vec<String>)> = asm
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("/*").and_then(|r| r.split_once("*/")).map(|(_, i)| i.trim().to_string()))
+        .filter(|i| !i.is_empty())
+        .map(|i| {
+            let (op, rest) = i.split_once(char::is_whitespace).unwrap_or((i.as_str(), ""));
+            let op = op.trim_end_matches(".s").to_string();
+            (op, operands(rest.trim()))
+        })
+        .collect();
+    let pops = insns.iter().find(|(op, _)| op == "ret" || op == "retl").map(|(_, a)| {
+        a.first()
+            .and_then(|n| n.strip_prefix('$'))
+            .and_then(|n| n.strip_prefix("0x").map_or_else(|| n.parse().ok(), |h| u64::from_str_radix(h, 16).ok()))
+            .unwrap_or(0)
+    })?;
+    // Whether ecx (c) and edx (d) are read before anything sets them, along the straight path.
+    let mut input = [None::<bool>; 2];
+    for (op, args) in &insns {
+        let mut reads = [false; 2];
+        let mut writes = [false; 2];
+        let pure_write =
+            ["mov", "lea", "pop", "set"].iter().any(|w| op.starts_with(w)) && !op.starts_with("movs") || op.starts_with("movs") && !args.is_empty();
+        let zeroing = (op.starts_with("xor") || op.starts_with("sub")) && args.len() == 2 && args[0] == args[1];
+        for (k, a) in args.iter().enumerate() {
+            let dest = k + 1 == args.len() && args.len() > 1;
+            for r in 0..2 {
+                if !names_register(a, r) {
+                    continue;
+                }
+                let in_memory = a.contains('(');
+                if dest && !in_memory {
+                    writes[r] = true;
+                    if !(pure_write || zeroing) {
+                        reads[r] = true;
+                    }
+                } else if !zeroing || in_memory {
+                    reads[r] = true;
+                }
+            }
+        }
+        if op.starts_with("rep") || op.starts_with("loop") || op == "jecxz" {
+            reads[0] = true;
+        }
+        if op.starts_with("div") || op.starts_with("idiv") {
+            reads[1] = true;
+        }
+        if op == "cdq" || op == "cltd" || (op.starts_with("mul") || op.starts_with("imul")) && args.len() == 1 {
+            writes[1] = true;
+        }
+        for r in 0..2 {
+            if input[r].is_none() && (reads[r] || writes[r]) {
+                input[r] = Some(reads[r]);
+            }
+        }
+        if op.starts_with("call") || op.starts_with("jmp") || op.starts_with("ret") {
+            break;
+        }
+    }
+    let (c, d) = (input[0] == Some(true), input[1] == Some(true));
+    let stack =
+        if pops > 0 { format!(", and pops {pops} bytes of stack arguments (`ret ${pops:#x}`)") } else { ", and has no stack arguments to pop".to_string() };
+    let syntax = "In Microsoft's C the keyword goes after the return type and before the name, `int __fastcall f(int a, int b)`, in .c files as in .cpp.";
+    Some(match (c, d) {
+        (true, true) => format!("__fastcall: the original takes its first two arguments in ecx and edx, reading both before it sets them{stack}. {syntax}"),
+        (true, false) => format!("__fastcall with one register argument (ecx), or a C++ member function's __thiscall (`this` in ecx){stack}. {syntax}"),
+        (false, true) => format!("__fastcall: it reads edx, the second register argument, before setting it (its first, in ecx, unused){stack}. {syntax}"),
+        (false, false) if pops > 0 => format!(
+            "__stdcall: its arguments are on the stack and it pops them itself ({pops} bytes, `ret ${pops:#x}`). {}",
+            syntax.replace("__fastcall", "__stdcall")
+        ),
+        (false, false) => "__cdecl: its arguments are on the stack and the caller pops them.".to_string(),
+    })
+}
+
+/// [`calling_convention`] of the disassembly file at `path`.
+pub(super) fn calling_convention_of(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().and_then(|t| calling_convention(&t))
+}
+
+/// An instruction's operands, split at the commas outside parentheses.
+fn operands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut depth, mut cur) = (0i32, String::new());
+    for ch in text.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur).trim().to_string());
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Whether an operand names ecx (`r` 0) or edx (1), whole or in part.
+fn names_register(operand: &str, r: usize) -> bool {
+    let names: &[&str] = if r == 0 { &["%ecx", "%cx", "%cl", "%ch"] } else { &["%edx", "%dx", "%dl", "%dh"] };
+    names.iter().any(|n| operand.match_indices(n).any(|(i, _)| !operand[i + n.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())))
+}
+
+/// A note for C that puts a calling convention before a function's return type, which Microsoft's
+/// compiler refuses (C2059, "syntax error : 'type'"): FDNY's builder wrote
+/// `__fastcall unsigned long THandle_GetInfo(...)`, and took the error to mean C has no __fastcall.
+fn keyword_before_type(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"^\s*(?:(?:static|extern|inline|__inline)\s+)*(__fastcall|_fastcall|__stdcall|_stdcall|__cdecl|_cdecl|__thiscall)\s+[A-Za-z_][\w\s\*]*?\b[A-Za-z_]\w*\s*\(").ok()?;
+    text.lines().enumerate().find_map(|(n, l)| {
+        re.captures(l).map(|c| {
+            let k = &c[1];
+            format!(
+                "line {} puts {k} before the return type; Microsoft's compiler takes a calling convention after the return type and before the name, `unsigned long {k} f(int a)`, in C as in C++",
+                n + 1
+            )
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A function that reads ecx and edx before setting them and pops its stack arguments is
+    /// __fastcall; one that sets ecx first and pops nothing is __cdecl; popping alone is __stdcall.
+    #[test]
+    fn a_functions_calling_convention_is_read_from_its_disassembly() {
+        let f = |body: &str| format!("\t.code32\nf:\n{}", body.lines().map(|l| format!("/* 1000 */\t{}\n", l.trim())).collect::<String>());
+        // FDNY's THandle_GetInfo.
+        let fast = f("push %esi\nmov 8(%esp),%esi\npush %edi\nmov.s %ecx,%edi\nmov 4(%edi),%eax\nmov.s %edx,%ecx\nsar %cl,%eax\npop %edi\npop %esi\nret $0x4");
+        let c = calling_convention(&fast).unwrap_or_default();
+        assert!(c.starts_with("__fastcall:") && c.contains("4 bytes"), "{c}");
+        let cdecl = f("xor %ecx,%ecx\nmov 4(%esp),%edx\nmov (%edx),%eax\nadd %ecx,%eax\nret");
+        assert!(calling_convention(&cdecl).unwrap_or_default().starts_with("__cdecl"));
+        let std = f("mov 4(%esp),%eax\nret $0x8");
+        assert!(calling_convention(&std).unwrap_or_default().starts_with("__stdcall"));
+        let this = f("mov (%ecx),%eax\nret");
+        assert!(calling_convention(&this).unwrap_or_default().contains("__thiscall"));
+        assert_eq!(calling_convention("\t.code64\n/* 1 */\tret"), None, "not 32-bit x86");
+    }
+
+    /// A calling convention before the return type is pointed out; one in its place isn't.
+    #[test]
+    fn a_calling_convention_before_the_return_type_is_pointed_out() {
+        let wrong = "#include \"t.h\"\n__fastcall unsigned long THandle_GetInfo(T *t, int32 m, I *i)\n{\n}\n";
+        assert!(keyword_before_type(wrong).is_some_and(|n| n.starts_with("line 2 ")));
+        assert_eq!(keyword_before_type("unsigned long __fastcall THandle_GetInfo(T *t)\n{\n}\n"), None);
+        assert_eq!(keyword_before_type("geBoolean DRIVERCC THandle_Destroy(T *t)\n"), None);
+    }
 
     /// A compiler installed as `<root>/bin/cl` gets its root's headers first, then those of the
     /// SDKs installed beside it; one without an include folder gets none.
