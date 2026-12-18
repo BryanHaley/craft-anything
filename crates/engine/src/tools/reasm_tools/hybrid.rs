@@ -1452,12 +1452,19 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     write(&folder.join(sname), stext.as_bytes())?;
     let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags, "best_effort": rec.best_effort});
     if let Some((line, why)) = &built.failed {
+        let undefined = undefined_names(why);
+        // FDNY's builder renamed calls in its C (FreeAllCaches) to functions still in assembly
+        // under the split's names, and the link failed with nothing said of how to name them.
+        let undefined_fix = (!undefined.is_empty()).then_some({
+            "Each undefined name is one the C uses that nothing in the hybrid defines: usually a function still in assembly under the split's name (sub_…), renamed only in the C. Give each its address in hybrid.json's `symbols` (\"FreeAllCaches\": \"0x10008180\": the name without its leading _), or this call's `symbols`; native_functions_search finds an address. A library function the split didn't find (native_reasm_library) is given the same way."
+        });
         return Ok(json!({
             "summary": "The hybrid build failed".to_string(),
             "built": false,
             "failed": line,
             "why": why,
-            "undefined": undefined_names(why),
+            "undefined": undefined,
+            "undefined_fix": undefined_fix,
             "set_aside": set_aside,
             "names_without_a_place": unnamed,
             "names_without_a_place_count": unnamed_count,
