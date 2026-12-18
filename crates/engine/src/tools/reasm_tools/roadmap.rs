@@ -345,6 +345,18 @@ fn next_of(rows: &[Row]) -> Option<&Row> {
         .or_else(|| rows.iter().find(|r| r.state == State::Waiting))
 }
 
+/// The split's file in `src/` (as a path under the folder) whose `INCLUDE_ASM` line names the
+/// disassembly file `asm`.
+fn split_file_of(folder: &Path, asm: &str) -> Option<String> {
+    let line = format!("{}(\"{asm}\")", super::hybrid::SPLIT_ASM_MACRO);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join("src")).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    files.sort();
+    files
+        .iter()
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(&line)))
+        .and_then(|p| p.file_name().map(|n| format!("src/{}", n.to_string_lossy())))
+}
+
 fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NextParams = parse_params(params)?;
     let folder = PathBuf::from(&p.folder);
@@ -362,13 +374,24 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "roadmap": roadmap,
         })));
     };
+    // Where its C goes: the split's file in src/ whose INCLUDE_ASM line names it, named as the
+    // program's author named the file (FDNY's builder made up unit_43d330.cpp for a function of
+    // SArray.h).
+    let file_of = (next.state != State::Matched).then(|| split_file_of(&folder, &next.file)).flatten();
     let why = match next.state {
         State::InProgress => "It's from C and doesn't match yet: finish it before starting another.",
         State::NotStarted => "The next function of the program's own not yet in C: the biggest of those small enough to finish in one go.",
         _ => "Every other function is matched or waiting; this one waited longest.",
     };
     Ok(ToolOutput::Value(json!({
-        "summary": format!("Next: {} at {:#x} ({} instructions, {}). {why}", next.name, next.entry, next.insns, state_words(next)),
+        "summary": format!(
+            "Next: {} at {:#x} ({} instructions, {}). {why}{}",
+            next.name,
+            next.entry,
+            next.insns,
+            state_words(next),
+            file_of.as_ref().map(|f| format!(" Its INCLUDE_ASM line is in {f}: write its C there in place of that line (the file's other functions stay assembly until their turn), and give hybrid.json that file as its source.")).unwrap_or_default()
+        ),
         "function": {
             "entry": format!("{:#x}", next.entry),
             "name": next.name,
@@ -378,6 +401,7 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "matched": next.score.as_ref().map(|s| s.matched),
             "out_of": next.score.as_ref().map(|s| s.out_of),
             "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
+            "source_file": file_of,
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
@@ -412,6 +436,17 @@ mod tests {
         // A function no longer from C leaves the record.
         record_scores(d.path(), &[]);
         assert!(read_scores(d.path()).is_empty());
+    }
+
+    /// A function's file is the split's one whose INCLUDE_ASM line names its disassembly.
+    #[test]
+    fn a_functions_file_is_the_one_naming_its_assembly() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("src/Other.cpp"), "INCLUDE_ASM(\"asm/0_text/00401000_f.s\");\n").unwrap();
+        std::fs::write(d.path().join("src/SArray.h"), "INCLUDE_ASM(\"asm/0_text/0043d330_sub_43d330.s\");\n").unwrap();
+        assert_eq!(split_file_of(d.path(), "asm/0_text/0043d330_sub_43d330.s").as_deref(), Some("src/SArray.h"));
+        assert_eq!(split_file_of(d.path(), "asm/0_text/00500000_g.s"), None);
     }
 
     /// The function in progress comes before any not started, and an unfinished one before

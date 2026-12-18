@@ -159,6 +159,12 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
     let old = at_end(text, old);
     let count = text.matches(old.as_ref()).count();
     match (count, e.replace_all) {
+        // The change is there already: FDNY's builder added the same function to hybrid.json over and
+        // over, each time told only that what it meant to replace wasn't there.
+        (0, _) if new.trim().len() >= 20 && text.contains(new.trim()) => {
+            Err("old_text isn't there, and new_text already is: this change is already made, so there's nothing to do (read the file to see it as it is)"
+                .into())
+        }
         (0, _) => Err(match closest(text, &e.old_text) {
             Some(near) => format!("old_text isn't there (copy the text from the file exactly); {near}"),
             None => "old_text isn't there (read the file again and copy it exactly)".into(),
@@ -590,6 +596,17 @@ mod tests {
         std::fs::write(&a, "int f(void)\n{\n    return 0;\n}").unwrap();
         call(&e, "build_file_edit", json!({"path": "app/a.c", "old_text": "    return 0;\n}\n", "new_text": "    return 1;\n}\n"})).unwrap();
         assert!(std::fs::read_to_string(&a).unwrap().contains("return 1;"));
+    }
+
+    /// An edit already made is said to be made, not that its old text is missing.
+    #[test]
+    fn an_edit_already_made_is_said_to_be() {
+        let edit = |old: &str, new: &str| OneEdit { path: None, old_text: old.into(), new_text: new.into(), replace_all: false, regex: false };
+        let text = "  \"functions\": [\n    {\"entry\": \"0x47a38d\"}\n  ]\n}";
+        let made = apply(text, &edit("  \"functions\": []\n}", "  \"functions\": [\n    {\"entry\": \"0x47a38d\"}\n  ]\n}")).unwrap_err();
+        assert!(made.contains("already made"), "{made}");
+        let missing = apply(text, &edit("  \"symbols\": {}", "  \"symbols\": {\"a\": 1, \"b\": 2, \"c\": 3}")).unwrap_err();
+        assert!(!missing.contains("already made"), "{missing}");
     }
 
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes

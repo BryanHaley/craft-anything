@@ -720,10 +720,18 @@ fn inline_assembly(source: &Path, persons: &BTreeSet<String>) -> Option<String> 
             }
         }
     }
+    // The split's INCLUDE_ASM is nothing in a hybrid build (CRAFT_HYBRID): the function it names is
+    // linked from its assembly, so a file of the split's still holding other functions' lines builds.
     uses.into_iter()
-        .find(|(w, _, whole)| (ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)) && !persons.contains(whole))
+        .find(|(w, _, whole)| w != SPLIT_ASM_MACRO && (ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)) && !persons.contains(whole))
         .map(|(w, at, _)| format!("{at}: {w}"))
 }
+
+/// The split's macro for a function still in assembly (`include/context.h`).
+pub(crate) const SPLIT_ASM_MACRO: &str = "INCLUDE_ASM";
+
+/// Defined in every hybrid compile, where the split's `INCLUDE_ASM` is nothing.
+const HYBRID_DEFINE: &str = "CRAFT_HYBRID";
 
 /// The processor's register names, which name nothing in a program's own source.
 const REGISTER_NAMES: &[&str] = &[
@@ -1026,6 +1034,7 @@ fn compile(
     // Its language, from its name: FDNY's game is C++, and its files are named as its authors
     // named them (`evergame.cpp`, `SArray.h`).
     flags.extend(language_flags(&rec.compiler.family, &f.source, split_is_cpp(folder)));
+    flags.push(if rec.compiler.family == "msvc" { format!("/D{HYBRID_DEFINE}") } else { format!("-D{HYBRID_DEFINE}") });
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
     let mut steps: Vec<(Vec<String>, Runs, String)> = vec![(command_for(&template, &flags, &source, &compiled), runs.clone(), compiled.clone())];
@@ -2126,14 +2135,17 @@ mod tests {
                 panic!("{e}");
             }
         };
-        put("ctx.h", "#define INCLUDE_ASM(file) __asm__(\".include \" file)\nint g;\n");
+        put("ctx.h", "#define INCLUDE_ASM(file) __asm__(\".include \" file)\n#define RAW(x) __asm__(x)\nint g;\n");
         put("clean.c", "#include \"ctx.h\"\n/* __asm here is a comment */\nconst char *s = \"_emit\";\nint f(void) { return g; }\n");
         put("direct.c", "int f(void) {\n  __asm { mov eax, 1 }\n}\n");
-        put("macro.c", "#include \"ctx.h\"\nINCLUDE_ASM(\"asm/f.s\");\n");
+        put("macro.c", "#include \"ctx.h\"\nRAW(\"nop\");\n");
+        // The split's own file, one function in C among others still in assembly, builds.
+        put("split.cpp", "#include \"ctx.h\"\nINCLUDE_ASM(\"asm/f.s\");\nint h(void) { return g; }\n");
         let none = BTreeSet::new();
         assert_eq!(inline_assembly(&f.join("clean.c"), &none), None);
         assert!(inline_assembly(&f.join("direct.c"), &none).is_some_and(|w| w.ends_with(":2: __asm")));
-        assert!(inline_assembly(&f.join("macro.c"), &none).is_some_and(|w| w.ends_with("INCLUDE_ASM")));
+        assert!(inline_assembly(&f.join("macro.c"), &none).is_some_and(|w| w.ends_with("RAW")));
+        assert_eq!(inline_assembly(&f.join("split.cpp"), &none), None);
     }
 
     const MOVED: &str = "SECTIONS\n{\n  .o0 0x1000 : AT(0x0) {\n    *(.f_0)\n  }\n  .moved 0x9000 : AT(0x8000) {\n    __moved_start = .;\n    *(.p_0)\n    . += 0x10;\n    *(.p_40)\n    *(.p_48)\n    . += 0x10;\n    __moved_end = .;\n  }\n  __moved_vma = ADDR(.moved);\n  /DISCARD/ : { *(.comment) }\n}\n";

@@ -517,7 +517,7 @@ pub fn skeleton(cx: &Context, split: &Split, mode: Mode, extra: &[&str]) -> Vec<
     let mut h = String::from("/* What the disassembly says about names and types. Every guess says what it came from. */\n");
     let _ = writeln!(
         h,
-        "#ifndef CONTEXT_H\n#define CONTEXT_H\ntypedef {reg_t} reg_t;\n/* A function still in assembly: its file, assembled where the C file is. */\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n"
+        "#ifndef CONTEXT_H\n#define CONTEXT_H\ntypedef {reg_t} reg_t;\n/* A function still in assembly: its file, assembled where the C file is. A hybrid build (CRAFT_HYBRID) links it from its assembly instead, so there it is nothing. */\n#ifdef CRAFT_HYBRID\n#define INCLUDE_ASM(file)\n#else\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n#endif\n"
     );
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut c_of: BTreeMap<u64, String> = BTreeMap::new();
