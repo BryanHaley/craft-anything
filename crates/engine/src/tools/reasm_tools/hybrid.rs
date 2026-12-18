@@ -1483,7 +1483,20 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
     ctx.report(None, "Assembling and linking the hybrid build");
-    let built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+    let mut built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+    // C that calls the system through a declaration with dllimport (any Windows header's) reads the
+    // function from the original's import slot, `__imp__Name@N`: FDNY's Genesis C calling
+    // QueryPerformanceCounter failed to link on it. The import table gives each slot; the name's
+    // decoration is the C's own, so the slots are named after the link says which it wants.
+    if let Some((_, why)) = &built.failed {
+        let slots = import_slots(folder, m, &undefined_names(why));
+        if !slots.is_empty() {
+            provide.extend(slots);
+            let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
+            write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
+            built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+        }
+    }
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
     write(&folder.join(sname), stext.as_bytes())?;
     let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags, "best_effort": rec.best_effort});
@@ -1605,6 +1618,32 @@ fn placeholders_in(text: &str) -> Vec<String> {
 }
 
 /// The names a link error says nothing defines.
+/// The original's import slots for the undefined `__imp_` names a link asked for: each name's
+/// function (without its decoration) looked up in the original's import table.
+fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(String, String)> {
+    let wanted: Vec<(&String, &str)> = undefined
+        .iter()
+        .filter_map(|u| {
+            let base = u.strip_prefix("__imp_")?;
+            let base = base.strip_prefix('_').unwrap_or(base);
+            Some((u, base.split('@').next().unwrap_or(base)))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Ok(data) = std::fs::read(folder.join("original.bin")) else { return Vec::new() };
+    let Ok(h) = craft_anything_formats::pe::headers(&data) else { return Vec::new() };
+    let imports = craft_anything_formats::pe::imports(&data, &h);
+    wanted
+        .into_iter()
+        .filter_map(|(u, base)| {
+            let slot = imports.iter().find(|i| i.name.as_deref() == Some(base))?;
+            symbol_value(m, slot.slot_va).ok().map(|v| (u.clone(), v))
+        })
+        .collect()
+}
+
 fn undefined_names(output: &str) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for l in output.lines() {
