@@ -638,6 +638,59 @@ fn unbuilt_note(history: &[Msg]) -> Option<String> {
     })
 }
 
+/// Calls in a row, the same and answered the same, after which the next isn't run: FDNY's Qwen
+/// builder read one file over 90 times in a row with nothing said between.
+const SAME_CALLS: usize = 3;
+
+/// The calls [`SAME_CALLS`] applies to: ones that only read, whose answer can't change unless
+/// something else does. A build, a command or a check may be run again as it is (a failing build
+/// has a limit of its own, [`MAX_FAILED_BUILDS`]).
+const SAME_CALLS_READS: &[&str] = &[
+    "build_file_read",
+    "build_files_list",
+    "build_files_search",
+    "native_function_disassemble",
+    "native_function_pseudocode",
+    "native_functions_search",
+    "native_match_next",
+];
+
+/// Said instead of running a call made [`SAME_CALLS`] times in a row with the same answer.
+const SAME_CALLS_NOTE: &str = "Not run: you've made this exact call several times in a row and got the same answer each time, and it's all still above. Repeating it won't change it. Take the next step instead: write or change code, build, or move on to the next part of the work.";
+
+/// Whether the last [`SAME_CALLS`] calls in `history` were all `name` with `input`, nothing else
+/// between, each answered the same (a reread note or a refusal counts as the same answer).
+fn same_call_again(history: &[Msg], name: &str, input: &Value) -> bool {
+    if !SAME_CALLS_READS.contains(&name) {
+        return false;
+    }
+    let mut ids = Vec::new();
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        if let Block::ToolUse { id, name: n, input: i } = b {
+            if n != name || i != input {
+                break;
+            }
+            ids.push(id.as_str());
+            if ids.len() == SAME_CALLS {
+                break;
+            }
+        }
+    }
+    if ids.len() < SAME_CALLS {
+        return false;
+    }
+    let answers: Vec<&str> = history
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, content, .. } if ids.contains(&tool_use_id.as_str()) => Some(content.as_str()),
+            _ => None,
+        })
+        .filter(|c| *c != REREAD_NOTE && *c != SAME_CALLS_NOTE)
+        .collect();
+    answers.windows(2).all(|w| same_answer(w[0], w[1]))
+}
+
 /// Whether the latest call of `name` with `input` in `history` was answered with the reread note:
 /// a model that asks again straight after it can't use the copy above (FDNY's Qwen builder, after
 /// a compaction, asked for one file six times in a minute), so it gets the file.
@@ -1217,7 +1270,7 @@ impl AgentLoop {
         let mut empty = 0u32;
         self.failed_builds = 0;
         loop {
-            if self.stop.is_stopped() {
+            if self.stop.stops_before_request() {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
                 break;
             }
@@ -2247,6 +2300,17 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
+            if same_call_again(&self.history, name, input) {
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: id.clone(),
+                    tool: name.clone(),
+                    ok: false,
+                    summary: "Not run: the same call again".into(),
+                    evidence_id: None,
+                });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: SAME_CALLS_NOTE.into(), is_error: true });
+                continue;
+            }
             // `call_tool` runs the tool it names: the feed, the checks and the stall count see that tool.
             let (name, input) = if name == tool_selection::CALL_TOOL {
                 match tool_selection::unwrap_call(input) {
@@ -2644,6 +2708,10 @@ impl Conversation for ApiConversation {
     fn stop(&mut self) {
         self.stop.stop();
         self.cancel.lock().unwrap_or_else(PoisonError::into_inner).cancel();
+    }
+
+    fn stop_between_requests(&mut self) {
+        self.stop.stop_between_requests();
     }
 
     fn is_busy(&self) -> bool {
@@ -5834,6 +5902,28 @@ mod reread_tests {
         assert!(same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) {}")));
         assert!(!same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) { return 1; }")));
         assert!(!same_answer(r#"{"result":{"text":"a"}}"#, r#"{"result":{"text":"b"}}"#));
+    }
+
+    /// The same call answered the same three times in a row isn't run a fourth; a call whose
+    /// answer changes (a status being polled), or another call between, is.
+    #[test]
+    fn a_call_repeated_with_the_same_answer_is_not_run_again() {
+        let input = json!({"path": "a.c"});
+        let mut h = Vec::new();
+        let add = |h: &mut Vec<Msg>, id: &str, answer: &str| {
+            h.push(Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_read".into(), input: input.clone() }] });
+            h.push(Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: answer.into(), is_error: false }] });
+        };
+        add(&mut h, "1", "text");
+        add(&mut h, "2", REREAD_NOTE);
+        assert!(!same_call_again(&h, "build_file_read", &input));
+        add(&mut h, "3", "text");
+        assert!(same_call_again(&h, "build_file_read", &input));
+        let mut polled = Vec::new();
+        for (i, a) in ["running 1", "running 2", "running 3"].iter().enumerate() {
+            add(&mut polled, &i.to_string(), a);
+        }
+        assert!(!same_call_again(&polled, "build_file_read", &input));
     }
 
     /// A read answered with the note last time is answered with the file the next.

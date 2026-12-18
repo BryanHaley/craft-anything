@@ -552,6 +552,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -701,6 +702,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -1736,6 +1738,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         engine: engine.clone(),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -3391,6 +3394,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         engine: Arc::new(Engine::new(s)),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4009,6 +4013,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4054,6 +4059,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4095,6 +4101,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4259,6 +4266,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4307,6 +4315,7 @@ fn a_fallback_read_with_ghidra_installed_does_not_count_and_is_said() {
         engine: Arc::new(Engine::new(session)),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4383,6 +4392,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -4632,6 +4642,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -5115,6 +5126,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -5173,6 +5185,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -5242,6 +5255,7 @@ fn the_builders_conversation_travels_with_the_project() {
         engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -5322,6 +5336,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         engine: Arc::new(Engine::new(s)),
         tx,
         stop: CancelToken::default(),
+        quiet: Arc::default(),
         preview: Arc::default(),
         seen: HashSet::new(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -5418,6 +5433,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             engine: Arc::new(Engine::new(s)),
             tx,
             stop: CancelToken::default(),
+            quiet: Arc::default(),
             preview: Arc::default(),
             seen: HashSet::new(),
             inbox: Inbox::new(ws.inbox_dir()),
@@ -5511,6 +5527,7 @@ fn a_later_run_opens_what_the_builder_opened_last_as_it_opened_it() {
             engine: Arc::new(Engine::new(s)),
             tx,
             stop: CancelToken::default(),
+            quiet: Arc::default(),
             preview: Arc::default(),
             seen: HashSet::new(),
             inbox: Inbox::new(ws.inbox_dir()),
@@ -6521,23 +6538,25 @@ fn a_run_pauses_when_a_pause_is_asked_from_outside() {
     use craft_anything_engine::run_requests::{ask_pause, pause_file};
     let d = tempfile::tempdir().unwrap();
     let inbox = d.path().join("inbox");
-    let wait_for = |stop: &CancelToken, want: bool| {
+    let paused = |quiet: &AtomicBool| quiet.load(std::sync::atomic::Ordering::SeqCst);
+    let wait_for = |quiet: &AtomicBool| {
         let until = Instant::now() + PAUSE_POLL * 4;
-        while Instant::now() < until && stop.is_cancelled() != want {
+        while Instant::now() < until && !paused(quiet) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        stop.is_cancelled()
+        paused(quiet)
     };
     // Left from before: dropped as the run starts, not acted on.
     ask_pause(&inbox).unwrap();
-    let (stop, running) = (CancelToken::default(), Arc::new(AtomicBool::new(true)));
-    watch_pause_requests(inbox.clone(), stop.clone(), running.clone());
+    let (stop, quiet, running) = (CancelToken::default(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    watch_pause_requests(inbox.clone(), stop.clone(), quiet.clone(), running.clone());
     assert!(!pause_file(&inbox).exists(), "the old request is gone");
     std::thread::sleep(PAUSE_POLL + Duration::from_millis(500));
-    assert!(!stop.is_cancelled());
-    // Asked while it runs: it stops.
+    assert!(!paused(&quiet));
+    // Asked while it runs: it pauses once the builder's reply in hand is in, not by stopping now.
     ask_pause(&inbox).unwrap();
-    assert!(wait_for(&stop, true), "the run was stopped");
+    assert!(wait_for(&quiet), "the run was asked to pause");
+    assert!(!stop.is_cancelled(), "without cutting off the reply in hand");
     assert!(!pause_file(&inbox).exists(), "and the request taken");
     running.store(false, std::sync::atomic::Ordering::SeqCst);
 }

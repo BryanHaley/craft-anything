@@ -326,6 +326,10 @@ pub struct Stop {
     tool: Option<craft_anything_engine::CancelToken>,
     /// One request's own stop (it went silent too long), on top of the conversation's.
     request: Option<Arc<AtomicBool>>,
+    /// Stop before the next request, letting the one in hand finish: a model server that keeps
+    /// working on a request its client gave up on holds its only place until it's done (FDNY's
+    /// Qwen4 took up to 51 minutes to answer after each pause).
+    between: Arc<AtomicBool>,
 }
 
 impl Stop {
@@ -342,6 +346,17 @@ impl Stop {
     /// Clear a previous stop (at the start of the next message).
     pub fn reset(&self) {
         self.stopped.store(false, Ordering::SeqCst);
+        self.between.store(false, Ordering::SeqCst);
+    }
+
+    /// Stop before the next request, not during this one.
+    pub fn stop_between_requests(&self) {
+        self.between.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the next request shouldn't be made: stopped, or asked to stop between requests.
+    pub fn stops_before_request(&self) -> bool {
+        self.is_stopped() || self.between.load(Ordering::SeqCst)
     }
 
     /// Whether the conversation or its owning engine tool has requested cancellation.

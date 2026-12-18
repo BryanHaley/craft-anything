@@ -504,6 +504,11 @@ pub trait Conversation: Send {
         self.answer_consent(call_id, false);
     }
     fn stop(&mut self);
+    /// Stop once the reply being waited for is in and its tools have run, before the next request.
+    /// A conversation that can't wait stops now.
+    fn stop_between_requests(&mut self) {
+        self.stop();
+    }
     fn is_busy(&self) -> bool;
 }
 

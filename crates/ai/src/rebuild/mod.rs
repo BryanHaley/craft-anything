@@ -365,6 +365,7 @@ impl RebuildRun {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = CancelToken::default();
+        let quiet: Arc<AtomicBool> = Arc::default();
         let running = Arc::new(AtomicBool::new(true));
         let preview: Arc<Mutex<Option<StaticServer>>> = Arc::default();
         let notes: Arc<Mutex<Vec<Note>>> = Arc::default();
@@ -408,6 +409,7 @@ impl RebuildRun {
             engine: hub.engine.clone(),
             tx,
             stop: stop.clone(),
+            quiet: quiet.clone(),
             preview: preview.clone(),
             seen: HashSet::new(),
             inbox: inbox.clone(),
@@ -425,7 +427,7 @@ impl RebuildRun {
         };
         // A pause asked from outside (`project_run_control`) is watched for here, so it lands
         // wherever the run is (the app, minimized or not, or the CLI) and whatever it's doing.
-        watch_pause_requests(ws.inbox_dir(), stop.clone(), running.clone());
+        watch_pause_requests(ws.inbox_dir(), stop.clone(), quiet, running.clone());
         let r2 = running.clone();
         let key_store = hub.keys.clone();
         std::thread::Builder::new()
@@ -690,6 +692,8 @@ struct Worker {
     engine: Arc<Engine>,
     tx: Sender<RunEvent>,
     stop: CancelToken,
+    /// A pause asked from outside, waiting for the builder's reply in hand ([`watch_pause_requests`]).
+    quiet: Arc<AtomicBool>,
     preview: Arc<Mutex<Option<StaticServer>>>,
     seen: HashSet<String>,
     inbox: Inbox,
@@ -1802,6 +1806,11 @@ impl Worker {
     }
 
     fn converse_turn(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, text: &str, retry: bool) -> Result<String, ToolError> {
+        // A pause asked between turns lands before the next one starts.
+        if self.quiet.load(Ordering::SeqCst) {
+            self.stop.cancel();
+            self.stop.check()?;
+        }
         if retry {
             agent.retry(text);
         } else {
@@ -1818,6 +1827,9 @@ impl Worker {
         loop {
             if self.stop.is_cancelled() {
                 agent.stop();
+            } else if self.quiet.load(Ordering::SeqCst) {
+                // Every time round: the conversation clears its stop as a message starts.
+                agent.stop_between_requests();
             }
             if swept.elapsed() >= VM_SWEEP {
                 swept = std::time::Instant::now();
@@ -1910,6 +1922,10 @@ impl Worker {
                     self.clear_idle_vms(ws);
                     for line in newly_said(&ws.inbox_dir(), &mut said) {
                         self.emit(RunEvent::Step { step: Step::Build, text: line });
+                    }
+                    // A pause that waited for the reply in hand lands now.
+                    if self.quiet.load(Ordering::SeqCst) {
+                        self.stop.cancel();
                     }
                     self.stop.check()?;
                     // An agent-level error (sign-in, crash, limits) ends the run: checking a
@@ -2055,9 +2071,11 @@ impl Worker {
 pub const PAUSE_POLL: Duration = Duration::from_secs(2);
 
 /// Watch `inbox_dir` for a pause request ([`craft_anything_engine::run_requests::ask_pause`]) while
-/// `running`, and stop the run as the Pause button does when one comes. One left from before the
-/// run started doesn't count.
-fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, running: Arc<AtomicBool>) {
+/// `running`, and pause the run when one comes: once the builder's reply in hand is in and its
+/// tools have run (`quiet`), so the model server isn't left working on a request nobody waits for.
+/// Between the builder's turns, it pauses at once. One left from before the run started doesn't
+/// count.
+fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, quiet: Arc<AtomicBool>, running: Arc<AtomicBool>) {
     use craft_anything_engine::run_requests::{now_millis, take_pause};
     let since = now_millis();
     // A request from before this run is dropped now, not acted on.
@@ -2071,7 +2089,7 @@ fn watch_pause_requests(inbox_dir: PathBuf, stop: CancelToken, running: Arc<Atom
                 return;
             }
             if take_pause(&inbox_dir, since) {
-                stop.cancel();
+                quiet.store(true, Ordering::SeqCst);
                 return;
             }
         }
