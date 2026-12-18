@@ -210,7 +210,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_run_control",
             title: "Pause or resume a build",
-            summary: "Pause a project's build, or resume it (where it left off, or with a message for the builder), from outside the app: the desktop app acts on it within a few seconds, as its own Pause and Continue do, and a request made while the app is closed waits until it next starts. Returns where the request was left.",
+            summary: "Pause a project's build, or resume it (where it left off, or with a message for the builder), from outside the app: the desktop app acts on it within a few seconds, as its own Pause and Continue do (a pause once the builder's reply in progress is in, which a slow model can take many minutes over), and a request made while the app is closed waits until it next starts. Returns where the request was left.",
             beginner: "Pauses or continues a build without opening the app.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -351,7 +351,7 @@ fn project_run_control(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let (file, note) = match p.action {
         RunAction::Pause => (
             run_requests::ask_pause(&ws.inbox_dir())?,
-            "The build pauses within a few seconds, wherever it runs; a pause asked while nothing is building is dropped.",
+            "The build pauses within a few seconds of the builder's reply in progress arriving and its tools running (at once between turns), wherever it runs: a model reading a long conversation may take many minutes to reply, and the reply isn't cut short, so the model server isn't left working on a request nobody waits for. A pause asked while nothing is building is dropped.",
         ),
         RunAction::Resume => (
             run_requests::ask(&ctx.session.config_dir(), p.action, &ws.root, message)?,
