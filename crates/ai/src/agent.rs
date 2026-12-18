@@ -606,6 +606,38 @@ fn same_answer(a: &str, b: &str) -> bool {
 /// Said instead of a read that answers exactly as one still above.
 const REREAD_NOTE: &str = "Unchanged: you made this same read earlier in this conversation and its answer, word for word, is still above. Use that one instead of reading again; read again only after it changes. Then move on to writing or changing code with what you have.";
 
+/// C files a matching builder may write into a split (`rebuild/match/<module>/`) before a write
+/// reminds it to build: FDNY's builder wrote seven function files and built none of them.
+const UNBUILT_FILES: usize = 3;
+
+/// A C file in an instruction-matching split.
+fn split_c_file(input: &Value) -> bool {
+    let p = input["path"].as_str().unwrap_or_default().replace('\\', "/");
+    p.contains("match/") && (p.ends_with(".c") || p.ends_with(".cpp"))
+}
+
+/// Said after a split's C file is written when several have been written since the last hybrid
+/// build: how many, and to build before writing more.
+fn unbuilt_note(history: &[Msg]) -> Option<String> {
+    let mut files = BTreeSet::new();
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        if let Block::ToolUse { name, input, .. } = b {
+            if name == "native_reasm_hybrid" {
+                break;
+            }
+            if name == "build_file_write" && split_c_file(input) {
+                files.insert(input["path"].as_str().unwrap_or_default().to_string());
+            }
+        }
+    }
+    (files.len() >= UNBUILT_FILES).then(|| {
+        format!(
+            "Not built yet: {} C files in the split have been written since the last native_reasm_hybrid, so none of them has a score. Build now with native_reasm_hybrid and read each function's score and first difference before writing more.",
+            files.len()
+        )
+    })
+}
+
 /// Whether `history` still holds a call of `name` with `input` whose result is `content`.
 fn read_still_above(history: &[Msg], name: &str, input: &Value, content: &str) -> bool {
     let ids: Vec<&str> = history
@@ -2243,6 +2275,11 @@ impl AgentLoop {
                 REREAD_NOTE.to_string()
             } else {
                 content
+            };
+            // A matching builder writing function after function without building is told so.
+            let content = match (ok && name == "build_file_write" && split_c_file(input)).then(|| unbuilt_note(&self.history)).flatten() {
+                Some(note) => format!("{content}\n{note}"),
+                None => content,
             };
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
@@ -5780,5 +5817,21 @@ mod reread_tests {
         assert!(same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) {}")));
         assert!(!same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) { return 1; }")));
         assert!(!same_answer(r#"{"result":{"text":"a"}}"#, r#"{"result":{"text":"b"}}"#));
+    }
+
+    /// Writes of a split's C files since the last hybrid build are counted; a build resets them.
+    #[test]
+    fn writing_split_c_files_without_building_is_noted() {
+        let call = |name: &str, path: &str| Msg {
+            role: Speaker::Assistant,
+            blocks: vec![Block::ToolUse { id: "x".into(), name: name.into(), input: json!({"path": path}) }],
+        };
+        let mut h: Vec<Msg> = ["a", "b"].iter().map(|f| call("build_file_write", &format!("rebuild/match/M/src/{f}.c"))).collect();
+        assert!(unbuilt_note(&h).is_none());
+        h.push(call("build_file_write", "rebuild/match/M/src/c.c"));
+        assert!(unbuilt_note(&h).is_some());
+        h.push(call("native_reasm_hybrid", ""));
+        h.push(call("build_file_write", "rebuild/match/M/src/d.c"));
+        assert!(unbuilt_note(&h).is_none());
     }
 }
