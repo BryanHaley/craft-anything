@@ -83,6 +83,21 @@ fn hex_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Er
     })
 }
 
+/// An address in hybrid.json, as a number or a hex string (`"0x1002c240"`): FDNY's builder,
+/// editing the file by hand, wrote hex and was refused, and converting to decimal by hand it got
+/// geEngine_EndFrame's entry wrong.
+fn address_in_record<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let text = hex_or_number(d)?;
+    address(&text).ok_or_else(|| serde::de::Error::custom(format!("{text:?} isn't an address (a number, or hex like \"0x1002c240\")")))
+}
+
+/// hybrid.json's symbols, each address a number or a hex string.
+fn symbols_in_record<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct At(#[serde(deserialize_with = "address_in_record")] u64);
+    Ok(BTreeMap::<String, At>::deserialize(d)?.into_iter().map(|(k, At(v))| (k, v)).collect())
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HybridParams {
@@ -155,7 +170,7 @@ pub struct Record {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// The C's names for the original's functions and data, by address.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "symbols_in_record")]
     pub symbols: BTreeMap<String, u64>,
     pub functions: Vec<Function>,
 }
@@ -171,6 +186,7 @@ pub struct Compiler {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Function {
+    #[serde(deserialize_with = "address_in_record")]
     pub entry: u64,
     /// The split's name for it.
     pub name: String,
@@ -1796,6 +1812,19 @@ fn keyword_before_type(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hybrid.json read back takes addresses as numbers or hex strings alike.
+    #[test]
+    fn a_records_addresses_may_be_hex() {
+        let text = r#"{"version":1,"compiler":{"family":"msvc","program":"cl","runs_in":"host"},"flags":[],"flags_from":"",
+            "symbols":{"SubLarge":"0x1002c240","Engine_Tick":268582128},
+            "functions":[{"entry":"0x100260e0","name":"geEngine_EndFrame","source":"a.c","symbol":"geEngine_EndFrame","from":"c"}]}"#;
+        let r: Record = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.functions[0].entry, 0x100260e0);
+        assert_eq!(r.symbols.get("SubLarge"), Some(&0x1002c240));
+        assert_eq!(r.symbols.get("Engine_Tick"), Some(&268582128));
+        assert!(serde_json::from_str::<Record>(&text.replace("0x1002c240", "nope")).is_err());
+    }
 
     /// A function that reads ecx and edx before setting them and pops its stack arguments is
     /// __fastcall; one that sets ecx first and pops nothing is __cdecl; popping alone is __stdcall.
