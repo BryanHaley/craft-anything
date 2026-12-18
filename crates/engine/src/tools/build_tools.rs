@@ -1071,9 +1071,55 @@ pub(super) fn syntax_said(ws: &Workspace, path: &Path) -> Option<Value> {
     if !really_inside(&ws.app_dir(), path) {
         return None;
     }
-    let said = crate::lint::c_syntax(path, ws.tools_dir().as_deref())?;
-    let clean = said["checked"] == true && said["errors"].as_array().is_some_and(Vec::is_empty);
-    (!clean).then_some(said)
+    let comments = process_comments(path);
+    let said = crate::lint::c_syntax(path, ws.tools_dir().as_deref());
+    let clean = said.as_ref().is_none_or(|s| s["checked"] == true && s["errors"].as_array().is_some_and(Vec::is_empty));
+    if clean && comments.is_empty() {
+        return None;
+    }
+    let mut said = said.unwrap_or_else(|| json!({}));
+    if !comments.is_empty() {
+        said["comments"] = json!({"note": PROCESS_COMMENTS_NOTE, "lines": comments});
+    }
+    Some(said)
+}
+
+/// Words in a comment that tell how the code was made rather than what it does: FDNY's builder
+/// ended nearly every comment with "as the .s does".
+const PROCESS_WORDS: &[&str] =
+    &[".s does", "the .s", ".s file", "disassembl", "decompil", "ghidra", "pseudo-c", "pseudocode", "the asm", "assembly does", "as the assembly"];
+
+/// The most comment lines a write's answer quotes.
+const PROCESS_SHOWN: usize = 8;
+
+const PROCESS_COMMENTS_NOTE: &str = "These comments tell how the code was made (the disassembly, the .s file, the decompiler). A comment says what the code does and why, in the program's own terms, as its author would have written it, or nothing: rewrite or remove them.";
+
+/// The comment lines in a C or C++ file that talk about the disassembly or the decompiler, as
+/// `line: text`.
+fn process_comments(path: &Path) -> Vec<String> {
+    let c_like = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["c", "h", "cpp", "cc", "hpp", "cxx"].contains(&e.to_ascii_lowercase().as_str()));
+    let Some(text) = c_like.then(|| std::fs::read_to_string(path).ok()).flatten() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (n, line) in text.lines().enumerate() {
+        let comment = if in_block { Some(line) } else { line.find("/*").or_else(|| line.find("//")).map(|i| &line[i..]) };
+        if line.contains("/*") {
+            in_block = true;
+        }
+        if in_block && line.contains("*/") {
+            in_block = false;
+        }
+        let Some(c) = comment else { continue };
+        let lower = c.to_ascii_lowercase();
+        if PROCESS_WORDS.iter().any(|w| lower.contains(w)) {
+            if out.len() < PROCESS_SHOWN {
+                out.push(format!("{}: {}", n + 1, line.trim()));
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn write_checked(ctx: &mut Ctx<'_>, path: &Path, content: &str) -> Result<(), ToolError> {
@@ -1852,6 +1898,18 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Comments that narrate the disassembly or the decompiler are found; ones about what the code
+    /// does, and the same words outside a comment, aren't.
+    #[test]
+    fn comments_about_how_the_code_was_made_are_found() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a.c");
+        std::fs::write(&f, "/* Allocate a handle from the pool, as the .s does. */\nint x; /* the pool's size */\nconst char *s = \"decompiled\";\n/* from Ghidra's\n   output */\n").unwrap();
+        let found = process_comments(&f);
+        assert!(found.iter().any(|l| l.starts_with("1:")) && found.iter().any(|l| l.starts_with("4:")), "{found:?}");
+        assert!(!found.iter().any(|l| l.starts_with("2:") || l.starts_with("3:")), "{found:?}");
+    }
     use crate::inbox::InboxDir;
     use crate::workspace::{ExistingFiles, TargetRef};
     use crate::{CallOptions, Caller, Consent, Engine};

@@ -126,6 +126,10 @@ Read each function as a reviewer would, looking for:
   imports), and keep functions short enough to read at once.
 - **Comments say what the code does and why,** especially where it matches something unusual in
   the original. They never tell the story of debugging it ("tried X, didn't work").
+- **Comments read as the author's own,** in the program's terms. They never say how the code was
+  made: no "as the .s does", "from the disassembly", "the decompiled C", "matches the assembly" or
+  "to match the original". A comment that only repeats what the next line says, or adds that the
+  original does the same, is left out: every line of a rebuild does what the original does.
 - **No dead code:** no commented-out blocks, no functions kept only to keep an import or item
   alive, and no `allow(dead_code)` or similar attributes to quiet warnings. Fix what a warning or
   lint (for Rust, Clippy) points at, rather than silencing it.
