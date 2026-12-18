@@ -1898,6 +1898,26 @@ impl AgentLoop {
         Some((given, note))
     }
 
+    /// For a `call_tool` call naming search_tools or call_tool itself: the call of the tool its last
+    /// search was for, with the input it last gave that tool. FDNY's Qwen builder searched for
+    /// native_reasm_hybrid, then sent `call_tool {"tool": "search_tools"}` fourteen times, told only
+    /// to call search_tools directly.
+    fn searched_call_note(&self, input: &Value) -> Option<String> {
+        let named = input.get("tool").and_then(Value::as_str).map(str::trim)?;
+        if named != tool_selection::SEARCH_TOOL && named != tool_selection::CALL_TOOL {
+            return None;
+        }
+        let query = self.history.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|b| match b {
+            Block::ToolUse { name, input, .. } if name == tool_selection::SEARCH_TOOL => input.get("query").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        })?;
+        let tool = query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| self.host.toolset_of(w).is_some())?;
+        let arguments = last_input_of(&self.history, tool).unwrap_or_else(|| json!({}));
+        Some(format!(
+            "Your last search was for {tool}. To run it: {{\"tool\": \"{tool}\", \"arguments\": {arguments}}} as this call's input (the arguments are those you last gave it; change them as needed)."
+        ))
+    }
+
     /// `content` with [`call_shape_note`] for `name` after it.
     fn with_call_shape(&self, name: &str, content: String, bare: bool) -> String {
         let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
@@ -2611,7 +2631,11 @@ impl AgentLoop {
                 match tool_selection::unwrap_call(input) {
                     Ok(call) => call,
                     Err(e) => {
-                        out.push(Block::ToolResult { tool_use_id: id.clone(), content: error_text(&e), is_error: true });
+                        let mut content = error_text(&e);
+                        if let Some(note) = self.searched_call_note(input) {
+                            content = format!("{content}\n{note}");
+                        }
+                        out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: true });
                         continue;
                     }
                 }
@@ -4665,6 +4689,22 @@ pub(crate) mod tests {
     }
 
     /// A loop over these messages with `compact` on its one backend, which answers with `answers`.
+    /// call_tool sent to run search_tools is shown the call of the tool its last search was for.
+    #[test]
+    fn call_tool_on_search_tools_is_shown_the_searched_tools_call() {
+        let use_ = |name: &str, input: Value| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: "x".into(), name: name.into(), input }] };
+        let history = vec![
+            use_("call_tool", json!({"tool": "build_file_read", "arguments": {"path": "rebuild/a.c"}})),
+            use_("search_tools", json!({"query": "build_file_read again"})),
+        ];
+        let (mut agent, _events, _host) = compacting_loop(history, 100_000, 1, vec![]);
+        let note = agent.searched_call_note(&json!({"tool": "search_tools"})).unwrap_or_default();
+        assert!(note.contains("\"tool\": \"build_file_read\"") && note.contains("rebuild/a.c"), "{note}");
+        assert_eq!(agent.searched_call_note(&json!({"tool": "build_file_read"})), None, "only a call naming the loop's own tools");
+        agent.history.push(use_("search_tools", json!({"query": "nothing known"})));
+        assert_eq!(agent.searched_call_note(&json!({"tool": "search_tools"})), None);
+    }
+
     fn compacting_loop(history: Vec<Msg>, budget: u64, keep: usize, answers: Vec<&str>) -> (AgentLoop, std::sync::mpsc::Receiver<AgentEvent>, Arc<FakeHost>) {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let turns = answers.into_iter().map(|a| turn(vec![Block::Text { text: a.into() }], StopReason::EndTurn)).collect();
