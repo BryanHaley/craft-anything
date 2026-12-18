@@ -114,37 +114,48 @@ pub(crate) fn record_scores(folder: &Path, scored: &[Value]) {
     write_scores(folder, &new);
 }
 
-/// The folder the person's own source is in: the rebuild folder holding `match/`.
-fn persons_tree(folder: &Path) -> Option<PathBuf> {
-    folder.ancestors().find(|a| a.file_name().is_some_and(|n| n == "match")).and_then(Path::parent).map(Path::to_path_buf)
+/// The project folder above a split's folder (`<project>/rebuild/match/<module>`), and where the
+/// person's own source may be: the rebuild folder outside Craft Anything's folders in it, and the
+/// project's supporting/ folder. FDNY's Genesis3D source started in rebuild/ and moved to
+/// supporting/genesis3d, as source to adapt from rather than the rebuild itself.
+fn persons_trees(folder: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let rebuild = folder.ancestors().find(|a| a.file_name().is_some_and(|n| n == "match")).and_then(Path::parent)?;
+    let project = rebuild.parent()?;
+    let trees = [rebuild.to_path_buf(), project.join("supporting")].into_iter().filter(|t| t.is_dir()).collect();
+    Some((project.to_path_buf(), trees))
 }
 
 /// Where the person's source (outside Craft Anything's folders) defines each of `names`: the first
-/// file and line with `name(` at the start of a definition.
-fn persons_definitions(tree: &Path, names: &BTreeSet<String>) -> BTreeMap<String, String> {
+/// file and line with `name(` at the start of a definition, relative to `project`.
+fn persons_definitions(project: &Path, trees: &[PathBuf], names: &BTreeSet<String>) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     if names.is_empty() {
         return found;
     }
     let Ok(word) = regex::Regex::new(r"([A-Za-z_]\w*)\s*\(") else { return found };
-    let mut dirs = vec![tree.to_path_buf()];
+    let mut dirs: Vec<PathBuf> = trees.to_vec();
     let mut seen = 0usize;
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
-            seen += 1;
-            if seen > 20_000 {
-                return found;
-            }
             let path = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                if !name.starts_with('.') && !(dir == tree && ["match", "accuracy"].contains(&name.as_str())) {
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let ext = path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+            // Only folders and source count: supporting/ may hold thousands of frames or logs.
+            if is_dir || ["c", "cc", "cpp", "cxx"].contains(&ext.as_str()) {
+                seen += 1;
+                if seen > 20_000 {
+                    return found;
+                }
+            }
+            if is_dir {
+                let crafts = dir.file_name().is_some_and(|n| n == "rebuild") && ["match", "accuracy"].contains(&name.as_str());
+                if !name.starts_with('.') && !crafts {
                     dirs.push(path);
                 }
                 continue;
             }
-            let ext = path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
             if !["c", "cc", "cpp", "cxx"].contains(&ext.as_str()) || e.metadata().map_or(true, |m| m.len() > 4 << 20) {
                 continue;
             }
@@ -158,8 +169,8 @@ fn persons_definitions(tree: &Path, names: &BTreeSet<String>) -> BTreeMap<String
                 for c in word.captures_iter(line) {
                     let w = &c[1];
                     if names.contains(w) && !found.contains_key(w) {
-                        let rel = path.strip_prefix(tree).unwrap_or(&path).display().to_string().replace('\\', "/");
-                        found.insert(w.to_string(), format!("rebuild/{rel}:{}", n + 1));
+                        let rel = path.strip_prefix(project).unwrap_or(&path).display().to_string().replace('\\', "/");
+                        found.insert(w.to_string(), format!("{rel}:{}", n + 1));
                     }
                 }
             }
@@ -199,7 +210,7 @@ fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let name_of = |entry: u64, split: &str| given.get(&entry).cloned().unwrap_or_else(|| split.to_string());
     // Names the split didn't make up (`sub_…`) may be the person's own function names.
     let named: BTreeSet<String> = own.iter().map(|f| name_of(f.entry, &f.name)).filter(|n| !n.starts_with("sub_")).collect();
-    let sources = persons_tree(folder).map(|t| persons_definitions(&t, &named)).unwrap_or_default();
+    let sources = persons_trees(folder).map(|(p, t)| persons_definitions(&p, &t, &named)).unwrap_or_default();
     let mut out: Vec<Row> = own
         .iter()
         .map(|f| {
@@ -305,6 +316,7 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "matched": next.score.as_ref().map(|s| s.matched),
             "out_of": next.score.as_ref().map(|s| s.out_of),
             "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
+            "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "persons_source": next.source,
         },
         "cycle": CYCLE,
@@ -384,13 +396,16 @@ mod tests {
     #[test]
     fn the_persons_definition_of_a_function_is_found() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("Engine")).unwrap();
+        let src = d.path().join("supporting/genesis3d/Engine");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(d.path().join("rebuild/match/D.dll")).unwrap();
         std::fs::write(
-            d.path().join("Engine/drv.c"),
+            src.join("drv.c"),
             "BOOL DriverHook(DRV_Driver **d);\nvoid f(void)\n{\n    DriverHook(0);\n}\nBOOL DriverHook(DRV_Driver **d)\n{\n    return 1;\n}\n",
         )
         .unwrap();
         let names: BTreeSet<String> = ["DriverHook".to_string()].into();
-        assert_eq!(persons_definitions(d.path(), &names).get("DriverHook").map(String::as_str), Some("rebuild/Engine/drv.c:6"));
+        let (project, trees) = persons_trees(&d.path().join("rebuild/match/D.dll")).unwrap_or_default();
+        assert_eq!(persons_definitions(&project, &trees, &names).get("DriverHook").map(String::as_str), Some("supporting/genesis3d/Engine/drv.c:6"));
     }
 }
