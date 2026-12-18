@@ -164,6 +164,14 @@ fn address(s: &str) -> Option<u64> {
     u64::from_str_radix(t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t), 16).ok()
 }
 
+/// The address in a name that carries one (`A_10018650`, `sub_10008990`, `FUN_10008990`,
+/// `DAT_1001f040`): such a symbol's address is its name's, whatever value was given for it (FDNY's
+/// builder sent every value as `": 268535376"` and the build failed on the first).
+fn address_in_name(name: &str) -> Option<u64> {
+    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
+    (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
 fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
@@ -289,7 +297,9 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         if !symbol_ok(name) {
             return Err(ToolError::invalid(format!("{name:?} isn't a name a linker can use")));
         }
-        let v = address(a).ok_or_else(|| ToolError::invalid(format!("{a:?} (for {name}) isn't an address")))?;
+        let v = address_in_name(name)
+            .or_else(|| address(a))
+            .ok_or_else(|| ToolError::invalid(format!("{a:?} (for {name}) isn't an address: give it in hex, as \"0x10018650\"")))?;
         rec.symbols.insert(name.clone(), v);
     }
     for f in &p.functions {
@@ -520,7 +530,24 @@ fn label_uses(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The environment for a compiler run here: its own folder first on PATH (its DLLs are there).
+/// The header and library folders of a compiler installed as `<root>\\bin\\cl.exe`, as its own
+/// setup script would set INCLUDE and LIB: `<root>\\include` first, then each `<root>\\*\\include`
+/// (the SDKs installed beside it), and the same for `lib`. FDNY's Visual C++ .NET 2002 was run
+/// with neither set and couldn't find windows.h.
+fn install_folders(program: &str) -> Option<(String, String)> {
+    let root = Path::new(program).parent()?.parent()?;
+    root.join("include").is_dir().then_some(())?;
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    subs.sort();
+    let list = |leaf: &str| {
+        let found = std::iter::once(root.join(leaf)).chain(subs.iter().map(|s| s.join(leaf))).filter(|p| p.is_dir());
+        std::env::join_paths(found).map(|j| j.to_string_lossy().into_owned()).unwrap_or_default()
+    };
+    Some((list("include"), list("lib")))
+}
+
+/// The environment for a compiler run here: its own folder first on PATH (its DLLs are there),
+/// and, when not given, INCLUDE and LIB from its install (`install_folders`).
 fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = given.clone();
     if matches!(runs, Runs::Host)
@@ -530,6 +557,15 @@ fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) ->
         let rest = std::env::var_os("PATH").unwrap_or_default();
         if let Ok(j) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest))) {
             env.insert("PATH".into(), j.to_string_lossy().into_owned());
+        }
+    }
+    if matches!(runs, Runs::Host)
+        && !env.keys().any(|k| k.eq_ignore_ascii_case("INCLUDE"))
+        && let Some((include, lib)) = install_folders(program)
+    {
+        env.insert("INCLUDE".into(), include);
+        if !env.keys().any(|k| k.eq_ignore_ascii_case("LIB")) {
+            env.insert("LIB".into(), lib);
         }
     }
     env
@@ -1458,6 +1494,32 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compiler installed as `<root>/bin/cl` gets its root's headers first, then those of the
+    /// SDKs installed beside it; one without an include folder gets none.
+    #[test]
+    fn a_compilers_install_gives_its_headers() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["bin", "include", "PlatformSDK/include", "PlatformSDK/lib", "lib"] {
+            std::fs::create_dir_all(d.path().join(f)).unwrap();
+        }
+        let cl = d.path().join("bin").join("cl.exe");
+        let (include, lib) = install_folders(&cl.to_string_lossy()).unwrap();
+        let inc: Vec<PathBuf> = std::env::split_paths(&include).collect();
+        assert_eq!(inc.first(), Some(&d.path().join("include")));
+        assert!(inc.contains(&d.path().join("PlatformSDK").join("include")));
+        assert!(std::env::split_paths(&lib).count() == 2);
+        assert!(install_folders(&d.path().join("bin").join("x").join("cl.exe").to_string_lossy()).is_none());
+    }
+
+    /// A name that carries its address gives it; other names don't.
+    #[test]
+    fn an_address_named_symbol_takes_its_address_from_its_name() {
+        assert_eq!(address_in_name("A_10018650"), Some(0x1001_8650));
+        assert_eq!(address_in_name("sub_10008990"), Some(0x1000_8990));
+        assert_eq!(address_in_name("THandle_Create"), None);
+        assert_eq!(address_in_name("A_"), None);
+    }
 
     /// C with assembly in it, directly or through a macro from a header it includes, isn't built
     /// as C (it would match by being the original's instructions); a header that only defines
