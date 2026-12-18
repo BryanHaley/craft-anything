@@ -85,6 +85,19 @@ fn by_file(findings: &[lint::Finding]) -> Vec<Value> {
     rows.into_iter().map(|(file, n)| json!({"file": file, "findings": n})).collect()
 }
 
+/// The folder a split's own C is written in (`match/<module>/`), as the hybrid build names it.
+const SPLIT: &str = "match";
+
+/// What a lint covers: a split's `match/` when the app has one and the call names nothing outside
+/// it, since the rest of such an app is the person's source the builder adapts from (FDNY's
+/// builder spent 129 s linting the original engine, its own C lost among those findings);
+/// otherwise the whole app. Returns the folder, and the prefix its findings' paths need.
+fn lint_scope(app: &std::path::Path, file: Option<&str>) -> (std::path::PathBuf, Option<&'static str>) {
+    let file = file.map(|f| f.trim().replace('\\', "/").trim_start_matches("./").to_string());
+    let inside = file.as_deref().is_none_or(|f| f == SPLIT || f.starts_with(&format!("{SPLIT}/")));
+    if inside && app.join(SPLIT).is_dir() { (app.join(SPLIT), Some(SPLIT)) } else { (app.to_path_buf(), None) }
+}
+
 fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: LintParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -92,8 +105,14 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let cancel = ctx.cancel.clone();
     ctx.report(None, "Linting the app's code…");
     let run = Run { timeout: LINT_LIMIT, cancel: Arc::new(move || cancel.is_cancelled()), conf_dir: conf_dir(&ws), clang_tidy: true, compiler: None };
-    let mut report = lint::lint(&ws.app_dir(), &run);
-    crate::cited::add_to(&mut report, &ws.app_dir(), &crate::cited::originals(ctx.session));
+    let (root, prefix) = lint_scope(&ws.app_dir(), p.file.as_deref());
+    let mut report = lint::lint(&root, &run);
+    crate::cited::add_to(&mut report, &root, &crate::cited::originals(ctx.session));
+    if let Some(prefix) = prefix {
+        for f in &mut report.findings {
+            f.file = format!("{prefix}/{}", f.file);
+        }
+    }
     let chosen = select(&report.findings, p.rule.as_deref(), p.file.as_deref());
     let offset = p.offset.unwrap_or(0);
     let page: Vec<&&lint::Finding> = chosen.iter().skip(offset).take(PAGE).collect();
@@ -107,6 +126,11 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     });
     if !report.unlinted.is_empty() {
         v["unlinted"] = json!(report.unlinted);
+    }
+    if let Some(prefix) = prefix {
+        v["scope"] = json!(format!(
+            "Linted {prefix}/ only: the C you write for the split. The rest of the app is the person's source, which you adapt from; name a file or folder outside {prefix}/ to lint it."
+        ));
     }
     if offset + page.len() < chosen.len() {
         v["next_offset"] = json!(offset + page.len());
@@ -153,6 +177,19 @@ mod tests {
     use crate::{CallOptions, Caller, Consent, Engine};
     use serde_json::json;
     use std::sync::Arc;
+
+    /// A split's `match/` is linted alone unless the call names something outside it; an app
+    /// without one is linted whole.
+    #[test]
+    fn a_split_app_lints_its_match_folder_unless_asked_for_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        assert_eq!(super::lint_scope(app, None), (app.to_path_buf(), None), "no split: the whole app");
+        std::fs::create_dir_all(app.join("match/M.dll/src")).unwrap();
+        assert_eq!(super::lint_scope(app, None), (app.join("match"), Some("match")));
+        assert_eq!(super::lint_scope(app, Some("match\\M.dll\\src")).0, app.join("match"));
+        assert_eq!(super::lint_scope(app, Some("Engine/")), (app.to_path_buf(), None), "asked for the person's source");
+    }
 
     /// A project with only a web page: nothing to lint, so it passes with nothing run.
     #[test]
