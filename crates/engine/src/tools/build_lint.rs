@@ -122,11 +122,25 @@ const SPLIT: &str = "match";
 /// What a lint covers: a split's `match/` when the app has one and the call names nothing outside
 /// it, since the rest of such an app is the person's source the builder adapts from (FDNY's
 /// builder spent 129 s linting the original engine, its own C lost among those findings);
-/// otherwise the whole app. Returns the folder, and the prefix its findings' paths need.
-fn lint_scope(app: &std::path::Path, file: Option<&str>) -> (std::path::PathBuf, Option<&'static str>) {
-    let file = file.map(|f| f.trim().replace('\\', "/").trim_start_matches("./").to_string());
+/// otherwise the whole app. A folder (or a file's folder) named inside `match/` is linted alone:
+/// FDNY's builder linted match/Genesis.dll/src, the whole of match/ was linted, its first 300
+/// findings kept were D3DDrv's, and Genesis's were cut before it saw any. Returns the folder, and
+/// the prefix its findings' paths need.
+fn lint_scope(app: &std::path::Path, file: Option<&str>) -> (std::path::PathBuf, Option<String>) {
+    let file = file.map(|f| f.trim().replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string());
     let inside = file.as_deref().is_none_or(|f| f == SPLIT || f.starts_with(&format!("{SPLIT}/")));
-    if inside && app.join(SPLIT).is_dir() { (app.join(SPLIT), Some(SPLIT)) } else { (app.to_path_buf(), None) }
+    if !(inside && app.join(SPLIT).is_dir()) {
+        return (app.to_path_buf(), None);
+    }
+    let named = file.filter(|f| f != SPLIT && !f.split('/').any(|p| p == ".."));
+    let folder = named.and_then(|f| {
+        let at = app.join(&f);
+        if at.is_dir() { Some(f) } else { f.rsplit_once('/').map(|(d, _)| d.to_string()).filter(|d| app.join(d).is_dir()) }
+    });
+    match folder {
+        Some(f) => (app.join(&f), Some(f)),
+        None => (app.join(SPLIT), Some(SPLIT.to_string())),
+    }
 }
 
 /// A file or folder as the findings name it, relative to the app: one given from the project
@@ -158,7 +172,7 @@ fn build_lint_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let (root, prefix) = lint_scope(&ws.app_dir(), file.as_deref());
     let mut report = lint::lint(&root, &run);
     crate::cited::add_to(&mut report, &root, &crate::cited::originals(ctx.session));
-    if let Some(prefix) = prefix {
+    if let Some(prefix) = &prefix {
         for f in &mut report.findings {
             f.file = format!("{prefix}/{}", f.file);
         }
@@ -253,8 +267,14 @@ mod tests {
         let app = dir.path();
         assert_eq!(super::lint_scope(app, None), (app.to_path_buf(), None), "no split: the whole app");
         std::fs::create_dir_all(app.join("match/M.dll/src")).unwrap();
-        assert_eq!(super::lint_scope(app, None), (app.join("match"), Some("match")));
-        assert_eq!(super::lint_scope(app, Some("match\\M.dll\\src")).0, app.join("match"));
+        assert_eq!(super::lint_scope(app, None), (app.join("match"), Some("match".to_string())));
+        assert_eq!(
+            super::lint_scope(app, Some("match\\M.dll\\src")),
+            (app.join("match/M.dll/src"), Some("match/M.dll/src".to_string())),
+            "one module's C alone"
+        );
+        assert_eq!(super::lint_scope(app, Some("match/M.dll/src/f.c")).0, app.join("match/M.dll/src"), "a file: its folder");
+        assert_eq!(super::lint_scope(app, Some("match/Gone.dll")).0, app.join("match"), "a folder that isn't there");
         assert_eq!(super::lint_scope(app, Some("Engine/")), (app.to_path_buf(), None), "asked for the person's source");
         // A path given from the project, or whole, is read inside the app.
         let rebuild = dir.path().join("rebuild");
