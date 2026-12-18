@@ -2454,7 +2454,8 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
-            if SAME_CALLS_READS.contains(&name.as_str()) && rereading_in_a_row(&self.history) {
+            // Reads only: a write is what the stop asks for.
+            if SAME_CALLS_READS.contains(&name.as_str()) && name != "build_file_write" && rereading_in_a_row(&self.history) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -6121,6 +6122,28 @@ mod reread_tests {
         let note = call_shape_note("native_match_next", Some(&schema));
         assert!(note.contains("\"arguments\"") && note.contains("native_match_next") && note.contains("\"folder\""), "{note}");
         assert!(call_shape_note("x", None).contains(tool_selection::SEARCH_TOOL));
+    }
+
+    /// After four rereads in a row a read is stopped but a write isn't: the 3:06 AM build refused
+    /// FDNY's builder the write the stop's note asked for, seventeen times.
+    #[test]
+    fn the_reread_stop_lets_a_write_through() {
+        let h: Vec<Msg> = (0..4)
+            .flat_map(|i| {
+                let id = format!("r{i}");
+                [
+                    Msg {
+                        role: Speaker::Assistant,
+                        blocks: vec![Block::ToolUse { id: id.clone(), name: "build_file_read".into(), input: json!({"path": id}) }],
+                    },
+                    Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id, content: REREAD_NOTE.into(), is_error: false }] },
+                ]
+            })
+            .collect();
+        assert!(rereading_in_a_row(&h));
+        let stops = |name: &str| SAME_CALLS_READS.contains(&name) && name != "build_file_write" && rereading_in_a_row(&h);
+        assert!(stops("build_file_read"));
+        assert!(!stops("build_file_write"));
     }
 
     /// Reads answered "still above" four times in a row stop further reads, whatever files they
