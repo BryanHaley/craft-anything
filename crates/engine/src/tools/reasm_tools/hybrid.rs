@@ -68,6 +68,21 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// An address given as `"0x10006020"` or as the number 268460064, as hex text: FDNY's builder sent
+/// a function's entry as a JSON number and the build refused it. (A number in a string stays hex.)
+fn hex_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Given {
+        Text(String),
+        Number(u64),
+    }
+    Ok(match Given::deserialize(d)? {
+        Given::Text(t) => t,
+        Given::Number(n) => format!("{n:#x}"),
+    })
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HybridParams {
@@ -96,6 +111,7 @@ pub struct HybridParams {
 #[serde(deny_unknown_fields)]
 pub struct FunctionParam {
     /// The split's function: its entry address (0x…).
+    #[serde(deserialize_with = "hex_or_number")]
     pub entry: String,
     /// Absolute path of the C file that defines it.
     pub source: String,
@@ -1510,6 +1526,13 @@ mod tests {
         assert!(inc.contains(&d.path().join("PlatformSDK").join("include")));
         assert!(std::env::split_paths(&lib).count() == 2);
         assert!(install_folders(&d.path().join("bin").join("x").join("cl.exe").to_string_lossy()).is_none());
+    }
+
+    /// A function's entry may come as a number as well as hex text.
+    #[test]
+    fn an_entry_given_as_a_number_is_its_address() {
+        let f: FunctionParam = serde_json::from_value(serde_json::json!({"entry": 268460064u64, "source": "a.c", "symbol": "f"})).unwrap();
+        assert_eq!(address(&f.entry), Some(0x1000_6020));
     }
 
     /// A name that carries its address gives it; other names don't.
