@@ -886,6 +886,36 @@ fn capped_for_builder(path: &Path, shown: &str, action: &str, remedy: &str) -> R
     })
 }
 
+/// The most entries a folder read lists.
+const FOLDER_ENTRIES: usize = 300;
+
+/// A folder's entries for a read of it (`shown` is the path as asked): folders first, each with
+/// a trailing slash, then files with their sizes, by name.
+fn folder_listing(dir: &Path, shown: &str) -> Value {
+    let mut entries: Vec<(bool, String, u64)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| {
+                    let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                    (!is_dir, e.file_name().to_string_lossy().into_owned(), e.metadata().map_or(0, |m| m.len()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    let total = entries.len();
+    let listed: Vec<Value> = entries
+        .into_iter()
+        .take(FOLDER_ENTRIES)
+        .map(|(file, name, len)| if file { json!({"name": name, "bytes": len}) } else { json!({"name": format!("{name}/")}) })
+        .collect();
+    let mut v = json!({"path": shown, "folder": true, "entries": listed, "total": total});
+    if total > FOLDER_ENTRIES {
+        v["note"] = json!(format!("The first {FOLDER_ENTRIES} of {total} entries; read a subfolder, or run dir in build_command_run, for the rest."));
+    }
+    v
+}
+
 fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ReadParams = parse_params(params)?;
     let ws = workspace(ctx)?;
@@ -908,6 +938,11 @@ fn build_file_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             return Err(ToolError::new(ErrorCode::NotFound, format!("There's no {}.", p.path))
                 .with_remediation(format!("A file named {} is at {at}.", name.to_string_lossy())));
         }
+    }
+    // A folder is listed: FDNY's function job read rebuild/match/D3DDrv.dll/src to see what was
+    // there, and "not a regular file" told it nothing.
+    if path.is_dir() {
+        return Ok(ToolOutput::Value(folder_listing(&path, &p.path)));
     }
     let bytes = read_file_for_builder(&path, &p.path)?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
