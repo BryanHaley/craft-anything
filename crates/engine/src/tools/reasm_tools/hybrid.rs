@@ -1326,25 +1326,40 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // A cdecl function's name in a 32-bit Microsoft object starts with _.
     let symbol_of = |f: &Function| if msvc_x86 { format!("_{}", f.symbol) } else { f.symbol.clone() };
     let mut symbols = Vec::new();
+    // A function whose C doesn't compile, or isn't the program's own code, is set aside: built
+    // from its assembly this time and listed with why, so the others still link and are scored
+    // (FDNY's builder went an hour without a score while one function at a time stopped the build).
+    let mut compiled: Vec<&Function> = Vec::new();
+    let mut set_aside: Vec<Value> = Vec::new();
     for f in &from_c {
         ctx.cancel.check()?;
         let c = compile(folder, m, rec, f, &symbol_of(f), deadline, &cancel)?;
-        symbols.push(c.symbol.clone());
         first.extend(c.commands);
         compile_lines.extend(c.lines);
         match (c.object, c.failed) {
-            (Some(o), None) => objects.push(o),
-            (_, why) => {
-                return Ok(json!({
-                    "summary": format!("Compiling {} ({}) failed", f.symbol, f.source),
-                    "built": false,
-                    "function": format!("{:#x}", f.entry),
-                    "why": why.unwrap_or_default(),
-                    "commands": compile_lines,
-                }));
+            (Some(o), None) => {
+                objects.push(o);
+                symbols.push(c.symbol.clone());
+                compiled.push(f);
             }
+            (_, why) => set_aside.push(json!({
+                "entry": format!("{:#x}", f.entry),
+                "symbol": f.symbol,
+                "source": f.source,
+                "why": why.unwrap_or_default(),
+            })),
         }
     }
+    if compiled.is_empty() {
+        return Ok(json!({
+            "summary": format!("None of the {} functions from C compiled, so nothing was built", from_c.len()),
+            "built": false,
+            "set_aside": set_aside,
+            "commands": compile_lines,
+        }));
+    }
+    let from_c = compiled;
+    files.retain(|_, e| from_c.iter().any(|f| f.entry == *e));
     // A program that loads anywhere has load-time fixes only for its own pointers: a C object's
     // constant pointer (a table of functions or names) would keep its link-time value.
     let original = std::fs::read(folder.join(super::ORIGINAL)).map_err(|e| ToolError::io(folder.join(super::ORIGINAL).display(), e))?;
@@ -1436,8 +1451,14 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     super::roadmap::record_scores(folder, &scores);
     let _ = super::roadmap::write_roadmap(folder);
     let total_c = from_c.len();
+    let aside = if set_aside.is_empty() {
+        String::new()
+    } else {
+        format!(". {} set aside and built from assembly this time, each with why (fix its C and build again)", set_aside.len())
+    };
     Ok(json!({
         "summary": format!("Built {}/{name} with {total_c} functions from C and the rest from assembly (the match counts only those from C; one from assembly counts as none matched)", Layout::Hybrid.dir())
+            + &aside
             + &rec.best_effort.as_ref().map_or_else(String::new, |b| format!(". Best effort: {b}"))
             + if m.moved_layout < super::MOVED_LAYOUT {
                 ". The split was made by an older native_reasm_split whose moved layout can leave code only a pointer reaches unmoved, so the program may not start (a Windows DLL fails with 0xc0000142) whatever its C; native_reasm_split made again gives the current layout and keeps the C files in src/ and include/ that aren't its own"
@@ -1449,6 +1470,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         "from_c": total_c,
         "from_assembly": rec.functions.len() - total_c,
         "functions": scores,
+        "set_aside": set_aside,
         "names_without_a_place": unnamed,
         "names_without_a_place_count": unnamed_count,
         "compiler": compiler,
