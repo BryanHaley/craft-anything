@@ -1912,9 +1912,23 @@ impl AgentLoop {
             _ => None,
         })?;
         let tool = query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| self.host.toolset_of(w).is_some())?;
-        let arguments = last_input_of(&self.history, tool).unwrap_or_else(|| json!({}));
+        let every: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+        let required: Vec<String> = self
+            .host
+            .tools(&every)
+            .into_iter()
+            .find(|t| t.name == tool)
+            .and_then(|t| t.schema.get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+            .unwrap_or_default();
+        // Its own last input, or the fields it requires to fill in: never an empty input for a
+        // tool that requires some (FDNY's builder ran native_match_next with the `{}` it was shown).
+        let (arguments, whose) = match last_input_of(&self.history, tool) {
+            Some(a) => (a.to_string(), "the input you last gave it; change it as needed"),
+            None if required.is_empty() => ("{}".to_string(), "it requires no input"),
+            None => (format!("{{{}}}", required.iter().map(|f| format!("\"{f}\": …")).collect::<Vec<_>>().join(", ")), "fill in each field it requires"),
+        };
         Some(format!(
-            "Your last search was for {tool}. To run it: {{\"tool\": \"{tool}\", \"arguments\": {arguments}}} as this call's input (the arguments are those you last gave it; change them as needed)."
+            "Your last search was for {tool}. If it's in your own tool list, call {tool} directly with {arguments} as its input; otherwise give this call {{\"tool\": \"{tool}\", \"arguments\": {arguments}}} ({whose})."
         ))
     }
 
@@ -4699,7 +4713,7 @@ pub(crate) mod tests {
         ];
         let (mut agent, _events, _host) = compacting_loop(history, 100_000, 1, vec![]);
         let note = agent.searched_call_note(&json!({"tool": "search_tools"})).unwrap_or_default();
-        assert!(note.contains("\"tool\": \"build_file_read\"") && note.contains("rebuild/a.c"), "{note}");
+        assert!(note.contains("call build_file_read directly") && note.contains("rebuild/a.c"), "{note}");
         assert_eq!(agent.searched_call_note(&json!({"tool": "build_file_read"})), None, "only a call naming the loop's own tools");
         agent.history.push(use_("search_tools", json!({"query": "nothing known"})));
         assert_eq!(agent.searched_call_note(&json!({"tool": "search_tools"})), None);

@@ -291,8 +291,18 @@ pub fn search(entries: &[ToolEntry], offered: &BTreeSet<String>, input: &Value) 
         if next < total {
             o.insert("next_offset".into(), json!(next));
         }
+        // A tool already offered is called by its name like any other: FDNY's Qwen builder, told
+        // only to use call_tool, called native_match_next (offered) that way with no arguments.
+        let direct: Vec<&str> = matches.iter().skip(offset).take(limit).filter(|e| offered.contains(&e.id)).map(|e| e.id.as_str()).collect();
         let note = if total == 0 {
             format!("No tool matches {query:?}. Try other words, or an empty query to list them all.")
+        } else if !direct.is_empty() {
+            format!(
+                "{} {} in your own tool list (offered: true): call {} directly by name, with its input as the call's input, not through {CALL_TOOL}. For one not offered: search for its exact id to see its input schema, then run it with {CALL_TOOL} {{\"tool\": <id>, \"arguments\": {{…}}}}.",
+                direct.join(", "),
+                if direct.len() == 1 { "is" } else { "are" },
+                if direct.len() == 1 { "it" } else { "each" }
+            )
         } else {
             format!("Search for a tool's exact id to see its input schema, then run it with {CALL_TOOL} {{\"tool\": <id>, \"arguments\": {{…}}}}.")
         };
@@ -435,6 +445,9 @@ mod tests {
         assert_eq!(ids(&by_id)[0], "build_file_write");
         assert_eq!(by_id["tools"][0]["offered"], true);
         assert!(by_id["tools"][0].get("input_schema").is_some());
+        let direct = by_id["note"].as_str().unwrap_or_default();
+        assert!(direct.starts_with("build_file_write is in your own tool list") && direct.contains("directly"), "an offered tool is called by name: {direct}");
+        assert!(!found["note"].as_str().unwrap_or_default().contains("directly"), "none offered: call_tool");
         assert!(by_id["tools"].as_array().unwrap().iter().skip(1).all(|t| t.get("input_schema").is_none()));
         // A long summary is cut to one short line.
         let long = vec![entry("x_tool", &format!("{}\nsecond line", "word ".repeat(60)), "x")];
