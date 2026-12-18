@@ -168,16 +168,37 @@ fn persons_definitions(tree: &Path, names: &BTreeSet<String>) -> BTreeMap<String
     found
 }
 
+/// The names the builder gave the split's functions in hybrid.json, by entry: each C function's
+/// own name, and names given to addresses in its `symbols`. FDNY's roadmap listed THandle_GetInfo
+/// as `sub_10008380`, so the person's THandle.cpp, which defines it, was never found or shown.
+fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
+    let made_up = |n: &str| n.is_empty() || n.starts_with("sub_");
+    let mut names: BTreeMap<u64, String> = BTreeMap::new();
+    for (name, at) in &record.symbols {
+        let name = name.trim_start_matches('_');
+        if !made_up(name) {
+            names.entry(*at).or_insert_with(|| name.to_string());
+        }
+    }
+    for f in record.functions.iter().filter(|f| f.from == "c" && !made_up(&f.symbol)) {
+        names.insert(f.entry, f.symbol.clone());
+    }
+    names
+}
+
 /// Every function of the program's own in the split at `folder`, with where it stands, matched
 /// first, then the one in progress, the rest not started biggest first, and those waiting last.
 fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let m = load_manifest(folder)?;
     let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
-    let from_c: BTreeSet<u64> = load_record(folder)?.map(|r| r.functions.iter().filter(|f| f.from == "c").map(|f| f.entry).collect()).unwrap_or_default();
+    let record = load_record(folder)?;
+    let from_c: BTreeSet<u64> = record.as_ref().map(|r| r.functions.iter().filter(|f| f.from == "c").map(|f| f.entry).collect()).unwrap_or_default();
+    let given = record.as_ref().map(given_names).unwrap_or_default();
     let scores = read_scores(folder);
     let own: Vec<_> = m.functions.iter().filter(|f| !library.contains(&f.entry)).collect();
+    let name_of = |entry: u64, split: &str| given.get(&entry).cloned().unwrap_or_else(|| split.to_string());
     // Names the split didn't make up (`sub_…`) may be the person's own function names.
-    let named: BTreeSet<String> = own.iter().filter(|f| !f.name.starts_with("sub_")).map(|f| f.name.clone()).collect();
+    let named: BTreeSet<String> = own.iter().map(|f| name_of(f.entry, &f.name)).filter(|n| !n.starts_with("sub_")).collect();
     let sources = persons_tree(folder).map(|t| persons_definitions(&t, &named)).unwrap_or_default();
     let mut out: Vec<Row> = own
         .iter()
@@ -189,7 +210,9 @@ fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
                 (_, true) => State::InProgress,
                 _ => State::NotStarted,
             };
-            Row { entry: f.entry, name: f.name.clone(), file: f.file.clone(), insns: f.insns, state, score, source: sources.get(&f.name).cloned() }
+            let name = name_of(f.entry, &f.name);
+            let source = sources.get(&name).cloned();
+            Row { entry: f.entry, name, file: f.file.clone(), insns: f.insns, state, score, source }
         })
         .collect();
     out.sort_by(|a, b| a.state.cmp(&b.state).then(b.insns.cmp(&a.insns)).then(a.entry.cmp(&b.entry)));
@@ -326,6 +349,35 @@ mod tests {
         assert_eq!(next_of(&rows).map(|r| r.entry), Some(1));
         rows.retain(|r| r.state != State::NotStarted);
         assert_eq!(next_of(&rows).map(|r| r.entry), Some(3));
+    }
+
+    /// A function the builder named in hybrid.json goes by that name, from its C or its symbols;
+    /// the split's made-up names don't replace the split's own.
+    #[test]
+    fn functions_go_by_the_names_given_in_hybrid_json() {
+        let f = |entry: u64, symbol: &str, from: &str| super::super::hybrid::Function {
+            entry,
+            name: format!("sub_{entry:x}"),
+            source: String::new(),
+            symbol: symbol.into(),
+            from: from.into(),
+        };
+        let record = super::super::hybrid::Record {
+            version: 1,
+            compiler: super::super::hybrid::Compiler { family: "msvc".into(), program: String::new(), runs_in: String::new(), version: None },
+            flags: Vec::new(),
+            flags_from: String::new(),
+            best_effort: None,
+            extra_flags: Vec::new(),
+            env: BTreeMap::new(),
+            symbols: [("D3DCache_TypeCreate".to_string(), 0x5b70u64), ("sub_5480".to_string(), 0x5480u64)].into(),
+            functions: vec![f(0x8380, "THandle_GetInfo", "c"), f(0x8990, "sub_8990", "c"), f(0x9000, "Kept", "assembly")],
+        };
+        let names = given_names(&record);
+        assert_eq!(names.get(&0x8380).map(String::as_str), Some("THandle_GetInfo"));
+        assert_eq!(names.get(&0x5b70).map(String::as_str), Some("D3DCache_TypeCreate"));
+        assert!(!names.contains_key(&0x8990) && !names.contains_key(&0x5480), "made-up names: {names:?}");
+        assert!(!names.contains_key(&0x9000), "only C functions' own names");
     }
 
     /// The person's own definition of a named function is found; a call or a declaration isn't one.
