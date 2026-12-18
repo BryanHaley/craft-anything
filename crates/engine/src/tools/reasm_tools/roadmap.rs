@@ -32,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: NEXT_TOOL,
         title: "Next function to match",
-        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the biggest of the program's own not yet in C (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
+        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the next of the program's own not yet in C, in chunks a function at a time can finish: those of up to 200 instructions biggest first, then the bigger ones smallest first (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
         beginner: "Says which function to make match next, and lists them all with how far each has got.",
         toolset: Toolset::Native,
         effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -198,12 +198,19 @@ fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
 }
 
 /// Every function of the program's own in the split at `folder`, with where it stands, matched
-/// first, then the one in progress, the rest not started biggest first, and those waiting last.
+/// first, then the one in progress, the rest not started in [`chunk_order`], and those waiting last.
 fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let m = load_manifest(folder)?;
     let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
     let record = load_record(folder)?;
-    let from_c: BTreeSet<u64> = record.as_ref().map(|r| r.functions.iter().filter(|f| f.from == "c").map(|f| f.entry).collect()).unwrap_or_default();
+    // A function is from C when its C is there: an entry naming a file that doesn't exist has
+    // nothing to finish (FDNY's builder added sub_47a38d from a file it never wrote).
+    let written = |source: &str| {
+        let p = Path::new(source);
+        if p.is_absolute() { p.is_file() } else { folder.join(p).is_file() }
+    };
+    let from_c: BTreeSet<u64> =
+        record.as_ref().map(|r| r.functions.iter().filter(|f| f.from == "c" && written(&f.source)).map(|f| f.entry).collect()).unwrap_or_default();
     let given = record.as_ref().map(given_names).unwrap_or_default();
     let scores = read_scores(folder);
     let own: Vec<_> = m.functions.iter().filter(|f| !library.contains(&f.entry)).collect();
@@ -226,8 +233,24 @@ fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
             Row { entry: f.entry, name, file: f.file.clone(), insns: f.insns, state, score, source }
         })
         .collect();
-    out.sort_by(|a, b| a.state.cmp(&b.state).then(b.insns.cmp(&a.insns)).then(a.entry.cmp(&b.entry)));
+    out.sort_by(|a, b| a.state.cmp(&b.state).then(chunk_order(a.insns, b.insns)).then(a.entry.cmp(&b.entry)));
     Ok(out)
+}
+
+/// Most instructions in a function given while smaller ones are left: one function, start to
+/// finish, is a chunk a small model can hold (FDNY's builder was given a 2,584-instruction
+/// function first, the program's biggest).
+const CHUNK: u32 = 200;
+
+/// The order functions not started are given in: those of up to [`CHUNK`] instructions biggest
+/// first (each a whole piece of the share), then the bigger ones smallest first.
+fn chunk_order(a: u32, b: u32) -> std::cmp::Ordering {
+    match (a <= CHUNK, b <= CHUNK) {
+        (true, true) => b.cmp(&a),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(&b),
+    }
 }
 
 fn state_words(r: &Row) -> String {
@@ -341,7 +364,7 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let why = match next.state {
         State::InProgress => "It's from C and doesn't match yet: finish it before starting another.",
-        State::NotStarted => "The biggest function of the program's own not yet in C.",
+        State::NotStarted => "The next function of the program's own not yet in C: the biggest of those small enough to finish in one go.",
         _ => "Every other function is matched or waiting; this one waited longest.",
     };
     Ok(ToolOutput::Value(json!({
@@ -395,9 +418,14 @@ mod tests {
     /// one that waits.
     #[test]
     fn the_next_function_is_the_one_in_progress_then_the_biggest_not_started() {
+        // Not started: those small enough to finish in one go first, biggest first, then the
+        // big ones smallest first.
+        let mut sizes = vec![2584, 8, CHUNK, 300, 150, CHUNK + 1];
+        sizes.sort_by(|a, b| chunk_order(*a, *b));
+        assert_eq!(sizes, [CHUNK, 150, 8, CHUNK + 1, 300, 2584]);
         let row = |entry: u64, insns: u32, state: State| Row { entry, name: format!("f{entry}"), file: String::new(), insns, state, score: None, source: None };
         let mut rows = vec![row(1, 500, State::NotStarted), row(2, 20, State::InProgress), row(3, 900, State::Waiting), row(4, 50, State::Matched)];
-        rows.sort_by(|a, b| a.state.cmp(&b.state).then(b.insns.cmp(&a.insns)));
+        rows.sort_by(|a, b| a.state.cmp(&b.state).then(chunk_order(a.insns, b.insns)));
         assert_eq!(next_of(&rows).map(|r| r.entry), Some(2));
         rows.retain(|r| r.state != State::InProgress);
         assert_eq!(next_of(&rows).map(|r| r.entry), Some(1));
