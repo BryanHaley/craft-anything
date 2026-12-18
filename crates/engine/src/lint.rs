@@ -589,6 +589,21 @@ pub fn rules_markdown() -> String {
 mod tests {
     use super::*;
 
+    /// A file under a split with a hybrid.json gets its /I folders, split or joined, absolute or
+    /// relative to the split; one outside a split gets none.
+    #[test]
+    fn a_splits_include_flags_reach_the_syntax_check() {
+        let d = tempfile::tempdir().unwrap();
+        let split = d.path().join("match/G.dll");
+        std::fs::create_dir_all(split.join("src")).unwrap();
+        let abs = d.path().join("supporting/genesis3d");
+        std::fs::write(split.join("hybrid.json"), serde_json::json!({"extra_flags": ["/I", abs.to_string_lossy(), "/Iinclude", "/O2", "-Iother"]}).to_string())
+            .unwrap();
+        let got = hybrid_includes(&split.join("src"));
+        assert_eq!(got, vec![abs, split.join("include"), split.join("other")]);
+        assert!(hybrid_includes(d.path()).is_empty());
+    }
+
     #[test]
     fn clippy_json_keeps_the_projects_own_findings() {
         let root = Path::new("/p/kernel");
@@ -790,6 +805,7 @@ pub(crate) fn c_syntax(file: &Path, toolchains: Option<&Path>) -> Option<serde_j
     for up in dir.ancestors().take(3) {
         local.push(up.join("include"));
     }
+    local.extend(hybrid_includes(dir));
     for d in local.iter().filter(|d| d.is_dir()) {
         args.push(format!("-I{}", d.display()));
     }
@@ -826,6 +842,35 @@ pub(crate) fn c_syntax(file: &Path, toolchains: Option<&Path>) -> Option<serde_j
         return Some(serde_json::json!({"checked": true, "errors": []}));
     }
     syntax_report(file, &out.stderr_text())
+}
+
+/// The include folders a split's hybrid build gives its C (`/I` and `-I` in hybrid.json's
+/// `extra_flags`), for a file in or under that split's folder: FDNY's builder wrote Genesis.dll's
+/// C against Genesis3D's own headers, and the syntax check, which didn't know where they were,
+/// checked nothing past `#include "Genesis.h"`.
+fn hybrid_includes(dir: &Path) -> Vec<PathBuf> {
+    let Some(record) = dir.ancestors().take(3).map(|d| d.join("hybrid.json")).find(|r| r.is_file()) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(&record) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    let flags: Vec<&str> = v["extra_flags"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+    let base = record.parent().unwrap_or(dir);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        let f = flags[i];
+        let path = if f == "/I" || f == "-I" {
+            i += 1;
+            flags.get(i).copied()
+        } else {
+            f.strip_prefix("/I").or_else(|| f.strip_prefix("-I")).filter(|p| !p.is_empty())
+        };
+        if let Some(p) = path {
+            let p = Path::new(p.trim_matches('"'));
+            out.push(if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
+        }
+        i += 1;
+    }
+    out
 }
 
 /// [`c_syntax`]'s report from clang's diagnostics `text` for `file`: the errors in `file` itself
@@ -869,7 +914,7 @@ fn syntax_report(file: &Path, text: &str) -> Option<serde_json::Value> {
     if errors.is_empty() {
         let why = missing.map_or_else(
             || "clang stopped with errors outside this file".to_string(),
-            |m| format!("clang couldn't find a header ({m}), so it checked nothing past it"),
+            |m| format!("clang couldn't find a header ({m}), so it checked nothing past it. It looks in the file's folder, include folders beside or above it, and a split's hybrid.json include flags (/I, given to native_reasm_hybrid as flags)"),
         );
         return Some(serde_json::json!({"checked": false, "why": why}));
     }
