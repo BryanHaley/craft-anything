@@ -638,6 +638,19 @@ fn unbuilt_note(history: &[Msg]) -> Option<String> {
     })
 }
 
+/// Whether the latest call of `name` with `input` in `history` was answered with the reread note:
+/// a model that asks again straight after it can't use the copy above (FDNY's Qwen builder, after
+/// a compaction, asked for one file six times in a minute), so it gets the file.
+fn noted_last_time(history: &[Msg], name: &str, input: &Value) -> bool {
+    let Some(id) = history.iter().flat_map(|m| &m.blocks).rev().find_map(|b| match b {
+        Block::ToolUse { id, name: n, input: i } if n == name && i == input => Some(id.as_str()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    history.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id && content == REREAD_NOTE))
+}
+
 /// Whether `history` still holds a call of `name` with `input` whose result is `content`.
 fn read_still_above(history: &[Msg], name: &str, input: &Value, content: &str) -> bool {
     let ids: Vec<&str> = history
@@ -2271,7 +2284,11 @@ impl AgentLoop {
                 None => content,
             };
             // The same read with the same answer still in the conversation is pointed back to.
-            let content = if ok && REREAD_GUARDED.contains(&name.as_str()) && read_still_above(&self.history, name, input, &content) {
+            let content = if ok
+                && REREAD_GUARDED.contains(&name.as_str())
+                && !noted_last_time(&self.history, name, input)
+                && read_still_above(&self.history, name, input, &content)
+            {
                 REREAD_NOTE.to_string()
             } else {
                 content
@@ -5817,6 +5834,20 @@ mod reread_tests {
         assert!(same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) {}")));
         assert!(!same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) { return 1; }")));
         assert!(!same_answer(r#"{"result":{"text":"a"}}"#, r#"{"result":{"text":"b"}}"#));
+    }
+
+    /// A read answered with the note last time is answered with the file the next.
+    #[test]
+    fn a_read_asked_again_after_the_note_gets_the_file() {
+        let input = json!({"path": "a.c"});
+        let call =
+            |id: &str| Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: "build_file_read".into(), input: input.clone() }] };
+        let answer =
+            |id: &str, c: &str| Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: id.into(), content: c.into(), is_error: false }] };
+        let mut h = vec![call("1"), answer("1", "text")];
+        assert!(!noted_last_time(&h, "build_file_read", &input));
+        h.extend([call("2"), answer("2", REREAD_NOTE)]);
+        assert!(noted_last_time(&h, "build_file_read", &input));
     }
 
     /// Writes of a split's C files since the last hybrid build are counted; a build resets them.
