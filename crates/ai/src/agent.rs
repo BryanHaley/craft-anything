@@ -799,6 +799,37 @@ const LATELY: usize = 12;
 /// same answer, other calls between.
 const CIRCLE_NOTE: &str = "Not run: you've made this exact call several times in your last few steps, with other calls between, and it answered the same each time; its answers are all still above. You're going round in a circle. Use what those answers said: write or change the code or the file you were getting it for, build, or move on.";
 
+/// What an edit made again after it was undone is told instead of being made.
+const UNDONE_EDIT_NOTE: &str = "Not made: you've made this same edit several times in your last few steps and undone it in between, so the file is going back and forth. Decide which way it should be and leave it that way, then take the step the edit was for (run the tool or build that needed it).";
+
+/// Whether `name` is an edit with `input` made [`SAME_CALLS`] - 1 or more times among the last
+/// [`LATELY`] calls, each time applied: an edit that applies again was undone in between. FDNY's
+/// Qwen builder added a function to hybrid.json and took it out again, round and round, between
+/// failed tries at the call it was for.
+fn edit_undone_lately(history: &[Msg], name: &str, input: &Value) -> bool {
+    if !matches!(name, "build_files_edit" | "build_file_edit") {
+        return false;
+    }
+    let ids: Vec<&str> = history
+        .iter()
+        .rev()
+        .flat_map(|m| m.blocks.iter().rev())
+        .filter_map(|b| match b {
+            Block::ToolUse { id, name, input: i } => Some((id.as_str(), name, i)),
+            _ => None,
+        })
+        .take(LATELY)
+        .filter(|(_, n, i)| *n == name && *i == input)
+        .map(|(id, ..)| id)
+        .collect();
+    let applied = history
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter(|b| matches!(b, Block::ToolResult { tool_use_id, is_error: false, content } if ids.contains(&tool_use_id.as_str()) && content.contains("\"edited\"")))
+        .count();
+    applied >= SAME_CALLS - 1
+}
+
 /// Whether `name` with `input` was made [`SAME_CALLS`] or more times among the last [`LATELY`]
 /// calls, each answered the same: a circle of a few calls, which [`same_call_again`] (the same
 /// call in a row) doesn't see. FDNY's Qwen builder went round `findstr` over context.json, a read
@@ -2625,6 +2656,17 @@ impl AgentLoop {
                     evidence_id: None,
                 });
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: SAME_CALLS_NOTE.into(), is_error: true });
+                continue;
+            }
+            if edit_undone_lately(&self.history, name, input) {
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: id.clone(),
+                    tool: name.clone(),
+                    ok: false,
+                    summary: "Not made: the same edit again, undone in between".into(),
+                    evidence_id: None,
+                });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: UNDONE_EDIT_NOTE.into(), is_error: true });
                 continue;
             }
             if same_call_lately(&self.history, name, input) {
@@ -6339,6 +6381,16 @@ mod reread_tests {
         add(&mut h, "build_command_run", find.clone(), r#"{"stdout":"5384: changed"}"#);
         assert!(!same_call_lately(&h, "build_command_run", &find), "its answer changed");
         assert!(!same_call_lately(&h, "native_reasm_hybrid", &json!({})), "a build isn't held to it");
+        // An edit made, undone and made again.
+        let add_fn = json!({"path": "hybrid.json", "edits": [{"old_text": "[]", "new_text": "[f]"}]});
+        let take_out = json!({"path": "hybrid.json", "edits": [{"old_text": "[f]", "new_text": "[]"}]});
+        let edited = r#"{"result":{"edited":["hybrid.json"]}}"#;
+        add(&mut h, "build_files_edit", add_fn.clone(), edited);
+        assert!(!edit_undone_lately(&h, "build_files_edit", &add_fn), "once");
+        add(&mut h, "build_files_edit", take_out.clone(), edited);
+        add(&mut h, "build_files_edit", add_fn.clone(), edited);
+        assert!(edit_undone_lately(&h, "build_files_edit", &add_fn), "made twice, undone between");
+        assert!(!edit_undone_lately(&h, "build_file_read", &add_fn));
     }
 
     /// A refused reread of one page of a longer file says where the next page starts, and still
