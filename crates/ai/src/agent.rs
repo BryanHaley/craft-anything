@@ -585,8 +585,23 @@ pub const MATCH_TURN_LIMIT: Duration = Duration::from_secs(90 * 60);
 /// Reads whose answer, when it's word for word one still in the conversation, is pointed back to
 /// instead of given again: FDNY's Qwen builder read the same disassembly files three and four
 /// times each, every copy still in its context, and wrote no C between them.
-/// File reads only: an evidence result carries a new id each time, so it never repeats exactly.
-const REREAD_GUARDED: &[&str] = &["build_file_read"];
+/// A decompile is compared by its pseudo-C, as its evidence carries a new id each time (FDNY's
+/// builder decompiled the same function three times in eight minutes).
+const REREAD_GUARDED: &[&str] = &["build_file_read", "native_function_pseudocode"];
+
+/// What a result says, for telling a repeat: a decompile's function and pseudo-C, whatever its
+/// evidence id; `None` for any other result, which must repeat word for word.
+fn answer_of(content: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(content).ok()?;
+    let r = &v["result"];
+    let code = r["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?;
+    Some((r["entry"].as_str().unwrap_or_default().to_string(), code.to_string()))
+}
+
+/// Whether two results of the same call say the same.
+fn same_answer(a: &str, b: &str) -> bool {
+    a == b || answer_of(a).is_some_and(|x| answer_of(b).is_some_and(|y| x == y))
+}
 
 /// Said instead of a read that answers exactly as one still above.
 const REREAD_NOTE: &str = "Unchanged: you made this same read earlier in this conversation and its answer, word for word, is still above. Use that one instead of reading again; read again only after it changes. Then move on to writing or changing code with what you have.";
@@ -602,10 +617,9 @@ fn read_still_above(history: &[Msg], name: &str, input: &Value, content: &str) -
         })
         .collect();
     !ids.is_empty()
-        && history
-            .iter()
-            .flat_map(|m| &m.blocks)
-            .any(|b| matches!(b, Block::ToolResult { tool_use_id, content: c, is_error: false } if ids.contains(&tool_use_id.as_str()) && c == content))
+        && history.iter().flat_map(|m| &m.blocks).any(
+            |b| matches!(b, Block::ToolResult { tool_use_id, content: c, is_error: false } if ids.contains(&tool_use_id.as_str()) && same_answer(c, content)),
+        )
 }
 
 /// How long a builder may go without updating its checklist before the next step reminds it: the
@@ -5751,5 +5765,20 @@ pub(crate) mod tests {
         assert_eq!(roomy, RESULT_BUDGET);
         assert!(late < roomy && full <= late && full > 0);
         assert!(result_budget(200_000, 190_000, 4) < result_budget(200_000, 190_000, 1));
+    }
+}
+
+#[cfg(test)]
+mod reread_tests {
+    use super::*;
+
+    /// A decompile that gives the same pseudo-C under a new evidence id is a repeat; other
+    /// pseudo-C, or another result that differs at all, isn't.
+    #[test]
+    fn a_decompile_repeats_by_its_pseudo_c_not_its_evidence_id() {
+        let ev = |id: &str, code: &str| json!({"evidence_id": id, "result": {"entry": "0x10", "pseudo_code": code}}).to_string();
+        assert!(same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) {}")));
+        assert!(!same_answer(&ev("ev_1", "int f(void) {}"), &ev("ev_2", "int f(void) { return 1; }")));
+        assert!(!same_answer(r#"{"result":{"text":"a"}}"#, r#"{"result":{"text":"b"}}"#));
     }
 }
