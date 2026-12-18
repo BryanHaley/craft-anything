@@ -91,6 +91,10 @@ pub struct HybridParams {
     /// Functions to build from C, added to those hybrid.json has (one already there is replaced).
     #[serde(default)]
     pub functions: Vec<FunctionParam>,
+    /// Entry addresses (0x…) of functions to take out of hybrid.json, so they're assembled again:
+    /// one registered earlier whose C has moved or gone.
+    #[serde(default)]
+    pub remove: Vec<String>,
     /// Names the C uses for the original's functions and data: name to address (0x…). Added to
     /// those hybrid.json has.
     #[serde(default)]
@@ -318,6 +322,10 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             .or_else(|| address(a))
             .ok_or_else(|| ToolError::invalid(format!("{a:?} (for {name}) isn't an address: give it in hex, as \"0x10018650\"")))?;
         rec.symbols.insert(name.clone(), v);
+    }
+    for a in p.remove.iter().take(MAX_FUNCTIONS) {
+        let entry = entry_of(&m, a)?;
+        rec.functions.retain(|x| x.entry != entry);
     }
     for f in &p.functions {
         let entry = entry_of(&m, &f.entry)?;
@@ -996,12 +1004,13 @@ fn compile(
         let mut names: Vec<&str> = defined.iter().map(String::as_str).take(12).collect();
         names.sort_unstable();
         out.failed = Some(format!(
-            "{} ({:#x}) is in the hybrid from {}, but compiled, that file doesn't define {}: it defines {}. A function's `symbol` is the name its C gives it (one of those, without a leading _ or @), not the split's name for it; give the entry, the file and that name again",
+            "{} ({:#x}) is in the hybrid from {}, but compiled, that file doesn't define {}: it defines {}. A function's `symbol` is the name its C gives it (one of those, without a leading _ or @), not the split's name for it. Give the entry, the file and that name again, or, if this function's C has moved or gone, take it out with remove: [\"{:#x}\"]",
             f.name,
             f.entry,
             f.source,
             f.symbol,
-            names.join(", ")
+            names.join(", "),
+            f.entry
         ));
         return Ok(out);
     }
