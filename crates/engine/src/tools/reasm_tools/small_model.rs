@@ -803,6 +803,37 @@ impl Saved {
         Saved { files: files.collect() }
     }
 
+    /// Keep these files in `dir` (a copy of each and `saved.json` naming them), so a session the
+    /// app was closed in the middle of can be put back when it next starts ([`Saved::kept`]).
+    pub fn keep(&self, dir: &Path) -> Result<(), ToolError> {
+        std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let mut index = Vec::new();
+        for (i, (path, bytes)) in self.files.iter().enumerate() {
+            let copy = bytes.as_ref().map(|b| (format!("{i}.bin"), b));
+            if let Some((name, b)) = &copy {
+                craft_anything_platform::fs::write_atomic(&dir.join(name), b)?;
+            }
+            index.push(serde_json::json!({"path": path, "copy": copy.map(|(n, _)| n)}));
+        }
+        let text = serde_json::to_vec_pretty(&index).map_err(|e| ToolError::new(craft_anything_evidence::ErrorCode::Internal, e.to_string()))?;
+        craft_anything_platform::fs::write_atomic(&dir.join(SAVED_INDEX), &text)
+    }
+
+    /// The files [`Saved::keep`] kept in `dir`, if it holds them all.
+    pub fn kept(dir: &Path) -> Option<Saved> {
+        let index: Vec<Value> = serde_json::from_slice(&std::fs::read(dir.join(SAVED_INDEX)).ok()?).ok()?;
+        let mut files = Vec::new();
+        for e in index {
+            let path = PathBuf::from(e["path"].as_str()?);
+            let bytes = match e["copy"].as_str() {
+                Some(name) => Some(std::fs::read(dir.join(name)).ok()?),
+                None => None,
+            };
+            files.push((path, bytes));
+        }
+        Some(Saved { files })
+    }
+
     /// Put each file back as it was (one that wasn't there is removed).
     pub fn put_back(&self) -> Result<(), ToolError> {
         for (path, bytes) in &self.files {
@@ -818,6 +849,9 @@ impl Saved {
         Ok(())
     }
 }
+
+/// The index of the files [`Saved::keep`] keeps.
+const SAVED_INDEX: &str = "saved.json";
 
 /// What a splice did.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -34,6 +34,11 @@ const SESSIONS_DIR: &str = "small-model";
 /// function's brief until they send another.
 const NOTE_FILE: &str = "note.txt";
 
+/// Where a session's files as they were when it began are kept while it runs.
+fn in_flight_dir(ws: &Workspace) -> PathBuf {
+    ws.records_dir().join(SESSIONS_DIR).join("in-flight")
+}
+
 /// The note every function's session gets, if the person has left one.
 pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
     let text = std::fs::read_to_string(ws.records_dir().join(SESSIONS_DIR).join(NOTE_FILE)).ok()?;
@@ -564,6 +569,22 @@ impl Worker {
         }
     }
 
+    /// A session the app closed in the middle of left an answer's files in place: put them back as
+    /// they were when it started, so the next session starts from files that built (FDNY's
+    /// matched.h kept a failed answer's broken declarations after a restart, and nothing built).
+    fn put_back_interrupted(&self, ws: &Workspace) {
+        let dir = in_flight_dir(ws);
+        if !dir.exists() {
+            return;
+        }
+        let line = match sm::Saved::kept(&dir).map(|s| s.put_back()) {
+            Some(Ok(())) => "Small model mode: a session stopped in the middle left its files changed; they were put back as they were when it began.",
+            Some(Err(_)) | None => "Small model mode: a session stopped in the middle, and its files couldn't be put back; they're left as it left them.",
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        self.emit(RunEvent::Agent(AgentEvent::Status { text: line.to_string() }));
+    }
+
     /// The person's messages, the latest last, kept as the note every function's session gets from
     /// now on and said in the activity. None: the note stays as it was.
     pub(super) fn small_model_note_from(&self, ws: &Workspace, said: Vec<String>) {
@@ -586,6 +607,7 @@ impl Worker {
     }
 
     fn small_model_round_with(&mut self, ws: &mut Workspace, small: &mut SmallModel) -> Result<Round, ToolError> {
+        self.put_back_interrupted(ws);
         let splits = splits(ws);
         if splits.is_empty() {
             return Ok(Round::NotYet);
@@ -677,6 +699,11 @@ impl Worker {
         let note = small_model_note(ws);
         let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
+        // Kept on disk until the session ends, so closing the app in the middle can be undone.
+        let in_flight = in_flight_dir(ws);
+        if let Err(e) = at_start.keep(&in_flight) {
+            log::warn!("small model mode couldn't keep the session's files: {}", e.message);
+        }
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
         let mut last_best = false;
         // An answer was built and scored, so the build's scores follow the files put back.
@@ -743,6 +770,8 @@ impl Worker {
                 cost_is_estimate: false,
             }));
         }
+        // From here the files are each put back or kept on purpose.
+        let _ = std::fs::remove_dir_all(&in_flight);
         let ended = match ended {
             Ok(e) => e,
             Err(e) => {
@@ -1264,6 +1293,28 @@ mod round_tests {
         let got = persons_function(d.path(), "t.c:8").unwrap();
         assert!(got.starts_with("#include <Windows.h>\n#include <DDraw.h>\n\nint f("), "{got}");
         assert!(!got.contains("THandle.h") && !got.contains("old.h") && !got.contains("other") && got.trim_end().ends_with('}'), "{got}");
+    }
+
+    /// Files a session left changed when the app closed in its middle are put back at the next
+    /// round, from the copies kept when it began.
+    #[test]
+    fn a_session_the_app_closed_in_the_middle_of_is_put_back() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
+        let folder = split(&ws);
+        let source = folder.join("src/SArray.h");
+        sm::Saved::take(&folder, &source).keep(&in_flight_dir(&ws)).unwrap();
+        std::fs::write(&source, "broken by an answer").unwrap();
+        std::fs::create_dir_all(folder.join("include")).unwrap();
+        std::fs::write(folder.join(sm::HEADER), "struct broken {").unwrap();
+        let seen = Seen::default();
+        let mut w = super::super::tests::check_worker(&ws, true);
+        w.small_model = Some(Mutex::new(small(&folder, &seen, 1)));
+        let _ = w.small_model_round(&mut ws).unwrap();
+        let first = seen.lock().unwrap_or_else(PoisonError::into_inner).first().cloned().expect("a session ran");
+        assert_eq!(first.1, SPLIT, "the session began from the file as it was");
+        assert!(!folder.join(sm::HEADER).exists() || !std::fs::read_to_string(folder.join(sm::HEADER)).unwrap().contains("struct broken"));
+        assert!(!in_flight_dir(&ws).exists(), "nothing left in flight after the round");
     }
 
     /// The person's latest message goes in every function's brief, replacing the one before it;
