@@ -204,13 +204,13 @@ fn address(s: &str) -> Option<u64> {
 /// The address in a name that carries one (`A_10018650`, `sub_10008990`, `FUN_10008990`,
 /// `DAT_1001f040`): such a symbol's address is its name's, whatever value was given for it (FDNY's
 /// builder sent every value as `": 268535376"` and the build failed on the first).
-fn address_in_name(name: &str) -> Option<u64> {
+pub(super) fn address_in_name(name: &str) -> Option<u64> {
     let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
-fn symbol_ok(s: &str) -> bool {
+pub(super) fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
 }
 
@@ -984,14 +984,14 @@ fn msvc_qualified(decorated: &str) -> Option<String> {
 
 /// Whether a split's own source is C++: its files in `src/` are named for the program's source
 /// files, so one of them `.cpp` (or `.cc`, `.cxx`) says the program was written in C++.
-fn split_is_cpp(folder: &Path) -> bool {
+pub(super) fn split_is_cpp(folder: &Path) -> bool {
     std::fs::read_dir(folder.join("src"))
         .map(|d| d.flatten().any(|e| craft_anything_analysis::reasm_context::is_cpp_file(&e.file_name().to_string_lossy())))
         .unwrap_or(false)
 }
 
 /// Whether a source file is compiled as C++: a C++ file's, and a header's in a C++ program.
-fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
+pub(super) fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
     let ext = Path::new(source).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => true,

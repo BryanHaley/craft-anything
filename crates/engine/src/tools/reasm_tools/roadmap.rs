@@ -71,21 +71,21 @@ impl Score {
 
 /// Where one function stands.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum State {
+pub(super) enum State {
     Matched,
     InProgress,
     Waiting,
     NotStarted,
 }
 
-struct Row {
-    entry: u64,
-    name: String,
-    file: String,
-    insns: u32,
-    state: State,
-    score: Option<Score>,
-    source: Option<String>,
+pub(super) struct Row {
+    pub(super) entry: u64,
+    pub(super) name: String,
+    pub(super) file: String,
+    pub(super) insns: u32,
+    pub(super) state: State,
+    pub(super) score: Option<Score>,
+    pub(super) source: Option<String>,
 }
 
 fn read_scores(folder: &Path) -> BTreeMap<String, Score> {
@@ -199,7 +199,7 @@ fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
 
 /// Every function of the program's own in the split at `folder`, with where it stands, matched
 /// first, then the one in progress, the rest not started in [`chunk_order`], and those waiting last.
-fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
+pub(super) fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let m = load_manifest(folder)?;
     let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
     let record = load_record(folder)?;
@@ -296,7 +296,7 @@ const CALLS_NOTE: &str = "calls: the original's direct calls in order (address, 
 /// each once, with the name the roadmap gives it. FDNY's builder, adapting geEngine_EndFrame from
 /// Genesis3D, searched reasm.json for SubLarge and Engine_Tick, names the binary never had, when
 /// the addresses were in the function's own call instructions.
-fn calls_in_order(asm: &str, rows: &[Row]) -> Vec<Value> {
+pub(super) fn calls_in_order(asm: &str, rows: &[Row]) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for line in asm.lines() {
@@ -316,7 +316,7 @@ fn calls_in_order(asm: &str, rows: &[Row]) -> Vec<Value> {
 }
 
 /// The data addresses a function's disassembly names directly (`A_…` and `DAT_…` labels), each once.
-fn data_used(asm: &str) -> Vec<String> {
+pub(super) fn data_used(asm: &str) -> Vec<String> {
     let Ok(re) = regex::Regex::new(r"\b(?:A|DAT)_([0-9a-fA-F]{6,16})\b") else { return Vec::new() };
     let mut seen = BTreeSet::new();
     re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter(|a| seen.insert(*a)).map(|a| format!("{a:#x}")).take(64).collect()
@@ -347,7 +347,7 @@ fn next_of(rows: &[Row]) -> Option<&Row> {
 
 /// The split's file in `src/` (as a path under the folder) whose `INCLUDE_ASM` line names the
 /// disassembly file `asm`.
-fn split_file_of(folder: &Path, asm: &str) -> Option<String> {
+pub(super) fn split_file_of(folder: &Path, asm: &str) -> Option<String> {
     let line = format!("{}(\"{asm}\")", super::hybrid::SPLIT_ASM_MACRO);
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join("src")).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();

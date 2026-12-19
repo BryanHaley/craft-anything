@@ -56,6 +56,7 @@ mod queued_request;
 pub mod recall;
 pub mod runs;
 pub mod self_check;
+mod small_model;
 pub mod stacks;
 pub mod stand_in;
 mod study;
@@ -416,6 +417,14 @@ impl RebuildRun {
                 }
             })
             .flatten();
+        // Small model mode's sessions run on the builder's own model, outside its conversation.
+        let small_model = ws.manifest.match_small_model.filter(|_| entry.config.kind != BackendKind::AgentCli).and_then(|mode| match hub.build_model(&entry) {
+            Ok(slot) => Some(Mutex::new(small_model::SmallModel { slot, prices: cfg.prices.clone(), attempts: mode.attempts })),
+            Err(e) => {
+                log::warn!("Small model mode's model couldn't start: {}", e.message);
+                None
+            }
+        });
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -436,6 +445,7 @@ impl RebuildRun {
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
             judge,
+            small_model,
         };
         // A pause asked from outside (`project_run_control`) is watched for here, so it lands
         // wherever the run is (the app, minimized or not, or the CLI) and whatever it's doing.
@@ -732,7 +742,13 @@ struct Worker {
     /// The builder's own model, judging the play check's pictures (an API builder that sees
     /// pictures, when the play check is on).
     judge: Option<Mutex<kinds::play::Judge>>,
+    /// The builder's model for instruction matching's small model mode, when the project has it
+    /// on and the builder is an API backend: each function gets a session of its own on it.
+    small_model: Option<Mutex<small_model::SmallModel>>,
 }
+
+/// What the builder is told in small model mode, whose functions it doesn't write.
+const SMALL_MODEL_PHASES: &str = "\n\nSmall model mode is on: once the split, its library code and the compiler's probe are done, Craft Anything writes each function's C itself, one function at a time, each in a session of its own. Do those phases, then end your turn: don't write functions' C or build them with native_reasm_hybrid.";
 
 /// The project a run records its usage in, and when it last did.
 struct UsageClock {
@@ -1259,6 +1275,19 @@ impl Worker {
         if matching && ws.manifest.matching != Some(match_goal) {
             ws.set_person(|m| m.matching = Some(match_goal))?;
         }
+        // Small model mode needs the builder's model to itself: said when it can't have it.
+        if matching && ws.manifest.match_small_model.is_some() {
+            let text = match (&self.small_model, api_loop) {
+                (Some(_), _) => {
+                    "Small model mode is on: Craft Anything gives the model one function at a time, each in a session of its own, and does the file work itself. Messages for the builder reach its own conversation only while small model mode isn't running a round."
+                }
+                (None, false) => {
+                    "Small model mode is on, but this build's builder is a coding agent app, which runs its own conversation, so the builder carries on in one conversation. Choose an API backend as the builder for small model mode."
+                }
+                (None, true) => "Small model mode is on, but its model couldn't be started, so the builder carries on in one conversation.",
+            };
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: text.to_string() }));
+        }
         // Which model built it before this run, recorded now for the next one.
         let model = entry.config.model.trim().to_string();
         let taken_over = taken_over_from(&ws.manifest, &model);
@@ -1311,6 +1340,10 @@ impl Worker {
         }
         if matching {
             prompt.push_str(&kinds::matching::missing_match_phases_except(&ws.app_dir(), &ws.manifest.match_exclude));
+        }
+        // In small model mode the builder's conversation only prepares the split.
+        if matching && self.small_model.is_some() {
+            prompt.push_str(SMALL_MODEL_PHASES);
         }
         // Source the person put in rebuild/ is the starting point, said whenever it starts or
         // carries on (a build begun before this note was written gets it too).
@@ -1374,7 +1407,14 @@ impl Worker {
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
                 let language_files = stacks::language_files(&ws.app_dir());
-                let reply = self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take());
+                // Small model mode: a round of functions, each in a session of its own, once a split
+                // is ready; until then (and on another kind of build) the builder's turn.
+                let round = if matching { self.small_model_round(ws) } else { Ok(small_model::Round::NotYet) };
+                let reply = match round {
+                    Ok(small_model::Round::Ran(done)) => Ok(done),
+                    Ok(small_model::Round::NotYet) => self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take()),
+                    Err(e) => Err(e),
+                };
                 // Kept even when the turn failed: the conversation is still worth carrying.
                 if let Some(a) = &keeper {
                     self.keep_session(ws, a.as_ref());
