@@ -344,6 +344,8 @@ pub struct Answer {
 /// definition of one of them is the function, and any other definition is refused, since the
 /// program's other functions stay as they are until their turn.
 pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
+    let unguarded = unguarded(c);
+    let c = unguarded.as_str();
     let all = items(c);
     let defs: Vec<&Item> = all.iter().filter(|i| i.kind == Kind::Definition).collect();
     let bare = |k: &str| k.rsplit("::").next().unwrap_or(k).to_string();
@@ -395,6 +397,38 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     let mut addresses: BTreeMap<String, u64> = identifiers(c).into_iter().filter_map(|w| address_in_name(w).map(|a| (w.to_string(), a))).collect();
     addresses.extend(renames.iter().map(|(n, (a, _))| (n.clone(), *a)));
     Ok(Answer { definition: c[def.start..def.end].to_string(), symbol, declarations, addresses, renames })
+}
+
+/// `c` without the `#ifndef X` / `#if !defined(X)` and `#endif` round a block that holds only
+/// `#define` and `#include` lines (and blanks and comments): the defines go to matched.h, one of
+/// each name, so the guard has nothing to keep out. Small models write such guards often (FDNY's
+/// THandle_Create answers had `#ifndef NULL` and `#ifndef DRIVERCC`), and refusing the answer
+/// for them cost a whole answer each time.
+fn unguarded(c: &str) -> String {
+    let lines: Vec<&str> = c.split('\n').collect();
+    let opens = |l: &str| {
+        let t = l.trim();
+        t.strip_prefix("#ifndef").is_some_and(|r| r.starts_with(char::is_whitespace)) || t.starts_with("#if !defined")
+    };
+    let plain = |l: &str| {
+        let t = l.trim();
+        t.is_empty() || t.starts_with("#define") || t.starts_with("#include") || t.starts_with("//") || (t.starts_with("/*") && t.ends_with("*/"))
+    };
+    let mut drop = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if opens(lines[i])
+            && let Some(len) = lines[i + 1..].iter().position(|l| !plain(l))
+            && lines[i + 1 + len].trim().starts_with("#endif")
+        {
+            drop[i] = true;
+            drop[i + 1 + len] = true;
+            i += len + 2;
+            continue;
+        }
+        i += 1;
+    }
+    lines.iter().zip(&drop).filter(|(_, d)| !**d).map(|(l, _)| *l).collect::<Vec<_>>().join("\n")
 }
 
 /// The address a comment on the rest of a declaration's line gives (`/* 0x43d300 */`, `// 43d300`).
@@ -1164,6 +1198,10 @@ mod tests {
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
         assert!(parse_answer("#pragma pack(1)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
         assert!(parse_answer("INCLUDE_ASM(\"a.s\");\nint f(void) { return 0; }", &["f"]).is_err());
+        // A guard round defines is taken apart, the defines kept; one round anything else isn't.
+        let guarded = parse_answer("#ifndef NULL\n#define NULL 0\n#endif\nint f(void) { return NULL; }", &["f"]).unwrap();
+        assert!(guarded.declarations.iter().any(|(_, t)| t == "#define NULL 0") && !guarded.declarations.iter().any(|(_, t)| t.contains("#if")));
+        assert!(parse_answer("#ifndef X\nint x;\n#endif\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#ifndef"));
     }
 
     /// A declaration of a name matched.h has replaces it, word for word the same leaves it, and a
