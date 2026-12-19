@@ -927,9 +927,10 @@ impl Worker {
             && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
         {
             let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
-            why.push_str(&format!(
-                "\n\nThat error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them."
-            ));
+            // Ahead of the errors, which the message to the model cuts at its end.
+            *why = format!(
+                "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
+            );
         }
         if let Built::Scored { broke, .. } = &built
             && !broke.is_empty()
