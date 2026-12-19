@@ -1029,6 +1029,13 @@ fn match_goal_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     if ended && (goal - held.goal).abs() > f64::EPSILON {
         app.act("project_match_set", serde_json::json!({"project": ws.root, "goal": goal}), tr("Change the instruction match goal"));
     }
+    // Small model mode (project_match_set's small_model): the harness gives the model one function
+    // at a time and does the file work itself.
+    ui.add_space(theme::space::XS);
+    let mut small = ws.manifest.match_small_model.is_some();
+    if widgets::toggle(ui, &mut small, "Small model mode: one function at a time").changed() {
+        app.act("project_match_set", serde_json::json!({"project": ws.root, "small_model": small}), tr("Change small model mode"));
+    }
     ui.add_space(theme::space::MD);
 }
 

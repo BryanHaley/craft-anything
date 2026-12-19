@@ -199,7 +199,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_match_set",
             title: "Project match goal",
-            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. `small_model` turns small model mode on or off (off by default): Craft Anything picks each function, gives the model only that function (its disassembly, the declarations it touches, the compiler and flags) in a session of its own, splices the C it answers into the split's file, updates hybrid.json, builds and scores it, and keeps the best of `small_model_attempts` answers (default 8). The builder isn't offered this tool, so it can't change the bar it's held to.",
             beginner: "Sets how closely this project's rebuild must match the original.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -436,6 +436,15 @@ pub struct MatchParams {
     /// Exclusions to take back, written as they were added.
     #[serde(default)]
     pub include: Vec<String>,
+    /// Small model mode: Craft Anything gives the model one function at a time, each in a session
+    /// of its own with only what it needs, and splices, builds and scores each answer itself.
+    /// Off keeps the one builder conversation.
+    #[serde(default)]
+    pub small_model: Option<bool>,
+    /// In small model mode, the most answers each function gets (1 to 50) before its best one is
+    /// kept and the next function starts.
+    #[serde(default)]
+    pub small_model_attempts: Option<u32>,
 }
 
 /// Longest module name or pattern kept, and most kept.
@@ -464,7 +473,19 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             )));
         }
     }
+    let most = crate::workspace::MAX_SMALL_MODEL_ATTEMPTS;
+    if let Some(a) = p.small_model_attempts
+        && !(1..=most).contains(&a)
+    {
+        return Err(ToolError::invalid(format!("small_model_attempts is {a}: from 1 to {most} answers.")));
+    }
     let now = ctx.session.match_goal_for(ws.manifest.matching);
+    if p.small_model.is_some() || p.small_model_attempts.is_some() {
+        let was = ws.manifest.match_small_model;
+        let on = p.small_model.unwrap_or(was.is_some());
+        let attempts = p.small_model_attempts.or(was.map(|s| s.attempts)).unwrap_or(crate::workspace::SMALL_MODEL_ATTEMPTS);
+        ws.set_person(|m| m.match_small_model = on.then_some(crate::workspace::SmallModelMode { attempts }))?;
+    }
     if p.goal.is_some() || p.stall_rounds.is_some() {
         let next = crate::workspace::MatchGoal { goal: p.goal.unwrap_or(now.goal), stall_rounds: p.stall_rounds.unwrap_or(now.stall_rounds) };
         ws.set_person(|m| m.matching = Some(next))?;
@@ -497,6 +518,10 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "matching": recorded.unwrap_or(now),
         "from": if recorded.is_some() { "the project" } else { "Settings (the project records them when its first matching build starts)" },
         "exclude": ws.manifest.match_exclude,
+        "small_model": match ws.manifest.match_small_model {
+            Some(s) => json!({"on": true, "attempts": s.attempts}),
+            None => json!({"on": false}),
+        },
     });
     if !not_listed.is_empty() {
         out["not_excluded"] = json!(not_listed);
@@ -1083,6 +1108,17 @@ mod tests {
         assert_eq!(r["exclude"], json!(["D3DDrv.dll"]), "{r}");
         assert_eq!(r["not_excluded"], json!(["Engine.dll"]), "{r}");
         assert!(call(json!({"project": root, "exclude": ["System/D3DDrv.dll"]})).is_err());
+        // Small model mode: off until set, its attempts kept when it's turned off and on again,
+        // and kept when a builder saves an older copy.
+        assert_eq!(call(json!({"project": root})).unwrap()["small_model"]["on"], false);
+        let r = call(json!({"project": root, "small_model": true, "small_model_attempts": 3})).unwrap();
+        assert_eq!(r["small_model"], json!({"on": true, "attempts": 3}), "{r}");
+        let mut older = Workspace::open(&ws.root).unwrap();
+        older.manifest.match_small_model = None;
+        older.save().unwrap();
+        assert!(Workspace::open(&ws.root).unwrap().manifest.match_small_model.is_some(), "an older copy was saved");
+        assert_eq!(call(json!({"project": root, "small_model": false})).unwrap()["small_model"]["on"], false);
+        assert!(call(json!({"project": root, "small_model_attempts": 0})).is_err());
         let spec = crate::tools::all().into_iter().find(|s| s.id == "project_match_set").unwrap();
         assert_eq!(spec.toolset, Toolset::Projects, "never offered to a builder");
     }

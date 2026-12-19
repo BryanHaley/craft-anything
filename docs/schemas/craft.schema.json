@@ -153,6 +153,17 @@
         "type": "string"
       }
     },
+    "match_small_model": {
+      "description": "Small model mode for instruction matching ([`SmallModelMode`]): when set, Craft Anything\npicks each function, gives it to the model in a session of its own with only what that\nfunction needs, and does all the file work itself. Off (none) keeps the one builder\nconversation. The person's, like the goal.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SmallModelMode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "matching": {
       "description": "Instruction matching's bar for this project ([`MatchGoal`]): recorded from Settings when\nits first matching build starts, so a later change there doesn't change this project's\nverdict. The person's, like the budget.",
       "anyOf": [
@@ -567,6 +578,21 @@
       "required": [
         "name",
         "value"
+      ]
+    },
+    "SmallModelMode": {
+      "description": "Instruction matching in small model mode: Craft Anything, not the model, works through the\nprogram a function at a time, each in a fresh session holding only that function's\ndisassembly, the declarations it touches and its compiler, and splices, builds and scores\neach answer itself. For a model that loses its place in the whole program.",
+      "type": "object",
+      "properties": {
+        "attempts": {
+          "description": "The most answers a function's session gets before its best one is kept and the next\nfunction starts.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "attempts"
       ]
     },
     "Status": {
