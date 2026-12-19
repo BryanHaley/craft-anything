@@ -964,6 +964,14 @@ pub const STEP_NUDGE_AFTER: Duration = Duration::from_secs(45 * 60);
 /// The study reminder, naming the folder the builder writes its code in (`app/`, or `rebuild/`
 /// for an OS): the System 6 builder, whose code is in rebuild/, was told 286 times that it had
 /// written nothing in an app/ it doesn't have, its real edits never counting.
+/// Writes to a matching split's files (under `match/`) in a row with no hybrid build between them
+/// before the builder is told to build: FDNY's builder edited one function's C 15 times over 23
+/// minutes without compiling it once.
+pub const MATCH_BUILD_NUDGE_WRITES: u32 = 6;
+
+/// What a builder is told after [`MATCH_BUILD_NUDGE_WRITES`] writes to a split's files unbuilt.
+pub(crate) const MATCH_BUILD_NUDGE: &str = "That's several changes to this function's C without building it. Build it now with native_reasm_hybrid, even unfinished: the compiler's errors, the score and the first difference say what to change next better than reading more does.";
+
 pub(crate) fn study_nudge_text(code_dir: &str) -> String {
     format!(
         "That's {STUDY_NUDGE_CALLS} tool calls in a row without writing anything in {code_dir}. Write what you've learned and the questions still open to scratch/FACTS.md, then build the parts you already know (in High accuracy mode, the phase files in {code_dir}accuracy/ first); come back to the open questions when the build needs them."
@@ -1278,6 +1286,8 @@ pub struct AgentLoop {
     turn_since: Option<Instant>,
     /// Tool calls in a row that wrote nothing to app/ (see [`STUDY_NUDGE_CALLS`]).
     calls_without_app: u32,
+    /// Writes to a split's files since the last hybrid build (see [`MATCH_BUILD_NUDGE_WRITES`]).
+    match_writes_unbuilt: u32,
     /// The builder's checklist as last sent (step text and status), for [`AgentLoop::work_nudges`].
     checklist: Vec<(String, String)>,
     /// The checklist step a "the plan has moved on" note was last given for.
@@ -1840,6 +1850,15 @@ impl AgentLoop {
                 }
             }
             let code_dir = self.cfg.code_dir.as_deref().unwrap_or("app/");
+            if name == "native_reasm_hybrid" {
+                self.match_writes_unbuilt = 0;
+            } else if written_paths(name, input).iter().any(|p| p.starts_with(&format!("{code_dir}match/"))) {
+                self.match_writes_unbuilt = self.match_writes_unbuilt.saturating_add(1);
+                if self.match_writes_unbuilt >= MATCH_BUILD_NUDGE_WRITES {
+                    self.match_writes_unbuilt = 0;
+                    out.push(MATCH_BUILD_NUDGE.to_string());
+                }
+            }
             let written = written_paths(name, input).into_iter().find(|p| p.starts_with(code_dir));
             let Some(path) = written else {
                 self.calls_without_app = self.calls_without_app.saturating_add(1);
@@ -3001,6 +3020,7 @@ impl ApiConversation {
             plan_touched: None,
             turn_since: None,
             calls_without_app: 0,
+            match_writes_unbuilt: 0,
             checklist,
             plan_moved_told: None,
             step_since: None,
@@ -4667,6 +4687,28 @@ pub(crate) mod tests {
         assert_eq!(builder_repo(dir.path()).as_deref(), Some("rebuild/"));
     }
 
+    /// FDNY's builder edited one function's C 15 times without building it: after
+    /// MATCH_BUILD_NUDGE_WRITES writes to a split's files with no hybrid build, it's told to build;
+    /// a build starts the count again, and writes elsewhere don't count.
+    #[test]
+    fn a_matching_builder_is_told_to_build_after_unbuilt_edits() {
+        let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+        agent.cfg.plan_nudge = Some(PLAN_NUDGE_AFTER);
+        let code_dir = agent.cfg.code_dir.clone().unwrap_or_else(|| "app/".into());
+        let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
+        let edit = call("build_file_write", json!({"path": format!("{code_dir}match/p.exe/src/SArray.h"), "content": "x"}));
+        let told = |v: &[String]| v.iter().any(|t| t == MATCH_BUILD_NUDGE);
+        for _ in 1..MATCH_BUILD_NUDGE_WRITES {
+            assert!(!told(&agent.work_nudges(&edit)));
+        }
+        agent.work_nudges(&call("native_reasm_hybrid", json!({"folder": "x"})));
+        agent.work_nudges(&call("build_file_write", json!({"path": format!("{code_dir}src/main.c"), "content": "x"})));
+        for _ in 1..MATCH_BUILD_NUDGE_WRITES {
+            assert!(!told(&agent.work_nudges(&edit)), "a build starts the count again");
+        }
+        assert!(told(&agent.work_nudges(&edit)));
+    }
+
     /// The lz4 run: 106 calls in three hours before the first line of Rust, and a checklist that
     /// said step 1 while step 3's files were written. A builder is told after STUDY_NUDGE_CALLS
     /// calls in a row with nothing written to app/, and when it writes a later step's file while an
@@ -4847,6 +4889,7 @@ pub(crate) mod tests {
             plan_touched: None,
             turn_since: None,
             calls_without_app: 0,
+            match_writes_unbuilt: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
             step_since: None,
@@ -5438,6 +5481,7 @@ pub(crate) mod tests {
             plan_touched: None,
             turn_since: None,
             calls_without_app: 0,
+            match_writes_unbuilt: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
             step_since: None,
@@ -5507,6 +5551,7 @@ pub(crate) mod tests {
             plan_touched: None,
             turn_since: None,
             calls_without_app: 0,
+            match_writes_unbuilt: 0,
             checklist: Vec::new(),
             plan_moved_told: None,
             step_since: None,
