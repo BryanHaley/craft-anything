@@ -626,7 +626,8 @@ impl Worker {
                 answer_no += 1;
                 let built = self.small_model_build(&folder, &mut this, &source, code, &names);
                 let said = match &built {
-                    Built::Failed(_) => "didn't build".to_string(),
+                    // The first line of why, so the activity says what went wrong, not only that it did.
+                    Built::Failed(why) => format!("didn't build: {}", cut(why.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), 200)),
                     Built::Impossible(_) => "can't be built from C".to_string(),
                     Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
                     Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
