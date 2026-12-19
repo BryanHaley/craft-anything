@@ -114,6 +114,9 @@ impl CraftApp {
             goal: draft.match_goal.filter(|g| g.is_finite()).map_or_else(|| self.settings.match_goal(), |g| g.clamp(0.0, 100.0)),
             stall_rounds: self.settings.match_stall_rounds(),
         });
+        // Small model mode, as Make shows it, goes through its command once the project exists.
+        let small_model = match_goal.is_some().then_some(draft.match_small_model);
+        let commands = self.engine.clone();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -138,6 +141,11 @@ impl CraftApp {
                 let stall_rounds = ws.manifest.matching.map_or(goal.stall_rounds, |g| g.stall_rounds);
                 ws.set_person(|m| m.matching = Some(craft_anything_engine::workspace::MatchGoal { goal: goal.goal, stall_rounds }))
                     .map_err(|e| e.for_people())?;
+            }
+            if let Some(on) = small_model.filter(|on| *on != ws.manifest.match_small_model.is_some()) {
+                let opts = craft_anything_engine::CallOptions::new(craft_anything_engine::Caller::Ui).with_consent(craft_anything_engine::Consent::Granted);
+                commands.call("project_match_set", serde_json::json!({"project": ws.root, "small_model": on}), opts).map_err(|e| e.for_people())?;
+                ws = Workspace::open(&ws.root).map_err(|e| e.for_people())?;
             }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached })
@@ -1029,11 +1037,11 @@ fn match_goal_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     if ended && (goal - held.goal).abs() > f64::EPSILON {
         app.act("project_match_set", serde_json::json!({"project": ws.root, "goal": goal}), tr("Change the instruction match goal"));
     }
-    // Small model mode (project_match_set's small_model): the harness gives the model one function
-    // at a time and does the file work itself.
+    // Small model mode (project_match_set's small_model): the model only translates functions, one
+    // at a time; Craft Anything does the rest.
     ui.add_space(theme::space::XS);
     let mut small = ws.manifest.match_small_model.is_some();
-    if widgets::toggle(ui, &mut small, "Small model mode: one function at a time").changed() {
+    if crate::make::small_model_toggle(ui, &mut small).changed() {
         app.act("project_match_set", serde_json::json!({"project": ws.root, "small_model": small}), tr("Change small model mode"));
     }
     ui.add_space(theme::space::MD);

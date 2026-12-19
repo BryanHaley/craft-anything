@@ -52,7 +52,7 @@ pub(super) struct SmallModel {
 /// What a round of small model mode did.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Round {
-    /// No split is ready for it yet: the builder's conversation does the phases before.
+    /// No split is ready for it (or the mode isn't on for this run).
     NotYet,
     /// Sessions ran: what came of each, for the run's reply.
     Ran(String),
@@ -264,6 +264,15 @@ fn code_block(text: &str) -> Option<String> {
     best.filter(|b| !b.trim().is_empty())
 }
 
+/// The line of a failed build's reason that carries the error itself (a compiler's or linker's),
+/// for the activity: the reason starts with a summary ("it failed (exit 2): unit_10001000.c") that
+/// says only that it failed. The first line when none looks like an error.
+fn error_line(why: &str) -> &str {
+    const ERRORS: [&str; 8] = [" error C", " error LNK", "fatal error", "error:", "undefined symbol", "undefined reference", "Nothing defines:", " error A"];
+    let lines = || why.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines().find(|l| ERRORS.iter().any(|e| l.contains(e))).or_else(|| lines().next()).unwrap_or("")
+}
+
 fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -401,15 +410,9 @@ pub(super) struct Split {
 /// The splits ready for small model mode, in rebuild order: split, their library code found, and
 /// their compiler probed (or a hybrid build made).
 pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
-    use craft_anything_engine::accuracy as acc;
     let app = ws.app_dir();
     let dir = app.join(kinds::matching::MATCH_DIR);
-    let ready = |folder: &Path| {
-        let probed = acc::read_toolchain(&acc::toolchain_for_folder(&app, folder)).ok().and_then(|t| t.setup).and_then(|s| s.probe).is_some();
-        folder.join("reasm.json").is_file()
-            && folder.join(craft_anything_engine::tools::reasm_tools::LIBRARY).is_file()
-            && (probed || folder.join("hybrid.json").is_file())
-    };
+    let ready = |folder: &Path| super::small_model_setup::split_ready(&app, folder);
     if let Some(inv) = craft_anything_engine::tools::native_modules::read_inventory(&app)
         && inv.order.len() > 1
     {
@@ -507,6 +510,18 @@ impl Worker {
         let result = self.small_model_round_with(ws, &mut small);
         self.small_model = Some(Mutex::new(small));
         result
+    }
+
+    /// Small model mode's part of each turn, in place of the builder's: a round of functions. The
+    /// builder's conversation never runs in small model mode, so with no split ready (the setup
+    /// makes it before the first round) the run ends and says so.
+    pub(super) fn small_model_turn(&mut self, ws: &mut Workspace) -> Result<String, ToolError> {
+        match self.small_model_round(ws)? {
+            Round::Ran(done) => Ok(done),
+            Round::NotYet => Err(ToolError::new(ErrorCode::NotFound, "Small model mode has no split ready to translate functions into.").with_remediation(
+                "Make the split (native_reasm_split and native_reasm_library in app/match, with its compiler probed), or turn small model mode off for the builder to make it.",
+            )),
+        }
     }
 
     fn small_model_round_with(&mut self, ws: &mut Workspace, small: &mut SmallModel) -> Result<Round, ToolError> {
@@ -627,7 +642,7 @@ impl Worker {
                 let built = self.small_model_build(&folder, &mut this, &source, code, &names);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
-                    Built::Failed(why) => format!("didn't build: {}", cut(why.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), 200)),
+                    Built::Failed(why) => format!("didn't build: {}", cut(error_line(why), 200)),
                     Built::Impossible(_) => "can't be built from C".to_string(),
                     Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
                     Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
@@ -1011,6 +1026,19 @@ mod tests {
         assert!(matches!(built_from(&jumped, "0x30", &BTreeSet::new()), Built::Impossible(_)));
     }
 
+    /// The activity names a failed answer by the line with the compiler's or linker's error, not
+    /// the build's summary line before it; with no such line, by the first.
+    #[test]
+    fn a_failed_answer_is_named_by_its_error_line() {
+        let aside = json!({"built": true, "functions": [], "set_aside": [{"entry": "0x30", "why": "it failed (exit Some(2)): unit_10001000.c.\nunit_10001000.c\nunit_10001000.c(12) : error C2065: 'x' : undeclared identifier"}]});
+        let Built::Failed(why) = built_from(&aside, "0x30", &BTreeSet::new()) else { panic!("failed") };
+        assert!(error_line(&why).contains("error C2065"), "{why}");
+        let link = json!({"built": false, "summary": "The hybrid build failed", "why": "the link failed", "undefined": ["_Foo"]});
+        let Built::Failed(why) = built_from(&link, "0x30", &BTreeSet::new()) else { panic!("failed") };
+        assert!(error_line(&why).contains("_Foo"), "{why}");
+        assert_eq!(error_line("\n  it didn't compile\nmore"), "it didn't compile");
+    }
+
     /// The C is read from the answer's code block; a lookup is a line of its own outside one.
     #[test]
     fn an_answers_c_and_lookups_are_read() {
@@ -1110,9 +1138,11 @@ mod round_tests {
         SmallModel { slot, prices: BTreeMap::new(), attempts }
     }
 
-    /// Off (no model for it) or with no split ready, a round leaves the turn to the builder.
+    /// Off (no model for it) or with no split ready, no round runs; and in small model mode a turn
+    /// with no split ready ends the run, saying so, instead of falling back to the builder's
+    /// conversation.
     #[test]
-    fn without_small_model_mode_or_a_split_the_builder_takes_the_turn() {
+    fn with_no_split_ready_small_model_mode_ends_the_run_rather_than_the_builder_taking_the_turn() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
         let mut w = super::super::tests::check_worker(&ws, true);
@@ -1120,6 +1150,8 @@ mod round_tests {
         let seen = Seen::default();
         w.small_model = Some(Mutex::new(small(d.path(), &seen, 2)));
         assert_eq!(w.small_model_round(&mut ws).unwrap(), Round::NotYet, "no split yet");
+        let e = w.small_model_turn(&mut ws).unwrap_err();
+        assert!(e.message.contains("no split ready"), "{e:?}");
         assert!(seen.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "the model wasn't asked");
     }
 

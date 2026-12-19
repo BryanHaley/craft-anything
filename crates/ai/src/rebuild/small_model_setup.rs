@@ -1,0 +1,313 @@
+//! Small model mode's setup: before the first function's session, Craft Anything itself makes
+//! what the sessions work in, for each of the program's own modules in rebuild order, by calling
+//! the tools a matching build's first phases use, each only when its record is missing:
+//! `native_modules_inventory` (save), `native_toolchain_identify` (save), `engines_compilers_list`
+//! (save), `native_compiler_probe` (save), `native_reasm_split` and `native_reasm_library`. The
+//! model never runs a phase: it only translates functions. A step that needs a judgement (a
+//! compiler nothing names surely, one that isn't on this computer or fails its probe, a split that
+//! doesn't build back byte-identical) ends the run and says what the person must do.
+
+use super::*;
+use craft_anything_engine::accuracy as acc;
+use craft_anything_engine::tools::native_modules as nm;
+use craft_anything_engine::tools::reasm_tools::LIBRARY;
+use craft_anything_formats::toolchain::entry::{Rebuild, matchable};
+
+/// A tool call as the setup makes it: the tool's id and parameters, answered with its result.
+pub(super) type Call<'a> = dyn FnMut(&str, Value) -> Result<Value, ToolError> + 'a;
+
+/// What one remediation says when small model mode can't go on without the person.
+const TURN_OFF: &str = "or turn small model mode off (the project's settings) for the builder to do it in its own conversation";
+
+/// Whether a split in `folder` is ready for small model mode's sessions: split, its library code
+/// found, and its compiler probed (or a hybrid build already made).
+pub(super) fn split_ready(app: &Path, folder: &Path) -> bool {
+    let probed = acc::read_toolchain(&acc::toolchain_for_folder(app, folder)).ok().and_then(|t| t.setup).and_then(|s| s.probe).is_some();
+    folder.join("reasm.json").is_file() && folder.join(LIBRARY).is_file() && (probed || folder.join("hybrid.json").is_file())
+}
+
+/// Make every split small model mode needs that isn't there yet, through `call`, saying each step
+/// through `say`. Errs, saying what the person must do, at a step that needs their judgement.
+pub(super) fn prepare(ws: &Workspace, call: &mut Call<'_>, say: &mut dyn FnMut(String)) -> Result<(), ToolError> {
+    let app = ws.app_dir();
+    if nm::read_inventory(&app).is_none() {
+        say("Small model mode: listing the target's programs and libraries…".into());
+        call(nm::INVENTORY_TOOL, json!({"save": true}))?;
+    }
+    let inv = nm::read_inventory(&app).ok_or_else(|| {
+        ToolError::new(ErrorCode::NotFound, "Small model mode couldn't list the target's programs and libraries (app/match/modules.json wasn't written).")
+            .with_remediation(format!("List them (native_modules_inventory with save), {TURN_OFF}."))
+    })?;
+    let unclear: Vec<&str> = inv.modules.iter().filter(|m| m.owner == "unclear").map(|m| m.name.as_str()).collect();
+    if !unclear.is_empty() {
+        say(format!(
+            "Small model mode works on the program's own modules only; whose these are isn't known, so they're left out until you say (native_modules_inventory with owners): {}.",
+            unclear.join(", ")
+        ));
+    }
+    let own = inv.own_except(&ws.manifest.match_exclude);
+    if own.is_empty() {
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            "None of the target's modules is the program's own, so small model mode has no functions to translate.",
+        )
+        .with_remediation(format!("Say which modules are the program's own (native_modules_inventory with owners), {TURN_OFF}.")));
+    }
+    let many = inv.order.len() > 1;
+    let mut whole = Vec::new();
+    let mut tried = 0;
+    for m in &own {
+        tried += 1;
+        let folder = if many { app.join(kinds::matching::MATCH_DIR).join(&m.name) } else { app.join(kinds::matching::MATCH_DIR) };
+        let program = Path::new(&inv.folder).join(&m.path);
+        let module = many.then_some(m.name.as_str());
+        if let Some(why) = prepare_module(&app, module, &m.name, &program, &folder, call, say)? {
+            whole.push(why);
+        }
+        if !many {
+            break;
+        }
+    }
+    if whole.len() == tried {
+        return Err(ToolError::new(ErrorCode::NotSupported, format!("Small model mode translates functions into a split, and {}.", whole.join("; ")))
+            .with_remediation(format!("Rebuild it whole from its source (native_reasm_whole), {TURN_OFF}.")));
+    }
+    for why in whole {
+        say(format!("Small model mode leaves a module out: {why}."));
+    }
+    Ok(())
+}
+
+/// One module's setup, each step only when its record is missing. `Some(why)` for a module whose
+/// toolchain rebuilds it whole, which has no functions to translate one at a time.
+fn prepare_module(
+    app: &Path,
+    module: Option<&str>,
+    shown: &str,
+    program: &Path,
+    folder: &Path,
+    call: &mut Call<'_>,
+    say: &mut dyn FnMut(String),
+) -> Result<Option<String>, ToolError> {
+    let tc = acc::toolchain_path(app, module).map_err(ToolError::invalid)?;
+    let read = || acc::read_toolchain(&tc).ok();
+    let with_module = |mut v: Value| {
+        if let Some(m) = module {
+            v["module"] = json!(m);
+        }
+        v
+    };
+    let hybrid = folder.join("hybrid.json").is_file();
+    if read().and_then(|t| t.compiler).is_none() {
+        say(format!("Small model mode: finding which compiler built {shown}…"));
+        call(craft_anything_engine::tools::native_toolchain::TOOLCHAIN_TOOL, with_module(json!({"path": program.display().to_string(), "save": true})))?;
+    }
+    let rec = read();
+    let named = rec.as_ref().and_then(|r| r.compiler.clone());
+    let Some(compiler) = named.clone().filter(|c| c.confidence != "low") else {
+        let weak = named.as_ref().map_or_else(String::new, |c| format!(" (only a weak tell points to {})", c.name));
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("Nothing in {shown} names the compiler that built it surely{weak}, and small model mode doesn't guess it."),
+        )
+        .with_remediation(format!(
+            "Say which compiler built it (native_toolchain_identify with save and stated: its family, version and flags as you know them), {TURN_OFF}."
+        )));
+    };
+    match matchable(Some(&compiler.family)) {
+        Err(why) => return Err(ToolError::new(ErrorCode::NotSupported, format!("{shown} can't be matched yet: {why}."))),
+        Ok(e) if matches!(e.rebuild, Rebuild::Whole) => {
+            return Ok(Some(format!("{shown} is rebuilt whole by {}'s own build, not function by function", e.name)));
+        }
+        Ok(_) => {}
+    }
+    if rec.as_ref().and_then(|r| r.setup.as_ref()).and_then(|s| s.compiler.as_ref()).is_none() {
+        say(format!("Small model mode: looking for {} on this computer…", compiler.name));
+        call(craft_anything_engine::tools::compiler_tools::LIST_TOOL, with_module(json!({"save": true}))).map_err(|e| {
+            let why = e.message.clone();
+            e.with_remediation(format!("Get the original's compiler (engines_compiler_install, or engines_compiler_ask for one that can't be downloaded) and save it as the build's ({why}), {TURN_OFF}."))
+        })?;
+    }
+    if !hybrid {
+        let rec = read();
+        let set_up = rec.as_ref().and_then(|r| r.setup.as_ref()).and_then(|s| s.compiler.as_ref()).map(|c| c.program.clone());
+        let probed = rec.as_ref().and_then(|r| r.setup.as_ref()).and_then(|s| s.probe.as_ref()).is_some_and(|p| Some(&p.program) == set_up.as_ref());
+        if !probed {
+            say(format!("Small model mode: compiling a probe with {}…", compiler.name));
+            call(craft_anything_engine::tools::compiler_probe::PROBE_TOOL, with_module(json!({"save": true})))?;
+        }
+        let Some(rec) = read() else {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("{shown}'s toolchain.json can't be read after its probe.")));
+        };
+        let Some(probe) = rec.setup.as_ref().and_then(|s| s.probe.clone()) else {
+            return Err(ToolError::new(ErrorCode::NotFound, format!("The probe of {shown}'s compiler wasn't recorded.")));
+        };
+        let usable = probe.result == "passed"
+            || craft_anything_engine::tools::compiler_probe::best_effort(&probe, rec.compiler.as_ref(), rec.processor.as_deref()).is_some();
+        if !usable {
+            return Err(ToolError::new(
+                ErrorCode::ProgramFailed,
+                format!("{shown}'s compiler ({}) didn't pass its probe ({}: {}), so no function can be built from C with it.", probe.program, probe.result, probe.why),
+            )
+            .with_remediation(format!(
+                "Set up the original's compiler (engines_compilers_list, engines_compiler_install or engines_compiler_ask with save) and probe it (native_compiler_probe with save) until it passes, or state the compiler (native_toolchain_identify with stated), {TURN_OFF}."
+            )));
+        }
+    }
+    if !folder.join("reasm.json").is_file() {
+        say(format!("Small model mode: splitting {shown} into its functions' assembly…"));
+        let r = call(
+            craft_anything_engine::tools::reasm_tools::SPLIT_TOOL,
+            json!({"program": program.display().to_string(), "folder": folder.display().to_string()}),
+        )?;
+        let summary = r["summary"].as_str().unwrap_or("the split's build differs from the original");
+        if r["byte_identical"] != true || r.pointer("/portable/moved/built") == Some(&json!(false)) {
+            return Err(ToolError::new(
+                ErrorCode::ProgramFailed,
+                format!("The split of {shown} doesn't build back byte-identical with its code moved ({summary}), so small model mode can't put functions' C into it."),
+            )
+            .with_remediation(format!("Fix the split (native_reasm_split, native_reasm_build), {TURN_OFF}.")));
+        }
+    }
+    if !folder.join(LIBRARY).is_file() {
+        say(format!("Small model mode: finding the toolchain's library code in {shown}…"));
+        call(craft_anything_engine::tools::reasm_tools::LIBRARY_TOOL, json!({"folder": folder.display().to_string()}))?;
+    }
+    if !split_ready(app, folder) {
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("Small model mode's setup of {shown} ran, but its split isn't ready (app/match needs reasm.json, library.json and a probed compiler)."),
+        ));
+    }
+    Ok(None)
+}
+
+impl Worker {
+    /// [`prepare`], with the run's own tool calls, each said in the activity.
+    pub(super) fn small_model_prepare(&self, ws: &Workspace) -> Result<(), ToolError> {
+        let mut call = |tool: &str, params: Value| self.call(tool, params).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
+        let mut say = |text: String| self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        prepare(ws, &mut call, &mut say)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tools' records as each would write them, for a one-module program built with MSVC.
+    fn fake_tool(app: &Path, target: &Path, tool: &str, probe_result: &str) -> Value {
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        let edit_tc = |f: &dyn Fn(&mut Value)| {
+            let mut v: Value = std::fs::read(&tc)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({"version": 3, "original": "game.exe", "sha256": ""}));
+            f(&mut v);
+            std::fs::create_dir_all(tc.parent().unwrap()).unwrap();
+            std::fs::write(&tc, v.to_string()).unwrap();
+        };
+        let folder = app.join(kinds::matching::MATCH_DIR);
+        match tool {
+            nm::INVENTORY_TOOL => {
+                let m = json!({"name": "game.exe", "path": "game.exe", "sha256": "", "size": 1, "format": "pe", "kind": "executable", "code": "native",
+                    "owner": "own", "because": "", "imports": [], "depends_on": [], "exports": []});
+                let inv = json!({"version": 1, "folder": target.parent().unwrap().display().to_string(), "main": "game.exe", "modules": [m], "order": ["game.exe"], "outside": []});
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(nm::MODULES), inv.to_string()).unwrap();
+            }
+            "native_toolchain_identify" => {
+                edit_tc(&|v| v["compiler"] = json!({"family": "msvc", "name": "Microsoft C/C++", "version": "13.00", "confidence": "high"}))
+            }
+            "engines_compilers_list" => {
+                edit_tc(&|v| v["setup"] = json!({"compiler": {"family": "msvc", "program": "C:/vc7/cl.exe", "runs_in": "host", "found_by": "folder"}}))
+            }
+            "native_compiler_probe" => edit_tc(
+                &|v| v["setup"]["probe"] = json!({"result": probe_result, "why": "it names 13.00", "program": "C:/vc7/cl.exe", "runs_in": "host", "flags": ["/O2"], "flags_from": "tells", "commands": [], "at_ms": 0}),
+            ),
+            "native_reasm_split" => {
+                std::fs::write(folder.join("reasm.json"), "{}").unwrap();
+                return json!({"byte_identical": true, "summary": "Split it", "portable": {"moved": {"built": true}}});
+            }
+            "native_reasm_library" => std::fs::write(folder.join(LIBRARY), "{}").unwrap(),
+            other => panic!("the setup called {other}"),
+        }
+        json!({})
+    }
+
+    fn project(d: &Path) -> (Workspace, PathBuf) {
+        let target = d.join("orig").join("game.exe");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"MZ").unwrap();
+        let ws = Workspace::create(&d.join("p"), "Game", "Match it", TargetRef::Local { path: target.clone() }).unwrap();
+        (ws, target)
+    }
+
+    /// With nothing made yet, the setup makes the split itself, one phase after another, each
+    /// tool called once, and leaves a split the function sessions can start on.
+    #[test]
+    fn the_harness_makes_the_split_itself_in_phase_order() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let mut called = Vec::new();
+        let mut call = |tool: &str, _: Value| {
+            called.push(tool.to_string());
+            Ok(fake_tool(&app, &target, tool, "passed"))
+        };
+        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(
+            called,
+            [
+                "native_modules_inventory",
+                "native_toolchain_identify",
+                "engines_compilers_list",
+                "native_compiler_probe",
+                "native_reasm_split",
+                "native_reasm_library"
+            ]
+        );
+        assert!(split_ready(&app, &app.join(kinds::matching::MATCH_DIR)));
+        // Ready: a second start calls nothing.
+        let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
+        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+    }
+
+    /// A step that needs the person's judgement ends the setup, saying what to do, before any
+    /// later step: a compiler named only by a weak tell, or one whose probe fails.
+    #[test]
+    fn a_step_that_needs_judgement_stops_the_setup_and_says_what_to_do() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let mut called = Vec::new();
+        let mut call = |tool: &str, _: Value| {
+            called.push(tool.to_string());
+            let v = fake_tool(&app, &target, tool, "failed");
+            if tool == "native_toolchain_identify" {
+                let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+                let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+                rec["compiler"]["confidence"] = json!("low");
+                std::fs::write(&tc, rec.to_string()).unwrap();
+            }
+            Ok(v)
+        };
+        let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
+        assert!(e.remediation.as_deref().unwrap_or_default().contains("stated"), "{e:?}");
+        assert_eq!(called.last().map(String::as_str), Some("native_toolchain_identify"), "nothing after it: {called:?}");
+
+        // Named surely now, the compiler set up fails its probe: no split is made on it.
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+        rec["compiler"]["confidence"] = json!("high");
+        std::fs::write(&tc, rec.to_string()).unwrap();
+        called.clear();
+        let mut call = |tool: &str, _: Value| {
+            called.push(tool.to_string());
+            Ok(fake_tool(&app, &target, tool, "failed"))
+        };
+        let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
+        assert!(e.message.contains("probe"), "{e:?}");
+        assert!(!called.iter().any(|t| t == "native_reasm_split"), "no split on a compiler that failed its probe: {called:?}");
+    }
+}

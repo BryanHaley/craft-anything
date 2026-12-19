@@ -4685,6 +4685,15 @@ fn a_matching_rebuild_is_its_folder_with_deep_and_high_accuracy_locked() {
     assert!(!a.state.make.request.trim().is_empty(), "the request is filled in");
     assert!(a.settings.deep_mode && a.settings.accurate_mode);
     h.get_by_label("Program to match");
+    // Small model mode is offered, off, and switched on by keyboard; Start records it through its command.
+    use egui_kittest::kittest::NodeT as _;
+    let small = h.get_by_label("Small model mode");
+    assert_eq!(small.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False), "off by default");
+    small.focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.state().state.make.match_small_model);
     // Clean room and the switch can't turn them off while it's picked.
     h.state_mut().settings.accurate_mode = false;
     h.run_steps(2);
@@ -4695,6 +4704,7 @@ fn a_matching_rebuild_is_its_folder_with_deep_and_high_accuracy_locked() {
     let ws = h.state().workspace.clone().unwrap();
     assert_eq!(ws.root, folder, "the folder picked is the project");
     assert_eq!(ws.manifest.layout, Layout::Standard);
+    assert!(ws.manifest.match_small_model.is_some(), "small model mode as Make had it");
     assert!(folder.join("rebuild").is_dir() && folder.join("bin").is_dir() && folder.join("tools").is_dir());
 }
 

@@ -57,6 +57,7 @@ pub mod recall;
 pub mod runs;
 pub mod self_check;
 mod small_model;
+mod small_model_setup;
 pub mod stacks;
 pub mod stand_in;
 mod study;
@@ -747,9 +748,6 @@ struct Worker {
     small_model: Option<Mutex<small_model::SmallModel>>,
 }
 
-/// What the builder is told in small model mode, whose functions it doesn't write.
-const SMALL_MODEL_PHASES: &str = "\n\nSmall model mode is on: once the split, its library code and the compiler's probe are done, Craft Anything writes each function's C itself, one function at a time, each in a session of its own. Do those phases, then end your turn: don't write functions' C or build them with native_reasm_hybrid.";
-
 /// The project a run records its usage in, and when it last did.
 struct UsageClock {
     root: PathBuf,
@@ -1279,7 +1277,7 @@ impl Worker {
         if matching && ws.manifest.match_small_model.is_some() {
             let text = match (&self.small_model, api_loop) {
                 (Some(_), _) => {
-                    "Small model mode is on: Craft Anything gives the model one function at a time, each in a session of its own, and does the file work itself. Messages for the builder reach its own conversation only while small model mode isn't running a round."
+                    "Small model mode is on: the model only translates functions to C, one at a time, each in a session of its own. Craft Anything makes the split and does the file work itself, and the later steps (grouping functions into files, the build system and other whole-program work) are skipped. Messages for the builder wait until small model mode is off."
                 }
                 (None, false) => {
                     "Small model mode is on, but this build's builder is a coding agent app, which runs its own conversation, so the builder carries on in one conversation. Choose an API backend as the builder for small model mode."
@@ -1341,10 +1339,6 @@ impl Worker {
         if matching {
             prompt.push_str(&kinds::matching::missing_match_phases_except(&ws.app_dir(), &ws.manifest.match_exclude));
         }
-        // In small model mode the builder's conversation only prepares the split.
-        if matching && self.small_model.is_some() {
-            prompt.push_str(SMALL_MODEL_PHASES);
-        }
         // Source the person put in rebuild/ is the starting point, said whenever it starts or
         // carries on (a build begun before this note was written gets it too).
         if let Some(note) = brief::given_rebuild_note(ws, matching) {
@@ -1389,6 +1383,12 @@ impl Worker {
         let mut reminded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
+        // Small model mode: the model only translates functions. Craft Anything makes what its
+        // sessions need itself, and the builder's conversation never runs.
+        let small_on = matching && self.small_model.is_some();
+        if small_on {
+            self.small_model_prepare(ws)?;
+        }
         loop {
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
@@ -1407,14 +1407,9 @@ impl Worker {
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
                 let language_files = stacks::language_files(&ws.app_dir());
-                // Small model mode: a round of functions, each in a session of its own, once a split
-                // is ready; until then (and on another kind of build) the builder's turn.
-                let round = if matching { self.small_model_round(ws) } else { Ok(small_model::Round::NotYet) };
-                let reply = match round {
-                    Ok(small_model::Round::Ran(done)) => Ok(done),
-                    Ok(small_model::Round::NotYet) => self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take()),
-                    Err(e) => Err(e),
-                };
+                // Small model mode: a round of functions, each in a session of its own, in place of
+                // the builder's turn.
+                let reply = if small_on { self.small_model_turn(ws) } else { self.turn(ws, agent.as_mut(), &prompt, deep, fresh.take()) };
                 // Kept even when the turn failed: the conversation is still worth carrying.
                 if let Some(a) = &keeper {
                     self.keep_session(ws, a.as_ref());
@@ -1482,8 +1477,9 @@ impl Worker {
                     progress.after_turn(fingerprint);
                     progress.save(&ws.root)?;
                 }
-                // What the person added while the agent worked goes in before anything else.
-                if let Some((p, more)) = self.added(ws, deep, sees_pictures) {
+                // What the person added while the agent worked goes in before anything else. In
+                // small model mode it waits: no conversation reads it.
+                if !small_on && let Some((p, more)) = self.added(ws, deep, sees_pictures) {
                     asked.extend(more);
                     progress.reset();
                     progress.save(&ws.root)?;
@@ -1491,7 +1487,7 @@ impl Worker {
                     prompt = p;
                     continue;
                 }
-                if !reminded && needs_decompile_reminder(deep, &ws.manifest) {
+                if !small_on && !reminded && needs_decompile_reminder(deep, &ws.manifest) {
                     reminded = true;
                     prompt = DECOMPILE_FIRST.to_string();
                     continue;
@@ -1516,7 +1512,7 @@ impl Worker {
             for c in &checks {
                 self.emit(RunEvent::Checked(c.clone()));
             }
-            if let Some((p, more)) = self.added(ws, deep, sees_pictures) {
+            if !small_on && let Some((p, more)) = self.added(ws, deep, sees_pictures) {
                 asked.extend(more);
                 progress.reset();
                 progress.save(&ws.root)?;
@@ -1529,7 +1525,10 @@ impl Worker {
             // A matching build whose best share hasn't risen in the project's stall limit stops,
             // and says why: never a pass. Only while the share is what falls short: at the goal,
             // the person's additional check failing isn't the share stalling.
+            // In small model mode the rounds end by themselves once every function has had its
+            // turns, and a round's few functions often add nothing, so the stall rule doesn't apply.
             if matching
+                && !small_on
                 && not_good.is_some_and(|c| c.check == kinds::matching::ID)
                 && let Some(best) = kinds::matching::stalled(&ws.manifest.checks, round, match_goal.stall_rounds)
             {
@@ -1549,6 +1548,16 @@ impl Worker {
                 }
             }
             let Some(check) = not_good else { break };
+            // At the goal the person's own check ran once and failed: what it finds is whole-program
+            // work small model mode doesn't take on, so the run ends here rather than running it
+            // again after every round.
+            if small_on && check.check == kinds::project_check::ProjectCommandCheck::ID {
+                return Err(ToolError::new(
+                    ErrorCode::ProgramFailed,
+                    format!("The instruction match reached its goal, but the project's additional check failed: {}", check.note.trim()),
+                )
+                .with_remediation("Small model mode only translates functions: turn it off for the builder to work on what the check found."));
+            }
             if ws.manifest.not_working_checks >= NOT_WORKING_CHECK_LIMIT {
                 return Err(not_working(ws));
             }
