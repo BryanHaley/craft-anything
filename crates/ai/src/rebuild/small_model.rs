@@ -367,8 +367,20 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
 }
 
 /// The person's function at `at` (`supporting/x.c:12`, from the project folder): from that line to
-/// the brace that closes its body, at most [`PERSONS_LINES`] lines.
+/// the brace that closes its body, at most [`PERSONS_LINES`] lines, after the system headers its
+/// file includes (`#include <ddraw.h>`), which the compiler's include path has and the function's
+/// types often come from (FDNY's THandle_CreateSurfaces answers used DDSURFACEDESC2 without them).
 pub(super) fn persons_function(project: &Path, at: &str) -> Option<String> {
+    let body = persons_body(project, at)?;
+    let path = at.rsplit_once(':')?.0;
+    let text = String::from_utf8_lossy(&std::fs::read(project.join(path)).ok()?).into_owned();
+    let headers: Vec<&str> =
+        text.lines().map(str::trim).filter(|l| l.starts_with("#include") && l.contains('<') && !l.contains("//") && !l.contains("/*")).collect();
+    Some(if headers.is_empty() { body } else { format!("{}\n\n{body}", headers.join("\n")) })
+}
+
+/// [`persons_function`]'s function alone.
+fn persons_body(project: &Path, at: &str) -> Option<String> {
     let (path, line) = at.rsplit_once(':')?;
     let line: usize = line.parse().ok()?;
     let text = String::from_utf8_lossy(&std::fs::read(project.join(path)).ok()?).into_owned();
@@ -1241,6 +1253,17 @@ mod round_tests {
         // With every function given its sessions, the next round ends the run, saying where they stand.
         let over = w.small_model_round(&mut ws).unwrap_err();
         assert!(over.message.contains("2 left in assembly"), "{}", over.message);
+    }
+
+    /// The author's function comes after the system headers its file includes, and only those.
+    #[test]
+    fn the_persons_function_comes_with_the_system_headers_its_file_includes() {
+        let d = tempfile::tempdir().unwrap();
+        let src = "#include <Windows.h>\n#include <DDraw.h>\n#include \"THandle.h\"\n// #include <old.h>\n\nint other(void) { return 0; }\n\nint f(DDSURFACEDESC2 *d)\n{\n\treturn 1;\n}\n";
+        std::fs::write(d.path().join("t.c"), src).unwrap();
+        let got = persons_function(d.path(), "t.c:8").unwrap();
+        assert!(got.starts_with("#include <Windows.h>\n#include <DDraw.h>\n\nint f("), "{got}");
+        assert!(!got.contains("THandle.h") && !got.contains("old.h") && !got.contains("other") && got.trim_end().ends_with('}'), "{got}");
     }
 
     /// The person's latest message goes in every function's brief, replacing the one before it;
