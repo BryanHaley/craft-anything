@@ -373,7 +373,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if !b.declarations.trim().is_empty() {
         p.push_str(&format!(
-            "\nDeclarations already in place for what it uses (use them as they are; repeat one only to change it):\n```c\n{}\n```\n",
+            "\nDeclarations already in place for what it uses. Functions that already match are built from them, so use them as they are, even where the author's source lays a type out differently. Repeat one only to add something this function needs, keeping every member, parameter and type it has, in its place:\n```c\n{}\n```\n",
             b.declarations.trim_end()
         ));
     }
