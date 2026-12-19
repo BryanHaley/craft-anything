@@ -873,6 +873,12 @@ fn same_call_again(history: &[Msg], name: &str, input: &Value) -> bool {
     if !SAME_CALLS_READS.contains(&name) {
         return false;
     }
+    // Refused last time and asked again straight away: it can't use the copy above, so it gets
+    // the answer (FDNY's Qwen builder asked for one region of SArray.h every five seconds, refused
+    // each time, for minutes).
+    if refused_last_time(history, name, input) {
+        return false;
+    }
     let mut ids = Vec::new();
     for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
         if let Block::ToolUse { id, name: n, input: i } = b {
@@ -911,6 +917,20 @@ fn noted_last_time(history: &[Msg], name: &str, input: &Value) -> bool {
         return false;
     };
     history.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id && is_reread(content)))
+}
+
+/// Whether the latest call of `name` with `input` was refused with [`SAME_CALLS_NOTE`].
+fn refused_last_time(history: &[Msg], name: &str, input: &Value) -> bool {
+    let Some(id) = history.iter().flat_map(|m| &m.blocks).rev().find_map(|b| match b {
+        Block::ToolUse { id, name: n, input: i } if n == name && i == input => Some(id.as_str()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    history
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .any(|b| matches!(b, Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id && content == SAME_CALLS_NOTE))
 }
 
 /// Whether a tool result is the reread note, with or without [`reread_note`]'s page line.
@@ -6570,6 +6590,9 @@ mod reread_tests {
         assert!(!same_call_again(&h, "build_file_read", &input));
         add(&mut h, "3", "text");
         assert!(same_call_again(&h, "build_file_read", &input));
+        // Refused, then asked again at once: it runs, rather than refusing every few seconds.
+        add(&mut h, "4", SAME_CALLS_NOTE);
+        assert!(!same_call_again(&h, "build_file_read", &input));
         let mut polled = Vec::new();
         for (i, a) in ["running 1", "running 2", "running 3"].iter().enumerate() {
             add(&mut polled, &i.to_string(), a);
