@@ -34,6 +34,21 @@ const SESSIONS_DIR: &str = "small-model";
 /// function's brief until they send another.
 const NOTE_FILE: &str = "note.txt";
 
+/// The definition a compile error in `source` is in, when it's another function than `own`: an
+/// answer's changed declarations broke its C (FDNY's THandle_Destroy dropped a member of
+/// geRDriver_THandle that CreateLightmapTHandle uses, and was told only of a line it hadn't written).
+fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
+    let file = source.file_name()?.to_string_lossy().to_lowercase();
+    let lower = why.to_lowercase();
+    let at = lower.find(&format!("{file}("))? + file.len() + 1;
+    let line: usize = lower[at..].split(')').next()?.trim().parse().ok()?;
+    let text = std::fs::read_to_string(source).ok()?;
+    let offset: usize = text.split_inclusive('\n').take(line.checked_sub(1)?).map(str::len).sum();
+    let item = sm::items(&text).into_iter().find(|i| i.kind == sm::Kind::Definition && i.start <= offset && offset < i.end)?;
+    let name = item.key.rsplit("::").next().unwrap_or(&item.key).to_string();
+    (name != own).then_some(name)
+}
+
 /// Where a session's files as they were when it began are kept while it runs.
 fn in_flight_dir(ws: &Workspace) -> PathBuf {
     ws.records_dir().join(SESSIONS_DIR).join("in-flight")
@@ -850,9 +865,10 @@ impl Worker {
         };
         let before = sm::Saved::take(folder, source);
         let matched_before = matched_now(folder);
-        if let Err(why) = sm::splice(folder, next, &answer) {
-            return Built::Failed(why);
-        }
+        let spliced = match sm::splice(folder, next, &answer) {
+            Ok(s) => s,
+            Err(why) => return Built::Failed(why),
+        };
         if !next.earlier.contains(&answer.symbol) {
             next.earlier.push(answer.symbol.clone());
         }
@@ -895,7 +911,15 @@ impl Worker {
                 v["unplaced"] = json!(sm::unplaced(folder, &left));
             }
         }
-        let built = built_from(&v, &entry, &matched_before);
+        let mut built = built_from(&v, &entry, &matched_before);
+        if let Built::Failed(why) = &mut built
+            && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
+        {
+            let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
+            why.push_str(&format!(
+                "\n\nThat error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them."
+            ));
+        }
         if let Built::Scored { broke, .. } = &built
             && !broke.is_empty()
         {
@@ -945,6 +969,18 @@ mod tests {
     use super::*;
     use crate::model::{StopReason, TurnResult};
     use std::sync::Arc;
+
+    /// A compile error in another function's C is put down to the answer's declarations, by name.
+    #[test]
+    fn a_compile_error_in_another_function_names_it() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("unit_1.c");
+        std::fs::write(&src, "#include \"x.h\"\nint Mine(void)\n{\n\treturn 1;\n}\n\nint Theirs(T *t)\n{\n\treturn t->Log;\n}\n").unwrap();
+        let why = |line: u32| format!("D:\\p\\SRC\\Unit_1.c({line}) : error C2039: 'Log' : is not a member of 'T'");
+        assert_eq!(failed_in_other(&why(9), &src, "Mine").as_deref(), Some("Theirs"));
+        assert_eq!(failed_in_other(&why(4), &src, "Mine"), None, "its own error is its own");
+        assert_eq!(failed_in_other("ld.lld: error: undefined symbol: _x", &src, "Mine"), None);
+    }
 
     /// A model that answers from a script and keeps every request's messages.
     struct Scripted {
