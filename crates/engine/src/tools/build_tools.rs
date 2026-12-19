@@ -1007,6 +1007,9 @@ fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
             ),
         ));
     }
+    if let Some(v) = split_folded(path, lines) {
+        return Some(reply(v.0, v.1));
+    }
     if path == ws.scratch_dir().join("FACTS.md") && lines.len() > FACTS_OUTLINE_LINES {
         let parts: Vec<(usize, &str)> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("## ")).map(|(i, l)| (i, l.trim())).collect();
         let &(newest, _) = parts.last()?;
@@ -1026,6 +1029,58 @@ fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
         ));
     }
     None
+}
+
+/// The fewest lines in a row of a split file's functions still in assembly that a whole read
+/// folds into one line.
+const SPLIT_FOLD_RUN: usize = 6;
+
+/// A whole read of a matching split's source file (`match/<program>/src/<file>`) with its
+/// functions still in assembly folded: each run of their `INCLUDE_ASM` lines (with the comment
+/// naming each and the blank lines between) becomes one line saying which lines it stands for, so
+/// the C written in it, word for word, is on the one page. FDNY's SArray.h had 745 such
+/// functions around one written in C, and its builder, reading from the top, saw only stubs and
+/// sent edits for text it had never seen. `None` for another file or when nothing folds.
+fn split_folded(path: &Path, lines: &[&str]) -> Option<(String, String)> {
+    let src = path.parent()?;
+    let in_split = src.file_name().is_some_and(|n| n == "src") && src.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "match");
+    if !in_split {
+        return None;
+    }
+    let stub = |l: &str| {
+        let t = l.trim();
+        t.is_empty()
+            || t.starts_with(crate::tools::reasm_tools::hybrid::SPLIT_ASM_MACRO)
+            || (t.starts_with("/* sub_") && t.ends_with("*/") && !t[2..t.len() - 2].trim().contains(' '))
+            || t.starts_with("/* More of ")
+    };
+    let mut text = String::new();
+    let (mut folded, mut i) = (0usize, 0usize);
+    while i < lines.len() {
+        let end = (i..lines.len()).find(|&j| !stub(lines[j])).unwrap_or(lines.len());
+        let asm = lines[i..end].iter().filter(|l| l.trim().starts_with(crate::tools::reasm_tools::hybrid::SPLIT_ASM_MACRO)).count();
+        if end - i >= SPLIT_FOLD_RUN && asm > 0 {
+            text.push_str(&format!("/* [lines at offset {i} to {}: {asm} functions still in assembly, folded] */\n", end - 1));
+            folded += asm;
+            i = end;
+        } else {
+            let stop = if end == i { i + 1 } else { end };
+            for l in &lines[i..stop] {
+                text.push_str(l);
+                text.push('\n');
+            }
+            i = stop;
+        }
+    }
+    if folded == 0 || text.len() > MAX_READ {
+        return None;
+    }
+    Some((
+        text,
+        format!(
+            "This is the whole file with its {folded} functions still in assembly folded: every other line is shown exactly as the file has it, so copy edits' old_text from here. A folded run's lines are read with offset and limit."
+        ),
+    ))
 }
 
 /// Up to three files called `name` in the project, outside build output and dependencies, looked
@@ -2197,6 +2252,19 @@ mod tests {
         let v = call(&e, "build_file_read", json!({"path": "scratch/FACTS.md"})).unwrap();
         let text = v["text"].as_str().unwrap();
         assert!(text.contains("line 100") && text.contains("- fact 399") && !text.contains("- fact 150"), "{text}");
+        // A split's source file folds its functions still in assembly, so C written past them
+        // shows, exactly; read at an offset, the stubs are there.
+        let src = folder.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let stubs =
+            |from: usize| -> String { (from..from + 400).map(|i| format!("/* sub_{i:x} */\nINCLUDE_ASM(\"asm/0_text/{i:08x}_sub_{i:x}.s\");\n\n")).collect() };
+        let c = "struct TCamera {\n    int mode;\n};\n";
+        std::fs::write(src.join("SArray.h"), format!("#include \"../include/context.h\"\n{}{c}{}", stubs(0x1000), stubs(0x2000))).unwrap();
+        let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/src/SArray.h"})).unwrap();
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains(c) && text.contains("context.h") && !text.contains("sub_1005") && text.len() < 2000, "{text}");
+        let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/src/SArray.h", "offset": 4, "limit": 3})).unwrap();
+        assert!(v["text"].as_str().unwrap().contains("INCLUDE_ASM"), "{v}");
     }
 
     /// #2251: a builder that can only find byte offsets rereads the same page until it runs out
