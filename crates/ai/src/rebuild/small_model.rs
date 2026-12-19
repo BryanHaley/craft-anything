@@ -39,7 +39,7 @@ const PERSONS_LINES: usize = 200;
 const REQUEST_WAITS: &[u64] = &[30, 120];
 
 /// What each session is told it is.
-pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
+pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given: Craft Anything links them. To give one a better name, declare it under that name with its address in a comment after it (`void Camera_Reset(struct TCamera *c); /* 0x43d300 */`): later functions get that name and declaration. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
 
 /// The builder's model, for small model mode's sessions.
 pub(super) struct SmallModel {
@@ -255,7 +255,13 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
         }
     }
     if !b.data.is_empty() {
-        p.push_str(&format!("\nThe data it reads or writes directly, by the names to declare them with (extern, with their types): {}\n", b.data.join(", ")));
+        p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
+        for d in &b.data {
+            match &d.declaration {
+                Some(decl) => p.push_str(&format!("- {} at {:#x}: `{decl}`\n", d.name, d.address)),
+                None => p.push_str(&format!("- {} at {:#x}: declare it extern, with its type\n", d.name, d.address)),
+            }
+        }
     }
     if !b.declarations.trim().is_empty() {
         p.push_str(&format!(
@@ -405,7 +411,9 @@ pub(super) fn built_from(v: &Value, entry: &str, matched_before: &BTreeSet<Strin
         if let Some(w) = v["why"].as_str() {
             why.push_str(&format!(": {w}"));
         }
-        if let Some(u) = v["undefined"].as_array().filter(|u| !u.is_empty()) {
+        if let Some(lines) = v["unplaced"].as_array().filter(|u| !u.is_empty()) {
+            why.push_str(&format!("\n{}", lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")));
+        } else if let Some(u) = v["undefined"].as_array().filter(|u| !u.is_empty()) {
             let names: Vec<&str> = u.iter().filter_map(Value::as_str).collect();
             why.push_str(&format!("\nNothing defines: {}. Call the functions and use the data by the names given.", names.join(", ")));
         }
@@ -539,7 +547,7 @@ impl Worker {
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
         let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
-        let mut best: Option<((u64, u64), sm::Saved)> = None;
+        let mut best: Option<((u64, u64), sm::Saved, String)> = None;
         let mut last_best = false;
         // An answer was built and scored, so the build's scores follow the files put back.
         let mut scored = false;
@@ -575,9 +583,9 @@ impl Worker {
                 scored |= matches!(built, Built::Scored { .. });
                 if let Built::Scored { matched, out_of, broke, .. } = &built
                     && broke.is_empty()
-                    && best.as_ref().is_none_or(|((m, o), _)| share(*matched, *out_of) > share(*m, *o))
+                    && best.as_ref().is_none_or(|((m, o), _, _)| share(*matched, *out_of) > share(*m, *o))
                 {
-                    best = Some(((*matched, *out_of), sm::Saved::take(&folder, &source)));
+                    best = Some(((*matched, *out_of), sm::Saved::take(&folder, &source), code.to_string()));
                     last_best = true;
                 }
                 built
@@ -608,7 +616,7 @@ impl Worker {
                 }
                 // Stopped or the model failed: the files are left at the best answer, or as they were.
                 let _ = match &best {
-                    Some((_, saved)) if !last_best => saved.put_back(),
+                    Some((_, saved, _)) if !last_best => saved.put_back(),
                     Some(_) => Ok(()),
                     None => at_start.put_back(),
                 };
@@ -619,6 +627,17 @@ impl Worker {
         let rebuild = || {
             let _ = self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()}));
         };
+        // The names and declarations the kept answer brings, for the functions after it.
+        let learn = |code: &str| {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let learned = sm::parse_answer(code, &names).map_err(|e| e.to_string()).and_then(|a| sm::scrape(&folder, &this, &a));
+            match learned {
+                Ok(l) if !l.is_empty() => self
+                    .emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: names kept for the functions after it: {}.", l.join(", ")) })),
+                Ok(_) => {}
+                Err(why) => log::warn!("small model mode couldn't keep an answer's names: {why}"),
+            }
+        };
         let line = if let Some(why) = &ended.impossible {
             at_start.put_back()?;
             if scored {
@@ -627,15 +646,19 @@ impl Worker {
             tried.outcome = "can't be C".into();
             format!("{label}: {why} It stays in assembly")
         } else if ended.matched {
+            if let Some((_, _, code)) = &best {
+                learn(code);
+            }
             tried.outcome = "matched".into();
             tried.best = ended.best;
             format!("{label} matches ({} answers)", ended.answers)
-        } else if let Some(((m, o), saved)) = best {
+        } else if let Some(((m, o), saved, code)) = best {
             if !last_best {
                 saved.put_back()?;
                 // The build and its scores as the kept answer has them.
                 rebuild();
             }
+            learn(&code);
             tried.outcome = "best kept".into();
             tried.best = Some((m, o));
             format!("{label}: best {m} of {o} instructions match after {} answers (kept; not matched)", ended.answers)
@@ -681,18 +704,31 @@ impl Worker {
         };
         // A build that couldn't run leaves the answer in place, as a compile error does: the next
         // answer replaces it, and the session's end keeps the best or puts the files back.
-        let mut v = match build(&answer.addresses) {
+        // The program's names it uses that the name table knows link from the first build; the
+        // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
+        let mut symbols = answer.addresses.clone();
+        let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+        for (n, a) in sm::addresses_for(folder, next.entry, &used) {
+            if used.contains(&n) {
+                symbols.entry(n).or_insert(a);
+            }
+        }
+        let mut v = match build(&symbols) {
             Ok(v) => v,
             Err(e) => return Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
         };
         if v["built"] == false {
             let undefined: Vec<String> =
                 v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            let named = sm::addresses_for(folder, &undefined);
+            let named = sm::addresses_for(folder, next.entry, &undefined);
             if !named.is_empty()
                 && let Ok(again) = build(&named)
             {
                 v = again;
+            }
+            let left: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            if v["built"] == false && !left.is_empty() {
+                v["unplaced"] = json!(sm::unplaced(folder, &left));
             }
         }
         let built = built_from(&v, &entry, &matched_before);

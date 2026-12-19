@@ -916,6 +916,32 @@ fn without_strings(line: &str) -> String {
 }
 
 /// The global names an ELF object defines; none when it can't be read.
+/// The names the C function at `entry` uses and doesn't define, read from its compiled object's
+/// symbol table (the compiler's own object, or the ELF made from it): decorated as the compiler
+/// wrote them, so a C++ file's are Microsoft's mangled names.
+pub(super) fn object_undefined(folder: &Path, entry: u64) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let dir = folder.join(Layout::Hybrid.dir());
+    let stem = format!("c_{entry:x}.");
+    let Ok(list) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = BTreeSet::new();
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&stem) || name.ends_with(".kept.o") {
+            continue;
+        }
+        let Ok(data) = std::fs::read(e.path()) else { continue };
+        let Ok(file) = object::File::parse(&*data) else { continue };
+        out.extend(
+            file.symbols()
+                .filter(|s| s.is_undefined() && s.is_global())
+                .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(str::to_string))
+                .take(10_000),
+        );
+    }
+    out.into_iter().collect()
+}
+
 fn defined_globals(path: &Path) -> Vec<String> {
     use object::{Object, ObjectSymbol};
     let Ok(data) = std::fs::read(path) else { return Vec::new() };
@@ -961,7 +987,7 @@ fn mangled_name(given: &str, defined: &[String]) -> Option<String> {
 /// A Microsoft C++ name's function with its classes and namespaces (`?Read@ByteStream@@QAEHXZ`
 /// is `ByteStream::Read`; `??0X@@…` and `??1X@@…` are `X::X` and `X::~X`); `None` for other names,
 /// and for templates and operators.
-fn msvc_qualified(decorated: &str) -> Option<String> {
+pub(super) fn msvc_qualified(decorated: &str) -> Option<String> {
     let rest = decorated.strip_prefix('?')?;
     let (special, rest) = match rest.get(..2) {
         Some("?0") => (Some(false), &rest[2..]),
