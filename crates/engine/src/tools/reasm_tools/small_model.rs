@@ -921,10 +921,24 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
     }
     let header_path = folder.join(HEADER);
     let old = std::fs::read_to_string(&header_path).unwrap_or_default();
-    let (header, changed) = merge_header(&old, &answer.declarations);
+    let (header, changed) = merge_header(&old, &with_own_prototype(answer));
     craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
     craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
     Ok(Spliced { source, changed })
+}
+
+/// An answer's declarations with the function's own prototype, as its definition gives it, in
+/// place of any other: an earlier answer that called it guessed one, and that guess left in
+/// matched.h clashed with the real definition (FDNY's Create3DTHandle).
+fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
+    let key = format!("decl {}", answer.symbol);
+    let mut decls: Vec<(String, String)> = answer.declarations.iter().filter(|(k, _)| *k != key).cloned().collect();
+    let head = answer.definition.split('{').next().unwrap_or("").trim();
+    let member = head.split('(').next().is_some_and(|n| n.contains("::"));
+    if !head.is_empty() && head.contains('(') && !member {
+        decls.push((key, format!("{};", head.trim_start_matches("static ").trim())));
+    }
+    decls
 }
 
 /// Record `next`'s C in hybrid.json: built from `source` under `symbol`, with `symbols` added.
@@ -1306,6 +1320,16 @@ mod tests {
         assert_eq!(text.matches("Camera_Update(").count(), 1, "{text}");
         assert!(!text.contains("struct TCamera {") && text.contains("c->zoom") && text.matches(INCLUDE_LINE).count() == 1, "{text}");
         assert_eq!(text.matches("INCLUDE_ASM(").count(), 2, "{text}");
+        // A prototype an earlier answer guessed for it gives way to the one its definition gives.
+        let guessed = merge_header(
+            &std::fs::read_to_string(d.path().join(HEADER)).unwrap(),
+            &[("decl Camera_Update".into(), "unsigned long Camera_Update(unsigned long c);".into())],
+        )
+        .0;
+        std::fs::write(d.path().join(HEADER), guessed).unwrap();
+        splice(d.path(), &n, &b).unwrap();
+        let h = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        assert!(!h.contains("unsigned long Camera_Update") && h.contains("int Camera_Update(struct TCamera *c);"), "{h}");
         // Another function can't take a name the file already gives one.
         let other = Next { entry: 0x43d400, name: "sub_43d400".into(), split_name: "sub_43d400".into(), in_c: false, earlier: Vec::new(), ..n.clone() };
         let c = parse_answer("int Camera_Update(void) { return 1; }\n", &["sub_43d400"]).unwrap();
