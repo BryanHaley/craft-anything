@@ -327,6 +327,10 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     if let Some(f) = p.flags {
         rec.extra_flags = f;
     }
+    // Checked on every run, so a flag written into hybrid.json by hand is caught too.
+    if let Some(why) = linker_flag(&rec.compiler.family, rec.flags.iter().chain(&rec.extra_flags)) {
+        return Err(ToolError::invalid(why).with_remediation("Take it out of hybrid.json's extra_flags (or pass flags without it): each function's C is only compiled here, and the hybrid links the program itself at the original's addresses."));
+    }
     if let Some(e) = p.env {
         rec.env = e;
     }
@@ -981,6 +985,23 @@ fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
 
 /// The flags that say a source file's language where its name doesn't (a header, or C++ in a
 /// `.h`): Microsoft's compiler takes anything but `.c` and `.cpp` as a file to link.
+/// Why a compile flag is a linker option, if one is: Microsoft's compiler takes everything after
+/// `/link` for the linker, the source file too, and says only "missing source filename" (FDNY's
+/// builder gave the hybrid `/link /BASE:0x400000 /INCREMENTAL:NO` and no function compiled).
+fn linker_flag<'a>(family: &str, flags: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let flags: Vec<&String> = flags.into_iter().collect();
+    if family == "msvc" {
+        let f = flags.iter().find(|f| {
+            let t = f.trim().to_ascii_lowercase();
+            t == "/link" || t == "-link" || t.starts_with("/link ") || t.starts_with("-link ")
+        })?;
+        return Some(format!(
+            "{f:?} is for the linker: the compiler would take everything after /link, the C file too, for the linker, so nothing would compile."
+        ));
+    }
+    None
+}
+
 fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> {
     let cpp = compiled_as_cpp(source, program_cpp);
     let ext = Path::new(source).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -2121,6 +2142,16 @@ mod tests {
         assert_eq!(address_in_name("sub_10008990"), Some(0x1000_8990));
         assert_eq!(address_in_name("THandle_Create"), None);
         assert_eq!(address_in_name("A_"), None);
+    }
+
+    /// A linker option among the compile flags is refused with why; compile options aren't.
+    #[test]
+    fn a_linker_option_isnt_taken_as_a_compile_flag() {
+        let flags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(linker_flag("msvc", &flags(&["/O2", "/link /BASE:0x400000 /INCREMENTAL:NO"])).is_some_and(|w| w.contains("/BASE")));
+        assert!(linker_flag("msvc", &flags(&["/O2", "/link"])).is_some());
+        assert_eq!(linker_flag("msvc", &flags(&["/O2", "/GS", "/linkerish"])), None);
+        assert_eq!(linker_flag("gnu", &flags(&["-O2"])), None);
     }
 
     /// C with assembly in it, directly or through a macro from a header it includes, isn't built
