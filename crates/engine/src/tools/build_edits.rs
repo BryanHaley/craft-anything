@@ -161,7 +161,10 @@ fn apply(text: &str, e: &OneEdit) -> Result<(String, usize), String> {
     match (count, e.replace_all) {
         // The change is there already: FDNY's builder added the same function to hybrid.json over and
         // over, each time told only that what it meant to replace wasn't there.
-        (0, _) if new.trim().len() >= 20 && text.contains(new.trim()) => {
+        // Not when new_text is much shorter than old_text: a block cut down to a line or two leaves
+        // text that may well be elsewhere already (FDNY's builder, cutting a 10 KB copy of a struct
+        // to a 20-character declaration, was told the cut was made).
+        (0, _) if new.trim().len() >= 20 && new.trim().len() * 2 >= old.trim().len() && text.contains(new.trim()) => {
             Err("old_text isn't there, and new_text already is: this change is already made, so there's nothing to do (read the file to see it as it is)"
                 .into())
         }
@@ -634,6 +637,9 @@ mod tests {
         assert!(made.contains("already made"), "{made}");
         let missing = apply(text, &edit("  \"symbols\": {}", "  \"symbols\": {\"a\": 1, \"b\": 2, \"c\": 3}")).unwrap_err();
         assert!(!missing.contains("already made"), "{missing}");
+        let block: String = (0..40).map(|i| format!("    int field_{i};\n")).collect();
+        let cut = apply(text, &edit(&format!("struct T {{\n{block}}};"), "    {\"entry\": \"0x47a38d\"}")).unwrap_err();
+        assert!(!cut.contains("already made"), "a long block cut to a line already elsewhere: {cut}");
     }
 
     /// The xv6 builder patched its source with scripts that turned `(` into `*`, deleted probes
