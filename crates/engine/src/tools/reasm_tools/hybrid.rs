@@ -321,12 +321,19 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         functions: Vec::new(),
     });
     rec.compiler = compiler;
+    // Flags written into hybrid.json's "flags" by hand would be replaced by toolchain.json's
+    // without a word (FDNY's builder put the game's /GS /G5 /MT /GX /Ob2 there): they're kept, as
+    // extra_flags, and the result says so.
+    let moved = hand_flags(&rec.flags, &flags, &rec.extra_flags);
+    rec.extra_flags.extend(moved.iter().cloned());
     rec.flags = flags;
     rec.flags_from = flags_from;
     rec.best_effort = best_effort;
     if let Some(f) = p.flags {
         rec.extra_flags = f;
     }
+    // One flag per entry: "/O2 /GS" as one would reach the compiler as one argument.
+    rec.extra_flags = rec.extra_flags.iter().flat_map(|f| f.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
     // Checked on every run, so a flag written into hybrid.json by hand is caught too.
     if let Some(why) = linker_flag(&rec.compiler.family, rec.flags.iter().chain(&rec.extra_flags)) {
         return Err(ToolError::invalid(why).with_remediation("Take it out of hybrid.json's extra_flags (or pass flags without it): each function's C is only compiled here, and the hybrid links the program itself at the original's addresses."));
@@ -362,9 +369,19 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     if rec.functions.len() > MAX_FUNCTIONS {
         return Err(ToolError::invalid(format!("at most {MAX_FUNCTIONS} functions")));
     }
-    rec.functions.sort_by_key(|f| f.entry);
-    let out = make(ctx, &folder, &mut m, &rec, deadline)?;
+    let mut out = make(ctx, &folder, &mut m, &rec, deadline)?;
     write(&folder.join(RECORD), &serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+    if !moved.is_empty()
+        && let Value::Object(o) = &mut out
+    {
+        o.insert(
+            "flags_note".into(),
+            json!(format!(
+                "hybrid.json's \"flags\" are toolchain.json's and are set again on every run, so {} written there were moved to extra_flags, where flags of your own stay.",
+                moved.join(" ")
+            )),
+        );
+    }
     Ok(ToolOutput::Value(with_seconds(out, started)))
 }
 
@@ -985,6 +1002,19 @@ fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
 
 /// The flags that say a source file's language where its name doesn't (a header, or C++ in a
 /// `.h`): Microsoft's compiler takes anything but `.c` and `.cpp` as a file to link.
+/// The flags in a record's `"flags"` that toolchain.json's `now` doesn't give and extra_flags
+/// doesn't hold, one flag each: flags written there by hand.
+fn hand_flags(was: &[String], now: &[String], extra: &[String]) -> Vec<String> {
+    let have = |f: &str| now.iter().chain(extra).flat_map(|x| x.split_whitespace()).any(|x| x == f);
+    let mut out: Vec<String> = Vec::new();
+    for f in was.iter().flat_map(|x| x.split_whitespace()) {
+        if !have(f) && !out.iter().any(|o| o == f) {
+            out.push(f.to_string());
+        }
+    }
+    out
+}
+
 /// Why a compile flag is a linker option, if one is: Microsoft's compiler takes everything after
 /// `/link` for the linker, the source file too, and says only "missing source filename" (FDNY's
 /// builder gave the hybrid `/link /BASE:0x400000 /INCREMENTAL:NO` and no function compiled).
@@ -2142,6 +2172,15 @@ mod tests {
         assert_eq!(address_in_name("sub_10008990"), Some(0x1000_8990));
         assert_eq!(address_in_name("THandle_Create"), None);
         assert_eq!(address_in_name("A_"), None);
+    }
+
+    /// Flags written by hand into "flags" are kept as extra_flags, one each; toolchain.json's own
+    /// and those already kept aren't repeated.
+    #[test]
+    fn flags_written_by_hand_are_kept() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(hand_flags(&v(&["/O2 /GS /G5 /MT"]), &v(&["/O2"]), &v(&["/G5"])), v(&["/GS", "/MT"]));
+        assert!(hand_flags(&v(&["/O2"]), &v(&["/O2"]), &[]).is_empty());
     }
 
     /// A linker option among the compile flags is refused with why; compile options aren't.
