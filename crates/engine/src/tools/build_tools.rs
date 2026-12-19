@@ -1033,6 +1033,14 @@ fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
     None
 }
 
+/// How each folded run of a whole read's line ends: text the read shows, never the file's own. A
+/// write or edit carrying it is refused, since it would put one comment where hundreds of
+/// functions were (FDNY's builder copied it into a script that rewrote SArray.h).
+pub(super) const SPLIT_FOLD_MARK: &str = "functions still in assembly, folded] */";
+
+/// What a write or edit carrying [`SPLIT_FOLD_MARK`] is told.
+pub(super) const SPLIT_FOLD_REFUSED: &str = "It carries a folded-run line from a whole read (\"/* [lines at offset … functions still in assembly, folded] */\"). That line is how the read shows a run of INCLUDE_ASM lines, not text in the file: written, it would replace those functions with a comment. Edit only the part of the file you're changing, and copy old_text from the lines shown as they are.";
+
 /// The fewest lines in a row of a split file's functions still in assembly that a whole read
 /// folds into one line.
 const SPLIT_FOLD_RUN: usize = 6;
@@ -1062,7 +1070,7 @@ fn split_folded(path: &Path, lines: &[&str]) -> Option<(String, String)> {
         let end = (i..lines.len()).find(|&j| !stub(lines[j])).unwrap_or(lines.len());
         let asm = lines[i..end].iter().filter(|l| l.trim().starts_with(crate::tools::reasm_tools::hybrid::SPLIT_ASM_MACRO)).count();
         if end - i >= SPLIT_FOLD_RUN && asm > 0 {
-            text.push_str(&format!("/* [lines at offset {i} to {}: {asm} functions still in assembly, folded] */\n", end - 1));
+            text.push_str(&format!("/* [lines at offset {i} to {}: {asm} {SPLIT_FOLD_MARK}\n", end - 1));
             folded += asm;
             i = end;
         } else {
@@ -1422,6 +1430,9 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         content = appended(old);
     }
     assembly_refused(&ws, &path, before.as_deref(), &content)?;
+    if content.contains(SPLIT_FOLD_MARK) {
+        return Err(ToolError::invalid(format!("Nothing was written to {}.", p.path)).with_remediation(SPLIT_FOLD_REFUSED));
+    }
     split_lines_kept(&ws, &path, before.as_deref(), &content)?;
     let kept = keep_facts_version(&ws, &path, &content);
     write_checked(ctx, &path, &content)?;
@@ -2271,6 +2282,14 @@ mod tests {
         assert!(text.contains(c) && text.contains("context.h") && !text.contains("sub_1005") && text.len() < 2000, "{text}");
         let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/src/SArray.h", "offset": 4, "limit": 3})).unwrap();
         assert!(v["text"].as_str().unwrap().contains("INCLUDE_ASM"), "{v}");
+        // The folded line copied back, written or edited in, is refused: it'd put a comment where
+        // the functions were.
+        let fold = text.lines().find(|l| l.contains(SPLIT_FOLD_MARK)).unwrap().to_string();
+        let whole = format!("#include \"../include/context.h\"\n{fold}\n{c}");
+        assert!(call(&e, "build_file_write", json!({"path": "rebuild/match/p.exe/src/SArray.h", "content": whole})).is_err());
+        let edit = json!({"path": "rebuild/match/p.exe/src/SArray.h", "edits": [{"old_text": c, "new_text": format!("{fold}\n{c}")}]});
+        assert!(call(&e, "build_files_edit", edit).is_err());
+        assert!(std::fs::read_to_string(src.join("SArray.h")).unwrap().contains("sub_1005"), "the file is as it was");
     }
 
     /// #2251: a builder that can only find byte offsets rereads the same page until it runs out

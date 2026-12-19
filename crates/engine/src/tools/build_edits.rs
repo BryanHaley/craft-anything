@@ -293,6 +293,10 @@ fn build_files_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             files.insert(path.clone(), text);
         }
         let Some(text) = files.get_mut(&path) else { continue };
+        if e.new_text.contains(super::build_tools::SPLIT_FOLD_MARK) {
+            problems.push(json!({"edit": i + 1, "path": given, "problem": super::build_tools::SPLIT_FOLD_REFUSED}));
+            continue;
+        }
         match apply(text, e) {
             Ok((new, count)) => {
                 *text = new;
