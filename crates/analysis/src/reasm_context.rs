@@ -552,6 +552,10 @@ pub fn skeleton(cx: &Context, split: &Split, mode: Mode, extra: &[&str]) -> Vec<
     for g in &cx.globals {
         let _ = writeln!(h, "/* {:#x}: {} */", g.addr, g.source);
     }
+    // Every function's guessed declaration, for the skeleton build. A hybrid build leaves them out:
+    // a function written in C declares its callees with their real types, which a guessed
+    // `reg_t f(void)` would clash with (FDNY's Camera_Update declared `void sub_422060(void)`).
+    h.push_str("/* Guessed declarations, for the skeleton build only: in C, declare a function you call with its real types. */\n#ifndef CRAFT_HYBRID\n");
     for (entry, name) in &c_of {
         let why = names.get(entry).map_or("no name found: generated from its address", |n| n.source.as_str());
         let p = protos.get(entry);
@@ -561,7 +565,7 @@ pub fn skeleton(cx: &Context, split: &Split, mode: Mode, extra: &[&str]) -> Vec<
         let pops = p.and_then(|p| p.pops).map_or(String::new(), |n| format!("; pops {n} bytes of arguments"));
         let _ = writeln!(h, "/* {entry:#x}: {why}{pops} */\nreg_t {name}({args});");
     }
-    h.push_str("#endif\n");
+    h.push_str("#endif\n#endif\n");
     let mut files = vec![("include/context.h".to_string(), h)];
     // A program with C++ source files of its own: its files without a name are C++ too.
     let cpp = cx.units.iter().any(|u| is_cpp_file(&u.name));
