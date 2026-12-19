@@ -309,6 +309,7 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let folder = folder_of(&p.folder)?;
     let mut m = load_manifest(&folder)?;
     let (compiler, flags, flags_from, best_effort) = set_up(ctx, &folder)?;
+    context_for_hybrid(&folder)?;
     let mut rec = load_record(&folder)?.unwrap_or(Record {
         version: RECORD_VERSION,
         compiler: compiler.clone(),
@@ -746,6 +747,33 @@ fn inline_assembly(source: &Path, persons: &BTreeSet<String>) -> Option<String> 
     uses.into_iter()
         .find(|(w, _, whole)| w != SPLIT_ASM_MACRO && (ASSEMBLY_WORDS.contains(&w.as_str()) || macros.contains(w)) && !persons.contains(whole))
         .map(|(w, at, _)| format!("{at}: {w}"))
+}
+
+/// The `INCLUDE_ASM` line of a split made before hybrid builds left it out.
+const OLD_ASM_MACRO: &str =
+    "/* A function still in assembly: its file, assembled where the C file is. */\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n";
+
+/// A split's `include/context.h` from before hybrid builds left its `INCLUDE_ASM` and guessed
+/// declarations out, brought up to the split's layout now, so a file of the split that still
+/// holds other functions' `INCLUDE_ASM` lines compiles with the original's compiler (VC7 can't
+/// read GNU `__asm__`: FDNY's D3DDrv.dll split failed every small-model answer this way).
+fn context_for_hybrid(folder: &Path) -> Result<(), ToolError> {
+    let path = folder.join("include").join("context.h");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
+    let Some(updated) = context_updated(&text) else { return Ok(()) };
+    write(&path, updated.as_bytes())
+}
+
+/// [`context_for_hybrid`]'s text, or `None` when it's already of the new layout (or not the split's own).
+fn context_updated(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    if text.contains(HYBRID_DEFINE) || !text.contains(OLD_ASM_MACRO) || !text.trim_end().ends_with("#endif") {
+        return None;
+    }
+    let new_macro = "/* A function still in assembly: its file, assembled where the C file is. A hybrid build (CRAFT_HYBRID) links it from its assembly instead, so there it is nothing. */\n#ifdef CRAFT_HYBRID\n#define INCLUDE_ASM(file)\n#else\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n#endif\n/* Guessed declarations, for the skeleton build only: in C, declare a function you call with its real types. */\n#ifndef CRAFT_HYBRID\n";
+    let body = text.replacen(OLD_ASM_MACRO, new_macro, 1);
+    let end = body.trim_end().len() - "#endif".len();
+    Some(format!("{}#endif\n#endif\n", &body[..end]))
 }
 
 /// The split's macro for a function still in assembly (`include/context.h`).
@@ -2083,6 +2111,20 @@ fn keyword_before_type(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An older split's context.h gets the hybrid guard round its INCLUDE_ASM and its guessed
+    /// declarations, and is left alone once it has it.
+    #[test]
+    fn an_older_splits_context_is_brought_up_to_the_hybrid_layout() {
+        let old =
+            format!("#ifndef CONTEXT_H\n#define CONTEXT_H\ntypedef unsigned int reg_t;\n{OLD_ASM_MACRO}\n/* 0x10: no name */\nreg_t sub_10(void);\n#endif\n");
+        let new = super::context_updated(&old).expect("updated");
+        let guard = new.find("#ifdef CRAFT_HYBRID\n#define INCLUDE_ASM(file)\n#else").expect("INCLUDE_ASM is nothing in a hybrid build");
+        let hidden = new.find("#ifndef CRAFT_HYBRID").expect("guessed declarations are kept out of it");
+        assert!(guard < hidden && hidden < new.find("reg_t sub_10").unwrap_or(0));
+        assert_eq!(new.matches("#endif").count(), old.matches("#endif").count() + 2);
+        assert_eq!(super::context_updated(&new), None);
+    }
+
     use super::*;
 
     /// A header a compile couldn't open is found in the person's source, whatever its case.
