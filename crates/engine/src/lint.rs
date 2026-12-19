@@ -604,6 +604,23 @@ mod tests {
         assert!(hybrid_includes(d.path()).is_empty());
     }
 
+    /// A split's own header is checked as the hybrid compiles it (C++ beside .cpp files, with its
+    /// INCLUDE_ASM lines nothing), so a struct defined twice is found; a header elsewhere isn't
+    /// checked on its own. Skipped where clang isn't installed.
+    #[test]
+    fn a_splits_own_header_is_syntax_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("match/G.exe/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("game.cpp"), "int main() { return 0; }\n").unwrap();
+        let twice = "#define INCLUDE_ASM(f) __asm__(f)\nstruct T { int a; };\nstruct T { int a; };\n";
+        std::fs::write(src.join("SArray.h"), twice).unwrap();
+        std::fs::write(d.path().join("other.h"), twice).unwrap();
+        assert!(c_syntax(&d.path().join("other.h"), None).is_none());
+        let Some(said) = c_syntax(&src.join("SArray.h"), None) else { return };
+        assert!(said["errors"].as_array().is_some_and(|e| !e.is_empty()), "{said}");
+    }
+
     #[test]
     fn clippy_json_keeps_the_projects_own_findings() {
         let root = Path::new("/p/kernel");
@@ -774,6 +791,21 @@ all: {}",
 /// syntax check reads.
 const SYNTAX_CHECKED: &[&str] = &["c", "cc", "cpp", "cxx"];
 
+/// Headers a matching split names as its authors did, compiled whole by the hybrid.
+const SPLIT_HEADERS: &[&str] = &["h", "hpp", "hh", "hxx"];
+
+/// Whether `dir` is a matching split's `src/` folder (`match/<program>/src`).
+fn is_split_src(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n == "src") && dir.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "match")
+}
+
+/// Whether a split's `src/` holds C++ files, so its headers are C++ too.
+fn split_has_cpp(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|r| {
+        r.flatten().any(|e| e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx")))
+    })
+}
+
 /// The most errors one syntax check reports.
 const SYNTAX_ERRORS: usize = 10;
 
@@ -785,11 +817,16 @@ const SYNTAX_ERRORS: usize = 10;
 /// on the include path. `None` for another kind of file or when clang isn't installed.
 pub(crate) fn c_syntax(file: &Path, toolchains: Option<&Path>) -> Option<serde_json::Value> {
     let ext = file.extension()?.to_str()?.to_ascii_lowercase();
-    if !SYNTAX_CHECKED.contains(&ext.as_str()) {
+    let dir = file.parent()?;
+    // A matching split's own header (`src/SArray.h`) is a unit the hybrid compiles whole, so it's
+    // checked as one: FDNY's builder left two copies of a struct in SArray.h three times, and heard
+    // of it only from the next hybrid build.
+    let split_header = SPLIT_HEADERS.contains(&ext.as_str()) && is_split_src(dir);
+    if !SYNTAX_CHECKED.contains(&ext.as_str()) && !split_header {
         return None;
     }
+    let cpp = ext != "c" && !(split_header && !split_has_cpp(dir));
     let clang = craft_anything_platform::which::which("clang")?;
-    let dir = file.parent()?;
     let mut args: Vec<String> = vec![
         "-fsyntax-only".into(),
         "-fno-color-diagnostics".into(),
@@ -799,8 +836,12 @@ pub(crate) fn c_syntax(file: &Path, toolchains: Option<&Path>) -> Option<serde_j
         "-w".into(),
         format!("-ferror-limit={SYNTAX_ERRORS}"),
         "-x".into(),
-        if ext == "c" { "c".into() } else { "c++".into() },
+        if cpp { "c++".into() } else { "c".into() },
     ];
+    if split_header || is_split_src(dir) {
+        // As the hybrid compiles it: the split's INCLUDE_ASM lines are nothing there.
+        args.push("-DCRAFT_HYBRID".into());
+    }
     let mut local = vec![dir.to_path_buf()];
     for up in dir.ancestors().take(3) {
         local.push(up.join("include"));
