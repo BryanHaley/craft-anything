@@ -87,6 +87,20 @@ pub(super) struct Hands<'a> {
     pub build: &'a mut dyn FnMut(&str) -> Built,
     pub look_up: &'a dyn Fn(&str) -> String,
     pub heard: &'a mut dyn FnMut(&Usage, &str),
+    /// How a request is waited on: the model's name, how long it may say nothing before it's
+    /// asked again, and where the waiting notes go.
+    pub wait: Wait<'a>,
+}
+
+/// How a session waits on the model, as the builder's own conversation does: a note every
+/// [`crate::agent::WAIT_NOTE_MINUTES`] while nothing comes, and a request the model says nothing
+/// to for `stall` given up and asked again (up to [`crate::agent::MAX_SILENT_RETRIES`] times, each
+/// waiting twice as long). FDNY's first small-model session waited 40 minutes in silence on Qwen4
+/// with nothing in the activity log.
+pub(super) struct Wait<'a> {
+    pub name: &'a str,
+    pub stall: Duration,
+    pub say: &'a (dyn Fn(String) + Sync),
 }
 
 /// One function's session, apart from the files, which `hands` sees to.
@@ -98,13 +112,13 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard } = hands;
+    let Hands { build, look_up, heard, wait } = hands;
     let mut messages = vec![Msg::user_text(brief)];
     let (mut answers, mut lookups) = (0u32, 0u32);
     let mut best: Option<(u64, u64)> = None;
     while answers < attempts {
         let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: None };
-        let r = ask(model, &req, stop)?;
+        let r = ask(model, &req, stop, &wait)?;
         heard(&r.usage, &r.model);
         let text = r.message.text();
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
@@ -160,14 +174,53 @@ fn share(matched: u64, out_of: u64) -> f64 {
 }
 
 /// One request, tried again after a wait when it fails for any reason but a stop.
-fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop) -> Result<crate::model::TurnResult, ToolError> {
+fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wait<'_>) -> Result<crate::model::TurnResult, ToolError> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut waits = REQUEST_WAITS.iter();
+    let mut silent = 0u32;
     loop {
         // A pause waits for the answer in hand, then stops before the next request.
         if stop.stops_before_request() {
             return Err(ToolError::cancelled());
         }
-        match model.turn(req, &mut |_| {}, stop) {
+        let stall = wait.stall.saturating_mul(1u32 << silent.min(4));
+        let stalled = std::sync::Arc::new(AtomicBool::new(false));
+        let request_stop = stop.with_request(stalled.clone());
+        let heard = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut told = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let since = started.elapsed().as_secs().saturating_sub(heard.load(Ordering::Relaxed));
+                    if since >= stall.as_secs() {
+                        stalled.store(true, Ordering::SeqCst);
+                    }
+                    let minutes = since / 60;
+                    if minutes >= crate::agent::WAIT_NOTE_MINUTES && minutes > told && minutes.is_multiple_of(crate::agent::WAIT_NOTE_MINUTES) {
+                        told = minutes;
+                        (wait.say)(format!("Waiting for {}: nothing from it for {minutes} min (the request is still open).", wait.name));
+                    }
+                }
+            });
+            let r = model.turn(req, &mut |_| heard.store(started.elapsed().as_secs(), Ordering::Relaxed), &request_stop);
+            done.store(true, Ordering::Relaxed);
+            r
+        });
+        if stalled.load(Ordering::SeqCst) && !stop.is_stopped() {
+            if silent >= crate::agent::MAX_SILENT_RETRIES {
+                return Err(ToolError::new(
+                    ErrorCode::TimedOut,
+                    format!("{} said nothing for {} min, {} times; this session ends here.", wait.name, stall.as_secs() / 60, silent + 1),
+                ));
+            }
+            silent += 1;
+            (wait.say)(format!("{} said nothing for {} min, so the request is asked again.", wait.name, stall.as_secs() / 60));
+            continue;
+        }
+        match r {
             Ok(r) => return Ok(r),
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => {
@@ -595,7 +648,11 @@ impl Worker {
                 pause();
                 usage_seen.push((*u, model.to_string()));
             };
-            session(small.slot.model.as_mut(), effort, &text, attempts, &stop, Hands { build: &mut build, look_up: &look_up, heard: &mut heard })
+            let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
+            let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
+            let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
+            let wait = Wait { name: &backend, stall, say: &say };
+            session(small.slot.model.as_mut(), effort, &text, attempts, &stop, Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait })
         };
         for (u, model) in &usage_seen {
             let cost = crate::price::cost(model, u, &prices, local);
@@ -810,10 +867,60 @@ mod tests {
         format!("Here it is.\n```c\n{body}\n```\n")
     }
 
+    /// Says nothing (until stopped) for its first `silent` requests, then answers.
+    struct Silent {
+        silent: u32,
+    }
+
+    impl ChatModel for Silent {
+        fn turn(&mut self, _req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            if self.silent > 0 {
+                self.silent -= 1;
+                while !stop.is_stopped() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return Err(ToolError::cancelled());
+            }
+            Ok(TurnResult {
+                message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: c("int f(void) { return 0; }") }] },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "silent".into(),
+                follow_up: None,
+            })
+        }
+        fn model(&self) -> String {
+            "silent".into()
+        }
+    }
+
+    /// A request the model says nothing to is given up after the stall limit and asked again, and
+    /// the activity hears of it; one that stays silent past the retries ends the session.
+    #[test]
+    fn a_silent_request_is_asked_again_then_gives_up() {
+        let said = Mutex::new(Vec::<String>::new());
+        let say = |t: String| said.lock().unwrap_or_else(PoisonError::into_inner).push(t);
+        let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
+        let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
+        let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
+        assert!(ended.matched, "answered once asked again");
+        assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
+        let mut build = |_: &str| Built::Failed("x".into());
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
+        let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
+    }
+
     fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(&str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut model = Scripted { answers, seen: seen.clone() };
-        let hands = Hands { build, look_up: &|n| format!("{n} is int {n}(void);"), heard: &mut |_, _| {} };
+        let hands = Hands {
+            build,
+            look_up: &|n| format!("{n} is int {n}(void);"),
+            heard: &mut |_, _| {},
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
         let ended = session(&mut model, crate::model::Effort::default(), "Write f.", attempts, &Stop::default(), hands).unwrap();
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         (ended, seen)
