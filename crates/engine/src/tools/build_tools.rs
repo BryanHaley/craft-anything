@@ -1143,6 +1143,42 @@ fn split_lines_kept(ws: &Workspace, path: &Path, before: Option<&str>, after: &s
     .with_remediation("Put one function's C in place of its own INCLUDE_ASM line with build_file_edit (old_text: that line), and leave the others: they stay assembly until their turn."))
 }
 
+/// What a command that dropped a split file's functions still in assembly is told.
+const SPLIT_RESTORED_NOTE: &str = "This command dropped functions still in assembly (their INCLUDE_ASM lines) from these split files, so each was put back as it was before the command; nothing else the command did was undone. Put one function's C in place of its own INCLUDE_ASM line with build_files_edit, and leave the others.";
+
+/// A matching split's source files (`match/<program>/src/*`) that hold functions still in
+/// assembly, with their text: what a command is checked against afterwards.
+fn split_sources(app: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(programs) = std::fs::read_dir(app.join("match")) else { return Vec::new() };
+    let mut out = Vec::new();
+    for program in programs.flatten() {
+        let Ok(files) = std::fs::read_dir(program.path().join("src")) else { continue };
+        for f in files.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())) {
+            if let Ok(text) = std::fs::read_to_string(f.path())
+                && text.contains(super::reasm_tools::hybrid::SPLIT_ASM_MACRO)
+            {
+                out.push((f.path(), text));
+            }
+        }
+    }
+    out
+}
+
+/// Each split file a command left without more than one of its functions still in assembly (or
+/// removed), put back as it was before the command; the ones put back, as shown paths. The write
+/// and edit tools refuse such a change, but FDNY's builder made it with a Python script, which
+/// replaced SArray.h's 745 functions with one.
+fn splits_restored(ws: &Workspace, before: &[(PathBuf, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, was) in before {
+        let now = std::fs::read_to_string(path).unwrap_or_default();
+        if split_lines_kept(ws, path, Some(was), &now).is_err() && std::fs::write(path, was).is_ok() {
+            out.push(shown(ws, path));
+        }
+    }
+    out
+}
+
 /// Files that are assembly by their extension.
 const ASSEMBLY_FILES: &[&str] = &["s", "asm", "nasm", "masm", "a51"];
 
@@ -1970,6 +2006,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let inner = app.join("app");
     let had_inner = inner.is_dir();
     let before_top = top_files(&app);
+    let splits = split_sources(&app);
     // A command can change any file: keep the project as it is first (when anything changed).
     let snapshot = history::snapshot(&ws, ctx.session.settings.build.history, &format!("Before running: {}", p.command.chars().take(160).collect::<String>()));
     let cancel = ctx.cancel.clone();
@@ -1998,6 +2035,7 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     if let Some(w) = not_found_here(out.success, &format!("{}\n{}", out.stdout_text(), out.stderr_text()), ws.app_place(), &app, &ws.root) {
         warnings.push(json!(w));
     }
+    let restored = splits_restored(&ws, &splits);
     let new_top: Vec<String> = top_files(&app).difference(&before_top).cloned().collect();
     let stray = stray_files(&app, &new_top);
     if !stray.is_empty() {
@@ -2013,6 +2051,9 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     });
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
+    }
+    if !restored.is_empty() {
+        v["split_files_restored"] = json!({"files": restored, "note": SPLIT_RESTORED_NOTE});
     }
     // A failed compile: the lines its messages name, as they are on disk now.
     if !out.success {
@@ -2290,6 +2331,27 @@ mod tests {
         let edit = json!({"path": "rebuild/match/p.exe/src/SArray.h", "edits": [{"old_text": c, "new_text": format!("{fold}\n{c}")}]});
         assert!(call(&e, "build_files_edit", edit).is_err());
         assert!(std::fs::read_to_string(src.join("SArray.h")).unwrap().contains("sub_1005"), "the file is as it was");
+    }
+
+    /// A command that leaves a split file without its functions still in assembly has that file
+    /// put back; one that changes a single function's line, or another file, doesn't.
+    #[test]
+    fn a_command_that_empties_a_split_file_is_undone_for_that_file() {
+        let (_d, ws, _e) = building();
+        let src = ws.app_dir().join("match/p.exe/src");
+        std::fs::create_dir_all(&src).unwrap();
+        let split = "INCLUDE_ASM(\"asm/a.s\");\nINCLUDE_ASM(\"asm/b.s\");\nINCLUDE_ASM(\"asm/c.s\");\n";
+        std::fs::write(src.join("SArray.h"), split).unwrap();
+        std::fs::write(src.join("other.h"), split).unwrap();
+        let before = split_sources(&ws.app_dir());
+        assert_eq!(before.len(), 2);
+        std::fs::write(src.join("SArray.h"), "int a(void) { return 0; }\n").unwrap();
+        let one = split.replace("INCLUDE_ASM(\"asm/a.s\");", "int a(void) { return 0; }");
+        std::fs::write(src.join("other.h"), &one).unwrap();
+        let restored = splits_restored(&ws, &before);
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(std::fs::read_to_string(src.join("SArray.h")).unwrap(), split);
+        assert_eq!(std::fs::read_to_string(src.join("other.h")).unwrap(), one, "one function's line replaced stays");
     }
 
     /// #2251: a builder that can only find byte offsets rereads the same page until it runs out
