@@ -753,6 +753,14 @@ impl Worker {
         let ended = {
             let mut build = |code: &str| -> Built {
                 pause();
+                // Each answer from the files as the session found them: a failed answer's
+                // declarations stayed in matched.h under the next one, which was then told of
+                // errors that weren't its own (FDNY's THandle_Destroy: a `free` an earlier answer
+                // declared wrongly failed two that didn't declare it).
+                if answer_no > 0 {
+                    let _ = at_start.put_back();
+                    this = next.clone();
+                }
                 answer_no += 1;
                 let built = self.small_model_build(&folder, &mut this, &source, code, &names);
                 let said = match &built {
@@ -1345,6 +1353,59 @@ mod round_tests {
         // With every function given its sessions, the next round ends the run, saying where they stand.
         let over = w.small_model_round(&mut ws).unwrap_err();
         assert!(over.message.contains("2 left in assembly"), "{}", over.message);
+    }
+
+    /// Answers `Varying` gives in turn, the first declaring a struct the others don't, and what
+    /// matched.h held when each was asked for.
+    struct Varying {
+        folder: PathBuf,
+        headers: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ChatModel for Varying {
+        fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            let header = std::fs::read_to_string(self.folder.join(sm::HEADER)).unwrap_or_default();
+            self.headers.lock().unwrap_or_else(PoisonError::into_inner).push(header);
+            let extra = if req.messages.len() == 1 {
+                "struct Leftover { int x; };
+"
+            } else {
+                ""
+            };
+            let text = format!(
+                "```c
+{extra}int Camera_Update(int c) {{ return c; }}
+```"
+            );
+            Ok(TurnResult {
+                message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "varying".into(),
+                follow_up: None,
+            })
+        }
+        fn model(&self) -> String {
+            "varying".into()
+        }
+    }
+
+    /// An answer is put in place over the files as the session found them, not over the answer
+    /// before it: what an earlier answer declared is gone when the next is built.
+    #[test]
+    fn each_answer_starts_from_the_files_the_session_found() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
+        let folder = split(&ws);
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let mut w = super::super::tests::check_worker(&ws, true);
+        let mut sm = small(&folder, &Seen::default(), 3);
+        sm.slot.model = Box::new(Varying { folder: folder.clone(), headers: headers.clone() });
+        w.small_model = Some(Mutex::new(sm));
+        let _ = w.small_model_round(&mut ws).unwrap();
+        let headers = headers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(headers[1].contains("struct Leftover"), "the first answer was put in place: {headers:?}");
+        assert!(!headers[2].contains("struct Leftover"), "and gone under the third: {headers:?}");
     }
 
     /// The author's function comes after the system headers its file includes, and only those.
