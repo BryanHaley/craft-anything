@@ -430,6 +430,7 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
             None => kept.push((key.clone(), text.clone())),
         }
     }
+    let kept = used_first(kept);
     let mut out = format!("/* Declarations the functions written in C share, one of each. */\n#ifndef {GUARD}\n#define {GUARD}\n\n");
     for (_, text) in &kept {
         out.push_str(text);
@@ -437,6 +438,35 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
     }
     out.push_str("#endif\n");
     (out, changed)
+}
+
+/// `items` (matched.h's declarations, by key) in their order, except that one comes after the
+/// others whose names it uses: an answer that changes a struct to use a type it adds keeps the
+/// struct where it was, before that type (FDNY's geRDriver_THandle came to use
+/// geRDriver_PixelFormat, added after it, and nothing built). Names that use each other keep
+/// their order.
+fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
+    let named = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("").to_string();
+    let names: Vec<String> = items.iter().map(|(k, _)| named(k)).collect();
+    let uses: Vec<BTreeSet<usize>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| {
+            let words = identifiers(text);
+            names.iter().enumerate().filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str())).map(|(j, _)| j).collect()
+        })
+        .collect();
+    let mut placed = vec![false; items.len()];
+    let mut order = Vec::with_capacity(items.len());
+    while order.len() < items.len() {
+        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|&j| placed[j]));
+        // Names that use each other: the first left goes next.
+        let next = ready.or_else(|| (0..items.len()).find(|&i| !placed[i])).unwrap_or(0);
+        placed[next] = true;
+        order.push(next);
+    }
+    let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| items[i].take()).collect()
 }
 
 /// The function being matched, as the split has it.
@@ -1147,6 +1177,18 @@ mod tests {
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
+    }
+
+    /// A declaration changed to use a type the same answer adds goes after that type, and what
+    /// uses it after it in turn.
+    #[test]
+    fn a_changed_declaration_goes_after_the_types_it_now_uses() {
+        let decls = |c: &str| -> Vec<(String, String)> { items(c).into_iter().map(|i| (i.key.clone(), c[i.start..i.end].trim().to_string())).collect() };
+        let (h, _) = merge_header("", &decls("typedef struct H { int a; } H;\nint f(H *h);\n"));
+        let (h, changed) = merge_header(&h, &decls("typedef struct H { P p; } H;\ntypedef struct P { int x; } P;\n"));
+        assert_eq!(changed.len(), 1, "{h}");
+        let at = |s: &str| h.find(s).unwrap_or_else(|| panic!("{s} in {h}"));
+        assert!(at("struct P {") < at("struct H {") && at("struct H {") < at("int f(H *h);"), "{h}");
     }
 
     /// The definition takes the function's INCLUDE_ASM line's place, the file's other functions
