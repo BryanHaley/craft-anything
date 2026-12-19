@@ -482,12 +482,21 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
 fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
     let named = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("").to_string();
     let names: Vec<String> = items.iter().map(|(k, _)| named(k)).collect();
-    let uses: Vec<BTreeSet<usize>> = items
+    // The names each one uses that others declare. A name counts as declared once any of its
+    // declarations is in place: a forward `typedef struct X X;` is enough for a pointer to it, so
+    // structs that point at each other through one (FDNY's geInterface and its vtable) don't hold
+    // back what only uses the name.
+    let uses: Vec<BTreeSet<&str>> = items
         .iter()
         .enumerate()
         .map(|(i, (_, text))| {
             let words = identifiers(text);
-            names.iter().enumerate().filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str())).map(|(j, _)| j).collect()
+            names
+                .iter()
+                .enumerate()
+                .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()))
+                .map(|(_, n)| n.as_str())
+                .collect()
         })
         .collect();
     let mut placed = vec![false; items.len()];
@@ -500,10 +509,13 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
             order.push(i);
         }
     }
+    let declared = |placed: &[bool], name: &str| names.iter().zip(placed).any(|(n, p)| *p && n == name);
     while order.len() < items.len() {
-        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|&j| placed[j]));
-        // Names that use each other: the first left goes next.
-        let next = ready.or_else(|| (0..items.len()).find(|&i| !placed[i])).unwrap_or(0);
+        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, n)));
+        // Names that use each other with nothing to break the circle: the one with the fewest
+        // names still to come goes next (the first of those).
+        let next =
+            ready.or_else(|| (0..items.len()).filter(|&i| !placed[i]).min_by_key(|&i| uses[i].iter().filter(|n| !declared(&placed, n)).count())).unwrap_or(0);
         placed[next] = true;
         order.push(next);
     }
@@ -1283,6 +1295,16 @@ mod tests {
         assert_eq!(changed.len(), 1, "{h}");
         let at = |s: &str| h.find(s).unwrap_or_else(|| panic!("{s} in {h}"));
         assert!(at("struct P {") < at("struct H {") && at("struct H {") < at("int f(H *h);"), "{h}");
+        // A struct that only points at a name declared ahead (a forward typedef) isn't held back by
+        // that name's full definition, which points back at its own vtable.
+        let (g, _) = merge_header(
+            "",
+            &decls(
+                "typedef struct I I;\ntypedef struct T { M *m; } T;\ntypedef struct V { void (*f)(I *i); } V;\nstruct I { V *v; };\ntypedef struct M { I *s; } M;\n",
+            ),
+        );
+        let at_g = |s: &str| g.find(s).unwrap_or_else(|| panic!("{s} in {g}"));
+        assert!(at_g("typedef struct M {") < at_g("typedef struct T {") && at_g("typedef struct V {") < at_g("struct I { V"), "{g}");
         let (h, _) = merge_header(&h, &decls("#include <windows.h>\n"));
         assert!(h.find("#include <windows.h>").unwrap_or(usize::MAX) < h.find("typedef struct").unwrap_or(0), "headers come first: {h}");
     }
