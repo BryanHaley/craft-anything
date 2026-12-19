@@ -1277,7 +1277,7 @@ impl Worker {
         if matching && ws.manifest.match_small_model.is_some() {
             let text = match (&self.small_model, api_loop) {
                 (Some(_), _) => {
-                    "Small model mode is on: the model only translates functions to C, one at a time, each in a session of its own. Craft Anything makes the split and does the file work itself, and the later steps (grouping functions into files, the build system and other whole-program work) are skipped. Messages for the builder wait until small model mode is off."
+                    "Small model mode is on: the model only translates functions to C, one at a time, each in a session of its own. Craft Anything makes the split and does the file work itself, and the later steps (grouping functions into files, the build system and other whole-program work) are skipped. Your latest message goes to every function's session, until you send another."
                 }
                 (None, false) => {
                     "Small model mode is on, but this build's builder is a coding agent app, which runs its own conversation, so the builder carries on in one conversation. Choose an API backend as the builder for small model mode."
@@ -1388,6 +1388,10 @@ impl Worker {
         let small_on = matching && self.small_model.is_some();
         if small_on {
             self.small_model_prepare(ws)?;
+            // What the person said in starting or resuming the run becomes the note every
+            // function's session gets (the changed-request preface is for a conversation).
+            let said = opts.message.as_deref().map(|m| m.strip_prefix(REQUEST_CHANGED).unwrap_or(m).trim().to_string());
+            self.small_model_note_from(ws, said.into_iter().collect());
         }
         loop {
             if !std::mem::take(&mut only_check) {

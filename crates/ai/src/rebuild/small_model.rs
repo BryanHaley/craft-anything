@@ -29,11 +29,25 @@ const LOOKUPS: u32 = 3;
 pub(super) const RECORD: &str = "small-model.json";
 /// Where each session's conversation is kept, under the project's records.
 const SESSIONS_DIR: &str = "small-model";
+
+/// The person's latest message, in the project's records beside the sessions: it goes in every
+/// function's brief until they send another.
+const NOTE_FILE: &str = "note.txt";
+
+/// The note every function's session gets, if the person has left one.
+pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
+    let text = std::fs::read_to_string(ws.records_dir().join(SESSIONS_DIR).join(NOTE_FILE)).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
 /// The longest answer asked for, thinking included.
 const MAX_TOKENS: u32 = 32_000;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
+
+/// At most this much of the person's note goes in a brief.
+const NOTE_BYTES: usize = 4 * 1024;
 const PERSONS_LINES: usize = 200;
 /// Tries at a request that failed, and the seconds waited before each next one.
 const REQUEST_WAITS: &[u64] = &[30, 120];
@@ -293,7 +307,7 @@ fn difference_text(d: &Value) -> String {
 }
 
 /// What a session's first message tells the model: the one function and what it needs.
-pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, persons: Option<&str>, attempts: u32) -> String {
+pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, persons: Option<&str>, note: Option<&str>, attempts: u32) -> String {
     let n = &b.next;
     let file = n.source.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = format!(
@@ -344,6 +358,9 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if let Some(c) = pseudo {
         p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
+    }
+    if let Some(note) = note {
+        p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
     }
     p.push_str(&format!("\nAnswer with one ```c block: the declarations it needs that aren't above, then the definition of {}.", b.symbol));
     p
@@ -516,12 +533,44 @@ impl Worker {
     /// builder's conversation never runs in small model mode, so with no split ready (the setup
     /// makes it before the first round) the run ends and says so.
     pub(super) fn small_model_turn(&mut self, ws: &mut Workspace) -> Result<String, ToolError> {
+        // What the person sent since the last round replaces the note: no conversation reads it.
+        let mut notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner));
+        let dir = notes::notes_dir(&ws.inbox_dir());
+        for n in &notes {
+            notes::forget(&dir, n.id);
+        }
+        notes.retain(|n| !n.text.trim().is_empty());
+        for n in &notes {
+            self.emit(RunEvent::Note { shown: n.shown.clone(), pictures: n.pictures.clone() });
+        }
+        self.small_model_note_from(ws, notes.into_iter().map(|n| n.text).collect());
         match self.small_model_round(ws)? {
             Round::Ran(done) => Ok(done),
             Round::NotYet => Err(ToolError::new(ErrorCode::NotFound, "Small model mode has no split ready to translate functions into.").with_remediation(
                 "Make the split (native_reasm_split and native_reasm_library in app/match, with its compiler probed), or turn small model mode off for the builder to make it.",
             )),
         }
+    }
+
+    /// The person's messages, the latest last, kept as the note every function's session gets from
+    /// now on and said in the activity. None: the note stays as it was.
+    pub(super) fn small_model_note_from(&self, ws: &Workspace, said: Vec<String>) {
+        let said: Vec<String> = said.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        if said.is_empty() {
+            return;
+        }
+        let text = said.join("\n\n");
+        let path = ws.records_dir().join(SESSIONS_DIR).join(NOTE_FILE);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let kept = craft_anything_platform::fs::write_atomic(&path, text.as_bytes()).is_ok();
+        let line = if kept {
+            format!("Small model mode: your message now goes to every function's session, until you send another: {}", cut(&text, 300))
+        } else {
+            "Small model mode: your message couldn't be kept, so the functions' sessions won't see it.".to_string()
+        };
+        self.emit(RunEvent::Agent(AgentEvent::Status { text: line }));
     }
 
     fn small_model_round_with(&mut self, ws: &mut Workspace, small: &mut SmallModel) -> Result<Round, ToolError> {
@@ -613,7 +662,8 @@ impl Worker {
         let brief = sm::brief(&folder, next)?;
         let pseudo = self.small_model_pseudo(split, next, opened);
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
-        let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), small.attempts);
+        let note = small_model_note(ws);
+        let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
         let mut last_best = false;
@@ -1191,5 +1241,25 @@ mod round_tests {
         // With every function given its sessions, the next round ends the run, saying where they stand.
         let over = w.small_model_round(&mut ws).unwrap_err();
         assert!(over.message.contains("2 left in assembly"), "{}", over.message);
+    }
+
+    /// The person's latest message goes in every function's brief, replacing the one before it;
+    /// nothing said leaves the note as it was.
+    #[test]
+    fn the_persons_latest_message_goes_to_every_functions_session() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
+        let folder = split(&ws);
+        let seen = Seen::default();
+        let mut w = super::super::tests::check_worker(&ws, true);
+        w.small_model = Some(Mutex::new(small(&folder, &seen, 1)));
+        w.small_model_note_from(&ws, vec!["Use int for counts.".into()]);
+        w.small_model_note_from(&ws, vec!["Name every struct field.".into()]);
+        w.small_model_note_from(&ws, vec!["  ".into()]);
+        assert_eq!(small_model_note(&ws).as_deref(), Some("Name every struct field."));
+        let Round::Ran(_) = w.small_model_round(&mut ws).unwrap() else { panic!("a round ran") };
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let briefs: Vec<String> = seen.iter().filter(|(m, _, _)| m.len() == 1).map(|(m, _, _)| m[0].text()).collect();
+        assert!(briefs.len() >= 2 && briefs.iter().all(|b| b.contains("Name every struct field.") && !b.contains("Use int for counts.")), "{briefs:?}");
     }
 }
