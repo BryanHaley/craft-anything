@@ -60,8 +60,12 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
-/// The longest answer asked for, thinking included.
-const MAX_TOKENS: u32 = 32_000;
+/// The longest answer asked for, thinking included. An answer with its C has taken Qwen4 a few
+/// thousand; a first answer given 32,000 thought them all away and wrote nothing, an hour each
+/// time on FDNY, so a longer one is cut and asked again ([`CUT_OFFS`]).
+const MAX_TOKENS: u32 = 12_000;
+/// Answers cut off at [`MAX_TOKENS`] before any C that don't count as one of the session's.
+const CUT_OFFS: u32 = 2;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -148,7 +152,7 @@ pub(super) fn session(
 ) -> Result<Ended, ToolError> {
     let Hands { build, look_up, heard, wait } = hands;
     let mut messages = vec![Msg::user_text(brief)];
-    let (mut answers, mut lookups) = (0u32, 0u32);
+    let (mut answers, mut lookups, mut cut_offs) = (0u32, 0u32, 0u32);
     let mut best: Option<(u64, u64)> = None;
     while answers < attempts {
         let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: None };
@@ -161,6 +165,13 @@ pub(super) fn session(
         {
             lookups += 1;
             messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's C.", look_up(&name))));
+            continue;
+        }
+        if r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none() && cut_offs < CUT_OFFS {
+            cut_offs += 1;
+            messages.push(Msg::user_text(
+                "That answer ran out of room before it had any C. Think less this time: answer straight away with the function's C in one ```c block, the declarations it needs, then its definition.",
+            ));
             continue;
         }
         answers += 1;
@@ -993,9 +1004,11 @@ mod tests {
             self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(req.messages.to_vec());
             assert!(req.tools.is_empty(), "a session offers no tools");
             let text = if self.answers.is_empty() { "nothing".to_string() } else { self.answers.remove(0) };
+            // An empty answer is one cut off at the token limit while still thinking.
+            let stop = if text.is_empty() { StopReason::MaxTokens } else { StopReason::EndTurn };
             Ok(TurnResult {
                 message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
-                stop: StopReason::EndTurn,
+                stop,
                 usage: Usage::default(),
                 model: "scripted".into(),
                 follow_up: None,
@@ -1094,6 +1107,19 @@ mod tests {
         assert!(built[0].contains("return x;") && !built[0].contains("```"), "only the C is built: {built:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("C2065") && told[2].contains("7 of 10") && told[2].contains("leave"), "{told:?}");
+    }
+
+    /// An answer cut off at the token limit before any C is asked for again without using up one
+    /// of the session's answers, a couple of times.
+    #[test]
+    fn an_answer_cut_off_before_its_c_doesnt_use_up_an_answer() {
+        let mut build = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
+        assert!(ended.matched && ended.answers == 1, "{ended:?}");
+        assert!(seen[1].last().unwrap().text().contains("ran out of room"));
+        let mut never = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let (ended, _) = run(vec![String::new(); 5], 2, &mut never);
+        assert!(!ended.matched && ended.answers == 2, "cut-offs past the limit count: {ended:?}");
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
