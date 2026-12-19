@@ -384,7 +384,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         let text = if i.extern_c && i.kind == Kind::Declaration && i.key.starts_with("decl ") {
             format!("extern \"C\" {}", text.trim())
         } else {
-            text.trim().to_string()
+            own_name_by_tag(text.trim())
         };
         if let Some(name) = i.key.strip_prefix("decl ")
             && let Some(at) = address_after(&c[i.end..])
@@ -865,6 +865,42 @@ impl Saved {
 /// The index of the files [`Saved::keep`] keeps.
 const SAVED_INDEX: &str = "saved.json";
 
+/// A `typedef struct TAG { … } NAME;` whose members use NAME, which C hasn't declared yet inside
+/// the braces, with those uses written `struct TAG`: the same type, and it compiles (FDNY's
+/// geRDriver_THandle with its Prev and Next failed three answers in a row as the model wrote it).
+fn own_name_by_tag(text: &str) -> String {
+    let words = |s: &str| s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let (Some(open), Some(close)) = (text.find('{'), text.rfind('}')) else { return text.to_string() };
+    let head = words(&text[..open]);
+    let (kind, tag) = match head.as_slice() {
+        [t, k, tag] if t == "typedef" && (k == "struct" || k == "union") => (k.clone(), tag.clone()),
+        _ => return text.to_string(),
+    };
+    let Some(name) = words(&text[close..]).into_iter().next() else { return text.to_string() };
+    let body = &text[open..close];
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut last = 0;
+    let b = body.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while let Some(at) = body[i..].find(name.as_str()).map(|a| a + i) {
+        let end = at + name.len();
+        let whole = (at == 0 || !ident(b[at - 1])) && (end == b.len() || !ident(b[end]));
+        let tagged = body[..at].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next() == Some(kind.as_str());
+        if whole && !tagged {
+            out.push_str(&body[last..at]);
+            out.push_str(&format!("{kind} {tag}"));
+            last = end;
+        }
+        i = end;
+    }
+    if last == 0 {
+        return text.to_string();
+    }
+    out.push_str(&body[last..]);
+    format!("{}{out}{}", &text[..open], &text[close..])
+}
+
 /// What a splice did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spliced {
@@ -1312,6 +1348,16 @@ mod tests {
     /// The definition takes the function's INCLUDE_ASM line's place, the file's other functions
     /// stay in assembly, and the declarations go to matched.h, which the file includes. A second
     /// answer replaces the first, and copies of it or of its declarations left in the file go.
+    /// A struct that points at its own typedef name inside its braces is given its tag there.
+    #[test]
+    fn a_struct_that_points_at_itself_by_its_typedef_name_uses_its_tag() {
+        let a = parse_answer("typedef struct T_s {\n\tT *Prev;\n\tstruct T_s *Next;\n\tint Tx;\n} T;\nint F(T *t) { return t->Tx; }\n", &["F"]).unwrap();
+        let text = &a.declarations.iter().find(|(k, _)| k.contains('T')).unwrap().1;
+        assert!(text.contains("struct T_s *Prev") && text.contains("struct T_s *Next") && text.contains("int Tx") && text.ends_with("} T;"), "{text}");
+        let plain = parse_answer("typedef struct U { int a; } U;\nint G(U *u) { return u->a; }\n", &["G"]).unwrap();
+        assert!(plain.declarations.iter().any(|(_, t)| t == "typedef struct U { int a; } U;"));
+    }
+
     #[test]
     fn a_splice_puts_the_function_in_place_of_its_line_and_its_declarations_in_matched_h() {
         let d = tempfile::tempdir().unwrap();
