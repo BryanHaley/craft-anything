@@ -214,7 +214,34 @@ pub fn at_end<'a>(text: &str, old: std::borrow::Cow<'a, str>) -> std::borrow::Co
 /// unescaped after a line break. Shown quoted, a line's quotes reached the System 6 builder as `\\\"`
 /// inside the tool result's JSON, with its indentation trimmed, so what it copied never matched.
 pub fn closest(text: &str, wanted: &str) -> Option<String> {
+    if let Some(said) = parts_ways(text, wanted) {
+        return Some(said);
+    }
     nearest(text, wanted).map(|(n, line)| format!("the closest line is {n}, exactly as the file has it:\n{line}"))
+}
+
+/// For an old_text of several lines whose start is in the file: where it stops matching, with the
+/// file's line there and old_text's. FDNY's builder sent a 4.5 KB struct copied from before its own
+/// last edit, and "the closest line is 1046" (the struct's first line, which did match) didn't say
+/// that the third line was the one it had removed.
+fn parts_ways(text: &str, wanted: &str) -> Option<String> {
+    let want: Vec<&str> = wanted.lines().map(str::trim_end).collect();
+    if want.len() < 2 || want[0].trim().is_empty() {
+        return None;
+    }
+    let file: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let (at, same) = (0..file.len())
+        .filter(|&i| file[i] == want[0])
+        .map(|i| (i, file[i..].iter().zip(&want).take_while(|(f, w)| f == w).count()))
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+    let differs = at + same;
+    let theirs = file.get(differs).map_or_else(|| "(the file ends there)".to_string(), |l| l.chars().take(200).collect());
+    let ours: String = want.get(same)?.chars().take(200).collect();
+    Some(format!(
+        "old_text matches the file from line {} through line {differs}, then parts from it: line {}, exactly as the file has it, is\n{theirs}\nwhere old_text has\n{ours}",
+        at + 1,
+        differs + 1
+    ))
 }
 
 /// The file's line most like the first line of `wanted` that has words in it, with its number: so
@@ -671,6 +698,16 @@ mod tests {
             .unwrap_err();
         let problem = err.details.as_ref().unwrap()["problems"][0]["problem"].as_str().unwrap().to_string();
         assert!(problem.ends_with("closest line is 1, exactly as the file has it:\nconst MODE: u64 = 9 << 60;"), "{problem}");
+        // An old_text of several lines that starts as the file does is told where it parts from it.
+        std::fs::write(&b, "struct T {\n    int a;\n    int c;\n};\n").unwrap();
+        let err = call(
+            &e,
+            "build_files_edit",
+            json!({"path": "app/b.rs", "edits": [{"old_text": "struct T {\n    int a;\n    int b;\n    int c;\n};", "new_text": "x"}]}),
+        )
+        .unwrap_err();
+        let problem = err.details.as_ref().unwrap()["problems"][0]["problem"].as_str().unwrap().to_string();
+        assert!(problem.contains("line 3") && problem.contains("int c;") && problem.contains("int b;"), "{problem}");
         let err = call(&e, "build_files_edit", json!({"path": "app", "edits": [{"old_text": "a", "new_text": "b"}]})).unwrap_err();
         assert!(err.message.contains("is a folder"), "{err:?}");
     }
