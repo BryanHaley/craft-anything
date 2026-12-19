@@ -607,6 +607,12 @@ pub struct LoopConfig {
     /// checks can score what it has done ([`MATCH_TURN_LIMIT`] for an instruction matching build).
     /// None: the turn runs until the model ends it.
     pub turn_limit: Option<Duration>,
+    /// The project is in instruction matching's small model mode: the guards written for a small
+    /// local model that lost its place in the whole program apply (rereads pointed back to,
+    /// repeated and circling calls refused, a failed build of unchanged files refused, edits
+    /// undone and redone refused, and the reminders to build). A larger model is trusted with its
+    /// own reads and builds.
+    pub small_model: bool,
 }
 
 /// How long a matching build's builder works before its turn ends for a check round: a local
@@ -1131,6 +1137,7 @@ impl Default for LoopConfig {
             required_tools: None,
             logs: None,
             turn_limit: None,
+            small_model: false,
         }
     }
 }
@@ -1677,7 +1684,7 @@ impl AgentLoop {
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     context::keep_recent_pictures(&mut self.history);
                     self.save_transcript();
-                    if rereads_refused(&self.history) >= REREADS_REFUSED_END_TURN {
+                    if self.cfg.small_model && rereads_refused(&self.history) >= REREADS_REFUSED_END_TURN {
                         self.emit(AgentEvent::Status {
                             text: format!("Ending the builder's turn: {REREADS_REFUSED_END_TURN} reads in a row were refused as rereads of unchanged files, with nothing written."),
                         });
@@ -1903,7 +1910,7 @@ impl AgentLoop {
             let code_dir = self.cfg.code_dir.as_deref().unwrap_or("app/");
             if name == "native_reasm_hybrid" {
                 self.match_writes_unbuilt = 0;
-            } else if written_paths(name, input).iter().any(|p| p.starts_with(&format!("{code_dir}match/"))) {
+            } else if self.cfg.small_model && written_paths(name, input).iter().any(|p| p.starts_with(&format!("{code_dir}match/"))) {
                 self.match_writes_unbuilt = self.match_writes_unbuilt.saturating_add(1);
                 if self.match_writes_unbuilt >= MATCH_BUILD_NUDGE_WRITES {
                     self.match_writes_unbuilt = 0;
@@ -2710,8 +2717,10 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
+            // The guards below are small model mode's ([`LoopConfig::small_model`]).
+            let guarded = self.cfg.small_model;
             // Reads only: a write is what the stop asks for.
-            if SAME_CALLS_READS.contains(&name.as_str()) && name != "build_file_write" && rereading_in_a_row(&self.history) {
+            if guarded && SAME_CALLS_READS.contains(&name.as_str()) && name != "build_file_write" && rereading_in_a_row(&self.history) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -2722,7 +2731,7 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: REREADS_STOP_NOTE.into(), is_error: true });
                 continue;
             }
-            if same_call_again(&self.history, name, input) {
+            if guarded && same_call_again(&self.history, name, input) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -2733,7 +2742,7 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: SAME_CALLS_NOTE.into(), is_error: true });
                 continue;
             }
-            if edit_undone_lately(&self.history, name, input) {
+            if guarded && edit_undone_lately(&self.history, name, input) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -2744,7 +2753,7 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: UNDONE_EDIT_NOTE.into(), is_error: true });
                 continue;
             }
-            if build_unchanged(&self.history, name, input) {
+            if guarded && build_unchanged(&self.history, name, input) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -2755,7 +2764,7 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: UNCHANGED_BUILD_NOTE.into(), is_error: true });
                 continue;
             }
-            if same_call_lately(&self.history, name, input) {
+            if guarded && same_call_lately(&self.history, name, input) {
                 self.emit(AgentEvent::ToolFinished {
                     call_id: id.clone(),
                     tool: name.clone(),
@@ -2820,7 +2829,8 @@ impl AgentLoop {
                 None => content,
             };
             // The same read with the same answer still in the conversation is pointed back to.
-            let content = if ok
+            let content = if guarded
+                && ok
                 && REREAD_GUARDED.contains(&name.as_str())
                 && !noted_last_time(&self.history, name, input)
                 && read_still_above(&self.history, name, input, &content)
@@ -2830,7 +2840,7 @@ impl AgentLoop {
                 content
             };
             // A matching builder writing function after function without building is told so.
-            let content = match (ok && name == "build_file_write" && split_c_file(input)).then(|| unbuilt_note(&self.history)).flatten() {
+            let content = match (guarded && ok && name == "build_file_write" && split_c_file(input)).then(|| unbuilt_note(&self.history)).flatten() {
                 Some(note) => format!("{content}\n{note}"),
                 None => content,
             };
@@ -4760,6 +4770,11 @@ pub(crate) mod tests {
         let call = |name: &str, input: Value| vec![("c".to_string(), name.to_string(), input)];
         let edit = call("build_file_write", json!({"path": format!("{code_dir}match/p.exe/src/SArray.h"), "content": "x"}));
         let told = |v: &[String]| v.iter().any(|t| t == MATCH_BUILD_NUDGE);
+        // Outside small model mode a builder is trusted to build when it chooses.
+        for _ in 0..MATCH_BUILD_NUDGE_WRITES * 2 {
+            assert!(!told(&agent.work_nudges(&edit)), "not in small model mode");
+        }
+        agent.cfg.small_model = true;
         for _ in 1..MATCH_BUILD_NUDGE_WRITES {
             assert!(!told(&agent.work_nudges(&edit)));
         }
@@ -4769,6 +4784,34 @@ pub(crate) mod tests {
             assert!(!told(&agent.work_nudges(&edit)), "a build starts the count again");
         }
         assert!(told(&agent.work_nudges(&edit)));
+    }
+
+    /// The guards written for FDNY's small model hold back the same read made again only in small
+    /// model mode: a larger model's reads run as asked.
+    #[test]
+    fn the_same_read_again_is_held_back_only_in_small_model_mode() {
+        let read_four_times = |small: bool| {
+            let (mut agent, _events, _host) = compacting_loop(Vec::new(), 100_000, 1, vec![]);
+            agent.cfg.small_model = small;
+            let mut answers = Vec::new();
+            for i in 0..4 {
+                let uses = vec![(format!("r{i}"), "build_file_read".to_string(), json!({"path": crate::compact::FACTS_FILE}))];
+                agent.history.push(Msg {
+                    role: Speaker::Assistant,
+                    blocks: uses.iter().map(|(id, name, input)| Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() }).collect(),
+                });
+                let out = agent.run_tools(&uses);
+                answers.extend(out.iter().filter_map(|b| match b {
+                    Block::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                }));
+                agent.history.push(Msg { role: Speaker::User, blocks: out });
+            }
+            answers
+        };
+        let answered = |a: &[String]| a.iter().filter(|c| c.contains("Zombie sight")).count();
+        assert_eq!(answered(&read_four_times(false)), 4, "every read runs");
+        assert!(answered(&read_four_times(true)) < 4, "rereads are pointed back to");
     }
 
     /// The lz4 run: 106 calls in three hours before the first line of Rust, and a checklist that

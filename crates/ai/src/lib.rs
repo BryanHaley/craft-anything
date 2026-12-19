@@ -1506,6 +1506,11 @@ impl AiHub {
         // counted the same way the builder counts them.
         let catalog_len = tool_pick::catalog(self.engine.registry(), !deep, None).len();
         let picked = tool_pick::plan_for(entry, catalog_len).limit.map(|_| tool_pick::SharedSelection::default());
+        // The project's small model mode brings the guards written for a small model with it.
+        let small_model = project
+            .as_deref()
+            .and_then(|p| craft_anything_engine::workspace::Workspace::open(p).ok())
+            .is_some_and(|ws| ws.manifest.match_small_model.is_some());
         let cfg = LoopConfig {
             beginner,
             transcript,
@@ -1519,6 +1524,7 @@ impl AiHub {
             pictures: project.filter(|_| entry.sees_pictures()),
             required_tools: Some(tool_pick::RequiredTools::default()),
             turn_limit: self.engine.session().matching().then_some(agent::MATCH_TURN_LIMIT),
+            small_model,
             ..LoopConfig::default()
         };
         let mut conv = self.start_loop(entry, &toolsets, cfg)?;

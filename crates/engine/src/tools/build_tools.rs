@@ -990,6 +990,8 @@ const ROADMAP_ROWS_SHOWN: usize = 10;
 /// ROADMAP.md and its 1,176-line FACTS.md whole before writing one function's C; reading them
 /// costs a slow local model minutes each time. Any part still reads with offset and limit.
 fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
+    // Small model mode's (`match_small_model`): a larger model reads a file whole when it asks to.
+    ws.manifest.match_small_model?;
     let shown_path = shown(ws, path);
     let reply = |text: String, note: String| json!({"path": shown_path, "offset": 0, "total_lines": lines.len(), "more": true, "text": text, "note": note});
     let in_match = path.parent().and_then(Path::parent).is_some_and(|m| m == ws.app_dir().join("match"));
@@ -2233,15 +2235,19 @@ mod tests {
         assert!(reads.get() < 10, "{} reads for a budget of 5", reads.get());
     }
 
-    /// A whole read of a matching roadmap gives its cycle and next rows, and of a long FACTS.md its
-    /// parts and newest part; a read with an offset still gives the lines asked for.
+    /// In small model mode, a whole read of a matching roadmap gives its cycle and next rows, and of
+    /// a long FACTS.md its parts and newest part; a read with an offset still gives the lines asked
+    /// for. Outside it, a whole read is the whole file.
     #[test]
     fn a_long_roadmap_or_facts_file_read_whole_gives_its_outline() {
-        let (_d, ws, e) = building();
+        let (_d, mut ws, e) = building();
         let folder = ws.app_dir().join("match").join("p.exe");
         std::fs::create_dir_all(&folder).unwrap();
         let rows: String = (0..50).map(|i| format!("| [ ] | {i:#x} | f{i} | 9 | not started |  |\n")).collect();
         std::fs::write(folder.join("ROADMAP.md"), format!("# Roadmap\n\nThe cycle\n\n| | Address |\n|---|---|\n{rows}")).unwrap();
+        let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/ROADMAP.md"})).unwrap();
+        assert!(v["text"].as_str().unwrap().contains("| f40 |"), "not in small model mode: {v}");
+        ws.set_person(|m| m.match_small_model = Some(crate::workspace::SmallModelMode::default())).unwrap();
         let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/ROADMAP.md"})).unwrap();
         let text = v["text"].as_str().unwrap();
         assert!(text.contains("The cycle") && text.contains("| f0 |") && !text.contains("| f40 |"), "{text}");
