@@ -492,6 +492,14 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
         .collect();
     let mut placed = vec![false; items.len()];
     let mut order = Vec::with_capacity(items.len());
+    // Headers first: what they declare is used by name, which the uses above can't see
+    // (`extern const GUID g;` needs <windows.h>, however late an answer added it).
+    for (i, (key, _)) in items.iter().enumerate() {
+        if key.starts_with("#include") {
+            placed[i] = true;
+            order.push(i);
+        }
+    }
     while order.len() < items.len() {
         let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|&j| placed[j]));
         // Names that use each other: the first left goes next.
@@ -1227,6 +1235,8 @@ mod tests {
         assert_eq!(changed.len(), 1, "{h}");
         let at = |s: &str| h.find(s).unwrap_or_else(|| panic!("{s} in {h}"));
         assert!(at("struct P {") < at("struct H {") && at("struct H {") < at("int f(H *h);"), "{h}");
+        let (h, _) = merge_header(&h, &decls("#include <windows.h>\n"));
+        assert!(h.find("#include <windows.h>").unwrap_or(usize::MAX) < h.find("typedef struct").unwrap_or(0), "headers come first: {h}");
     }
 
     /// The definition takes the function's INCLUDE_ASM line's place, the file's other functions
