@@ -838,11 +838,22 @@ fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let (items, cov) = page(&to, p.offset, p.limit);
     let e = ev(ctx, "native_xrefs_list", params_json(&p))?
         .result(json!({"address": hex(a), "name": name_of(t, &st.prog, a), "references_to": items, "total_to": to.len(), "references_from": from}))
-        .summary(format!("{a:#x} is referenced from {} places and refers to {}.", to.len(), from.len()))
+        // "Referenced from 0 places" read as nothing using the address: FDNY's builder asked about two
+        // import slots its function calls, in code the built-in analysis never reached.
+        .summary(if to.is_empty() {
+            format!(
+                "Nothing in the {} functions the built-in analysis reached refers to {a:#x}; code it didn't reach (called only through pointers) isn't counted, so this isn't proof nothing uses it. It refers to {}.",
+                st.prog.functions.len(),
+                from.len()
+            )
+        } else {
+            format!("{a:#x} is referenced from {} places and refers to {}.", to.len(), from.len())
+        })
         .confidence(Confidence::Derived)
         .coverage(cov)
         .location(Location::address(a))
         .limitation(Limitation::new("static_references", "references made through computed pointers at run time are not seen"))
+        .limitations(st.prog.limitations.iter().filter(|(c, _)| c != "stripped_binary").map(|(c, m)| Limitation::new(c.clone(), m.clone())))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
