@@ -799,6 +799,37 @@ const LATELY: usize = 12;
 /// same answer, other calls between.
 const CIRCLE_NOTE: &str = "Not run: you've made this exact call several times in your last few steps, with other calls between, and it answered the same each time; its answers are all still above. You're going round in a circle. Use what those answers said: write or change the code or the file you were getting it for, build, or move on.";
 
+const UNCHANGED_BUILD_NOTE: &str = "Not built: nothing has been written or run since the last build with these arguments, and it failed; its errors are still above, and building again gives the same ones. Change the code those errors name first, then build.";
+
+/// Calls that may change what a build compiles.
+const CHANGING_CALLS: &[&str] = &["build_file_write", "build_files_edit", "build_file_edit", "build_command_run", tool_selection::CALL_TOOL];
+
+/// Whether `name` is a hybrid build with `input` whose last run, with the same input, failed and
+/// nothing that may change the code ran without error since: FDNY's Qwen builder went round the
+/// same function's pseudo-C and a build of unchanged files for minutes, and a build between reads
+/// counted as something done, so neither read guard ever stopped it.
+fn build_unchanged(history: &[Msg], name: &str, input: &Value) -> bool {
+    if name != "native_reasm_hybrid" {
+        return false;
+    }
+    let result = |id: &str| {
+        history.iter().flat_map(|m| &m.blocks).find_map(|b| match b {
+            Block::ToolResult { tool_use_id, content, is_error } if tool_use_id == id => Some((content.as_str(), *is_error)),
+            _ => None,
+        })
+    };
+    for b in history.iter().rev().flat_map(|m| m.blocks.iter().rev()) {
+        let Block::ToolUse { id, name: n, input: i } = b else { continue };
+        if n == name {
+            return i == input && result(id).is_some_and(|(c, err)| !err && c.contains("\"built\":false"));
+        }
+        if CHANGING_CALLS.contains(&n.as_str()) && result(id).is_none_or(|(_, err)| !err) {
+            return false;
+        }
+    }
+    false
+}
+
 /// What an edit made again after it was undone is told instead of being made.
 const UNDONE_EDIT_NOTE: &str = "Not made: you've made this same edit several times in your last few steps and undone it in between, so the file is going back and forth. Decide which way it should be and leave it that way, then take the step the edit was for (run the tool or build that needed it).";
 
@@ -2711,6 +2742,17 @@ impl AgentLoop {
                     evidence_id: None,
                 });
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: UNDONE_EDIT_NOTE.into(), is_error: true });
+                continue;
+            }
+            if build_unchanged(&self.history, name, input) {
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: id.clone(),
+                    tool: name.clone(),
+                    ok: false,
+                    summary: "Not built: nothing changed since the last build failed".into(),
+                    evidence_id: None,
+                });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: UNCHANGED_BUILD_NOTE.into(), is_error: true });
                 continue;
             }
             if same_call_lately(&self.history, name, input) {
@@ -6490,6 +6532,18 @@ mod reread_tests {
         add(&mut h, "build_command_run", find.clone(), r#"{"stdout":"5384: changed"}"#);
         assert!(!same_call_lately(&h, "build_command_run", &find), "its answer changed");
         assert!(!same_call_lately(&h, "native_reasm_hybrid", &json!({})), "a build isn't held to it");
+        // A failed build isn't run again until something that may change the code has run.
+        let folder = json!({"folder": "m"});
+        let mut b = Vec::new();
+        assert!(!build_unchanged(&b, "native_reasm_hybrid", &folder), "never built");
+        add(&mut b, "native_reasm_hybrid", folder.clone(), r#"{"result":{"built":false}}"#);
+        add(&mut b, "native_function_pseudocode", json!({"function": "0x1"}), "pseudo-C");
+        assert!(build_unchanged(&b, "native_reasm_hybrid", &folder), "only a read since");
+        assert!(!build_unchanged(&b, "native_reasm_hybrid", &json!({"folder": "other"})), "another build");
+        add(&mut b, "build_files_edit", json!({"path": "a.h"}), r#"{"result":{"edited":["a.h"]}}"#);
+        assert!(!build_unchanged(&b, "native_reasm_hybrid", &folder), "an edit since");
+        add(&mut b, "native_reasm_hybrid", folder.clone(), r#"{"result":{"built":true}}"#);
+        assert!(!build_unchanged(&b, "native_reasm_hybrid", &folder), "the last build worked");
         // An edit made, undone and made again.
         let add_fn = json!({"path": "hybrid.json", "edits": [{"old_text": "[]", "new_text": "[f]"}]});
         let take_out = json!({"path": "hybrid.json", "edits": [{"old_text": "[f]", "new_text": "[]"}]});
