@@ -240,7 +240,8 @@ pub struct Target {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RawSpec {
-    /// `x86`, `x86_64`, `arm`, `arm64`.
+    /// Any processor the engine reads: `x86`, `x86_64`, `arm`, `arm64`, `m68k`, `mips`, `ppc` and
+    /// the others [`craft_anything_formats::Arch::from_name`] names.
     pub architecture: String,
     /// Load and entry address.
     pub entry_point: u64,

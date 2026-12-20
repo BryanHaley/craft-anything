@@ -171,7 +171,8 @@ pub struct OpenParams {
     /// Force a format: `raw-binary` or `dos-com`.
     #[serde(default)]
     pub format: Option<String>,
-    /// Required with raw-binary: x86, x86_64, arm, arm64, riscv32, riscv64, m68k.
+    /// Required with raw-binary: x86, x86_64, arm (or thumb), arm64, riscv32, riscv64, m68k, mips,
+    /// mipsel, mips64, mips64el, ppc, ppc64 or ppc64le.
     #[serde(default)]
     pub architecture: Option<String>,
     /// Required with raw-binary: the file's load address (0x-hex).

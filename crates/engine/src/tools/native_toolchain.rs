@@ -479,9 +479,21 @@ fn shown(n: &toolchain::Named) -> String {
 fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: Params = parse_params(params.clone())?;
     let (data, subject) = input(ctx, &p.path, MAX_FILE)?;
-    let img = image_of(&data, p.raw.as_ref())?;
+    // A raw-binary target opened with its processor and address is read that way: it has no
+    // header to parse (a cartridge ROM).
+    let from_target = match (&p.raw, &p.path) {
+        (None, None) => ctx
+            .session
+            .active()
+            .ok()
+            .and_then(|t| t.target.raw.as_ref())
+            .map(|r| RawLoad { processor: r.architecture.clone(), base: format!("{:#x}", r.entry_point) }),
+        _ => None,
+    };
+    let raw = p.raw.as_ref().or(from_target.as_ref());
+    let img = image_of(&data, raw)?;
     let bin = &img.bin;
-    let producers = if p.raw.is_none() && debuginfo::has_dwarf(&data) { debuginfo::dwarf_producers(&data, MAX_UNITS) } else { Vec::new() };
+    let producers = if raw.is_none() && debuginfo::has_dwarf(&data) { debuginfo::dwarf_producers(&data, MAX_UNITS) } else { Vec::new() };
     let found = toolchain::identify(bin, &data, &producers).map_err(ToolError::internal)?;
     ctx.report(None, "Measuring the code's shape for its flags".to_string());
     let shape = shape_of(ctx, &img, &data, p.path.as_deref().map(Path::new));
@@ -502,7 +514,7 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .map_or_else(|| subject.name.clone().unwrap_or_default(), |n| n.to_string_lossy().into_owned());
     let mut rec = record(&file, subject.sha256.as_deref().unwrap_or_default(), &found, Some(&flags));
     rec.processor = processor_of(bin.arch);
-    let recorded = match p.path.as_deref().filter(|_| p.raw.is_none()) {
+    let recorded = match p.path.as_deref().filter(|_| raw.is_none()) {
         Some(path) => recorded_build(&img, Path::new(path)),
         None => Ok(None),
     };
@@ -510,8 +522,8 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     rec.recorded = recorded.ok().flatten().or_else(|| dwarf_recorded(&producers)).or_else(|| go_recorded(&data));
     let said = crate::tools::interaction_tools::inbox(ctx).and_then(|i| crate::tools::interaction_tools::compiler_answer(i.dir()));
     let kept_own = p.stated.as_ref().and_then(|s| apply_stated(&mut rec, s, said.as_deref()));
-    let base = p.raw.as_ref().and_then(|r| address(&r.base));
-    let guessed = guess(&rec, &file, p.raw.is_none().then_some(bin.format), base);
+    let base = raw.and_then(|r| address(&r.base));
+    let guessed = guess(&rec, &file, raw.is_none().then_some(bin.format), base);
 
     let said = |a: &str| flags.finding(a).map(|f| format!("{} ({})", f.answer, f.confidence));
     let flag_words: Vec<String> = [("optimisation", "optimisation"), ("frame_pointer", "frame pointer"), ("stack_protector", "stack protector")]
@@ -673,6 +685,23 @@ mod recorded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cartridge opened as raw code has no header: identify read it as a file and said
+    /// "Unknown file magic", so a ROM's compiler couldn't be stated (TMC's agbcc).
+    #[test]
+    fn an_opened_raw_rom_is_read_as_its_processor() {
+        use crate::{CallOptions, Caller, Engine};
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("game.gba");
+        std::fs::write(&f, [0x70, 0x47, 0x00, 0x00]).unwrap(); // thumb `bx lr`
+        let e = Engine::new(crate::testing::session());
+        let call = |id: &str, p: serde_json::Value| e.call(id, p, CallOptions::new(Caller::Mcp)).map(|o| o.to_json());
+        call("core_target_open", json!({"path": f, "format": "raw-binary", "architecture": "thumb", "entry_point": "0x8000000"})).unwrap();
+        let stated = json!({"family": "agbcc", "version": "2.9-arm-000512", "because": "the decomp's Makefile"});
+        let out = call(TOOLCHAIN_TOOL, json!({"stated": stated})).unwrap();
+        assert_eq!(out["result"]["compiler"]["family"], "agbcc", "{out}");
+        assert_eq!(out["result"]["processor"], "arm", "{out}");
+    }
 
     /// What the tool saves is what `accuracy::read` takes back: every field of the answer kept.
     #[test]
