@@ -548,7 +548,9 @@ pub struct CommandParams {
 pub(super) fn workspace(ctx: &Ctx<'_>) -> Result<Workspace, ToolError> {
     inbox(ctx).as_ref().and_then(workspace_of).ok_or_else(|| {
         ToolError::new(ErrorCode::FeatureMissing, "These tools work only while a project is being built.")
-            .with_remediation("Start a build (rebuild_start or the app), then use them from the builder.")
+            .with_remediation(
+                "Start a build (rebuild_start or the app), then use them from the builder. An agent working outside a build attaches the project by starting `craft-anything-cli mcp` with `--inbox <project>/scratch/craft/inbox`.",
+            )
     })
 }
 

@@ -377,10 +377,15 @@ fn native_compiler_probe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     }
     let original_processor = rec.as_ref().and_then(|r| r.processor.clone());
 
-    let (v, why) = match &failed {
+    let (v, mut why) = match &failed {
         Some(f) => (Verdict::CouldNotRun, f.clone()),
         None => verdict(original.as_ref(), named.as_ref(), (original_processor.as_deref(), processor.as_deref())),
     };
+    // Outside a build nothing names the project, so its toolchain.json wasn't read at all: an
+    // agent that wrote one was told it named no compiler.
+    if path.is_none() && original.is_none() {
+        why.push_str(" (no project is attached, so no toolchain.json was read: start `craft-anything-cli mcp` with `--inbox <project>/scratch/craft/inbox`, or use the builder of a running build)");
+    }
     let record = ProbeRecord {
         result: v.word().into(),
         why: why.clone(),
