@@ -1625,7 +1625,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // QueryPerformanceCounter failed to link on it. The import table gives each slot; the name's
     // decoration is the C's own, so the slots are named after the link says which it wants.
     if let Some((_, why)) = &built.failed {
-        let slots = import_slots(folder, m, &undefined_names(why));
+        let undefined = undefined_names(why);
+        let mut slots = import_slots(folder, m, &undefined);
+        slots.extend(decorated_slots(&undefined, &provide));
         if !slots.is_empty() {
             provide.extend(slots);
             let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
@@ -1776,6 +1778,28 @@ fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(Strin
         .filter_map(|(u, base)| {
             let slot = imports.iter().find(|i| i.name.as_deref() == Some(base))?;
             symbol_value(m, slot.slot_va).ok().map(|v| (u.clone(), v))
+        })
+        .collect()
+}
+
+/// The undefined names a link asked for that decorate a name the hybrid already gives: a call
+/// leaves its own decoration undefined (`@M_GetDir@4` under /Gr, `_f@8` for __stdcall, or a C++
+/// name `?M_GetDir@@YIHH@Z`), while symbols name the function plainly. Diablo's C calling
+/// M_GetDir failed to link on `@M_GetDir@4` with M_GetDir in symbols.
+fn decorated_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(String, String)> {
+    undefined
+        .iter()
+        .filter(|u| !u.starts_with("__imp_") && !provide.iter().any(|(n, _)| n == *u))
+        .filter_map(|u| {
+            let bare = if u.starts_with('?') {
+                msvc_qualified(u)?
+            } else {
+                let d = u.strip_prefix(['_', '@']).unwrap_or(u);
+                let (name, size) = d.rsplit_once('@')?;
+                (!name.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then(|| name.to_string())?
+            };
+            let value = provide.iter().find(|(n, _)| *n == bare).map(|(_, v)| v.clone())?;
+            Some((u.clone(), value))
         })
         .collect()
 }
@@ -2057,6 +2081,19 @@ fn keyword_before_type(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A call's own decoration of a name symbols give plainly is given the same place; names
+    /// nothing gives, and import slots, are left to their own handling.
+    #[test]
+    fn a_decorated_call_finds_the_plain_name_symbols_give() {
+        let provide = vec![("M_GetDir".to_string(), "L_401000".to_string()), ("_M_GetDir".to_string(), "L_401000".to_string())];
+        let undefined: Vec<String> =
+            ["@M_GetDir@4", "_M_GetDir@4", "?M_GetDir@@YIHH@Z", "@Other@4", "__imp__Sleep@4", "_M_GetDir"].iter().map(|s| s.to_string()).collect();
+        let got = decorated_slots(&undefined, &provide);
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["@M_GetDir@4", "_M_GetDir@4", "?M_GetDir@@YIHH@Z"], "{got:?}");
+        assert!(got.iter().all(|(_, v)| v == "L_401000"));
+    }
+
     use super::*;
 
     /// A header a compile couldn't open is found in the person's source, whatever its case.
