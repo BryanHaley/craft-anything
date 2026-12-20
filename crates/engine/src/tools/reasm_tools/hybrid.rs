@@ -333,8 +333,7 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     if let Some(f) = p.flags {
         rec.extra_flags = f;
     }
-    // One flag per entry: "/O2 /GS" as one would reach the compiler as one argument.
-    rec.extra_flags = rec.extra_flags.iter().flat_map(|f| f.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
+    rec.extra_flags = one_flag_each(&rec.extra_flags);
     // Checked on every run, so a flag written into hybrid.json by hand is caught too.
     if let Some(why) = linker_flag(&rec.compiler.family, rec.flags.iter().chain(&rec.extra_flags)) {
         return Err(ToolError::invalid(why).with_remediation("Take it out of hybrid.json's extra_flags (or pass flags without it): each function's C is only compiled here, and the hybrid links the program itself at the original's addresses."));
@@ -524,6 +523,19 @@ pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, 
 fn script_name(name: &str) -> String {
     let name = &link_name(name);
     if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') { name.to_string() } else { format!("\"{name}\"") }
+}
+
+/// One flag per entry: "/O2 /GS" as one would reach the compiler as one argument. An entry that
+/// isn't a flag is an option's value and stays whole: CodeWarrior's `-pragma "cats off"` reached
+/// mwcceppc as `cats` and a file `off`.
+fn one_flag_each(flags: &[String]) -> Vec<String> {
+    flags
+        .iter()
+        .flat_map(|f| match f.trim_start().starts_with(['-', '/']) {
+            true => f.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
+            false => vec![f.clone()],
+        })
+        .collect()
 }
 
 /// What a C name stands for in the hybrid build: a function's moved label, or the address of
@@ -2421,6 +2433,12 @@ mod tests {
 
     /// A C++ function is found in its object by the name its C++ gives it, and each file is
     /// compiled in its own language.
+    #[test]
+    fn an_options_value_with_a_space_stays_one_argument() {
+        let given: Vec<String> = ["/O2 /GS", "-pragma", "cats off", "-RTTI off"].map(String::from).to_vec();
+        assert_eq!(one_flag_each(&given), ["/O2", "/GS", "-pragma", "cats off", "-RTTI", "off"]);
+    }
+
     #[test]
     fn a_compiler_without_a_preprocessor_gets_only_its_own_flags() {
         let given: Vec<String> = ["-O2", "-I", "include", "-Isrc", "-DNDEBUG", "-include", "global.h", "-mthumb-interwork"].map(String::from).to_vec();
