@@ -60,7 +60,7 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
                 bytes: image,
                 language: STOCK_68K.into(),
                 addons: Vec::new(),
-                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img), blocks: Vec::new() },
+                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img), blocks: Vec::new(), thumb: false },
                 version: OTHER_VERSION.into(),
             })
         }
@@ -80,7 +80,7 @@ fn mac_input(img: Image) -> Option<DeepInput> {
         bytes: image,
         language: MAC_LANGUAGE.into(),
         addons: vec![language],
-        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img), blocks: Vec::new() },
+        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img), blocks: Vec::new(), thumb: false },
         version: format!("{INPUT_VERSION}-{}", digest.get(..12).unwrap_or(&digest)),
     })
 }
@@ -95,7 +95,7 @@ const MAC_LOW_MEMORY: u64 = 0x2000;
 /// architectures, which Ghidra opens with the language the person pins.
 pub fn raw_input(bytes: &[u8], raw: &crate::target::RawSpec, img: &Image, prog: &Program) -> Option<DeepInput> {
     if craft_anything_formats::Arch::from_name(&raw.architecture) != Some(craft_anything_formats::Arch::M68k) {
-        return None;
+        return other_raw(bytes, raw, prog);
     }
     let mac = raw.os.as_deref() == Some("mac");
     let base = raw.entry_point;
@@ -112,7 +112,41 @@ pub fn raw_input(bytes: &[u8], raw: &crate::target::RawSpec, img: &Image, prog: 
     // Labels only where the ROM isn't: a ROM mapped at 0 has its own bytes there.
     let labels: Vec<_> = data_labels(img).into_iter().filter(|(a, _, _)| *a < base || *a >= end).collect();
     let blocks = if mac && base >= MAC_LOW_MEMORY { vec![("lowmem".to_string(), 0, MAC_LOW_MEMORY)] } else { Vec::new() };
-    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks }, version })
+    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks, thumb: false }, version })
+}
+
+/// Raw code for another processor (a Nintendo 64 or Game Boy Advance cartridge): Ghidra loads it
+/// at the address it was opened at, with our functions. Imported at 0, a MIPS `jal`'s target and
+/// every name in the pseudo-C was at the wrong address (SM64's 0x80286088 read as 0x286088).
+/// `None` for a processor with no default language here: a language pinned on the target, which
+/// wins anyway, then goes to a plain import.
+fn other_raw(bytes: &[u8], raw: &crate::target::RawSpec, prog: &Program) -> Option<DeepInput> {
+    use craft_anything_formats::Arch;
+    let name = raw.architecture.to_ascii_lowercase();
+    let thumb = name == "thumb";
+    let language = match Arch::from_name(&name)? {
+        Arch::Mips => "MIPS:BE:32:default",
+        Arch::MipsEl => "MIPS:LE:32:default",
+        Arch::Mips64 => "MIPS:BE:64:default",
+        Arch::Mips64El => "MIPS:LE:64:default",
+        Arch::Arm => "ARM:LE:32:v4t",
+        Arch::Aarch64 => "AARCH64:LE:64:v8A",
+        Arch::PowerPc => "PowerPC:BE:32:Gekko_Broadway",
+        Arch::PowerPc64 => "PowerPC:BE:64:default",
+        Arch::X86 => "x86:LE:32:default",
+        Arch::X86_64 => "x86:LE:64:default",
+        Arch::RiscV32 => "RISCV:LE:32:RV32GC",
+        Arch::RiscV64 => "RISCV:LE:64:RV64GC",
+        _ => return None,
+    };
+    let functions = prog.functions.values().map(|f| (f.entry, f.name.clone())).collect();
+    Some(DeepInput {
+        bytes: bytes.to_vec(),
+        language: language.to_string(),
+        addons: Vec::new(),
+        raw: RawImport { base: raw.entry_point, functions, calls: Vec::new(), labels: Vec::new(), blocks: Vec::new(), thumb },
+        version: format!("raw-{name}-v1"),
+    })
 }
 
 /// The loader's names for data (a Mac program's low-memory globals), for Ghidra to label.
@@ -248,10 +282,25 @@ mod tests {
         assert!(at0.raw.blocks.is_empty() && at0.raw.labels.iter().all(|(a, _, _)| *a >= rom.len() as u64), "{:?}", at0.raw.labels.first());
         let plain = input(0x400000, None).unwrap();
         assert_eq!((plain.language.as_str(), plain.raw.blocks.len(), plain.raw.labels.len()), (STOCK_68K, 0, 0));
-        let raw = crate::target::RawSpec { architecture: "arm".into(), entry_point: 0, os: None };
-        let img = Image::raw(Arc::from(rom.as_slice()), craft_anything_formats::Arch::Arm, 0);
-        let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
-        assert!(raw_input(&rom, &raw, &img, &prog).is_none(), "other architectures go to Ghidra as before");
+    }
+
+    /// Other processors' raw code goes to Ghidra at its address too: imported at 0, a Nintendo
+    /// 64 game's calls named the wrong functions. A Game Boy Advance cartridge's is Thumb.
+    #[test]
+    fn raw_code_for_any_processor_is_imported_at_its_address() {
+        let rom = vec![0u8; 0x100];
+        let input = |arch: &str, base: u64| {
+            let raw = crate::target::RawSpec { architecture: arch.into(), entry_point: base, os: None };
+            let a = craft_anything_formats::Arch::from_name(arch).unwrap();
+            let img = Image::raw(Arc::from(rom.as_slice()), a, base);
+            let prog = Program::analyze(&img, &Limits::default(), &craft_anything_disasm::NoControl).unwrap();
+            raw_input(&rom, &raw, &img, &prog).unwrap()
+        };
+        let n64 = input("mips", 0x8024_5000);
+        assert_eq!((n64.raw.base, n64.language.as_str(), n64.raw.thumb), (0x8024_5000, "MIPS:BE:32:default", false));
+        let gba = input("thumb", 0x800_0000);
+        assert_eq!((gba.raw.base, gba.raw.thumb), (0x800_0000, true));
+        assert_ne!(n64.version, gba.version, "each is its own saved analysis");
     }
 
     /// A Mac ROM opened as a file goes to Ghidra exactly as it does opened as raw Mac code at its

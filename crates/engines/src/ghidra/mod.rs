@@ -222,6 +222,9 @@ pub struct RawImport {
     /// Memory the image doesn't cover but the code uses (name, start, size): made uninitialised
     /// before the labels, so a raw Mac ROM's low-memory globals have somewhere to be.
     pub blocks: Vec<(String, u64, u64)>,
+    /// The functions are Thumb code (a Game Boy Advance cartridge): Ghidra decodes ARM unless its
+    /// Thumb mode is set where each starts.
+    pub thumb: bool,
 }
 
 impl RawImport {
@@ -233,6 +236,7 @@ impl RawImport {
             "calls": self.calls.iter().map(|(f, t)| serde_json::json!({"from": hex(*f), "to": hex(*t)})).collect::<Vec<_>>(),
             "labels": self.labels.iter().map(|(a, n, s)| serde_json::json!({"address": hex(*a), "name": n, "size": s})).collect::<Vec<_>>(),
             "blocks": self.blocks.iter().map(|(n, a, s)| serde_json::json!({"name": n, "address": hex(*a), "size": s})).collect::<Vec<_>>(),
+            "thumb": self.thumb,
         })
         .to_string()
     }

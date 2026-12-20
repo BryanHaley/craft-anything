@@ -15,6 +15,8 @@ import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.lang.Register;
+import java.math.BigInteger;
 import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
@@ -62,12 +64,17 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
         int made = 0;
         int calls = 0;
         JsonArray functions = seeds.getAsJsonArray("functions");
+        // Thumb code (a Game Boy Advance cartridge) decodes as ARM unless Thumb mode is set first.
+        Register thumbMode = seeds.has("thumb") && seeds.get("thumb").getAsBoolean() ? currentProgram.getRegister("TMode") : null;
         if (functions != null) {
             for (JsonElement e : functions) {
                 if (monitor.isCancelled()) break;
                 JsonObject f = e.getAsJsonObject();
                 Address a = at(f, "address");
                 if (a == null || currentProgram.getMemory().getBlock(a) == null) continue;
+                if (thumbMode != null) {
+                    currentProgram.getProgramContext().setValue(thumbMode, a, a, BigInteger.ONE);
+                }
                 if (currentProgram.getListing().getInstructionAt(a) == null) {
                     new DisassembleCommand(a, null, true).applyTo(currentProgram, monitor);
                 }

@@ -980,6 +980,7 @@ fn our_languages_are_installed_as_extensions_of_each_run() {
             calls: vec![(0x10004, 0x20000)],
             labels: vec![(0x910, "CurApName".into(), 32)],
             blocks: vec![("lowmem".into(), 0, 0x2000)],
+            thumb: false,
         }
         .seeds_json(),
     )
