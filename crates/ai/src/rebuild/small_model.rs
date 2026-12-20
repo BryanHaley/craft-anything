@@ -866,7 +866,7 @@ impl Worker {
             rebuild();
             tried.outcome = "best kept".into();
             tried.best = Some((m0, o0));
-            format!("{label}: its answers came to at most {m} of {o} instructions, below the {m0} of {o0} its C already had, so that C was kept")
+            format!("{label}: its answers came to at most {m} of {o} instructions, no better than the {m0} of {o0} its C already had, so that C was kept")
         } else if let Some(((m, o), saved, code)) = best {
             if !last_best {
                 saved.put_back()?;

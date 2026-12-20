@@ -1273,18 +1273,17 @@ fn compile(
     // An x86 file compiled a function to a section (MSVC's /Gy) brings the functions the chosen
     // one doesn't reach too, and with them names nothing defines: LEGO Island's whole
     // mxtransitionmanager.cpp, for DissolveTransition, failed to link on its constructor's
-    // `__except_list`. Only the sections the function reaches are kept; when the linker can't
-    // do that, the object stays whole.
+    // `__except_list`. A copy holding only the sections the function reaches is made beside it,
+    // for a link that fails with the whole object; one that links stays as it is, as the cut
+    // copy lays its data out anew (FDNY's SetupCurrent3dDesc, 27 of 27, fell to 26 when its
+    // string moved).
     if m.processor.eq_ignore_ascii_case("x86") {
         let reached = format!("{stem}.reached.o");
         let _ = std::fs::remove_file(folder.join(&reached));
         let argv = vec![m.linker.clone(), "-r".into(), "--gc-sections".into(), "-u".into(), link_name(symbol), "-o".into(), reached.clone(), kept.clone()];
         let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
-        if ran.failed.is_none() && folder.join(&reached).is_file() {
-            out.commands.push(argv);
-            out.lines.push(ran.line);
-            out.object = Some(reached);
-            return Ok(out);
+        if ran.failed.is_some() {
+            let _ = std::fs::remove_file(folder.join(&reached));
         }
     }
     out.object = Some(kept);
@@ -1741,6 +1740,35 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+        }
+    }
+    // Still failing: each C object cut to the sections its function reaches, where one was made.
+    let cut: Vec<String> = m.hybrid_objects.iter().map(|o| o.replace(".kept.o", ".reached.o")).collect();
+    let cut: Vec<String> = cut.into_iter().zip(&m.hybrid_objects).map(|(c, o)| if folder.join(&c).is_file() { c } else { o.clone() }).collect();
+    if built.failed.is_some() && cut != m.hybrid_objects {
+        m.hybrid_objects = cut;
+        write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&*m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
+        for p in &mut placed {
+            let reached = p.object.replace(".kept.o", ".reached.o");
+            if m.hybrid_objects.iter().any(|o| o.ends_with(reached.trim_start_matches('*'))) {
+                p.object = reached;
+            }
+        }
+        let mut slots = Vec::new();
+        for attempt in 0..2 {
+            let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
+            write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
+            built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
+            let Some((_, why)) = &built.failed else { break };
+            let undefined = undefined_names(why);
+            slots = import_slots(folder, m, &undefined);
+            slots.extend(decorated_slots(&undefined, &provide));
+            if undefined.iter().any(|u| u == "__except_list") {
+                slots.push(("__except_list".into(), "0".into()));
+            }
+            if attempt == 1 || slots.is_empty() {
+                break;
+            }
         }
     }
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
