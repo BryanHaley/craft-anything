@@ -522,6 +522,7 @@ pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, 
 /// A name as a linker script writes it: quoted when it has characters outside C's (a Microsoft
 /// decorated name's `?` and `@`).
 fn script_name(name: &str) -> String {
+    let name = &link_name(name);
     if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') { name.to_string() } else { format!("\"{name}\"") }
 }
 
@@ -1262,6 +1263,13 @@ fn compile(
         out.failed = Some(format!("keeping only {symbol} global in {object} failed: {}", excerpt(&ran.output)));
         return Ok(out);
     }
+    if let Some((argv, failed)) = rename_for_link(folder, &m.objcopy, &kept, deadline, cancel)? {
+        out.commands.push(argv);
+        if !failed.is_empty() {
+            out.failed = Some(format!("renaming the names ld.lld misreads in {kept} failed: {failed}"));
+            return Ok(out);
+        }
+    }
     // An x86 file compiled a function to a section (MSVC's /Gy) brings the functions the chosen
     // one doesn't reach too, and with them names nothing defines: LEGO Island's whole
     // mxtransitionmanager.cpp, for DissolveTransition, failed to link on its constructor's
@@ -1270,7 +1278,7 @@ fn compile(
     if m.processor.eq_ignore_ascii_case("x86") {
         let reached = format!("{stem}.reached.o");
         let _ = std::fs::remove_file(folder.join(&reached));
-        let argv = vec![m.linker.clone(), "-r".into(), "--gc-sections".into(), "-u".into(), symbol.to_string(), "-o".into(), reached.clone(), kept.clone()];
+        let argv = vec![m.linker.clone(), "-r".into(), "--gc-sections".into(), "-u".into(), link_name(symbol), "-o".into(), reached.clone(), kept.clone()];
         let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
         if ran.failed.is_none() && folder.join(&reached).is_file() {
             out.commands.push(argv);
@@ -1907,11 +1915,55 @@ fn c_decorated(name: &str) -> Option<String> {
     (!plain.is_empty() && !size.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then(|| plain.to_string())
 }
 
+/// A name as the hybrid's link holds it. ld.lld reads an ELF name with an `@` as `name@version`
+/// and keeps only what comes before it: a C++ free function (`?OnHeatResults@@YIHHH@Z`) or a
+/// constructor (`??0C@@QAE@XZ`) wasn't found by the script, nor its calls by PROVIDE (Funk-Flitzer's
+/// /Gr functions), and a member function came out as `?Add`. A Microsoft C++ name (it holds `@@`)
+/// has its `@`s written `~`, which those names never hold, in the object and in the script alike;
+/// a C decoration (`_f@8`, `@f@4`) links as it is.
+fn link_name(name: &str) -> String {
+    if name.contains("@@") { name.replace('@', "~") } else { name.to_string() }
+}
+
+/// The name [`link_name`] stands for.
+fn plain_name(name: &str) -> String {
+    name.replace('~', "@")
+}
+
+/// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place.
+fn rename_for_link(
+    folder: &Path,
+    objcopy: &str,
+    object: &str,
+    deadline: Instant,
+    cancel: &craft_anything_platform::process::Cancel,
+) -> Result<Option<(Vec<String>, String)>, ToolError> {
+    use object::{Object, ObjectSymbol};
+    let Ok(data) = std::fs::read(folder.join(object)) else { return Ok(None) };
+    let Ok(file) = object::File::parse(&*data) else { return Ok(None) };
+    let mut renames: BTreeSet<String> = BTreeSet::new();
+    for sym in file.symbols().take(100_000) {
+        if let Ok(n) = sym.name()
+            && link_name(n) != n
+        {
+            renames.insert(format!("--redefine-sym={n}={}", link_name(n)));
+        }
+    }
+    if renames.is_empty() {
+        return Ok(None);
+    }
+    let mut argv = vec![objcopy.to_string()];
+    argv.extend(renames);
+    argv.push(object.to_string());
+    let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
+    Ok(Some((argv, ran.failed.map(|_| excerpt(&ran.output)).unwrap_or_default())))
+}
+
 fn undefined_names(output: &str) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for l in output.lines() {
         if let Some(n) = l.split("undefined symbol: ").nth(1) {
-            let n = n.trim().to_string();
+            let n = plain_name(n.trim());
             if !v.contains(&n) && v.len() < 50 {
                 v.push(n);
             }
@@ -2419,9 +2471,11 @@ mod tests {
         assert!(at("*(.p_0)") < at("*c_1040.o(.text") && at("*c_1040.o(.text") < at("__moved_end"));
         assert!(!s.contains("*(.p_40)") && !s.contains("*(.p_48)"));
         assert!(
-            s.contains("L_1040 = inflate_fast;") && s.contains("PROVIDE(crc32 = L_1000);") && s.contains("  \"?F@@YIXH@Z\" = L_1000;"),
-            "a name the link asked for is defined outright: {s}"
+            s.contains("L_1040 = inflate_fast;") && s.contains("PROVIDE(crc32 = L_1000);") && s.contains("  \"?F~~YIXH~Z\" = L_1000;"),
+            "a name the link asked for is defined outright, as ld.lld can read it: {s}"
         );
+        // And the link's word for it is read back as the C's.
+        assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
         // A decorated name is quoted, or the script doesn't parse.
         let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into() };
         let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())], &[]).unwrap_or_default();
