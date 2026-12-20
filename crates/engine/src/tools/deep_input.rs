@@ -112,7 +112,13 @@ pub fn raw_input(bytes: &[u8], raw: &crate::target::RawSpec, img: &Image, prog: 
     // Labels only where the ROM isn't: a ROM mapped at 0 has its own bytes there.
     let labels: Vec<_> = data_labels(img).into_iter().filter(|(a, _, _)| *a < base || *a >= end).collect();
     let blocks = if mac && base >= MAC_LOW_MEMORY { vec![("lowmem".to_string(), 0, MAC_LOW_MEMORY)] } else { Vec::new() };
-    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks, thumb: false, lean: false }, version })
+    Some(DeepInput {
+        bytes: bytes.to_vec(),
+        language,
+        addons,
+        raw: RawImport { base, functions, calls: Vec::new(), labels, blocks, thumb: false, lean: false },
+        version,
+    })
 }
 
 /// Raw code for another processor (a Nintendo 64 or Game Boy Advance cartridge): Ghidra loads it
