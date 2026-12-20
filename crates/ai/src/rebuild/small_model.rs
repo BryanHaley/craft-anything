@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Functions a round gives sessions to before the run's checks score the build.
 pub(super) const FUNCTIONS_PER_ROUND: usize = 4;
 /// Sessions a function gets (with the same number of answers each) before it's left as it is.
-const SESSIONS_PER_FUNCTION: u32 = 2;
+pub(super) const SESSIONS_PER_FUNCTION: u32 = 2;
 /// `LOOKUP:` answers a session takes, apart from its answers with C.
 const LOOKUPS: u32 = 3;
 /// Each split's record of what small model mode did with each function.
@@ -37,7 +37,7 @@ const NOTE_FILE: &str = "note.txt";
 /// The definition a compile error in `source` is in, when it's another function than `own`: an
 /// answer's changed declarations broke its C (FDNY's THandle_Destroy dropped a member of
 /// geRDriver_THandle that CreateLightmapTHandle uses, and was told only of a line it hadn't written).
-fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
+pub(super) fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
     let file = source.file_name()?.to_string_lossy().to_lowercase();
     let lower = why.to_lowercase();
     let at = lower.find(&format!("{file}("))? + file.len() + 1;
@@ -82,9 +82,49 @@ pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or 
 /// The builder's model, for small model mode's sessions.
 pub(super) struct SmallModel {
     pub slot: ModelSlot,
+    /// The thinking level the person chose for it; `None`, the backend's own.
+    pub level: Option<crate::model::Effort>,
     pub prices: BTreeMap<String, crate::config::Price>,
     /// Answers each function's session gets.
     pub attempts: u32,
+    /// Swarm mode's workers, beside the lead (`slot`): empty when it's off.
+    pub workers: Vec<ModelSlot>,
+    /// The thinking level chosen for the workers.
+    pub workers_level: Option<crate::model::Effort>,
+}
+
+/// Small model mode's models as the project has chosen them: its own backend and level or the
+/// builder's, and swarm mode's workers. Each slot is a model of its own, so the workers answer
+/// at the same time as the lead.
+pub(super) fn start(
+    cfg: &crate::AiConfig,
+    builder: &crate::config::BackendEntry,
+    mode: &craft_anything_engine::workspace::SmallModelMode,
+    build: &dyn Fn(&crate::config::BackendEntry) -> Result<ModelSlot, ToolError>,
+) -> Result<SmallModel, ToolError> {
+    let named = |name: &Option<String>, fallback: &crate::config::BackendEntry| -> Result<crate::config::BackendEntry, ToolError> {
+        match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            None => Ok(fallback.clone()),
+            Some(n) => cfg.get(n).cloned().ok_or_else(|| {
+                ToolError::new(ErrorCode::NotFound, format!("Small model mode's backend {n:?} isn't in Settings → AI."))
+                    .with_remediation("Pick one of the backends Settings → AI lists for small model mode, or the builder's.")
+            }),
+        }
+    };
+    let lead = named(&mode.model, builder)?;
+    let level = mode.effort.as_deref().and_then(crate::model::Effort::parse);
+    let mut workers = Vec::new();
+    let mut workers_level = level;
+    if let Some(swarm) = &mode.swarm {
+        let entry = named(&swarm.model, &lead)?;
+        for _ in 0..swarm.workers {
+            workers.push(build(&entry)?);
+        }
+        if let Some(e) = swarm.effort.as_deref().and_then(crate::model::Effort::parse) {
+            workers_level = Some(e);
+        }
+    }
+    Ok(SmallModel { slot: build(&lead)?, level, prices: cfg.prices.clone(), attempts: mode.attempts, workers, workers_level })
 }
 
 /// What a round of small model mode did.
@@ -145,6 +185,7 @@ pub(super) struct Wait<'a> {
 pub(super) fn session(
     model: &mut dyn ChatModel,
     effort: crate::model::Effort,
+    level: Option<crate::model::Effort>,
     brief: &str,
     attempts: u32,
     stop: &Stop,
@@ -159,7 +200,16 @@ pub(super) fn session(
     // the limit twice more on one function, 23 minutes each.
     let mut once: Option<crate::model::Effort> = None;
     while answers < attempts {
-        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: once.take() };
+        // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
+        // backend is asked for it too (it otherwise sends only the backend's setting).
+        let req = TurnRequest {
+            system: SYSTEM,
+            messages: &messages,
+            tools: &[],
+            effort: level.unwrap_or(effort),
+            max_tokens: MAX_TOKENS,
+            reasoning: once.take().or(level),
+        };
         let r = ask(model, &req, stop, &wait)?;
         heard(&r.usage, &r.model);
         let text = r.message.text();
@@ -175,7 +225,7 @@ pub(super) fn session(
             cut_offs += 1;
             if !model.keeps_thinking_level() {
                 once = match cut_offs {
-                    1 => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
+                    1 => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
                     _ => Some(crate::model::Effort::None),
                 };
             }
@@ -225,7 +275,7 @@ pub(super) fn session(
     Ok(Ended { answers, best, matched: false, impossible: None, messages })
 }
 
-fn share(matched: u64, out_of: u64) -> f64 {
+pub(super) fn share(matched: u64, out_of: u64) -> f64 {
     if out_of == 0 { 0.0 } else { matched as f64 / out_of as f64 }
 }
 
@@ -323,13 +373,13 @@ fn code_block(text: &str) -> Option<String> {
 /// The line of a failed build's reason that carries the error itself (a compiler's or linker's),
 /// for the activity: the reason starts with a summary ("it failed (exit 2): unit_10001000.c") that
 /// says only that it failed. The first line when none looks like an error.
-fn error_line(why: &str) -> &str {
+pub(super) fn error_line(why: &str) -> &str {
     const ERRORS: [&str; 8] = [" error C", " error LNK", "fatal error", "error:", "undefined symbol", "undefined reference", "Nothing defines:", " error A"];
     let lines = || why.lines().map(str::trim).filter(|l| !l.is_empty());
     lines().find(|l| ERRORS.iter().any(|e| l.contains(e))).or_else(|| lines().next()).unwrap_or("")
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -503,7 +553,7 @@ pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
 }
 
 /// The functions that match in a split now, from its scores.
-fn matched_now(folder: &Path) -> BTreeSet<String> {
+pub(super) fn matched_now(folder: &Path) -> BTreeSet<String> {
     let scores: Value = std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -569,6 +619,126 @@ pub(super) fn built_from(v: &Value, entry: &str, matched_before: &BTreeSet<Strin
         })
         .collect();
     Built::Scored { matched, out_of, difference: f.get("first_difference").filter(|d| !d.is_null()).cloned(), broke }
+}
+
+/// Put one answer in place in the split at `folder` and build it with `call` (the run's engine, or a
+/// swarm lane's own): its definition spliced in, its declarations in matched.h, hybrid.json told,
+/// and names a failed link left undefined given their addresses once. An answer that breaks a
+/// function that matched is undone.
+pub(super) fn build_answer(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    folder: &Path,
+    next: &mut sm::Next,
+    source: &Path,
+    code: &str,
+    names: &[String; 3],
+) -> Built {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let answer = match sm::parse_answer(code, &wanted) {
+        Ok(a) => a,
+        Err(why) => return Built::Failed(why),
+    };
+    let before = sm::Saved::take(folder, source);
+    let matched_before = matched_now(folder);
+    let spliced = match sm::splice(folder, next, &answer) {
+        Ok(s) => s,
+        Err(why) => return Built::Failed(why),
+    };
+    if !next.earlier.contains(&answer.symbol) {
+        next.earlier.push(answer.symbol.clone());
+    }
+    let next = &*next;
+    let entry = format!("{:#x}", next.entry);
+    let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
+        let mut params = json!({"folder": folder.display().to_string()});
+        if !sm::register(folder, next, source, &answer.symbol, symbols)? {
+            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
+            params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
+        }
+        Ok(call("native_reasm_hybrid", params)?.to_json()["result"].clone())
+    };
+    // A build that couldn't run leaves the answer in place, as a compile error does: the next
+    // answer replaces it, and the session's end keeps the best or puts the files back.
+    // The program's names it uses that the name table knows link from the first build; the
+    // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
+    let mut symbols = answer.addresses.clone();
+    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
+        if used.contains(&n) {
+            symbols.entry(n).or_insert(a);
+        }
+    }
+    let mut v = match build(&symbols) {
+        Ok(v) => v,
+        Err(e) => return Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
+    };
+    if v["built"] == false {
+        let undefined: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let named = sm::addresses_for(folder, next.entry, &undefined);
+        if !named.is_empty()
+            && let Ok(again) = build(&named)
+        {
+            v = again;
+        }
+        let left: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        if v["built"] == false && !left.is_empty() {
+            v["unplaced"] = json!(sm::unplaced(folder, &left));
+        }
+    }
+    let mut built = built_from(&v, &entry, &matched_before);
+    if let Built::Failed(why) = &mut built
+        && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
+    {
+        let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
+        // Ahead of the errors, which the message to the model cuts at its end.
+        *why = format!(
+            "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
+        );
+    }
+    if let Built::Scored { broke, .. } = &built
+        && !broke.is_empty()
+    {
+        let _ = before.put_back();
+    }
+    built
+}
+
+/// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder, or
+/// decompiled now with `call` and kept there. `None` when the decompiler gives none.
+pub(super) fn pseudo_c(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    split: &Split,
+    next: &sm::Next,
+    opened: &mut Option<PathBuf>,
+) -> Option<String> {
+    let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return Some(text);
+    }
+    let original = split.original.as_ref()?;
+    if opened.as_ref() != Some(original) {
+        call("core_target_open", json!({"path": original.display().to_string()})).ok()?;
+        *opened = Some(original.clone());
+    }
+    let out =
+        call(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL, json!({"function": format!("{:#x}", next.entry), "limit": 5000})).ok()?.to_json();
+    let code = out["result"]["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?.to_string();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = craft_anything_platform::fs::write_atomic(&path, code.as_bytes());
+    Some(code)
+}
+
+/// Keep a session's conversation in the project's records (`records`), for the person to read.
+pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, messages: &[Msg]) {
+    let path = records.join(SESSIONS_DIR).join(format!("{}_{:x}.json", split.module.replace(['/', '\\', ' '], "_"), next.entry));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(messages) {
+        let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
+    }
 }
 
 impl Worker {
@@ -649,6 +819,9 @@ impl Worker {
         if splits.is_empty() {
             return Ok(Round::NotYet);
         }
+        if !small.workers.is_empty() {
+            return self.swarm_round(ws, small, &splits);
+        }
         let mut lines = Vec::new();
         let mut opened = None;
         while lines.len() < FUNCTIONS_PER_ROUND {
@@ -662,7 +835,7 @@ impl Worker {
                 }
             }
             let Some((split, next)) = picked else { break };
-            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened)?);
+            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened, None)?);
         }
         if lines.is_empty() {
             return Err(self.small_model_over(&splits, small.attempts));
@@ -671,7 +844,7 @@ impl Worker {
     }
 
     /// Every function has had its turns: where they stand, as the run's end.
-    fn small_model_over(&self, splits: &[Split], attempts: u32) -> ToolError {
+    pub(super) fn small_model_over(&self, splits: &[Split], attempts: u32) -> ToolError {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for split in splits {
             for t in read_record(&split.folder).into_values() {
@@ -698,13 +871,14 @@ impl Worker {
 
     /// One function's session, start to end: its files put back to its best answer (or as they
     /// were, when none compiled), and what came of it recorded. Returns a line for the round.
-    fn small_model_function(
+    pub(super) fn small_model_function(
         &mut self,
         ws: &mut Workspace,
         small: &mut SmallModel,
         split: &Split,
         next: &sm::Next,
         opened: &mut Option<PathBuf>,
+        hint: Option<&str>,
     ) -> Result<String, ToolError> {
         let folder = split.folder.clone();
         let entry = format!("{:#x}", next.entry);
@@ -733,7 +907,11 @@ impl Worker {
         let brief = sm::brief(&folder, next)?;
         let pseudo = self.small_model_pseudo(split, next, opened);
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
-        let note = small_model_note(ws);
+        // A swarm's merge hands the lead a worker's answer that didn't hold up in the build.
+        let note = match (small_model_note(ws), hint) {
+            (Some(n), Some(h)) => Some(format!("{n}\n\n{h}")),
+            (n, h) => n.or_else(|| h.map(str::to_string)),
+        };
         let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
@@ -802,7 +980,15 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            session(small.slot.model.as_mut(), effort, &text, attempts, &stop, Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait })
+            session(
+                small.slot.model.as_mut(),
+                effort,
+                small.level,
+                &text,
+                attempts,
+                &stop,
+                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait },
+            )
         };
         for (u, model) in &usage_seen {
             let cost = crate::price::cost(model, u, &prices, local);
@@ -904,110 +1090,18 @@ impl Worker {
     /// matched.h, hybrid.json told, and names a failed link left undefined given their addresses
     /// once. An answer that breaks a function that matched is undone.
     fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> Built {
-        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-        let answer = match sm::parse_answer(code, &wanted) {
-            Ok(a) => a,
-            Err(why) => return Built::Failed(why),
-        };
-        let before = sm::Saved::take(folder, source);
-        let matched_before = matched_now(folder);
-        let spliced = match sm::splice(folder, next, &answer) {
-            Ok(s) => s,
-            Err(why) => return Built::Failed(why),
-        };
-        if !next.earlier.contains(&answer.symbol) {
-            next.earlier.push(answer.symbol.clone());
-        }
-        let next = &*next;
-        let entry = format!("{:#x}", next.entry);
-        let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
-            let mut params = json!({"folder": folder.display().to_string()});
-            if !sm::register(folder, next, source, &answer.symbol, symbols)? {
-                params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
-                params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
-            }
-            Ok(self.call("native_reasm_hybrid", params)?.to_json()["result"].clone())
-        };
-        // A build that couldn't run leaves the answer in place, as a compile error does: the next
-        // answer replaces it, and the session's end keeps the best or puts the files back.
-        // The program's names it uses that the name table knows link from the first build; the
-        // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
-        let mut symbols = answer.addresses.clone();
-        let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-        for (n, a) in sm::addresses_for(folder, next.entry, &used) {
-            if used.contains(&n) {
-                symbols.entry(n).or_insert(a);
-            }
-        }
-        let mut v = match build(&symbols) {
-            Ok(v) => v,
-            Err(e) => return Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
-        };
-        if v["built"] == false {
-            let undefined: Vec<String> =
-                v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            let named = sm::addresses_for(folder, next.entry, &undefined);
-            if !named.is_empty()
-                && let Ok(again) = build(&named)
-            {
-                v = again;
-            }
-            let left: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            if v["built"] == false && !left.is_empty() {
-                v["unplaced"] = json!(sm::unplaced(folder, &left));
-            }
-        }
-        let mut built = built_from(&v, &entry, &matched_before);
-        if let Built::Failed(why) = &mut built
-            && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
-        {
-            let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
-            // Ahead of the errors, which the message to the model cuts at its end.
-            *why = format!(
-                "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
-            );
-        }
-        if let Built::Scored { broke, .. } = &built
-            && !broke.is_empty()
-        {
-            let _ = before.put_back();
-        }
-        built
+        build_answer(&|tool, params| self.call(tool, params), folder, next, source, code, names)
     }
 
     /// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder,
     /// or decompiled now and kept there. `None` when the decompiler gives none.
     fn small_model_pseudo(&self, split: &Split, next: &sm::Next, opened: &mut Option<PathBuf>) -> Option<String> {
-        let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            return Some(text);
-        }
-        let original = split.original.as_ref()?;
-        if opened.as_ref() != Some(original) {
-            self.call("core_target_open", json!({"path": original.display().to_string()})).ok()?;
-            *opened = Some(original.clone());
-        }
-        let out = self
-            .call(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL, json!({"function": format!("{:#x}", next.entry), "limit": 5000}))
-            .ok()?
-            .to_json();
-        let code = out["result"]["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?.to_string();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = craft_anything_platform::fs::write_atomic(&path, code.as_bytes());
-        Some(code)
+        pseudo_c(&|tool, params| self.call(tool, params), split, next, opened)
     }
 
     /// Keep a session's conversation in the project's records, for the person to read.
     fn keep_session_transcript(&self, ws: &Workspace, split: &Split, next: &sm::Next, messages: &[Msg]) {
-        let path = ws.records_dir().join(SESSIONS_DIR).join(format!("{}_{:x}.json", split.module.replace(['/', '\\', ' '], "_"), next.entry));
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(messages) {
-            let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
-        }
+        keep_transcript(&ws.records_dir(), split, next, messages);
     }
 }
 
@@ -1097,12 +1191,12 @@ mod tests {
         let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
         let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
         let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
-        let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
+        let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
         let mut build = |_: &str| Built::Failed("x".into());
         let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
-        let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap_err();
+        let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap_err();
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
 
@@ -1115,7 +1209,7 @@ mod tests {
             heard: &mut |_, _| {},
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", attempts, &Stop::default(), hands).unwrap();
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", attempts, &Stop::default(), hands).unwrap();
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         (ended, seen)
     }
@@ -1182,7 +1276,7 @@ mod tests {
             heard: &mut |_, _| {},
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        session(&mut model, Effort::High, "Write f.", 3, &Stop::default(), hands).unwrap();
+        session(&mut model, Effort::High, None, "Write f.", 3, &Stop::default(), hands).unwrap();
         let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let lower = |e: Option<Effort>| e.is_some_and(|e| e < Effort::High);
         assert_eq!(asked.len(), 4);
@@ -1355,7 +1449,7 @@ mod round_tests {
             stall: None,
             tools: Default::default(),
         };
-        SmallModel { slot, prices: BTreeMap::new(), attempts }
+        SmallModel { slot, level: None, prices: BTreeMap::new(), attempts, workers: Vec::new(), workers_level: None }
     }
 
     /// Off (no model for it) or with no split ready, no round runs; and in small model mode a turn

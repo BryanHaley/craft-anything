@@ -422,7 +422,8 @@ pub fn match_folder_picked(app: &mut CraftApp, folder: std::path::PathBuf) {
     let m = &mut app.state.make;
     m.target = TargetRef::Local { path: program };
     m.match_goal = held;
-    m.match_small_model = was.is_some_and(|w| w.match_small_model.is_some());
+    m.match_small_model = was.as_ref().is_some_and(|w| w.match_small_model.is_some());
+    m.match_small_setup = was.and_then(|w| w.match_small_model).unwrap_or_default();
     (m.matching, m.match_programs) = (true, programs);
     (m.game, m.os, m.os_here, m.editing_url, m.builder, m.found) = (false, false, false, false, None, None);
     m.url.clear();
@@ -470,6 +471,81 @@ pub fn small_model_toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
     toggle
 }
 
+/// One choice from a list in a dropdown with its visible label first: `None` is `unset`. True
+/// when the person picked another.
+fn small_model_pick(ui: &mut Ui, id: &str, label: &str, unset: &str, options: &[String], value: &mut Option<String>) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr(label)).size(theme::BODY).color(t.text));
+        let shown = value.clone().unwrap_or_else(|| tr(unset));
+        let r = widgets::dropdown(id).selected_text(shown).show_ui(ui, |ui| {
+            if widgets::menu_item(ui, value.is_none(), tr(unset)).clicked() && value.is_some() {
+                *value = None;
+                changed = true;
+            }
+            for o in options {
+                if widgets::menu_item(ui, value.as_deref() == Some(o.as_str()), o).clicked() && value.as_deref() != Some(o.as_str()) {
+                    *value = Some(o.clone());
+                    changed = true;
+                }
+            }
+        });
+        widgets::named(r.response, label);
+    });
+    changed
+}
+
+/// Small model mode's model, thinking level and swarm (project_match_set's `small_model_model`,
+/// `small_model_effort`, `swarm`, `swarm_workers`, `swarm_model` and `swarm_effort`), shown under
+/// its switch while it's on. `backends`: the names in Settings → AI. True when the person changed one.
+pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::workspace::SmallModelMode, backends: &[String]) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let levels: Vec<String> = craft_anything_ai::Effort::CLI_ALL.iter().map(|e| e.as_str().to_string()).collect();
+    let mut changed = small_model_pick(ui, "small-model-model", "Model", "The builder's", backends, &mut mode.model);
+    changed |= small_model_pick(ui, "small-model-effort", "Thinking", "The backend's own", &levels, &mut mode.effort);
+    let mut swarm = mode.swarm.is_some();
+    if widgets::toggle(ui, &mut swarm, "Swarm mode").changed() {
+        mode.swarm = swarm.then_some(craft_anything_engine::workspace::SwarmMode { workers: 2, model: None, effort: None });
+        changed = true;
+    }
+    ui.label(
+        RichText::new(tr(
+            "Workers translate functions at the same time as the model above, each on its own copy of the split. The model above then merges their answers into the build in the program's order and redoes any that don't hold up there.",
+        ))
+        .size(theme::SMALL)
+        .color(t.text_faint),
+    );
+    if let Some(s) = &mut mode.swarm {
+        let counts: Vec<String> = (1..=craft_anything_engine::workspace::MAX_SWARM_WORKERS).map(|n| n.to_string()).collect();
+        let mut workers = Some(s.workers.to_string());
+        if small_model_pick(ui, "swarm-workers", "Workers", "2", &counts, &mut workers) {
+            s.workers = workers.and_then(|w| w.parse().ok()).unwrap_or(2);
+            changed = true;
+        }
+        changed |= small_model_pick(ui, "swarm-model", "Workers' model", "The same model", backends, &mut s.model);
+        changed |= small_model_pick(ui, "swarm-effort", "Workers' thinking", "The backend's own", &levels, &mut s.effort);
+    }
+    changed
+}
+
+/// project_match_set's parameters for small model mode's choices in `mode`.
+pub fn small_model_params(mode: &craft_anything_engine::workspace::SmallModelMode) -> serde_json::Value {
+    let or_empty = |v: &Option<String>| v.clone().unwrap_or_default();
+    let mut p = serde_json::json!({
+        "small_model": true,
+        "small_model_model": or_empty(&mode.model),
+        "small_model_effort": or_empty(&mode.effort),
+        "swarm": mode.swarm.is_some(),
+    });
+    if let Some(s) = &mode.swarm {
+        p["swarm_workers"] = s.workers.into();
+        p["swarm_model"] = or_empty(&s.model).into();
+        p["swarm_effort"] = or_empty(&s.effort).into();
+    }
+    p
+}
+
 /// Another kind of start than "Matching rebuild": its folder was the project's, so it goes too.
 pub fn leave_matching(m: &mut MakeDraft) {
     if std::mem::take(&mut m.matching) {
@@ -477,6 +553,7 @@ pub fn leave_matching(m: &mut MakeDraft) {
         m.match_programs.clear();
         m.match_goal = None;
         m.match_small_model = false;
+        m.match_small_setup = Default::default();
     }
 }
 
@@ -557,6 +634,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         }
         None => {}
     }
+    let backend_names: Vec<String> = app.backends.iter().map(|b| b.name.clone()).collect();
     let m = &mut app.state.make;
     // Recomputed so the address field shows on the very frame "A website" is clicked.
     let website = !matches!(m.target, TargetRef::Local { .. }) && (m.editing_url || !m.url.is_empty());
@@ -599,6 +677,9 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             }
             ui.add_space(theme::space::XS);
             small_model_toggle(ui, &mut m.match_small_model);
+            if m.match_small_model {
+                small_model_options(ui, &mut m.match_small_setup, &backend_names);
+            }
         }
         if m.os {
             // What the project will hold (workspace::Layout::Os); a folder already laid out so is used as it is.

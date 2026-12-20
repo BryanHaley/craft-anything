@@ -61,6 +61,7 @@ mod small_model_setup;
 pub mod stacks;
 pub mod stand_in;
 mod study;
+mod swarm;
 #[cfg(test)]
 mod tests;
 pub mod tools;
@@ -418,14 +419,18 @@ impl RebuildRun {
                 }
             })
             .flatten();
-        // Small model mode's sessions run on the builder's own model, outside its conversation.
-        let small_model = ws.manifest.match_small_model.filter(|_| entry.config.kind != BackendKind::AgentCli).and_then(|mode| match hub.build_model(&entry) {
-            Ok(slot) => Some(Mutex::new(small_model::SmallModel { slot, prices: cfg.prices.clone(), attempts: mode.attempts })),
-            Err(e) => {
-                log::warn!("Small model mode's model couldn't start: {}", e.message);
-                None
-            }
-        });
+        // Small model mode's sessions run outside the builder's conversation, on the model the
+        // project chose for them (the builder's unless it chose one), with swarm mode's workers.
+        let small_model =
+            ws.manifest.match_small_model.clone().filter(|_| entry.config.kind != BackendKind::AgentCli).and_then(|mode| {
+                match small_model::start(&cfg, &entry, &mode, &|e| hub.build_model(e)) {
+                    Ok(small) => Some(Mutex::new(small)),
+                    Err(e) => {
+                        log::warn!("Small model mode's model couldn't start: {}", e.message);
+                        None
+                    }
+                }
+            });
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),

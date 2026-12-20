@@ -1,0 +1,721 @@
+//! Small model mode's swarm: the lead model and its workers translate functions at the same time,
+//! each on its own copy of the split, then the lead merges their answers into the build in the
+//! program's order, as if it had answered each itself, and redoes in a session of its own any
+//! that doesn't hold up beside the others.
+//!
+//! A hybrid build runs in an engine's session lock, so each lane builds in an engine of its own
+//! (the project opened in a session with the run's settings), in a copy of each split under the
+//! project's records. A lane's copy is put back after each function, so every answer is scored
+//! against the split as the round found it, as the lead's own session would have scored it.
+
+use super::small_model::{self as smm, Built, Hands, Round, SmallModel, Split, Tried, Wait};
+use super::*;
+use crate::agent::ModelSlot;
+use crate::model::{Effort, Stop, Usage};
+use craft_anything_engine::tools::reasm_tools::roadmap::SCORES;
+use craft_anything_engine::tools::reasm_tools::small_model as sm;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
+
+/// The answers the lanes finished that the lead hasn't merged yet, in each split's folder: a pause
+/// between the two keeps them.
+const ANSWERED: &str = "swarm.json";
+/// Where the lanes' copies of the splits are, under the project's records.
+const LANES_DIR: &str = "swarm";
+
+/// A lane's best answer to a function, waiting for the lead to merge it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Answered {
+    /// The function's names: its symbol, its name and its split name.
+    names: Vec<String>,
+    /// 0 is the lead; workers count from 1.
+    lane: usize,
+    answers: u32,
+    /// Its best answer that broke nothing, when one built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    best: Option<(u64, u64)>,
+    matched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    impossible: Option<String>,
+}
+
+fn read_answered(folder: &Path) -> BTreeMap<String, Answered> {
+    std::fs::read(folder.join(ANSWERED)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_answered(folder: &Path, all: &BTreeMap<String, Answered>) -> Result<(), ToolError> {
+    let path = folder.join(ANSWERED);
+    if all.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(ToolError::io(path.display(), e)),
+            _ => Ok(()),
+        };
+    }
+    let bytes = serde_json::to_vec_pretty(all).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&path, &bytes)
+}
+
+/// A function given to a lane, with its brief as the round found the split.
+struct Job {
+    split: usize,
+    next: sm::Next,
+    text: String,
+    names: [String; 3],
+}
+
+/// What a lane's model used, and why it stopped early, if it did.
+struct LaneOut {
+    usage: Vec<(Usage, String)>,
+    backend: String,
+    local: bool,
+    error: Option<ToolError>,
+}
+
+/// What one lane works with.
+struct Lane<'a> {
+    lane: usize,
+    slot: &'a mut ModelSlot,
+    level: Option<Effort>,
+    engine: &'a Engine,
+    /// Its copy of each split, as `splits` lists them.
+    folders: &'a [PathBuf],
+    splits: &'a [Split],
+    jobs: &'a [Job],
+    queue: &'a AtomicUsize,
+    attempts: u32,
+    records: &'a Path,
+    answered: &'a Mutex<()>,
+    cancel: CancelToken,
+    quiet: Arc<AtomicBool>,
+    say: &'a (dyn Fn(String) + Sync),
+}
+
+fn label(next: &sm::Next) -> String {
+    let entry = format!("{:#x}", next.entry);
+    if next.name == next.split_name { format!("{} ({entry})", next.name) } else { format!("{} ({}, {entry})", next.name, next.split_name) }
+}
+
+fn who(lane: usize) -> String {
+    if lane == 0 { "the lead".to_string() } else { format!("worker {lane}") }
+}
+
+/// Record a function's session in its split's small-model.json, as small model mode does.
+fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Option<(u64, u64)>) -> Result<(), ToolError> {
+    let mut all = smm::read_record(folder);
+    let key = format!("{:#x}", next.entry);
+    let mut tried: Tried = all.get(&key).cloned().unwrap_or_default();
+    tried.name.clone_from(&next.name);
+    tried.sessions += 1;
+    tried.answers_each = attempts;
+    if best.is_some() {
+        tried.best = best;
+    }
+    tried.outcome = outcome.to_string();
+    all.insert(key, tried);
+    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&folder.join(smm::RECORD), &bytes)
+}
+
+/// The function at `entry` as the split has it now, while it still has turns to come.
+fn pending(folder: &Path, entry: u64) -> Result<Option<sm::Next>, ToolError> {
+    sm::next_function(folder, &|e| e != entry)
+}
+
+/// Bring `copy` up to `base`: each file that's missing or differs in length or time is copied
+/// (a copy keeps its time, so an unchanged file is skipped next round). The decompiler's C and
+/// the base's own hybrid build output stay out.
+fn mirror(base: &Path, copy: &Path) -> Result<(), ToolError> {
+    std::fs::create_dir_all(copy).map_err(|e| ToolError::io(copy.display(), e))?;
+    let entries = std::fs::read_dir(base).map_err(|e| ToolError::io(base.display(), e))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let (from, to) = (entry.path(), copy.join(&name));
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if name == "decompiled" || name == "build-hybrid" {
+                continue;
+            }
+            mirror(&from, &to)?;
+        } else if kind.is_file() {
+            let (Ok(a), b) = (entry.metadata(), std::fs::metadata(&to)) else { continue };
+            let same = b.is_ok_and(|b| b.len() == a.len() && b.modified().ok() == a.modified().ok());
+            if !same {
+                std::fs::copy(&from, &to).map_err(|e| ToolError::io(to.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every path in hybrid.json under `base` made the same path under `copy`, so a lane's build
+/// compiles its own files.
+fn rebase_record(base: &Path, copy: &Path) -> Result<(), ToolError> {
+    let path = copy.join("hybrid.json");
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(()) };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else { return Ok(()) };
+    fn walk(v: &mut Value, base: &Path, copy: &Path) {
+        match v {
+            Value::String(s) => {
+                if let Ok(rest) = Path::new(s.as_str()).strip_prefix(base) {
+                    *s = copy.join(rest).display().to_string();
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, base, copy)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, base, copy)),
+            _ => {}
+        }
+    }
+    walk(&mut v, base, copy);
+    let out = serde_json::to_vec_pretty(&v).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&path, &out)?;
+    // Written now, so its time differs from the base's and the next round copies it again.
+    Ok(())
+}
+
+/// The files an answer can change in a split (its sources, headers and records at the top), as
+/// they are now, to put back when a merge doesn't hold up.
+struct Snapshot {
+    folder: PathBuf,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Snapshot {
+    const DIRS: [&'static str; 2] = ["src", "include"];
+
+    fn files_in(folder: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        let mut dirs: Vec<PathBuf> = Self::DIRS.iter().map(|d| folder.join(d)).collect();
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.is_file() {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn take(folder: &Path) -> Result<Snapshot, ToolError> {
+        let mut files = BTreeMap::new();
+        for p in Self::files_in(folder) {
+            let bytes = std::fs::read(&p).map_err(|e| ToolError::io(p.display(), e))?;
+            files.insert(p, bytes);
+        }
+        Ok(Snapshot { folder: folder.to_path_buf(), files })
+    }
+
+    fn put_back(&self) -> Result<(), ToolError> {
+        for p in Self::files_in(&self.folder) {
+            if !self.files.contains_key(&p) {
+                std::fs::remove_file(&p).map_err(|e| ToolError::io(p.display(), e))?;
+            }
+        }
+        for (p, bytes) in &self.files {
+            if std::fs::read(p).ok().as_deref() != Some(bytes.as_slice()) {
+                craft_anything_platform::fs::write_atomic(p, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One lane: it takes the next function from the round's queue until none is left, answers it
+/// in a session of its own in its copy of the split, and keeps its best answer in the base split's
+/// swarm.json for the lead's merge.
+fn run_lane(cx: Lane<'_>) -> LaneOut {
+    let Lane { lane, slot, level, engine, folders, splits, jobs, queue, attempts, records, answered, cancel, quiet, say } = cx;
+    let mut out = LaneOut { usage: Vec::new(), backend: slot.name.clone(), local: slot.local, error: None };
+    let call = |tool: &str, params: Value| {
+        let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone());
+        engine.call(tool, params, opts)
+    };
+    let stop = Stop::for_tool(cancel.clone());
+    let effort = slot.effort.unwrap_or_default();
+    let stall = slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
+    let backend = slot.name.clone();
+    loop {
+        // A pause asked from outside lands between functions.
+        if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            break;
+        }
+        let Some(job) = jobs.get(queue.fetch_add(1, Ordering::SeqCst)) else { break };
+        let split = &splits[job.split];
+        let folder = &folders[job.split];
+        let Some(base_source) = job.next.source.clone() else { continue };
+        let source = base_source.strip_prefix(&split.folder).map(|r| folder.join(r)).unwrap_or(base_source);
+        let mut next = job.next.clone();
+        next.source = Some(source.clone());
+        say(format!("Swarm mode: {} takes {} in {}.", who(lane), label(&next), split.module));
+        let at_start = sm::Saved::take(folder, &source);
+        let scores_at_start = std::fs::read(folder.join(SCORES)).ok();
+        let mut best: Option<((u64, u64), String)> = None;
+        let mut answer_no = 0u32;
+        let mut this = next.clone();
+        let pause = || {
+            if quiet.load(Ordering::SeqCst) {
+                stop.stop_between_requests();
+            }
+        };
+        let ended = {
+            let mut build = |code: &str| -> Built {
+                pause();
+                // Each answer from the copy as the round found it.
+                if answer_no > 0 {
+                    let _ = at_start.put_back();
+                    this = next.clone();
+                }
+                answer_no += 1;
+                let built = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
+                let said = match &built {
+                    Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(why), 200)),
+                    Built::Impossible(_) => "can't be built from C".to_string(),
+                    Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
+                    Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
+                };
+                say(format!("Swarm mode: {}, {}, answer {answer_no} of {attempts}: {said}.", who(lane), label(&next)));
+                if let Built::Scored { matched, out_of, broke, .. } = &built
+                    && broke.is_empty()
+                    && best.as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
+                {
+                    best = Some(((*matched, *out_of), code.to_string()));
+                }
+                built
+            };
+            let look_up = |name: &str| sm::look_up(folder, name);
+            let mut heard = |u: &Usage, model: &str| {
+                pause();
+                out.usage.push((*u, model.to_string()));
+            };
+            let wait = Wait { name: &backend, stall, say };
+            smm::session(
+                slot.model.as_mut(),
+                effort,
+                level,
+                &job.text,
+                attempts,
+                &stop,
+                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait },
+            )
+        };
+        // The copy goes back as the round found it, for the lane's next function.
+        let _ = at_start.put_back();
+        if let Some(bytes) = scores_at_start {
+            let _ = craft_anything_platform::fs::write_atomic(&folder.join(SCORES), &bytes);
+        }
+        let ended = match ended {
+            Ok(e) => e,
+            Err(e) => {
+                out.error = Some(e);
+                break;
+            }
+        };
+        smm::keep_transcript(records, split, &job.next, &ended.messages);
+        let done = Answered {
+            names: job.names.to_vec(),
+            lane,
+            answers: ended.answers,
+            code: best.map(|(_, code)| code),
+            best: ended.best,
+            matched: ended.matched,
+            impossible: ended.impossible,
+        };
+        let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = read_answered(&split.folder);
+        all.insert(format!("{:#x}", job.next.entry), done);
+        if let Err(e) = write_answered(&split.folder, &all) {
+            out.error = Some(e);
+            break;
+        }
+    }
+    out
+}
+
+impl Worker {
+    /// A round of swarm mode: what an earlier round's lanes left is merged, the lead and its
+    /// workers answer the next functions at the same time, and the lead merges their answers.
+    pub(super) fn swarm_round(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Round, ToolError> {
+        let mut lines = self.swarm_merge(ws, small, splits)?;
+        if self.quiet.load(Ordering::SeqCst) {
+            self.stop.cancel();
+        }
+        self.stop.check()?;
+        let lanes = 1 + small.workers.len();
+        let jobs = self.swarm_jobs(ws, small, splits, lanes * smm::FUNCTIONS_PER_ROUND, &mut lines)?;
+        if jobs.is_empty() {
+            if lines.is_empty() {
+                return Err(self.small_model_over(splits, small.attempts));
+            }
+            return Ok(Round::Ran(format!("Swarm mode, this round:\n- {}", lines.join("\n- "))));
+        }
+        let started = std::time::Instant::now();
+        self.step(
+            ws,
+            Step::Build,
+            Status::Building,
+            &format!("Swarm mode: {} functions between the lead and {} workers, each in a session of its own…", jobs.len(), small.workers.len()),
+        )?;
+        let mut folders = Vec::new();
+        let mut engines = Vec::new();
+        for lane in 0..lanes {
+            let mut own = Vec::new();
+            for split in splits {
+                let copy = ws.records_dir().join(LANES_DIR).join(format!("lane-{lane}")).join(split.folder.file_name().unwrap_or_default());
+                mirror(&split.folder, &copy)?;
+                rebase_record(&split.folder, &copy)?;
+                own.push(copy);
+            }
+            folders.push(own);
+            engines.push(self.lane_engine(ws)?);
+        }
+        let error = self.swarm_work(ws, small, splits, &jobs, &folders, &engines);
+        let worked = started.elapsed().as_secs();
+        lines.push(format!("{} functions answered by {lanes} models at once in {} min {} s", jobs.len(), worked / 60, worked % 60));
+        lines.extend(self.swarm_merge(ws, small, splits)?);
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(Round::Ran(format!("Swarm mode, this round:\n- {}", lines.join("\n- "))))
+    }
+
+    /// An engine of the lane's own, with the run's settings and the project open, so its builds
+    /// don't wait on the run's session.
+    fn lane_engine(&self, ws: &Workspace) -> Result<Engine, ToolError> {
+        let settings = self.engine.session().settings.clone();
+        let mut session = craft_anything_engine::Session::new(settings);
+        session.open_project(Project::open(&ws.root)?)?;
+        session.carry_on_matching(true);
+        Ok(Engine::new(session))
+    }
+
+    /// The round's functions, in the program's order: each with its brief from the split as it is
+    /// now. A function with nowhere to put its C is recorded and left out, as small model mode does.
+    fn swarm_jobs(&self, ws: &Workspace, small: &SmallModel, splits: &[Split], most: usize, lines: &mut Vec<String>) -> Result<Vec<Job>, ToolError> {
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut opened = None;
+        for (i, split) in splits.iter().enumerate() {
+            let tried = smm::read_record(&split.folder);
+            let answered = read_answered(&split.folder);
+            let mut picked = std::collections::BTreeSet::new();
+            while jobs.len() < most {
+                let done = |e: u64| {
+                    let key = format!("{e:#x}");
+                    picked.contains(&e) || answered.contains_key(&key) || tried.get(&key).is_some_and(|t| smm::had_its_turns(t, small.attempts))
+                };
+                let Some(next) = sm::next_function(&split.folder, &done)? else { break };
+                picked.insert(next.entry);
+                if next.source.is_none() {
+                    record(&split.folder, &next, small.attempts, "none compiled", None)?;
+                    // As small model mode: no file to put it in, so it has no more turns.
+                    let mut all = smm::read_record(&split.folder);
+                    if let Some(t) = all.get_mut(&format!("{:#x}", next.entry)) {
+                        t.sessions = t.sessions.max(smm::SESSIONS_PER_FUNCTION);
+                    }
+                    let bytes = serde_json::to_vec_pretty(&all).map_err(|e| ToolError::internal(e.to_string()))?;
+                    craft_anything_platform::fs::write_atomic(&split.folder.join(smm::RECORD), &bytes)?;
+                    lines.push(format!("{}: no file in the split has its INCLUDE_ASM line or its C, so it was left out", label(&next)));
+                    continue;
+                }
+                let brief = sm::brief(&split.folder, &next)?;
+                let pseudo = smm::pseudo_c(&|tool, params| self.call(tool, params), split, &next, &mut opened);
+                let persons = next.persons_source.as_deref().and_then(|at| smm::persons_function(&ws.root, at));
+                let note = smm::small_model_note(ws);
+                let text = smm::brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
+                let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
+                jobs.push(Job { split: i, next, text, names });
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The lanes at work, each on its own thread with its own model, engine and copies; returns
+    /// why the work stopped early, if it did. Each model's usage is recorded after.
+    fn swarm_work(
+        &mut self,
+        ws: &Workspace,
+        small: &mut SmallModel,
+        splits: &[Split],
+        jobs: &[Job],
+        folders: &[Vec<PathBuf>],
+        engines: &[Engine],
+    ) -> Option<ToolError> {
+        let queue = AtomicUsize::new(0);
+        let answered = Mutex::new(());
+        let records = ws.records_dir();
+        let attempts = small.attempts;
+        let (lead_level, workers_level) = (small.level, small.workers_level);
+        let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
+        let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
+        let mut slots: Vec<(&mut ModelSlot, Option<Effort>)> = vec![(&mut small.slot, lead_level)];
+        slots.extend(small.workers.iter_mut().map(|w| (w, workers_level)));
+        let outs: Vec<LaneOut> = std::thread::scope(|scope| {
+            let handles: Vec<_> = slots
+                .into_iter()
+                .enumerate()
+                .map(|(lane, (slot, level))| {
+                    let cx = Lane {
+                        lane,
+                        slot,
+                        level,
+                        engine: &engines[lane],
+                        folders: &folders[lane],
+                        splits,
+                        jobs,
+                        queue: &queue,
+                        attempts,
+                        records: &records,
+                        answered: &answered,
+                        cancel: self.stop.clone(),
+                        quiet: self.quiet.clone(),
+                        say: &say,
+                    };
+                    scope.spawn(move || run_lane(cx))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| LaneOut {
+                        usage: Vec::new(),
+                        backend: String::new(),
+                        local: false,
+                        error: Some(ToolError::internal("A swarm lane stopped with a crash.")),
+                    })
+                })
+                .collect()
+        });
+        let mut error = None;
+        for out in outs {
+            for (u, model) in &out.usage {
+                let cost = crate::price::cost(model, u, &small.prices, out.local);
+                self.record_usage(Some(&AgentEvent::TurnDone {
+                    backend: out.backend.clone(),
+                    input_tokens: u.input_tokens + u.cache_read_tokens + u.cache_write_tokens,
+                    output_tokens: u.output_tokens,
+                    tokens_unknown: false,
+                    cost_usd: cost,
+                    cost_is_estimate: false,
+                }));
+            }
+            error = error.or(out.error);
+        }
+        error
+    }
+
+    /// The lead merges each split's waiting answers into the build in the program's order: all
+    /// together in one build when each scores there as it did alone, else one at a time; one that
+    /// still doesn't hold up gets a session of the lead's own, shown the lane's answer.
+    fn swarm_merge(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Vec<String>, ToolError> {
+        let mut lines = Vec::new();
+        let mut opened = None;
+        for split in splits {
+            let base = &split.folder;
+            let answered = read_answered(base);
+            if answered.is_empty() {
+                continue;
+            }
+            // Each with the function as the split had it before the merge: one that matches once
+            // merged is no longer pending.
+            let mut placed: Vec<(sm::Next, Answered)> = Vec::new();
+            for (entry, a) in &answered {
+                let Some(at) = u64::from_str_radix(entry.trim_start_matches("0x"), 16).ok() else { continue };
+                let Some(next) = pending(base, at)? else { continue };
+                if let Some(why) = &a.impossible {
+                    record(base, &next, small.attempts, "can't be C", None)?;
+                    lines.push(format!("{}: {why} It stays in assembly", label(&next)));
+                } else if a.code.is_none() {
+                    record(base, &next, small.attempts, "none compiled", None)?;
+                    lines.push(format!("{}: none of {} answers from {} built, so it was left as it was", label(&next), a.answers, who(a.lane)));
+                } else if let (Some((m0, o0)), Some((m, o))) = (next.score.filter(|_| next.in_c), a.best)
+                    && smm::share(m0, o0) >= smm::share(m, o)
+                {
+                    record(base, &next, small.attempts, "best kept", Some((m0, o0)))?;
+                    lines.push(format!(
+                        "{}: {}'s answers came to at most {m} of {o}, no better than the {m0} of {o0} its C already had, so that C was kept",
+                        label(&next),
+                        who(a.lane)
+                    ));
+                } else {
+                    placed.push((next, a.clone()));
+                }
+            }
+            placed.sort_by_key(|(next, _)| next.entry);
+            let together = self.swarm_merge_together(base, &placed)?;
+            let mut redo: Vec<(u64, Answered, String)> = Vec::new();
+            let mut put_back_any = false;
+            for (found, a) in &placed {
+                let at = &found.entry;
+                let next = if together { found.clone() } else { pending(base, *at)?.unwrap_or_else(|| found.clone()) };
+                let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
+                let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
+                let lane_best = a.best.unwrap_or((0, 1));
+                let held = if together {
+                    Some(lane_best)
+                } else {
+                    let before = sm::Saved::take(base, &source);
+                    let mut this = next.clone();
+                    match smm::build_answer(&|tool, params| self.call(tool, params), base, &mut this, &source, code, &names) {
+                        Built::Scored { matched, out_of, broke, .. }
+                            if broke.is_empty() && smm::share(matched, out_of) >= smm::share(lane_best.0, lane_best.1) =>
+                        {
+                            Some((matched, out_of))
+                        }
+                        other => {
+                            before.put_back()?;
+                            put_back_any = true;
+                            let what = match other {
+                                Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}", broke.join(", ")),
+                                Built::Scored { matched, out_of, .. } => format!("came to {matched} of {out_of}"),
+                                Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(&why), 300)),
+                                Built::Impossible(why) => why,
+                            };
+                            redo.push((*at, a.clone(), what));
+                            None
+                        }
+                    }
+                };
+                let Some((m, o)) = held else { continue };
+                let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
+                if let Ok(answer) = sm::parse_answer(code, &names_ref)
+                    && let Ok(learned) = sm::scrape(base, &next, &answer)
+                    && !learned.is_empty()
+                {
+                    self.emit(RunEvent::Agent(AgentEvent::Status {
+                        text: format!("Swarm mode: names kept for the functions after it: {}.", learned.join(", ")),
+                    }));
+                }
+                let matched = m == o && o > 0;
+                record(base, &next, small.attempts, if matched { "matched" } else { "best kept" }, Some((m, o)))?;
+                lines.push(if matched {
+                    format!("{} matches ({}, merged by the lead)", label(&next), who(a.lane))
+                } else {
+                    format!("{}: best {m} of {o} instructions match ({}, merged by the lead; not matched)", label(&next), who(a.lane))
+                });
+            }
+            if put_back_any {
+                let _ = self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()}));
+            }
+            write_answered(base, &BTreeMap::new())?;
+            for (at, a, what) in redo {
+                if self.quiet.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(next) = pending(base, at)? else { continue };
+                let (m, o) = a.best.unwrap_or((0, 0));
+                let hint = format!(
+                    "Another session answered this function with the C below, which came to {m} of {o} instructions on its own, but in the build beside the functions answered at the same time it {what}. Write it so it holds up with the declarations as they are now.\n\n```c\n{}\n```",
+                    a.code.as_deref().unwrap_or_default()
+                );
+                let line = self.small_model_function(ws, small, split, &next, &mut opened, Some(&hint))?;
+                lines.push(format!("{line} (redone by the lead after {}'s answer {what} in the merge)", who(a.lane)));
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Put every answer in `placed` into the split and build once: `true` when it built and each
+    /// scores at least what it did alone with nothing that matched broken; else the split is put
+    /// back as it was and `false`. One answer alone goes the one-at-a-time way, which also gives a
+    /// failed link's names their addresses.
+    fn swarm_merge_together(&self, base: &Path, placed: &[(sm::Next, Answered)]) -> Result<bool, ToolError> {
+        if placed.len() < 2 {
+            return Ok(false);
+        }
+        let snapshot = Snapshot::take(base)?;
+        let matched_before = smm::matched_now(base);
+        let mut held = true;
+        for (found, a) in placed {
+            let next = pending(base, found.entry)?.unwrap_or_else(|| found.clone());
+            let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else {
+                held = false;
+                break;
+            };
+            let names: Vec<&str> = a.names.iter().map(String::as_str).collect();
+            let Ok(answer) = sm::parse_answer(code, &names) else {
+                held = false;
+                break;
+            };
+            if sm::splice(base, &next, &answer).is_err() {
+                held = false;
+                break;
+            }
+            let mut symbols = answer.addresses.clone();
+            let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+            for (n, addr) in sm::addresses_for(base, next.entry, &used) {
+                symbols.entry(n).or_insert(addr);
+            }
+            if !sm::register(base, &next, &source, &answer.symbol, &symbols)? {
+                held = false;
+                break;
+            }
+        }
+        if held {
+            let v =
+                self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()})).map(|o| o.to_json()["result"].clone()).unwrap_or(Value::Null);
+            held = v["built"] != false
+                && !v.is_null()
+                && placed.iter().all(|(next, a)| {
+                    let at = next.entry;
+                    let (m0, o0) = a.best.unwrap_or((0, 1));
+                    matches!(smm::built_from(&v, &format!("{at:#x}"), &matched_before),
+                        Built::Scored { matched, out_of, broke, .. } if broke.is_empty() && smm::share(matched, out_of) >= smm::share(m0, o0))
+                });
+        }
+        if !held {
+            snapshot.put_back()?;
+        }
+        Ok(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lane's copy builds its own files: hybrid.json's paths into the split point into the copy,
+    /// a later round brings the copy up to the split again, and the decompiler's C stays out.
+    #[test]
+    fn a_lanes_copy_builds_its_own_files_and_follows_the_split() {
+        let d = tempfile::tempdir().unwrap();
+        let (base, copy) = (d.path().join("match").join("D3DDrv.dll"), d.path().join("lane-1").join("D3DDrv.dll"));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("decompiled")).unwrap();
+        std::fs::write(base.join("src").join("a.c"), "int a;").unwrap();
+        std::fs::write(base.join("decompiled").join("1000_a.c"), "x").unwrap();
+        let source = base.join("src").join("a.c").display().to_string();
+        std::fs::write(base.join("hybrid.json"), serde_json::to_vec(&json!({"functions": [{"source": source}], "compiler": "C:/cl.exe"})).unwrap()).unwrap();
+        mirror(&base, &copy).unwrap();
+        rebase_record(&base, &copy).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(copy.join("hybrid.json")).unwrap()).unwrap();
+        assert!(Path::new(v["functions"][0]["source"].as_str().unwrap()).starts_with(&copy), "{v}");
+        assert_eq!(v["compiler"], "C:/cl.exe", "a path outside the split is left alone");
+        assert!(!copy.join("decompiled").exists());
+        std::fs::write(base.join("src").join("a.c"), "int a = 1;").unwrap();
+        mirror(&base, &copy).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("src").join("a.c")).unwrap(), "int a = 1;");
+    }
+
+    /// A merge that doesn't hold up puts the split back: changed files as they were, new ones gone.
+    #[test]
+    fn a_merge_put_back_leaves_the_split_as_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path();
+        std::fs::create_dir_all(base.join("include")).unwrap();
+        std::fs::create_dir_all(base.join("asm")).unwrap();
+        std::fs::write(base.join("include").join("matched.h"), "old").unwrap();
+        std::fs::write(base.join("hybrid.json"), "{}").unwrap();
+        let snapshot = Snapshot::take(base).unwrap();
+        std::fs::write(base.join("include").join("matched.h"), "new").unwrap();
+        std::fs::write(base.join("include").join("added.h"), "x").unwrap();
+        std::fs::write(base.join("hybrid.json"), "{\"f\": 1}").unwrap();
+        snapshot.put_back().unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("include").join("matched.h")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(base.join("hybrid.json")).unwrap(), "{}");
+        assert!(!base.join("include").join("added.h").exists());
+    }
+}

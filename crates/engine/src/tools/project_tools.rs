@@ -199,7 +199,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_match_set",
             title: "Project match goal",
-            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. `small_model` turns small model mode on or off (off by default): Craft Anything picks each function, gives the model only that function (its disassembly, the declarations it touches, the compiler and flags) in a session of its own, splices the C it answers into the split's file, updates hybrid.json, builds and scores it, and keeps the best of `small_model_attempts` answers (default 8). In small model mode the model only translates functions: Craft Anything makes the split itself (modules, compiler, probe, split, library code), the builder's own conversation doesn't run, and the later whole-program steps (grouping functions into files, the build system) are skipped. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. `small_model` turns small model mode on or off (off by default): Craft Anything picks each function, gives the model only that function (its disassembly, the declarations it touches, the compiler and flags) in a session of its own, splices the C it answers into the split's file, updates hybrid.json, builds and scores it, and keeps the best of `small_model_attempts` answers (default 8). `small_model_model` and `small_model_effort` pick the AI backend (by its name in Settings → AI) and thinking level its sessions use; unset, the builder's and the backend's own. `swarm` turns swarm mode on in small model mode: `swarm_workers` workers (default 2; `swarm_model` and `swarm_effort` pick their backend and level, else the lead's) translate functions in parallel with the lead, each on its own copy of the split, then the lead merges every answer into the build in the program's order and redoes any that don't hold up there, so the build is as if the lead had done each in turn. In small model mode the model only translates functions: Craft Anything makes the split itself (modules, compiler, probe, split, library code), the builder's own conversation doesn't run, and the later whole-program steps (grouping functions into files, the build system) are skipped. The builder isn't offered this tool, so it can't change the bar it's held to.",
             beginner: "Sets how closely this project's rebuild must match the original.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -445,6 +445,43 @@ pub struct MatchParams {
     /// kept and the next function starts.
     #[serde(default)]
     pub small_model_attempts: Option<u32>,
+    /// In small model mode, the AI backend (its name in Settings → AI) whose model answers; ""
+    /// goes back to the builder's.
+    #[serde(default)]
+    pub small_model_model: Option<String>,
+    /// How hard small model mode's model thinks: none, minimal, low, medium, high, xhigh or max;
+    /// "" goes back to the backend's own setting.
+    #[serde(default)]
+    pub small_model_effort: Option<String>,
+    /// Swarm mode, in small model mode: workers translate functions in parallel with the lead
+    /// model, each on a copy of the split, and the lead merges their answers into the build.
+    #[serde(default)]
+    pub swarm: Option<bool>,
+    /// Workers beside the lead (1 to 8; 2 when swarm mode is turned on without it).
+    #[serde(default)]
+    pub swarm_workers: Option<u32>,
+    /// The workers' AI backend; "" goes back to the lead's.
+    #[serde(default)]
+    pub swarm_model: Option<String>,
+    /// How hard the workers' model thinks (as small_model_effort); "" goes back to the backend's own.
+    #[serde(default)]
+    pub swarm_effort: Option<String>,
+}
+
+/// The thinking levels a model can be asked for, as Settings → AI names them.
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A level or backend as given: `None` left as it was, `Some(None)` cleared by "".
+fn chosen(given: &Option<String>, what: &str, check_effort: bool) -> Result<Option<Option<String>>, ToolError> {
+    let Some(v) = given else { return Ok(None) };
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(Some(None));
+    }
+    if check_effort && !EFFORTS.contains(&v.to_ascii_lowercase().as_str()) {
+        return Err(ToolError::invalid(format!("{what} is {v:?}: one of {}, or \"\" for the backend's own.", EFFORTS.join(", "))));
+    }
+    Ok(Some(Some(if check_effort { v.to_ascii_lowercase() } else { v.to_string() })))
 }
 
 /// Longest module name or pattern kept, and most kept.
@@ -479,12 +516,47 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     {
         return Err(ToolError::invalid(format!("small_model_attempts is {a}: from 1 to {most} answers.")));
     }
+    let most_workers = crate::workspace::MAX_SWARM_WORKERS;
+    if let Some(w) = p.swarm_workers
+        && !(1..=most_workers).contains(&w)
+    {
+        return Err(ToolError::invalid(format!("swarm_workers is {w}: from 1 to {most_workers} workers.")));
+    }
+    let model = chosen(&p.small_model_model, "small_model_model", false)?;
+    let effort = chosen(&p.small_model_effort, "small_model_effort", true)?;
+    let swarm_model = chosen(&p.swarm_model, "swarm_model", false)?;
+    let swarm_effort = chosen(&p.swarm_effort, "swarm_effort", true)?;
+    let swarm_given = p.swarm.is_some() || p.swarm_workers.is_some() || swarm_model.is_some() || swarm_effort.is_some();
     let now = ctx.session.match_goal_for(ws.manifest.matching);
-    if p.small_model.is_some() || p.small_model_attempts.is_some() {
-        let was = ws.manifest.match_small_model;
-        let on = p.small_model.unwrap_or(was.is_some());
-        let attempts = p.small_model_attempts.or(was.map(|s| s.attempts)).unwrap_or(crate::workspace::SMALL_MODEL_ATTEMPTS);
-        ws.set_person(|m| m.match_small_model = on.then_some(crate::workspace::SmallModelMode { attempts }))?;
+    if p.small_model.is_some() || p.small_model_attempts.is_some() || model.is_some() || effort.is_some() || swarm_given {
+        let was = ws.manifest.match_small_model.clone();
+        // Setting any of small model mode's own choices turns it on, as swarm mode is part of it.
+        let on = p.small_model.unwrap_or(true);
+        let mut mode = was.unwrap_or_default();
+        if let Some(a) = p.small_model_attempts {
+            mode.attempts = a;
+        }
+        if let Some(m) = model {
+            mode.model = m;
+        }
+        if let Some(e) = effort {
+            mode.effort = e;
+        }
+        if swarm_given {
+            let swarm_on = p.swarm.unwrap_or(true);
+            let mut swarm = mode.swarm.take().unwrap_or(crate::workspace::SwarmMode { workers: 2, model: None, effort: None });
+            if let Some(w) = p.swarm_workers {
+                swarm.workers = w;
+            }
+            if let Some(m) = swarm_model {
+                swarm.model = m;
+            }
+            if let Some(e) = swarm_effort {
+                swarm.effort = e;
+            }
+            mode.swarm = swarm_on.then_some(swarm);
+        }
+        ws.set_person(|m| m.match_small_model = on.then_some(mode))?;
     }
     if p.goal.is_some() || p.stall_rounds.is_some() {
         let next = crate::workspace::MatchGoal { goal: p.goal.unwrap_or(now.goal), stall_rounds: p.stall_rounds.unwrap_or(now.stall_rounds) };
@@ -518,8 +590,22 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "matching": recorded.unwrap_or(now),
         "from": if recorded.is_some() { "the project" } else { "Settings (the project records them when its first matching build starts)" },
         "exclude": ws.manifest.match_exclude,
-        "small_model": match ws.manifest.match_small_model {
-            Some(s) => json!({"on": true, "attempts": s.attempts}),
+        "small_model": match &ws.manifest.match_small_model {
+            Some(s) => json!({
+                "on": true,
+                "attempts": s.attempts,
+                "model": s.model.as_deref().unwrap_or("the builder's"),
+                "effort": s.effort.as_deref().unwrap_or("the backend's own"),
+                "swarm": match &s.swarm {
+                    Some(w) => json!({
+                        "on": true,
+                        "workers": w.workers,
+                        "model": w.model.as_deref().unwrap_or("the lead's"),
+                        "effort": w.effort.as_deref().unwrap_or("the backend's own"),
+                    }),
+                    None => json!({"on": false}),
+                },
+            }),
             None => json!({"on": false}),
         },
     });
@@ -1112,7 +1198,21 @@ mod tests {
         // and kept when a builder saves an older copy.
         assert_eq!(call(json!({"project": root})).unwrap()["small_model"]["on"], false);
         let r = call(json!({"project": root, "small_model": true, "small_model_attempts": 3})).unwrap();
-        assert_eq!(r["small_model"], json!({"on": true, "attempts": 3}), "{r}");
+        assert_eq!((&r["small_model"]["on"], &r["small_model"]["attempts"]), (&json!(true), &json!(3)), "{r}");
+        // Its model, level and swarm: a choice given leaves the others as they were, "" goes
+        // back to the default, and a level that isn't one is refused.
+        let r = call(json!({"project": root, "small_model_model": "Flash", "swarm_workers": 3, "swarm_effort": "LOW"})).unwrap();
+        let mode = Workspace::open(&ws.root).unwrap().manifest.match_small_model.unwrap();
+        assert_eq!((mode.attempts, mode.model.as_deref()), (3, Some("Flash")), "{r}");
+        let swarm = mode.swarm.unwrap();
+        assert_eq!((swarm.workers, swarm.model, swarm.effort.as_deref()), (3, None, Some("low")));
+        call(json!({"project": root, "small_model_model": ""})).unwrap();
+        let mode = Workspace::open(&ws.root).unwrap().manifest.match_small_model.unwrap();
+        assert!(mode.model.is_none() && mode.swarm.is_some(), "{mode:?}");
+        assert!(call(json!({"project": root, "small_model_effort": "hard"})).is_err());
+        assert!(call(json!({"project": root, "swarm_workers": 0})).is_err());
+        call(json!({"project": root, "swarm": false})).unwrap();
+        assert!(Workspace::open(&ws.root).unwrap().manifest.match_small_model.unwrap().swarm.is_none());
         let mut older = Workspace::open(&ws.root).unwrap();
         older.manifest.match_small_model = None;
         older.save().unwrap();
