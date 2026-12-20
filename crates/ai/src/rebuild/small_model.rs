@@ -851,6 +851,19 @@ impl Worker {
             tried.outcome = "matched".into();
             tried.best = ended.best;
             format!("{label} matches ({} answers)", ended.answers)
+        } else if let Some(((m, o), _, _)) = &best
+            && let Some((m0, o0)) = next.score.filter(|_| next.in_c)
+            && share(m0, o0) >= share(*m, *o)
+        {
+            // The C the session found scored better than any answer: it stays (FDNY's
+            // DestroySystemToVideoSurfaces had 18 of 30 from an earlier round, and an answer's 8 of
+            // 41 would have replaced it).
+            let (m, o) = (*m, *o);
+            at_start.put_back()?;
+            rebuild();
+            tried.outcome = "best kept".into();
+            tried.best = Some((m0, o0));
+            format!("{label}: its answers came to at most {m} of {o} instructions, below the {m0} of {o0} its C already had, so that C was kept")
         } else if let Some(((m, o), saved, code)) = best {
             if !last_best {
                 saved.put_back()?;
