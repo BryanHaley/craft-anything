@@ -629,7 +629,11 @@ impl Writer<'_> {
                 && decoded.as_ref().is_some_and(|i| {
                     matches!(i.flow, craft_anything_disasm::Flow::Jump { target } | craft_anything_disasm::Flow::Cond { target } if !inside.contains(&target))
                 });
-            let text = if self.opts.as_bytes.contains(&a) || bytes.len() != usize::from(l) || far_branch {
+            // A byte- or word-wide branch to no code is bytes decoded as code: written as bytes, so
+            // it keeps them (see bytes_with_addresses).
+            let junk_branch =
+                naming.is_some_and(|n| xf.iter().any(|f| matches!(f.kind, gas::FieldKind::Branch { target } if f.size < 4 && !n.in_code(target))));
+            let text = if self.opts.as_bytes.contains(&a) || bytes.len() != usize::from(l) || far_branch || junk_branch {
                 None
             } else {
                 let name = |t: u64, u: Use| -> Option<String> {
@@ -764,6 +768,10 @@ impl Writer<'_> {
             }
             let trailing = len - off - size;
             let expr = match f.kind {
+                // A byte- or word-wide branch to no code is bytes decoded as code (Tomb Raider II's
+                // text read as `data16 jb 0x5731`): its target as a symbol was out of the field's
+                // reach and the link failed, so it stays the bytes it was.
+                gas::FieldKind::Branch { target } if f.size < 4 && !n.in_code(target) => None,
                 gas::FieldKind::Branch { target } if !inside.contains(&target) => Some(format!("{} - . - {}", n.sym(target), size + trailing)),
                 gas::FieldKind::IpRel { target } => Some(format!("{} - . - {}", n.sym(target), size + trailing)),
                 gas::FieldKind::Value { value } if n.sites.contains_key(&(a + f.offset as u64)) => Some(n.word(value)),
@@ -1623,6 +1631,24 @@ mod tests {
         let all: String = s.files.iter().map(|(_, t)| t.as_str()).collect();
         assert!(all.contains("L_1000 - . - 4"), "{all}");
         assert_eq!(s.address_fields.get(&0x1003), Some(&4));
+    }
+
+    /// Text decoded as code: a short branch to where no code is (Tomb Raider II's `data16 jb`,
+    /// its target cut to 16 bits) keeps its bytes, not a symbol its byte can't reach.
+    #[test]
+    fn a_short_branch_to_no_code_stays_bytes() {
+        let mut code = vec![0x66, 0x72, 0x7F, 0xC3];
+        code.resize(0x10, 0xCC);
+        code.push(0xC3);
+        let (img, prog) = analysed(code, Mode::X32, 0x401000, &[0x401000, 0x401010], true);
+        let opts = Options { original: "o".into(), portable: Some(Portable { facts: crate::reasm_portable::Facts::default(), pad: 16 }), ..Options::default() };
+        let s = match split(&img, &prog, &opts) {
+            Ok(s) => s,
+            Err(e) => panic!("{e}"),
+        };
+        let all: String = s.files.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(!all.contains("- . - 1"), "{all}");
+        assert!(!s.address_fields.contains_key(&0x401002), "{:?}", s.address_fields);
     }
 
     #[test]
