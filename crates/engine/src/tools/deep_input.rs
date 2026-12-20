@@ -25,6 +25,7 @@ pub const STOCK_68K: &str = "68000:BE:32:default";
 const OTHER_VERSION: &str = "m68k-v1";
 
 /// What Ghidra is given instead of the file itself.
+#[derive(Clone)]
 pub struct DeepInput {
     pub bytes: Vec<u8>,
     pub language: String,
@@ -153,6 +154,23 @@ fn other_raw(bytes: &[u8], raw: &crate::target::RawSpec, prog: &Program) -> Opti
         raw: RawImport { base: raw.entry_point, functions, calls: Vec::new(), labels: Vec::new(), blocks: Vec::new(), thumb, lean: true },
         version: format!("raw-{name}-v2"),
     })
+}
+
+/// A cartridge's input with the functions a split of it found added to its own: Ghidra then makes
+/// each, in Thumb mode where the cartridge is Thumb. Only for a cartridge (a lean import).
+pub fn with_split(mut input: DeepInput, split: Vec<(u64, String)>) -> DeepInput {
+    if !input.raw.lean || split.is_empty() {
+        return input;
+    }
+    let mut all: std::collections::BTreeMap<u64, String> = input.raw.functions.drain(..).collect();
+    let more = split.len();
+    for (entry, name) in split {
+        let at = if input.raw.thumb { entry & !1 } else { entry };
+        all.entry(at).or_insert(name);
+    }
+    input.raw.functions = all.into_iter().collect();
+    input.version = format!("{}-split{more}", input.version);
+    input
 }
 
 /// The loader's names for data (a Mac program's low-memory globals), for Ghidra to label.
@@ -308,6 +326,17 @@ mod tests {
         assert_eq!((gba.raw.base, gba.raw.thumb), (0x800_0000, true));
         assert!(gba.raw.lean && n64.raw.lean, "a cartridge is analysed only as far as its functions reach");
         assert_ne!(n64.version, gba.version, "each is its own saved analysis");
+        // A split's functions are added, a Thumb one at its even address, and a function both
+        // know keeps the name it had.
+        let had = gba.raw.functions.len();
+        let first = gba.raw.functions.first().cloned();
+        let split = vec![(0x800_0101, "sub_8000100".to_string()), first.clone().map(|(a, _)| (a, "other".to_string())).unwrap_or((0x800_0000, "x".into()))];
+        let with = with_split(gba.clone(), split);
+        assert!(with.raw.functions.contains(&(0x800_0100, "sub_8000100".to_string())), "{:?}", with.raw.functions);
+        assert!(with.raw.functions.len() > had && first.is_none_or(|f| with.raw.functions.contains(&f)));
+        assert_ne!(with.version, gba.version, "a split's functions are another analysis");
+        let mac_like = DeepInput { raw: RawImport { lean: false, ..gba.raw.clone() }, ..gba.clone() };
+        assert_eq!(with_split(mac_like.clone(), vec![(0x800_0100, "f".into())]).raw.functions, mac_like.raw.functions, "only a cartridge");
     }
 
     /// A Mac ROM opened as a file goes to Ghidra exactly as it does opened as raw Mac code at its

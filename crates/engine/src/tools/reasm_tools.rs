@@ -173,6 +173,22 @@ pub struct Assembler {
     pub args: Vec<String>,
 }
 
+/// The functions a split of the program with this sha256 found, from the project's match folder:
+/// in a cartridge most are reached only through tables, which a fresh look from its entry doesn't
+/// follow (The Minish Cap's gave Ghidra 25 of the split's 8615).
+pub(super) fn split_functions(ctx: &Ctx<'_>, sha256: &str) -> Vec<(u64, String)> {
+    let Ok(ws) = super::build_tools::workspace(ctx) else { return Vec::new() };
+    let Ok(dirs) = std::fs::read_dir(ws.app_dir().join(crate::accuracy::MATCH_DIR)) else { return Vec::new() };
+    for d in dirs.flatten() {
+        let Ok(text) = std::fs::read(d.path().join(MANIFEST)) else { continue };
+        let Ok(m) = serde_json::from_slice::<Manifest>(&text) else { continue };
+        if m.original_sha256.eq_ignore_ascii_case(sha256) {
+            return m.functions.into_iter().map(|f| (f.entry, f.name)).collect();
+        }
+    }
+    Vec::new()
+}
+
 /// The split's record: what it came from, how it builds, and what it found.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
