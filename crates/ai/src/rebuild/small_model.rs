@@ -813,8 +813,11 @@ impl Worker {
                 if self.quiet.load(Ordering::SeqCst) {
                     self.stop.cancel();
                 }
-                // Stopped or the model failed: the files are left at the best answer, or as they were.
+                // Stopped or the model failed: the files are left at the best answer when it beats
+                // the C the session found, else as they were (closing the app in FDNY's
+                // DestroySystemToVideoSurfaces session left an answer's 10 of 31 over its 18 of 30).
                 let _ = match &best {
+                    Some(((m, o), _, _)) if next.score.filter(|_| next.in_c).is_some_and(|(m0, o0)| share(m0, o0) >= share(*m, *o)) => at_start.put_back(),
                     Some((_, saved, _)) if !last_best => saved.put_back(),
                     Some(_) => Ok(()),
                     None => at_start.put_back(),
