@@ -494,7 +494,7 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
             names
                 .iter()
                 .enumerate()
-                .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()))
+                .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()) && needs_declared(text, n))
                 .map(|(_, n)| n.as_str())
                 .collect()
         })
@@ -521,6 +521,28 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
     }
     let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| items[i].take()).collect()
+}
+
+/// Whether `text` uses `name` in a way C needs declared first: anything but a pointer to it by
+/// its tag (`struct X *`), which C takes before X is declared. Structs that point at each other
+/// that way (FDNY's geRDriver_THandleSurface and its vtable) are then placed first, not a third
+/// that uses one of them by its typedef name (geRDriver_THandleMip, which nothing built).
+fn needs_declared(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(at) = text[from..].find(name).map(|a| a + from) {
+        let end = at + name.len();
+        from = end;
+        if text[..at].ends_with(word) || text[end..].starts_with(word) {
+            continue;
+        }
+        let before = text[..at].trim_end();
+        let tagged = ["struct", "union"].iter().any(|t| before.strip_suffix(t).is_some_and(|b| !b.ends_with(word)));
+        if !(tagged && text[end..].trim_start().starts_with('*')) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The function being matched, as the split has it.
@@ -1346,6 +1368,15 @@ mod tests {
         );
         let at_g = |s: &str| g.find(s).unwrap_or_else(|| panic!("{s} in {g}"));
         assert!(at_g("typedef struct M {") < at_g("typedef struct T {") && at_g("typedef struct V {") < at_g("struct I { V"), "{g}");
+        // Structs that point at each other by tag go ahead of one that uses them by typedef name.
+        let (m, _) = merge_header(
+            "",
+            &decls(
+                "typedef struct Mip { Surf *s; } Mip;\ntypedef struct Surf { struct SurfV *v; } Surf;\ntypedef struct SurfV { int (*f)(Surf *t); } SurfV;\n",
+            ),
+        );
+        let at_m = |s: &str| m.find(s).unwrap_or_else(|| panic!("{s} in {m}"));
+        assert!(at_m("typedef struct Surf {") < at_m("typedef struct Mip {") && at_m("typedef struct Surf {") < at_m("typedef struct SurfV {"), "{m}");
         let (h, _) = merge_header(&h, &decls("#include <windows.h>\n"));
         assert!(h.find("#include <windows.h>").unwrap_or(usize::MAX) < h.find("typedef struct").unwrap_or(0), "headers come first: {h}");
     }
