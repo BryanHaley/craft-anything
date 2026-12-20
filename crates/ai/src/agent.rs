@@ -171,7 +171,7 @@ pub fn builder_repo(project: &std::path::Path) -> Option<String> {
 /// The level to ask for once after a reply thought through the whole output limit: low, unless
 /// the usual level is already that low (unset means the backend's own, which may be high), when
 /// there's nothing lower worth asking for.
-fn less_thinking(usual: Option<Effort>) -> Option<Effort> {
+pub(crate) fn less_thinking(usual: Option<Effort>) -> Option<Effort> {
     match usual {
         Some(Effort::None | Effort::Minimal | Effort::Low) => None,
         _ => Some(Effort::Low),

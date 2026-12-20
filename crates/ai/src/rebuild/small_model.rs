@@ -154,8 +154,12 @@ pub(super) fn session(
     let mut messages = vec![Msg::user_text(brief)];
     let (mut answers, mut lookups, mut cut_offs) = (0u32, 0u32, 0u32);
     let mut best: Option<(u64, u64)> = None;
+    // The answer asked for again after one that thought through the whole output limit is asked
+    // at a lower level, then with no thinking: asked only in words, FDNY's Qwen4 thought through
+    // the limit twice more on one function, 23 minutes each.
+    let mut once: Option<crate::model::Effort> = None;
     while answers < attempts {
-        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: None };
+        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: once.take() };
         let r = ask(model, &req, stop, &wait)?;
         heard(&r.usage, &r.model);
         let text = r.message.text();
@@ -169,6 +173,12 @@ pub(super) fn session(
         }
         if r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none() && cut_offs < CUT_OFFS {
             cut_offs += 1;
+            if !model.keeps_thinking_level() {
+                once = match cut_offs {
+                    1 => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
+                    _ => Some(crate::model::Effort::None),
+                };
+            }
             (wait.say)(format!("Small model mode: {}'s answer ran out of room before any C, so it was asked again, to answer straight away.", wait.name));
             messages.push(Msg::user_text(
                 "That answer ran out of room before it had any C. Think less this time: answer straight away with the function's C in one ```c block, the declarations it needs, then its definition.",
@@ -1023,11 +1033,13 @@ mod tests {
     struct Scripted {
         answers: Vec<String>,
         seen: Arc<Mutex<Vec<Vec<Msg>>>>,
+        efforts: Arc<Mutex<Vec<Option<crate::model::Effort>>>>,
     }
 
     impl ChatModel for Scripted {
         fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
             self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(req.messages.to_vec());
+            self.efforts.lock().unwrap_or_else(PoisonError::into_inner).push(req.reasoning);
             assert!(req.tools.is_empty(), "a session offers no tools");
             let text = if self.answers.is_empty() { "nothing".to_string() } else { self.answers.remove(0) };
             // An empty answer is one cut off at the token limit while still thinking.
@@ -1096,7 +1108,7 @@ mod tests {
 
     fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(&str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut model = Scripted { answers, seen: seen.clone() };
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default() };
         let hands = Hands {
             build,
             look_up: &|n| format!("{n} is int {n}(void);"),
@@ -1146,6 +1158,35 @@ mod tests {
         let mut never = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, _) = run(vec![String::new(); 5], 2, &mut never);
         assert!(!ended.matched && ended.answers == 2, "cut-offs past the limit count: {ended:?}");
+    }
+
+    /// The answer asked for again after a cut-off is asked at a lower level, after a second with
+    /// no thinking, and the next one at the usual level again.
+    #[test]
+    fn an_answer_asked_again_after_a_cut_off_thinks_less() {
+        use crate::model::Effort;
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let mut model = Scripted {
+            answers: vec![String::new(), String::new(), c("int f(void) { return 2; }"), c("int f(void) { return 1; }")],
+            seen: Arc::default(),
+            efforts: efforts.clone(),
+        };
+        let mut scores = vec![(9, 10), (10, 10)].into_iter();
+        let mut build = |_: &str| {
+            let (matched, out_of) = scores.next().unwrap_or((10, 10));
+            Built::Scored { matched, out_of, difference: None, broke: Vec::new() }
+        };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        session(&mut model, Effort::High, "Write f.", 3, &Stop::default(), hands).unwrap();
+        let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let lower = |e: Option<Effort>| e.is_some_and(|e| e < Effort::High);
+        assert_eq!(asked.len(), 4);
+        assert!(asked[0].is_none() && lower(asked[1]) && asked[2] == Some(Effort::None) && asked[3].is_none(), "{asked:?}");
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
