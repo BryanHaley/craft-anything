@@ -1203,7 +1203,7 @@ fn compile(
             out.failed = Some(format!("turning {object} into ELF failed: {}", excerpt(&ran.output)));
             return Ok(out);
         }
-        if let Err(why) = fix_pc_relative(&folder.join(&elf)) {
+        if let Err(why) = fix_pc_relative(&folder.join(&elf)).and_then(|_| literals_read_only(&folder.join(&elf))) {
             out.failed = Some(format!("{elf} can't be corrected: {why}"));
             return Ok(out);
         }
@@ -1288,6 +1288,62 @@ fn compile(
     }
     out.object = Some(kept);
     Ok(out)
+}
+
+/// Visual C++ 6 puts each string literal (`??_C@…`) in a writable `.data` section of its own, and
+/// the hybrid drops a C object's writable data (the original's is used): Funk-Flitzer's functions
+/// failed to link on their own strings. Such a section is renamed `.rdata` and made read-only, so
+/// it goes with the function like any constant. Returns how many were.
+fn literals_read_only(path: &Path) -> Result<usize, String> {
+    use object::{Object, ObjectSymbol};
+    let mut d = std::fs::read(path).map_err(|e| e.to_string())?;
+    let marked: BTreeSet<usize> = {
+        let file = object::File::parse(&*d).map_err(|e| e.to_string())?;
+        file.symbols().filter(|s| s.name().is_ok_and(|n| n.starts_with("??_C@"))).filter_map(|s| s.section_index()).map(|i| i.0).collect()
+    };
+    if marked.is_empty() {
+        return Ok(0);
+    }
+    let u16_at = |d: &[u8], at: usize| d.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |d: &[u8], at: usize| d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if d.get(..6) != Some(b"\x7fELF\x01\x01".as_slice()) {
+        return Err("it isn't a little-endian 32-bit ELF object".into());
+    }
+    let (shoff, shent, shnum, names_at) = (
+        u32_at(&d, 0x20).ok_or("no section table")?,
+        u16_at(&d, 0x2E).ok_or("no section table")?,
+        u16_at(&d, 0x30).ok_or("no section table")?,
+        u16_at(&d, 0x32).ok_or("no section table")?,
+    );
+    let header = |i: usize| shoff.checked_add(i.checked_mul(shent)?).filter(|h| h + 40 <= d.len() && shent >= 40 && i < shnum);
+    let names_header = header(names_at).ok_or("no section names")?;
+    let (off, size) = (u32_at(&d, names_header + 16).ok_or("no section names")?, u32_at(&d, names_header + 20).ok_or("no section names")?);
+    let mut names = d.get(off..off.saturating_add(size)).ok_or("the section names are cut short")?.to_vec();
+    let rdata = names.len();
+    names.extend_from_slice(b".rdata\0");
+    let put = |d: &mut Vec<u8>, at: usize, v: usize| -> Result<(), String> {
+        let v = u32::try_from(v).map_err(|_| "the object is too big".to_string())?;
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    let mut done = 0;
+    let targets: Vec<usize> = marked.iter().filter_map(|&i| header(i)).collect();
+    let at = d.len();
+    d.extend_from_slice(&names);
+    put(&mut d, names_header + 16, at)?;
+    put(&mut d, names_header + 20, names.len())?;
+    for h in targets {
+        // PROGBITS only: a literal's bytes.
+        if u32_at(&d, h + 4) != Some(1) {
+            continue;
+        }
+        put(&mut d, h, rdata)?;
+        let flags = u32_at(&d, h + 8).ok_or("a section header is cut short")?;
+        put(&mut d, h + 8, flags & !1)?;
+        done += 1;
+    }
+    std::fs::write(path, d).map_err(|e| e.to_string())?;
+    Ok(done)
 }
 
 /// A COFF REL32 reaches `S + A - (P + 4)`, an ELF R_386_PC32 `S + A - P`, and GNU objcopy keeps
