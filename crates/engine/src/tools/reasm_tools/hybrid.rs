@@ -1122,6 +1122,21 @@ fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> 
 /// global but weak where the object defines them too, so a call to one reaches its own object's.
 /// The object's other definitions (constants, inline helpers, string literals) are its own, as
 /// another C function's object may define the same.
+/// A preprocess step with `{compiler_home}` filled in: the folder above the compiler's own `bin`
+/// (tmc's `AGBCC_PATH`, tools/agbcc), whose headers its C includes (`<string.h>` from
+/// tools/agbcc/include). An argument naming it is left out when the compiler has no such folder.
+fn with_compiler_home(step: &[String], program: &str) -> Vec<String> {
+    let parent = |p: &str| p.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']).map(|(a, _)| a.to_string());
+    let home = parent(program).and_then(|bin| parent(&bin)).filter(|h| !h.is_empty());
+    step.iter()
+        .filter_map(|a| match (&home, a.contains("{compiler_home}")) {
+            (_, false) => Some(a.clone()),
+            (Some(h), true) => Some(a.replace("{compiler_home}", h)),
+            (None, true) => None,
+        })
+        .collect()
+}
+
 /// `flags` parted into the preprocessor's (includes, defines, undefines, forced includes, each
 /// with its value when that is the next flag) and the rest.
 fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
@@ -1188,7 +1203,8 @@ fn compile(
             let (pre_flags, rest) = preprocessor_flags(&flags);
             flags = rest;
             let i = format!("{stem}.i");
-            steps.push((command_for(pre, &pre_flags, &source, &i), runs.clone(), i.clone()));
+            let pre = with_compiler_home(pre, &rec.compiler.program);
+            steps.push((command_for(&pre, &pre_flags, &source, &i), runs.clone(), i.clone()));
             i
         }
         None => source,
@@ -2437,6 +2453,14 @@ mod tests {
     fn an_options_value_with_a_space_stays_one_argument() {
         let given: Vec<String> = ["/O2 /GS", "-pragma", "cats off", "-RTTI off"].map(String::from).to_vec();
         assert_eq!(one_flag_each(&given), ["/O2", "/GS", "-pragma", "cats off", "-RTTI", "off"]);
+    }
+
+    #[test]
+    fn a_preprocess_step_reads_the_compilers_own_headers() {
+        let step: Vec<String> = ["cpp", "-I{compiler_home}", "-I{compiler_home}/include", "{source}"].map(String::from).to_vec();
+        let filled = with_compiler_home(&step, "/mnt/d/Craft/TMC/tools/agbcc/bin/agbcc");
+        assert_eq!(filled[1..3], ["-I/mnt/d/Craft/TMC/tools/agbcc", "-I/mnt/d/Craft/TMC/tools/agbcc/include"]);
+        assert_eq!(with_compiler_home(&step, "agbcc"), ["cpp", "{source}"], "a compiler on PATH has no folder of its own");
     }
 
     #[test]
