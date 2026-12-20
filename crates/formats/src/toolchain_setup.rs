@@ -31,6 +31,11 @@ pub struct CompilerProgram {
     /// Added for the probe so its result names the compiler (`-g`: debug info's producer).
     #[serde(default)]
     pub probe_args: Vec<String>,
+    /// Runs before `compile` for a compiler with no preprocessor of its own (agbcc): program and
+    /// arguments. It takes the include, define and undefine flags (`-I`, `-D`, `-U`, `-include`),
+    /// and `compile` the file it writes.
+    #[serde(default)]
+    pub preprocess: Option<Vec<String>>,
     /// Turns the assembly `compile` writes into an object: program and arguments.
     #[serde(default)]
     pub assemble: Option<Vec<String>>,

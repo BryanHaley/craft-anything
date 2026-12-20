@@ -1110,6 +1110,25 @@ fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> 
 /// global but weak where the object defines them too, so a call to one reaches its own object's.
 /// The object's other definitions (constants, inline helpers, string literals) are its own, as
 /// another C function's object may define the same.
+/// `flags` parted into the preprocessor's (includes, defines, undefines, forced includes, each
+/// with its value when that is the next flag) and the rest.
+fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
+    const TAKES: [&str; 6] = ["-I", "-D", "-U", "-include", "-iquote", "-isystem"];
+    let (mut pre, mut rest) = (Vec::new(), Vec::new());
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        if TAKES.contains(&f.as_str()) {
+            pre.push(f.clone());
+            pre.extend(it.next().cloned());
+        } else if ["-I", "-D", "-U"].iter().any(|p| f.starts_with(p)) {
+            pre.push(f.clone());
+        } else {
+            rest.push(f.clone());
+        }
+    }
+    (pre, rest)
+}
+
 fn compile(
     folder: &Path,
     m: &Manifest,
@@ -1150,7 +1169,19 @@ fn compile(
     flags.push(if rec.compiler.family == "msvc" { format!("/D{HYBRID_DEFINE}") } else { format!("-D{HYBRID_DEFINE}") });
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
-    let mut steps: Vec<(Vec<String>, Runs, String)> = vec![(command_for(&template, &flags, &source, &compiled), runs.clone(), compiled.clone())];
+    let mut steps: Vec<(Vec<String>, Runs, String)> = Vec::new();
+    // agbcc has no preprocessor: tmc runs cpp first, and agbcc refused `-I`.
+    let source = match prog.preprocess.as_ref().filter(|p| !p.is_empty()) {
+        Some(pre) => {
+            let (pre_flags, rest) = preprocessor_flags(&flags);
+            flags = rest;
+            let i = format!("{stem}.i");
+            steps.push((command_for(pre, &pre_flags, &source, &i), runs.clone(), i.clone()));
+            i
+        }
+        None => source,
+    };
+    steps.push((command_for(&template, &flags, &source, &compiled), runs.clone(), compiled.clone()));
     let mut object = compiled.clone();
     if let Some(asm) = prog.assemble.as_ref().filter(|a| !a.is_empty()) {
         object = format!("{stem}.o");
@@ -2384,6 +2415,14 @@ mod tests {
 
     /// A C++ function is found in its object by the name its C++ gives it, and each file is
     /// compiled in its own language.
+    #[test]
+    fn a_compiler_without_a_preprocessor_gets_only_its_own_flags() {
+        let given: Vec<String> = ["-O2", "-I", "include", "-Isrc", "-DNDEBUG", "-include", "global.h", "-mthumb-interwork"].map(String::from).to_vec();
+        let (pre, rest) = preprocessor_flags(&given);
+        assert_eq!(pre, ["-I", "include", "-Isrc", "-DNDEBUG", "-include", "global.h"]);
+        assert_eq!(rest, ["-O2", "-mthumb-interwork"], "agbcc refused -I: none reach it");
+    }
+
     #[test]
     fn a_cpp_function_is_found_by_its_cpp_name_and_compiled_as_cpp() {
         let defined: Vec<String> = ["?Read@ByteStream@@QAEHXZ", "??0ByteStream@@QAE@XZ", "??1ByteStream@@QAE@XZ", "?Read@Reader@@QAEHXZ", "_helper"]

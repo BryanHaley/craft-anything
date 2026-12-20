@@ -636,6 +636,7 @@ on_path = false
 compile = ["{flags}", "{source}", "-o", "{output}"]
 output = ".s"
 probe_args = ["-g"]
+preprocess = ["cpp", "-nostdinc", "-undef", "{flags}", "{source}", "-o", "{output}"]
 assemble = ["arm-none-eabi-as", "-mcpu=arm7tdmi", "{source}", "-o", "{output}"]
 [[program]]
 family = "ido"
