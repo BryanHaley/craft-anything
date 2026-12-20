@@ -1099,9 +1099,10 @@ fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> 
     Vec::new()
 }
 
-/// `symbol`: the function's name in the object, the one name it keeps global: the object's other
-/// definitions (constants, inline helpers, string literals) are its own, as another C function's
-/// object may define the same.
+/// `symbol`: the function's name in the object, kept global. The hybrid's other C functions stay
+/// global but weak where the object defines them too, so a call to one reaches its own object's.
+/// The object's other definitions (constants, inline helpers, string literals) are its own, as
+/// another C function's object may define the same.
 fn compile(
     folder: &Path,
     m: &Manifest,
@@ -1227,8 +1228,26 @@ fn compile(
         ));
         return Ok(out);
     }
+    // Another C function of the hybrid that this object defines too is kept global but weak: a
+    // file that defines several of the program's functions gives each one's object a copy of the
+    // others, and made local, a call to one went to that copy, beside the caller, instead of to the
+    // function's own place (FDNY's THandle_Create, 105 of 105, fell to 103 when Create3DTHandle
+    // joined its file). Weak, it yields to the object compiled for its own entry.
     let kept = format!("{stem}.kept.o");
-    let argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}"), object.clone(), kept.clone()];
+    let msvc_x86 = rec.compiler.family == "msvc" && m.processor.eq_ignore_ascii_case("x86");
+    let shared: Vec<String> = rec
+        .functions
+        .iter()
+        .filter(|g| g.entry != f.entry && g.from == "c")
+        .map(|g| object_name(&if msvc_x86 { format!("_{}", g.symbol) } else { g.symbol.clone() }, &g.symbol, &defined))
+        .filter(|n| n.as_str() != symbol && defined.contains(n))
+        .collect();
+    let mut argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}")];
+    for n in &shared {
+        argv.push(format!("--keep-global-symbol={n}"));
+        argv.push(format!("--weaken-symbol={n}"));
+    }
+    argv.extend([object.clone(), kept.clone()]);
     let _ = std::fs::remove_file(folder.join(&kept));
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
     out.commands.push(argv.clone());
