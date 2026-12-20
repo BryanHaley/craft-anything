@@ -462,7 +462,10 @@ const LINKER_MADE: &[&str] = &["_GLOBAL_OFFSET_TABLE_", "_DYNAMIC", "__ehdr_star
 /// function's assembly was, its label assigned to the C function, the C's other names
 /// (`provide`: name and value) where nothing defines them, and the C objects' writable data,
 /// unwind and debug sections left out.
-pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, String)]) -> Result<String, String> {
+/// `provide` names are defined only where nothing else defines them (PROVIDE); `assigned` names,
+/// ones a link said nothing defines, are defined outright: ld.lld leaves a PROVIDE of a C++ name
+/// (`?BreakBarrel@@YIXHHHHH@Z`) undefined, and Diablo's C++ BreakObject didn't link.
+pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, String)], assigned: &[(String, String)]) -> Result<String, String> {
     let lines: Vec<&str> = moved.lines().collect();
     let start = lines.iter().position(|l| l.starts_with("  .moved ")).ok_or("the moved build's script has no .moved section")?;
     let end = lines.iter().skip(start).position(|l| *l == "  }").map(|k| start + k).ok_or("the moved build's script's .moved section has no end")?;
@@ -496,6 +499,9 @@ pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, 
             }
             for (name, value) in provide {
                 out.push(format!("  PROVIDE({} = {value});", script_name(name)));
+            }
+            for (name, value) in assigned {
+                out.push(format!("  {} = {value};", script_name(name)));
             }
         }
         if let Some(rest) = l.strip_prefix("  /DISCARD/ : { ") {
@@ -1616,7 +1622,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         }
     }
     let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
-    let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
+    let script = hybrid_script(&moved, &placed, &provide, &[]).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
     ctx.report(None, "Assembling and linking the hybrid build");
     let mut built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
@@ -1629,8 +1635,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         let mut slots = import_slots(folder, m, &undefined);
         slots.extend(decorated_slots(&undefined, &provide));
         if !slots.is_empty() {
-            provide.extend(slots);
-            let script = hybrid_script(&moved, &placed, &provide).map_err(ToolError::invalid)?;
+            let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
         }
@@ -2279,7 +2284,7 @@ mod tests {
     #[test]
     fn a_c_objects_runtime_check_table_entries_are_dropped() {
         let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "_f@4".into() };
-        let s = hybrid_script(MOVED, &[p], &[]).unwrap();
+        let s = hybrid_script(MOVED, &[p], &[], &[]).unwrap();
         let discard = s.lines().find(|l| l.contains("/DISCARD/")).unwrap();
         assert!(discard.contains("*c_*.o(") && discard.contains(".rtc$*"), "{discard}");
         assert!(s.contains("L_1040 = \"_f@4\";"), "{s}");
@@ -2290,22 +2295,25 @@ mod tests {
     #[test]
     fn a_c_function_takes_its_assemblys_place_in_the_moved_code() {
         let p = Placed { entry: 0x1040, sections: vec![".p_40".into(), ".p_48".into()], object: "*c_1040.o".into(), symbol: "inflate_fast".into() };
-        let s = match hybrid_script(MOVED, &[p], &[("crc32".into(), "L_1000".into())]) {
+        let s = match hybrid_script(MOVED, &[p], &[("crc32".into(), "L_1000".into())], &[("?F@@YIXH@Z".into(), "L_1000".into())]) {
             Ok(s) => s,
             Err(e) => panic!("{e}"),
         };
         let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} missing from\n{s}"));
         assert!(at("*(.p_0)") < at("*c_1040.o(.text") && at("*c_1040.o(.text") < at("__moved_end"));
         assert!(!s.contains("*(.p_40)") && !s.contains("*(.p_48)"));
-        assert!(s.contains("L_1040 = inflate_fast;") && s.contains("PROVIDE(crc32 = L_1000);"));
+        assert!(
+            s.contains("L_1040 = inflate_fast;") && s.contains("PROVIDE(crc32 = L_1000);") && s.contains("  \"?F@@YIXH@Z\" = L_1000;"),
+            "a name the link asked for is defined outright: {s}"
+        );
         // A decorated name is quoted, or the script doesn't parse.
         let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into() };
-        let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())]).unwrap_or_default();
+        let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())], &[]).unwrap_or_default();
         assert!(s.contains("PROVIDE(\"@__security_check_cookie@4\" = L_1000);"));
         assert!(s.contains("*c_*.o(.data"));
         // A function the moved code doesn't hold is refused.
         let lost = Placed { entry: 0x2000, sections: vec![".p_1000".into()], object: "*c_2000.o".into(), symbol: "f".into() };
-        assert!(hybrid_script(MOVED, &[lost], &[]).is_err());
+        assert!(hybrid_script(MOVED, &[lost], &[], &[]).is_err());
     }
 
     /// A minimal 32-bit x86 ELF object: a .text holding `call 0` and a .rel.text with one
