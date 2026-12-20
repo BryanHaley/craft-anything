@@ -1395,7 +1395,10 @@ fn fix_pc_relative(path: &Path) -> Result<usize, String> {
 
 /// Turns each common symbol of an ELF object (storage the compiler leaves for the linker to
 /// place, such as an inline function's static) into a reference: the program's own copy is the
-/// one the rest of its code uses, and the build names it or says it's missing. Returns how many.
+/// one the rest of its code uses, and the build names it or says it's missing. So is each global
+/// the object defines in data the hybrid drops ([`DROPPED`]): a C++ file defines its own globals
+/// and template statics, and the link failed on a definition in a discarded section (LEGO
+/// Island's `g_fullScreenRect`). Returns how many.
 fn undefine_common(path: &Path) -> Result<usize, String> {
     let mut d = std::fs::read(path).map_err(|e| e.to_string())?;
     let n = undefine_common_in(&mut d)?;
@@ -1444,7 +1447,10 @@ fn undefine_common_in(d: &mut [u8]) -> Result<usize, String> {
     {
         let e = ElfView::of(d).ok_or("it isn't ELF")?;
         let w = e.word();
-        for (_, kind, off, size, _, ent) in e.sections().ok_or("its section table is cut short")? {
+        let sections = e.sections().ok_or("its section table is cut short")?;
+        let dropped: BTreeSet<u64> =
+            (0u64..).zip(&sections).filter(|(i, s)| *i > 0 && e.name(&sections, s.0).is_some_and(|n| named_in(DROPPED, &n))).map(|(i, _)| i).collect();
+        for &(_, kind, off, size, _, ent) in &sections {
             if kind != SHT_SYMTAB {
                 continue;
             }
@@ -1457,7 +1463,8 @@ fn undefine_common_in(d: &mut [u8]) -> Result<usize, String> {
                 if e.get(at + ent - 1, 1).is_none() {
                     return Err("its symbol table is cut short".into());
                 }
-                if e.get(shndx, 2) == Some(SHN_COMMON) {
+                let global = e.get(if e.wide { at + 4 } else { at + 12 }, 1).is_some_and(|info| info >> 4 != 0);
+                if e.get(shndx, 2).is_some_and(|i| i == SHN_COMMON || (global && dropped.contains(&i))) {
                     common.push((shndx, value, sz, w));
                 }
             }
