@@ -961,7 +961,7 @@ pub(super) fn object_undefined(folder: &Path, entry: u64) -> Vec<String> {
     let mut out = BTreeSet::new();
     for e in list.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&stem) || name.ends_with(".kept.o") {
+        if !name.starts_with(&stem) || name.ends_with(".kept.o") || name.ends_with(".reached.o") {
             continue;
         }
         let Ok(data) = std::fs::read(e.path()) else { continue };
@@ -1261,6 +1261,23 @@ fn compile(
     if ran.failed.is_some() || !folder.join(&kept).is_file() {
         out.failed = Some(format!("keeping only {symbol} global in {object} failed: {}", excerpt(&ran.output)));
         return Ok(out);
+    }
+    // An x86 file compiled a function to a section (MSVC's /Gy) brings the functions the chosen
+    // one doesn't reach too, and with them names nothing defines: LEGO Island's whole
+    // mxtransitionmanager.cpp, for DissolveTransition, failed to link on its constructor's
+    // `__except_list`. Only the sections the function reaches are kept; when the linker can't
+    // do that, the object stays whole.
+    if m.processor.eq_ignore_ascii_case("x86") {
+        let reached = format!("{stem}.reached.o");
+        let _ = std::fs::remove_file(folder.join(&reached));
+        let argv = vec![m.linker.clone(), "-r".into(), "--gc-sections".into(), "-u".into(), symbol.to_string(), "-o".into(), reached.clone(), kept.clone()];
+        let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
+        if ran.failed.is_none() && folder.join(&reached).is_file() {
+            out.commands.push(argv);
+            out.lines.push(ran.line);
+            out.object = Some(reached);
+            return Ok(out);
+        }
     }
     out.object = Some(kept);
     Ok(out)
@@ -1707,6 +1724,11 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         let undefined = undefined_names(why);
         let mut slots = import_slots(folder, m, &undefined);
         slots.extend(decorated_slots(&undefined, &provide));
+        // MSVC reads the exception chain's head at fs:[0] through this name: an absolute 0
+        // (LEGO Island's C++ constructors).
+        if undefined.iter().any(|u| u == "__except_list") {
+            slots.push(("__except_list".into(), "0".into()));
+        }
         if !slots.is_empty() {
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
