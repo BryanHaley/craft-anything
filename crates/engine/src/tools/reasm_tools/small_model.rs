@@ -1026,7 +1026,12 @@ pub fn bare_name(decorated: &str) -> String {
 /// The address the program's name `bare` stands for: one it carries (`sub_43d300`), or the name
 /// table's.
 fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
-    address_in_name(bare).or_else(|| table.iter().find(|(_, n)| n.name == bare).map(|(a, _)| *a))
+    // A library's names are its objects' (`_malloc`), and a call to one leaves the C name's own
+    // decoration undefined (`__malloc`): both are compared bare (FDNY's Create3DTHandle and
+    // Create2DTHandle failed to link on `__malloc`).
+    address_in_name(bare)
+        .or_else(|| table.iter().find(|(_, n)| n.name == bare).map(|(a, _)| *a))
+        .or_else(|| table.iter().find(|(_, n)| n.from == NameFrom::Library && bare_name(&n.name) == bare).map(|(a, _)| *a))
 }
 
 /// Linking by the names the C really uses, done by small model mode: each name a failed link
@@ -1533,5 +1538,10 @@ mod tests {
         let told = unplaced(d.path(), &["_strlen".into(), "_sub_422060@8".into()]);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("`strlen` isn't a known function or data name"), "{told:?}");
+        // A library function known by its object's name is found by the C name's decoration too.
+        let lib = serde_json::json!({"version": 1, "compiler": "cl", "archives": [], "at_ms": 0,
+            "functions": [{"entry": 0x40_1000, "name": "sub_401000", "library_name": "_strlen", "member": "strlen.obj", "archive": "LIBC.LIB", "insns": 9}]});
+        std::fs::write(d.path().join(super::super::library::LIBRARY), lib.to_string()).unwrap();
+        assert_eq!(addresses_for(d.path(), 0x43d330, &["__strlen".into()]).get("__strlen"), Some(&0x40_1000));
     }
 }
