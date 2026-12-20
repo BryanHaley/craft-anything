@@ -1757,6 +1757,11 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let mut provide = Vec::new();
     let mut unnamed = Vec::new();
     let mut unnamed_count = 0usize;
+    // A cartridge has no header saying what is code: SM64's whole ROM is read from 0x80245000,
+    // so its RAM globals (gCurrentObject at 0x80361160) fell inside "functions" made of other
+    // segments' bytes, and the names given for them were left undefined. Its moved build is for
+    // comparing, so a name given there stands for its address, as in the original's code.
+    let headerless = craft_anything_formats::binary::parse_binary(&original).is_err();
     for (name, &a) in &rec.symbols {
         // The linker makes these itself and refuses another definition.
         if LINKER_MADE.contains(&name.as_str()) {
@@ -1769,6 +1774,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 }
                 provide.push((name.clone(), v));
             }
+            Err(_) if headerless => provide.push((name.clone(), format!("{a:#x}"))),
             Err(why) => {
                 unnamed_count += 1;
                 if unnamed.len() < 20 {
