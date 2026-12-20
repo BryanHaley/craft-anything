@@ -1869,17 +1869,20 @@ fn decorated_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(S
         .iter()
         .filter(|u| !u.starts_with("__imp_") && !provide.iter().any(|(n, _)| n == *u))
         .filter_map(|u| {
-            let bare = if u.starts_with('?') {
-                msvc_qualified(u)?
-            } else {
-                let d = u.strip_prefix(['_', '@']).unwrap_or(u);
-                let (name, size) = d.rsplit_once('@')?;
-                (!name.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then(|| name.to_string())?
-            };
-            let value = provide.iter().find(|(n, _)| *n == bare).map(|(_, v)| v.clone())?;
+            let bare = if u.starts_with('?') { msvc_qualified(u)? } else { c_decorated(u)? };
+            // Symbols may carry one decoration while the call wants another (`@BreakBarrel@20`
+            // given, a C++ call's `?BreakBarrel@@YIXHHHHH@Z` undefined): the plain name decides.
+            let value = provide.iter().find(|(n, _)| *n == bare || c_decorated(n).is_some_and(|p| p == bare)).map(|(_, v)| v.clone())?;
             Some((u.clone(), value))
         })
         .collect()
+}
+
+/// The plain name a C decoration (`@f@4`, `_f@8`) stands for.
+fn c_decorated(name: &str) -> Option<String> {
+    let d = name.strip_prefix(['_', '@']).unwrap_or(name);
+    let (plain, size) = d.rsplit_once('@')?;
+    (!plain.is_empty() && !size.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then(|| plain.to_string())
 }
 
 fn undefined_names(output: &str) -> Vec<String> {
@@ -2170,6 +2173,10 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["@M_GetDir@4", "_M_GetDir@4", "?M_GetDir@@YIHH@Z"], "{got:?}");
         assert!(got.iter().all(|(_, v)| v == "L_401000"));
+        // Symbols that carry the C decoration serve a C++ call of the same name.
+        let given = vec![("@BreakBarrel@20".to_string(), "L_447cef".to_string())];
+        let got = decorated_slots(&["?BreakBarrel@@YIXHHHHH@Z".to_string()], &given);
+        assert_eq!(got, [("?BreakBarrel@@YIXHHHHH@Z".to_string(), "L_447cef".to_string())]);
     }
 
     /// An older split's context.h gets the hybrid guard round its INCLUDE_ASM and its guessed
