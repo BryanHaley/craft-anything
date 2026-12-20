@@ -225,6 +225,9 @@ pub struct RawImport {
     /// The functions are Thumb code (a Game Boy Advance cartridge): Ghidra decodes ARM unless its
     /// Thumb mode is set where each starts.
     pub thumb: bool,
+    /// Analyse only what the given functions reach: Ghidra's whole-program finders and data
+    /// passes are left off (a cartridge, mostly graphics, with every function given).
+    pub lean: bool,
 }
 
 impl RawImport {
@@ -237,6 +240,7 @@ impl RawImport {
             "labels": self.labels.iter().map(|(a, n, s)| serde_json::json!({"address": hex(*a), "name": n, "size": s})).collect::<Vec<_>>(),
             "blocks": self.blocks.iter().map(|(n, a, s)| serde_json::json!({"name": n, "address": hex(*a), "size": s})).collect::<Vec<_>>(),
             "thumb": self.thumb,
+            "lean": self.lean,
         })
         .to_string()
     }

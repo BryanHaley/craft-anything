@@ -60,7 +60,7 @@ pub fn deep_input(bytes: &[u8]) -> Option<DeepInput> {
                 bytes: image,
                 language: STOCK_68K.into(),
                 addons: Vec::new(),
-                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img), blocks: Vec::new(), thumb: false },
+                raw: RawImport { base: 0, functions, calls: Vec::new(), labels: data_labels(&img), blocks: Vec::new(), thumb: false, lean: false },
                 version: OTHER_VERSION.into(),
             })
         }
@@ -80,7 +80,7 @@ fn mac_input(img: Image) -> Option<DeepInput> {
         bytes: image,
         language: MAC_LANGUAGE.into(),
         addons: vec![language],
-        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img), blocks: Vec::new(), thumb: false },
+        raw: RawImport { base: 0, functions, calls: a5_calls(&img, &prog), labels: data_labels(&img), blocks: Vec::new(), thumb: false, lean: false },
         version: format!("{INPUT_VERSION}-{}", digest.get(..12).unwrap_or(&digest)),
     })
 }
@@ -112,7 +112,7 @@ pub fn raw_input(bytes: &[u8], raw: &crate::target::RawSpec, img: &Image, prog: 
     // Labels only where the ROM isn't: a ROM mapped at 0 has its own bytes there.
     let labels: Vec<_> = data_labels(img).into_iter().filter(|(a, _, _)| *a < base || *a >= end).collect();
     let blocks = if mac && base >= MAC_LOW_MEMORY { vec![("lowmem".to_string(), 0, MAC_LOW_MEMORY)] } else { Vec::new() };
-    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks, thumb: false }, version })
+    Some(DeepInput { bytes: bytes.to_vec(), language, addons, raw: RawImport { base, functions, calls: Vec::new(), labels, blocks, thumb: false, lean: false }, version })
 }
 
 /// Raw code for another processor (a Nintendo 64 or Game Boy Advance cartridge): Ghidra loads it
@@ -144,8 +144,8 @@ fn other_raw(bytes: &[u8], raw: &crate::target::RawSpec, prog: &Program) -> Opti
         bytes: bytes.to_vec(),
         language: language.to_string(),
         addons: Vec::new(),
-        raw: RawImport { base: raw.entry_point, functions, calls: Vec::new(), labels: Vec::new(), blocks: Vec::new(), thumb },
-        version: format!("raw-{name}-v1"),
+        raw: RawImport { base: raw.entry_point, functions, calls: Vec::new(), labels: Vec::new(), blocks: Vec::new(), thumb, lean: true },
+        version: format!("raw-{name}-v2"),
     })
 }
 
@@ -300,6 +300,7 @@ mod tests {
         assert_eq!((n64.raw.base, n64.language.as_str(), n64.raw.thumb), (0x8024_5000, "MIPS:BE:32:default", false));
         let gba = input("thumb", 0x800_0000);
         assert_eq!((gba.raw.base, gba.raw.thumb), (0x800_0000, true));
+        assert!(gba.raw.lean && n64.raw.lean, "a cartridge is analysed only as far as its functions reach");
         assert_ne!(n64.version, gba.version, "each is its own saved analysis");
     }
 

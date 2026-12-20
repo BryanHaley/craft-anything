@@ -32,6 +32,23 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
         "Aggressive Instruction Finder",
         "Embedded Media",
     };
+    // Whole-program finders and data passes, also off for a cartridge whose functions we give:
+    // over a 16 MB Game Boy Advance ROM, mostly graphics, they hadn't finished in 90 minutes.
+    // The given functions are still made, and decompiling one works it out by itself.
+    private static final String[] WHOLE_PROGRAM = {
+        "ASCII Strings",
+        "Function Start Search",
+        "Function Start Search After Code",
+        "Function Start Search After Data",
+        "ARM Aggressive Instruction Finder",
+        "ARM Constant Reference Analyzer",
+        "Create Address Tables",
+        "Function ID",
+        "Data Reference",
+        "Scalar Operand References",
+        "Non-Returning Functions - Discovered",
+        "Condense Filler Bytes",
+    };
 
     @Override
     public void run() throws Exception {
@@ -44,6 +61,15 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
         }
         String[] args = getScriptArgs();
         if (args.length > 0) {
+            JsonObject seeds = JsonParser.parseString(new String(Files.readAllBytes(Paths.get(args[0])), StandardCharsets.UTF_8)).getAsJsonObject();
+            if (seeds.has("lean") && seeds.get("lean").getAsBoolean()) {
+                for (String name : WHOLE_PROGRAM) {
+                    if (options.containsKey(name)) {
+                        setAnalysisOption(currentProgram, name, "false");
+                        println("Craft Anything: skipping " + name);
+                    }
+                }
+            }
             seed(args[0]);
         }
     }
@@ -66,15 +92,25 @@ public class CraftAnythingFastAnalysis extends GhidraScript {
         JsonArray functions = seeds.getAsJsonArray("functions");
         // Thumb code (a Game Boy Advance cartridge) decodes as ARM unless Thumb mode is set first.
         Register thumbMode = seeds.has("thumb") && seeds.get("thumb").getAsBoolean() ? currentProgram.getRegister("TMode") : null;
+        // Thumb mode is set at every function before any is disassembled: set as each was reached,
+        // it conflicted with the instructions an earlier one's disassembly had already made there.
+        if (functions != null && thumbMode != null) {
+            for (JsonElement e : functions) {
+                Address a = at(e.getAsJsonObject(), "address");
+                if (a == null || currentProgram.getMemory().getBlock(a) == null) continue;
+                try {
+                    currentProgram.getProgramContext().setValue(thumbMode, a, a, BigInteger.ONE);
+                } catch (Exception ex) {
+                    println("Craft Anything: couldn't set Thumb mode at " + a + ": " + ex.getMessage());
+                }
+            }
+        }
         if (functions != null) {
             for (JsonElement e : functions) {
                 if (monitor.isCancelled()) break;
                 JsonObject f = e.getAsJsonObject();
                 Address a = at(f, "address");
                 if (a == null || currentProgram.getMemory().getBlock(a) == null) continue;
-                if (thumbMode != null) {
-                    currentProgram.getProgramContext().setValue(thumbMode, a, a, BigInteger.ONE);
-                }
                 if (currentProgram.getListing().getInstructionAt(a) == null) {
                     new DisassembleCommand(a, null, true).applyTo(currentProgram, monitor);
                 }
