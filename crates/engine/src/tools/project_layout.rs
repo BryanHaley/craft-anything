@@ -79,9 +79,11 @@ impl SortMove {
 fn belongs(name: &str) -> bool {
     name.eq_ignore_ascii_case(MANIFEST)
         || [OS_REBUILD, OS_BIN, "scratch", OS_SOURCE, OS_SUPPORTING, OS_SUPPORT, OS_TOOLS].iter().any(|n| name.eq_ignore_ascii_case(n))
-        // A file the person keeps beside the project's own for git, and craft.json's atomic write.
+        // A file the person keeps beside the project's own for git, and craft.json's atomic write
+        // (its temporary copy, which a closed app can leave behind, is the app's, not the builder's).
         || [".git", ".gitignore", ".gitattributes"].iter().any(|n| name.eq_ignore_ascii_case(n))
         || name.starts_with(".craft.json")
+        || name.starts_with(".craft-anything.tmp-")
 }
 
 /// What's at the top of `ws` outside the layout, by name, sorted. None for an app edited in place,
@@ -255,6 +257,7 @@ mod tests {
         std::fs::write(ws.root.join("notes.txt"), "n").unwrap();
         std::fs::create_dir(ws.root.join("SDK")).unwrap();
         std::fs::write(ws.root.join("other.exe"), b"MZ").unwrap();
+        std::fs::write(ws.root.join(".craft-anything.tmp-1-0"), b"{}").unwrap();
         ws.manifest.target = TargetRef::Local { path: ws.root.join("other.exe") };
         assert_eq!(loose(&ws), ["notes.txt", "other.exe", "SDK"]);
         assert!(!problems(&ws).is_empty());

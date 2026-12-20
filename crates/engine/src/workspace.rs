@@ -634,6 +634,12 @@ pub struct Manifest {
     /// don't count in the share. The person's, like the goal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_exclude: Vec<String>,
+    /// Small model mode for instruction matching ([`SmallModelMode`]): when set, Craft Anything
+    /// picks each function, gives it to the model in a session of its own with only what that
+    /// function needs, and does all the file work itself. Off (none) keeps the one builder
+    /// conversation. The person's, like the goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_small_model: Option<SmallModelMode>,
     /// Where the original was when it was copied into source/: Clean room keeps the builder away
     /// from it there too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -683,6 +689,28 @@ pub struct MatchGoal {
     /// Check rounds, at least 1.
     pub stall_rounds: u32,
 }
+
+/// Instruction matching in small model mode: Craft Anything, not the model, works through the
+/// program a function at a time, each in a fresh session holding only that function's
+/// disassembly, the declarations it touches and its compiler, and splices, builds and scores
+/// each answer itself. For a model that loses its place in the whole program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SmallModelMode {
+    /// The most answers a function's session gets before its best one is kept and the next
+    /// function starts.
+    pub attempts: u32,
+}
+
+impl Default for SmallModelMode {
+    fn default() -> Self {
+        SmallModelMode { attempts: SMALL_MODEL_ATTEMPTS }
+    }
+}
+
+/// How many answers a function gets in small model mode unless the person says otherwise.
+pub const SMALL_MODEL_ATTEMPTS: u32 = 8;
+/// The most answers a function may be given in small model mode.
+pub const MAX_SMALL_MODEL_ATTEMPTS: u32 = 50;
 
 /// A check the person sets for their project: a command line, run in the project's folder each
 /// check round (and when the builder checks its own work), that passes when it exits 0. Its output
@@ -752,6 +780,7 @@ impl Manifest {
             check: None,
             matching: None,
             match_exclude: Vec::new(),
+            match_small_model: None,
             original_from: None,
         }
     }
@@ -781,6 +810,7 @@ impl Manifest {
         self.check.clone_from(&other.check);
         self.matching = other.matching;
         self.match_exclude.clone_from(&other.match_exclude);
+        self.match_small_model = other.match_small_model;
     }
 }
 

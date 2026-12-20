@@ -58,6 +58,7 @@ const EXCERPT: usize = 1_500;
 pub(crate) mod hybrid;
 mod library;
 pub mod roadmap;
+pub mod small_model;
 pub mod whole;
 pub use library::{LIBRARY, LIBRARY_TOOL, LibraryRecord, read_library};
 

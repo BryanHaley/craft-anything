@@ -101,6 +101,9 @@ pub struct MakeDraft {
     /// set on Make; `None`: Settings' match goal.
     #[serde(default)]
     pub match_goal: Option<f64>,
+    /// Small model mode for the matching rebuild (off unless the person turns it on).
+    #[serde(default)]
+    pub match_small_model: bool,
 }
 
 impl Default for MakeDraft {
@@ -130,6 +133,7 @@ impl Default for MakeDraft {
             matching: false,
             match_programs: Vec::new(),
             match_goal: None,
+            match_small_model: false,
         }
     }
 }

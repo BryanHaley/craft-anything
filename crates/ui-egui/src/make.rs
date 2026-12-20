@@ -415,11 +415,14 @@ pub fn match_folder_picked(app: &mut CraftApp, folder: std::path::PathBuf) {
         Ok(FolderState::Project | FolderState::Empty) => (None, None),
         Err(e) => return app.toast(e.for_people(), true),
     };
-    // A folder that's already a matching project shows the goal it's held to.
-    let held = workspace::Workspace::open(&folder).ok().and_then(|w| w.manifest.matching).map(|g| g.goal);
+    // A folder that's already a matching project shows the goal it's held to, and whether small
+    // model mode is on for it.
+    let was = workspace::Workspace::open(&folder).ok().map(|w| w.manifest);
+    let held = was.as_ref().and_then(|w| w.matching).map(|g| g.goal);
     let m = &mut app.state.make;
     m.target = TargetRef::Local { path: program };
     m.match_goal = held;
+    m.match_small_model = was.is_some_and(|w| w.match_small_model.is_some());
     (m.matching, m.match_programs) = (true, programs);
     (m.game, m.os, m.os_here, m.editing_url, m.builder, m.found) = (false, false, false, false, None, None);
     m.url.clear();
@@ -452,12 +455,28 @@ pub fn match_goal_field(ui: &mut Ui, goal: &mut f64) -> egui::Response {
     field
 }
 
+/// Small model mode for an instruction-matching rebuild (project_match_set's `small_model`), with
+/// what it does said under it. The response's `changed` is true when the person switched it.
+pub fn small_model_toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let toggle = widgets::toggle(ui, on, "Small model mode");
+    ui.label(
+        RichText::new(tr(
+            "For a small local model: it gets one function at a time to translate to C, and that's all it does. Craft Anything prepares the split itself, and the later steps (grouping functions into files, the build system and other whole-program work) are skipped. Takes effect when the build next starts.",
+        ))
+        .size(theme::SMALL)
+        .color(t.text_faint),
+    );
+    toggle
+}
+
 /// Another kind of start than "Matching rebuild": its folder was the project's, so it goes too.
 pub fn leave_matching(m: &mut MakeDraft) {
     if std::mem::take(&mut m.matching) {
         (m.folder, m.folder_files, m.folder_stack, m.existing) = (None, None, None, None);
         m.match_programs.clear();
         m.match_goal = None;
+        m.match_small_model = false;
     }
 }
 
@@ -578,6 +597,8 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
             if match_goal_field(ui, &mut goal).changed() {
                 m.match_goal = Some(goal);
             }
+            ui.add_space(theme::space::XS);
+            small_model_toggle(ui, &mut m.match_small_model);
         }
         if m.os {
             // What the project will hold (workspace::Layout::Os); a folder already laid out so is used as it is.

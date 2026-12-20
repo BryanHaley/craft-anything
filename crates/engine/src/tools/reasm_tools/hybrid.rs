@@ -204,13 +204,13 @@ fn address(s: &str) -> Option<u64> {
 /// The address in a name that carries one (`A_10018650`, `sub_10008990`, `FUN_10008990`,
 /// `DAT_1001f040`): such a symbol's address is its name's, whatever value was given for it (FDNY's
 /// builder sent every value as `": 268535376"` and the build failed on the first).
-fn address_in_name(name: &str) -> Option<u64> {
+pub(super) fn address_in_name(name: &str) -> Option<u64> {
     let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
-fn symbol_ok(s: &str) -> bool {
+pub(super) fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
 }
 
@@ -309,6 +309,7 @@ fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let folder = folder_of(&p.folder)?;
     let mut m = load_manifest(&folder)?;
     let (compiler, flags, flags_from, best_effort) = set_up(ctx, &folder)?;
+    context_for_hybrid(&folder)?;
     let mut rec = load_record(&folder)?.unwrap_or(Record {
         version: RECORD_VERSION,
         compiler: compiler.clone(),
@@ -754,6 +755,33 @@ fn inline_assembly(source: &Path, persons: &BTreeSet<String>) -> Option<String> 
         .map(|(w, at, _)| format!("{at}: {w}"))
 }
 
+/// The `INCLUDE_ASM` line of a split made before hybrid builds left it out.
+const OLD_ASM_MACRO: &str =
+    "/* A function still in assembly: its file, assembled where the C file is. */\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n";
+
+/// A split's `include/context.h` from before hybrid builds left its `INCLUDE_ASM` and guessed
+/// declarations out, brought up to the split's layout now, so a file of the split that still
+/// holds other functions' `INCLUDE_ASM` lines compiles with the original's compiler (VC7 can't
+/// read GNU `__asm__`: FDNY's D3DDrv.dll split failed every small-model answer this way).
+fn context_for_hybrid(folder: &Path) -> Result<(), ToolError> {
+    let path = folder.join("include").join("context.h");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
+    let Some(updated) = context_updated(&text) else { return Ok(()) };
+    write(&path, updated.as_bytes())
+}
+
+/// [`context_for_hybrid`]'s text, or `None` when it's already of the new layout (or not the split's own).
+fn context_updated(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    if text.contains(HYBRID_DEFINE) || !text.contains(OLD_ASM_MACRO) || !text.trim_end().ends_with("#endif") {
+        return None;
+    }
+    let new_macro = "/* A function still in assembly: its file, assembled where the C file is. A hybrid build (CRAFT_HYBRID) links it from its assembly instead, so there it is nothing. */\n#ifdef CRAFT_HYBRID\n#define INCLUDE_ASM(file)\n#else\n#define INCLUDE_ASM(file) __asm__(\".include \\\"\" file \"\\\"\")\n#endif\n/* Guessed declarations, for the skeleton build only: in C, declare a function you call with its real types. */\n#ifndef CRAFT_HYBRID\n";
+    let body = text.replacen(OLD_ASM_MACRO, new_macro, 1);
+    let end = body.trim_end().len() - "#endif".len();
+    Some(format!("{}#endif\n#endif\n", &body[..end]))
+}
+
 /// The split's macro for a function still in assembly (`include/context.h`).
 pub(crate) const SPLIT_ASM_MACRO: &str = "INCLUDE_ASM";
 
@@ -922,6 +950,32 @@ fn without_strings(line: &str) -> String {
 }
 
 /// The global names an ELF object defines; none when it can't be read.
+/// The names the C function at `entry` uses and doesn't define, read from its compiled object's
+/// symbol table (the compiler's own object, or the ELF made from it): decorated as the compiler
+/// wrote them, so a C++ file's are Microsoft's mangled names.
+pub(super) fn object_undefined(folder: &Path, entry: u64) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let dir = folder.join(Layout::Hybrid.dir());
+    let stem = format!("c_{entry:x}.");
+    let Ok(list) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = BTreeSet::new();
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&stem) || name.ends_with(".kept.o") {
+            continue;
+        }
+        let Ok(data) = std::fs::read(e.path()) else { continue };
+        let Ok(file) = object::File::parse(&*data) else { continue };
+        out.extend(
+            file.symbols()
+                .filter(|s| s.is_undefined() && s.is_global())
+                .filter_map(|s| s.name().ok().filter(|n| !n.is_empty()).map(str::to_string))
+                .take(10_000),
+        );
+    }
+    out.into_iter().collect()
+}
+
 fn defined_globals(path: &Path) -> Vec<String> {
     use object::{Object, ObjectSymbol};
     let Ok(data) = std::fs::read(path) else { return Vec::new() };
@@ -967,7 +1021,7 @@ fn mangled_name(given: &str, defined: &[String]) -> Option<String> {
 /// A Microsoft C++ name's function with its classes and namespaces (`?Read@ByteStream@@QAEHXZ`
 /// is `ByteStream::Read`; `??0X@@…` and `??1X@@…` are `X::X` and `X::~X`); `None` for other names,
 /// and for templates and operators.
-fn msvc_qualified(decorated: &str) -> Option<String> {
+pub(super) fn msvc_qualified(decorated: &str) -> Option<String> {
     let rest = decorated.strip_prefix('?')?;
     let (special, rest) = match rest.get(..2) {
         Some("?0") => (Some(false), &rest[2..]),
@@ -990,14 +1044,14 @@ fn msvc_qualified(decorated: &str) -> Option<String> {
 
 /// Whether a split's own source is C++: its files in `src/` are named for the program's source
 /// files, so one of them `.cpp` (or `.cc`, `.cxx`) says the program was written in C++.
-fn split_is_cpp(folder: &Path) -> bool {
+pub(super) fn split_is_cpp(folder: &Path) -> bool {
     std::fs::read_dir(folder.join("src"))
         .map(|d| d.flatten().any(|e| craft_anything_analysis::reasm_context::is_cpp_file(&e.file_name().to_string_lossy())))
         .unwrap_or(false)
 }
 
 /// Whether a source file is compiled as C++: a C++ file's, and a header's in a C++ program.
-fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
+pub(super) fn compiled_as_cpp(source: &str, program_cpp: bool) -> bool {
     let ext = Path::new(source).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => true,
@@ -1051,9 +1105,10 @@ fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> 
     Vec::new()
 }
 
-/// `symbol`: the function's name in the object, the one name it keeps global: the object's other
-/// definitions (constants, inline helpers, string literals) are its own, as another C function's
-/// object may define the same.
+/// `symbol`: the function's name in the object, kept global. The hybrid's other C functions stay
+/// global but weak where the object defines them too, so a call to one reaches its own object's.
+/// The object's other definitions (constants, inline helpers, string literals) are its own, as
+/// another C function's object may define the same.
 fn compile(
     folder: &Path,
     m: &Manifest,
@@ -1179,8 +1234,26 @@ fn compile(
         ));
         return Ok(out);
     }
+    // Another C function of the hybrid that this object defines too is kept global but weak: a
+    // file that defines several of the program's functions gives each one's object a copy of the
+    // others, and made local, a call to one went to that copy, beside the caller, instead of to the
+    // function's own place (FDNY's THandle_Create, 105 of 105, fell to 103 when Create3DTHandle
+    // joined its file). Weak, it yields to the object compiled for its own entry.
     let kept = format!("{stem}.kept.o");
-    let argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}"), object.clone(), kept.clone()];
+    let msvc_x86 = rec.compiler.family == "msvc" && m.processor.eq_ignore_ascii_case("x86");
+    let shared: Vec<String> = rec
+        .functions
+        .iter()
+        .filter(|g| g.entry != f.entry && g.from == "c")
+        .map(|g| object_name(&if msvc_x86 { format!("_{}", g.symbol) } else { g.symbol.clone() }, &g.symbol, &defined))
+        .filter(|n| n.as_str() != symbol && defined.contains(n))
+        .collect();
+    let mut argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}")];
+    for n in &shared {
+        argv.push(format!("--keep-global-symbol={n}"));
+        argv.push(format!("--weaken-symbol={n}"));
+    }
+    argv.extend([object.clone(), kept.clone()]);
     let _ = std::fs::remove_file(folder.join(&kept));
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
     out.commands.push(argv.clone());
@@ -2097,6 +2170,20 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["@M_GetDir@4", "_M_GetDir@4", "?M_GetDir@@YIHH@Z"], "{got:?}");
         assert!(got.iter().all(|(_, v)| v == "L_401000"));
+    }
+
+    /// An older split's context.h gets the hybrid guard round its INCLUDE_ASM and its guessed
+    /// declarations, and is left alone once it has it.
+    #[test]
+    fn an_older_splits_context_is_brought_up_to_the_hybrid_layout() {
+        let old =
+            format!("#ifndef CONTEXT_H\n#define CONTEXT_H\ntypedef unsigned int reg_t;\n{OLD_ASM_MACRO}\n/* 0x10: no name */\nreg_t sub_10(void);\n#endif\n");
+        let new = super::context_updated(&old).expect("updated");
+        let guard = new.find("#ifdef CRAFT_HYBRID\n#define INCLUDE_ASM(file)\n#else").expect("INCLUDE_ASM is nothing in a hybrid build");
+        let hidden = new.find("#ifndef CRAFT_HYBRID").expect("guessed declarations are kept out of it");
+        assert!(guard < hidden && hidden < new.find("reg_t sub_10").unwrap_or(0));
+        assert_eq!(new.matches("#endif").count(), old.matches("#endif").count() + 2);
+        assert_eq!(super::context_updated(&new), None);
     }
 
     use super::*;
