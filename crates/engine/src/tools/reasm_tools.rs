@@ -304,6 +304,19 @@ fn toolchain(ctx: &Ctx<'_>, mode: Mode, deadline: Instant) -> Result<Tools, Tool
                 args: vec!["-march=vr4300".into(), "-mabi=32".into(), endian.into(), "-mno-shared".into(), "-no-pad-sections".into()],
             }
         }
+        Mode::Ppc32 | Mode::M68k => {
+            let (names, args, package): (&[&str], &[&str], &str) = if mode == Mode::Ppc32 {
+                (&["powerpc-linux-gnu-as", "powerpc-eabi-as"], &["-mgekko", "-mbig", "-no-pad-sections"], "binutils-powerpc-linux-gnu")
+            } else {
+                (&["m68k-linux-gnu-as", "m68k-elf-as", "m68k-apple-macos-as"], &["-m68000", "--no-pad-sections"], "binutils-m68k-linux-gnu, or Retro68")
+            };
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
+            let (distro, path) = names.iter().find_map(|n| compilers::wsl_program(n, left, &cancel_of(ctx))).ok_or_else(|| {
+                ToolError::new(ErrorCode::NotFound, format!("No WSL distribution here has {}, which assembles {}", names.join(" or "), mode.name()))
+                    .with_remediation(format!("Install GNU binutils for it in WSL (Ubuntu: {package})."))
+            })?;
+            Assembler { kind: "gnu-as".into(), program: path, runs_in: format!("wsl:{distro}"), args: args.iter().map(|s| s.to_string()).collect() }
+        }
         m => return Err(ToolError::invalid(format!("{} instructions can't be split into assembly yet", m.name()))),
     };
     Ok((asm, linker, objcopy))
@@ -353,6 +366,27 @@ fn skeleton_compiler(ctx: &Ctx<'_>, mode: Mode, deadline: Instant) -> Result<Ass
                     .map(|s| s.to_string())
                     .chain(["-mno-abicalls", "-fno-pic", "-G0", "-march=vr4300", "-mabi=32", "-mfp32", endian].map(String::from))
                     .collect(),
+            })
+        }
+        Mode::Ppc32 | Mode::M68k => {
+            let (names, args, package): (&[&str], &[&str], &str) = if mode == Mode::Ppc32 {
+                (&["powerpc-linux-gnu-gcc", "powerpc-eabi-gcc"], &["-mcpu=750", "-fno-pic", "-msdata=none", "-G0"], "gcc-powerpc-linux-gnu")
+            } else {
+                (&["m68k-linux-gnu-gcc", "m68k-elf-gcc", "m68k-apple-macos-gcc"], &["-m68000", "-fno-pic"], "gcc-m68k-linux-gnu, or Retro68")
+            };
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(120));
+            let (distro, path) = names.iter().find_map(|n| compilers::wsl_program(n, left, &cancel_of(ctx))).ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::NotFound,
+                    format!("No WSL distribution here has {}, which compiles the {} skeletons", names.join(" or "), mode.name()),
+                )
+                .with_remediation(format!("Install GCC for it in WSL (Ubuntu: {package})."))
+            })?;
+            Ok(Assembler {
+                kind: "gcc".into(),
+                program: path,
+                runs_in: format!("wsl:{distro}"),
+                args: C_ARGS.iter().chain(args.iter()).map(|s| s.to_string()).collect(),
             })
         }
         m => Err(ToolError::invalid(format!("no compiler for {} skeletons", m.name()))),

@@ -21,6 +21,7 @@ pub mod decompress;
 pub mod der;
 pub mod dex;
 pub mod dex_ops;
+pub mod dol;
 pub mod dos;
 pub mod dotnet;
 pub mod dotnet_bundle;

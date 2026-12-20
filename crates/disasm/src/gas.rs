@@ -38,6 +38,9 @@ pub fn prelude(mode: Mode) -> Option<&'static str> {
         Mode::T32 => "\t.syntax unified\n\t.thumb\n",
         Mode::A32 => "\t.syntax unified\n\t.arm\n",
         m if m.is_mips() => "\t.set noreorder\n\t.set noat\n",
+        // Gekko's paired singles need the assembler's -mgekko; registers are written as numbers.
+        Mode::Ppc32 => "\t.machine gekko\n",
+        Mode::M68k => "\t.arch 68000\n",
         _ => return None,
     })
 }
@@ -368,7 +371,7 @@ mod tests {
             }
             assert!(line(mode, &[], 0, &none).is_none());
         }
-        assert!(line(Mode::M68k, &[0x4E, 0x75], 0, &none).is_none());
+        assert!(line(Mode::Rv32, &[0x67, 0x80, 0, 0], 0, &none).is_none());
         assert_eq!(bytes_line(&[1, 0xAB]), "\t.byte 0x01, 0xab");
     }
 }

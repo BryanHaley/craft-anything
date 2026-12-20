@@ -437,7 +437,9 @@ pub fn wsl_program(name: &str, timeout: Duration, cancel: &Cancel) -> Option<(St
         }
         let c = cancel.clone();
         let out = Process::new("wsl.exe")
-            .args(["-d", distro.as_str(), "--exec", "sh", "-c", &format!("command -v {name}")])
+            // Retro68 (classic Mac 68k and PowerPC) builds its tools in ~/Retro68-build and leaves
+            // them off PATH.
+            .args(["-d", distro.as_str(), "--exec", "sh", "-c", &format!("PATH=\"$PATH:$HOME/Retro68-build/toolchain/bin\" command -v {name}")])
             .timeout(left.min(Duration::from_secs(WSL_SECONDS)))
             .stdout_cap(4 << 10)
             .cancel_when(move || c())

@@ -75,8 +75,12 @@ pub fn facts(img: &Image, in_code: &dyn Fn(u64) -> bool) -> Facts {
         craft_anything_formats::Format::Pe => pe(d, in_code),
         craft_anything_formats::Format::Elf if img.bin.bits == 64 && img.bin.little_endian => elf64(img, d, in_code),
         craft_anything_formats::Format::Raw => raw(img),
+        craft_anything_formats::Format::Dol => dol(img),
         _ => Facts {
-            notes: vec![format!("A {:?} program gets no moved layout: only PE, 64-bit little-endian ELF and headerless programs do", img.bin.format)],
+            notes: vec![format!(
+                "A {:?} program gets no moved layout: only PE, 64-bit little-endian ELF, GameCube DOL and headerless programs do",
+                img.bin.format
+            )],
             ..Facts::default()
         },
     }
@@ -93,6 +97,22 @@ fn raw(img: &Image) -> Facts {
     f.moved_align = 4;
     f.notes.push(
         "A file with no headers gets its moved code after its end: the moved build runs only where the whole file is mapped at its address (a Game Boy Advance cartridge); where the program copies its code in itself (a Nintendo 64 game), it is for building and comparing"
+            .into(),
+    );
+    f
+}
+
+/// A GameCube or Wii DOL: its moved code goes after the last section it loads (its zeroed area
+/// included) and after the file's end. The header isn't rewritten, so the moved build is for
+/// building and comparing, not for running.
+fn dol(img: &Image) -> Facts {
+    let mut f = Facts::default();
+    let Some(end) = img.bin.sections.iter().map(|s| s.addr.saturating_add(s.size)).max() else { return f };
+    f.moving = img.bin.sections.iter().filter(|s| s.exec).map(|s| (s.addr, s.addr.saturating_add(s.size))).collect();
+    f.moved_at = Some((align_up(end, 0x100), align_up(img.data.len() as u64, 0x100)));
+    f.moved_align = 4;
+    f.notes.push(
+        "A DOL's moved code goes after everything it loads; its header isn't rewritten, so the moved build is for building and comparing, not for running"
             .into(),
     );
     f

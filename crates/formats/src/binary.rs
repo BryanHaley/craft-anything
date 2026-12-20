@@ -33,6 +33,8 @@ pub enum Format {
     AmigaHunk,
     AtariPrg,
     MegaDriveRom,
+    /// A GameCube or Wii program (`main.dol`).
+    Dol,
     Raw,
 }
 
@@ -50,6 +52,7 @@ impl Format {
             Format::AmigaHunk => "Amiga program (hunk format)",
             Format::AtariPrg => "Atari ST program (GEMDOS)",
             Format::MegaDriveRom => "Sega Mega Drive / Genesis ROM",
+            Format::Dol => "GameCube / Wii program (DOL)",
             Format::Raw => "raw machine code",
         }
     }
@@ -668,6 +671,9 @@ pub fn parse_binary(data: &[u8]) -> Result<Binary, FormatError> {
     }
     if crate::m68k_load::is_mega_drive(data) {
         return crate::m68k_load::mega_drive(data);
+    }
+    if crate::dol::is_dol(data) {
+        return crate::dol::dol(data);
     }
     match parse_object(data, 0) {
         Err(e) if crate::m68k_load::is_mac_application(data) => crate::m68k_load::mac_application(data).map_err(|_| e),

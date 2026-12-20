@@ -184,6 +184,7 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
         Format::AmigaHunk => "AmigaOS",
         Format::AtariPrg => "Atari TOS",
         Format::MegaDriveRom => "Sega Mega Drive / Genesis (no operating system)",
+        Format::Dol => "Nintendo GameCube / Wii (no operating system)",
         Format::Raw => "no operating system (raw code)",
     };
     let what = match bin.kind {
