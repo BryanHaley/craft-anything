@@ -1843,6 +1843,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         let undefined = undefined_names(why);
         let mut slots = import_slots(folder, m, &undefined);
         slots.extend(decorated_slots(&undefined, &provide));
+        slots.extend(runtime_slots(folder, m, &undefined, &provide));
         // MSVC reads the exception chain's head at fs:[0] through this name: an absolute 0
         // (LEGO Island's C++ constructors).
         if undefined.iter().any(|u| u == "__except_list") {
@@ -1875,6 +1876,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             let undefined = undefined_names(why);
             slots = import_slots(folder, m, &undefined);
             slots.extend(decorated_slots(&undefined, &provide));
+            slots.extend(runtime_slots(folder, m, &undefined, &provide));
             if undefined.iter().any(|u| u == "__except_list") {
                 slots.push(("__except_list".into(), "0".into()));
             }
@@ -2027,6 +2029,43 @@ fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(Strin
             let slot = imports.iter().find(|i| i.name.as_deref() == Some(base))?;
             symbol_value(m, slot.slot_va).ok().map(|v| (u.clone(), v))
         })
+        .collect()
+}
+
+/// One runtime object's other names: `chkstk.obj` defines `__alloca_probe` at `__chkstk`, which
+/// is the one the split's library list names.
+const RUNTIME_ALIASES: &[(&str, &str)] = &[("__alloca_probe", "__chkstk"), ("__chkstk", "__alloca_probe")];
+
+/// The runtime's names a link asked for that the split names otherwise or not at all: another name
+/// of a library function it gives ([`RUNTIME_ALIASES`]), and /GS's cookie and check, which are
+/// data and a function too short to be found as library code. FDNY's D3DDrv C built with /GS
+/// failed to link on `___security_cookie` with both in the original.
+fn runtime_slots(folder: &Path, m: &Manifest, undefined: &[String], provide: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = alias_slots(undefined, provide);
+    let wanted = |n: &str| undefined.iter().any(|u| u == n) && !provide.iter().any(|(p, _)| p == n);
+    let names = [("___security_cookie", true), ("@__security_check_cookie@4", false)];
+    if !names.iter().any(|(n, _)| wanted(n)) {
+        return out;
+    }
+    let Ok(data) = std::fs::read(folder.join("original.bin")) else { return out };
+    let Ok(b) = craft_anything_formats::parse_binary(&data) else { return out };
+    let Some((cookie, check)) = craft_anything_formats::toolchain::flags::cookie_check(&b, &data) else { return out };
+    for (name, is_cookie) in names {
+        if wanted(name)
+            && let Ok(v) = symbol_value(m, if is_cookie { cookie } else { check })
+        {
+            out.push((name.to_string(), v));
+        }
+    }
+    out
+}
+
+/// The undefined names that are another name of a runtime function the hybrid gives.
+fn alias_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(String, String)> {
+    RUNTIME_ALIASES
+        .iter()
+        .filter(|(a, _)| undefined.iter().any(|u| u == a) && !provide.iter().any(|(n, _)| n == a))
+        .filter_map(|(a, b)| provide.iter().find(|(n, _)| n == b).map(|(_, v)| (a.to_string(), v.clone())))
         .collect()
 }
 
@@ -2630,6 +2669,10 @@ mod tests {
         );
         // And the link's word for it is read back as the C's.
         assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        // C built with /GS asks for __chkstk by its other name; the library list gives the first.
+        let given = vec![("__chkstk".to_string(), "0x1000e530".to_string())];
+        assert_eq!(alias_slots(&["__alloca_probe".to_string()], &given), [("__alloca_probe".to_string(), "0x1000e530".to_string())]);
+        assert!(alias_slots(&["__chkstk".to_string()], &given).is_empty(), "a name given isn't given twice");
         // A decorated name is quoted, or the script doesn't parse.
         let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into() };
         let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())], &[]).unwrap_or_default();
