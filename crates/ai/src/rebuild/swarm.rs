@@ -648,7 +648,7 @@ impl Worker {
     }
 
     /// Put every answer in `placed` into the split and build once: `true` when it built and each
-    /// scores at least what it did alone with nothing that matched broken; else the split is put
+    /// scores at least what it did alone with no other function matching less; else the split is put
     /// back as it was and `false`. One answer alone goes the one-at-a-time way, which also gives a
     /// failed link's names their addresses.
     fn swarm_merge_together(&self, base: &Path, placed: &[(sm::Next, Answered)]) -> Result<bool, ToolError> {
@@ -656,7 +656,7 @@ impl Worker {
             return Ok(false);
         }
         let snapshot = Snapshot::take(base)?;
-        let matched_before = smm::matched_now(base);
+        let scored_before = smm::scored_now(base);
         let mut held = true;
         for (found, a) in placed {
             let next = pending(base, found.entry)?.unwrap_or_else(|| found.clone());
@@ -691,7 +691,7 @@ impl Worker {
                 && placed.iter().all(|(next, a)| {
                     let at = next.entry;
                     let (m0, o0) = a.best.unwrap_or((0, 1));
-                    matches!(smm::built_from(&v, &format!("{at:#x}"), &matched_before),
+                    matches!(smm::built_from(&v, &format!("{at:#x}"), &scored_before),
                         Built::Scored { matched, out_of, broke, .. } if broke.is_empty() && smm::share(matched, out_of) >= smm::share(m0, o0))
                 });
         }
