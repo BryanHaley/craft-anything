@@ -641,6 +641,62 @@ pub struct DataRef {
     pub declaration: Option<String>,
 }
 
+/// A constant the function reads from the program's read-only data by its address.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Constant {
+    pub address: u64,
+    /// "float" or "double", from the instruction that reads it.
+    pub ty: &'static str,
+    /// Its value, written as a C literal.
+    pub value: String,
+}
+
+/// The floating-point constants `asm` reads from read-only data in `data` (the original program)
+/// by a bare address (`fmull 0x4e3988`), each once, with its value. FDNY's answers loaded them
+/// through casts of the address (`*(float *)0x4e3988`), the wrong width and a load that can alias
+/// the function's stores; its compiler had folded a literal there.
+pub fn constants_read(asm: &str, data: &[u8]) -> Vec<Constant> {
+    let Ok(bin) = craft_anything_formats::parse_binary(data) else { return Vec::new() };
+    constants_in(asm, |address, len| {
+        let s = bin.sections.iter().find(|s| !s.write && !s.exec && address >= s.addr && address - s.addr < s.file_size)?;
+        let at = usize::try_from(s.file_offset? + (address - s.addr)).ok()?;
+        data.get(at..at.checked_add(len)?)
+    })
+}
+
+/// [`constants_read`], with `read` giving the bytes at an address in read-only data.
+fn constants_in<'a>(asm: &str, read: impl Fn(u64, usize) -> Option<&'a [u8]>) -> Vec<Constant> {
+    let Ok(re) = regex::Regex::new(r"\t([a-z]+)\s+(?:%ds:)?(0x[0-9a-f]{4,16})\s*(?:,|$)") else { return Vec::new() };
+    let mut out: Vec<Constant> = Vec::new();
+    for line in asm.lines() {
+        let Some(c) = re.captures(line) else { continue };
+        let op = &c[1];
+        let ty = match op {
+            "flds" | "fadds" | "fsubs" | "fsubrs" | "fmuls" | "fdivs" | "fdivrs" | "fcoms" | "fcomps" => "float",
+            "fldl" | "faddl" | "fsubl" | "fsubrl" | "fmull" | "fdivl" | "fdivrl" | "fcoml" | "fcompl" => "double",
+            o if o.ends_with("ss") && o.len() > 3 => "float",
+            o if o.ends_with("sd") && o.len() > 3 => "double",
+            _ => continue,
+        };
+        let Ok(address) = u64::from_str_radix(c[2].trim_start_matches("0x"), 16) else { continue };
+        if out.iter().any(|k| k.address == address) {
+            continue;
+        }
+        let value = if ty == "float" {
+            read(address, 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(f32::from_le_bytes).filter(|v| v.is_finite()).map(|v| format!("{v:?}f"))
+        } else {
+            read(address, 8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(f64::from_le_bytes).filter(|v| v.is_finite()).map(|v| format!("{v:?}"))
+        };
+        if let Some(value) = value {
+            out.push(Constant { address, ty, value });
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
 /// Everything one function's session starts with, and nothing else.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Brief {
@@ -652,6 +708,8 @@ pub struct Brief {
     pub calls: Vec<Callee>,
     /// The data it reads or writes directly, by the names to declare them with.
     pub data: Vec<DataRef>,
+    /// The floating-point constants it reads from read-only data.
+    pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
     pub declarations: String,
     /// The compiler and its flags, as hybrid.json has them.
@@ -807,6 +865,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
+        constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations: cut(&declarations.join("\n\n"), DECLARATION_BYTES),
         compiler,
         language,
@@ -1274,6 +1333,23 @@ pub fn look_up(folder: &Path, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a
+    /// float), once, and only from read-only data.
+    #[test]
+    fn constants_are_read_at_their_instructions_width() {
+        let asm = "/* 1 */\tfmull 0x4e3988\n/* 2 */\tfsubs 0x4dfc24\n/* 3 */\tfmull 0x4e3988\n/* 4 */\tflds 0x500000\n/* 5 */\tmovl 0x4dfc24,%eax\n";
+        let (d, f) = ((-0.0015625f64).to_le_bytes(), 1.0f32.to_le_bytes());
+        let read = |a: u64, n: usize| -> Option<&[u8]> {
+            match a {
+                0x4e3988 => d.get(..n),
+                0x4dfc24 => f.get(..n),
+                _ => None,
+            }
+        };
+        let found: Vec<(u64, &str, String)> = constants_in(asm, read).into_iter().map(|k| (k.address, k.ty, k.value)).collect();
+        assert_eq!(found, [(0x4e3988, "double", "-0.0015625".to_string()), (0x4dfc24, "float", "1.0f".to_string())]);
+    }
+
     use super::*;
 
     const SPLIT: &str = "/* SArray.h: the game's arrays */\n#include \"../include/context.h\"\n\n/* sub_43d300 */\nINCLUDE_ASM(\"asm/0_text/0043d300_sub_43d300.s\");\n\n/* sub_43d330 */\nINCLUDE_ASM(\"asm/0_text/0043d330_sub_43d330.s\");\n\n/* sub_43d400 */\nINCLUDE_ASM(\"asm/0_text/0043d400_sub_43d400.s\");\n";

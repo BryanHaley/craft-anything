@@ -435,6 +435,12 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
             }
         }
     }
+    if !b.constants.is_empty() {
+        p.push_str("\nThe floating-point constants it reads from the program's read-only data, by address. Its compiler put them there for literals in the source, so write each as its literal (a double, or a float with f, as listed), never as a load through its address:\n");
+        for k in &b.constants {
+            p.push_str(&format!("- {:#x}: the {} {}\n", k.address, k.ty, k.value));
+        }
+    }
     if !b.declarations.trim().is_empty() {
         p.push_str(&format!(
             "\nDeclarations already in place for what it uses. Functions that already match are built from them, so use them as they are, even where the author's source lays a type out differently. Repeat one only to add something this function needs, keeping every member, parameter and type it has, in its place:\n```c\n{}\n```\n",
