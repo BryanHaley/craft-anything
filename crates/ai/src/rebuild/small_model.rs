@@ -173,12 +173,13 @@ pub(super) fn session(
         }
         if r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none() && cut_offs < CUT_OFFS {
             cut_offs += 1;
-            if !model.keeps_thinking_level() {
-                once = match cut_offs {
-                    1 => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
-                    _ => Some(crate::model::Effort::None),
-                };
-            }
+            // A self-hosted server keeps its level for its cache and reads only "none" (Qwen's
+            // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
+            // A session's prompt is short, so the cache is worth less than the minutes.
+            once = match cut_offs {
+                1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
+                _ => Some(crate::model::Effort::None),
+            };
             (wait.say)(format!("Small model mode: {}'s answer ran out of room before any C, so it was asked again, to answer straight away.", wait.name));
             messages.push(Msg::user_text(
                 "That answer ran out of room before it had any C. Think less this time: answer straight away with the function's C in one ```c block, the declarations it needs, then its definition.",
@@ -1034,6 +1035,7 @@ mod tests {
         answers: Vec<String>,
         seen: Arc<Mutex<Vec<Vec<Msg>>>>,
         efforts: Arc<Mutex<Vec<Option<crate::model::Effort>>>>,
+        keeps_level: bool,
     }
 
     impl ChatModel for Scripted {
@@ -1054,6 +1056,9 @@ mod tests {
         }
         fn model(&self) -> String {
             "scripted".into()
+        }
+        fn keeps_thinking_level(&self) -> bool {
+            self.keeps_level
         }
     }
 
@@ -1108,7 +1113,7 @@ mod tests {
 
     fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(&str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default() };
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
         let hands = Hands {
             build,
             look_up: &|n| format!("{n} is int {n}(void);"),
@@ -1170,6 +1175,7 @@ mod tests {
             answers: vec![String::new(), String::new(), c("int f(void) { return 2; }"), c("int f(void) { return 1; }")],
             seen: Arc::default(),
             efforts: efforts.clone(),
+            keeps_level: false,
         };
         let mut scores = vec![(9, 10), (10, 10)].into_iter();
         let mut build = |_: &str| {
@@ -1187,6 +1193,19 @@ mod tests {
         let lower = |e: Option<Effort>| e.is_some_and(|e| e < Effort::High);
         assert_eq!(asked.len(), 4);
         assert!(asked[0].is_none() && lower(asked[1]) && asked[2] == Some(Effort::None) && asked[3].is_none(), "{asked:?}");
+        // A self-hosted server reads only "none": its first re-ask already has no thinking.
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let mut model =
+            Scripted { answers: vec![String::new(), c("int f(void) { return 1; }")], seen: Arc::default(), efforts: efforts.clone(), keeps_level: true };
+        let mut build = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        session(&mut model, Effort::Low, "Write f.", 3, &Stop::default(), hands).unwrap();
+        assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
