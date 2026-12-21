@@ -115,6 +115,9 @@ pub fn read_library(folder: &Path) -> Option<LibraryRecord> {
 }
 
 /// A library function as found: its name, object and library.
+/// Each object (archive, member) with its short functions: instructions and name.
+type ShortOnes = HashMap<(String, String), Vec<(Vec<String>, String)>>;
+
 #[derive(Debug, Clone)]
 struct Found {
     name: String,
@@ -171,6 +174,8 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let ctl = CtxControl::of(ctx);
     let mixed = Callees { mixed: true, ..Callees::default() };
     let mut known: HashMap<Vec<String>, Found> = HashMap::new();
+    // Each object's functions too short to tell apart alone, found beside one that isn't.
+    let mut short: ShortOnes = HashMap::new();
     let mut read = Vec::new();
     let mut members_left = MAX_MEMBERS;
     for path in archives.iter().take(MAX_ARCHIVES) {
@@ -202,7 +207,11 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             }
             ctx.cancel.check()?;
             members += 1;
-            for (name, toks) in functions_of(bytes, &ctl, &mixed) {
+            for (name, toks) in functions_of(bytes, &ctl, &mixed, 1) {
+                if toks.len() < MIN_INSNS {
+                    short.entry((shown.clone(), member.clone())).or_default().push((toks, name));
+                    continue;
+                }
                 functions += 1;
                 known.entry(toks).or_insert_with(|| Found { name, member: member.clone(), archive: shown.clone() });
             }
@@ -245,6 +254,28 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                 });
             }
         }
+        // A short function beside one found, and the same as a short one of that object.
+        let mut order: Vec<&super::ManifestFunction> = m.functions.iter().collect();
+        order.sort_by_key(|f| f.entry);
+        let side: Vec<(u64, Option<Vec<String>>)> = order
+            .iter()
+            .map(|f| {
+                let toks = ((f.insns as usize) < MIN_INSNS)
+                    .then(|| labels.get(&format!("L_{:x}", f.entry)).map(|a| even(*a)))
+                    .flatten()
+                    .and_then(|at| prog.functions.get(&at))
+                    .map(|func| insn_match::tokens(&img, &prog, func, &mixed, Which::Original))
+                    .filter(|t| !t.is_empty());
+                (f.entry, toks)
+            })
+            .collect();
+        let found: HashMap<u64, (String, String)> = proven.iter().map(|p| (p.entry, (p.archive.clone(), p.member.clone()))).collect();
+        for (entry, name, (archive, member)) in by_neighbour(&side, &found, &short) {
+            if let Some(f) = order.iter().find(|f| f.entry == entry) {
+                proven.push(LibraryFunction { entry, name: f.name.clone(), library_name: name, member, archive, insns: f.insns });
+            }
+        }
+        proven.sort_by_key(|p| p.entry);
     }
     let rec = LibraryRecord { version: LIBRARY_VERSION, compiler, archives: read, functions: proven, at_ms: now_ms() };
     let text = serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -300,9 +331,33 @@ pub(super) fn members_of(data: &[u8], max: usize) -> Vec<(String, Arc<[u8]>)> {
     out
 }
 
-/// An object's functions of at least [`MIN_INSNS`] instructions, as compared with a linked program.
+/// The short functions ([`MIN_INSNS`] or fewer instructions) of `side` (each function in address
+/// order, with its instructions when it is short) that are library code because a neighbour is
+/// (`found`: its archive and object) and that object has a short function the same: a linker keeps
+/// an object's functions together. FDNY's `strstream` destructors, four instructions each, sat
+/// between its recognised constructors, and C calling one failed to link.
+fn by_neighbour(
+    side: &[(u64, Option<Vec<String>>)],
+    found: &HashMap<u64, (String, String)>,
+    short: &ShortOnes,
+) -> Vec<(u64, String, (String, String))> {
+    let mut out = Vec::new();
+    for (i, (entry, toks)) in side.iter().enumerate() {
+        let Some(toks) = toks else { continue };
+        let neighbours = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| side.get(j)).filter_map(|(e, _)| found.get(e));
+        for key in neighbours {
+            if let Some((_, name)) = short.get(key).and_then(|v| v.iter().find(|(t, _)| t == toks)) {
+                out.push((*entry, name.clone(), key.clone()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// An object's functions of at least `min` instructions, as compared with a linked program.
 /// Anything that isn't an object the readers know (an import entry) has none.
-pub(super) fn functions_of(bytes: Arc<[u8]>, ctl: &dyn craft_anything_disasm::Control, mixed: &Callees) -> Vec<(String, Vec<String>)> {
+pub(super) fn functions_of(bytes: Arc<[u8]>, ctl: &dyn craft_anything_disasm::Control, mixed: &Callees, min: usize) -> Vec<(String, Vec<String>)> {
     let Ok(bin) = craft_anything_formats::parse_binary(&bytes) else { return Vec::new() };
     let img = Image::from_binary(bytes, bin);
     if img.mode.is_none() {
@@ -314,7 +369,7 @@ pub(super) fn functions_of(bytes: Arc<[u8]>, ctl: &dyn craft_anything_disasm::Co
         .filter(|f| f.thunk_of.is_none())
         .filter_map(|f| {
             let t = insn_match::tokens(&img, &prog, f, mixed, Which::Rebuild);
-            (t.len() >= MIN_INSNS).then(|| (f.name.clone(), t))
+            (t.len() >= min.max(1)).then(|| (f.name.clone(), t))
         })
         .collect()
 }
@@ -502,16 +557,29 @@ mod tests {
         assert_eq!(members.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.o", "b.o", "c.o"]);
         let ctl = craft_anything_disasm::NoControl;
         let mixed = Callees { mixed: true, ..Callees::default() };
-        let fns: Vec<Vec<(String, Vec<String>)>> = members.into_iter().map(|(_, b)| functions_of(b, &ctl, &mixed)).collect();
+        let fns: Vec<Vec<(String, Vec<String>)>> = members.into_iter().map(|(_, b)| functions_of(b, &ctl, &mixed, MIN_INSNS)).collect();
         assert_eq!(fns[0].len(), 1, "{:?}", fns[0]);
         assert!(fns[1].is_empty(), "under six instructions");
         assert_eq!(fns[0][0].1, fns[2][0].1, "the same code compares the same");
         assert_eq!(members_of(&a, 2).len(), 2, "bounded");
         assert_eq!(members_of(&object_with("adder", &long), 10).len(), 1, "a lone object");
-        assert!(functions_of(Arc::from(&b"not an object"[..]), &ctl, &mixed).is_empty());
+        assert!(functions_of(Arc::from(&b"not an object"[..]), &ctl, &mixed, MIN_INSNS).is_empty());
     }
 
     /// Microsoft's libraries are found beside cl.exe's version folder, for its target.
+    /// A short function is library code only beside one that is, and only when that one's object
+    /// has a short function the same.
+    #[test]
+    fn a_short_function_is_known_by_its_neighbour() {
+        let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let key = ("LIBCI.LIB".to_string(), "strstrea.obj".to_string());
+        let found = HashMap::from([(0x10, key.clone())]);
+        let short = HashMap::from([(key.clone(), vec![(t("lea jmp"), "??1strstream@@UAE@XZ".to_string())])]);
+        let side = vec![(0x10, None), (0x20, Some(t("lea jmp"))), (0x30, Some(t("lea jmp"))), (0x40, Some(t("xor ret")))];
+        let out = by_neighbour(&side, &found, &short);
+        assert_eq!(out, [(0x20, "??1strstream@@UAE@XZ".to_string(), key)], "only the one beside it, and only the same");
+    }
+
     #[test]
     fn msvcs_libraries_are_found_beside_its_compiler() {
         let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
