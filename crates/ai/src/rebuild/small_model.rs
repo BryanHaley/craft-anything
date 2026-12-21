@@ -489,14 +489,20 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     if let Some(c) = pseudo {
         p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
     }
+    let fence = lookup::language(b.language).and_then(|l| l.fences.first()).copied().unwrap_or_default();
     for r in &b.references {
+        let calls = if r.shared_calls.is_empty() { String::new() } else { format!(" and which calls {} too", r.shared_calls.join(", ")) };
         p.push_str(&format!(
-            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order): its C, as the compiler turned it into instructions like these:\n```c\n{}\n```\n",
+            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order){calls}. Its source:\n```{fence}\n{}\n```\n",
             r.name,
             r.entry,
             r.percent,
-            r.c.trim_end()
+            r.source.trim_end()
         ));
+        if !r.types.is_empty() {
+            p.push_str(&format!("The types it uses:\n```{fence}\n{}\n```\n", r.types.trim_end()));
+        }
+        p.push_str(&format!("The instructions the compiler made of it, the original's exactly:\n```\n{}\n```\n", r.assembly.trim_end()));
     }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));

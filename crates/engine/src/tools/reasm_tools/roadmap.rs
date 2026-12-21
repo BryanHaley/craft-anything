@@ -396,10 +396,10 @@ pub(super) fn calls_in_order(asm: &str, rows: &[Row]) -> Vec<Value> {
         let Some((_, insn)) = line.trim_start().strip_prefix("/*").and_then(|r| r.split_once("*/")) else { continue };
         let mut parts = insn.split_whitespace();
         let (Some(op), Some(target)) = (parts.next(), parts.next()) else { continue };
-        if !(op == "call" || op == "calll") || target.starts_with('*') {
+        if !super::lookup::calls_directly(op) || target.starts_with('*') {
             continue;
         }
-        let Some(addr) = label_address(target) else { continue };
+        let Some(addr) = label_address(target.trim_matches(['(', ')'])) else { continue };
         if seen.insert(addr) {
             let name = rows.iter().find(|r| r.entry == addr).map_or_else(|| target.to_string(), |r| r.name.clone());
             out.push(json!({"address": format!("{addr:#x}"), "name": name}));
@@ -499,9 +499,12 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
             "calls_note": CALLS_NOTE,
-            // Already-matching functions most like it, with their C: how this program's author
-            // wrote code the compiler turned into instructions like these.
-            "similar_matched": super::small_model::similar_matched(&folder, next.entry, &next.file),
+            // Already-matching functions most like it, with their source and assembly: how this
+            // program's author wrote code the compiler turned into instructions like these.
+            "similar_matched": super::small_model::similar_matched(&folder, next.entry, &next.file, "")
+                .into_iter()
+                .take(super::small_model::REFERENCES)
+                .collect::<Vec<_>>(),
             // What's been learned about this compiler so far, for every function (native_match_note).
             "compiler_notes": notes_for(&folder),
             "persons_source": next.source,
@@ -622,6 +625,9 @@ mod tests {
             vec![Row { entry: 0x100234f0, name: "Engine_Tick".into(), file: String::new(), insns: 1, state: State::NotStarted, score: None, source: None }];
         let calls = calls_in_order(asm, &rows);
         assert_eq!(calls, vec![json!({"address": "0x1002c240", "name": "L_1002c240"}), json!({"address": "0x100234f0", "name": "Engine_Tick"})]);
+        // Other processors' calls.
+        let others = "/* 1 */\tjal L_100234f0\n/* 2 */\tbl L_1002c240\n/* 3 */\tjsr (L_10000000)\n/* 4 */\tb L_10000010\n";
+        assert_eq!(calls_in_order(others, &rows).len(), 3);
         assert_eq!(data_used(asm), vec!["0x10051094".to_string(), "0x10060000".to_string()]);
     }
 

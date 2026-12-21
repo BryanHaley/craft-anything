@@ -1,7 +1,8 @@
 //! What instruction matching knows of each source language, in one place: how its comments, strings
 //! and layout read, the marks a model writes its code blocks with, and what this harness can do
-//! with its text. The rest of the matching code asks here and does without what a language has no
-//! entry for, rather than reading every program as C.
+//! with its text; and of each compiler and processor where the text of either is read. The rest of
+//! the matching code asks here and does without what has no entry, rather than taking every
+//! program for C on x86.
 
 use std::path::Path;
 
@@ -109,6 +110,21 @@ pub fn language_of(source: &str, program_cpp: bool) -> Option<&'static Language>
         return language(if program_cpp { "C++" } else { "C" });
     }
     LANGUAGES.iter().find(|l| l.extensions.contains(&ext.as_str()))
+}
+
+/// The operations that call a function by its address, as the split's assembly writes them for
+/// each processor. None is another's operation for something else.
+const CALLS: &[(&str, &[&str])] = &[
+    ("x86", &["call", "calll", "callq"]),
+    ("ARM", &["bl", "blx"]),
+    ("MIPS", &["jal"]),
+    ("PowerPC", &["bl"]),
+    ("68000", &["jsr", "bsr", "bsr.l", "bsr.w", "bsr.s", "jbsr"]),
+];
+
+/// Whether `operation` calls the function its operand names.
+pub fn calls_directly(operation: &str) -> bool {
+    CALLS.iter().any(|(_, ops)| ops.contains(&operation))
 }
 
 /// `source` as two writings of the same code are compared: its comments left out, and the space
