@@ -20,7 +20,7 @@ use craft_anything_platform::process::{Cancel, Process};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 pub const LIBRARY_TOOL: &str = "native_reasm_library";
 /// What it writes in the split's folder.
 pub const LIBRARY: &str = "library.json";
-const LIBRARY_VERSION: u32 = 1;
+/// 2: near versions of library functions ([`near_versions`]) are found too, with `common`. A
+/// record of an older version is still read; small model mode's setup makes it again.
+pub const LIBRARY_VERSION: u32 = 2;
 /// The most libraries read, and the largest.
 const MAX_ARCHIVES: usize = 32;
 const MAX_ARCHIVE: u64 = 512 << 20;
@@ -38,6 +40,10 @@ const MAX_MEMBERS: usize = 60_000;
 /// Shorter functions are never called library code: a few instructions (`xor eax,eax; ret`)
 /// look the same whoever wrote them.
 pub const MIN_INSNS: usize = 6;
+/// A function found as a near version of a library one ([`near_versions`]) has at least this many
+/// instructions, and at least [`NEAR_SHARE`] of them (in tenths) are the library one's, in order.
+const NEAR_MIN_INSNS: usize = 24;
+const NEAR_SHARE: usize = 9;
 /// Time for one question to the compiler (where its libraries are).
 const ASK_SECONDS: u64 = 30;
 const MAX_SECONDS: u64 = 7200;
@@ -106,12 +112,16 @@ pub struct LibraryFunction {
     pub member: String,
     pub archive: String,
     pub insns: u32,
+    /// For a near version of the library function (another build of the same library): how many
+    /// of its instructions the library's has, in order. None when they are all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common: Option<u32>,
 }
 
 /// A split's library.json, when it has one this version reads.
 pub fn read_library(folder: &Path) -> Option<LibraryRecord> {
     let text = std::fs::read_to_string(folder.join(LIBRARY)).ok()?;
-    serde_json::from_str::<LibraryRecord>(&text).ok().filter(|r| r.version == LIBRARY_VERSION)
+    serde_json::from_str::<LibraryRecord>(&text).ok().filter(|r| (1..=LIBRARY_VERSION).contains(&r.version))
 }
 
 /// A library function as found: its name, object and library.
@@ -230,6 +240,8 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     };
     let seeds: Vec<u64> = m.functions.iter().filter_map(|f| labels.get(&format!("L_{:x}", f.entry)).copied()).collect();
     let mut proven = Vec::new();
+    // The split's functions not found exactly, long enough to be found as a near version.
+    let mut unproven: HashMap<u64, Vec<String>> = HashMap::new();
     if !known.is_empty() {
         let (_, img, prog, _) = analyse_side_with(ctx, &moved.display().to_string(), MAX_PROGRAM, "moved", &seeds, None, false)?;
         for f in &m.functions {
@@ -251,7 +263,10 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                     member: found.member.clone(),
                     archive: found.archive.clone(),
                     insns: f.insns,
+                    common: None,
                 });
+            } else if toks.len() >= NEAR_MIN_INSNS {
+                unproven.insert(f.entry, toks);
             }
         }
         // A short function beside one found, and the same as a short one of that object.
@@ -272,7 +287,23 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         let found: HashMap<u64, (String, String)> = proven.iter().map(|p| (p.entry, (p.archive.clone(), p.member.clone()))).collect();
         for (entry, name, (archive, member)) in by_neighbour(&side, &found, &short) {
             if let Some(f) = order.iter().find(|f| f.entry == entry) {
-                proven.push(LibraryFunction { entry, name: f.name.clone(), library_name: name, member, archive, insns: f.insns });
+                proven.push(LibraryFunction { entry, name: f.name.clone(), library_name: name, member, archive, insns: f.insns, common: None });
+            }
+        }
+        // A near version of a library function beside library code: the same library, built again.
+        let entries: Vec<u64> = order.iter().map(|f| f.entry).collect();
+        let lib: BTreeSet<u64> = proven.iter().map(|p| p.entry).collect();
+        for (entry, found, common) in near_versions(&entries, &unproven, lib, &known) {
+            if let Some(f) = order.iter().find(|f| f.entry == entry) {
+                proven.push(LibraryFunction {
+                    entry,
+                    name: f.name.clone(),
+                    library_name: found.name,
+                    member: found.member,
+                    archive: found.archive,
+                    insns: f.insns,
+                    common: Some(u32::try_from(common).unwrap_or(u32::MAX)),
+                });
             }
         }
         proven.sort_by_key(|p| p.entry);
@@ -349,6 +380,61 @@ fn by_neighbour(side: &[(u64, Option<Vec<String>>)], found: &HashMap<u64, (Strin
         }
     }
     out
+}
+
+/// The functions of `unproven` (each one's instructions) that are a near version of a library
+/// function in `known`: another build of the same library, as when a program was linked with an
+/// older or newer service pack of its compiler's runtime. FDNY's D3DDrv.dll has LIBCMT's
+/// `___libm_error_support` two instructions shorter than the LIBCMT beside its compiler, every jump
+/// after that place a byte or two nearer, so no exact comparison found it, and small model mode
+/// gave a small model hours on the runtime's code. Each one found is next to library code (in
+/// `entries`, the split's functions in address order, with `lib` those found already, near
+/// versions included as they are found: a linker puts a library's objects together), has
+/// [`NEAR_MIN_INSNS`] instructions or more, and shares [`NEAR_SHARE`] tenths of the longer one's
+/// instructions with the library function, in order. Returns each with the library function and
+/// how many instructions they share.
+fn near_versions(
+    entries: &[u64],
+    unproven: &HashMap<u64, Vec<String>>,
+    mut lib: BTreeSet<u64>,
+    known: &HashMap<Vec<String>, Found>,
+) -> Vec<(u64, Found, usize)> {
+    let mut out = Vec::new();
+    let mut tried: BTreeSet<u64> = BTreeSet::new();
+    loop {
+        let mut more = false;
+        for (i, entry) in entries.iter().enumerate() {
+            let Some(toks) = unproven.get(entry) else { continue };
+            if lib.contains(entry) || tried.contains(entry) {
+                continue;
+            }
+            let beside = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| entries.get(j)).any(|e| lib.contains(e));
+            if !beside {
+                continue;
+            }
+            tried.insert(*entry);
+            let mut best: Option<(usize, &Found)> = None;
+            for (k, found) in known {
+                let longer = k.len().max(toks.len());
+                if k.len().abs_diff(toks.len()) * 10 > longer * (10 - NEAR_SHARE) {
+                    continue;
+                }
+                let (common, whole) = insn_match::common_length(toks, k);
+                let better = best.is_none_or(|(c, f)| common > c || (common == c && found.name < f.name));
+                if whole && common * 10 >= longer * NEAR_SHARE && better {
+                    best = Some((common, found));
+                }
+            }
+            if let Some((common, found)) = best {
+                lib.insert(*entry);
+                out.push((*entry, found.clone(), common));
+                more = true;
+            }
+        }
+        if !more {
+            return out;
+        }
+    }
 }
 
 /// An object's functions of at least `min` instructions, as compared with a linked program.
@@ -574,6 +660,35 @@ mod tests {
         let side = vec![(0x10, None), (0x20, Some(t("lea jmp"))), (0x30, Some(t("lea jmp"))), (0x40, Some(t("xor ret")))];
         let out = by_neighbour(&side, &found, &short);
         assert_eq!(out, [(0x20, "??1strstream@@UAE@XZ".to_string(), key)], "only the one beside it, and only the same");
+    }
+
+    /// A function most of whose instructions are a library function's, in order, is a near version
+    /// of it when it sits beside library code, whether that was found exactly or as a near version
+    /// itself; one with too few of them, or nowhere near library code, isn't.
+    #[test]
+    fn a_near_version_of_a_library_function_is_found_beside_library_code() {
+        let body = |n: usize, tag: &str| (0..n).map(|i| format!("{tag} {i}")).collect::<Vec<String>>();
+        let found = |name: &str| Found { name: name.into(), member: "m.obj".into(), archive: "LIBCMT.LIB".into() };
+        let (a, b) = (body(40, "a"), body(40, "b"));
+        let known = HashMap::from([(a.clone(), found("_a")), (b.clone(), found("_b"))]);
+        // Two instructions fewer, and a jump that now goes one nearer.
+        let mut a2 = a.clone();
+        a2.drain(10..12);
+        if let Some(t) = a2.get_mut(5) {
+            *t = "jmp L30".into();
+        }
+        let mut b2 = b.clone();
+        b2.truncate(30);
+        let entries = [0x10, 0x20, 0x30, 0x40, 0x50];
+        // 0x20 is beside 0x10 (found exactly); 0x30, the same as b at 0x20's place, only after it.
+        let unproven = HashMap::from([(0x20, a2.clone()), (0x30, b.clone()), (0x50, a2)]);
+        let out = near_versions(&entries, &unproven, BTreeSet::from([0x10]), &known);
+        let got: Vec<(u64, &str)> = out.iter().map(|(e, f, _)| (*e, f.name.as_str())).collect();
+        assert_eq!(got, [(0x20, "_a"), (0x30, "_b")], "0x50 is nowhere near library code");
+        assert!(out.first().is_some_and(|(_, _, c)| *c < a.len()), "a near version says it isn't all the same");
+        // Too little in common: not found.
+        let unproven = HashMap::from([(0x20, b2)]);
+        assert!(near_versions(&entries, &unproven, BTreeSet::from([0x10]), &known).is_empty());
     }
 
     #[test]

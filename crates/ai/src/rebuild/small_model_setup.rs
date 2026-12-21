@@ -19,6 +19,18 @@ pub(super) type Call<'a> = dyn FnMut(&str, Value) -> Result<Value, ToolError> + 
 /// What one remediation says when small model mode can't go on without the person.
 const TURN_OFF: &str = "or turn small model mode off (the project's settings) for the builder to do it in its own conversation";
 
+/// The libraries an older version's library.json in `folder` read (none when it read the set-up
+/// compiler's and found none), or None when it is this version's or can't be read.
+fn older_library(folder: &Path) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_slice(&std::fs::read(folder.join(LIBRARY)).ok()?).ok()?;
+    let version = v["version"].as_u64()?;
+    if version >= u64::from(craft_anything_engine::tools::reasm_tools::LIBRARY_VERSION) {
+        return None;
+    }
+    let read = v["archives"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Some(read.iter().filter(|a| a["skipped"].is_null()).filter_map(|a| a["path"].as_str().map(str::to_string)).collect())
+}
+
 /// Whether a split in `folder` is ready for small model mode's sessions: split, its library code
 /// found, and its compiler probed (or a hybrid build already made).
 pub(super) fn split_ready(app: &Path, folder: &Path) -> bool {
@@ -210,6 +222,18 @@ fn prepare_module(
     if !folder.join(LIBRARY).is_file() {
         say(format!("Small model mode: finding the toolchain's library code in {shown}…"));
         call(craft_anything_engine::tools::reasm_tools::LIBRARY_TOOL, json!({"folder": folder.display().to_string()}))?;
+    } else if let Some(archives) = older_library(folder) {
+        // An older reading misses library code a newer one finds (near versions of the runtime's
+        // functions), which a session would otherwise spend its answers on. The same libraries are
+        // read again; if that fails, the older record stands.
+        say(format!("Small model mode: finding the toolchain's library code in {shown} again, with this version's matching…"));
+        let mut p = json!({"folder": folder.display().to_string()});
+        if !archives.is_empty() {
+            p["archives"] = json!(archives);
+        }
+        if let Err(e) = call(craft_anything_engine::tools::reasm_tools::LIBRARY_TOOL, p) {
+            say(format!("Small model mode: {shown}'s library code couldn't be found again ({}), so its earlier list stands.", e.message));
+        }
     }
     if !split_ready(app, folder) {
         return Err(ToolError::new(
@@ -309,6 +333,17 @@ mod tests {
         // Ready: a second start calls nothing.
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
         prepare(&ws, &mut again, &mut |_| {}).unwrap();
+        // A library list of an older version is made again, from the same libraries.
+        let lib = app.join(kinds::matching::MATCH_DIR).join(LIBRARY);
+        let old = json!({"version": 1, "compiler": "given", "archives": [{"path": "C:/vc7/lib/LIBCMT.LIB", "members": 9, "functions": 9}], "functions": [], "at_ms": 0});
+        std::fs::write(&lib, old.to_string()).unwrap();
+        let mut asked = Vec::new();
+        let mut redo = |tool: &str, p: Value| {
+            asked.push((tool.to_string(), p["archives"].clone()));
+            Ok(fake_tool(&app, &target, tool, "passed"))
+        };
+        prepare(&ws, &mut redo, &mut |_| {}).unwrap();
+        assert_eq!(asked, [("native_reasm_library".to_string(), json!(["C:/vc7/lib/LIBCMT.LIB"]))]);
     }
 
     /// A step that needs the person's judgement ends the setup, saying what to do, before any
