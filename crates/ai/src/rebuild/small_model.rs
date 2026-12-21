@@ -38,11 +38,15 @@ const NOTE_FILE: &str = "note.txt";
 /// answer's changed declarations broke its C (FDNY's THandle_Destroy dropped a member of
 /// geRDriver_THandle that CreateLightmapTHandle uses, and was told only of a line it hadn't written).
 pub(super) fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
-    let file = source.file_name()?.to_string_lossy().to_lowercase();
-    let lower = why.to_lowercase();
-    let at = lower.find(&format!("{file}("))? + file.len() + 1;
-    let line: usize = lower[at..].split(')').next()?.trim().parse().ok()?;
-    let text = std::fs::read_to_string(source).ok()?;
+    // The first error's file and line: the answer's own file, or one beside it that it includes
+    // (FDNY's SArray.h, holding another function's C, failed in every .cpp that included it, and
+    // the models weren't told the error wasn't theirs).
+    let re = regex::Regex::new(r"([A-Za-z0-9_.\-]+)\((\d+)\)\s*:\s*(?:fatal\s+)?error").ok()?;
+    let c = re.captures(why)?;
+    let line: usize = c[2].parse().ok()?;
+    let own_file = source.file_name()?.to_string_lossy().to_lowercase();
+    let path = if c[1].to_lowercase() == own_file { source.to_path_buf() } else { source.parent()?.join(&c[1]) };
+    let text = std::fs::read_to_string(path).ok()?;
     let offset: usize = text.split_inclusive('\n').take(line.checked_sub(1)?).map(str::len).sum();
     let item = sm::items(&text).into_iter().find(|i| i.kind == sm::Kind::Definition && i.start <= offset && offset < i.end)?;
     let name = item.key.rsplit("::").next().unwrap_or(&item.key).to_string();
@@ -1192,6 +1196,10 @@ mod tests {
         assert_eq!(failed_in_other(&why(9), &src, "Mine").as_deref(), Some("Theirs"));
         assert_eq!(failed_in_other(&why(4), &src, "Mine"), None, "its own error is its own");
         assert_eq!(failed_in_other("ld.lld: error: undefined symbol: _x", &src, "Mine"), None);
+        // In a header beside it that it includes, holding another function's C (FDNY's SArray.h).
+        std::fs::write(d.path().join("SArray.h"), "int Other(T *t)\n{\n\treturn t->Log;\n}\n").unwrap();
+        let header = "D:\\p\\src\\SArray.h(3) : error C2227: left of '->Log' must point to class/struct/union";
+        assert_eq!(failed_in_other(header, &src, "Mine").as_deref(), Some("Other"));
     }
 
     /// A model that answers from a script and keeps every request's messages.
