@@ -731,13 +731,46 @@ pub(super) fn pseudo_c(
 }
 
 /// Keep a session's conversation in the project's records (`records`), for the person to read.
-pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, messages: &[Msg]) {
-    let path = records.join(SESSIONS_DIR).join(format!("{}_{:x}.json", split.module.replace(['/', '\\', ' '], "_"), next.entry));
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+/// Every session is kept, a function's later ones beside its first (`<module>_<entry>.json`,
+/// then `_2`, `_3`…), with what the session was (`about`: which model answered, at what level, in
+/// which lane, and how it ended) in `about/` under the same name.
+pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, messages: &[Msg], about: Value) {
+    let dir = records.join(SESSIONS_DIR);
+    let stem = format!("{}_{:x}", split.module.replace(['/', '\\', ' '], "_"), next.entry);
+    let _ = std::fs::create_dir_all(dir.join(ABOUT_DIR));
+    let name =
+        (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") }).find(|name| !dir.join(name).exists()).unwrap_or_default();
     if let Ok(bytes) = serde_json::to_vec_pretty(messages) {
-        let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(&name), &bytes);
+    }
+    let mut about = about;
+    about["session"] = json!(name);
+    about["module"] = json!(split.module);
+    about["entry"] = json!(format!("{:#x}", next.entry));
+    about["function"] = json!(next.name);
+    about["ended_unix"] = json!(unix_now());
+    if let Ok(bytes) = serde_json::to_vec_pretty(&about) {
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(ABOUT_DIR).join(&name), &bytes);
+    }
+}
+
+/// Seconds since 1970, for the records' order.
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What each session was, beside its conversation.
+const ABOUT_DIR: &str = "about";
+
+/// Append one line to the swarm's record of the lead's merge decisions.
+pub(super) fn log_merge(records: &Path, line: Value) {
+    use std::io::Write;
+    let dir = records.join(SESSIONS_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut line = line;
+    line["at_unix"] = json!(unix_now());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("merges.jsonl")) {
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -1021,7 +1054,17 @@ impl Worker {
                 return Err(e);
             }
         };
-        self.keep_session_transcript(ws, split, next, &ended.messages);
+        let about = json!({
+            "lane": if hint.is_some() { "lead (redoing a swarm worker's answer)" } else { "lead" },
+            "backend": backend,
+            "model": usage_seen.last().map(|(_, m)| m.clone()),
+            "effort": small.level.unwrap_or(effort).as_str(),
+            "answers": ended.answers,
+            "matched": ended.matched,
+            "best": ended.best,
+            "impossible": ended.impossible,
+        });
+        self.keep_session_transcript(ws, split, next, &ended.messages, about);
         let rebuild = || {
             let _ = self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()}));
         };
@@ -1100,8 +1143,8 @@ impl Worker {
     }
 
     /// Keep a session's conversation in the project's records, for the person to read.
-    fn keep_session_transcript(&self, ws: &Workspace, split: &Split, next: &sm::Next, messages: &[Msg]) {
-        keep_transcript(&ws.records_dir(), split, next, messages);
+    fn keep_session_transcript(&self, ws: &Workspace, split: &Split, next: &sm::Next, messages: &[Msg], about: Value) {
+        keep_transcript(&ws.records_dir(), split, next, messages, about);
     }
 }
 
@@ -1501,7 +1544,11 @@ mod round_tests {
         assert!(said.contains("none of 2 answers built") && !said.contains("matches"), "{said}");
         let record = read_record(&folder);
         assert_eq!(record.get("0x43d330").map(|t| (t.outcome.as_str(), t.sessions)), Some(("none compiled", SESSIONS_PER_FUNCTION)), "{record:?}");
-        assert!(ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().count() == 2, "each function's session is kept");
+        assert!(
+            ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().flatten().filter(|e| e.path().is_file()).count() == 2 * SESSIONS_PER_FUNCTION as usize,
+            "every session of each function is kept, none over another: {:?}",
+            ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>()
+        );
         // With every function given its sessions, the next round ends the run, saying where they stand.
         let over = w.small_model_round(&mut ws).unwrap_err();
         assert!(over.message.contains("2 left in assembly"), "{}", over.message);

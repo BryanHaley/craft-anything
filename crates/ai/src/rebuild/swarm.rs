@@ -315,7 +315,17 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 break;
             }
         };
-        smm::keep_transcript(records, split, &job.next, &ended.messages);
+        let about = json!({
+            "lane": who(lane),
+            "backend": backend,
+            "model": out.usage.last().map(|(_, m)| m.clone()),
+            "effort": level.unwrap_or(effort).as_str(),
+            "answers": ended.answers,
+            "matched": ended.matched,
+            "best": ended.best,
+            "impossible": ended.impossible,
+        });
+        smm::keep_transcript(records, split, &job.next, &ended.messages, about);
         let done = Answered {
             names: job.names.to_vec(),
             lane,
@@ -516,6 +526,16 @@ impl Worker {
     fn swarm_merge(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Vec<String>, ToolError> {
         let mut lines = Vec::new();
         let mut opened = None;
+        let records = ws.records_dir();
+        // One line per decision in the records' merges.jsonl: which lane's answer, and what the
+        // lead did with it and why.
+        let log = |next: &sm::Next, module: &str, a: &Answered, decision: &str, score: Option<(u64, u64)>, why: &str| {
+            smm::log_merge(
+                &records,
+                json!({"module": module, "entry": format!("{:#x}", next.entry), "function": next.name, "lane": who(a.lane), "lane_best": a.best,
+                    "lane_answers": a.answers, "decision": decision, "score": score, "why": why}),
+            );
+        };
         for split in splits {
             let base = &split.folder;
             let answered = read_answered(base);
@@ -530,14 +550,17 @@ impl Worker {
                 let Some(next) = pending(base, at)? else { continue };
                 if let Some(why) = &a.impossible {
                     record(base, &next, small.attempts, "can't be C", None)?;
+                    log(&next, &split.module, a, "left in assembly", None, why);
                     lines.push(format!("{}: {why} It stays in assembly", label(&next)));
                 } else if a.code.is_none() {
                     record(base, &next, small.attempts, "none compiled", None)?;
+                    log(&next, &split.module, a, "left as it was", None, "no answer built");
                     lines.push(format!("{}: none of {} answers from {} built, so it was left as it was", label(&next), a.answers, who(a.lane)));
                 } else if let (Some((m0, o0)), Some((m, o))) = (next.score.filter(|_| next.in_c), a.best)
                     && smm::share(m0, o0) >= smm::share(m, o)
                 {
                     record(base, &next, small.attempts, "best kept", Some((m0, o0)))?;
+                    log(&next, &split.module, a, "kept the C the split had", Some((m0, o0)), "the lane's best was no better");
                     lines.push(format!(
                         "{}: {}'s answers came to at most {m} of {o}, no better than the {m0} of {o0} its C already had, so that C was kept",
                         label(&next),
@@ -577,6 +600,7 @@ impl Worker {
                                 Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(&why), 300)),
                                 Built::Impossible(why) => why,
                             };
+                            log(&next, &split.module, a, "put back; the lead redoes it", None, &what);
                             redo.push((*at, a.clone(), what));
                             None
                         }
@@ -594,6 +618,8 @@ impl Worker {
                 }
                 let matched = m == o && o > 0;
                 record(base, &next, small.attempts, if matched { "matched" } else { "best kept" }, Some((m, o)))?;
+                let how = if together { "merged with the round's other answers in one build" } else { "merged on its own" };
+                log(&next, &split.module, a, how, Some((m, o)), "it scored at least what it did on the lane's copy");
                 lines.push(if matched {
                     format!("{} matches ({}, merged by the lead)", label(&next), who(a.lane))
                 } else {
@@ -701,6 +727,34 @@ mod tests {
         std::fs::write(base.join("src").join("a.c"), "int a = 1;").unwrap();
         mirror(&base, &copy).unwrap();
         assert_eq!(std::fs::read_to_string(copy.join("src").join("a.c")).unwrap(), "int a = 1;");
+    }
+
+    /// A function's second session is kept beside its first, each with what it was.
+    #[test]
+    fn every_session_is_kept_with_its_lane() {
+        let d = tempfile::tempdir().unwrap();
+        let split = Split { folder: d.path().join("m"), original: None, module: "D3DDrv.dll".into() };
+        let next = sm::Next {
+            entry: 0x1000,
+            name: "f".into(),
+            split_name: "f".into(),
+            insns: 3,
+            asm_file: String::new(),
+            source: None,
+            in_c: false,
+            score: None,
+            persons_source: None,
+            earlier: Vec::new(),
+        };
+        smm::keep_transcript(d.path(), &split, &next, &[crate::model::Msg::user_text("one")], json!({"lane": "worker 1"}));
+        smm::keep_transcript(d.path(), &split, &next, &[crate::model::Msg::user_text("two")], json!({"lane": "lead"}));
+        let dir = d.path().join("small-model");
+        let sessions: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()).collect();
+        assert_eq!(sessions.len(), 2, "the second didn't replace the first");
+        for s in sessions {
+            let about: Value = serde_json::from_slice(&std::fs::read(dir.join("about").join(s.file_name())).unwrap()).unwrap();
+            assert!(about["lane"].is_string() && about["entry"] == "0x1000", "{about}");
+        }
     }
 
     /// A merge that doesn't hold up puts the split back: changed files as they were, new ones gone.
