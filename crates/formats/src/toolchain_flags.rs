@@ -292,7 +292,7 @@ pub fn judge(b: &Binary, data: &[u8], producers: &[String], family: Option<&str>
     out.findings.push(position_independence(b, data, &recorded));
 
     // Exceptions.
-    out.findings.push(exceptions(cat, fam, b));
+    out.findings.push(exceptions(cat, fam, b, data));
 
     // Thumb or ARM.
     if matches!(b.arch, Arch::Arm) {
@@ -746,7 +746,42 @@ fn position_independence(b: &Binary, data: &[u8], recorded: &[String]) -> Findin
     }
 }
 
-fn exceptions(cat: &super::Catalogue, fam: &str, b: &Binary) -> Finding {
+/// C++ frames found before /GX is named: fewer could be the runtime's own.
+const CXX_FRAMES: usize = 8;
+
+/// The functions of a 32-bit Windows program that register an exception frame
+/// (`push <handler>; mov eax, fs:[0]`) whose handler is a C++ one, a thunk
+/// `mov eax, <function's table>; jmp <frame handler>` that Microsoft's /GX gives each function
+/// holding an object with a destructor. FDNY Firefighter's statically linked handler has no name,
+/// so its 636 frames read as "unknown" and its C++ was built without /GX; C's own `__try`
+/// frames (dinput8.dll's 131) push the runtime's handler instead.
+fn cxx_handler_frames(b: &Binary, data: &[u8]) -> usize {
+    const LOAD: [u8; 6] = [0x64, 0xa1, 0, 0, 0, 0];
+    let at = |va: u64| {
+        let s = b.sections.iter().find(|s| va >= s.addr && va - s.addr < s.file_size)?;
+        usize::try_from(s.file_offset? + (va - s.addr)).ok()
+    };
+    let mut n = 0;
+    for sec in b.sections.iter().filter(|s| s.exec) {
+        let Some(start) = sec.file_offset.and_then(|o| usize::try_from(o).ok()) else { continue };
+        let Some(code) = usize::try_from(sec.file_size).ok().and_then(|l| data.get(start..start.checked_add(l)?)) else { continue };
+        for i in 5..code.len() {
+            if !code[i..].starts_with(&LOAD) || code.get(i - 5) != Some(&0x68) {
+                continue;
+            }
+            let Some(raw) = code.get(i - 4..i).and_then(|r| <[u8; 4]>::try_from(r).ok()) else { continue };
+            if let Some(o) = at(u64::from(u32::from_le_bytes(raw)))
+                && data.get(o) == Some(&0xb8)
+                && data.get(o + 5) == Some(&0xe9)
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn exceptions(cat: &super::Catalogue, fam: &str, b: &Binary, data: &[u8]) -> Finding {
     let mut hits: Vec<(&super::ExceptionTell, String)> = Vec::new();
     for e in &cat.exception {
         if let Some(sym) = &e.symbol {
@@ -762,7 +797,15 @@ fn exceptions(cat: &super::Catalogue, fam: &str, b: &Binary) -> Finding {
         }
     }
     let Some((first, _)) = hits.first() else {
+        let frames = if b.format == Format::Pe && matches!(b.arch, Arch::X86) { cxx_handler_frames(b, data) } else { 0 };
         return match b.format {
+            Format::Pe if frames >= CXX_FRAMES => finding(
+                "exceptions",
+                "C++ exception handling",
+                Some("/GX".into()),
+                "medium",
+                vec![format!("{frames} functions register a frame whose handler is a C++ one (mov eax, <its table>; jmp <the frame handler>)")],
+            ),
             // 32-bit Windows code registers its handlers at run time, and a statically linked
             // C++ frame handler carries no name, so finding none says nothing.
             Format::Pe if matches!(b.arch, Arch::X86) => finding(
@@ -1019,6 +1062,31 @@ mod tests {
         };
         assert_eq!(suggested(&with("/GS on", "/GS"), None, &[]), ["/O2", "/GS"]);
         assert_eq!(suggested(&with("/GS off", "/GS-"), None, &[]), ["/O2"]);
+    }
+
+    /// C++ frames found in the code ask for /GX, though the frame handler has no name; C's own
+    /// `__try` frames, whose handler is the runtime's, don't.
+    #[test]
+    fn cxx_exception_frames_ask_for_gx() {
+        let program = |body: &[u8]| {
+            let mut d = crate::vb6::tests::image(body, 0x1000);
+            let flags = 0x80 + 24 + 0xE0 + 36;
+            d[flags..flags + 4].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+            (crate::binary::parse_binary(&d).unwrap(), d)
+        };
+        let code = |handler: &[u8]| {
+            // The handler at 0x401000, then frames pushing it.
+            let mut body = handler.to_vec();
+            body.resize(0x20, 0x90);
+            for _ in 0..CXX_FRAMES {
+                body.extend([0x68, 0x00, 0x10, 0x40, 0x00, 0x64, 0xa1, 0, 0, 0, 0, 0x50]);
+            }
+            body
+        };
+        let (b, d) = program(&code(&[0xb8, 0x00, 0x20, 0x40, 0x00, 0xe9, 0, 0, 0, 0]));
+        assert_eq!(cxx_handler_frames(&b, &d), CXX_FRAMES);
+        let (b, d) = program(&code(&[0x55, 0x8b, 0xec, 0x90, 0x90, 0x90]));
+        assert_eq!(cxx_handler_frames(&b, &d), 0, "a C handler isn't a C++ one");
     }
 
     /// A 32-bit program whose linker didn't name the /GS cookie in a load configuration (Visual
