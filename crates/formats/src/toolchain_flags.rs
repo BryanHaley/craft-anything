@@ -505,7 +505,9 @@ fn stack_protector(fam: &str, b: &Binary, data: &[u8], shape: Option<&CodeShape>
             Some(va) if s.cookie_checks > 0 => finding(
                 "stack_protector",
                 "/GS on",
-                Some("/GS (the default)".into()),
+                // The default only from Visual C++ 2005 (cl 14): Visual C++ .NET 2002 and 2003 add
+                // the checks only when asked, as FDNY Firefighter's modules were.
+                Some("/GS".into()),
                 "medium",
                 vec![
                     format!("{} of {} functions read the security cookie at {va:#x}", s.cookie_checks, s.functions),
@@ -882,6 +884,11 @@ fn suggested(f: &Flags, lv: Option<&OptLevels>, recorded: &[String]) -> Vec<Stri
     if let Some(fp) = f.finding("frame_pointer").and_then(|x| x.flag.clone()).filter(|x| x == "-fno-omit-frame-pointer" || x == "/Oy-") {
         out.push(fp);
     }
+    // Cookie checks found: asked for by name, since Visual C++ before 2005 leaves them out by
+    // default (FDNY's Genesis.dll: 722 of 1,391 functions exact with /GS, 703 without).
+    if let Some(gs) = f.finding("stack_protector").and_then(|x| x.flag.clone()).filter(|x| x == "/GS") {
+        out.push(gs);
+    }
     // Microsoft's C++ exception switch changes every function that holds an object with a
     // destructor, so a frame handler found means the switch was on.
     if let Some(x) = f.finding("exceptions").and_then(|x| x.flag.as_deref()).filter(|x| x.starts_with("/GX") || x.starts_with("/EH")) {
@@ -990,6 +997,21 @@ mod tests {
         assert!(0x40 + rich.len() <= 0x80);
         d[0x40..0x40 + rich.len()].copy_from_slice(&rich);
         (crate::binary::parse_binary(&d).unwrap(), d)
+    }
+
+    /// Cookie checks found are asked for with /GS, which Visual C++ .NET 2002 leaves off unless
+    /// given; none found asks for nothing more.
+    #[test]
+    fn found_cookie_checks_are_asked_for_by_name() {
+        let with = |answer: &str, flag: &str| Flags {
+            findings: vec![
+                finding("optimisation", "optimised", Some("/O2".into()), "medium", Vec::new()),
+                finding("stack_protector", answer, Some(flag.into()), "medium", Vec::new()),
+            ],
+            ..Flags::default()
+        };
+        assert_eq!(suggested(&with("/GS on", "/GS"), None, &[]), ["/O2", "/GS"]);
+        assert_eq!(suggested(&with("/GS off", "/GS-"), None, &[]), ["/O2"]);
     }
 
     /// A 32-bit program whose linker didn't name the /GS cookie in a load configuration (Visual
