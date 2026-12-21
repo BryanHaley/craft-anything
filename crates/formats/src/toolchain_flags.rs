@@ -585,20 +585,27 @@ pub fn security_cookie(b: &Binary, data: &[u8]) -> Option<u64> {
 /// load configuration, so FDNY Firefighter's /GS read as off. Only one address, compared so in
 /// the program's code and mapped, counts.
 fn cookie_from_check(b: &Binary, data: &[u8]) -> Option<u64> {
+    cookie_check(b, data).map(|(cookie, _)| cookie)
+}
+
+/// A 32-bit program's `__security_check_cookie`: the cookie it compares with and where its check
+/// starts (the first, if the runtime's is copied). A C function built with /GS reads the one and
+/// calls the other, so a build of it beside the original's code links them there.
+pub fn cookie_check(b: &Binary, data: &[u8]) -> Option<(u64, u64)> {
     const CHECK: [u8; 2] = [0x3b, 0x0d];
     const THEN: [u8; 3] = [0x75, 0x01, 0xc3];
-    let mut found: Option<u64> = None;
+    let mut found: Option<(u64, u64)> = None;
     for sec in b.sections.iter().filter(|s| s.exec) {
         let start = usize::try_from(sec.file_offset?).ok()?;
         let len = usize::try_from(sec.file_size).ok()?;
         let code = data.get(start..start.checked_add(len)?)?;
-        for w in code.windows(9) {
+        for (i, w) in code.windows(9).enumerate() {
             if w.get(..2) == Some(&CHECK[..]) && w.get(6..) == Some(&THEN[..]) {
                 let va = u64::from(u32::from_le_bytes(w.get(2..6)?.try_into().ok()?));
-                if !b.is_mapped(va) || found.is_some_and(|f| f != va) {
+                if !b.is_mapped(va) || found.is_some_and(|(f, _)| f != va) {
                     return None;
                 }
-                found = Some(va);
+                found = found.or(Some((va, sec.addr + i as u64)));
             }
         }
     }
@@ -1041,6 +1048,8 @@ mod tests {
         body.extend(check(0x40_1100));
         let (b, d) = program(&body);
         assert_eq!(security_cookie(&b, &d), Some(0x40_1100));
+        let (_, at) = cookie_check(&b, &d).unwrap();
+        assert!(at > b.sections.iter().find(|s| s.exec).unwrap().addr, "the check starts where it is, past the nops");
         body.extend(check(0x40_1180));
         let (b, d) = program(&body);
         assert_eq!(security_cookie(&b, &d), None, "two cookies is no cookie");
