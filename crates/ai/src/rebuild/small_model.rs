@@ -74,6 +74,8 @@ const CUT_OFFS: u32 = 2;
 /// Answers the same as an earlier one that don't count as one of the session's; more do, so a
 /// model that keeps giving one answer still comes to the session's end.
 const REPEATS: u32 = 3;
+/// Answers in a row no better than the best before the session's conversation starts over.
+const FLAT_ANSWERS: u32 = 3;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -122,6 +124,8 @@ pub(super) struct Ended {
     pub answers: u32,
     /// Answers that were an earlier one again, which weren't built.
     pub repeats: u32,
+    /// Times it started over, its answers getting no better.
+    pub stalls: u32,
     /// The best score of an answer that broke nothing.
     pub best: Option<(u64, u64)>,
     pub matched: bool,
@@ -140,6 +144,8 @@ pub(super) struct Hands<'a> {
     /// The decompiler's source for the function, when it is in the answers' language: built
     /// before the model is asked, as answer 0.
     pub first: Option<&'a str>,
+    /// The first message of a conversation that starts over ([`FLAT_ANSWERS`]).
+    pub start_over: &'a mut dyn FnMut(&StartOver<'_>) -> String,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
@@ -163,6 +169,15 @@ pub(super) struct Best {
     pub out_of: u64,
     pub code: String,
     pub difference: Option<Value>,
+}
+
+/// What a conversation that starts over is given beside the brief.
+pub(super) struct StartOver<'a> {
+    pub best: Option<&'a Best>,
+    /// The answers left.
+    pub left: u32,
+    /// Which time this is, from 1.
+    pub time: u32,
 }
 
 /// An answer already built in this session: its code as compared ([`lookup::same_code`]), its
@@ -199,10 +214,14 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, first, wait } = hands;
+    let Hands { build, look_up, heard, language, first, start_over, wait } = hands;
+    // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
+    let mut past: Vec<Msg> = Vec::new();
     let mut given: Vec<Given> = Vec::new();
-    let (mut answers, mut lookups, mut cut_offs, mut repeats) = (0u32, 0u32, 0u32, 0u32);
+    let (mut answers, mut lookups, mut cut_offs, mut repeats, mut stalls) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    // Answers in a row that didn't raise the best.
+    let mut flat = 0u32;
     let mut best: Option<Best> = None;
     let fence = language.and_then(|l| l.fences.first()).copied().unwrap_or_default();
     // The answer asked for again after one that thought through the whole output limit is asked
@@ -211,8 +230,9 @@ pub(super) fn session(
     let mut once: Option<crate::model::Effort> = None;
     macro_rules! ended {
         ($matched:expr, $impossible:expr) => {{
+            past.append(&mut messages);
             let best = best.as_ref().map(|b| (b.matched, b.out_of));
-            return Ok(Ended { answers, repeats, best, matched: $matched, impossible: $impossible, messages });
+            return Ok(Ended { answers, repeats, stalls, best, matched: $matched, impossible: $impossible, messages: past });
         }};
     }
     // The decompiler's own source is built before the model is asked anything: some functions
@@ -265,6 +285,7 @@ pub(super) fn session(
             continue;
         }
         let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
+        let mut better = false;
         let reply = if let Some(earlier) = given.iter().find(|g| code.is_some() && g.code == same) {
             repeats += 1;
             (wait.say)(format!("Small model mode: {} gave {} again, so it was asked for a change.", wait.name, earlier.called()));
@@ -290,7 +311,7 @@ pub(super) fn session(
                 ),
                 Built::Scored { matched, out_of, difference, .. } => {
                     let told = difference.as_ref().map(difference_text).unwrap_or_default();
-                    let better = best.as_ref().is_none_or(|b| share(matched, out_of) > share(b.matched, b.out_of));
+                    better = best.as_ref().is_none_or(|b| share(matched, out_of) > share(b.matched, b.out_of));
                     if better {
                         best = Some(Best { matched, out_of, code, difference });
                     }
@@ -309,9 +330,26 @@ pub(super) fn session(
                 "There's no ```{fence} block in that answer. Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition."
             )
         };
-        if answers < attempts {
-            messages.push(Msg::user_text(reply));
+        flat = if better { 0 } else { flat + 1 };
+        if answers >= attempts {
+            break;
         }
+        if flat < FLAT_ANSWERS {
+            messages.push(Msg::user_text(reply));
+            continue;
+        }
+        // A conversation that gets no further keeps circling what it has said: it starts over
+        // with the brief and the best answer alone.
+        stalls += 1;
+        flat = 0;
+        (wait.say)(format!(
+            "Small model mode: {FLAT_ANSWERS} answers in a row no better, so {} starts over from {}.",
+            wait.name,
+            best.as_ref().map_or_else(|| "the brief".to_string(), |b| format!("its best ({} of {})", b.matched, b.out_of))
+        ));
+        messages.push(Msg::user_text(reply));
+        past.append(&mut messages);
+        messages = vec![Msg::user_text(start_over(&StartOver { best: best.as_ref(), left: attempts - answers, time: stalls }))];
     }
     ended!(false, None)
 }
@@ -978,7 +1016,24 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            let hands = Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language, first: decompiled.as_deref(), wait };
+            // Starting over: the brief again with the best answer in place of what the function had,
+            // unless that was better, and another look-alike than the ones shown, if there is one.
+            let mut start_over = |s: &StartOver<'_>| {
+                let mut b = brief.clone();
+                if let Some(best) = s.best
+                    && next.score.filter(|_| next.in_c).is_none_or(|(m, o)| share(best.matched, best.out_of) > share(m, o))
+                {
+                    b.current = Some(best.code.clone());
+                    b.next.score = Some((best.matched, best.out_of));
+                    b.first_difference = best.difference.clone();
+                }
+                if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
+                    b.references = vec![other.clone()];
+                }
+                brief_text(&b, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), s.left)
+            };
+            let hands =
+                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language, first: decompiled.as_deref(), start_over: &mut start_over, wait };
             session(small.slot.model.as_mut(), effort, &text, attempts, &stop, hands)
         };
         for (u, model) in &usage_seen {
@@ -1306,12 +1361,28 @@ mod tests {
         let say = |t: String| said.lock().unwrap_or_else(PoisonError::into_inner).push(t);
         let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
         let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, first: None, wait: wait() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: None,
+            first: None,
+            start_over: &mut |_| String::new(),
+            wait: wait(),
+        };
         let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
         let mut build = |_: &str| Built::Failed("x".into());
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, first: None, wait: wait() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: None,
+            first: None,
+            start_over: &mut |_| String::new(),
+            wait: wait(),
+        };
         let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap_err();
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
@@ -1325,6 +1396,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: lookup::language("C"),
             first: None,
+            start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         let ended = session(&mut model, crate::model::Effort::default(), "Write f.", attempts, &Stop::default(), hands).unwrap();
@@ -1395,6 +1467,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::High, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1413,6 +1486,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::Low, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1493,6 +1567,7 @@ mod tests {
                 heard: &mut |_, _| {},
                 language: lookup::language("C"),
                 first: Some("int f(void) { return 1; }"),
+                start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
             let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 1, &Stop::default(), hands).unwrap();
@@ -1513,6 +1588,37 @@ mod tests {
         assert!(own.contains("int sub_10(int a)") && own.contains("return sub_10(a) + FUN_100(a)"), "{own}");
         assert_eq!(decompiled_answer(pseudo, "sub_10", lookup::language("Pascal")), None);
         assert_eq!(decompiled_answer(pseudo, "sub_10", None), None);
+    }
+
+    /// Answers that get no better start the conversation over with the best one; a better answer
+    /// starts the count again, and the whole session is kept.
+    #[test]
+    fn answers_that_get_no_better_start_the_conversation_over() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = (0..8).map(|i| c(&format!("int f(void) {{ return {i}; }}"))).collect();
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
+        let mut scores = [3u64, 2, 2, 5, 1, 1, 1, 1].into_iter();
+        let mut build = |_: &str| Built::Scored { matched: scores.next().unwrap_or(0), out_of: 9, difference: None, broke: Vec::new() };
+        let mut started = Vec::new();
+        let mut start_over = |s: &StartOver<'_>| {
+            started.push((s.best.map(|b| (b.matched, b.code.trim().to_string())), s.left, s.time));
+            "Write f, from the best.".to_string()
+        };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            start_over: &mut start_over,
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 8, &Stop::default(), hands).unwrap();
+        assert_eq!(started, [(Some((5, "int f(void) { return 3; }".to_string())), 1, 1)], "only after three in a row");
+        assert_eq!((ended.stalls, ended.best), (1, Some((5, 9))));
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen[7].len(), 1, "a conversation of its own");
+        assert!(ended.messages.len() > 14, "every conversation is kept: {}", ended.messages.len());
     }
 
     /// A build that can't be C ends the session at once.
