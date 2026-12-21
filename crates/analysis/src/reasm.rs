@@ -109,6 +109,9 @@ pub struct SplitFunction {
     pub as_bytes: u32,
     /// Bytes in its range that aren't instructions found (padding, tables).
     pub data_bytes: u64,
+    /// The function its last instruction runs on into ([`runs_on`]), when it does: the two are
+    /// one function, or one that ends in another, and no compiled function ends so on its own.
+    pub runs_into: Option<u64>,
 }
 
 /// An output section of the linker script: a run of pieces loaded together.
@@ -997,6 +1000,51 @@ fn may_fall_out(img: &Image, mode: Mode, insns: &BTreeMap<u64, u8>, vma: u64, le
     true
 }
 
+/// Whether a function whose instructions (address and length, in order) are `insns` surely runs on
+/// past its end at `end`, where the next one starts: its last instruction is right against it and
+/// isn't a return, a jump, a stop, or a call that doesn't come back. Where there is a delay slot,
+/// the instruction before the last decides. `never_returns` says whether the call at an address
+/// doesn't come back; where it can't say, or the end is padding or data, this is false.
+/// [`may_fall_out`] is the other side of it: whether running on can't be ruled out.
+pub fn runs_on<'a>(
+    mode: Mode,
+    insns: &[(u64, u8)],
+    end: u64,
+    read: &dyn Fn(u64, usize) -> Option<&'a [u8]>,
+    never_returns: &dyn Fn(u64) -> Option<bool>,
+) -> bool {
+    let at = |i: usize| {
+        let &(a, l) = insns.get(i)?;
+        decode::decode(mode, read(a, usize::from(l))?, a, false)
+    };
+    let Some(mut last) = insns.len().checked_sub(1) else { return false };
+    if insns.get(last).is_none_or(|&(a, l)| a + u64::from(l) != end) {
+        return false;
+    }
+    // `nop`s before the next function line it up: what is before them decides.
+    while at(last).is_some_and(|i| i.kind == Kind::Nop) {
+        let Some(before) = last.checked_sub(1) else { return false };
+        last = before;
+    }
+    let leaves = |i: usize| -> Option<bool> {
+        let insn = at(i)?;
+        Some(match insn.flow {
+            // A conditional return or jump (ARM's `bxeq lr`) runs on when it isn't taken.
+            Flow::Return | Flow::Jump { .. } | Flow::IndirectJump { .. } => insn.cond.is_none(),
+            Flow::Stop => true,
+            Flow::Next | Flow::Cond { .. } => false,
+            Flow::Call { .. } | Flow::IndirectCall { .. } => never_returns(insn.addr)?,
+        })
+    };
+    if mode.delay_slots()
+        && let Some(before) = last.checked_sub(1)
+        && at(before).is_some_and(|i| i.flow != Flow::Next)
+    {
+        last = before;
+    }
+    leaves(last) == Some(false)
+}
+
 /// The code address ranges of `img`: (start, end), sorted.
 pub fn code_spans(img: &Image) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = code_ranges(img).into_iter().map(|(_, a, l)| (a, a + l)).collect();
@@ -1124,6 +1172,7 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
                     insns,
                     as_bytes,
                     data_bytes,
+                    runs_into: None,
                 });
                 pieces.push(Piece { lma: piece_lma, vma: start, len, kind: PieceKind::Function { entry: *entry }, file, section, out: p.section });
             }
@@ -1133,6 +1182,32 @@ pub fn split_modes(analyses: &[(&Image, &Program)], opts: &Options) -> Result<Sp
                 pieces.push(Piece { lma: piece_lma, vma: start, len, kind: PieceKind::Head, file, section, out: p.section });
             }
         }
+    }
+    // Functions that run on into the next one, where the next is found in the same code section
+    // and instruction set.
+    for pair in plan.windows(2) {
+        let [this, next] = pair else { continue };
+        let (Some((entry, part, _)), Some((after, other, _))) = (&this.func, &next.func) else { continue };
+        let end = this.span.vma + this.span.len;
+        let (Some(p), true) = (w.parts.get(*part).copied(), part == other && this.section == next.section && end == *after) else { continue };
+        let insns: Vec<(u64, u8)> = p.starts.range(this.span.vma..end).map(|(&a, &l)| (a, l)).collect();
+        let f = p.prog.functions.get(entry);
+        if runs_on(p.mode, &insns, end, &|a, l| p.img.read(a, l), &|site| p.prog.never_returns(f?, site))
+            && let Some(s) = w.split.functions.iter_mut().find(|s| s.entry == *entry)
+        {
+            s.runs_into = Some(*after);
+        }
+    }
+    let on: Vec<&SplitFunction> = w.split.functions.iter().filter(|f| f.runs_into.is_some()).collect();
+    if !on.is_empty() {
+        let named: Vec<String> = on.iter().take(10).map(|f| format!("{} at {:#x}", f.name, f.entry)).collect();
+        let more = if on.len() > named.len() { format!(" and {} more", on.len() - named.len()) } else { String::new() };
+        let note = format!(
+            "{} functions run on into the next one (their last instruction isn't a return, a jump or a call that doesn't come back), so each is left in assembly: {}{more}.",
+            on.len(),
+            named.join(", ")
+        );
+        w.split.notes.push(note);
     }
     // Copied pieces: one per run of file bytes outside code, split where the mapping changes.
     let mut data = String::from("/* bytes copied from the original as they are: headers, data, everything that isn't code */\n");
@@ -1666,6 +1741,32 @@ mod tests {
         assert_eq!(s.functions.len(), 3);
         let script = s.moved_script.unwrap_or_default();
         assert_eq!(script.matches(". += 0x10;").count(), 2, "{script}");
+    }
+
+    /// A function whose last instruction isn't a way out runs on into the next: one that ends in
+    /// a return, a jump, padding, or a call to a function that never returns doesn't. Where a jump
+    /// has a delay slot, the instruction in it isn't the end.
+    #[test]
+    fn a_function_that_runs_on_into_the_next_is_told() {
+        // f: xor eax,eax. g: xor eax,eax; ret. h: call i. i: jmp i. j: call g. k: ret; int3.
+        let code = vec![0x31, 0xC0, 0x31, 0xC0, 0xC3, 0xE8, 0, 0, 0, 0, 0xEB, 0xFE, 0xE8, 0xF1, 0xFF, 0xFF, 0xFF, 0xC3, 0xCC, 0xC3];
+        let starts = [0x1000, 0x1002, 0x1005, 0x100A, 0x100C, 0x1011, 0x1013];
+        let (img, prog) = analysed(code, Mode::X32, 0x1000, &starts, true);
+        let s = split(&img, &prog, &Options { original: "o".into(), ..Options::default() }).unwrap_or_else(|e| panic!("{e}"));
+        let on: Vec<(u64, u64)> = s.functions.iter().filter_map(|f| Some((f.entry, f.runs_into?))).collect();
+        assert_eq!(on, [(0x1000, 0x1002), (0x100C, 0x1011)]);
+        assert!(s.notes.iter().any(|n| n.contains("2 functions run on")), "{:?}", s.notes);
+        // MIPS: jr ra; addiu sp,sp,8 (its delay slot) ends; beq, then its slot, doesn't.
+        let ends = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            let insns: Vec<(u64, u8)> = (0..words.len() as u64).map(|i| (i * 4, 4)).collect();
+            runs_on(Mode::Mips32, &insns, bytes.len() as u64, &|a, l| bytes.get(a as usize..a as usize + l), &|_| None)
+        };
+        let (jr_ra, addiu, beq, nop) = (0x03E0_0008, 0x27BD_0008, 0x1085_0004, 0);
+        assert!(!ends(&[jr_ra, addiu]) && !ends(&[jr_ra, nop, nop]));
+        assert!(ends(&[beq, addiu]) && ends(&[addiu, addiu]) && ends(&[beq, nop]));
+        let jal = 0x0C00_0000;
+        assert!(!ends(&[jal, nop]), "a call nothing is known of isn't said to come back");
     }
 
     #[test]

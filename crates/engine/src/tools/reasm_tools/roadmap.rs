@@ -40,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: NEXT_TOOL,
             title: "Next function to match",
-            summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the next of the program's own not yet in C, in chunks a function at a time can finish: those of up to 200 instructions biggest first, then the bigger ones smallest first (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
+            summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the next of the program's own not yet in C, in chunks a function at a time can finish: those of up to 200 instructions biggest first, then the bigger ones smallest first (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done; one that runs on into the function after it stays in assembly). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
             beginner: "Says which function to make match next, and lists them all with how far each has got.",
             toolset: Toolset::Native,
             effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -169,6 +169,8 @@ pub(super) enum State {
     InProgress,
     Waiting,
     NotStarted,
+    /// It runs on into the function after it, so it stays in assembly.
+    RunsOn,
 }
 
 pub(super) struct Row {
@@ -179,6 +181,68 @@ pub(super) struct Row {
     pub(super) state: State,
     pub(super) score: Option<Score>,
     pub(super) source: Option<String>,
+    /// The name of the function it runs on into.
+    pub(super) runs_into: Option<String>,
+}
+
+/// The functions that run on into the next, for a split made before the split itself said so.
+const RUNS_ON: &str = "runs-on.json";
+
+/// Each function of the split that runs on into the next, and the next one's entry: what the
+/// split's record says, or, for a split made before it was looked for, its assembly's last
+/// instructions read now and kept in [`RUNS_ON`]. There a call at a function's end is left alone,
+/// as whether it comes back isn't recorded, and so are ARM splits, whose record doesn't say which
+/// functions are Thumb.
+pub(super) fn runs_into(folder: &Path, m: &super::Manifest) -> BTreeMap<u64, u64> {
+    if m.runs_on_read {
+        return m.functions.iter().filter_map(|f| Some((f.entry, f.runs_into?))).collect();
+    }
+    let kept = folder.join(RUNS_ON);
+    if let Some(found) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<BTreeMap<u64, u64>>(&b).ok()) {
+        return found;
+    }
+    use craft_anything_disasm::Mode;
+    let Some(mode) = Mode::ALL.iter().copied().find(|x| x.name() == m.processor && !matches!(x, Mode::A32 | Mode::T32)) else { return BTreeMap::new() };
+    let Ok(original) = std::fs::read(folder.join(super::ORIGINAL)) else { return BTreeMap::new() };
+    let entries: BTreeSet<u64> = m.functions.iter().map(|f| f.entry).collect();
+    let mut found = BTreeMap::new();
+    for f in m.functions.iter().filter(|f| entries.contains(&f.end)) {
+        let Ok(asm) = std::fs::read_to_string(folder.join(&f.file)) else { continue };
+        let places: Vec<u64> = asm
+            .lines()
+            .filter_map(|l| l.strip_prefix("/* ")?.split_once(" */"))
+            .filter(|(_, insn)| !insn.trim_start().starts_with(".incbin"))
+            .filter_map(|(a, _)| u64::from_str_radix(a, 16).ok())
+            .collect();
+        let read = |a: u64, n: usize| {
+            let at = usize::try_from(f.file_offset.checked_add(a.checked_sub(f.entry)?)?).ok()?;
+            original.get(at..at.checked_add(n)?)
+        };
+        // An address in the assembly is an instruction's or a run of bytes': one that decodes to
+        // where the next starts is an instruction.
+        let ends: Vec<u64> = places.iter().skip(1).copied().chain([f.end]).collect();
+        let insns: Vec<(u64, u8)> = places
+            .iter()
+            .zip(ends)
+            .filter_map(|(&a, end)| {
+                let bytes = read(a, usize::try_from(end.checked_sub(a)?).ok()?.min(mode.max_insn_len()))?;
+                craft_anything_disasm::decode(mode, bytes, a, false).filter(|i| i.end() == end).map(|i| (a, i.len))
+            })
+            .collect();
+        if craft_anything_analysis::reasm::runs_on(mode, &insns, f.end, &read, &|_| None) {
+            found.insert(f.entry, f.end);
+        }
+    }
+    if let Ok(text) = serde_json::to_vec_pretty(&found) {
+        let _ = craft_anything_platform::fs::write_atomic(&kept, &text);
+    }
+    found
+}
+
+/// A line for each function of the split at `folder` that runs on into the next, saying so.
+pub fn run_on_lines(folder: &Path) -> Vec<String> {
+    let rows = rows(folder).unwrap_or_default();
+    rows.iter().filter(|r| r.state == State::RunsOn).map(|r| format!("{} at {:#x} {}", r.name, r.entry, state_words(r))).collect()
 }
 
 pub(super) fn read_scores(folder: &Path) -> BTreeMap<String, Score> {
@@ -306,6 +370,7 @@ pub(super) fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
         record.as_ref().map(|r| r.functions.iter().filter(|f| f.from == "c" && written(&f.source)).map(|f| f.entry).collect()).unwrap_or_default();
     let given = record.as_ref().map(given_names).unwrap_or_default();
     let scores = read_scores(folder);
+    let on = runs_into(folder, &m);
     let own: Vec<_> = m.functions.iter().filter(|f| !library.contains(&f.entry)).collect();
     let name_of = |entry: u64, split: &str| given.get(&entry).cloned().unwrap_or_else(|| split.to_string());
     // Names the split didn't make up (`sub_…`) may be the person's own function names.
@@ -317,13 +382,15 @@ pub(super) fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
             let score = scores.get(&format!("{:#x}", f.entry)).cloned();
             let state = match (&score, from_c.contains(&f.entry)) {
                 (Some(s), true) if s.matches() => State::Matched,
+                _ if on.contains_key(&f.entry) => State::RunsOn,
                 (Some(s), true) if s.flat >= TRIES => State::Waiting,
                 (_, true) => State::InProgress,
                 _ => State::NotStarted,
             };
             let name = name_of(f.entry, &f.name);
             let source = sources.get(&name).cloned();
-            Row { entry: f.entry, name, file: f.file.clone(), insns: f.insns, state, score, source }
+            let runs_into = on.get(&f.entry).map(|e| m.functions.iter().find(|x| x.entry == *e).map_or_else(|| format!("{e:#x}"), |x| name_of(*e, &x.name)));
+            Row { entry: f.entry, name, file: f.file.clone(), insns: f.insns, state, score, source, runs_into }
         })
         .collect();
     out.sort_by(|a, b| a.state.cmp(&b.state).then(chunk_order(a.insns, b.insns)).then(a.entry.cmp(&b.entry)));
@@ -353,6 +420,10 @@ fn state_words(r: &Row) -> String {
         State::InProgress => format!("in C{score}"),
         State::Waiting => format!("waiting{score} (no better in {TRIES} builds)"),
         State::NotStarted => "not started".into(),
+        State::RunsOn => format!(
+            "stays in assembly: it runs on into {} (its last instruction isn't a return, a jump or a call that doesn't come back), so no source builds it alone",
+            r.runs_into.as_deref().unwrap_or("the next function")
+        ),
     }
 }
 
@@ -461,7 +532,10 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let roadmap = folder.join(ROADMAP).display().to_string();
     let Some(next) = next_of(&rows) else {
         return Ok(ToolOutput::Value(json!({
-            "summary": format!("All {} functions of the program's own match.", rows.len()),
+            "summary": match rows.len() - matched {
+                0 => format!("All {} functions of the program's own match.", rows.len()),
+                on => format!("{matched} of {} functions of the program's own match; the other {on} run on into the next one, so they stay in assembly.", rows.len()),
+            },
             "matched": matched,
             "total": rows.len(),
             "roadmap": roadmap,
@@ -568,6 +642,38 @@ mod tests {
         assert_eq!(split_file_of(d.path(), "asm/0_text/00500000_g.s"), None);
     }
 
+    /// A function that runs on into the next stays in assembly, said so, and is never the next one
+    /// to work on: from the split's record, or from its assembly when the record is older than that.
+    #[test]
+    fn a_function_that_runs_on_is_never_given() {
+        let d = tempfile::tempdir().unwrap();
+        // f (xor eax,eax) runs on into g (xor eax,eax; ret).
+        std::fs::write(d.path().join("original.bin"), [0x31, 0xC0, 0x31, 0xC0, 0xC3]).unwrap();
+        std::fs::write(d.path().join("f.s"), "f:\n/* 1000 */\txor %eax,%eax\n").unwrap();
+        std::fs::write(d.path().join("g.s"), "g:\n/* 1002 */\txor %eax,%eax\n/* 1004 */\tret\n").unwrap();
+        let f = |name: &str, entry: u64, end: u64| json!({"name": name, "entry": entry, "file_offset": entry - 0x1000, "end": end, "file": format!("{name}.s"), "insns": end - entry, "as_bytes": 0, "data_bytes": 0});
+        let write = |change: &dyn Fn(&mut Value)| {
+            let mut m = json!({"version": 1, "program": "p", "original_sha256": "", "processor": "x86", "file_len": 5,
+                "assembler": {"kind": "clang", "program": "clang", "runs_in": "host", "args": []}, "linker": "l", "objcopy": "o",
+                "units": [], "moved_units": ["m"], "functions": [f("f", 0x1000, 0x1002), f("g", 0x1002, 0x1005)], "as_bytes": []});
+            change(&mut m);
+            std::fs::write(d.path().join("reasm.json"), m.to_string()).unwrap();
+        };
+        let given = || next_of(&rows(d.path()).unwrap()).map(|r| r.name.clone());
+        write(&|_| {});
+        assert_eq!(given().as_deref(), Some("g"));
+        let lines = run_on_lines(d.path());
+        assert!(lines.len() == 1 && lines[0].contains("0x1000") && lines[0].contains("runs on into g"), "{lines:?}");
+        // The split's own word stands over a kept reading.
+        write(&|m| m["runs_on_read"] = true.into());
+        assert!(run_on_lines(d.path()).is_empty());
+        write(&|m| {
+            m["runs_on_read"] = true.into();
+            m["functions"][1]["runs_into"] = 0x2000.into();
+        });
+        assert_eq!(given().as_deref(), Some("f"));
+    }
+
     /// The function in progress comes before any not started, and an unfinished one before
     /// one that waits.
     #[test]
@@ -577,7 +683,16 @@ mod tests {
         let mut sizes = vec![2584, 8, CHUNK, 300, 150, CHUNK + 1];
         sizes.sort_by(|a, b| chunk_order(*a, *b));
         assert_eq!(sizes, [CHUNK, 150, 8, CHUNK + 1, 300, 2584]);
-        let row = |entry: u64, insns: u32, state: State| Row { entry, name: format!("f{entry}"), file: String::new(), insns, state, score: None, source: None };
+        let row = |entry: u64, insns: u32, state: State| Row {
+            entry,
+            name: format!("f{entry}"),
+            file: String::new(),
+            insns,
+            state,
+            score: None,
+            source: None,
+            runs_into: None,
+        };
         let mut rows = vec![row(1, 500, State::NotStarted), row(2, 20, State::InProgress), row(3, 900, State::Waiting), row(4, 50, State::Matched)];
         rows.sort_by(|a, b| a.state.cmp(&b.state).then(chunk_order(a.insns, b.insns)));
         assert_eq!(next_of(&rows).map(|r| r.entry), Some(2));
@@ -621,8 +736,16 @@ mod tests {
     #[test]
     fn a_functions_calls_and_data_are_listed_in_order() {
         let asm = "/* 1 */\tcall L_1002c240\n/* 2 */\tcall L_100234f0\n/* 3 */\tcalll *0x60(%eax)\n/* 4 */\tcall L_1002c240\n/* 5 */\tcalll *A_10051094\n/* 6 */\tmov A_10051094,%eax\n/* 7 */\tmov %eax,DAT_10060000\n";
-        let rows =
-            vec![Row { entry: 0x100234f0, name: "Engine_Tick".into(), file: String::new(), insns: 1, state: State::NotStarted, score: None, source: None }];
+        let rows = vec![Row {
+            entry: 0x100234f0,
+            name: "Engine_Tick".into(),
+            file: String::new(),
+            insns: 1,
+            state: State::NotStarted,
+            score: None,
+            source: None,
+            runs_into: None,
+        }];
         let calls = calls_in_order(asm, &rows);
         assert_eq!(calls, vec![json!({"address": "0x1002c240", "name": "L_1002c240"}), json!({"address": "0x100234f0", "name": "Engine_Tick"})]);
         // Other processors' calls.

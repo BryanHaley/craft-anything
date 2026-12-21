@@ -777,6 +777,21 @@ impl Program {
         self.limitations.iter().any(|(c, _)| c == "function_limit" || c == "instruction_limit")
     }
 
+    /// Whether the call at `site` in `f` never comes back: to a function known by name not to, or
+    /// to one of the program's read to its end with no return, jump out or jump it couldn't
+    /// follow in it. `None` where the call's target isn't known.
+    pub fn never_returns(&self, f: &Function, site: u64) -> Option<bool> {
+        let call = f.calls.iter().find(|c| c.site == site)?;
+        if self.call_is_noreturn(call) {
+            return Some(true);
+        }
+        if call.import.is_some() {
+            return Some(false);
+        }
+        let g = self.functions.get(&call.target?)?;
+        Some(!g.returns && !g.truncated && g.unresolved_indirect_jumps == 0 && g.tail_calls.is_empty() && g.thunk_of.is_none())
+    }
+
     /// The same known targets used to stop function scanning, independent of call conditions.
     pub(crate) fn call_is_noreturn(&self, call: &CallSite) -> bool {
         call.import.as_deref().is_some_and(is_noreturn) || call.target.is_some_and(|target| self.symbol_noreturn.contains(&target))

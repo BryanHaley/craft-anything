@@ -854,6 +854,14 @@ impl Worker {
         if splits.is_empty() {
             return Ok(Round::NotYet);
         }
+        for split in &splits {
+            if !self.seen.insert(format!("said:runs-on:{}", split.folder.display())) {
+                continue;
+            }
+            for line in craft_anything_engine::tools::reasm_tools::roadmap::run_on_lines(&split.folder) {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode leaves a function of {} out: {line}.", split.module) }));
+            }
+        }
         let mut lines = Vec::new();
         let mut opened = None;
         while lines.len() < FUNCTIONS_PER_ROUND {
