@@ -14,6 +14,7 @@ use serde::Deserialize;
 /// The AI layer's tools, for [`craft_anything_engine::Engine::shared`].
 pub fn specs() -> Vec<ToolSpec> {
     vec![
+        super::small_model_bench::spec(),
         ToolSpec {
             id: "rebuild_start",
             title: "Start a rebuild",

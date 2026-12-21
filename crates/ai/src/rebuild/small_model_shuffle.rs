@@ -57,9 +57,10 @@ impl Shuffler {
 
     /// Try `answer`, which the split now holds, with its locals in other orders, in place of the
     /// one being tried. Nothing is tried for an answer with no order to change.
-    pub fn try_orders(&mut self, ws: &Workspace, answer: &str, names: &[String]) {
+    pub fn try_orders(&mut self, ws: &Workspace, source: &Path, answer: &str, names: &[String]) {
         self.stop();
-        if self.found.ready() || !sm::has_orders(answer, names) {
+        // Only a file of the split's has a copy to change: the person's own isn't written to.
+        if self.found.ready() || !sm::own_file(&self.split, source) || !sm::has_orders(answer, names) {
             return;
         }
         let toolchain = craft_anything_engine::accuracy::toolchain_for_folder(&ws.app_dir(), &self.split);

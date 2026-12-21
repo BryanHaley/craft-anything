@@ -367,6 +367,49 @@ pub struct Answer {
     pub renames: BTreeMap<String, (u64, String)>,
 }
 
+/// The decompiler's `source` in the split's names: a function or data it calls by its address
+/// (`FUN_100058f0`, `DAT_1001f040`) goes by the name the split has for it, and data nothing
+/// declares yet is declared as a whole number, which is what the decompiler takes unnamed data
+/// for. Its own names of types (`types`) are written as the language's, unless matched.h declares
+/// one. Without them hardly any of its source compiles, whatever its code is like.
+pub fn in_split_names(folder: &Path, source: &str, types: &[(&str, &str)]) -> String {
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
+    let typed: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("typedef ").map(str::to_string)).collect();
+    let mut externs = String::new();
+    let mut out = String::with_capacity(source.len());
+    let mut said: BTreeSet<&str> = BTreeSet::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        let word = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        if word == 0 {
+            let c = rest.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[..c]);
+            rest = &rest[c..];
+            continue;
+        }
+        let name = &rest[..word];
+        rest = &rest[word..];
+        let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
+        let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
+        out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str()));
+        let data = (name.starts_with("DAT_") || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
+        if data && said.insert(name) {
+            match known {
+                Some(n) if declared.contains(&n.name) => {}
+                Some(n) => match &n.declaration {
+                    Some(d) => externs.push_str(&format!("{}\n", d.trim())),
+                    None => externs.push_str(&format!("extern int {};\n", n.name)),
+                },
+                None if declared.contains(name) => {}
+                None => externs.push_str(&format!("extern int {name};\n")),
+            }
+        }
+    }
+    format!("{externs}{out}")
+}
+
 /// Take an answer's C apart. `wanted`: the function's names (its symbol, its split name); the
 /// definition of one of them is the function, and any other definition is refused, since the
 /// program's other functions stay as they are until their turn.
@@ -1197,6 +1240,10 @@ pub fn copy_split(from: &Path, to: &Path, toolchain: &Path, again: bool) -> Resu
         std::fs::copy(from, to).map(|_| ())
     }
     std::fs::create_dir_all(to).map_err(|e| ToolError::io(to.display(), e))?;
+    // What the copy has gained since and the split hasn't.
+    for name in CHANGING.iter().filter(|n| again && !from.join(n).exists()) {
+        let _ = std::fs::remove_file(to.join(name)).or_else(|_| std::fs::remove_dir_all(to.join(name)));
+    }
     for e in std::fs::read_dir(from).map_err(|e| ToolError::io(from.display(), e))?.flatten() {
         let name = e.file_name();
         let named = |list: &[&str]| list.iter().any(|n| name == *n);
@@ -1238,6 +1285,11 @@ fn in_copy(text: &str, from: &Path, to: &Path) -> String {
     }
 }
 
+/// Whether `path` is a file of the split at `folder` itself, with no way out of it (`..`).
+pub fn own_file(folder: &Path, path: &Path) -> bool {
+    path.starts_with(folder) && !path.components().any(|c| c == std::path::Component::ParentDir)
+}
+
 /// Whether the function in `answer` (called one of `names`) declares locals that
 /// `native_match_shuffle` could put in another order.
 pub fn has_orders(answer: &str, names: &[String]) -> bool {
@@ -1256,6 +1308,77 @@ pub fn reordered(answer: &str, folder: &Path, entry: u64, names: &[String]) -> O
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let was = parse_answer(answer, &names).ok()?.definition;
     answer.contains(was.trim()).then(|| answer.replacen(was.trim(), now.trim(), 1))
+}
+
+/// A function of the program's own that matches from source, as a benchmark takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    pub entry: u64,
+    pub name: String,
+    pub language: &'static str,
+    pub insns: u32,
+    /// Its jumps within itself, and the places they go to.
+    pub branches: u32,
+    pub labels: u32,
+}
+
+/// The functions of a split a benchmark can run on, by entry, and what it leaves out, with why.
+#[derive(Debug, Clone, Default)]
+pub struct KnownFunctions {
+    pub functions: Vec<Known>,
+    pub left_out: Vec<String>,
+}
+
+/// The functions of the split at `folder` that match from source this module can take apart.
+pub fn known(folder: &Path) -> Result<KnownFunctions, ToolError> {
+    let rec = load_record(folder)?.ok_or_else(|| ToolError::invalid("This split has no hybrid build (hybrid.json) yet, so nothing in it matches"))?;
+    let program_cpp = split_is_cpp(folder);
+    let mut out = KnownFunctions::default();
+    for r in rows(folder)?.iter().filter(|r| r.state == State::Matched) {
+        let Some(f) = rec.functions.iter().find(|f| f.entry == r.entry) else { continue };
+        let language = match super::lookup::language_of(&f.source, program_cpp) {
+            Some(l) if l.taken_apart => l.name,
+            l => {
+                out.left_out.push(format!("{} at {:#x}: {} isn't taken apart here", r.name, r.entry, l.map_or(f.source.as_str(), |l| l.name)));
+                continue;
+            }
+        };
+        let asm = std::fs::read_to_string(folder.join(&r.file)).unwrap_or_default();
+        let lines = instructions_only(&asm);
+        let labels = lines.lines().filter(|l| l.starts_with(".L_")).count();
+        let branches = lines.lines().filter(|l| !l.starts_with(".L_") && l.contains(".L_")).count();
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        out.functions.push(Known { entry: r.entry, name: f.symbol.clone(), language, insns: r.insns, branches: count(branches), labels: count(labels) });
+    }
+    out.functions.sort_by_key(|k| k.entry);
+    Ok(out)
+}
+
+/// Take `known`'s source out of the split at `folder`: its assembly line stands in its file's
+/// place for it again, and hybrid.json builds it from its assembly. Its name keeps its address,
+/// and its prototype and types stay in matched.h, as the source of others uses them.
+pub fn hide(folder: &Path, known: &Known) -> Result<(), ToolError> {
+    let mut rec = load_record(folder)?.ok_or_else(|| ToolError::invalid("This split has no hybrid build (hybrid.json) yet"))?;
+    let at = rec.functions.iter().position(|f| f.entry == known.entry).ok_or_else(|| ToolError::invalid(format!("{:#x} isn't in hybrid.json", known.entry)))?;
+    let f = rec.functions.remove(at);
+    let asm = load_manifest(folder)?.functions.into_iter().find(|m| m.entry == known.entry).map(|m| m.file).unwrap_or_default();
+    let path = if Path::new(&f.source).is_absolute() { PathBuf::from(&f.source) } else { folder.join(&f.source) };
+    if !own_file(folder, &path) {
+        return Err(ToolError::invalid(format!("{}'s source is {}, outside the split, so it isn't changed", f.symbol, path.display())));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    let definition = definition_in(&text, &[f.symbol.clone(), f.name.clone()])
+        .ok_or_else(|| ToolError::invalid(format!("{} has no definition of {}", path.display(), f.symbol)))?;
+    let line = format!("{}(\"{asm}\");", super::hybrid::SPLIT_ASM_MACRO);
+    let text = text.replacen(definition, &line, 1);
+    rec.symbols.entry(f.symbol).or_insert(known.entry);
+    let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&path, text.as_bytes())?;
+    craft_anything_platform::fs::write_atomic(&folder.join("hybrid.json"), &bytes)?;
+    let mut scores = super::roadmap::read_scores(folder);
+    scores.remove(&format!("{:#x}", known.entry));
+    super::roadmap::write_scores(folder, &scores);
+    Ok(())
 }
 
 /// The index of the files [`Saved::keep`] keeps.
@@ -1963,6 +2086,45 @@ mod tests {
         assert!(std::fs::read_to_string(to.join("src/a.c")).unwrap().contains("return 0"));
     }
 
+    /// A function that matches is known with its shape, and hidden is one still to do, its source
+    /// gone from its file and its name kept; one in a language that isn't taken apart is left out
+    /// and said.
+    #[test]
+    fn a_matched_function_is_known_and_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::write(
+            d.path().join("asm/0_text/0043d330_sub_43d330.s"),
+            "/* 43d330 */\tcall L_43d300\n/* 43d335 */\tje .L_43d339\n/* 43d337 */\tje .L_43d339\n.L_43d339:\n/* 43d339 */\tret\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("src/a.c"), "int g(void) { return 0; }\nint Cam(void) { return secret(); }\n").unwrap();
+        std::fs::write(d.path().join("src/b.pas"), "function H: Integer; begin H := 1; end;\n").unwrap();
+        let f = |entry: u64, source: &str, symbol: &str| serde_json::json!({"entry": entry, "name": "", "source": source, "symbol": symbol, "from": "c"});
+        let record = serde_json::json!({"version": 1, "compiler": {"family": "msvc", "program": "cl.exe", "runs_in": "host"}, "flags": [], "flags_from": "",
+            "functions": [f(0x43d330, "src/a.c", "Cam"), f(0x43d400, "src/b.pas", "H")]});
+        std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
+        std::fs::write(d.path().join("scores.json"), r#"{"0x43d330": {"matched": 4, "out_of": 4}, "0x43d400": {"matched": 5, "out_of": 5}}"#).unwrap();
+        let k = known(d.path()).unwrap();
+        assert_eq!(k.functions, [Known { entry: 0x43d330, name: "Cam".into(), language: "C", insns: 4, branches: 2, labels: 1 }]);
+        assert!(k.left_out.len() == 1 && k.left_out[0].contains("Pascal"), "{:?}", k.left_out);
+        hide(d.path(), &k.functions[0]).unwrap();
+        let text = std::fs::read_to_string(d.path().join("src/a.c")).unwrap();
+        assert!(!text.contains("secret") && text.contains("int g(void)") && text.contains("INCLUDE_ASM(\"asm/0_text/0043d330_sub_43d330.s\")"), "{text}");
+        let next = next_function(d.path(), &|e| e != 0x43d330).unwrap().unwrap();
+        assert!(!next.in_c && next.score.is_none() && next.name == "Cam", "{next:?}");
+        assert_eq!(name_table(d.path()).get(&0x43d330).map(|n| n.name.as_str()), Some("Cam"), "others still link to it by name");
+        // Source outside the split is the person's: it is never written to.
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join("a.c");
+        std::fs::write(&theirs, "int Cam(void) { return 1; }\n").unwrap();
+        let mut record = record;
+        record["functions"][0]["source"] = theirs.display().to_string().into();
+        std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
+        assert!(hide(d.path(), &k.functions[0]).is_err());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "int Cam(void) { return 1; }\n");
+    }
+
     /// Put back, the split's files are as they were before the splice, and a file that wasn't
     /// there is gone again.
     #[test]
@@ -2033,6 +2195,11 @@ mod tests {
         assert!(calls[1].0 == "Camera_Update" && calls[1].1.is_some_and(|p| p.contains("Camera_Update(struct TCamera *c)")), "the first function: {calls:?}");
         assert!(b.data.iter().any(|x| x.name == "g_Camera" && x.declaration.as_deref().is_some_and(|t| t.contains("TCamera"))), "{:?}", b.data);
         assert!(b.declarations.contains("struct TCamera {"), "the struct it uses comes along: {}", b.declarations);
+        // The decompiler's source goes by them too, and data nothing declares is declared.
+        let named = in_split_names(d.path(), "uint f(void) { FUN_0043d300(DAT_004a1234); return DAT_004a9999 + DAT_004a9999; }", &[("uint", "unsigned int")]);
+        assert!(named.contains("unsigned int f(void)"), "{named}");
+        assert!(named.contains("Camera_Reset(g_Camera)") && named.matches("extern int DAT_004a9999;").count() == 1, "{named}");
+        assert!(!named.contains("extern int g_Camera") && !named.contains("DAT_004a1234"), "it has its own declaration: {named}");
         // A link by those names: plain ones from the table, before any build.
         let got = addresses_for(d.path(), 0x43d400, &["Camera_Reset".into(), "_g_Camera".into()]);
         assert_eq!((got.get("Camera_Reset"), got.get("_g_Camera")), (Some(&0x43d300), Some(&0x4a1234)));

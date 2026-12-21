@@ -31,9 +31,25 @@ pub struct Language {
     /// Whether [`super::small_model`] can take its source apart (`items`), which splicing an
     /// answer into a split needs.
     pub taken_apart: bool,
-    /// Whether the decompiler writes its pseudo-code in it.
-    pub decompiled: bool,
+    /// The decompiler's own names of types and what the language calls each, when the decompiler
+    /// writes its pseudo-code in it.
+    pub decompiled: Option<&'static [(&'static str, &'static str)]>,
 }
+
+/// Ghidra's types, in words every C compiler has.
+const GHIDRA_TYPES: &[(&str, &str)] = &[
+    ("undefined", "char"),
+    ("undefined1", "char"),
+    ("undefined2", "short"),
+    ("undefined4", "int"),
+    ("byte", "unsigned char"),
+    ("uchar", "unsigned char"),
+    ("ushort", "unsigned short"),
+    ("uint", "unsigned int"),
+    ("ulong", "unsigned long"),
+    ("float10", "long double"),
+    ("bool", "int"),
+];
 
 const C: Language = Language {
     name: "C",
@@ -48,14 +64,14 @@ const C: Language = Language {
     lines_matter: false,
     directive: Some('#'),
     taken_apart: true,
-    decompiled: true,
+    decompiled: Some(GHIDRA_TYPES),
 };
 
 /// The languages known, C first.
 pub const LANGUAGES: &[Language] = &[
     C,
     Language { name: "C++", extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl"], fences: &["cpp", "c++", "cxx"], ..C },
-    Language { name: "Objective-C", extensions: &["m", "mm"], fences: &["objc", "objective-c"], taken_apart: false, decompiled: false, ..C },
+    Language { name: "Objective-C", extensions: &["m", "mm"], fences: &["objc", "objective-c"], taken_apart: false, decompiled: None, ..C },
     Language {
         name: "Pascal",
         extensions: &["pas", "dpr", "pp", "p"],
@@ -66,7 +82,7 @@ pub const LANGUAGES: &[Language] = &[
         any_case: true,
         directive: None,
         taken_apart: false,
-        decompiled: false,
+        decompiled: None,
         ..C
     },
     Language {
@@ -80,7 +96,7 @@ pub const LANGUAGES: &[Language] = &[
         lines_matter: true,
         directive: None,
         taken_apart: false,
-        decompiled: false,
+        decompiled: None,
         ..C
     },
     Language {
@@ -92,7 +108,7 @@ pub const LANGUAGES: &[Language] = &[
         quotes: &['"'],
         directive: None,
         taken_apart: false,
-        decompiled: false,
+        decompiled: None,
         ..C
     },
 ];

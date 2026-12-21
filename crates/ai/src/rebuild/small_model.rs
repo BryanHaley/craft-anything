@@ -119,6 +119,21 @@ pub(super) enum Built {
     Impossible(String),
 }
 
+/// What came of one function's session.
+#[derive(Debug, Default)]
+pub(super) struct Done {
+    /// Said of it in the round.
+    pub line: String,
+    /// As [`Tried::outcome`].
+    pub outcome: String,
+    pub best: Option<(u64, u64)>,
+    pub answers: u32,
+    pub repeats: u32,
+    pub stalls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 /// How a session ended.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Ended {
@@ -651,7 +666,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
 /// name rather than the decompiler's, when it is one function in `language` that can be put in
 /// place. `None` for a language the decompiler doesn't write.
 fn decompiled_answer(pseudo: &str, symbol: &str, language: Option<&Language>) -> Option<String> {
-    language.filter(|l| l.decompiled && l.taken_apart)?;
+    language.filter(|l| l.decompiled.is_some() && l.taken_apart)?;
     let name = sm::parse_answer(pseudo, &[symbol]).ok()?.symbol;
     let word = regex::Regex::new(&format!(r"\b{}\b", regex::escape(&name))).ok()?;
     Some(word.replace_all(pseudo, regex::NoExpand(symbol)).into_owned())
@@ -927,7 +942,7 @@ impl Worker {
                 }
             }
             let Some((split, next)) = picked else { break };
-            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened)?);
+            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened)?.line);
         }
         if lines.is_empty() {
             return Err(self.small_model_over(&splits, small.attempts));
@@ -963,14 +978,14 @@ impl Worker {
 
     /// One function's session, start to end: its files put back to its best answer (or as they
     /// were, when none compiled), and what came of it recorded. Returns a line for the round.
-    fn small_model_function(
+    pub(super) fn small_model_function(
         &mut self,
         ws: &mut Workspace,
         small: &mut SmallModel,
         split: &Split,
         next: &sm::Next,
         opened: &mut Option<PathBuf>,
-    ) -> Result<String, ToolError> {
+    ) -> Result<Done, ToolError> {
         let folder = split.folder.clone();
         let entry = format!("{:#x}", next.entry);
         let label = if next.name == next.split_name { format!("{} ({entry})", next.name) } else { format!("{} ({}, {entry})", next.name, next.split_name) };
@@ -992,8 +1007,9 @@ impl Worker {
         let Some(source) = next.source.clone() else {
             tried.outcome = "none compiled".into();
             tried.sessions = SESSIONS_PER_FUNCTION.max(tried.sessions);
+            let done = Done { outcome: tried.outcome.clone(), ..Done::default() };
             finish(&mut record, tried)?;
-            return Ok(format!("{label}: no file in the split has its INCLUDE_ASM line or its C, so it was left out"));
+            return Ok(Done { line: format!("{label}: no file in the split has its INCLUDE_ASM line or its C, so it was left out"), ..done });
         };
         let brief = sm::brief(&folder, next)?;
         let pseudo = self.small_model_pseudo(split, next, opened);
@@ -1009,7 +1025,10 @@ impl Worker {
         // The decompiler's source, built before the model is asked, in the function's first session:
         // it would come to the same in the next.
         let language = lookup::language(brief.language);
-        let decompiled = pseudo.as_deref().filter(|_| tried.sessions == 1 && !next.in_c).and_then(|p| decompiled_answer(p, &brief.symbol, language));
+        let decompiled = pseudo
+            .as_deref()
+            .filter(|_| tried.sessions == 1 && !next.in_c)
+            .and_then(|p| decompiled_answer(&sm::in_split_names(&folder, p, language?.decompiled?), &brief.symbol, language));
         let mut shuffler = Shuffler::new(&self.engine, ws, &folder, next.entry);
         let found = shuffler.found.clone();
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
@@ -1067,7 +1086,7 @@ impl Worker {
                     best = Some(((*matched, *out_of), sm::Saved::take(&folder, &source), code.to_string()));
                     last_best = true;
                     if matched < out_of {
-                        shuffler.try_orders(ws, code, &names);
+                        shuffler.try_orders(ws, &source, code, &names);
                     }
                 }
                 built
@@ -1228,8 +1247,19 @@ impl Worker {
             }
         }
         self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {line}.") }));
+        let tokens = |of: &dyn Fn(&Usage) -> u64| usage_seen.iter().map(|(u, _)| of(u)).sum();
+        let done = Done {
+            line,
+            outcome: tried.outcome.clone(),
+            best: tried.best,
+            answers: ended.answers,
+            repeats: ended.repeats,
+            stalls: ended.stalls,
+            input_tokens: tokens(&|u| u.input_tokens + u.cache_read_tokens + u.cache_write_tokens),
+            output_tokens: tokens(&|u| u.output_tokens),
+        };
         finish(&mut record, tried)?;
-        Ok(line)
+        Ok(done)
     }
 
     /// Put one answer in place and build it: its definition spliced in, its declarations in

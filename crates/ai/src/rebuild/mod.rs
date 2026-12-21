@@ -57,6 +57,7 @@ pub mod recall;
 pub mod runs;
 pub mod self_check;
 mod small_model;
+mod small_model_bench;
 mod small_model_setup;
 mod small_model_shuffle;
 pub mod stacks;
