@@ -57,6 +57,7 @@ const EXCERPT: usize = 1_500;
 
 pub(crate) mod hybrid;
 mod library;
+pub mod lookup;
 pub mod roadmap;
 pub mod shuffle;
 pub mod small_model;
