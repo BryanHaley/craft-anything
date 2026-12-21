@@ -17,7 +17,7 @@ use crate::agent::ModelSlot;
 use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Functions a round gives sessions to before the run's checks score the build.
 pub(super) const FUNCTIONS_PER_ROUND: usize = 4;
@@ -38,11 +38,15 @@ const NOTE_FILE: &str = "note.txt";
 /// answer's changed declarations broke its C (FDNY's THandle_Destroy dropped a member of
 /// geRDriver_THandle that CreateLightmapTHandle uses, and was told only of a line it hadn't written).
 fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
-    let file = source.file_name()?.to_string_lossy().to_lowercase();
-    let lower = why.to_lowercase();
-    let at = lower.find(&format!("{file}("))? + file.len() + 1;
-    let line: usize = lower[at..].split(')').next()?.trim().parse().ok()?;
-    let text = std::fs::read_to_string(source).ok()?;
+    // The first error's file and line: the answer's own file, or one beside it that it includes
+    // (FDNY's SArray.h, holding another function's C, failed in every .cpp that included it, and
+    // the models weren't told the error wasn't theirs).
+    let re = regex::Regex::new(r"([A-Za-z0-9_.\-]+)\((\d+)\)\s*:\s*(?:fatal\s+)?error").ok()?;
+    let c = re.captures(why)?;
+    let line: usize = c[2].parse().ok()?;
+    let own_file = source.file_name()?.to_string_lossy().to_lowercase();
+    let path = if c[1].to_lowercase() == own_file { source.to_path_buf() } else { source.parent()?.join(&c[1]) };
+    let text = std::fs::read_to_string(path).ok()?;
     let offset: usize = text.split_inclusive('\n').take(line.checked_sub(1)?).map(str::len).sum();
     let item = sm::items(&text).into_iter().find(|i| i.kind == sm::Kind::Definition && i.start <= offset && offset < i.end)?;
     let name = item.key.rsplit("::").next().unwrap_or(&item.key).to_string();
@@ -200,7 +204,7 @@ pub(super) fn session(
             }
             Built::Failed(why) => format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(why, ERRORS_BYTES)),
             Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
-                "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched before, so it was undone. Keep the declarations you were given as they are, and answer again.",
+                "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched more before or no longer compiles, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
                 broke.join(", ")
             ),
             Built::Scored { matched, out_of, difference, .. } => {
@@ -527,8 +531,10 @@ pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
     if ready(&dir) { vec![Split { folder: dir, original, module }] } else { Vec::new() }
 }
 
-/// The functions that match in a split now, from its scores.
-fn matched_now(folder: &Path) -> BTreeSet<String> {
+/// The split's functions built from C now, each with the instructions it matches, from its scores.
+/// Only exact matches were kept: FDNY's merged sub_448630 redeclared a global sub_43d330's C used,
+/// which then didn't compile, and its 127 matched instructions went unnoticed.
+fn scored_now(folder: &Path) -> BTreeMap<String, u64> {
     let scores: Value = std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -536,14 +542,16 @@ fn matched_now(folder: &Path) -> BTreeSet<String> {
     scores
         .as_object()
         .map(|o| {
-            o.iter().filter(|(_, s)| s["out_of"].as_u64().is_some_and(|out| out > 0 && s["matched"].as_u64() == Some(out))).map(|(e, _)| e.clone()).collect()
+            o.iter()
+                .filter_map(|(e, s)| s["matched"].as_u64().filter(|m| *m > 0 && s["out_of"].as_u64().is_some_and(|o| o > 0)).map(|m| (e.clone(), m)))
+                .collect()
         })
         .unwrap_or_default()
 }
 
 /// What a hybrid build's result says of `entry` (0x…): its score, or why it didn't build, and the
-/// functions in `matched_before` that no longer match.
-pub(super) fn built_from(v: &Value, entry: &str, matched_before: &BTreeSet<String>) -> Built {
+/// functions in `before` (each with what it matched) that now match less or aren't built from C.
+pub(super) fn built_from(v: &Value, entry: &str, before: &BTreeMap<String, u64>) -> Built {
     let ours = |list: &str| v[list].as_array().and_then(|a| a.iter().find(|x| x["entry"].as_str() == Some(entry)).cloned());
     if let Some(c) = ours("cant_be_c") {
         let why = match c.get("labels_used_elsewhere") {
@@ -581,15 +589,11 @@ pub(super) fn built_from(v: &Value, entry: &str, matched_before: &BTreeSet<Strin
     let (Some(matched), Some(out_of)) = (f["matched"].as_u64(), f["out_of"].as_u64()) else {
         return Built::Failed("It built, but it couldn't be scored: the build has no function at its place.".into());
     };
-    let still: BTreeSet<&str> = functions
+    let now: BTreeMap<&str, u64> = functions.iter().filter_map(|f| Some((f["entry"].as_str()?, f["matched"].as_u64().unwrap_or(0)))).collect();
+    let broke = before
         .iter()
-        .filter(|f| f["out_of"].as_u64().is_some_and(|o| o > 0 && f["matched"].as_u64() == Some(o)))
-        .filter_map(|f| f["entry"].as_str())
-        .collect();
-    let broke = matched_before
-        .iter()
-        .filter(|e| e.as_str() != entry && !still.contains(e.as_str()))
-        .map(|e| {
+        .filter(|(e, m)| e.as_str() != entry && now.get(e.as_str()).copied().unwrap_or(0) < **m)
+        .map(|(e, _)| {
             functions.iter().find(|f| f["entry"].as_str() == Some(e)).and_then(|f| f["symbol"].as_str()).map_or_else(|| e.clone(), |s| format!("{s} ({e})"))
         })
         .collect();
@@ -935,7 +939,7 @@ impl Worker {
             Err(why) => return Built::Failed(why),
         };
         let before = sm::Saved::take(folder, source);
-        let matched_before = matched_now(folder);
+        let scored_before = scored_now(folder);
         let spliced = match sm::splice(folder, next, &answer) {
             Ok(s) => s,
             Err(why) => return Built::Failed(why),
@@ -982,7 +986,7 @@ impl Worker {
                 v["unplaced"] = json!(sm::unplaced(folder, &left));
             }
         }
-        let mut built = built_from(&v, &entry, &matched_before);
+        let mut built = built_from(&v, &entry, &scored_before);
         if let Built::Failed(why) = &mut built
             && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
         {
@@ -1052,6 +1056,10 @@ mod tests {
         assert_eq!(failed_in_other(&why(9), &src, "Mine").as_deref(), Some("Theirs"));
         assert_eq!(failed_in_other(&why(4), &src, "Mine"), None, "its own error is its own");
         assert_eq!(failed_in_other("ld.lld: error: undefined symbol: _x", &src, "Mine"), None);
+        // In a header beside it that it includes, holding another function's C (FDNY's SArray.h).
+        std::fs::write(d.path().join("SArray.h"), "int Other(T *t)\n{\n\treturn t->Log;\n}\n").unwrap();
+        let header = "D:\\p\\src\\SArray.h(3) : error C2227: left of '->Log' must point to class/struct/union";
+        assert_eq!(failed_in_other(header, &src, "Mine").as_deref(), Some("Other"));
     }
 
     /// A model that answers from a script and keeps every request's messages.
@@ -1271,7 +1279,8 @@ mod tests {
     /// it was set aside, a failed link's undefined names, and a matched function it broke.
     #[test]
     fn a_builds_result_is_read_for_the_one_function() {
-        let before: BTreeSet<String> = ["0x10".to_string(), "0x20".to_string()].into();
+        // 0x10 matched less, and 0x40, not an exact match, is gone: both are broken.
+        let before: BTreeMap<String, u64> = [("0x10".to_string(), 4), ("0x20".to_string(), 4), ("0x40".to_string(), 3)].into();
         let v = json!({"built": true, "functions": [
             {"entry": "0x30", "matched": 5, "out_of": 9, "first_difference": {"index": 5}},
             {"entry": "0x10", "symbol": "Other", "matched": 3, "out_of": 4},
@@ -1279,14 +1288,14 @@ mod tests {
         ]});
         assert_eq!(
             built_from(&v, "0x30", &before),
-            Built::Scored { matched: 5, out_of: 9, difference: Some(json!({"index": 5})), broke: vec!["Other (0x10)".into()] }
+            Built::Scored { matched: 5, out_of: 9, difference: Some(json!({"index": 5})), broke: vec!["Other (0x10)".into(), "0x40".into()] }
         );
         let aside = json!({"built": true, "functions": [], "set_aside": [{"entry": "0x30", "why": "C2143: syntax error"}]});
-        assert_eq!(built_from(&aside, "0x30", &BTreeSet::new()), Built::Failed("C2143: syntax error".into()));
+        assert_eq!(built_from(&aside, "0x30", &BTreeMap::new()), Built::Failed("C2143: syntax error".into()));
         let link = json!({"built": false, "summary": "The hybrid build failed", "why": "undefined symbol", "undefined": ["_Foo"]});
-        assert!(matches!(built_from(&link, "0x30", &BTreeSet::new()), Built::Failed(w) if w.contains("_Foo")));
+        assert!(matches!(built_from(&link, "0x30", &BTreeMap::new()), Built::Failed(w) if w.contains("_Foo")));
         let jumped = json!({"built": false, "cant_be_c": [{"entry": "0x30", "labels_used_elsewhere": ["L_34"]}]});
-        assert!(matches!(built_from(&jumped, "0x30", &BTreeSet::new()), Built::Impossible(_)));
+        assert!(matches!(built_from(&jumped, "0x30", &BTreeMap::new()), Built::Impossible(_)));
     }
 
     /// The activity names a failed answer by the line with the compiler's or linker's error, not
@@ -1294,10 +1303,10 @@ mod tests {
     #[test]
     fn a_failed_answer_is_named_by_its_error_line() {
         let aside = json!({"built": true, "functions": [], "set_aside": [{"entry": "0x30", "why": "it failed (exit Some(2)): unit_10001000.c.\nunit_10001000.c\nunit_10001000.c(12) : error C2065: 'x' : undeclared identifier"}]});
-        let Built::Failed(why) = built_from(&aside, "0x30", &BTreeSet::new()) else { panic!("failed") };
+        let Built::Failed(why) = built_from(&aside, "0x30", &BTreeMap::new()) else { panic!("failed") };
         assert!(error_line(&why).contains("error C2065"), "{why}");
         let link = json!({"built": false, "summary": "The hybrid build failed", "why": "the link failed", "undefined": ["_Foo"]});
-        let Built::Failed(why) = built_from(&link, "0x30", &BTreeSet::new()) else { panic!("failed") };
+        let Built::Failed(why) = built_from(&link, "0x30", &BTreeMap::new()) else { panic!("failed") };
         assert!(error_line(&why).contains("_Foo"), "{why}");
         assert_eq!(error_line("\n  it didn't compile\nmore"), "it didn't compile");
     }
