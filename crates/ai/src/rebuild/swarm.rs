@@ -388,7 +388,10 @@ impl Worker {
     fn lane_engine(&self, ws: &Workspace) -> Result<Engine, ToolError> {
         let settings = self.engine.session().settings.clone();
         let mut session = craft_anything_engine::Session::new(settings);
-        session.open_project(Project::open(&ws.root)?)?;
+        // Attached as the run's own session is: the project's investigation, and its inbox, by
+        // which the build tools find the project.
+        session.open_project(Project::open(&ws.investigation_dir())?)?;
+        session.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         session.carry_on_matching(true);
         Ok(Engine::new(session))
     }
