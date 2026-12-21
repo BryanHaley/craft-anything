@@ -773,11 +773,13 @@ pub struct Brief {
     /// Its C so far.
     pub current: Option<String>,
     pub first_difference: Option<Value>,
-    /// Functions already matching whose instructions are most like its own ([`similar_matched`]).
+    /// Functions already matching that are most like it ([`similar_matched`]).
     pub references: Vec<Reference>,
+    /// The next most like it, for a session that starts over to be shown another.
+    pub spare_references: Vec<Reference>,
 }
 
-/// A function of the program's own already matching from C, shown as an example of how the
+/// A function of the program's own already matching from source, shown as an example of how the
 /// program's author wrote code that compiles to instructions like another function's.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Reference {
@@ -787,13 +789,30 @@ pub struct Reference {
     /// Of the longer one's instructions, the percentage the two have the same, in order
     /// (operation names only).
     pub percent: u32,
-    pub c: String,
+    /// The functions both call, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_calls: Vec<String>,
+    /// Its instructions, cut to [`REFERENCE_ASM_BYTES`].
+    pub assembly: String,
+    pub source: String,
+    /// The definitions of the types its source uses, cut to [`REFERENCE_TYPE_BYTES`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub types: String,
 }
 
-/// The most references given, the least alike (percent) a reference is, and the most of its C.
-const REFERENCES: usize = 2;
+/// The most references given at once, and found.
+pub const REFERENCES: usize = 2;
+const REFERENCES_FOUND: usize = 6;
+/// The least alike (percent) a reference's instructions are, and the least of one that calls at
+/// least half the functions this one does.
 const REFERENCE_PERCENT: usize = 60;
+const CALLER_PERCENT: usize = 40;
+/// How much calling the same functions counts beside instructions alike, in percent.
+const CALLS_WEIGHT: usize = 30;
+/// The most of its source, its assembly and its types shown.
 const REFERENCE_BYTES: usize = 3000;
+const REFERENCE_ASM_BYTES: usize = 2500;
+const REFERENCE_TYPE_BYTES: usize = 1500;
 /// Functions shorter than this get no references: a few instructions are alike by chance.
 const REFERENCE_MIN_INSNS: usize = 8;
 
@@ -813,14 +832,16 @@ fn operations(asm: &str) -> Vec<String> {
         .collect()
 }
 
-/// The functions of the split at `folder` already matching from C whose instructions are most
-/// like those of the function at `entry` (its disassembly `asm_file`): at most [`REFERENCES`],
-/// most alike first, each with [`REFERENCE_PERCENT`] or more of its operations the same, in order,
-/// and its C. Matching projects that finished whole programs gave each function its
+/// The functions of the split at `folder` already matching from source that are most like the
+/// function at `entry` (its disassembly `asm_file`), best first ([`most_alike`]), each with its
+/// source, its assembly and the types it uses, less those in `shown` (declarations the reader has
+/// already). Matching projects that finished whole programs gave each function its
 /// already-matched look-alikes as examples (Snowboard Kids' agent scheduler did, and found
 /// similar functions what moved a stalled project on): an author writes alike code alike, and
-/// the C that compiled to one gives the shape, types and idioms that compile to the other.
-pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str) -> Vec<Reference> {
+/// the source that compiled to one gives the shape, types and idioms that compile to the other.
+/// Beside its assembly it shows which of its lines made which instructions; one that calls the
+/// same functions shows how the program calls them.
+pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str, shown: &str) -> Vec<Reference> {
     let Ok(text) = std::fs::read_to_string(folder.join(asm_file)) else { return Vec::new() };
     let mine = operations(&text);
     if mine.len() < REFERENCE_MIN_INSNS {
@@ -828,38 +849,105 @@ pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str) -> Vec<Referen
     }
     let Ok(rows) = rows(folder) else { return Vec::new() };
     let record = load_record(folder).ok().flatten();
+    let calls = calls_of(&text, &rows);
+    let program_cpp = split_is_cpp(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
     let matched = rows.iter().filter(|r| r.state == State::Matched && r.entry != entry).filter_map(|r| {
+        if (r.insns as usize) * 2 < mine.len() || r.insns as usize > mine.len() * 2 {
+            return None;
+        }
         let f = record.as_ref()?.functions.iter().find(|f| f.entry == r.entry)?;
         let path = Path::new(&f.source);
         let path = if path.is_absolute() { path.to_path_buf() } else { folder.join(path) };
-        let ops = operations(&std::fs::read_to_string(folder.join(&r.file)).ok()?);
-        let c = (r.insns as usize * 2 >= mine.len() && r.insns as usize <= mine.len() * 2)
-            .then(|| std::fs::read_to_string(&path).ok())
-            .flatten()
-            .and_then(|source| definition_in(&source, &[f.symbol.clone(), r.name.clone()]).map(str::to_string))?;
-        Some((f.symbol.clone(), r.entry, ops, c))
+        let assembly = std::fs::read_to_string(folder.join(&r.file)).ok()?;
+        let file = std::fs::read_to_string(&path).ok()?;
+        // Only a language whose source can be taken apart gives one function's from its file.
+        super::lookup::language_of(&f.source, program_cpp).filter(|l| l.taken_apart)?;
+        let source = definition_in(&file, &[f.symbol.clone(), r.name.clone()])?;
+        let types = types_used(&[&header, &file], source, shown);
+        Some(Matched {
+            operations: operations(&assembly),
+            calls: calls_of(&assembly, &rows),
+            reference: Reference {
+                name: f.symbol.clone(),
+                entry: r.entry,
+                percent: 0,
+                shared_calls: Vec::new(),
+                assembly: cut(&instructions_only(&assembly), REFERENCE_ASM_BYTES),
+                source: cut(source, REFERENCE_BYTES),
+                types: cut(&types, REFERENCE_TYPE_BYTES),
+            },
+        })
     });
-    most_alike(&mine, matched)
+    most_alike(&mine, &calls, matched)
 }
 
-/// Of `matched` (each one's name, entry, operations and C), the [`REFERENCES`] most like `mine`
-/// with [`REFERENCE_PERCENT`] or more of the longer one's operations the same, in order.
-fn most_alike(mine: &[String], matched: impl Iterator<Item = (String, u64, Vec<String>, String)>) -> Vec<Reference> {
-    let mut found: Vec<Reference> = matched
-        .filter_map(|(name, entry, theirs, c)| {
-            let longer = theirs.len().max(mine.len());
-            let (common, whole) = craft_anything_analysis::insn_match::common_length(mine, &theirs);
-            (whole && longer > 0 && common * 100 >= longer * REFERENCE_PERCENT).then(|| Reference {
-                name,
-                entry,
-                percent: u32::try_from(common * 100 / longer).unwrap_or(100),
-                c: cut(&c, REFERENCE_BYTES),
+/// A matched function as [`most_alike`] weighs it: its operations, the functions it calls
+/// (address and name), and what is shown of it.
+struct Matched {
+    operations: Vec<String>,
+    calls: BTreeMap<String, String>,
+    reference: Reference,
+}
+
+/// The functions `asm` calls directly, by address, with the roadmap's names.
+fn calls_of(asm: &str, rows: &[Row]) -> BTreeMap<String, String> {
+    calls_in_order(asm, rows).iter().filter_map(|c| Some((c["address"].as_str()?.to_string(), c["name"].as_str()?.to_string()))).collect()
+}
+
+/// An assembly file's instructions and local labels, without its directives and addresses.
+fn instructions_only(asm: &str) -> String {
+    asm.lines()
+        .filter_map(|l| match l.trim_start().strip_prefix("/*").and_then(|r| r.split_once("*/")) {
+            Some((address, insn)) if address.trim().chars().all(|c| c.is_ascii_hexdigit()) && !insn.trim().is_empty() => Some(insn.trim_end()),
+            _ => l.starts_with(".L_").then(|| l.trim_end()),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The definitions of the types `source` uses, and of those they use, from the declarations in
+/// `files`, one of each name, less those `shown` has.
+fn types_used(files: &[&str], source: &str, shown: &str) -> String {
+    let wanted: BTreeSet<String> = identifiers(source).into_iter().map(str::to_string).collect();
+    let mut seen: BTreeSet<String> = items(shown).into_iter().map(|i| i.key).collect();
+    let mut out = Vec::new();
+    for file in files {
+        for text in declarations_for(file, &wanted) {
+            let Some(key) = items(&text).into_iter().find(|i| i.kind == Kind::Declaration).map(|i| i.key) else { continue };
+            if ["struct ", "union ", "enum ", "class ", "typedef "].iter().any(|k| key.starts_with(k)) && seen.insert(key) {
+                out.push(text);
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Of `matched`, the [`REFERENCES_FOUND`] most like the function whose operations are `mine` and
+/// calls `calls`: each with [`REFERENCE_PERCENT`] or more of the longer one's operations the same,
+/// in order, or [`CALLER_PERCENT`] when the two call mostly the same functions. Those alike in
+/// both come first.
+fn most_alike(mine: &[String], calls: &BTreeMap<String, String>, matched: impl Iterator<Item = Matched>) -> Vec<Reference> {
+    let mut found: Vec<(usize, Reference)> = matched
+        .filter_map(|m| {
+            let longer = m.operations.len().max(mine.len());
+            let (common, whole) = craft_anything_analysis::insn_match::common_length(mine, &m.operations);
+            if !whole || longer == 0 {
+                return None;
+            }
+            let percent = common * 100 / longer;
+            let shared: Vec<String> = calls.iter().filter(|(a, _)| m.calls.contains_key(*a)).map(|(_, n)| n.clone()).collect();
+            let either = calls.len() + m.calls.len() - shared.len();
+            let least = if shared.len() * 2 >= calls.len().max(1) { CALLER_PERCENT } else { REFERENCE_PERCENT };
+            (percent >= least).then(|| {
+                let weight = percent + (CALLS_WEIGHT * shared.len()).checked_div(either).unwrap_or(0);
+                (weight, Reference { percent: u32::try_from(percent).unwrap_or(100), shared_calls: shared, ..m.reference })
             })
         })
         .collect();
-    found.sort_by(|a, b| b.percent.cmp(&a.percent).then(a.entry.cmp(&b.entry)));
-    found.truncate(REFERENCES);
-    found
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.entry.cmp(&b.1.entry)));
+    found.truncate(REFERENCES_FOUND);
+    found.into_iter().map(|(_, r)| r).collect()
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -995,6 +1083,9 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let symbol =
         record.as_ref().and_then(|r| r.functions.iter().find(|f| f.entry == next.entry).map(|f| f.symbol.clone())).unwrap_or_else(|| next.name.clone());
     let first_difference = every_difference(folder, next.entry).map(super::roadmap::shown_difference);
+    let declarations = cut(&declarations.join("\n\n"), DECLARATION_BYTES);
+    let mut references = similar_matched(folder, next.entry, &next.asm_file, &declarations);
+    let spare_references = references.split_off(references.len().min(REFERENCES));
     Ok(Brief {
         next: next.clone(),
         symbol,
@@ -1003,12 +1094,13 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         calls,
         data,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
-        declarations: cut(&declarations.join("\n\n"), DECLARATION_BYTES),
+        declarations,
         compiler,
         language,
         current,
         first_difference,
-        references: similar_matched(folder, next.entry, &next.asm_file),
+        references,
+        spare_references,
     })
 }
 
@@ -1486,16 +1578,74 @@ mod tests {
         assert_eq!(operations(asm), ["push", "jg", "ret"]);
         let ops = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         let mine = ops("push mov sub mov cmp jg mov add pop ret");
-        let matched = vec![
-            ("Near".to_string(), 0x10, ops("push mov sub mov cmp jg mov sub pop ret"), "int Near(void) { return 1; }".to_string()),
-            ("Same".to_string(), 0x20, mine.clone(), "int Same(void) { return 2; }".to_string()),
-            ("Unlike".to_string(), 0x30, ops("xor ret lea call lea call add ret nop nop"), "int Unlike(void) { return 3; }".to_string()),
-            ("Close".to_string(), 0x40, ops("push mov sub mov cmp jl mov sub pop ret"), "int Close(void) { return 4; }".to_string()),
-        ];
-        let got = most_alike(&mine, matched.into_iter());
-        let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["Same", "Near"], "most alike first, at most two, never the unlike one");
-        assert!(got[0].percent > got[1].percent && got[1].c.contains("Near"));
+        let calls = |s: &[&str]| s.iter().map(|a| (a.to_string(), format!("f{a}"))).collect::<BTreeMap<_, _>>();
+        let m = |name: &str, entry: u64, operations: Vec<String>, c: &[&str]| Matched {
+            operations,
+            calls: calls(c),
+            reference: Reference {
+                name: name.into(),
+                entry,
+                percent: 0,
+                shared_calls: Vec::new(),
+                assembly: String::new(),
+                source: String::new(),
+                types: String::new(),
+            },
+        };
+        let matched = || {
+            vec![
+                m("Near", 0x10, ops("push mov sub mov cmp jg mov sub pop ret"), &[]),
+                m("Same", 0x20, mine.clone(), &[]),
+                m("Unlike", 0x30, ops("xor ret lea call lea call add ret nop nop"), &["1", "2"]),
+                m("Caller", 0x40, ops("push mov sub mov cmp call call call nop nop"), &["1", "2"]),
+            ]
+        };
+        let names = |c: &[&str]| most_alike(&mine, &calls(c), matched().into_iter()).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(names(&[]), ["Same", "Near"], "most alike first, never the unlike one");
+        // One less alike that calls the same functions counts too; calls alone don't.
+        assert_eq!(names(&["1", "2"]), ["Same", "Near", "Caller"]);
+        let caller = most_alike(&mine, &calls(&["1", "2"]), matched().into_iter()).pop().unwrap();
+        assert_eq!(caller.shared_calls, ["f1", "f2"]);
+    }
+
+    /// A reference comes with its source, its instructions and the types its source uses that the
+    /// brief doesn't show already; a matched function in a language that isn't taken apart is
+    /// left out.
+    #[test]
+    fn a_reference_shows_its_assembly_and_the_types_it_uses() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        let asm = |entry: u64| {
+            format!(
+                "sub_{entry:x}:\n\t.globl L_{entry:x}\n/* {entry:x} */\tpush %esi\n{}/* {:x} */\tret\n",
+                format!("/* {entry:x} */\tcall L_43d300\n").repeat(8),
+                entry + 1
+            )
+        };
+        for e in [0x43d330u64, 0x43d400] {
+            std::fs::write(d.path().join(format!("asm/0_text/{e:08x}_sub_{e:x}.s")), asm(e)).unwrap();
+        }
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(d.path().join("reasm.json")).unwrap()).unwrap();
+        manifest["functions"][1]["insns"] = 10.into();
+        std::fs::write(d.path().join("reasm.json"), manifest.to_string()).unwrap();
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "struct TCamera { int mode; };\nstruct TOther { int x; };\n").unwrap();
+        let write = |file: &str, text: &str| {
+            std::fs::write(d.path().join("src").join(file), text).unwrap();
+            let f = |entry: u64| serde_json::json!({"entry": entry, "name": "", "source": format!("src/{file}"), "symbol": "Camera_Update", "from": "c"});
+            let record = serde_json::json!({"version": 1, "compiler": {"family": "msvc", "program": "cl.exe", "runs_in": "host"}, "flags": [], "flags_from": "", "functions": [f(0x43d330)]});
+            std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
+            std::fs::write(d.path().join("scores.json"), r#"{"0x43d330": {"matched": 10, "out_of": 10}}"#).unwrap();
+        };
+        let found = |shown: &str| similar_matched(d.path(), 0x43d400, "asm/0_text/0043d400_sub_43d400.s", shown);
+        write("cam.c", "int Camera_Update(struct TCamera *c) { return c->mode; }\n");
+        let [r] = &found("")[..] else { panic!("one reference") };
+        assert!(r.source.contains("c->mode") && r.assembly.contains("call L_43d300") && !r.assembly.contains(".globl"), "{r:?}");
+        assert!(r.types.contains("struct TCamera {") && !r.types.contains("TOther"), "{}", r.types);
+        assert_eq!(r.shared_calls, ["sub_43d300"]);
+        assert_eq!(found("struct TCamera { int mode; };")[0].types, "", "shown already");
+        write("cam.pas", "function Camera_Update(c: PCamera): Integer; begin Result := c.mode; end;\n");
+        assert!(found("").is_empty());
     }
 
     /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a

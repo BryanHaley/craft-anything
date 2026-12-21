@@ -1,0 +1,259 @@
+//! What instruction matching knows of each source language, in one place: how its comments, strings
+//! and layout read, the marks a model writes its code blocks with, and what this harness can do
+//! with its text; and of each compiler and processor where the text of either is read. The rest of
+//! the matching code asks here and does without what has no entry, rather than taking every
+//! program for C on x86.
+
+use std::path::Path;
+
+/// One source language.
+#[derive(Debug, PartialEq)]
+pub struct Language {
+    /// Its name, as a person and a model read it.
+    pub name: &'static str,
+    /// Its files' extensions, lower case.
+    pub extensions: &'static [&'static str],
+    /// The marks of a code block in it (```` ```c ````), the one to ask for first.
+    pub fences: &'static [&'static str],
+    pub line_comments: &'static [&'static str],
+    pub block_comments: &'static [(&'static str, &'static str)],
+    /// Whether a block comment holds others.
+    pub nested_comments: bool,
+    pub quotes: &'static [char],
+    /// Whether `\` escapes the next character in a string (Pascal and Fortran double the quote).
+    pub escapes: bool,
+    /// Whether upper and lower case are the same name.
+    pub any_case: bool,
+    /// Whether where a line starts and ends says something (Fortran's statements).
+    pub lines_matter: bool,
+    /// Lines starting with this are the preprocessor's: they end with their line.
+    pub directive: Option<char>,
+    /// Whether [`super::small_model`] can take its source apart (`items`), which splicing an
+    /// answer into a split needs.
+    pub taken_apart: bool,
+    /// Whether the decompiler writes its pseudo-code in it.
+    pub decompiled: bool,
+}
+
+const C: Language = Language {
+    name: "C",
+    extensions: &["c"],
+    fences: &["c", "h"],
+    line_comments: &["//"],
+    block_comments: &[("/*", "*/")],
+    nested_comments: false,
+    quotes: &['"', '\''],
+    escapes: true,
+    any_case: false,
+    lines_matter: false,
+    directive: Some('#'),
+    taken_apart: true,
+    decompiled: true,
+};
+
+/// The languages known, C first.
+pub const LANGUAGES: &[Language] = &[
+    C,
+    Language { name: "C++", extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl"], fences: &["cpp", "c++", "cxx"], ..C },
+    Language { name: "Objective-C", extensions: &["m", "mm"], fences: &["objc", "objective-c"], taken_apart: false, decompiled: false, ..C },
+    Language {
+        name: "Pascal",
+        extensions: &["pas", "dpr", "pp", "p"],
+        fences: &["pascal", "delphi"],
+        block_comments: &[("{", "}"), ("(*", "*)")],
+        quotes: &['\''],
+        escapes: false,
+        any_case: true,
+        directive: None,
+        taken_apart: false,
+        decompiled: false,
+        ..C
+    },
+    Language {
+        name: "Fortran",
+        extensions: &["f", "for", "f77", "f90"],
+        fences: &["fortran"],
+        line_comments: &["!"],
+        block_comments: &[],
+        escapes: false,
+        any_case: true,
+        lines_matter: true,
+        directive: None,
+        taken_apart: false,
+        decompiled: false,
+        ..C
+    },
+    Language {
+        name: "Rust",
+        extensions: &["rs"],
+        fences: &["rust", "rs"],
+        nested_comments: true,
+        // `'` starts a lifetime too, so it can't be read as a string's start.
+        quotes: &['"'],
+        directive: None,
+        taken_apart: false,
+        decompiled: false,
+        ..C
+    },
+];
+
+/// The language called `name`.
+pub fn language(name: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|l| l.name.eq_ignore_ascii_case(name))
+}
+
+/// The language a source file is in, by its extension: a `.h` is C++ in a C++ program. `None` for
+/// one with no entry.
+pub fn language_of(source: &str, program_cpp: bool) -> Option<&'static Language> {
+    let ext = Path::new(source).extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext == "h" {
+        return language(if program_cpp { "C++" } else { "C" });
+    }
+    LANGUAGES.iter().find(|l| l.extensions.contains(&ext.as_str()))
+}
+
+/// The operations that call a function by its address, as the split's assembly writes them for
+/// each processor. None is another's operation for something else.
+const CALLS: &[(&str, &[&str])] = &[
+    ("x86", &["call", "calll", "callq"]),
+    ("ARM", &["bl", "blx"]),
+    ("MIPS", &["jal"]),
+    ("PowerPC", &["bl"]),
+    ("68000", &["jsr", "bsr", "bsr.l", "bsr.w", "bsr.s", "jbsr"]),
+];
+
+/// Whether `operation` calls the function its operand names.
+pub fn calls_directly(operation: &str) -> bool {
+    CALLS.iter().any(|(_, ops)| ops.contains(&operation))
+}
+
+/// `source` as two writings of the same code are compared: its comments left out, and the space
+/// between its words that means nothing to `language`. With no entry for the language, only the
+/// ends of lines and blank lines are taken as meaning nothing.
+pub fn same_code(language: Option<&Language>, source: &str) -> String {
+    let source = source.replace("\r\n", "\n");
+    let lines = |s: &str| s.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+    let Some(l) = language else { return lines(&source) };
+    let mut out = String::with_capacity(source.len());
+    // What was between the last thing kept and this: a space, or a line's end that matters.
+    let mut gap: Option<char> = None;
+    let mut directive = false;
+    let mut rest = source.as_str();
+    while let Some(c) = rest.chars().next() {
+        if let Some(mark) = l.line_comments.iter().find(|m| rest.starts_with(**m)) {
+            rest = rest[mark.len()..].find('\n').map_or("", |n| &rest[mark.len() + n..]);
+            gap = gap.or(Some(' '));
+            continue;
+        }
+        if let Some((open, close)) = l.block_comments.iter().find(|(o, _)| rest.starts_with(*o)) {
+            rest = past_comment(rest, open, close, l.nested_comments);
+            gap = gap.or(Some(' '));
+            continue;
+        }
+        if c == '\n' && (l.lines_matter || directive) {
+            gap = Some('\n');
+            directive = false;
+        } else if c.is_whitespace() {
+            gap = gap.or(Some(' '));
+        } else {
+            let starts_line = out.is_empty() || source[..source.len() - rest.len()].rsplit('\n').next().is_some_and(|b| b.trim().is_empty());
+            if Some(c) == l.directive && starts_line {
+                directive = true;
+                if !out.is_empty() {
+                    gap = Some('\n');
+                }
+            }
+            if let (Some(g), Some(last)) = (gap.take(), out.chars().last())
+                && (g == '\n' || directive || needs_space(last, c))
+            {
+                out.push(g);
+            }
+            if l.quotes.contains(&c) {
+                let end = past_string(rest, c, l.escapes);
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
+                continue;
+            }
+            if l.any_case { out.extend(c.to_lowercase()) } else { out.push(c) }
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Whether `a` then `b` read otherwise with no space between them: two words, or two operators
+/// that would join (`a - -b`).
+fn needs_space(a: char, b: char) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let operator = |c: char| "+-*/%&|<>=!^:.?#".contains(c);
+    (word(a) && word(b)) || (operator(a) && operator(b))
+}
+
+fn past_comment<'a>(text: &'a str, open: &str, close: &str, nested: bool) -> &'a str {
+    let mut at = open.len();
+    let mut depth = 1;
+    while let Some(c) = text[at..].chars().next() {
+        if text[at..].starts_with(close) {
+            at += close.len();
+            depth -= 1;
+            if depth == 0 {
+                return &text[at..];
+            }
+        } else if nested && text[at..].starts_with(open) {
+            at += open.len();
+            depth += 1;
+        } else {
+            at += c.len_utf8();
+        }
+    }
+    ""
+}
+
+/// Where the string `text` starts with ends (at its line's end when it isn't closed).
+fn past_string(text: &str, quote: char, escapes: bool) -> usize {
+    let mut chars = text.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        if c == '\n' {
+            return i;
+        }
+        if c == '\\' && escapes {
+            chars.next();
+        } else if c == quote {
+            return i + c.len_utf8();
+        }
+    }
+    text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Comments and layout don't make code another code; a string's spaces, a name or an operator do.
+    #[test]
+    fn the_same_code_written_out_again_is_the_same() {
+        let c = language("C");
+        let a = "#define N 4\nint f(int a)\n{\n\treturn a - -N; /* four */\n}\n";
+        assert_eq!(same_code(c, a), same_code(c, "// f\n#define N 4\r\nint  f( int a ) { return a - -N; }"));
+        assert_ne!(same_code(c, a), same_code(c, "#define N 4\nint f(int a) { return a--N; }"));
+        assert_ne!(same_code(c, "p(\"a  b\");"), same_code(c, "p(\"a b\");"));
+        assert_ne!(same_code(c, "p(\"/* x */\");"), same_code(c, "p(\"\");"));
+        assert_ne!(same_code(c, "#define N\nint x;"), same_code(c, "#define N int x;"), "a directive ends with its line");
+    }
+
+    /// Each language is read by its own entry, and one with none keeps everything but blank ends.
+    #[test]
+    fn each_language_is_read_by_its_own_rules() {
+        let pascal = language_of("Unit1.pas", false);
+        assert_eq!(same_code(pascal, "Begin { go }\n  X := 'It''s'; (* set *)\nend;"), same_code(pascal, "begin x := 'It''s'; end;"));
+        let fortran = language_of("a.f90", false);
+        assert_ne!(same_code(fortran, "x = 1\ny = 2"), same_code(fortran, "x = 1 y = 2"));
+        assert_eq!(same_code(fortran, "X = 1 ! one\ny = 2"), same_code(fortran, "x = 1\ny = 2"));
+        let rust = language_of("a.rs", false);
+        assert_eq!(same_code(rust, "/* a /* b */ c */ fn f<'a>() {}"), same_code(rust, "fn f<'a>() {}"));
+        assert_eq!(language_of("x.zzz", false), None);
+        assert_ne!(same_code(None, "a { b }"), same_code(None, "a"));
+        assert_eq!(same_code(None, "a  \n\nb"), "a\nb");
+        assert_eq!(language_of("SArray.h", true).map(|l| l.name), Some("C++"));
+    }
+}

@@ -13,6 +13,7 @@ use super::small_model::{self as smm, Built, Hands, Round, SmallModel, Split, Tr
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Effort, Stop, Usage};
+use craft_anything_engine::tools::reasm_tools::lookup;
 use craft_anything_engine::tools::reasm_tools::roadmap::SCORES;
 use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
@@ -79,6 +80,8 @@ struct Job {
     persons: Option<String>,
     note: Option<String>,
     declarations: String,
+    /// The language its answers are in.
+    language: &'static str,
 }
 
 /// What a lane's model used, and why it stopped early, if it did.
@@ -344,7 +347,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 usage.borrow_mut().push((*u, model.to_string()));
             };
             let wait = Wait { name: &name, stall, say };
-            smm::session(model.model.as_mut(), effort, level, text, attempts, &stop, Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait })
+            smm::session(
+                model.model.as_mut(),
+                effort,
+                level,
+                text,
+                attempts,
+                &stop,
+                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language: lookup::language(job.language), wait },
+            )
         };
         let about = |step: &str, model: &ModelSlot, level: Option<Effort>, ended: &smm::Ended, used: Option<String>| {
             json!({
@@ -354,6 +365,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 "model": used,
                 "effort": level.unwrap_or(model.effort.unwrap_or_default()).as_str(),
                 "answers": ended.answers,
+                "repeats": ended.repeats,
                 "matched": ended.matched,
                 "best": ended.best,
                 "impossible": ended.impossible,
@@ -601,7 +613,7 @@ impl Worker {
                 let first = sessions == 0 || !next.in_c || brief.current.is_none();
                 let current = if first { None } else { brief.current.clone() };
                 let declarations = brief.declarations.clone();
-                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, declarations });
+                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, declarations, language: brief.language });
             }
         }
         Ok(jobs)

@@ -15,6 +15,7 @@
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
+use craft_anything_engine::tools::reasm_tools::lookup::{self, Language};
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,6 +71,9 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
 const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
+/// Answers the same as an earlier one that don't count as one of the session's; more do, so a
+/// model that keeps giving one answer still comes to the session's end.
+const REPEATS: u32 = 3;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -181,6 +185,8 @@ pub(super) enum Built {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Ended {
     pub answers: u32,
+    /// Answers that were an earlier one again, which weren't built.
+    pub repeats: u32,
     /// The best score of an answer that broke nothing.
     pub best: Option<(u64, u64)>,
     pub matched: bool,
@@ -194,6 +200,8 @@ pub(super) struct Hands<'a> {
     pub build: &'a mut dyn FnMut(&str) -> Built,
     pub look_up: &'a dyn Fn(&str) -> String,
     pub heard: &'a mut dyn FnMut(&Usage, &str),
+    /// The language the answers are in, when the lookup has it.
+    pub language: Option<&'static Language>,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
@@ -210,6 +218,23 @@ pub(super) struct Wait<'a> {
     pub say: &'a (dyn Fn(String) + Sync),
 }
 
+/// An answer already built in this session: its code as compared ([`lookup::same_code`]), its
+/// number and what came of it.
+struct Given {
+    code: String,
+    number: u32,
+    came_to: String,
+}
+
+/// What an answer that is an earlier one again is told: which, what it came to, and that it needs
+/// a change. Building it again would say what the model has already been told.
+fn repeat_text(earlier: &Given) -> String {
+    format!(
+        "That is your answer {} again, which {}. It wasn't built again, as it would come to the same. Change what its result said was wrong, and answer with the whole function again.",
+        earlier.number, earlier.came_to
+    )
+}
+
 /// One function's session, apart from the files, which `hands` sees to.
 pub(super) fn session(
     model: &mut dyn ChatModel,
@@ -220,8 +245,11 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, wait } = hands;
+    let Hands { build, look_up, heard, language, wait } = hands;
     let mut messages = vec![Msg::user_text(brief)];
+    let mut given: Vec<Given> = Vec::new();
+    let mut repeats = 0u32;
+    let fence = language.and_then(|l| l.fences.first()).copied().unwrap_or_default();
     let (mut answers, mut lookups, mut cut_offs) = (0u32, 0u32, 0u32);
     let mut best: Option<(u64, u64)> = None;
     // The answer asked for again after one that thought through the whole output limit is asked
@@ -261,25 +289,43 @@ pub(super) fn session(
                 _ => Some(crate::model::Effort::None),
             };
             (wait.say)(format!("Small model mode: {}'s answer ran out of room before any C, so it was asked again, to answer straight away.", wait.name));
-            messages.push(Msg::user_text(
-                "That answer ran out of room before it had any C. Think less this time: answer straight away with the function's C in one ```c block, the declarations it needs, then its definition.",
-            ));
+            messages.push(Msg::user_text(format!(
+                "That answer ran out of room before it had any source. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
+            )));
+            continue;
+        }
+        let code = code_block(&text);
+        let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
+        if let Some(earlier) = given.iter().find(|g| code.is_some() && g.code == same) {
+            repeats += 1;
+            // Past the limit it uses up an answer, still without a build.
+            if repeats > REPEATS {
+                answers += 1;
+            }
+            (wait.say)(format!("Small model mode: {} gave its answer {} again, so it was asked for a change.", wait.name, earlier.number));
+            if answers < attempts {
+                messages.push(Msg::user_text(repeat_text(earlier)));
+            }
             continue;
         }
         answers += 1;
-        let Some(code) = code_block(&text) else {
-            // Past its cut-offs an answer can still be cut short: say so, not that it left C out.
-            messages.push(Msg::user_text(if cut_off {
-                "That answer ran out of room before it had any C again. Answer with the function's C in one ```c block: the declarations it needs, then its definition."
+        let Some(code) = code else {
+            // Past its cut-offs an answer can still be cut short: say so, not that it left the source out.
+            let missing = if cut_off {
+                "That answer ran out of room before it had any source again.".to_string()
             } else {
-                "There's no ```c block in that answer. Answer with the function's C in one ```c block: the declarations it needs, then its definition."
-            }));
+                format!("There's no ```{fence} block in that answer.")
+            };
+            messages.push(Msg::user_text(format!(
+                "{missing} Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition."
+            )));
             continue;
         };
         let built = build(&code);
+        given.push(Given { code: same, number: answers, came_to: came_to(&built) });
         let reply = match &built {
             Built::Impossible(why) => {
-                return Ok(Ended { answers, best, matched: false, impossible: Some(why.clone()), messages });
+                return Ok(Ended { answers, repeats, best, matched: false, impossible: Some(why.clone()), messages });
             }
             Built::Failed(why) => format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(why, ERRORS_BYTES)),
             Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
@@ -292,12 +338,12 @@ pub(super) fn session(
                     best = Some((*matched, *out_of));
                 }
                 if *out_of > 0 && matched == out_of {
-                    return Ok(Ended { answers, best, matched: true, impossible: None, messages });
+                    return Ok(Ended { answers, repeats, best, matched: true, impossible: None, messages });
                 }
                 let (bm, bo) = best.unwrap_or((*matched, *out_of));
                 let best_note = if better { String::new() } else { format!(" (your best so far: {bm} of {bo})") };
                 format!(
-                    "It compiled: {matched} of {out_of} instructions match{best_note}.{}\nChange the C where they differ and answer with the whole function again.",
+                    "It compiled: {matched} of {out_of} instructions match{best_note}.{}\nChange the source where they differ and answer with the whole function again.",
                     difference.as_ref().map(difference_text).unwrap_or_default()
                 )
             }
@@ -306,7 +352,17 @@ pub(super) fn session(
             messages.push(Msg::user_text(reply));
         }
     }
-    Ok(Ended { answers, best, matched: false, impossible: None, messages })
+    Ok(Ended { answers, repeats, best, matched: false, impossible: None, messages })
+}
+
+/// What a build came to, as a repeat of its answer is told it.
+fn came_to(built: &Built) -> String {
+    match built {
+        Built::Failed(why) => format!("didn't build ({})", cut(error_line(why), 200)),
+        Built::Impossible(_) => "can't be built".to_string(),
+        Built::Scored { broke, .. } if !broke.is_empty() => format!("was undone, as it broke {}", broke.join(", ")),
+        Built::Scored { matched, out_of, .. } => format!("matched {matched} of {out_of} instructions"),
+    }
 }
 
 pub(super) fn share(matched: u64, out_of: u64) -> f64 {
@@ -386,7 +442,8 @@ fn lookup_of(text: &str) -> Option<String> {
     (!name.is_empty() && name.len() < 200).then(|| name.to_string())
 }
 
-/// The C in an answer: its ```c (or ```cpp, or bare ```) block; the longest when there are more.
+/// The source in an answer: its code block, marked as a language the lookup has or not marked;
+/// the longest when there are more.
 fn code_block(text: &str) -> Option<String> {
     let mut best: Option<String> = None;
     let mut rest = text;
@@ -396,7 +453,8 @@ fn code_block(text: &str) -> Option<String> {
         let lang = after[..line_end].trim().to_ascii_lowercase();
         let body = &after[line_end + 1..];
         let close = body.find("```").unwrap_or(body.len());
-        if ["", "c", "cpp", "c++", "cxx", "h"].contains(&lang.as_str()) && best.as_ref().is_none_or(|b| b.len() < close) {
+        let known = lang.is_empty() || lookup::LANGUAGES.iter().any(|l| l.fences.contains(&lang.as_str()));
+        if known && best.as_ref().is_none_or(|b| b.len() < close) {
             best = Some(body[..close].to_string());
         }
         rest = body.get(close + 3..).unwrap_or_default();
@@ -513,14 +571,20 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     if let Some(c) = pseudo {
         p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
     }
+    let fence = lookup::language(b.language).and_then(|l| l.fences.first()).copied().unwrap_or_default();
     for r in &b.references {
+        let calls = if r.shared_calls.is_empty() { String::new() } else { format!(" and which calls {} too", r.shared_calls.join(", ")) };
         p.push_str(&format!(
-            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order): its C, as the compiler turned it into instructions like these:\n```c\n{}\n```\n",
+            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order){calls}. Its source:\n```{fence}\n{}\n```\n",
             r.name,
             r.entry,
             r.percent,
-            r.c.trim_end()
+            r.source.trim_end()
         ));
+        if !r.types.is_empty() {
+            p.push_str(&format!("The types it uses:\n```{fence}\n{}\n```\n", r.types.trim_end()));
+        }
+        p.push_str(&format!("The instructions the compiler made of it, the original's exactly:\n```\n{}\n```\n", r.assembly.trim_end()));
     }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
@@ -1172,15 +1236,8 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            session(
-                small.slot.model.as_mut(),
-                effort,
-                small.level,
-                &text,
-                attempts,
-                &stop,
-                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait },
-            )
+            let hands = Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language: lookup::language(brief.language), wait };
+            session(small.slot.model.as_mut(), effort, small.level, &text, attempts, &stop, hands)
         };
         for (u, model) in &usage_seen {
             let cost = crate::price::cost(model, u, &prices, local);
@@ -1219,6 +1276,7 @@ impl Worker {
             "model": usage_seen.last().map(|(_, m)| m.clone()),
             "effort": small.level.unwrap_or(effort).as_str(),
             "answers": ended.answers,
+            "repeats": ended.repeats,
             "matched": ended.matched,
             "best": ended.best,
             "impossible": ended.impossible,
@@ -1425,12 +1483,12 @@ mod tests {
         let say = |t: String| said.lock().unwrap_or_else(PoisonError::into_inner).push(t);
         let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
         let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, wait: wait() };
         let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
         let mut build = |_: &str| Built::Failed("x".into());
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, wait: wait() };
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, wait: wait() };
         let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap_err();
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
@@ -1442,6 +1500,7 @@ mod tests {
             build,
             look_up: &|n| format!("{n} is int {n}(void);"),
             heard: &mut |_, _| {},
+            language: lookup::language("C"),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", attempts, &Stop::default(), hands).unwrap();
@@ -1510,6 +1569,7 @@ mod tests {
             build: &mut build,
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
+            language: None,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::High, None, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1526,6 +1586,7 @@ mod tests {
             build: &mut build,
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
+            language: None,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::Low, None, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1557,6 +1618,31 @@ mod tests {
         assert_eq!((ended.answers, ended.best, ended.matched), (4, Some((6, 10)), false), "a broken answer isn't the best: {ended:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("int sub_10(void)") && told[2].contains("no ```c block") && told[3].contains("Other (0x10)"), "{told:?}");
+    }
+
+    /// An answer given again, whatever its comments and layout, isn't built again or counted: the
+    /// model is told which it was and what that came to. Given over and over, it still comes to
+    /// the session's end.
+    #[test]
+    fn an_answer_given_again_is_refused_and_counts_only_past_the_limit() {
+        let mut built = 0;
+        let mut build = |_: &str| {
+            built += 1;
+            Built::Scored { matched: 6, out_of: 10, difference: None, broke: Vec::new() }
+        };
+        let (ended, seen) =
+            run(vec![c("int f(void) { return 1; }"), c("/* f */\nint f(void)\n{\n\treturn 1;\n}"), c("int f(void) { return 2; }")], 2, &mut build);
+        assert_eq!((ended.answers, ended.repeats, built), (2, 1, 2));
+        let told = seen[2].last().unwrap().text();
+        assert!(told.contains("answer 1 again") && told.contains("6 of 10"), "{told}");
+        let mut built = 0;
+        let mut build = |_: &str| {
+            built += 1;
+            Built::Failed("error C2065: 'x'".into())
+        };
+        let (ended, seen) = run(vec![c("int f(void) { return x; }"); 50], 4, &mut build);
+        assert_eq!((ended.answers, built), (4, 1));
+        assert!(seen[1].last().unwrap().text().contains("C2065"));
     }
 
     /// A build that can't be C ends the session at once.
@@ -1647,7 +1733,9 @@ mod round_tests {
         fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
             let read = |f: &str| std::fs::read_to_string(self.folder.join(f)).unwrap_or_default();
             self.seen.lock().unwrap_or_else(PoisonError::into_inner).push((req.messages.to_vec(), read("src/SArray.h"), read("hybrid.json")));
-            let text = "```c\nstruct TCamera { int mode; };\nint Camera_Update(struct TCamera *c) { return c->mode; }\n```".to_string();
+            // Each answer of a session another one, as an answer given again isn't built.
+            let n = req.messages.len();
+            let text = format!("```c\nstruct TCamera {{ int mode; }};\nint Camera_Update(struct TCamera *c) {{ return c->mode + {n}; }}\n```");
             Ok(TurnResult {
                 message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
                 stop: StopReason::EndTurn,
@@ -1790,8 +1878,9 @@ mod round_tests {
             };
             let text = format!(
                 "```c
-{extra}int Camera_Update(int c) {{ return c; }}
-```"
+{extra}int Camera_Update(int c) {{ return c + {}; }}
+```",
+                req.messages.len()
             );
             Ok(TurnResult {
                 message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
