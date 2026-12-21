@@ -336,11 +336,7 @@ pub(super) fn members_of(data: &[u8], max: usize) -> Vec<(String, Arc<[u8]>)> {
 /// (`found`: its archive and object) and that object has a short function the same: a linker keeps
 /// an object's functions together. FDNY's `strstream` destructors, four instructions each, sat
 /// between its recognised constructors, and C calling one failed to link.
-fn by_neighbour(
-    side: &[(u64, Option<Vec<String>>)],
-    found: &HashMap<u64, (String, String)>,
-    short: &ShortOnes,
-) -> Vec<(u64, String, (String, String))> {
+fn by_neighbour(side: &[(u64, Option<Vec<String>>)], found: &HashMap<u64, (String, String)>, short: &ShortOnes) -> Vec<(u64, String, (String, String))> {
     let mut out = Vec::new();
     for (i, (entry, toks)) in side.iter().enumerate() {
         let Some(toks) = toks else { continue };
