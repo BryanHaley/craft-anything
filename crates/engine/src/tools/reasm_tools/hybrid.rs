@@ -1957,8 +1957,8 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // function from the original's import slot, `__imp__Name@N`: FDNY's Genesis C calling
     // QueryPerformanceCounter failed to link on it. The import table gives each slot; the name's
     // decoration is the C's own, so the slots are named after the link says which it wants.
-    if let Some((_, why)) = &built.failed {
-        let undefined = undefined_names(why);
+    if built.failed.is_some() {
+        let undefined = built.undefined.clone();
         let mut slots = import_slots(folder, m, &undefined);
         slots.extend(decorated_slots(&undefined, &provide));
         slots.extend(runtime_slots(folder, m, &undefined, &provide));
@@ -1990,8 +1990,10 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
-            let Some((_, why)) = &built.failed else { break };
-            let undefined = undefined_names(why);
+            if built.failed.is_none() {
+                break;
+            }
+            let undefined = built.undefined.clone();
             slots = import_slots(folder, m, &undefined);
             slots.extend(decorated_slots(&undefined, &provide));
             slots.extend(runtime_slots(folder, m, &undefined, &provide));
@@ -2007,7 +2009,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     write(&folder.join(sname), stext.as_bytes())?;
     let compiler = json!({"family": rec.compiler.family, "program": rec.compiler.program, "version": rec.compiler.version, "flags": rec.flags, "flags_from": rec.flags_from, "extra_flags": rec.extra_flags, "best_effort": rec.best_effort});
     if let Some((line, why)) = &built.failed {
-        let undefined = undefined_names(why);
+        let undefined = built.undefined.clone();
         // FDNY's builder renamed calls in its C (FreeAllCaches) to functions still in assembly
         // under the split's names, and the link failed with nothing said of how to name them.
         let undefined_fix = (!undefined.is_empty()).then_some({
@@ -2230,11 +2232,6 @@ fn link_name(name: &str) -> String {
     if name.contains("@@") { name.replace('@', "~") } else { name.to_string() }
 }
 
-/// The name [`link_name`] stands for.
-fn plain_name(name: &str) -> String {
-    name.replace('~', "@")
-}
-
 /// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place.
 fn rename_for_link(
     folder: &Path,
@@ -2262,19 +2259,6 @@ fn rename_for_link(
     argv.push(object.to_string());
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
     Ok(Some((argv, ran.failed.map(|_| excerpt(&ran.output)).unwrap_or_default())))
-}
-
-fn undefined_names(output: &str) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for l in output.lines() {
-        if let Some(n) = l.split("undefined symbol: ").nth(1) {
-            let n = plain_name(n.trim());
-            if !v.contains(&n) && v.len() < 50 {
-                v.push(n);
-            }
-        }
-    }
-    v
 }
 
 /// Each C function against its assembly in the moved build: the instructions that match.
@@ -2825,7 +2809,12 @@ mod tests {
             "a name the link asked for is defined outright, as ld.lld can read it: {s}"
         );
         // And the link's word for it is read back as the C's.
-        assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        assert_eq!(super::super::undefined_in("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        // A name past the excerpt a failure keeps is still found: FDNY's /GS check was not.
+        let refs = ">>> referenced by D:/a/long/path/to/the/split/src/unit_49a5f0.cpp\n".repeat(40);
+        let out = format!("ld.lld: error: undefined symbol: ___security_cookie\n{refs}ld.lld: error: undefined symbol: @__security_check_cookie@4\n");
+        assert!(out.len() > super::super::EXCERPT);
+        assert_eq!(super::super::undefined_in(&out), ["___security_cookie", "@__security_check_cookie@4"]);
         // An import is looked up as decorated, then plain.
         assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
         assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));
