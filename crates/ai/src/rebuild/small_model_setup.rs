@@ -141,8 +141,30 @@ fn prepare_module(
                 now.join(" "),
                 was.flags.join(" ")
             ));
-            call(craft_anything_engine::tools::compiler_probe::PROBE_TOOL, with_module(json!({"save": true})))?;
+            // The compiler the probe passed with, which may not be the one set up (FDNY's
+            // D3DDrv.dll had Visual Studio 2022 set up and .NET 2002 probed).
+            let family = was.named.as_ref().map_or(compiler.family.clone(), |n| n.family.clone());
+            call(
+                craft_anything_engine::tools::compiler_probe::PROBE_TOOL,
+                with_module(json!({"save": true, "program": was.program, "family": family, "runs_in": was.runs_in})),
+            )?;
         }
+    }
+    // A split whose C was built with one compiler, and whose last probe was of another that
+    // failed, has the compiler its C was built with probed again.
+    if hybrid
+        && let Some(probe) = read().and_then(|r| r.setup).and_then(|s| s.probe).filter(|p| p.result != "passed")
+        && let Some(built) =
+            std::fs::read(folder.join("hybrid.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| v["compiler"].clone())
+        && let Some(with) = built["program"].as_str().filter(|p| *p != probe.program)
+    {
+        say(format!("Small model mode: {shown}'s C was built with {with}, not the {} its last probe tried, so it is probed again…", probe.program));
+        let family = built["family"].as_str().unwrap_or(&compiler.family);
+        let runs_in = built["runs_in"].as_str().unwrap_or("host");
+        call(
+            craft_anything_engine::tools::compiler_probe::PROBE_TOOL,
+            with_module(json!({"save": true, "program": with, "family": family, "runs_in": runs_in})),
+        )?;
     }
     if !hybrid {
         let rec = read();
@@ -341,10 +363,12 @@ mod tests {
         let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
         rec["setup"]["probe"]["flags_from"] = json!(craft_anything_engine::tools::compiler_probe::FROM_TELLS);
         rec["flags"] = json!({"findings": [], "suggested": ["/O2"]});
+        // Another compiler set up than the one its probe passed with: the probed one is probed again.
+        rec["setup"]["compiler"]["program"] = json!("C:/vs2022/cl.exe");
         std::fs::write(&tc, rec.to_string()).unwrap();
         let mut called = Vec::new();
-        let mut probed_with = Vec::new();
-        let mut call = |tool: &str, _: Value| {
+        let mut probed = Vec::new();
+        let mut call = |tool: &str, params: Value| {
             called.push(tool.to_string());
             let mut v: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
             match tool {
@@ -353,7 +377,8 @@ mod tests {
                 }
                 "native_compiler_probe" => {
                     v["setup"]["probe"]["flags"] = v["flags"]["suggested"].clone();
-                    probed_with = v["flags"]["suggested"].as_array().cloned().unwrap_or_default();
+                    v["setup"]["probe"]["program"] = params["program"].clone();
+                    probed.push((params["program"].clone(), v["flags"]["suggested"].clone()));
                 }
                 other => panic!("the setup called {other}"),
             }
@@ -362,7 +387,39 @@ mod tests {
         };
         prepare(&ws, &mut call, &mut |_| {}).unwrap();
         assert_eq!(called, ["native_toolchain_identify", "native_compiler_probe"]);
-        assert_eq!(probed_with, [json!("/O2"), json!("/GS")]);
+        assert_eq!(probed, [(json!("C:/vc7/cl.exe"), json!(["/O2", "/GS"]))]);
+        let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
+        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+    }
+
+    /// A split whose C was built with one compiler, whose last probe failed on another, has the
+    /// compiler its C was built with probed again.
+    #[test]
+    fn a_failed_probe_of_another_compiler_than_the_splits_is_done_again_with_its() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        let hybrid = json!({"compiler": {"family": "msvc", "program": "C:/vc7/cl.exe", "runs_in": "host"}});
+        std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), hybrid.to_string()).unwrap();
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+        rec["flags"] = json!({"findings": [], "suggested": ["/O2"], "reading": craft_anything_formats::toolchain::flags::READING});
+        rec["setup"]["probe"]["program"] = json!("C:/vs2022/cl.exe");
+        rec["setup"]["probe"]["result"] = json!("failed");
+        std::fs::write(&tc, rec.to_string()).unwrap();
+        let mut probed = Vec::new();
+        let mut call = |tool: &str, params: Value| {
+            assert_eq!(tool, "native_compiler_probe");
+            probed.push(params["program"].clone());
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+            v["setup"]["probe"]["program"] = params["program"].clone();
+            v["setup"]["probe"]["result"] = json!("passed");
+            std::fs::write(&tc, v.to_string()).unwrap();
+            Ok(json!({}))
+        };
+        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(probed, [json!("C:/vc7/cl.exe")]);
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
         prepare(&ws, &mut again, &mut |_| {}).unwrap();
     }
