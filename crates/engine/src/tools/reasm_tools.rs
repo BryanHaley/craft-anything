@@ -69,7 +69,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: SPLIT_TOOL,
             title: "Split into assembly",
-            summary: "Take a program apart into assembly that builds back into it (instruction matching, partial re-assembly): one GNU assembler file per function found, every other byte (headers, data, padding) copied from the original with .incbin, a linker script that puts each piece back at its address and file offset, and build.cmd/build.sh. Then builds it (Clang from the engine store for x86, x86_64, ARM and Thumb; GNU as in WSL for MIPS; the store's ld.lld and llvm-objcopy) and checks the result is byte-identical to the original (SHA-256). An instruction whose text doesn't assemble back to its own bytes is written as those bytes, and each function says how many it has. raw loads a file with no headers (a cartridge) as code at an address, with entries to start finding functions from. Writes into folder (empty, or a previous split's); runs the assembler and linker (Deep mode).",
+            summary: "Take a program apart into assembly that builds back into it (instruction matching, partial re-assembly): one GNU assembler file per function found, every other byte (headers, data, padding) copied from the original with .incbin, a linker script that puts each piece back at its address and file offset, and build.cmd/build.sh. Then builds it (Clang from the engine store for x86, x86_64, ARM and Thumb; GNU as in WSL for MIPS; the store's ld.lld and llvm-objcopy) and checks the result is byte-identical to the original (SHA-256). An instruction whose text doesn't assemble back to its own bytes is written as those bytes, and each function says how many it has. A function whose last instruction isn't a return, a jump or a call that never returns, right before the next one, is listed as running on into it (run_on_into_the_next): it can't be built from source alone, so native_match_next leaves it in assembly. raw loads a file with no headers (a cartridge) as code at an address, with entries to start finding functions from. Writes into folder (empty, or a previous split's); runs the assembler and linker (Deep mode).",
             beginner: "Turns a program into assembly files that build back into exactly the same program.",
             toolset: Toolset::Native,
             effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -227,6 +227,10 @@ pub struct Manifest {
     /// The [`MOVED_LAYOUT`] the split was made with (0 before it was recorded).
     #[serde(default)]
     pub moved_layout: u32,
+    /// Whether the split looked for functions that run on into the next (those made before it did
+    /// are looked at when read: [`roadmap`]).
+    #[serde(default)]
+    pub runs_on_read: bool,
 }
 
 /// The C skeletons' build: each source compiled to assembly (`<compiler> <args> -o <unit>.s
@@ -250,6 +254,10 @@ pub struct ManifestFunction {
     pub insns: u32,
     pub as_bytes: u32,
     pub data_bytes: u64,
+    /// The function it runs on into, when its end isn't a way out: it can't be built from source
+    /// alone, so matching leaves it in assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_into: Option<u64>,
 }
 
 fn cancel_of(ctx: &Ctx<'_>) -> Cancel {
@@ -793,6 +801,7 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
         hybrid_units: Vec::new(),
         hybrid_objects: Vec::new(),
         moved_layout: MOVED_LAYOUT,
+        runs_on_read: true,
         functions: split
             .functions
             .iter()
@@ -805,6 +814,7 @@ fn manifest_of(split: &Split, program: &str, sha: &str, tools: &Tools, units: Ve
                 insns: f.insns,
                 as_bytes: f.as_bytes,
                 data_bytes: f.data_bytes,
+                runs_into: f.runs_into,
             })
             .collect(),
         as_bytes: as_bytes.iter().copied().collect(),
@@ -1264,6 +1274,7 @@ fn native_reasm_split(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "original_sha256": sha,
         "processor": mode.name(),
         "functions": split.functions.len(),
+        "run_on_into_the_next": split.functions.iter().filter_map(|f| Some(json!({"name": f.name, "entry": format!("{:#x}", f.entry), "into": format!("{:#x}", f.runs_into?)}))).collect::<Vec<_>>(),
         "instructions_as_text": total_insns,
         "instructions_as_bytes": total_bytes,
         "code_bytes": code_bytes,
