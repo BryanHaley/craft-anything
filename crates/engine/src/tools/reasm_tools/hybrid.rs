@@ -1156,44 +1156,30 @@ fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
     (pre, rest)
 }
 
-fn compile(
-    folder: &Path,
-    m: &Manifest,
-    rec: &Record,
-    f: &Function,
-    symbol: &str,
-    deadline: Instant,
-    cancel: &craft_anything_platform::process::Cancel,
-) -> Result<Compiled, ToolError> {
+/// The program runs that compile one function's source: each command, where it runs and the file
+/// it writes; and the object they come to.
+struct Steps {
+    steps: Vec<(Vec<String>, Runs, String)>,
+    object: String,
+    env: BTreeMap<String, String>,
+}
+
+/// How `f`'s source is compiled to an object named from `stem`, with `more` flags after the
+/// record's.
+fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &str, more: &[String]) -> Result<Steps, ToolError> {
     let prog = setup::program(&rec.compiler.family)
         .ok_or_else(|| ToolError::invalid(format!("{:?} isn't a compiler family the catalogue knows", rec.compiler.family)))?;
     let runs = Runs::parse(&rec.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", rec.compiler.runs_in)))?;
     let wsl = matches!(runs, Runs::Wsl(_));
     let env = compiler_env(&rec.compiler.program, &runs, &rec.env);
-    let stem = format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry);
     let compiled = format!("{stem}{}", prog.output);
     let source = if wsl { wsl_path(Path::new(&f.source)) } else { f.source.clone() };
-    let mut out = Compiled { object: None, symbol: symbol.to_string(), commands: Vec::new(), lines: Vec::new(), failed: None };
-    let persons = rebuild_of(folder).map(persons_assembly).unwrap_or_default();
-    if let Some(at) = inline_assembly(Path::new(&f.source), &persons) {
-        out.failed = Some(format!(
-            "{} ({:#x}) is in the hybrid from {}, which uses inline assembly ({at}): a function built from C counts toward the match only when it is C the compiler translated, so a file with assembly in it isn't built",
-            f.name, f.entry, f.source
-        ));
-        return Ok(out);
-    }
-    if let Some(at) = machine_shaped(Path::new(&f.source), symbol) {
-        out.failed = Some(format!(
-            "{} ({:#x}) is in the hybrid from {}, but its C is the disassembly written out in C ({at}): a function counts toward the match only when it's the program's own code rebuilt, with its values named for what they hold and its memory reached through the program's types (structures and their fields), as its author wrote it. Start from the person's source or the decompiled C, give it real names and types, and adapt it until it matches",
-            f.name, f.entry, f.source
-        ));
-        return Ok(out);
-    }
     let mut flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).cloned().collect();
     // Its language, from its name: FDNY's game is C++, and its files are named as its authors
     // named them (`evergame.cpp`, `SArray.h`).
     flags.extend(language_flags(&rec.compiler.family, &f.source, split_is_cpp(folder)));
     flags.push(if rec.compiler.family == "msvc" { format!("/D{HYBRID_DEFINE}") } else { format!("-D{HYBRID_DEFINE}") });
+    flags.extend(more.iter().cloned());
     let mut template = vec![rec.compiler.program.clone()];
     template.extend(prog.compile.iter().cloned());
     let mut steps: Vec<(Vec<String>, Runs, String)> = Vec::new();
@@ -1215,6 +1201,118 @@ fn compile(
         object = format!("{stem}.o");
         steps.push((command_for(asm, &[], &compiled, &object), runs.clone(), object.clone()));
     }
+    Ok(Steps { steps, object, env })
+}
+
+/// The most functions a build finds source lines for, each a compile more: those whose source was
+/// given last, as they are the ones being worked on.
+const LINED: usize = 4;
+
+/// Add to each scored function that differs the line of its source that made its first differing
+/// instruction (`first_difference.source_line`: file, line, text), where the compiler can say it:
+/// its file is compiled once more with the compiler's own line information asked for, which is
+/// used only if the code comes out the same. Says why not in the build's `source_lines` otherwise.
+fn add_source_lines(
+    folder: &Path,
+    rec: &Record,
+    compiled: &[(&Function, String)],
+    scores: &mut [Value],
+    deadline: Instant,
+    cancel: &craft_anything_platform::process::Cancel,
+) -> Result<Option<String>, ToolError> {
+    use craft_anything_formats::source_lines::{dwarf_line, msvc_listing_line};
+    let differs = |s: &Value| s["first_difference"]["rebuild_offset"].as_u64();
+    if !scores.iter().any(|s| differs(s).is_some()) {
+        return Ok(None);
+    }
+    let family = rec.compiler.family.as_str();
+    let Some(info) = super::lookup::compiler(family).and_then(|c| c.lines) else {
+        return Ok(Some(format!("not given: which source line made an instruction isn't read from {family}'s compiler here")));
+    };
+    let wanted: Vec<(&Function, &String, usize, u64)> = compiled
+        .iter()
+        .rev()
+        .filter_map(|(f, symbol)| {
+            let at = scores.iter().position(|s| s["entry"] == json!(format!("{:#x}", f.entry)))?;
+            Some((*f, symbol, at, differs(scores.get(at)?)?))
+        })
+        .take(LINED)
+        .collect();
+    for (f, symbol, at, offset) in wanted {
+        let usual = compile_steps(folder, rec, f, &format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry), &[])?.object;
+        let stem = format!("{}/lines_{:x}", Layout::Hybrid.dir(), f.entry);
+        let listing = format!("{stem}.cod");
+        let (super::lookup::LineInfo::Listing(flags) | super::lookup::LineInfo::Dwarf(flags)) = info;
+        let more: Vec<String> = flags.iter().map(|x| x.replace("{listing}", &listing)).collect();
+        let Steps { steps, object, env } = compile_steps(folder, rec, f, &stem, &more)?;
+        let mut made = true;
+        for (argv, r, _) in steps {
+            made = made && run_env(&argv, &r, folder, &env, deadline, cancel)?.failed.is_none();
+        }
+        let (Ok(as_built), Ok(with_lines)) = (std::fs::read(folder.join(&usual)), std::fs::read(folder.join(&object))) else { continue };
+        if !made || code_of(&as_built).is_none_or(|c| Some(c) != code_of(&with_lines)) {
+            continue;
+        }
+        let line = match info {
+            super::lookup::LineInfo::Listing(_) => {
+                std::fs::read(folder.join(&listing)).ok().and_then(|b| msvc_listing_line(&String::from_utf8_lossy(&b), symbol, offset))
+            }
+            super::lookup::LineInfo::Dwarf(_) => dwarf_line(&with_lines, symbol, offset),
+        };
+        let Some(line) = line else { continue };
+        // The file as compiled, when it is the function's own; a header's name otherwise.
+        let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_ascii_lowercase();
+        let own = line.file.as_deref().is_none_or(|x| name(x) == name(&f.source));
+        let path = match line.file.as_deref().filter(|_| !own) {
+            Some(x) => PathBuf::from(x),
+            None => PathBuf::from(&f.source),
+        };
+        let text = std::fs::read(&path)
+            .ok()
+            .and_then(|b| String::from_utf8_lossy(&b).lines().nth(usize::try_from(line.line).ok()?.checked_sub(1)?).map(|l| l.trim().to_string()));
+        if let Some(score) = scores.get_mut(at) {
+            score["first_difference"]["source_line"] = json!({"file": path.display().to_string(), "line": line.line, "text": text});
+        }
+    }
+    Ok(None)
+}
+
+/// The code an object holds: its code sections' bytes, in order.
+fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
+    use object::{Object, ObjectSection};
+    let file = object::File::parse(object).ok()?;
+    let code: Vec<Vec<u8>> = file.sections().filter(|s| s.kind() == object::SectionKind::Text).filter_map(|s| Some(s.data().ok()?.to_vec())).collect();
+    (!code.is_empty()).then_some(code)
+}
+
+fn compile(
+    folder: &Path,
+    m: &Manifest,
+    rec: &Record,
+    f: &Function,
+    symbol: &str,
+    deadline: Instant,
+    cancel: &craft_anything_platform::process::Cancel,
+) -> Result<Compiled, ToolError> {
+    let stem = format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry);
+    let mut out = Compiled { object: None, symbol: symbol.to_string(), commands: Vec::new(), lines: Vec::new(), failed: None };
+    let persons = rebuild_of(folder).map(persons_assembly).unwrap_or_default();
+    if let Some(at) = inline_assembly(Path::new(&f.source), &persons) {
+        out.failed = Some(format!(
+            "{} ({:#x}) is in the hybrid from {}, which uses inline assembly ({at}): a function built from C counts toward the match only when it is C the compiler translated, so a file with assembly in it isn't built",
+            f.name, f.entry, f.source
+        ));
+        return Ok(out);
+    }
+    if let Some(at) = machine_shaped(Path::new(&f.source), symbol) {
+        out.failed = Some(format!(
+            "{} ({:#x}) is in the hybrid from {}, but its C is the disassembly written out in C ({at}): a function counts toward the match only when it's the program's own code rebuilt, with its values named for what they hold and its memory reached through the program's types (structures and their fields), as its author wrote it. Start from the person's source or the decompiled C, give it real names and types, and adapt it until it matches",
+            f.name, f.entry, f.source
+        ));
+        return Ok(out);
+    }
+    let Steps { steps, object, env } = compile_steps(folder, rec, f, &stem, &[])?;
+    let mut object = object;
     for (argv, r, made) in steps {
         let _ = std::fs::remove_file(folder.join(&made));
         let ran = run_env(&argv, &r, folder, &env, deadline, cancel)?;
@@ -1225,6 +1323,10 @@ fn compile(
             let mut why = format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&ran.output));
             if let Some(note) = std::fs::read_to_string(&f.source).ok().and_then(|t| keyword_before_type(&t)) {
                 why.push_str(&format!(" ({note})"));
+            }
+            let language = super::lookup::language_of(&f.source, split_is_cpp(folder));
+            for note in super::lookup::error_notes(&rec.compiler.family, language, &ran.output) {
+                why.push_str(&format!("\n({note})"));
             }
             if let Some(note) = missing_header_note(folder, &ran.output) {
                 why.push_str(&format!(" ({note})"));
@@ -1936,6 +2038,8 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let _ = std::fs::copy(dir.join("out.bin"), dir.join(&name));
     ctx.report(None, "Scoring the C functions against their assembly");
     let mut scores = score(ctx, folder, m, &from_c)?;
+    let named: Vec<(&Function, String)> = from_c.iter().copied().zip(symbols.iter().cloned()).collect();
+    let source_lines = add_source_lines(folder, rec, &named, &mut scores, deadline, &cancel)?;
     // Each function's score and the roadmap the builder works through one function at a time.
     // The record keeps every difference; the result shows the first few.
     super::roadmap::record_scores(folder, &scores);
@@ -1969,6 +2073,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         "compiler": compiler,
         "commands": compile_lines.len() + built.commands.len(),
     });
+    if let Some(why) = source_lines {
+        v["source_lines"] = json!(why);
+    }
     let placeholders = placeholder_calls(&from_c);
     if !placeholders.is_empty() {
         v["placeholder_names"] = json!(placeholders);
@@ -2451,6 +2558,25 @@ fn keyword_before_type(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A compiler whose line information isn't read says so once a function differs, and runs
+    /// nothing; with every function matching there is nothing to say.
+    #[test]
+    fn source_lines_are_left_out_and_said_for_a_compiler_that_gives_none() {
+        let d = tempfile::tempdir().unwrap();
+        let rec: Record = serde_json::from_value(json!({"version": 1, "compiler": {"family": "ido", "program": "no-such-cc", "runs_in": "host"},
+            "flags": [], "flags_from": "", "functions": [{"entry": 16, "name": "f", "source": "f.c", "symbol": "f", "from": "c"}]}))
+        .unwrap();
+        let compiled = vec![(&rec.functions[0], "f".to_string())];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cancel: craft_anything_platform::process::Cancel = std::sync::Arc::new(|| false);
+        let ask = |first: Value| {
+            let mut scores = vec![json!({"entry": "0x10", "first_difference": first})];
+            add_source_lines(d.path(), &rec, &compiled, &mut scores, deadline, &cancel).unwrap()
+        };
+        assert!(ask(json!({"index": 0, "rebuild_offset": 0})).is_some_and(|w| w.contains("ido")));
+        assert_eq!(ask(Value::Null), None);
+    }
+
     /// A call's own decoration of a name symbols give plainly is given the same place; names
     /// nothing gives, and import slots, are left to their own handling.
     #[test]

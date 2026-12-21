@@ -60,6 +60,7 @@ pub mod pyc;
 pub mod pyinstaller;
 pub mod rust_bin;
 pub mod solana;
+pub mod source_lines;
 pub mod sourcemap;
 pub mod sqlite;
 pub mod strings;
