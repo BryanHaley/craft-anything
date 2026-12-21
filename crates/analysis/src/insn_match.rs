@@ -68,7 +68,7 @@ pub struct Difference {
 }
 
 /// The most differences listed after the first.
-const LATER: usize = 4;
+const LATER: usize = 32;
 /// Instructions the two sides must agree on to be back in step.
 const IN_STEP: usize = 3;
 /// How far ahead, on each side, a difference looks for them to be back in step.

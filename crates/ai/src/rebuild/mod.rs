@@ -50,6 +50,7 @@ pub mod kinds;
 mod locate;
 pub mod notes;
 mod output;
+mod permuter;
 pub mod project;
 pub mod question;
 mod queued_request;

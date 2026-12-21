@@ -731,10 +731,38 @@ pub struct SwarmMode {
     /// How hard the workers' model thinks; unset, the backend's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The permuter's passes over a function's best C when its first session doesn't match: each
+    /// a mechanical rewrite, built and kept when it matches more. Unset,
+    /// [`DEFAULT_PERMUTER_PASSES`]; 0, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permuter_passes: Option<u32>,
+    /// The AI backend of each function's second session, after the permuter; unset, the lane's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_model: Option<String>,
+    /// How hard the second session's model thinks; unset, the lane's level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_effort: Option<String>,
+}
+
+impl SwarmMode {
+    /// A swarm of `workers` with every other choice its default.
+    pub fn of(workers: u32) -> SwarmMode {
+        SwarmMode { workers, model: None, effort: None, permuter_passes: None, second_model: None, second_effort: None }
+    }
+
+    /// The permuter's passes as set, or the default.
+    pub fn passes(&self) -> u32 {
+        self.permuter_passes.unwrap_or(DEFAULT_PERMUTER_PASSES)
+    }
 }
 
 /// The most workers a swarm may have beside its lead.
 pub const MAX_SWARM_WORKERS: u32 = 8;
+/// The permuter's passes per function unless the person sets another number: about 13 minutes
+/// of builds for FDNY Firefighter's exe, at 26 seconds a build.
+pub const DEFAULT_PERMUTER_PASSES: u32 = 30;
+/// The most passes the permuter may be given per function.
+pub const MAX_PERMUTER_PASSES: u32 = 1000;
 
 /// How many answers a function gets in small model mode unless the person says otherwise.
 pub const SMALL_MODEL_ATTEMPTS: u32 = 8;

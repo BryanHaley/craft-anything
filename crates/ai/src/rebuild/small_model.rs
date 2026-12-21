@@ -70,6 +70,8 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
 const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
+/// The differences after the first that the feedback on an answer lists; a brief lists them all.
+const FEEDBACK_LATER: usize = 4;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -95,6 +97,12 @@ pub(super) struct SmallModel {
     pub workers: Vec<ModelSlot>,
     /// The thinking level chosen for the workers.
     pub workers_level: Option<crate::model::Effort>,
+    /// The permuter's passes per function in swarm mode's cycle.
+    pub permuter_passes: u32,
+    /// The second session's model for each lane (lead first), when one is chosen; else each lane's own.
+    pub second: Vec<ModelSlot>,
+    /// The second session's thinking level, when one is chosen; else each lane's.
+    pub second_level: Option<crate::model::Effort>,
 }
 
 /// Small model mode's models as the project has chosen them: its own backend and level or the
@@ -119,6 +127,7 @@ pub(super) fn start(
     let level = mode.effort.as_deref().and_then(crate::model::Effort::parse);
     let mut workers = Vec::new();
     let mut workers_level = level;
+    let (mut permuter_passes, mut second, mut second_level) = (0, Vec::new(), None);
     if let Some(swarm) = &mode.swarm {
         let entry = named(&swarm.model, &lead)?;
         for _ in 0..swarm.workers {
@@ -127,8 +136,26 @@ pub(super) fn start(
         if let Some(e) = swarm.effort.as_deref().and_then(crate::model::Effort::parse) {
             workers_level = Some(e);
         }
+        permuter_passes = swarm.passes();
+        second_level = swarm.second_effort.as_deref().and_then(crate::model::Effort::parse);
+        if swarm.second_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            let entry = named(&swarm.second_model, &lead)?;
+            for _ in 0..=swarm.workers {
+                second.push(build(&entry)?);
+            }
+        }
     }
-    Ok(SmallModel { slot: build(&lead)?, level, prices: cfg.prices.clone(), attempts: mode.attempts, workers, workers_level })
+    Ok(SmallModel {
+        slot: build(&lead)?,
+        level,
+        prices: cfg.prices.clone(),
+        attempts: mode.attempts,
+        workers,
+        workers_level,
+        permuter_passes,
+        second,
+        second_level,
+    })
 }
 
 /// What a round of small model mode did.
@@ -272,7 +299,7 @@ pub(super) fn session(
                 let best_note = if better { String::new() } else { format!(" (your best so far: {bm} of {bo})") };
                 format!(
                     "It compiled: {matched} of {out_of} instructions match{best_note}.{}\nChange the C where they differ and answer with the whole function again.",
-                    difference.as_ref().map(difference_text).unwrap_or_default()
+                    difference.as_ref().map(|d| difference_text(d, FEEDBACK_LATER)).unwrap_or_default()
                 )
             }
         };
@@ -404,7 +431,7 @@ fn list_of(d: &Value, k: &str) -> String {
     d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
-fn difference_text(d: &Value) -> String {
+fn difference_text(d: &Value, most: usize) -> String {
     let list = |k: &str| list_of(d, k);
     let index = d["index"].as_u64().map(|i| format!(" at instruction {i}")).unwrap_or_default();
     let mut text = format!(
@@ -416,7 +443,7 @@ fn difference_text(d: &Value) -> String {
     // prologue FDNY's answers kept circling while the differences in the body went unseen.
     if let Some(later) = d["later"].as_array().filter(|l| !l.is_empty()) {
         text.push_str("\nDifferences after it, where the two agree again in between (fix what they show too, not only the first):");
-        for l in later {
+        for l in later.iter().take(most) {
             let at = l["index"].as_u64().map(|i| format!(" at the original's instruction {i}")).unwrap_or_default();
             text.push_str(&format!("\n- {at}: the original\n```\n{}\n```\n  yours\n```\n{}\n```", list_of(l, "original"), list_of(l, "rebuild")));
         }
@@ -473,7 +500,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
         let score = n.score.map(|(m, o)| format!(" ({m} of {o} instructions match)")).unwrap_or_default();
         p.push_str(&format!("\nIts C so far{score}:\n```c\n{}\n```\n", c.trim_end()));
         if let Some(d) = &b.first_difference {
-            p.push_str(&difference_text(d));
+            p.push_str(&difference_text(d, usize::MAX));
             p.push('\n');
         }
     }
@@ -784,6 +811,83 @@ pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, me
     if let Ok(bytes) = serde_json::to_vec_pretty(&about) {
         let _ = craft_anything_platform::fs::write_atomic(&dir.join(ABOUT_DIR).join(&name), &bytes);
     }
+}
+
+/// Keep a permuter run in the records beside the sessions (`permuter/<module>_<entry>.json`, then
+/// `_2`…): where it started, what it tried and what it kept, with `about` (its lane).
+pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run: &super::permuter::Run, about: Value) {
+    let dir = records.join(SESSIONS_DIR).join("permuter");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = format!("{}_{:x}", split.module.replace(['/', '\\', ' '], "_"), next.entry);
+    let name =
+        (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") }).find(|name| !dir.join(name).exists()).unwrap_or_default();
+    let mut v = json!({"module": split.module, "entry": format!("{:#x}", next.entry), "function": next.name, "ended_unix": unix_now(), "run": run});
+    if let (Some(o), Some(a)) = (v.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(name), &bytes);
+    }
+}
+
+/// What a function's second session is told after its brief: where the first left off (`first`:
+/// its best, when one scored; `had_first`: whether it ran in this cycle), what the permuter kept
+/// and what didn't help, and the declarations that differ from the first session's (`before`, `now`).
+pub(super) fn second_pass_text(
+    first: Option<(u64, u64)>,
+    first_code: Option<&str>,
+    had_first: bool,
+    permuted: Option<&super::permuter::Run>,
+    before: &str,
+    now: &str,
+) -> String {
+    let mut t = String::from("\nThis is the function's second session.");
+    t.push_str(&match (first, had_first) {
+        (Some((m, o)), true) => format!(" Its first session's best answer came to {m} of {o} instructions."),
+        (Some((m, o)), false) => format!(" An earlier session left it at {m} of {o} instructions."),
+        (None, _) => " Its first session had no answer that built and scored.".to_string(),
+    });
+    match permuted {
+        Some(run) => {
+            let kept = run.kept();
+            if kept.is_empty() {
+                t.push_str(&format!(" Since then, the permuter made {} mechanical rewrites of that C, building each, and none matched more.", run.passes));
+            } else {
+                t.push_str(&format!(
+                    " Since then, the permuter made {} mechanical rewrites of that C, building each, and kept {}, taking it to {} of {}:\n",
+                    run.passes,
+                    kept.len(),
+                    run.to.0,
+                    run.to.1
+                ));
+                for k in &kept {
+                    t.push_str(&format!("- {}: {}\n", k.kind.name(), k.said));
+                }
+                if let (Some(code), Some(was)) = (&run.code, first_code) {
+                    t.push_str(&format!(
+                        "The C it came to, against the first session's (- that, + now):\n```diff\n{}\n```\n",
+                        cut(&super::permuter::diff(was, code), 4_000)
+                    ));
+                }
+            }
+            let unhelpful = run.unhelpful_summary();
+            if !unhelpful.is_empty() {
+                t.push_str(&format!(
+                    "\nWhat the permuter tried that didn't help, by kind (the instructions it didn't change come from something else in the C):\n{unhelpful}\n"
+                ));
+            }
+        }
+        None => t.push_str(" The permuter didn't run on it."),
+    }
+    let changed = super::permuter::diff(before, now);
+    if before != now && !changed.trim().is_empty() {
+        t.push_str(&format!(
+            "\nThe declarations in place now differ from those the first session was given (- then, + now):\n```\n{}\n```\n",
+            cut(&changed, 3_000)
+        ));
+    }
+    t.push_str("\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to.");
+    t
 }
 
 /// Seconds since 1970, for the records' order.
@@ -1529,7 +1633,17 @@ mod round_tests {
             stall: None,
             tools: Default::default(),
         };
-        SmallModel { slot, level: None, prices: BTreeMap::new(), attempts, workers: Vec::new(), workers_level: None }
+        SmallModel {
+            slot,
+            level: None,
+            prices: BTreeMap::new(),
+            attempts,
+            workers: Vec::new(),
+            workers_level: None,
+            permuter_passes: 0,
+            second: Vec::new(),
+            second_level: None,
+        }
     }
 
     /// Off (no model for it) or with no split ready, no round runs; and in small model mode a turn

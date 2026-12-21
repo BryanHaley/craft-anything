@@ -506,7 +506,7 @@ pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::worksp
     changed |= small_model_pick(ui, "small-model-effort", "Thinking", "The backend's own", &levels, &mut mode.effort);
     let mut swarm = mode.swarm.is_some();
     if widgets::toggle(ui, &mut swarm, "Swarm mode").changed() {
-        mode.swarm = swarm.then_some(craft_anything_engine::workspace::SwarmMode { workers: 2, model: None, effort: None });
+        mode.swarm = swarm.then_some(craft_anything_engine::workspace::SwarmMode::of(2));
         changed = true;
     }
     ui.label(
@@ -525,6 +525,25 @@ pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::worksp
         }
         changed |= small_model_pick(ui, "swarm-model", "Workers' model", "The same model", backends, &mut s.model);
         changed |= small_model_pick(ui, "swarm-effort", "Workers' thinking", "The backend's own", &levels, &mut s.effort);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Permuter passes")).size(theme::BODY).color(t.text));
+            let mut passes = s.passes();
+            let field = ui.add(egui::DragValue::new(&mut passes).range(0..=craft_anything_engine::workspace::MAX_PERMUTER_PASSES).speed(1));
+            if field.changed() {
+                s.permuter_passes = Some(passes);
+                changed = true;
+            }
+            widgets::named(field, "Permuter passes");
+        });
+        ui.label(
+            RichText::new(tr(
+                "When a function's first session doesn't match, the permuter rewrites its best C mechanically this many times (statement order, temporaries, casts, signedness, operand order, types), building each and keeping what matches more. Then a second session starts from the best so far, told what the permuter tried and every difference from the original. 0 skips the permuter.",
+            ))
+            .size(theme::SMALL)
+            .color(t.text_faint),
+        );
+        changed |= small_model_pick(ui, "swarm-second-model", "Second session's model", "The lane's own", backends, &mut s.second_model);
+        changed |= small_model_pick(ui, "swarm-second-effort", "Second session's thinking", "The lane's", &levels, &mut s.second_effort);
     }
     changed
 }
@@ -542,6 +561,9 @@ pub fn small_model_params(mode: &craft_anything_engine::workspace::SmallModelMod
         p["swarm_workers"] = s.workers.into();
         p["swarm_model"] = or_empty(&s.model).into();
         p["swarm_effort"] = or_empty(&s.effort).into();
+        p["permuter_passes"] = s.passes().into();
+        p["second_session_model"] = or_empty(&s.second_model).into();
+        p["second_session_effort"] = or_empty(&s.second_effort).into();
     }
     p
 }

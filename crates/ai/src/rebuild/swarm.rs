@@ -8,6 +8,7 @@
 //! project's records. A lane's copy is put back after each function, so every answer is scored
 //! against the split as the round found it, as the lead's own session would have scored it.
 
+use super::permuter;
 use super::small_model::{self as smm, Built, Hands, Round, SmallModel, Split, Tried, Wait};
 use super::*;
 use crate::agent::ModelSlot;
@@ -15,6 +16,7 @@ use crate::model::{Effort, Stop, Usage};
 use craft_anything_engine::tools::reasm_tools::roadmap::SCORES;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
@@ -40,6 +42,10 @@ struct Answered {
     matched: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     impossible: Option<String>,
+    /// It went through the whole cycle (first session, permuter, second session), so it has had
+    /// its turns.
+    #[serde(default)]
+    cycle: bool,
 }
 
 fn read_answered(folder: &Path) -> BTreeMap<String, Answered> {
@@ -64,12 +70,19 @@ struct Job {
     next: sm::Next,
     text: String,
     names: [String; 3],
+    /// The first session is to come; else an earlier round gave it one, and `current` is its C.
+    first: bool,
+    current: Option<String>,
+    /// The brief's parts the second session's brief is made with again.
+    pseudo: Option<String>,
+    persons: Option<String>,
+    note: Option<String>,
+    declarations: String,
 }
 
 /// What a lane's model used, and why it stopped early, if it did.
 struct LaneOut {
     usage: Vec<(Usage, String)>,
-    local: bool,
     error: Option<ToolError>,
 }
 
@@ -78,6 +91,11 @@ struct Lane<'a> {
     lane: usize,
     slot: &'a mut ModelSlot,
     level: Option<Effort>,
+    /// The second session's own model, when one is chosen, and its level.
+    second: Option<&'a mut ModelSlot>,
+    second_level: Option<Effort>,
+    /// The permuter's passes.
+    passes: u32,
     engine: &'a Engine,
     /// Its copy of each split, as `splits` lists them.
     folders: &'a [PathBuf],
@@ -103,13 +121,17 @@ fn who(lane: usize) -> String {
     if lane == 0 { "the lead".to_string() } else { format!("worker {lane}") }
 }
 
-/// Record a function's session in its split's small-model.json, as small model mode does.
-fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Option<(u64, u64)>) -> Result<(), ToolError> {
+/// Record a function's session in its split's small-model.json, as small model mode does; one that
+/// went through the whole `cycle` has had its turns.
+fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Option<(u64, u64)>, cycle: bool) -> Result<(), ToolError> {
     let mut all = smm::read_record(folder);
     let key = format!("{:#x}", next.entry);
     let mut tried: Tried = all.get(&key).cloned().unwrap_or_default();
     tried.name.clone_from(&next.name);
     tried.sessions += 1;
+    if cycle {
+        tried.sessions = tried.sessions.max(smm::SESSIONS_PER_FUNCTION);
+    }
     tried.answers_each = attempts;
     if best.is_some() {
         tried.best = best;
@@ -230,16 +252,32 @@ impl Snapshot {
 /// in a session of its own in its copy of the split, and keeps its best answer in the base split's
 /// swarm.json for the lead's merge.
 fn run_lane(cx: Lane<'_>) -> LaneOut {
-    let Lane { lane, slot, level, engine, folders, splits, jobs, queue, attempts, records, answered, cancel, quiet, say, spent } = cx;
-    let mut out = LaneOut { usage: Vec::new(), local: slot.local, error: None };
+    let Lane {
+        lane,
+        slot,
+        level,
+        mut second,
+        second_level,
+        passes,
+        engine,
+        folders,
+        splits,
+        jobs,
+        queue,
+        attempts,
+        records,
+        answered,
+        cancel,
+        quiet,
+        say,
+        spent,
+    } = cx;
+    let mut out = LaneOut { usage: Vec::new(), error: None };
     let call = |tool: &str, params: Value| {
         let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone());
         engine.call(tool, params, opts)
     };
     let stop = Stop::for_tool(cancel.clone());
-    let effort = slot.effort.unwrap_or_default();
-    let stall = slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
-    let backend = slot.name.clone();
     loop {
         // A pause asked from outside lands between functions.
         if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
@@ -255,87 +293,186 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         say(format!("Swarm mode: {} takes {} in {}.", who(lane), label(&next), split.module));
         let at_start = sm::Saved::take(folder, &source);
         let scores_at_start = std::fs::read(folder.join(SCORES)).ok();
-        let mut best: Option<((u64, u64), String)> = None;
-        let mut answer_no = 0u32;
-        let mut this = next.clone();
+        let best: RefCell<Option<((u64, u64), String)>> = RefCell::new(None);
         let pause = || {
             if quiet.load(Ordering::SeqCst) {
                 stop.stop_between_requests();
             }
         };
-        let ended = {
+        // One build of `code`, from the copy as the round found it; the best that broke nothing is kept.
+        let attempt = |code: &str| -> Built {
+            pause();
+            let _ = at_start.put_back();
+            let mut this = next.clone();
+            let built = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
+            if let Built::Scored { matched, out_of, broke, .. } = &built
+                && broke.is_empty()
+                && best.borrow().as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
+            {
+                *best.borrow_mut() = Some(((*matched, *out_of), code.to_string()));
+            }
+            built
+        };
+        let said_of = |built: &Built| match built {
+            Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(why), 200)),
+            Built::Impossible(_) => "can't be built from C".to_string(),
+            Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
+            Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
+        };
+        let look_up = |name: &str| sm::look_up(folder, name);
+        let usage = RefCell::new(&mut out.usage);
+        // A session of the cycle: `which` names it in the log, `text` is its brief.
+        let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str| -> Result<smm::Ended, ToolError> {
+            let effort = model.effort.unwrap_or_default();
+            let stall = model.stall.unwrap_or(crate::agent::STALL_LIMIT);
+            let name = model.name.clone();
+            let local = model.local;
+            let mut n = 0u32;
             let mut build = |code: &str| -> Built {
-                pause();
-                // Each answer from the copy as the round found it.
-                if answer_no > 0 {
-                    let _ = at_start.put_back();
-                    this = next.clone();
-                }
-                answer_no += 1;
-                let built = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
-                let said = match &built {
-                    Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(why), 200)),
-                    Built::Impossible(_) => "can't be built from C".to_string(),
-                    Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
-                    Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
-                };
-                say(format!("Swarm mode: {}, {}, answer {answer_no} of {attempts}: {said}.", who(lane), label(&next)));
-                if let Built::Scored { matched, out_of, broke, .. } = &built
-                    && broke.is_empty()
-                    && best.as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
-                {
-                    best = Some(((*matched, *out_of), code.to_string()));
-                }
+                n += 1;
+                let built = attempt(code);
+                say(format!("Swarm mode: {}, {}, {which}answer {n} of {attempts}: {}.", who(lane), label(&next), said_of(&built)));
                 built
             };
-            let look_up = |name: &str| sm::look_up(folder, name);
             let mut heard = |u: &Usage, model: &str| {
                 pause();
-                spent(u, model, out.local);
-                out.usage.push((*u, model.to_string()));
+                spent(u, model, local);
+                usage.borrow_mut().push((*u, model.to_string()));
             };
-            let wait = Wait { name: &backend, stall, say };
-            smm::session(
-                slot.model.as_mut(),
-                effort,
-                level,
-                &job.text,
-                attempts,
-                &stop,
-                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait },
-            )
+            let wait = Wait { name: &name, stall, say };
+            smm::session(model.model.as_mut(), effort, level, text, attempts, &stop, Hands { build: &mut build, look_up: &look_up, heard: &mut heard, wait })
         };
+        let about = |step: &str, model: &ModelSlot, level: Option<Effort>, ended: &smm::Ended, used: Option<String>| {
+            json!({
+                "lane": who(lane),
+                "step": step,
+                "backend": model.name,
+                "model": used,
+                "effort": level.unwrap_or(model.effort.unwrap_or_default()).as_str(),
+                "answers": ended.answers,
+                "matched": ended.matched,
+                "best": ended.best,
+                "impossible": ended.impossible,
+            })
+        };
+        let last_model = |usage: &RefCell<&mut Vec<(Usage, String)>>| usage.borrow().last().map(|(_, m)| m.clone());
+        let exact = |b: &RefCell<Option<((u64, u64), String)>>| b.borrow().as_ref().is_some_and(|((m, o), _)| m == o && *o > 0);
+        let mut answers = 0u32;
+        let mut impossible = None;
+        let mut failed = None;
+        // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
+        if job.first {
+            match sitting("", slot, level, &job.text) {
+                Ok(ended) => {
+                    answers += ended.answers;
+                    impossible.clone_from(&ended.impossible);
+                    let a = about("first session", slot, level, &ended, last_model(&usage));
+                    smm::keep_transcript(records, split, &job.next, &ended.messages, a);
+                }
+                Err(e) => failed = Some(e),
+            }
+        } else if let (Some(code), Some(score)) = (&job.current, job.next.score) {
+            *best.borrow_mut() = Some((score, code.clone()));
+        }
+        // 3: the permuter, over the best C so far.
+        let mut permuted: Option<permuter::Run> = None;
+        let from_first = best.borrow().clone();
+        if failed.is_none()
+            && impossible.is_none()
+            && !exact(&best)
+            && passes > 0
+            && let Some((from, code)) = from_first.clone()
+        {
+            say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
+            let mut rng = permuter::Rng::new(next.entry);
+            let names: Vec<String> = job.names.to_vec();
+            let mut build = |c: &str| attempt(c);
+            let stopping = || quiet.load(Ordering::SeqCst) || cancel.is_cancelled();
+            let mut kept = |t: &permuter::Tried| {
+                if let Some((m, o)) = t.score {
+                    say(format!("Swarm mode: {}, {}: the permuter kept a rewrite ({}: {}), {m} of {o}.", who(lane), label(&next), t.kind.name(), t.said));
+                }
+            };
+            let run = permuter::run(&code, from, &names, passes, &mut rng, permuter::Hooks { build: &mut build, stop: &stopping, kept: &mut kept });
+            say(format!(
+                "Swarm mode: {}, {}: the permuter made {} rewrites and kept {}, from {} of {} to {} of {}.",
+                who(lane),
+                label(&next),
+                run.passes,
+                run.kept().len(),
+                run.from.0,
+                run.from.1,
+                run.to.0,
+                run.to.1
+            ));
+            smm::keep_permuter(records, split, &job.next, &run, json!({"lane": who(lane), "passes_set": passes}));
+            permuted = Some(run);
+        }
+        // 4: the second session, from the best so far, told what changed and every difference.
+        if failed.is_none() && impossible.is_none() && !exact(&best) && !quiet.load(Ordering::SeqCst) {
+            let now = best.borrow().clone();
+            if let Some((_, code)) = &now {
+                // The best in place, so the brief reads it and its differences.
+                let _ = attempt(code);
+            } else {
+                let _ = at_start.put_back();
+            }
+            let text = match sm::brief(folder, &next) {
+                Ok(b) => {
+                    let mut t = smm::brief_text(&b, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), attempts);
+                    t.push_str(&smm::second_pass_text(
+                        from_first.as_ref().map(|(s, _)| *s),
+                        from_first.as_ref().map(|(_, c)| c.as_str()),
+                        job.first,
+                        permuted.as_ref(),
+                        &job.declarations,
+                        &b.declarations,
+                    ));
+                    t
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    String::new()
+                }
+            };
+            if failed.is_none() {
+                let level2 = second_level.or(level);
+                let model: &mut ModelSlot = match second.as_deref_mut() {
+                    Some(m) => m,
+                    None => &mut *slot,
+                };
+                match sitting("second session, ", model, level2, &text) {
+                    Ok(ended) => {
+                        answers += ended.answers;
+                        if impossible.is_none() {
+                            impossible.clone_from(&ended.impossible);
+                        }
+                        let a = about("second session", model, level2, &ended, last_model(&usage));
+                        smm::keep_transcript(records, split, &job.next, &ended.messages, a);
+                    }
+                    Err(e) => failed = Some(e),
+                }
+            }
+        }
         // The copy goes back as the round found it, for the lane's next function.
         let _ = at_start.put_back();
         if let Some(bytes) = scores_at_start {
             let _ = craft_anything_platform::fs::write_atomic(&folder.join(SCORES), &bytes);
         }
-        let ended = match ended {
-            Ok(e) => e,
-            Err(e) => {
-                out.error = Some(e);
-                break;
-            }
-        };
-        let about = json!({
-            "lane": who(lane),
-            "backend": backend,
-            "model": out.usage.last().map(|(_, m)| m.clone()),
-            "effort": level.unwrap_or(effort).as_str(),
-            "answers": ended.answers,
-            "matched": ended.matched,
-            "best": ended.best,
-            "impossible": ended.impossible,
-        });
-        smm::keep_transcript(records, split, &job.next, &ended.messages, about);
+        if let Some(e) = failed {
+            out.error = Some(e);
+            break;
+        }
+        let best = best.into_inner();
         let done = Answered {
             names: job.names.to_vec(),
             lane,
-            answers: ended.answers,
+            answers,
+            best: best.as_ref().map(|(s, _)| *s),
+            matched: best.as_ref().is_some_and(|((m, o), _)| m == o && *o > 0),
             code: best.map(|(_, code)| code),
-            best: ended.best,
-            matched: ended.matched,
-            impossible: ended.impossible,
+            impossible,
+            cycle: true,
         };
         let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = read_answered(&split.folder);
@@ -425,7 +562,7 @@ impl Worker {
                 let Some(next) = sm::next_function(&split.folder, &done)? else { break };
                 picked.insert(next.entry);
                 if next.source.is_none() {
-                    record(&split.folder, &next, small.attempts, "none compiled", None)?;
+                    record(&split.folder, &next, small.attempts, "none compiled", None, false)?;
                     // As small model mode: no file to put it in, so it has no more turns.
                     let mut all = smm::read_record(&split.folder);
                     if let Some(t) = all.get_mut(&format!("{:#x}", next.entry)) {
@@ -442,7 +579,13 @@ impl Worker {
                 let note = smm::small_model_note(ws);
                 let text = smm::brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
                 let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
-                jobs.push(Job { split: i, next, text, names });
+                // A function an earlier round gave a session (before the cycle) starts at the
+                // permuter from its C, when it has some.
+                let sessions = tried.get(&format!("{:#x}", next.entry)).map_or(0, |t| t.sessions);
+                let first = sessions == 0 || !next.in_c || brief.current.is_none();
+                let current = if first { None } else { brief.current.clone() };
+                let declarations = brief.declarations.clone();
+                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, declarations });
             }
         }
         Ok(jobs)
@@ -477,17 +620,24 @@ impl Worker {
                 log::warn!("Couldn't save the swarm's usage in {}: {}", root.display(), e.message);
             }
         };
+        let (passes, second_level) = (small.permuter_passes, small.second_level);
         let mut slots: Vec<(&mut ModelSlot, Option<Effort>)> = vec![(&mut small.slot, lead_level)];
         slots.extend(small.workers.iter_mut().map(|w| (w, workers_level)));
+        let mut seconds: Vec<Option<&mut ModelSlot>> = small.second.iter_mut().map(Some).collect();
+        seconds.resize_with(slots.len(), || None);
         let outs: Vec<LaneOut> = std::thread::scope(|scope| {
             let handles: Vec<_> = slots
                 .into_iter()
+                .zip(seconds)
                 .enumerate()
-                .map(|(lane, (slot, level))| {
+                .map(|(lane, ((slot, level), second))| {
                     let cx = Lane {
                         lane,
                         slot,
                         level,
+                        second,
+                        second_level,
+                        passes,
                         engine: &engines[lane],
                         folders: &folders[lane],
                         splits,
@@ -506,13 +656,7 @@ impl Worker {
                 .collect();
             handles
                 .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| LaneOut {
-                        usage: Vec::new(),
-                        local: false,
-                        error: Some(ToolError::internal("A swarm lane stopped with a crash.")),
-                    })
-                })
+                .map(|h| h.join().unwrap_or_else(|_| LaneOut { usage: Vec::new(), error: Some(ToolError::internal("A swarm lane stopped with a crash.")) }))
                 .collect()
         });
         // The time worked; the tokens are in already.
@@ -549,17 +693,17 @@ impl Worker {
                 let Some(at) = u64::from_str_radix(entry.trim_start_matches("0x"), 16).ok() else { continue };
                 let Some(next) = pending(base, at)? else { continue };
                 if let Some(why) = &a.impossible {
-                    record(base, &next, small.attempts, "can't be C", None)?;
+                    record(base, &next, small.attempts, "can't be C", None, a.cycle)?;
                     log(&next, &split.module, a, "left in assembly", None, why);
                     lines.push(format!("{}: {why} It stays in assembly", label(&next)));
                 } else if a.code.is_none() {
-                    record(base, &next, small.attempts, "none compiled", None)?;
+                    record(base, &next, small.attempts, "none compiled", None, a.cycle)?;
                     log(&next, &split.module, a, "left as it was", None, "no answer built");
                     lines.push(format!("{}: none of {} answers from {} built, so it was left as it was", label(&next), a.answers, who(a.lane)));
                 } else if let (Some((m0, o0)), Some((m, o))) = (next.score.filter(|_| next.in_c), a.best)
                     && smm::share(m0, o0) >= smm::share(m, o)
                 {
-                    record(base, &next, small.attempts, "best kept", Some((m0, o0)))?;
+                    record(base, &next, small.attempts, "best kept", Some((m0, o0)), a.cycle)?;
                     log(&next, &split.module, a, "kept the C the split had", Some((m0, o0)), "the lane's best was no better");
                     lines.push(format!(
                         "{}: {}'s answers came to at most {m} of {o}, no better than the {m0} of {o0} its C already had, so that C was kept",
@@ -617,7 +761,7 @@ impl Worker {
                     }));
                 }
                 let matched = m == o && o > 0;
-                record(base, &next, small.attempts, if matched { "matched" } else { "best kept" }, Some((m, o)))?;
+                record(base, &next, small.attempts, if matched { "matched" } else { "best kept" }, Some((m, o)), a.cycle)?;
                 let how = if together { "merged with the round's other answers in one build" } else { "merged on its own" };
                 log(&next, &split.module, a, how, Some((m, o)), "it scored at least what it did on the lane's copy");
                 lines.push(if matched {

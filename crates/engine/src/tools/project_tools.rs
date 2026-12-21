@@ -199,7 +199,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_match_set",
             title: "Project match goal",
-            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. `small_model` turns small model mode on or off (off by default): Craft Anything picks each function, gives the model only that function (its disassembly, the declarations it touches, the compiler and flags) in a session of its own, splices the C it answers into the split's file, updates hybrid.json, builds and scores it, and keeps the best of `small_model_attempts` answers (default 8). `small_model_model` and `small_model_effort` pick the AI backend (by its name in Settings → AI) and thinking level its sessions use; unset, the builder's and the backend's own. `swarm` turns swarm mode on in small model mode: `swarm_workers` workers (default 2; `swarm_model` and `swarm_effort` pick their backend and level, else the lead's) translate functions in parallel with the lead, each on its own copy of the split, then the lead merges every answer into the build in the program's order and redoes any that don't hold up there, so the build is as if the lead had done each in turn. In small model mode the model only translates functions: Craft Anything makes the split itself (modules, compiler, probe, split, library code), the builder's own conversation doesn't run, and the later whole-program steps (grouping functions into files, the build system) are skipped. The builder isn't offered this tool, so it can't change the bar it's held to.",
+            summary: "What an instruction matching build of a project is held to: `goal`, the share of the original's instructions it aims for (percent, 0 to 100), and `stall_rounds`, how many check rounds without a better share it waits before it gives up and says so. A project records Settings' values when its first matching build starts, so a later change in Settings doesn't change its verdict; set either here, or read them with neither. `exclude` leaves modules out of matching (a file name such as D3DDrv.dll, or a pattern such as D3D*.dll): they aren't rebuilt and don't count in the share; `include` takes an exclusion back. `small_model` turns small model mode on or off (off by default): Craft Anything picks each function, gives the model only that function (its disassembly, the declarations it touches, the compiler and flags) in a session of its own, splices the C it answers into the split's file, updates hybrid.json, builds and scores it, and keeps the best of `small_model_attempts` answers (default 8). `small_model_model` and `small_model_effort` pick the AI backend (by its name in Settings → AI) and thinking level its sessions use; unset, the builder's and the backend's own. `swarm` turns swarm mode on in small model mode: `swarm_workers` workers (default 2; `swarm_model` and `swarm_effort` pick their backend and level, else the lead's) translate functions in parallel with the lead, each on its own copy of the split, then the lead merges every answer into the build in the program's order and redoes any that don't hold up there, so the build is as if the lead had done each in turn. In swarm mode each function gets a cycle: its first session; if that doesn't match, the permuter's `permuter_passes` mechanical rewrites of its best C (statement order, temporaries, casts, signedness, operand order, types; default 30, 0 for none), each built and kept when it matches more; then, if still not matching, a second session told where the first left off, what the permuter kept and what didn't help, and every difference from the original. `second_session_model` and `second_session_effort` pick that session's backend and level, else the lane's. In small model mode the model only translates functions: Craft Anything makes the split itself (modules, compiler, probe, split, library code), the builder's own conversation doesn't run, and the later whole-program steps (grouping functions into files, the build system) are skipped. The builder isn't offered this tool, so it can't change the bar it's held to.",
             beginner: "Sets how closely this project's rebuild must match the original.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -466,6 +466,16 @@ pub struct MatchParams {
     /// How hard the workers' model thinks (as small_model_effort); "" goes back to the backend's own.
     #[serde(default)]
     pub swarm_effort: Option<String>,
+    /// The permuter's passes over a function's best C when its first session doesn't match (0 to
+    /// 1000; 30 unless set; 0 turns it off).
+    #[serde(default)]
+    pub permuter_passes: Option<u32>,
+    /// The AI backend of each function's second session; "" goes back to the lane's own.
+    #[serde(default)]
+    pub second_session_model: Option<String>,
+    /// How hard the second session's model thinks (as small_model_effort); "" goes back to the lane's.
+    #[serde(default)]
+    pub second_session_effort: Option<String>,
 }
 
 /// The thinking levels a model can be asked for, as Settings → AI names them.
@@ -526,7 +536,21 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let effort = chosen(&p.small_model_effort, "small_model_effort", true)?;
     let swarm_model = chosen(&p.swarm_model, "swarm_model", false)?;
     let swarm_effort = chosen(&p.swarm_effort, "swarm_effort", true)?;
-    let swarm_given = p.swarm.is_some() || p.swarm_workers.is_some() || swarm_model.is_some() || swarm_effort.is_some();
+    let second_model = chosen(&p.second_session_model, "second_session_model", false)?;
+    let second_effort = chosen(&p.second_session_effort, "second_session_effort", true)?;
+    let most_passes = crate::workspace::MAX_PERMUTER_PASSES;
+    if let Some(n) = p.permuter_passes
+        && n > most_passes
+    {
+        return Err(ToolError::invalid(format!("permuter_passes is {n}: from 0 to {most_passes} passes.")));
+    }
+    let swarm_given = p.swarm.is_some()
+        || p.swarm_workers.is_some()
+        || swarm_model.is_some()
+        || swarm_effort.is_some()
+        || p.permuter_passes.is_some()
+        || second_model.is_some()
+        || second_effort.is_some();
     let now = ctx.session.match_goal_for(ws.manifest.matching);
     if p.small_model.is_some() || p.small_model_attempts.is_some() || model.is_some() || effort.is_some() || swarm_given {
         let was = ws.manifest.match_small_model.clone();
@@ -544,7 +568,7 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         }
         if swarm_given {
             let swarm_on = p.swarm.unwrap_or(true);
-            let mut swarm = mode.swarm.take().unwrap_or(crate::workspace::SwarmMode { workers: 2, model: None, effort: None });
+            let mut swarm = mode.swarm.take().unwrap_or(crate::workspace::SwarmMode::of(2));
             if let Some(w) = p.swarm_workers {
                 swarm.workers = w;
             }
@@ -553,6 +577,15 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             }
             if let Some(e) = swarm_effort {
                 swarm.effort = e;
+            }
+            if let Some(n) = p.permuter_passes {
+                swarm.permuter_passes = Some(n);
+            }
+            if let Some(m) = second_model {
+                swarm.second_model = m;
+            }
+            if let Some(e) = second_effort {
+                swarm.second_effort = e;
             }
             mode.swarm = swarm_on.then_some(swarm);
         }
@@ -602,6 +635,9 @@ fn project_match_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                         "workers": w.workers,
                         "model": w.model.as_deref().unwrap_or("the lead's"),
                         "effort": w.effort.as_deref().unwrap_or("the backend's own"),
+                        "permuter_passes": w.passes(),
+                        "second_session_model": w.second_model.as_deref().unwrap_or("the lane's own"),
+                        "second_session_effort": w.second_effort.as_deref().unwrap_or("the lane's"),
                     }),
                     None => json!({"on": false}),
                 },
@@ -1211,6 +1247,11 @@ mod tests {
         assert!(mode.model.is_none() && mode.swarm.is_some(), "{mode:?}");
         assert!(call(json!({"project": root, "small_model_effort": "hard"})).is_err());
         assert!(call(json!({"project": root, "swarm_workers": 0})).is_err());
+        // The cycle's choices are kept with the swarm's, and too many passes are refused.
+        call(json!({"project": root, "permuter_passes": 0, "second_session_model": "Flash", "second_session_effort": "high"})).unwrap();
+        let swarm = Workspace::open(&ws.root).unwrap().manifest.match_small_model.unwrap().swarm.unwrap();
+        assert_eq!((swarm.passes(), swarm.second_model.as_deref(), swarm.second_effort.as_deref()), (0, Some("Flash"), Some("high")));
+        assert!(call(json!({"project": root, "permuter_passes": 1001})).is_err());
         call(json!({"project": root, "swarm": false})).unwrap();
         assert!(Workspace::open(&ws.root).unwrap().manifest.match_small_model.unwrap().swarm.is_none());
         let mut older = Workspace::open(&ws.root).unwrap();
