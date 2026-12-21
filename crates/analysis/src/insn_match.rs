@@ -61,6 +61,55 @@ pub struct Difference {
     pub index: usize,
     pub original: Vec<String>,
     pub rebuild: Vec<String>,
+    /// The differences after this one, each where both sides agree again before it: shown only
+    /// the first, FDNY's small model spent sixteen answers on a prologue while the rest went unseen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Difference>,
+}
+
+/// The most differences listed after the first.
+const LATER: usize = 4;
+/// Instructions the two sides must agree on to be back in step.
+const IN_STEP: usize = 3;
+/// How far ahead, on each side, a difference looks for them to be back in step.
+const LOOK_AHEAD: usize = 48;
+
+/// Where `a` and `b` are back in step after differing at `i` and `j`: the nearest pair of places,
+/// by the instructions skipped, from which they agree for [`IN_STEP`] (or both end).
+fn back_in_step(a: &[String], b: &[String], i: usize, j: usize) -> Option<(usize, usize)> {
+    for skipped in 1..=2 * LOOK_AHEAD {
+        for da in skipped.saturating_sub(LOOK_AHEAD)..=skipped.min(LOOK_AHEAD) {
+            let (x, y) = (i + da, j + skipped - da);
+            if x > a.len() || y > b.len() {
+                continue;
+            }
+            let n = IN_STEP.min(a.len() - x).min(b.len() - y);
+            let ends = x + n == a.len() && y + n == b.len();
+            if (n == IN_STEP || ends) && a[x..x + n] == b[y..y + n] {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+/// The differences after the first, which is at `i` on both sides.
+fn later_differences(a: &[String], b: &[String], mut i: usize) -> Vec<Difference> {
+    let mut j = i;
+    let mut out = Vec::new();
+    while out.len() <= LATER {
+        let Some((x, y)) = back_in_step(a, b, i, j) else { break };
+        // Agreeing from there, to the next difference.
+        let same = a.iter().skip(x).zip(b.iter().skip(y)).take_while(|(p, q)| p == q).count();
+        (i, j) = (x + same, y + same);
+        if i >= a.len() && j >= b.len() {
+            break;
+        }
+        let take = |s: &[String], k: usize| s.iter().skip(k.saturating_sub(1)).take(CONTEXT).cloned().collect();
+        out.push(Difference { index: i, original: take(a, i), rebuild: take(b, j), later: Vec::new() });
+    }
+    out.truncate(LATER);
+    out
 }
 
 /// One of the original's functions, scored.
@@ -551,7 +600,7 @@ fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
     }
     let from = index.saturating_sub(1);
     let take = |s: &[String]| s.iter().skip(from).take(CONTEXT).cloned().collect();
-    Some(Difference { index, original: take(a), rebuild: take(b) })
+    Some(Difference { index, original: take(a), rebuild: take(b), later: later_differences(a, b, index) })
 }
 
 fn side(f: &Function, insns: usize) -> Side {
@@ -805,6 +854,23 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
 
 #[cfg(test)]
 mod tests {
+    /// The differences after the first are found where the two sides are back in step, each with
+    /// the original's place.
+    #[test]
+    fn later_differences_are_found_past_the_first() {
+        let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let a = t("p1 p2 a b c d e f X g h i j k Y l m n");
+        let b = t("q1 a b c d e f g h i j k Z Z l m n");
+        let d = first_difference(&a, &b).expect("a difference");
+        assert_eq!(d.index, 0);
+        let at: Vec<usize> = d.later.iter().map(|l| l.index).collect();
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!(at[0] > d.index && at[1] > at[0], "{at:?}");
+        assert!(d.later[0].original.iter().any(|x| x == "X"));
+        assert!(d.later[1].original.iter().any(|x| x == "Y") && d.later[1].rebuild.iter().any(|x| x == "Z"));
+        assert!(first_difference(&a, &a).is_none());
+    }
+
     use super::*;
     use craft_anything_disasm::{Limits, NoControl};
     use craft_anything_testkit as tk;

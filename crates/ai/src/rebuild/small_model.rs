@@ -343,10 +343,28 @@ fn cut(text: &str, max: usize) -> String {
 
 /// A score's first difference (the scorer's `index`, `original` and `rebuild` instructions from
 /// just before it), as the model is told it.
+fn list_of(d: &Value, k: &str) -> String {
+    d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
 fn difference_text(d: &Value) -> String {
-    let list = |k: &str| d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let list = |k: &str| list_of(d, k);
     let index = d["index"].as_u64().map(|i| format!(" at instruction {i}")).unwrap_or_default();
-    format!("\nThe first difference{index}. The original's instructions from there:\n```\n{}\n```\nYours:\n```\n{}\n```", list("original"), list("rebuild"))
+    let mut text = format!(
+        "\nThe first difference{index}. The original's instructions from there:\n```\n{}\n```\nYours:\n```\n{}\n```",
+        list("original"),
+        list("rebuild")
+    );
+    // The ones after it, where the two are back in step in between: the first alone was a
+    // prologue FDNY's answers kept circling while the differences in the body went unseen.
+    if let Some(later) = d["later"].as_array().filter(|l| !l.is_empty()) {
+        text.push_str("\nDifferences after it, where the two agree again in between (fix what they show too, not only the first):");
+        for l in later {
+            let at = l["index"].as_u64().map(|i| format!(" at the original's instruction {i}")).unwrap_or_default();
+            text.push_str(&format!("\n- {at}: the original\n```\n{}\n```\n  yours\n```\n{}\n```", list_of(l, "original"), list_of(l, "rebuild")));
+        }
+    }
+    text
 }
 
 /// What a session's first message tells the model: the one function and what it needs.
@@ -390,7 +408,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if !b.declarations.trim().is_empty() {
         p.push_str(&format!(
-            "\nDeclarations already in place for what it uses. Functions that already match are built from them, so use them as they are, even where the author's source lays a type out differently. Repeat one only to add something this function needs, keeping every member, parameter and type it has, in its place:\n```c\n{}\n```\n",
+"\nDeclarations already in place for what it uses, from earlier answers. Some were guesses by answers that didn't match, so they can be wrong for this function: repeat one changed (a parameter's type, a structure where it has a pointer) when this function's instructions show it is used otherwise. Functions that already match are built from them, and a change that breaks one is undone and you're told, so keep what they use in its place:\n```c\n{}\n```\n",
             b.declarations.trim_end()
         ));
     }
