@@ -419,7 +419,7 @@ fn near_versions(
                 if k.len().abs_diff(toks.len()) * 10 > longer * (10 - NEAR_SHARE) {
                     continue;
                 }
-                let (common, whole) = insn_match::common_length(toks, k);
+                let (common, whole) = insn_match::common_length(&shape(toks), &shape(k));
                 let better = best.is_none_or(|(c, f)| common > c || (common == c && found.name < f.name));
                 if whole && common * 10 >= longer * NEAR_SHARE && better {
                     best = Some((common, found));
@@ -435,6 +435,27 @@ fn near_versions(
             return out;
         }
     }
+}
+
+/// Instructions without where their jumps go (`jne @41` is `jne @`): the comparison names a jump's
+/// target by its instruction's index, so in a near version with an instruction more or fewer every
+/// jump past that place differs. ___libm_error_support, mostly a chain of compares and jumps, had
+/// too few the same to be found with them.
+fn shape(toks: &[String]) -> Vec<String> {
+    toks.iter()
+        .map(|t| {
+            let mut out = String::with_capacity(t.len());
+            let mut after_at = false;
+            for c in t.chars() {
+                if after_at && c.is_ascii_digit() {
+                    continue;
+                }
+                after_at = c == '@';
+                out.push(c);
+            }
+            out
+        })
+        .collect()
 }
 
 /// An object's functions of at least `min` instructions, as compared with a linked program.
@@ -667,15 +688,18 @@ mod tests {
     /// itself; one with too few of them, or nowhere near library code, isn't.
     #[test]
     fn a_near_version_of_a_library_function_is_found_beside_library_code() {
-        let body = |n: usize, tag: &str| (0..n).map(|i| format!("{tag} {i}")).collect::<Vec<String>>();
+        // Every fourth instruction a jump three on, by its index.
+        let body = |n: usize, tag: &str| (0..n).map(|i| if i % 4 == 0 { format!("jmp @{}", i + 3) } else { format!("{tag} {i}") }).collect::<Vec<String>>();
         let found = |name: &str| Found { name: name.into(), member: "m.obj".into(), archive: "LIBCMT.LIB".into() };
         let (a, b) = (body(40, "a"), body(40, "b"));
         let known = HashMap::from([(a.clone(), found("_a")), (b.clone(), found("_b"))]);
-        // Two instructions fewer, and a jump that now goes one nearer.
+        // Two instructions fewer, so every jump past them goes to an index two less.
         let mut a2 = a.clone();
         a2.drain(10..12);
-        if let Some(t) = a2.get_mut(5) {
-            *t = "jmp L30".into();
+        for t in &mut a2 {
+            if let Some(k) = t.strip_prefix("jmp @").and_then(|k| k.parse::<usize>().ok()).filter(|k| *k >= 12) {
+                *t = format!("jmp @{}", k - 2);
+            }
         }
         let mut b2 = b.clone();
         b2.truncate(30);
