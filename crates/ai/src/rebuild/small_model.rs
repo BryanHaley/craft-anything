@@ -12,6 +12,7 @@
 //! function there, and sent edits for text it had never seen. Here it never sees the roadmap,
 //! FACTS.md, a whole split file or a tool list, and never edits a file.
 
+use super::small_model_shuffle::{Found, Shuffler};
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
@@ -29,7 +30,7 @@ const LOOKUPS: u32 = 3;
 /// Each split's record of what small model mode did with each function.
 pub(super) const RECORD: &str = "small-model.json";
 /// Where each session's conversation is kept, under the project's records.
-const SESSIONS_DIR: &str = "small-model";
+pub(super) const SESSIONS_DIR: &str = "small-model";
 
 /// The person's latest message, in the project's records beside the sessions: it goes in every
 /// function's brief until they send another.
@@ -136,7 +137,7 @@ pub(super) struct Ended {
 /// What a session does outside the conversation: `build` puts an answer's C in place and builds
 /// it, `look_up` answers `LOOKUP:`, and `heard` is told of each reply (its usage and model).
 pub(super) struct Hands<'a> {
-    pub build: &'a mut dyn FnMut(&str) -> Built,
+    pub build: &'a mut dyn FnMut(Which, &str) -> Built,
     pub look_up: &'a dyn Fn(&str) -> String,
     pub heard: &'a mut dyn FnMut(&Usage, &str),
     /// The language the answers are in, when the lookup has it.
@@ -144,11 +145,25 @@ pub(super) struct Hands<'a> {
     /// The decompiler's source for the function, when it is in the answers' language: built
     /// before the model is asked, as answer 0.
     pub first: Option<&'a str>,
+    /// Where an order of the best answer's locals that matches turns up while the model writes
+    /// ([`Shuffler`]).
+    pub found: Option<Found>,
     /// The first message of a conversation that starts over ([`FLAT_ANSWERS`]).
     pub start_over: &'a mut dyn FnMut(&StartOver<'_>) -> String,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
+}
+
+/// Whose source a build is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Which {
+    /// The decompiler's, before the model is asked.
+    Decompiled,
+    /// The model's answer of this number.
+    Answer(u32),
+    /// The best answer with its locals in another order.
+    Shuffled,
 }
 
 /// How a session waits on the model, as the builder's own conversation does: a note every
@@ -214,7 +229,7 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, first, start_over, wait } = hands;
+    let Hands { build, look_up, heard, language, first, found, start_over, wait } = hands;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -235,10 +250,23 @@ pub(super) fn session(
             return Ok(Ended { answers, repeats, stalls, best, matched: $matched, impossible: $impossible, messages: past });
         }};
     }
+    macro_rules! shuffled {
+        ($code:expr) => {{
+            let code: String = $code;
+            if let Built::Scored { matched, out_of, difference, broke } = build(Which::Shuffled, &code)
+                && broke.is_empty()
+                && out_of > 0
+                && matched == out_of
+            {
+                best = Some(Best { matched, out_of, code, difference });
+                ended!(true, None);
+            }
+        }};
+    }
     // The decompiler's own source is built before the model is asked anything: some functions
     // match as they are, and a score says how far off a guide it is.
     if let Some(code) = first {
-        let built = build(code);
+        let built = build(Which::Decompiled, code);
         given.push(Given { code: lookup::same_code(language, code), number: 0, came_to: came_to(&built) });
         match built {
             Built::Impossible(why) => ended!(false, Some(why)),
@@ -257,7 +285,14 @@ pub(super) fn session(
     }
     while answers < attempts {
         let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: once.take() };
-        let r = ask(model, &req, stop, &wait)?;
+        let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
+            // The best answer matches with its locals in another order: built here like any
+            // other, that is the session's end. If it doesn't match here, the model is asked again.
+            if let Some(code) = found.as_ref().and_then(Found::take) {
+                shuffled!(code);
+            }
+            continue;
+        };
         heard(&r.usage, &r.model);
         let text = r.message.text();
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
@@ -298,7 +333,7 @@ pub(super) fn session(
             repeat_text(earlier)
         } else if let Some(code) = code {
             answers += 1;
-            let built = build(&code);
+            let built = build(Which::Answer(answers), &code);
             given.push(Given { code: same, number: answers, came_to: came_to(&built) });
             match built {
                 Built::Impossible(why) => ended!(false, Some(why)),
@@ -351,6 +386,9 @@ pub(super) fn session(
         past.append(&mut messages);
         messages = vec![Msg::user_text(start_over(&StartOver { best: best.as_ref(), left: attempts - answers, time: stalls }))];
     }
+    if let Some(code) = found.as_ref().and_then(Found::take) {
+        shuffled!(code);
+    }
     ended!(false, None)
 }
 
@@ -368,8 +406,16 @@ fn share(matched: u64, out_of: u64) -> f64 {
     if out_of == 0 { 0.0 } else { matched as f64 / out_of as f64 }
 }
 
-/// One request, tried again after a wait when it fails for any reason but a stop.
-fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wait<'_>) -> Result<crate::model::TurnResult, ToolError> {
+/// One request, tried again after a wait when it fails for any reason but a stop. `None` when a
+/// match was found meanwhile: the request is given up, as its answer isn't needed.
+fn ask(
+    model: &mut dyn ChatModel,
+    req: &TurnRequest<'_>,
+    stop: &Stop,
+    wait: &Wait<'_>,
+    found: Option<&Found>,
+) -> Result<Option<crate::model::TurnResult>, ToolError> {
+    let matched = || found.is_some_and(Found::ready);
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut waits = REQUEST_WAITS.iter();
     let mut silent = 0u32;
@@ -377,6 +423,9 @@ fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wai
         // A pause waits for the answer in hand, then stops before the next request.
         if stop.stops_before_request() {
             return Err(ToolError::cancelled());
+        }
+        if matched() {
+            return Ok(None);
         }
         let stall = wait.stall.saturating_mul(1u32 << silent.min(4));
         let stalled = std::sync::Arc::new(AtomicBool::new(false));
@@ -390,7 +439,7 @@ fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wai
                 while !done.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(250));
                     let since = started.elapsed().as_secs().saturating_sub(heard.load(Ordering::Relaxed));
-                    if since >= stall.as_secs() {
+                    if since >= stall.as_secs() || matched() {
                         stalled.store(true, Ordering::SeqCst);
                     }
                     let minutes = since / 60;
@@ -404,6 +453,9 @@ fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wai
             done.store(true, Ordering::Relaxed);
             r
         });
+        if matched() && !stop.is_stopped() {
+            return Ok(None);
+        }
         if stalled.load(Ordering::SeqCst) && !stop.is_stopped() {
             if silent >= crate::agent::MAX_SILENT_RETRIES {
                 return Err(ToolError::new(
@@ -416,7 +468,7 @@ fn ask(model: &mut dyn ChatModel, req: &TurnRequest<'_>, stop: &Stop, wait: &Wai
             continue;
         }
         match r {
-            Ok(r) => return Ok(r),
+            Ok(r) => return Ok(Some(r)),
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => {
                 let Some(&wait) = waits.next() else { return Err(e) };
@@ -958,13 +1010,13 @@ impl Worker {
         // it would come to the same in the next.
         let language = lookup::language(brief.language);
         let decompiled = pseudo.as_deref().filter(|_| tried.sessions == 1 && !next.in_c).and_then(|p| decompiled_answer(p, &brief.symbol, language));
-        let mut zero = decompiled.is_some();
+        let mut shuffler = Shuffler::new(&self.engine, ws, &folder, next.entry);
+        let found = shuffler.found.clone();
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
         let mut last_best = false;
         // An answer was built and scored, so the build's scores follow the files put back.
         let mut scored = false;
         let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
-        let mut answer_no = 0u32;
         let mut placed = false;
         let mut this = next.clone();
         let stop = Stop::for_tool(self.stop.clone());
@@ -981,7 +1033,7 @@ impl Worker {
         let attempts = small.attempts;
         let mut usage_seen: Vec<(Usage, String)> = Vec::new();
         let ended = {
-            let mut build = |code: &str| -> Built {
+            let mut build = |which: Which, code: &str| -> Built {
                 pause();
                 // Each answer from the files as the session found them: a failed answer's
                 // declarations stayed in matched.h under the next one, which was then told of
@@ -992,11 +1044,10 @@ impl Worker {
                     this = next.clone();
                 }
                 placed = true;
-                let which = if std::mem::take(&mut zero) {
-                    "the decompiler's version".to_string()
-                } else {
-                    answer_no += 1;
-                    format!("answer {answer_no} of {attempts}")
+                let which = match which {
+                    Which::Decompiled => "the decompiler's version".to_string(),
+                    Which::Answer(n) => format!("answer {n} of {attempts}"),
+                    Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 let built = self.small_model_build(&folder, &mut this, &source, code, &names);
                 let said = match &built {
@@ -1015,6 +1066,9 @@ impl Worker {
                 {
                     best = Some(((*matched, *out_of), sm::Saved::take(&folder, &source), code.to_string()));
                     last_best = true;
+                    if matched < out_of {
+                        shuffler.try_orders(ws, code, &names);
+                    }
                 }
                 built
             };
@@ -1043,10 +1097,20 @@ impl Worker {
                 }
                 brief_text(&b, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), s.left)
             };
-            let hands =
-                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language, first: decompiled.as_deref(), start_over: &mut start_over, wait };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &look_up,
+                heard: &mut heard,
+                language,
+                first: decompiled.as_deref(),
+                found: Some(found),
+                start_over: &mut start_over,
+                wait,
+            };
             session(small.slot.model.as_mut(), effort, &text, attempts, &stop, hands)
         };
+        // Its copy goes, and its last build ends, before the session's files are put in order.
+        drop(shuffler);
         for (u, model) in &usage_seen {
             let cost = crate::price::cost(model, u, &prices, local);
             self.record_usage(Some(&AgentEvent::TurnDone {
@@ -1371,26 +1435,28 @@ mod tests {
         let said = Mutex::new(Vec::<String>::new());
         let say = |t: String| said.lock().unwrap_or_else(PoisonError::into_inner).push(t);
         let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
-        let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
         let hands = Hands {
             build: &mut build,
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            found: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
         let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
-        let mut build = |_: &str| Built::Failed("x".into());
+        let mut build = |_: Which, _: &str| Built::Failed("x".into());
         let hands = Hands {
             build: &mut build,
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            found: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
@@ -1398,7 +1464,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
 
-    fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(&str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
+    fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(Which, &str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
         let hands = Hands {
@@ -1407,6 +1473,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: lookup::language("C"),
             first: None,
+            found: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1420,7 +1487,7 @@ mod tests {
     #[test]
     fn a_session_builds_each_answer_and_ends_at_a_match() {
         let mut built = Vec::new();
-        let mut build = |code: &str| {
+        let mut build = |_: Which, code: &str| {
             built.push(code.to_string());
             match built.len() {
                 1 => Built::Failed("error C2065: 'x': undeclared identifier".into()),
@@ -1446,11 +1513,11 @@ mod tests {
     /// of the session's answers, a couple of times.
     #[test]
     fn an_answer_cut_off_before_its_c_doesnt_use_up_an_answer() {
-        let mut build = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
         assert!(ended.matched && ended.answers == 1, "{ended:?}");
         assert!(seen[1].last().unwrap().text().contains("ran out of room"));
-        let mut never = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let mut never = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, _) = run(vec![String::new(); 5], 2, &mut never);
         assert!(!ended.matched && ended.answers == 2, "cut-offs past the limit count: {ended:?}");
     }
@@ -1468,7 +1535,7 @@ mod tests {
             keeps_level: false,
         };
         let mut scores = vec![(9, 10), (10, 10)].into_iter();
-        let mut build = |_: &str| {
+        let mut build = |_: Which, _: &str| {
             let (matched, out_of) = scores.next().unwrap_or((10, 10));
             Built::Scored { matched, out_of, difference: None, broke: Vec::new() }
         };
@@ -1478,6 +1545,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            found: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1490,13 +1558,14 @@ mod tests {
         let efforts = Arc::new(Mutex::new(Vec::new()));
         let mut model =
             Scripted { answers: vec![String::new(), c("int f(void) { return 1; }")], seen: Arc::default(), efforts: efforts.clone(), keeps_level: true };
-        let mut build = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let hands = Hands {
             build: &mut build,
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
             language: None,
             first: None,
+            found: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1510,7 +1579,7 @@ mod tests {
     #[test]
     fn a_session_stops_at_its_limit_keeping_its_best() {
         let mut n = 0;
-        let mut build = |_: &str| {
+        let mut build = |_: Which, _: &str| {
             n += 1;
             match n {
                 1 => Built::Scored { matched: 9, out_of: 10, difference: None, broke: vec!["Other (0x10)".into()] },
@@ -1537,7 +1606,7 @@ mod tests {
     #[test]
     fn an_answer_given_again_is_refused_and_counts_only_past_the_limit() {
         let mut built = 0;
-        let mut build = |_: &str| {
+        let mut build = |_: Which, _: &str| {
             built += 1;
             Built::Scored { matched: 6, out_of: 10, difference: None, broke: Vec::new() }
         };
@@ -1547,7 +1616,7 @@ mod tests {
         let told = seen[2].last().unwrap().text();
         assert!(told.contains("answer 1 again") && told.contains("6 of 10"), "{told}");
         let mut built = 0;
-        let mut build = |_: &str| {
+        let mut build = |_: Which, _: &str| {
             built += 1;
             Built::Failed("error C2065: 'x'".into())
         };
@@ -1565,7 +1634,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let mut model = Scripted { answers: vec![c("int f(void) { return 2; }")], seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
             let mut built = 0;
-            let mut build = |_: &str| {
+            let mut build = |_: Which, _: &str| {
                 built += 1;
                 match score.filter(|_| built == 1) {
                     Some((matched, out_of)) => Built::Scored { matched, out_of, difference: Some(json!({"wall": "order: x"})), broke: Vec::new() },
@@ -1578,6 +1647,7 @@ mod tests {
                 heard: &mut |_, _| {},
                 language: lookup::language("C"),
                 first: Some("int f(void) { return 1; }"),
+                found: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
@@ -1609,7 +1679,7 @@ mod tests {
         let answers = (0..8).map(|i| c(&format!("int f(void) {{ return {i}; }}"))).collect();
         let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
         let mut scores = [3u64, 2, 2, 5, 1, 1, 1, 1].into_iter();
-        let mut build = |_: &str| Built::Scored { matched: scores.next().unwrap_or(0), out_of: 9, difference: None, broke: Vec::new() };
+        let mut build = |_: Which, _: &str| Built::Scored { matched: scores.next().unwrap_or(0), out_of: 9, difference: None, broke: Vec::new() };
         let mut started = Vec::new();
         let mut start_over = |s: &StartOver<'_>| {
             started.push((s.best.map(|b| (b.matched, b.code.trim().to_string())), s.left, s.time));
@@ -1621,6 +1691,7 @@ mod tests {
             heard: &mut |_, _| {},
             language: lookup::language("C"),
             first: None,
+            found: None,
             start_over: &mut start_over,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1632,10 +1703,54 @@ mod tests {
         assert!(ended.messages.len() > 14, "every conversation is kept: {}", ended.messages.len());
     }
 
+    /// A match the shuffler finds while the model is writing ends its request and the session:
+    /// built like an answer, but not one. If it doesn't match when built here, the model is asked
+    /// again.
+    #[test]
+    fn a_match_found_while_the_model_writes_ends_the_session() {
+        let run = |matches: bool| {
+            let found = Found::default();
+            let put = found.clone();
+            let mut built = Vec::new();
+            let mut build = |which: Which, code: &str| {
+                built.push((which, code.trim().to_string()));
+                match which {
+                    Which::Shuffled if matches => Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() },
+                    _ => Built::Scored { matched: 7, out_of: 9, difference: None, broke: Vec::new() },
+                }
+            };
+            // It says nothing until its request is given up, once; then it answers.
+            let mut model = Silent { silent: 1 };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: Some(found),
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    put.put("int f(void) { int b; int a; }".into());
+                });
+                session(&mut model, crate::model::Effort::default(), "Write f.", 1, &Stop::default(), hands).unwrap()
+            });
+            (ended, built)
+        };
+        let (ended, built) = run(true);
+        assert!(ended.matched && ended.answers == 0 && ended.best == Some((9, 9)), "{ended:?}");
+        assert_eq!(built, [(Which::Shuffled, "int f(void) { int b; int a; }".to_string())]);
+        let (ended, built) = run(false);
+        assert_eq!((ended.matched, ended.answers, built.len()), (false, 1, 2));
+    }
+
     /// A build that can't be C ends the session at once.
     #[test]
     fn a_function_that_cant_be_c_ends_its_session() {
-        let mut build = |_: &str| Built::Impossible("other code jumps into it".into());
+        let mut build = |_: Which, _: &str| Built::Impossible("other code jumps into it".into());
         let (ended, _) = run(vec![c("int f(void) { return 0; }"), c("again")], 5, &mut build);
         assert_eq!((ended.answers, ended.impossible.as_deref()), (1, Some("other code jumps into it")));
     }

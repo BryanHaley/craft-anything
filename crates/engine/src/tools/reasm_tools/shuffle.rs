@@ -185,6 +185,15 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         let s = Path::new(&f.source);
         if s.is_absolute() { s.to_path_buf() } else { folder.join(s) }
     };
+    // Its locals are read as C's: another language's file is left alone, and said so.
+    let language = super::lookup::language_of(&f.source, super::hybrid::split_is_cpp(&folder));
+    if !language.is_some_and(|l| l.taken_apart) {
+        let what = language.map_or_else(|| "its file's language".to_string(), |l| l.name.to_string());
+        return Ok(ToolOutput::Value(json!({
+            "summary": format!("{}'s locals can't be put in other orders: declarations in {what} aren't read here.", f.symbol),
+            "kept": false,
+        })));
+    }
     let original = std::fs::read_to_string(&source).map_err(|e| ToolError::io(source.display(), e))?;
     let names = [f.symbol.clone(), f.name.clone()];
     let Some(definition) = super::small_model::definition_in(&original, &names).map(str::to_string) else {
@@ -316,6 +325,24 @@ mod tests {
         assert!(def[span].starts_with("int i;"));
         assert!(locals("int f(void)\n{\n    int i;\n    int n = g();\n    return n;\n}").is_none(), "a call ends them, leaving one");
         assert!(locals("int f(void)\n{\n    return 1;\n}").is_none());
+    }
+
+    /// A function in a language whose declarations aren't read is left as it is, and told so.
+    #[test]
+    fn a_language_whose_locals_arent_read_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("Unit1.pas");
+        let text = "function F: Integer; var A: Integer; B: Integer; begin F := 1; end;\n";
+        std::fs::write(&source, text).unwrap();
+        let record = json!({"version": 1, "compiler": {"family": "borland", "program": "dcc32", "runs_in": "host"}, "flags": [], "flags_from": "",
+            "functions": [{"entry": 16, "name": "F", "source": source.display().to_string(), "symbol": "F", "from": "c"}]});
+        std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = true;
+        let opts = crate::CallOptions::new(crate::Caller::Cli).with_consent(crate::Consent::Granted);
+        let out = crate::Engine::new(s).call(SHUFFLE_TOOL, json!({"folder": d.path().display().to_string(), "entry": "0x10"}), opts).unwrap().to_json();
+        assert!(out["result"]["kept"] == false && out["result"]["summary"].as_str().unwrap().contains("Pascal"), "{out}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
     }
 
     /// Every other order for a few locals, and a bounded set of rotations and swaps for more,

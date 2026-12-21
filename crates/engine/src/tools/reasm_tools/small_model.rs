@@ -1177,6 +1177,87 @@ impl Saved {
     }
 }
 
+/// What of a split a hybrid build needs that an answer changes, and what it never does.
+const CHANGING: &[&str] = &["src", "include", "hybrid.json", "reasm.json", "scores.json", "names.json"];
+const NOT_COPIED: &[&str] = &["build", "build-skeleton", "build-hybrid", "decompiled", "context"];
+
+/// Copy the split at `from` to `to` so that a hybrid build there touches nothing of `from`: its
+/// records' paths into the split name the copy, and it has `toolchain` as its own. `again`: `to`
+/// has an earlier copy, of which only what an answer changes is copied anew.
+pub fn copy_split(from: &Path, to: &Path, toolchain: &Path, again: bool) -> Result<(), ToolError> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        if from.is_dir() {
+            std::fs::create_dir_all(to)?;
+            for e in std::fs::read_dir(from)? {
+                let e = e?;
+                copy(&e.path(), &to.join(e.file_name()))?;
+            }
+            return Ok(());
+        }
+        std::fs::copy(from, to).map(|_| ())
+    }
+    std::fs::create_dir_all(to).map_err(|e| ToolError::io(to.display(), e))?;
+    for e in std::fs::read_dir(from).map_err(|e| ToolError::io(from.display(), e))?.flatten() {
+        let name = e.file_name();
+        let named = |list: &[&str]| list.iter().any(|n| name == *n);
+        if named(NOT_COPIED) || (again && !named(CHANGING)) {
+            continue;
+        }
+        let at = to.join(&name);
+        if at.is_dir() {
+            std::fs::remove_dir_all(&at).map_err(|e| ToolError::io(at.display(), e))?;
+        }
+        copy(&e.path(), &at).map_err(|e| ToolError::io(at.display(), e))?;
+    }
+    if toolchain.is_file() {
+        let at = to.join(crate::accuracy::TOOLCHAIN);
+        std::fs::copy(toolchain, &at).map_err(|e| ToolError::io(at.display(), e))?;
+    }
+    let Some(mut rec) = load_record(to)? else { return Ok(()) };
+    let own = |s: &mut String| *s = in_copy(s, from, to);
+    rec.functions.iter_mut().for_each(|f| own(&mut f.source));
+    rec.flags.iter_mut().chain(&mut rec.extra_flags).for_each(own);
+    rec.env.values_mut().for_each(own);
+    let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
+    craft_anything_platform::fs::write_atomic(&to.join("hybrid.json"), &bytes)
+}
+
+/// `text` (a path, or a flag holding one) with `from` in it named as `to`, however its slashes
+/// and, on Windows, its case are written.
+fn in_copy(text: &str, from: &Path, to: &Path) -> String {
+    let plain = |s: &str| {
+        let s = s.replace('\\', "/");
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
+    let (whole, part) = (plain(text), plain(&from.display().to_string()));
+    match whole.find(&part) {
+        Some(at) if !whole[at + part.len()..].starts_with(|c: char| c != '/' && c != '"') => {
+            format!("{}{}{}", &text[..at], to.display(), &text[at + part.len()..])
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Whether the function in `answer` (called one of `names`) declares locals that
+/// `native_match_shuffle` could put in another order.
+pub fn has_orders(answer: &str, names: &[String]) -> bool {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    parse_answer(answer, &names).is_ok_and(|a| super::shuffle::locals(&a.definition).is_some())
+}
+
+/// `answer` with its function's definition as the split at `folder` now has it for `entry`: the
+/// order of locals the shuffler kept there. `None` when either can't be found.
+pub fn reordered(answer: &str, folder: &Path, entry: u64, names: &[String]) -> Option<String> {
+    let rec = load_record(folder).ok()??;
+    let f = rec.functions.iter().find(|f| f.entry == entry)?;
+    let path = Path::new(&f.source);
+    let text = std::fs::read_to_string(if path.is_absolute() { path.to_path_buf() } else { folder.join(path) }).ok()?;
+    let now = definition_in(&text, std::slice::from_ref(&f.symbol))?;
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let was = parse_answer(answer, &names).ok()?.definition;
+    answer.contains(was.trim()).then(|| answer.replacen(was.trim(), now.trim(), 1))
+}
+
 /// The index of the files [`Saved::keep`] keeps.
 const SAVED_INDEX: &str = "saved.json";
 
@@ -1839,6 +1920,47 @@ mod tests {
         let c = parse_answer("int Camera_Update(void) { return 1; }\n", &["sub_43d400"]).unwrap();
         assert!(splice(d.path(), &other, &c).unwrap_err().contains("already called Camera_Update"));
         assert_eq!(std::fs::read_to_string(d.path().join("src/SArray.h")).unwrap(), text, "a refused answer changes nothing");
+    }
+
+    /// A copy of a split for builds beside it holds what they need and names only itself: a path
+    /// into the split, in a flag too, is one into the copy, and one that only starts alike isn't.
+    #[test]
+    fn a_copy_of_a_split_names_only_its_own_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("A.dll"), d.path().join("copies").join("A.dll"));
+        three_function_split(&from);
+        for dir in ["build", "build-hybrid"] {
+            std::fs::create_dir_all(from.join(dir)).unwrap();
+        }
+        let toolchain = d.path().join("tc.json");
+        std::fs::write(&toolchain, "{}").unwrap();
+        let slashed = from.display().to_string().replace('\\', "/");
+        let write = |body: &str| {
+            let source = from.join("src/a.c");
+            std::fs::write(&source, body).unwrap();
+            let record = serde_json::json!({"version": 1, "compiler": {"family": "msvc", "program": "D:/vc/cl.exe", "runs_in": "host"}, "flags": ["/O2"], "flags_from": "",
+                "extra_flags": ["/I", format!("{slashed}/include"), format!("/I{slashed}2/include")],
+                "functions": [{"entry": 0x43d330, "name": "", "source": source.display().to_string(), "symbol": "f", "from": "c"}]});
+            std::fs::write(from.join("hybrid.json"), record.to_string()).unwrap();
+        };
+        write("int f(int a) { int i; int j; return a; }");
+        copy_split(&from, &to, &toolchain, false).unwrap();
+        let rec = load_record(&to).unwrap().unwrap();
+        assert!(Path::new(&rec.functions[0].source).starts_with(&to), "{:?}", rec.functions);
+        assert!(Path::new(&rec.extra_flags[1]).starts_with(&to) && rec.extra_flags[2].contains("A.dll2"), "{:?}", rec.extra_flags);
+        assert!(to.join("toolchain.json").is_file() && to.join("asm").is_dir() && !to.join("build").exists());
+        // The order kept in the copy comes back as the answer's; the split itself is as it was.
+        std::fs::write(&rec.functions[0].source, "int f(int a) { int j; int i; return a; }").unwrap();
+        let answer = "struct T { int x; };\nint f(int a) { int i; int j; return a; }\n";
+        let names = ["f".to_string()];
+        assert!(has_orders(answer, &names) && !has_orders("int f(void) { return 1; }", &names));
+        let now = reordered(answer, &to, 0x43d330, &names).unwrap();
+        assert!(now.starts_with("struct T") && now.contains("int j; int i;"), "{now}");
+        assert!(std::fs::read_to_string(from.join("src/a.c")).unwrap().contains("int i; int j;"));
+        // Copied again, a later answer replaces it.
+        write("int f(int a) { return 0; }");
+        copy_split(&from, &to, &toolchain, true).unwrap();
+        assert!(std::fs::read_to_string(to.join("src/a.c")).unwrap().contains("return 0"));
     }
 
     /// Put back, the split's files are as they were before the splice, and a file that wasn't

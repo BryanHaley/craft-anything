@@ -58,6 +58,7 @@ pub mod runs;
 pub mod self_check;
 mod small_model;
 mod small_model_setup;
+mod small_model_shuffle;
 pub mod stacks;
 pub mod stand_in;
 mod study;
