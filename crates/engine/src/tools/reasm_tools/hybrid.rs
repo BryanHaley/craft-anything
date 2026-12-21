@@ -296,7 +296,7 @@ fn set_up(ctx: &Ctx<'_>, folder: &Path) -> Result<(Compiler, Vec<String>, String
     Ok((compiler, probe.flags, format!("toolchain.json ({from}: {})", probe.flags_from), best_effort))
 }
 
-fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: HybridParams = parse_params(params)?;
     if p.seconds == 0 || p.seconds > MAX_SECONDS {
         return Err(ToolError::invalid(format!("seconds must be between 1 and {MAX_SECONDS}")));

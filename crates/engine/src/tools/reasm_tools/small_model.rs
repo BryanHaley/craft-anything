@@ -773,6 +773,93 @@ pub struct Brief {
     /// Its C so far.
     pub current: Option<String>,
     pub first_difference: Option<Value>,
+    /// Functions already matching whose instructions are most like its own ([`similar_matched`]).
+    pub references: Vec<Reference>,
+}
+
+/// A function of the program's own already matching from C, shown as an example of how the
+/// program's author wrote code that compiles to instructions like another function's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Reference {
+    pub name: String,
+    #[serde(with = "craft_anything_formats::hex_addr")]
+    pub entry: u64,
+    /// Of the longer one's instructions, the percentage the two have the same, in order
+    /// (operation names only).
+    pub percent: u32,
+    pub c: String,
+}
+
+/// The most references given, the least alike (percent) a reference is, and the most of its C.
+const REFERENCES: usize = 2;
+const REFERENCE_PERCENT: usize = 60;
+const REFERENCE_BYTES: usize = 3000;
+/// Functions shorter than this get no references: a few instructions are alike by chance.
+const REFERENCE_MIN_INSNS: usize = 8;
+
+/// The operations of an assembly file's instructions, in order (`mov`, `cmp`, `jg`).
+fn operations(asm: &str) -> Vec<String> {
+    asm.lines()
+        .filter_map(|l| {
+            let l = l.split_once("*/").map_or(l, |(_, rest)| rest).trim_start();
+            let mut l = l;
+            while let Some(rest) = l.strip_prefix('{').and_then(|r| r.split_once('}')).map(|(_, r)| r.trim_start()) {
+                l = rest;
+            }
+            let word = l.split_whitespace().next()?;
+            (word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.') && word.starts_with(|c: char| c.is_ascii_lowercase()))
+                .then(|| word.to_string())
+        })
+        .collect()
+}
+
+/// The functions of the split at `folder` already matching from C whose instructions are most
+/// like those of the function at `entry` (its disassembly `asm_file`): at most [`REFERENCES`],
+/// most alike first, each with [`REFERENCE_PERCENT`] or more of its operations the same, in order,
+/// and its C. Matching projects that finished whole programs gave each function its
+/// already-matched look-alikes as examples (Snowboard Kids' agent scheduler did, and found
+/// similar functions what moved a stalled project on): an author writes alike code alike, and
+/// the C that compiled to one gives the shape, types and idioms that compile to the other.
+pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str) -> Vec<Reference> {
+    let Ok(text) = std::fs::read_to_string(folder.join(asm_file)) else { return Vec::new() };
+    let mine = operations(&text);
+    if mine.len() < REFERENCE_MIN_INSNS {
+        return Vec::new();
+    }
+    let Ok(rows) = rows(folder) else { return Vec::new() };
+    let record = load_record(folder).ok().flatten();
+    let matched = rows.iter().filter(|r| r.state == State::Matched && r.entry != entry).filter_map(|r| {
+        let f = record.as_ref()?.functions.iter().find(|f| f.entry == r.entry)?;
+        let path = Path::new(&f.source);
+        let path = if path.is_absolute() { path.to_path_buf() } else { folder.join(path) };
+        let ops = operations(&std::fs::read_to_string(folder.join(&r.file)).ok()?);
+        let c = (r.insns as usize * 2 >= mine.len() && r.insns as usize <= mine.len() * 2)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .and_then(|source| definition_in(&source, &[f.symbol.clone(), r.name.clone()]).map(str::to_string))?;
+        Some((f.symbol.clone(), r.entry, ops, c))
+    });
+    most_alike(&mine, matched)
+}
+
+/// Of `matched` (each one's name, entry, operations and C), the [`REFERENCES`] most like `mine`
+/// with [`REFERENCE_PERCENT`] or more of the longer one's operations the same, in order.
+fn most_alike(mine: &[String], matched: impl Iterator<Item = (String, u64, Vec<String>, String)>) -> Vec<Reference> {
+    let mut found: Vec<Reference> = matched
+        .filter_map(|(name, entry, theirs, c)| {
+            let longer = theirs.len().max(mine.len());
+            let (common, whole) = craft_anything_analysis::insn_match::common_length(mine, &theirs);
+            (whole && longer > 0 && common * 100 >= longer * REFERENCE_PERCENT).then(|| Reference {
+                name,
+                entry,
+                percent: u32::try_from(common * 100 / longer).unwrap_or(100),
+                c: cut(&c, REFERENCE_BYTES),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.percent.cmp(&a.percent).then(a.entry.cmp(&b.entry)));
+    found.truncate(REFERENCES);
+    found
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -788,7 +875,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// The definition of one of `names` in `text`, as written.
-fn definition_in<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
+pub(super) fn definition_in<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
     items(text)
         .into_iter()
         .find(|i| i.kind == Kind::Definition && names.iter().any(|n| i.key == *n || i.key.rsplit("::").next() == Some(n.as_str())))
@@ -925,6 +1012,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         language,
         current,
         first_difference,
+        references: similar_matched(folder, next.entry, &next.asm_file),
     })
 }
 
@@ -1389,6 +1477,26 @@ pub fn look_up(folder: &Path, name: &str) -> String {
 mod tests {
     /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a
     /// float), once, and only from read-only data.
+    /// A function's references are the matched functions most like it, most alike first, and
+    /// only those alike enough; the operations are read from the split's assembly lines.
+    #[test]
+    fn the_most_alike_matched_functions_are_its_references() {
+        let asm = "/* 1000 */\tpush %ebp\n/* 1001 */\t{disp32} jg .L_1\n.L_1:\n\t.globl f\n/* 1003 */\tret\n";
+        assert_eq!(operations(asm), ["push", "jg", "ret"]);
+        let ops = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mine = ops("push mov sub mov cmp jg mov add pop ret");
+        let matched = vec![
+            ("Near".to_string(), 0x10, ops("push mov sub mov cmp jg mov sub pop ret"), "int Near(void) { return 1; }".to_string()),
+            ("Same".to_string(), 0x20, mine.clone(), "int Same(void) { return 2; }".to_string()),
+            ("Unlike".to_string(), 0x30, ops("xor ret lea call lea call add ret nop nop"), "int Unlike(void) { return 3; }".to_string()),
+            ("Close".to_string(), 0x40, ops("push mov sub mov cmp jl mov sub pop ret"), "int Close(void) { return 4; }".to_string()),
+        ];
+        let got = most_alike(&mine, matched.into_iter());
+        let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Same", "Near"], "most alike first, at most two, never the unlike one");
+        assert!(got[0].percent > got[1].percent && got[1].c.contains("Near"));
+    }
+
     #[test]
     fn constants_are_read_at_their_instructions_width() {
         let asm = "/* 1 */\tfmull 0x4e3988\n/* 2 */\tfsubs 0x4dfc24\n/* 3 */\tfmull 0x4e3988\n/* 4 */\tflds 0x500000\n/* 5 */\tmovl 0x4dfc24,%eax\n";

@@ -58,6 +58,7 @@ const EXCERPT: usize = 1_500;
 pub(crate) mod hybrid;
 mod library;
 pub mod roadmap;
+pub mod shuffle;
 pub mod small_model;
 pub mod whole;
 pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, read_library};
@@ -90,6 +91,7 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(hybrid::specs());
     v.extend(library::specs());
     v.extend(roadmap::specs());
+    v.extend(shuffle::specs());
     v.extend(whole::specs());
     v
 }

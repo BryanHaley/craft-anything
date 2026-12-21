@@ -368,6 +368,10 @@ fn difference_text(d: &Value) -> String {
             text.push_str(&format!("\n- {at}: the original\n```\n{}\n```\n  yours\n```\n{}\n```", list_of(l, "original"), list_of(l, "rebuild")));
         }
     }
+    // The kind of difference left over the whole function, and what that kind comes from.
+    if let Some(w) = d["wall"].as_str() {
+        text.push_str(&format!("\nWhat differs, over the whole function: {w}"));
+    }
     text
 }
 
@@ -429,6 +433,15 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if let Some(c) = pseudo {
         p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
+    }
+    for r in &b.references {
+        p.push_str(&format!(
+            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order): its C, as the compiler turned it into instructions like these:\n```c\n{}\n```\n",
+            r.name,
+            r.entry,
+            r.percent,
+            r.c.trim_end()
+        ));
     }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
@@ -534,6 +547,14 @@ pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
 /// The split's functions built from C now, each with the instructions it matches, from its scores.
 /// Only exact matches were kept: FDNY's merged sub_448630 redeclared a global sub_43d330's C used,
 /// which then didn't compile, and its 127 matched instructions went unnoticed.
+/// The kind of difference left in the function at `entry`, from its score's first difference
+/// (`registers`, `stack`, `calls` and so on), when it doesn't match.
+fn left_over(folder: &Path, entry: u64) -> Option<String> {
+    let scores: Value = serde_json::from_slice(&std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES)).ok()?).ok()?;
+    let wall = scores[format!("{entry:#x}")]["first_difference"]["wall"].as_str()?;
+    wall.split(':').next().map(str::to_string)
+}
+
 fn scored_now(folder: &Path) -> BTreeMap<String, u64> {
     let scores: Value = std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES))
         .ok()
@@ -879,7 +900,7 @@ impl Worker {
                 Err(why) => log::warn!("small model mode couldn't keep an answer's names: {why}"),
             }
         };
-        let line = if let Some(why) = &ended.impossible {
+        let mut line = if let Some(why) = &ended.impossible {
             at_start.put_back()?;
             if scored {
                 rebuild();
@@ -924,6 +945,31 @@ impl Worker {
             tried.outcome = "none compiled".into();
             format!("{label}: none of {} answers built, so it was put back as it was", ended.answers)
         };
+        // Kept without matching, and only registers or stack slots differ: the locals' order is
+        // tried by the harness, not the model (see native_match_shuffle).
+        if tried.outcome == "best kept"
+            && let Some(kind) = left_over(&folder, next.entry)
+            && (kind == "registers" || kind == "stack")
+        {
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!("Small model mode: {label} differs only in its {kind}; trying its locals in other orders…"),
+            }));
+            match self.call(craft_anything_engine::tools::reasm_tools::shuffle::SHUFFLE_TOOL, json!({"folder": folder.display().to_string(), "entry": entry})) {
+                Ok(out) => {
+                    let r = out.to_json()["result"].clone();
+                    if r["kept"] == true
+                        && let (Some(m), Some(o)) = (r["matched"].as_u64(), r["out_of"].as_u64())
+                    {
+                        tried.best = Some((m, o));
+                        if m >= o {
+                            tried.outcome = "matched".into();
+                        }
+                    }
+                    line.push_str(&format!("; {}", r["summary"].as_str().unwrap_or("its locals were tried in other orders").trim_end_matches('.')));
+                }
+                Err(e) => line.push_str(&format!("; trying its locals in other orders failed: {}", e.message)),
+            }
+        }
         self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {line}.") }));
         finish(&mut record, tried)?;
         Ok(line)
