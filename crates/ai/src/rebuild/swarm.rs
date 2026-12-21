@@ -69,7 +69,6 @@ struct Job {
 /// What a lane's model used, and why it stopped early, if it did.
 struct LaneOut {
     usage: Vec<(Usage, String)>,
-    backend: String,
     local: bool,
     error: Option<ToolError>,
 }
@@ -91,6 +90,8 @@ struct Lane<'a> {
     cancel: CancelToken,
     quiet: Arc<AtomicBool>,
     say: &'a (dyn Fn(String) + Sync),
+    /// Each reply's usage, saved as it comes (the model's name, and whether it runs here).
+    spent: &'a (dyn Fn(&Usage, &str, bool) + Sync),
 }
 
 fn label(next: &sm::Next) -> String {
@@ -229,8 +230,8 @@ impl Snapshot {
 /// in a session of its own in its copy of the split, and keeps its best answer in the base split's
 /// swarm.json for the lead's merge.
 fn run_lane(cx: Lane<'_>) -> LaneOut {
-    let Lane { lane, slot, level, engine, folders, splits, jobs, queue, attempts, records, answered, cancel, quiet, say } = cx;
-    let mut out = LaneOut { usage: Vec::new(), backend: slot.name.clone(), local: slot.local, error: None };
+    let Lane { lane, slot, level, engine, folders, splits, jobs, queue, attempts, records, answered, cancel, quiet, say, spent } = cx;
+    let mut out = LaneOut { usage: Vec::new(), local: slot.local, error: None };
     let call = |tool: &str, params: Value| {
         let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(cancel.clone());
         engine.call(tool, params, opts)
@@ -290,6 +291,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let look_up = |name: &str| sm::look_up(folder, name);
             let mut heard = |u: &Usage, model: &str| {
                 pause();
+                spent(u, model, out.local);
                 out.usage.push((*u, model.to_string()));
             };
             let wait = Wait { name: &backend, stall, say };
@@ -447,7 +449,8 @@ impl Worker {
     }
 
     /// The lanes at work, each on its own thread with its own model, engine and copies; returns
-    /// why the work stopped early, if it did. Each model's usage is recorded after.
+    /// why the work stopped early, if it did. Each reply's usage is recorded as it comes: kept until
+    /// the round's end, FDNY's usage.json didn't move for the two hours of a round.
     fn swarm_work(
         &mut self,
         ws: &Workspace,
@@ -464,6 +467,16 @@ impl Worker {
         let (lead_level, workers_level) = (small.level, small.workers_level);
         let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
         let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
+        let root = self.usage.as_ref().map(|c| c.root.clone());
+        let prices = small.prices.clone();
+        let spent = move |u: &Usage, model: &str, local: bool| {
+            let Some(root) = &root else { return };
+            let cost = crate::price::cost(model, u, &prices, local);
+            let input = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+            if let Err(e) = ProjectUsage::update(root, |p| p.add_turn(input, u.output_tokens, cost, false)) {
+                log::warn!("Couldn't save the swarm's usage in {}: {}", root.display(), e.message);
+            }
+        };
         let mut slots: Vec<(&mut ModelSlot, Option<Effort>)> = vec![(&mut small.slot, lead_level)];
         slots.extend(small.workers.iter_mut().map(|w| (w, workers_level)));
         let outs: Vec<LaneOut> = std::thread::scope(|scope| {
@@ -486,6 +499,7 @@ impl Worker {
                         cancel: self.stop.clone(),
                         quiet: self.quiet.clone(),
                         say: &say,
+                        spent: &spent,
                     };
                     scope.spawn(move || run_lane(cx))
                 })
@@ -495,29 +509,15 @@ impl Worker {
                 .map(|h| {
                     h.join().unwrap_or_else(|_| LaneOut {
                         usage: Vec::new(),
-                        backend: String::new(),
                         local: false,
                         error: Some(ToolError::internal("A swarm lane stopped with a crash.")),
                     })
                 })
                 .collect()
         });
-        let mut error = None;
-        for out in outs {
-            for (u, model) in &out.usage {
-                let cost = crate::price::cost(model, u, &small.prices, out.local);
-                self.record_usage(Some(&AgentEvent::TurnDone {
-                    backend: out.backend.clone(),
-                    input_tokens: u.input_tokens + u.cache_read_tokens + u.cache_write_tokens,
-                    output_tokens: u.output_tokens,
-                    tokens_unknown: false,
-                    cost_usd: cost,
-                    cost_is_estimate: false,
-                }));
-            }
-            error = error.or(out.error);
-        }
-        error
+        // The time worked; the tokens are in already.
+        self.record_usage(None);
+        outs.into_iter().fold(None, |error, out| error.or(out.error))
     }
 
     /// The lead merges each split's waiting answers into the build in the program's order: all
