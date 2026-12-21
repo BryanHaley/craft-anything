@@ -238,6 +238,21 @@ fn cancel_of(ctx: &Ctx<'_>) -> Cancel {
     Arc::new(move || c.is_cancelled())
 }
 
+/// The names a linker's output says are undefined, each once (ld.lld's `undefined symbol: `), as
+/// the C names them: a Microsoft C++ name's `@`s are written `~` for the link.
+fn undefined_in(output: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in output.lines() {
+        if let Some(n) = l.split("undefined symbol: ").nth(1) {
+            let n = n.trim().replace('~', "@");
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+    }
+    v
+}
+
 fn excerpt(s: &str) -> String {
     let t = s.trim();
     if t.len() <= EXCERPT {
@@ -592,6 +607,10 @@ struct Built {
     /// The first failing step and its output, when a step failed without line errors.
     failed: Option<(String, String)>,
     commands: Vec<String>,
+    /// The names a failed link said were undefined, from its whole output: `failed` keeps only
+    /// the start, and FDNY's C built with /GS never had `@__security_check_cookie@4` given, as the
+    /// references to the names before it filled the excerpt.
+    undefined: Vec<String>,
 }
 
 fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: Instant, cancel: &Cancel) -> Result<Built, ToolError> {
@@ -605,7 +624,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
     // The skeletons: each C file compiled to the assembly the units assemble.
     if let (Layout::Skeleton, Some(k)) = (layout, &m.skeleton) {
         let cruns = Runs::parse(&k.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", k.compiler.runs_in)))?;
-        let mut out = Built { errors: Vec::new(), failed: None, commands: Vec::new() };
+        let mut out = Built { errors: Vec::new(), failed: None, commands: Vec::new(), undefined: Vec::new() };
         std::fs::create_dir_all(folder.join(layout.dir())).map_err(|e| ToolError::io(folder.join(layout.dir()).display(), e))?;
         for (src, u) in k.sources.iter().zip(&k.units) {
             let _ = std::fs::remove_file(folder.join(format!("{u}.s")));
@@ -636,7 +655,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
         all.sort_by_key(|(i, _)| *i);
         all.into_iter().map(|(_, r)| r).collect()
     });
-    let mut out = Built { errors: Vec::new(), failed: None, commands: Vec::new() };
+    let mut out = Built { errors: Vec::new(), failed: None, commands: Vec::new(), undefined: Vec::new() };
     for r in results {
         let r = r?;
         out.commands.push(r.line.clone());
@@ -653,6 +672,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
         let r = run(&argv, &Runs::Host, folder, deadline, cancel)?;
         out.commands.push(r.line.clone());
         if let Some(f) = r.failed {
+            out.undefined = undefined_in(&r.output);
             out.failed = Some((r.line, format!("{f}: {}", excerpt(&r.output))));
             return Ok(out);
         }
