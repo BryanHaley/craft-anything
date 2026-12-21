@@ -2008,15 +2008,18 @@ fn placeholders_in(text: &str) -> Vec<String> {
 /// The names a link error says nothing defines.
 /// The original's import slots for the undefined `__imp_` names a link asked for: each name's
 /// function (without its decoration) looked up in the original's import table.
+/// The names an undefined `__imp_` name can have in the import table: as decorated (a DLL that
+/// exports `__fastcall` functions by their decoration: FDNY's exe imports `@gePath_Sample@12` from
+/// Genesis.dll, and its C failed to link on `__imp_@gePath_Sample@12`), else plain (`__imp__Sleep@4`
+/// is KERNEL32's `Sleep`).
+fn import_names(undefined: &str) -> Option<[&str; 2]> {
+    let full = undefined.strip_prefix("__imp_")?;
+    let plain = full.strip_prefix(['_', '@']).unwrap_or(full);
+    Some([full, plain.split('@').next().unwrap_or(plain)])
+}
+
 fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(String, String)> {
-    let wanted: Vec<(&String, &str)> = undefined
-        .iter()
-        .filter_map(|u| {
-            let base = u.strip_prefix("__imp_")?;
-            let base = base.strip_prefix('_').unwrap_or(base);
-            Some((u, base.split('@').next().unwrap_or(base)))
-        })
-        .collect();
+    let wanted: Vec<(&String, [&str; 2])> = undefined.iter().filter_map(|u| Some((u, import_names(u)?))).collect();
     if wanted.is_empty() {
         return Vec::new();
     }
@@ -2025,8 +2028,8 @@ fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(Strin
     let imports = craft_anything_formats::pe::imports(&data, &h);
     wanted
         .into_iter()
-        .filter_map(|(u, base)| {
-            let slot = imports.iter().find(|i| i.name.as_deref() == Some(base))?;
+        .filter_map(|(u, names)| {
+            let slot = names.iter().find_map(|n| imports.iter().find(|i| i.name.as_deref() == Some(*n)))?;
             symbol_value(m, slot.slot_va).ok().map(|v| (u.clone(), v))
         })
         .collect()
@@ -2354,7 +2357,11 @@ pub(super) fn calling_convention(asm: &str) -> Option<String> {
     let syntax = "In Microsoft's C the keyword goes after the return type and before the name, `int __fastcall f(int a, int b)`, in .c files as in .cpp.";
     Some(match (c, d) {
         (true, true) => format!("__fastcall: the original takes its first two arguments in ecx and edx, reading both before it sets them{stack}. {syntax}"),
-        (true, false) => format!("__fastcall with one register argument (ecx), or a C++ member function's __thiscall (`this` in ecx){stack}. {syntax}"),
+        // FDNY's C++ answers wrote the __thiscall keyword, which Visual C++ .NET 2002 refuses
+        // (C4234) and a member function doesn't need.
+        (true, false) => format!(
+            "__fastcall with one register argument (ecx), or a C++ member function (`this` in ecx){stack}. {syntax} A member function takes no keyword: it is declared in its class and defined as `int C::f(int a)`, and `__thiscall` written out is refused by older compilers."
+        ),
         (false, true) => format!("__fastcall: it reads edx, the second register argument, before setting it (its first, in ecx, unused){stack}. {syntax}"),
         (false, false) if pops > 0 => format!(
             "__stdcall: its arguments are on the stack and it pops them itself ({pops} bytes, `ret ${pops:#x}`). {}",
@@ -2669,6 +2676,10 @@ mod tests {
         );
         // And the link's word for it is read back as the C's.
         assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        // An import is looked up as decorated, then plain.
+        assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
+        assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));
+        assert_eq!(import_names("_Sleep@4"), None);
         // C built with /GS asks for __chkstk by its other name; the library list gives the first.
         let given = vec![("__chkstk".to_string(), "0x1000e530".to_string())];
         assert_eq!(alias_slots(&["__alloca_probe".to_string()], &given), [("__alloca_probe".to_string(), "0x1000e530".to_string())]);
