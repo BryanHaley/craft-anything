@@ -15,9 +15,9 @@ const MIN_FUNCTIONS: usize = 10;
 pub const MAX_CANDIDATES: usize = 16;
 
 /// Which reading of the tells a saved suggestion came from, raised whenever what [`judge`]
-/// suggests for the same program changes (2: Visual C++ .NET's /GS asked for by name), so a
-/// suggestion saved by an older reading is read again.
-pub const READING: u32 = 2;
+/// suggests for the same program changes (2: Visual C++ .NET's /GS asked for by name; 3: /GX
+/// told from C++ exception frames), so a suggestion saved by an older reading is read again.
+pub const READING: u32 = 3;
 
 /// What the code looks like, measured by `craft_anything_analysis::flag_shape`. Counts are of
 /// functions unless they say otherwise.
