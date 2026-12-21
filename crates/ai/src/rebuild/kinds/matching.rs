@@ -120,7 +120,8 @@ fn line(f: &Scored) -> String {
             side("original")
         )
     });
-    format!("{} at {:#x}: {} of {} instructions match{diff}", f.name, f.entry, f.matched.min(f.insns), f.insns)
+    let wall = f.first_difference.as_ref().and_then(|d| d.get("wall")).and_then(Value::as_str).map(|w| format!(". What differs: {w}")).unwrap_or_default();
+    format!("{} at {:#x}: {} of {} instructions match{diff}{wall}", f.name, f.entry, f.matched.min(f.insns), f.insns)
 }
 
 impl CheckCx<'_> {
@@ -147,7 +148,7 @@ Before them, the modules: native_modules_inventory with save lists the target's 
 Then High accuracy's three phases, then the C:\n\
 - Write each function as a C file under app/match/src/ and add it with native_reasm_hybrid (folder {folder}, functions: [{entry, source, symbol}]): it builds the hybrid and scores each C function against the original's instructions (matched of out_of, and the first difference). native_instructions_compare and native_reasm_swap show what differs; a function the hybrid refuses stays assembly for now.\n\
 - {head_start}\n\
-- One function at a time, each until it matches: native_match_next (folder {folder}) gives the function to work on now and writes ROADMAP.md in the folder with every function of the program's own and where it stands (the hybrid refreshes it after each build). The cycle: read that function's disassembly once, and the person's source for it when it has one; write its C; add it with native_reasm_hybrid and read its score and first difference; change the C where it differs and build again until it matches. Read anything else only to finish that function, and don't reread files you've read for it. Then native_match_next again. One that hasn't improved after a few builds waits, and native_match_next moves on by itself; don't retry it in a loop.\n\
+- One function at a time, each until it matches: native_match_next (folder {folder}) gives the function to work on now and writes ROADMAP.md in the folder with every function of the program's own and where it stands (the hybrid refreshes it after each build). The cycle: read that function's disassembly once, and the person's source for it when it has one; write its C; add it with native_reasm_hybrid and read its score and first difference; change the C where it differs and build again until it matches. Read anything else only to finish that function, and don't reread files you've read for it. Then native_match_next again. When only registers or stack offsets differ (the first difference says what differs), native_match_shuffle (folder {folder}, entry) tries its locals declared in other orders and keeps the best. What you learn about how this compiler turns C into instructions goes in its notes with native_match_note, which native_match_next shows for every function. One that hasn't improved after a few builds waits, and native_match_next moves on by itself; don't retry it in a loop.\n\
 - Each round the check builds the hybrid, scores the share against the goal and runs it like the original. The build is done at the goal once it behaves like the original: aim for 100%, but stop there. If the best share doesn't rise for {stall} rounds the build stops, as that usually means the compiler or the flags are wrong.";
 
 /// The brief for a matching build whose split goes in `folder`, held to `goal`.

@@ -188,7 +188,11 @@ pub(super) fn provider_for_active(ctx: &mut Ctx<'_>) -> Result<Arc<dyn DeepDecom
     // code (a ROM) goes in at its address with our functions.
     let raw = ctx.session.active().ok().and_then(|t| t.target.raw.clone());
     let input = match raw {
-        Some(raw) => super::native_common::native(ctx).ok().and_then(|n| super::deep_input::raw_input(&bytes, &raw, &n.img, &n.prog)),
+        Some(raw) => {
+            let split = super::reasm_tools::split_functions(ctx, &sha256);
+            let input = super::native_common::native(ctx).ok().and_then(|n| super::deep_input::raw_input(&bytes, &raw, &n.img, &n.prog));
+            input.map(|i| super::deep_input::with_split(i, split))
+        }
         None => super::deep_input::deep_input(&bytes),
     };
     let (bytes, sha256): (Arc<[u8]>, String) = match &input {

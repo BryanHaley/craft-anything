@@ -63,12 +63,23 @@ pub struct Difference {
     pub rebuild: Vec<String>,
     /// The differences after this one, each where both sides agree again before it: shown only
     /// the first, FDNY's small model spent sixteen answers on a prologue while the rest went unseen.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// A result shows [`LATER_SHOWN`] of them.
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "shown")]
     pub later: Vec<Difference>,
+    /// What kind of difference is left over the whole function ([`wall`]), on the first only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall: Option<String>,
 }
 
-/// The most differences listed after the first.
+/// The most differences found after the first.
 const LATER: usize = 32;
+/// The most of them a result shows: a model working on a function is told these after each build.
+pub const LATER_SHOWN: usize = 4;
+
+fn shown<S: serde::Serializer>(later: &[Difference], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(later.iter().take(LATER_SHOWN))
+}
+
 /// Instructions the two sides must agree on to be back in step.
 const IN_STEP: usize = 3;
 /// How far ahead, on each side, a difference looks for them to be back in step.
@@ -106,7 +117,7 @@ fn later_differences(a: &[String], b: &[String], mut i: usize) -> Vec<Difference
             break;
         }
         let take = |s: &[String], k: usize| s.iter().skip(k.saturating_sub(1)).take(CONTEXT).cloned().collect();
-        out.push(Difference { index: i, original: take(a, i), rebuild: take(b, j), later: Vec::new() });
+        out.push(Difference { index: i, original: take(a, i), rebuild: take(b, j), later: Vec::new(), wall: None });
     }
     out.truncate(LATER);
     out
@@ -600,7 +611,139 @@ fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
     }
     let from = index.saturating_sub(1);
     let take = |s: &[String]| s.iter().skip(from).take(CONTEXT).cloned().collect();
-    Some(Difference { index, original: take(a), rebuild: take(b), later: later_differences(a, b, index) })
+    Some(Difference { index, original: take(a), rebuild: take(b), later: later_differences(a, b, index), wall: wall(a, b) })
+}
+
+/// The kind of difference left between the original's instructions `a` and a rebuild's `b`, the
+/// first that applies in the order a source change explains them (calls, then branches, then the
+/// count, then order, then operands), said with what that kind comes from. Matching projects
+/// classify a function's remaining difference before changing its source, as each kind has its
+/// own causes: a register-only difference is never fixed by restructuring, and a missing call
+/// never by renaming variables. None when they are the same.
+pub fn wall(a: &[String], b: &[String]) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    let op = |t: &String| t.split(' ').next().unwrap_or("").to_string();
+    let is_call = |t: &String| {
+        let m = op(t);
+        m.starts_with("call") || m == "bl" || m == "blx" || m == "jal" || m == "jalr" || m == "bctrl"
+    };
+    let calls = |s: &[String]| -> Vec<String> { s.iter().filter(|t| is_call(t)).cloned().collect() };
+    let (ca, cb) = (calls(a), calls(b));
+    if ca != cb {
+        let how = if ca.len() == cb.len() {
+            "the same number, to other functions or in another order".to_string()
+        } else {
+            format!("the original makes {}, yours {}", ca.len(), cb.len())
+        };
+        return Some(format!(
+            "calls: the calls differ ({how}). A call too many or too few, or one made inline instead, comes from which functions the source calls (or a macro or inline function), not from how its expressions are written."
+        ));
+    }
+    let branches = |s: &[String]| s.iter().filter(|t| !is_call(t) && t.contains('@')).count();
+    let (ba, bb) = (branches(a), branches(b));
+    if ba != bb {
+        return Some(format!(
+            "branches: the original has {ba} jumps within the function, yours {bb}. The shape of its ifs, loops, switch and early returns differs, or a condition written another way (&&, ||, ?:)."
+        ));
+    }
+    if a.len() != b.len() {
+        return Some(format!(
+            "instructions: the original has {} and yours {}, with the same calls and jumps. A statement or a part of an expression more or less, a cast or a type of another size or sign, or a value kept in a variable instead of computed again.",
+            a.len(),
+            b.len()
+        ));
+    }
+    let (mut sa, mut sb) = (a.to_vec(), b.to_vec());
+    sa.sort();
+    sb.sort();
+    if sa == sb {
+        return Some("order: the same instructions, in another order. The order of the source's statements, or of an expression's parts (which operand first), or where a value is computed.".to_string());
+    }
+    let ops_a: Vec<String> = a.iter().map(op).collect();
+    let ops_b: Vec<String> = b.iter().map(op).collect();
+    if ops_a != ops_b {
+        return Some("instructions: as many as the original's, with the same calls and jumps, but other instructions in places. An operation written another way (a shift for a multiply, a compare against another constant), a type of another size or sign, or a cast.".to_string());
+    }
+    // The same instructions in the same order: only operands differ.
+    let differing: Vec<(&String, &String)> = a.iter().zip(b).filter(|(x, y)| x != y).collect();
+    if differing.iter().all(|(x, y)| without_registers(x) == without_registers(y)) {
+        return Some("registers: the same instructions in the same order, differing only in which registers they use. The compiler's choice of registers, which the order the locals are declared in, a temporary more or less, or an expression's shape decides; never a different structure.".to_string());
+    }
+    if differing.iter().all(|(x, y)| without_stack(&without_registers(x)) == without_stack(&without_registers(y))) {
+        return Some("stack: the same instructions in the same order, differing in stack offsets. The locals: how many, their sizes and types, the order they are declared in, or an array's length.".to_string());
+    }
+    Some("operands: the same instructions in the same order, differing in constants or what they address. A value, a structure member's offset, or which global or data it uses.".to_string())
+}
+
+/// Whether `w`, a word of an operand, is a register's name (x86's, ARM's, MIPS's, PowerPC's).
+fn is_register(w: &str) -> bool {
+    const NAMED: &[&str] = &[
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "ax", "bx", "cx", "dx", "si", "di",
+        "bp", "sp", "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh", "sil", "dil", "bpl", "spl", "st", "lr", "fp", "ip",
+    ];
+    if NAMED.contains(&w) {
+        return true;
+    }
+    let w = w.strip_prefix('$').unwrap_or(w);
+    // r0-r31 (with x86-64's d/w/b), x0-x30, w0-w30, f0-f31, a0-a7, d0-d7, st0-st7, xmm0-xmm15,
+    // and MIPS's $t0, $s1, $v0 and the like.
+    let (head, digits) = w.split_at(w.find(|c: char| c.is_ascii_digit()).unwrap_or(w.len()));
+    let tail = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    let numbered = !digits.is_empty() && digits.len() - tail.len() <= 2;
+    numbered && matches!((head, tail), ("r", "" | "d" | "w" | "b") | ("x" | "w" | "f" | "a" | "d" | "st" | "xmm" | "t" | "s" | "v" | "k", ""))
+}
+
+/// A token with its register names as `R`.
+fn without_registers(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        out.push_str(if is_register(word) { "R" } else { word });
+        word.clear();
+    };
+    for c in t.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// A register-free token ([`without_registers`]) with a register-based memory operand's offset
+/// left out (`[R-0x14]` and `-0x14(R)` are `[R]`): where in the frame a local is.
+fn without_stack(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(at) = rest.find("[R") {
+        out.push_str(&rest[..at + 2]);
+        rest = &rest[at + 2..];
+        if let Some(r) = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-')).and_then(|r| r.strip_prefix("0x")) {
+            let hex = r.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+            if hex.starts_with(']') {
+                rest = hex;
+            }
+        }
+    }
+    out.push_str(rest);
+    // AT&T and MIPS form: `-0x14(R)`.
+    let mut s = String::with_capacity(out.len());
+    for part in out.split_inclusive([',', ' ']) {
+        let (body, sep) = part.strip_suffix([',', ' ']).map_or((part, ""), |b| (b, &part[b.len()..]));
+        let base = body.trim_start_matches('-').trim_start_matches("0x").trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        if base.starts_with("(R") && base.len() < body.len() {
+            s.push_str(base);
+        } else {
+            s.push_str(body);
+        }
+        s.push_str(sep);
+    }
+    s
 }
 
 fn side(f: &Function, insns: usize) -> Side {
@@ -854,6 +997,41 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
 
 #[cfg(test)]
 mod tests {
+    /// The kind of difference left is the first that applies: calls, branches, count, order, then
+    /// registers, stack offsets or other operands.
+    #[test]
+    fn the_kind_of_difference_left_is_named() {
+        let t = |s: &str| s.split(" | ").map(String::from).collect::<Vec<_>>();
+        let kind = |a: &str, b: &str| wall(&t(a), &t(b)).map(|w| w.split(':').next().unwrap_or("").to_string());
+        let base = "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | jne @7 | call fn#1 | ret ";
+        assert_eq!(kind(base, base), None);
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov edx,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add edx,ecx | jne @7 | call fn#1 | ret ").as_deref(),
+            Some("registers")
+        );
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x8]/4 | add eax,ecx | jne @7 | call fn#1 | ret ").as_deref(),
+            Some("stack")
+        );
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov eax,[addr]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | jne @7 | call fn#1 | ret ").as_deref(),
+            Some("operands")
+        );
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov ecx,[ebp-0x4]/4 | mov eax,[ebp+0x8]/4 | add eax,ecx | jne @7 | call fn#1 | ret ").as_deref(),
+            Some("order")
+        );
+        assert_eq!(kind(base, "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | add eax,ecx | jne @6 | call fn#1 | ret ").as_deref(), Some("instructions"));
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | call fn#1 | ret ").as_deref(),
+            Some("branches")
+        );
+        assert_eq!(
+            kind(base, "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | jne @7 | call fn#2 | ret ").as_deref(),
+            Some("calls")
+        );
+    }
+
     /// The differences after the first are found where the two sides are back in step, each with
     /// the original's place.
     #[test]

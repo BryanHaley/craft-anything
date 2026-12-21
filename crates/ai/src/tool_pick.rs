@@ -85,7 +85,15 @@ pub const MATCHING_KIT: &[&str] = &[
 /// budget: the decompiler each function's C starts from, opening the module it decompiles, the
 /// roadmap that gives the next function to match, the hybrid build that scores it and the naming
 /// tool (FDNY's builder had to search for those two).
-pub const MATCHING_REQUIRED: &[&str] = &["core_target_open", "native_function_pseudocode", "native_match_next", "native_reasm_hybrid", "native_name_set"];
+pub const MATCHING_REQUIRED: &[&str] = &[
+    "core_target_open",
+    "native_function_pseudocode",
+    "native_match_next",
+    "native_reasm_hybrid",
+    "native_name_set",
+    "native_match_shuffle",
+    "native_match_note",
+];
 /// What a High accuracy build of a .NET program adds too: its methods called by reflection.
 pub const DOTNET_ACCURACY_KIT: &[&str] = &["managed_method_run"];
 

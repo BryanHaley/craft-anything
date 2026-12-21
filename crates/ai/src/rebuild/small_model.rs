@@ -70,8 +70,6 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
 const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
-/// The differences after the first that the feedback on an answer lists; a brief lists them all.
-const FEEDBACK_LATER: usize = 4;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -255,12 +253,13 @@ pub(super) fn session(
         let cut_off = r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none();
         if cut_off && cut_offs < CUT_OFFS {
             cut_offs += 1;
-            if !model.keeps_thinking_level() {
-                once = match cut_offs {
-                    1 => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
-                    _ => Some(crate::model::Effort::None),
-                };
-            }
+            // A self-hosted server keeps its level for its cache and reads only "none" (Qwen's
+            // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
+            // A session's prompt is short, so the cache is worth less than the minutes.
+            once = match cut_offs {
+                1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
+                _ => Some(crate::model::Effort::None),
+            };
             (wait.say)(format!("Small model mode: {}'s answer ran out of room before any C, so it was asked again, to answer straight away.", wait.name));
             messages.push(Msg::user_text(
                 "That answer ran out of room before it had any C. Think less this time: answer straight away with the function's C in one ```c block, the declarations it needs, then its definition.",
@@ -299,7 +298,7 @@ pub(super) fn session(
                 let best_note = if better { String::new() } else { format!(" (your best so far: {bm} of {bo})") };
                 format!(
                     "It compiled: {matched} of {out_of} instructions match{best_note}.{}\nChange the C where they differ and answer with the whole function again.",
-                    difference.as_ref().map(|d| difference_text(d, FEEDBACK_LATER)).unwrap_or_default()
+                    difference.as_ref().map(difference_text).unwrap_or_default()
                 )
             }
         };
@@ -431,7 +430,7 @@ fn list_of(d: &Value, k: &str) -> String {
     d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
-fn difference_text(d: &Value, most: usize) -> String {
+fn difference_text(d: &Value) -> String {
     let list = |k: &str| list_of(d, k);
     let index = d["index"].as_u64().map(|i| format!(" at instruction {i}")).unwrap_or_default();
     let mut text = format!(
@@ -443,10 +442,14 @@ fn difference_text(d: &Value, most: usize) -> String {
     // prologue FDNY's answers kept circling while the differences in the body went unseen.
     if let Some(later) = d["later"].as_array().filter(|l| !l.is_empty()) {
         text.push_str("\nDifferences after it, where the two agree again in between (fix what they show too, not only the first):");
-        for l in later.iter().take(most) {
+        for l in later {
             let at = l["index"].as_u64().map(|i| format!(" at the original's instruction {i}")).unwrap_or_default();
             text.push_str(&format!("\n- {at}: the original\n```\n{}\n```\n  yours\n```\n{}\n```", list_of(l, "original"), list_of(l, "rebuild")));
         }
+    }
+    // The kind of difference left over the whole function, and what that kind comes from.
+    if let Some(w) = d["wall"].as_str() {
+        text.push_str(&format!("\nWhat differs, over the whole function: {w}"));
     }
     text
 }
@@ -500,7 +503,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
         let score = n.score.map(|(m, o)| format!(" ({m} of {o} instructions match)")).unwrap_or_default();
         p.push_str(&format!("\nIts C so far{score}:\n```c\n{}\n```\n", c.trim_end()));
         if let Some(d) = &b.first_difference {
-            p.push_str(&difference_text(d, usize::MAX));
+            p.push_str(&difference_text(d));
             p.push('\n');
         }
     }
@@ -509,6 +512,15 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if let Some(c) = pseudo {
         p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
+    }
+    for r in &b.references {
+        p.push_str(&format!(
+            "\nA function of this program that already matches exactly, {} at {:#x}, whose instructions are {}% like this one's (in order): its C, as the compiler turned it into instructions like these:\n```c\n{}\n```\n",
+            r.name,
+            r.entry,
+            r.percent,
+            r.c.trim_end()
+        ));
     }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
@@ -609,6 +621,17 @@ pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
     };
     let module = original.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the program".into());
     if ready(&dir) { vec![Split { folder: dir, original, module }] } else { Vec::new() }
+}
+
+/// The kind of difference left in the function at `entry`, from its score's first difference
+/// (`registers`, `stack`, `calls` and so on), when it doesn't match.
+pub(super) fn left_over(folder: &Path, entry: u64) -> Option<String> {
+    kind_left(&sm::every_difference(folder, entry)?)
+}
+
+/// The kind of difference a score's first `difference` says is left.
+pub(super) fn kind_left(difference: &Value) -> Option<String> {
+    difference["wall"].as_str()?.split(':').next().map(str::to_string)
 }
 
 /// The split's functions built from C now, each with the instructions it matches, from its scores.
@@ -1215,7 +1238,7 @@ impl Worker {
                 Err(why) => log::warn!("small model mode couldn't keep an answer's names: {why}"),
             }
         };
-        let line = if let Some(why) = &ended.impossible {
+        let mut line = if let Some(why) = &ended.impossible {
             at_start.put_back()?;
             if scored {
                 rebuild();
@@ -1260,6 +1283,31 @@ impl Worker {
             tried.outcome = "none compiled".into();
             format!("{label}: none of {} answers built, so it was put back as it was", ended.answers)
         };
+        // Kept without matching, and only registers or stack slots differ: the locals' order is
+        // tried by the harness, not the model (see native_match_shuffle).
+        if tried.outcome == "best kept"
+            && let Some(kind) = left_over(&folder, next.entry)
+            && craft_anything_engine::tools::reasm_tools::shuffle::order_decides(&kind)
+        {
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!("Small model mode: {label} differs only in its {kind}; trying its locals in other orders…"),
+            }));
+            match self.call(craft_anything_engine::tools::reasm_tools::shuffle::SHUFFLE_TOOL, json!({"folder": folder.display().to_string(), "entry": entry})) {
+                Ok(out) => {
+                    let r = out.to_json()["result"].clone();
+                    if r["kept"] == true
+                        && let (Some(m), Some(o)) = (r["matched"].as_u64(), r["out_of"].as_u64())
+                    {
+                        tried.best = Some((m, o));
+                        if m >= o {
+                            tried.outcome = "matched".into();
+                        }
+                    }
+                    line.push_str(&format!("; {}", r["summary"].as_str().unwrap_or("its locals were tried in other orders").trim_end_matches('.')));
+                }
+                Err(e) => line.push_str(&format!("; trying its locals in other orders failed: {}", e.message)),
+            }
+        }
         self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {line}.") }));
         finish(&mut record, tried)?;
         Ok(line)
@@ -1311,6 +1359,7 @@ mod tests {
         answers: Vec<String>,
         seen: Arc<Mutex<Vec<Vec<Msg>>>>,
         efforts: Arc<Mutex<Vec<Option<crate::model::Effort>>>>,
+        keeps_level: bool,
     }
 
     impl ChatModel for Scripted {
@@ -1331,6 +1380,9 @@ mod tests {
         }
         fn model(&self) -> String {
             "scripted".into()
+        }
+        fn keeps_thinking_level(&self) -> bool {
+            self.keeps_level
         }
     }
 
@@ -1385,7 +1437,7 @@ mod tests {
 
     fn run(answers: Vec<String>, attempts: u32, build: &mut dyn FnMut(&str) -> Built) -> (Ended, Vec<Vec<Msg>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default() };
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
         let hands = Hands {
             build,
             look_up: &|n| format!("{n} is int {n}(void);"),
@@ -1447,6 +1499,7 @@ mod tests {
             answers: vec![String::new(), String::new(), c("int f(void) { return 2; }"), c("int f(void) { return 1; }")],
             seen: Arc::default(),
             efforts: efforts.clone(),
+            keeps_level: false,
         };
         let mut scores = vec![(9, 10), (10, 10)].into_iter();
         let mut build = |_: &str| {
@@ -1464,6 +1517,19 @@ mod tests {
         let lower = |e: Option<Effort>| e.is_some_and(|e| e < Effort::High);
         assert_eq!(asked.len(), 4);
         assert!(asked[0].is_none() && lower(asked[1]) && asked[2] == Some(Effort::None) && asked[3].is_none(), "{asked:?}");
+        // A self-hosted server reads only "none": its first re-ask already has no thinking.
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let mut model =
+            Scripted { answers: vec![String::new(), c("int f(void) { return 1; }")], seen: Arc::default(), efforts: efforts.clone(), keeps_level: true };
+        let mut build = |_: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        session(&mut model, Effort::Low, None, "Write f.", 3, &Stop::default(), hands).unwrap();
+        assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer

@@ -176,6 +176,13 @@
             "$ref": "#/$defs/FlagFinding"
           }
         },
+        "reading": {
+          "description": "The reading of the tells that suggested them (`toolchain::flags::READING`); 0 for one\nsaved before readings were counted.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
         "shape": {
           "description": "The code shape measured (counts of functions and instructions), when the code was decoded."
         },

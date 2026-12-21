@@ -27,19 +27,112 @@ pub const ROADMAP: &str = "ROADMAP.md";
 const TRIES: u32 = 5;
 /// The most functions the roadmap lists one per line.
 const LISTED: usize = 2000;
+pub const NOTE_TOOL: &str = "native_match_note";
+/// What's been learned about the compiler, shared by every split beside it (in app/match).
+pub const NOTES: &str = "COMPILER_NOTES.md";
+/// The most notes kept (the oldest go first), the longest one, and the most shown at once.
+const MAX_NOTES: usize = 80;
+const MAX_NOTE: usize = 600;
+const NOTES_SHOWN: usize = 6000;
 
 pub fn specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        id: NEXT_TOOL,
-        title: "Next function to match",
-        summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the next of the program's own not yet in C, in chunks a function at a time can finish: those of up to 200 instructions biggest first, then the bigger ones smallest first (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
-        beginner: "Says which function to make match next, and lists them all with how far each has got.",
-        toolset: Toolset::Native,
-        effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
-        requires: Requires::Nothing,
-        input_schema: schema_of::<NextParams>,
-        run: native_match_next,
-    }]
+    vec![
+        ToolSpec {
+            id: NEXT_TOOL,
+            title: "Next function to match",
+            summary: "In instruction matching, the function to work on now, from a split's folder (native_reasm_split): the one in progress if a function from C isn't matched yet, else the next of the program's own not yet in C, in chunks a function at a time can finish: those of up to 200 instructions biggest first, then the bigger ones smallest first (library code excluded; one whose score hasn't risen in 5 hybrid builds waits until the rest are done). Gives its address, name, disassembly file, instruction count, score and first difference, the person's own source that defines a function of that name (outside match/), and the cycle to follow. Writes ROADMAP.md in the folder: every function of the program's own with its state, matched first. Reads the split's records only.",
+            beginner: "Says which function to make match next, and lists them all with how far each has got.",
+            toolset: Toolset::Native,
+            effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<NextParams>,
+            run: native_match_next,
+        },
+        ToolSpec {
+            id: NOTE_TOOL,
+            title: "Note something about the compiler",
+            summary: "In instruction matching, add a note to COMPILER_NOTES.md beside the program's splits (the folder holding the split's folder): something learned about how the original's compiler turns C into instructions, for every function after it (which source shape gave which instructions, what fixed a kind of difference). One line each, at most 600 characters; one already there isn't added again, and the oldest go once there are 80. native_match_next shows them. Writes that file only.",
+            beginner: "Writes down something learned about the compiler, so later functions can use it.",
+            toolset: Toolset::Native,
+            effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<NoteParams>,
+            run: native_match_note,
+        },
+    ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteParams {
+    /// Absolute path of a split's folder.
+    pub folder: String,
+    /// What was learned, in a line.
+    pub note: String,
+}
+
+/// COMPILER_NOTES.md for the split at `folder`: beside it, shared by the program's splits.
+pub fn notes_path(folder: &Path) -> PathBuf {
+    folder.parent().unwrap_or(folder).join(NOTES)
+}
+
+/// Add `note` (one line) to the compiler notes beside the split at `folder`, unless it's there;
+/// keeps the newest [`MAX_NOTES`]. Whether it was added.
+pub fn add_note(folder: &Path, note: &str) -> Result<bool, ToolError> {
+    let line: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return Err(ToolError::invalid("The note is empty"));
+    }
+    let line: String = line.chars().take(MAX_NOTE).collect();
+    let path = notes_path(folder);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut notes: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect();
+    if notes.iter().any(|n| n.eq_ignore_ascii_case(&line)) {
+        return Ok(false);
+    }
+    notes.push(line);
+    let drop = notes.len().saturating_sub(MAX_NOTES);
+    notes.drain(..drop);
+    let mut out = String::from(
+        "# What's been learned about the original's compiler\n\nShared by every function's work in these splits (native_match_note adds to it; native_match_next shows it).\n\n",
+    );
+    for n in &notes {
+        out.push_str(&format!("- {n}\n"));
+    }
+    craft_anything_platform::fs::write_atomic(&path, out.as_bytes())?;
+    Ok(true)
+}
+
+/// The compiler notes beside the split at `folder`, newest last, at most [`NOTES_SHOWN`] bytes
+/// (the newest kept). None when there are none.
+pub fn notes_for(folder: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(notes_path(folder)).ok()?;
+    let notes: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
+    let mut shown: Vec<&str> = Vec::new();
+    let mut size = 0;
+    for n in notes.iter().rev() {
+        if size + n.len() + 1 > NOTES_SHOWN {
+            break;
+        }
+        size += n.len() + 1;
+        shown.push(n);
+    }
+    shown.reverse();
+    (!shown.is_empty()).then(|| shown.join("\n"))
+}
+
+fn native_match_note(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: NoteParams = parse_params(params)?;
+    let folder = PathBuf::from(&p.folder);
+    if !folder.is_absolute() || !folder.join(super::MANIFEST).is_file() {
+        return Err(ToolError::invalid("folder must be the absolute path of a split's folder (with its reasm.json)"));
+    }
+    let added = add_note(&folder, &p.note)?;
+    Ok(ToolOutput::Value(json!({
+        "summary": if added { format!("Added to {}.", notes_path(&folder).display()) } else { "That note is already there.".to_string() },
+        "added": added,
+        "notes": notes_path(&folder).display().to_string(),
+    })))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -88,14 +181,22 @@ pub(super) struct Row {
     pub(super) source: Option<String>,
 }
 
-fn read_scores(folder: &Path) -> BTreeMap<String, Score> {
+pub(super) fn read_scores(folder: &Path) -> BTreeMap<String, Score> {
     std::fs::read(folder.join(SCORES)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn write_scores(folder: &Path, scores: &BTreeMap<String, Score>) {
+pub(super) fn write_scores(folder: &Path, scores: &BTreeMap<String, Score>) {
     if let Ok(text) = serde_json::to_vec_pretty(scores) {
         let _ = craft_anything_platform::fs::write_atomic(&folder.join(SCORES), &text);
     }
+}
+
+/// A first difference kept in scores.json, with as many of those after it as a result shows.
+pub(super) fn shown_difference(mut d: Value) -> Value {
+    if let Some(later) = d.get_mut("later").and_then(Value::as_array_mut) {
+        later.truncate(craft_anything_analysis::insn_match::LATER_SHOWN);
+    }
+    d
 }
 
 /// Keep the hybrid build's `scored` functions (its `functions` result) in scores.json: each one's
@@ -400,12 +501,17 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "state": state_words(next),
             "matched": next.score.as_ref().map(|s| s.matched),
             "out_of": next.score.as_ref().map(|s| s.out_of),
-            "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
+            "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()).map(shown_difference),
             "source_file": file_of,
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
             "calls_note": CALLS_NOTE,
+            // Already-matching functions most like it, with their C: how this program's author
+            // wrote code the compiler turned into instructions like these.
+            "similar_matched": super::small_model::similar_matched(&folder, next.entry, &next.file),
+            // What's been learned about this compiler so far, for every function (native_match_note).
+            "compiler_notes": notes_for(&folder),
             "persons_source": next.source,
         },
         "cycle": CYCLE,
@@ -436,6 +542,24 @@ mod tests {
         // A function no longer from C leaves the record.
         record_scores(d.path(), &[]);
         assert!(read_scores(d.path()).is_empty());
+    }
+
+    /// A note is added once, beside the split for every split there, and the newest are kept.
+    #[test]
+    fn compiler_notes_are_shared_beside_the_splits_and_kept_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("A.dll"), d.path().join("B.exe"));
+        assert!(add_note(&a, "Locals declared   later get lower registers.").unwrap());
+        assert!(!add_note(&a, "locals declared later get lower registers.").unwrap(), "the same note again");
+        assert!(add_note(&b, "A switch of 4 cases or fewer is compares.").unwrap());
+        let shown = notes_for(&b).unwrap();
+        assert!(shown.contains("Locals declared later") && shown.contains("switch"), "{shown}");
+        for i in 0..MAX_NOTES {
+            add_note(&a, &format!("note {i}")).unwrap();
+        }
+        let all = std::fs::read_to_string(notes_path(&a)).unwrap();
+        assert!(!all.contains("Locals declared") && all.contains(&format!("note {}", MAX_NOTES - 1)), "the oldest go first");
+        assert!(add_note(&a, "  ").is_err());
     }
 
     /// A function's file is the split's one whose INCLUDE_ASM line names its disassembly.

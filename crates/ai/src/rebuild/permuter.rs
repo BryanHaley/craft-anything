@@ -5,6 +5,7 @@
 //! written, never what it says it does, apart from the integer and floating types it is tried with.
 
 use super::small_model::{self as smm, Built};
+use craft_anything_engine::tools::reasm_tools::shuffle::{DEFAULT_TRIES, Locals};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,9 @@ const SAID_BYTES: usize = 120;
 /// The kinds of rewrite, as the second session's brief groups them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) enum Kind {
+    /// The locals declared in another order, tried first where only registers or stack slots
+    /// differ (small model mode tries the same orders, with native_match_shuffle).
+    LocalsOrder,
     StatementOrder,
     Temporary,
     Cast,
@@ -25,10 +29,12 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// The kinds a pass picks from; the locals' orders are a list of their own.
     const ALL: [Kind; 6] = [Kind::StatementOrder, Kind::Temporary, Kind::Cast, Kind::Signedness, Kind::OperandOrder, Kind::Type];
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Kind::LocalsOrder => "locals' order",
             Kind::StatementOrder => "statement order",
             Kind::Temporary => "temporaries",
             Kind::Cast => "casts",
@@ -94,6 +100,8 @@ type Tally<'a> = (usize, BTreeMap<&'a str, usize>, Vec<&'a str>);
 
 /// What a permuter run builds with and answers to.
 pub(super) struct Hooks<'a> {
+    /// True to try the locals in other orders before anything else.
+    pub reorder: bool,
     /// Builds an answer and scores it.
     pub build: &'a mut dyn FnMut(&str) -> Built,
     /// True when it is to stop (a pause).
@@ -138,18 +146,24 @@ impl Rng {
 /// which scored `from`: `passes` rewrites built with `hooks.build`, each kept when it matches
 /// more. `hooks.stop` ends it early (a pause); `hooks.kept` hears each improvement.
 pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, rng: &mut Rng, hooks: Hooks<'_>) -> Run {
-    let Hooks { build, stop, kept } = hooks;
+    let Hooks { reorder, build, stop, kept } = hooks;
     let mut best = (from, code.to_string());
     let mut tried = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::from([code.to_string()]);
+    let locals = Locals::of(code, names).filter(|_| reorder);
+    let mut orders =
+        locals.iter().flat_map(|l| l.orders(DEFAULT_TRIES).into_iter().map(|o| (l.declared(&o), l.with_order(&o)))).collect::<Vec<_>>().into_iter();
     for _ in 0..passes {
         if stop() || best.0.0 == best.0.1 {
             break;
         }
-        let Some((kind, said, candidate)) = (0..TRIES_PER_PASS).find_map(|_| {
-            let kind = Kind::ALL[rng.below(Kind::ALL.len())];
-            rewrite(&best.1, names, kind, rng).filter(|(_, c)| !seen.contains(c)).map(|(s, c)| (kind, s, c))
-        }) else {
+        let next = orders.next().map(|(s, c)| (Kind::LocalsOrder, format!("declared them as {s}"), c)).or_else(|| {
+            (0..TRIES_PER_PASS).find_map(|_| {
+                let kind = Kind::ALL[rng.below(Kind::ALL.len())];
+                rewrite(&best.1, names, kind, rng).filter(|(_, c)| !seen.contains(c)).map(|(s, c)| (kind, s, c))
+            })
+        });
+        let Some((kind, said, candidate)) = next else {
             break;
         };
         seen.insert(candidate.clone());
@@ -168,7 +182,9 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
             }
             Built::Failed(_) | Built::Impossible(_) => ("didn't build", None),
         };
-        let t = Tried { kind, said: smm::cut(&said, SAID_BYTES), result, score };
+        // An order is noted for other functions' work, so it is kept whole.
+        let said = if kind == Kind::LocalsOrder { said } else { smm::cut(&said, SAID_BYTES) };
+        let t = Tried { kind, said, result, score };
         if result == "kept" {
             kept(&t);
         }
@@ -737,6 +753,8 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
     let (mut toks, tail) = lex(code);
     let (open, close) = body(&toks, names)?;
     let said = match kind {
+        // Tried from its own list, all at once ([`Locals`]).
+        Kind::LocalsOrder => return None,
         Kind::StatementOrder => {
             let mut blocks = Vec::new();
             runs(&toks, open, close, &mut blocks);
@@ -1045,10 +1063,27 @@ mod tests {
         };
         let mut rng = Rng::new(11);
         let mut heard = 0;
-        let r = run(F, (5, 10), &names(), 200, &mut rng, Hooks { build: &mut build, stop: &|| false, kept: &mut |_| heard += 1 });
+        let r = run(F, (5, 10), &names(), 200, &mut rng, Hooks { reorder: false, build: &mut build, stop: &|| false, kept: &mut |_| heard += 1 });
         assert_eq!((r.to, heard), ((10, 10), 1), "{:?}", r.tried);
         assert!(r.code.as_deref().is_some_and(|c| !c.contains("unsigned k")));
         assert!(r.tried.last().is_some_and(|t| t.result == "kept"), "it stops at the match");
+    }
+
+    /// Where only registers differ, the locals' orders are tried first, each from the C as it was.
+    #[test]
+    fn the_locals_orders_come_first_when_asked_for() {
+        let code = "int f(int a)\n{\n    int i;\n    char *p;\n    i = a;\n    p = (char *)i;\n    return *p;\n}";
+        let mut build = |c: &str| {
+            let m = if c.contains("char *p;\n    int i;") { 9 } else { 5 };
+            Built::Scored { matched: m, out_of: 10, difference: None, broke: Vec::new() }
+        };
+        let mut go = |reorder| {
+            let hooks = Hooks { reorder, build: &mut build, stop: &|| false, kept: &mut |_| {} };
+            run(code, (5, 10), &["f".to_string()], 1, &mut Rng::new(3), hooks)
+        };
+        let r = go(true);
+        assert_eq!((r.to, r.tried[0].kind, r.tried[0].result), ((9, 10), Kind::LocalsOrder, "kept"));
+        assert!(go(false).tried.iter().all(|t| t.kind != Kind::LocalsOrder));
     }
 
     /// The diff shows the changed lines with their neighbours.

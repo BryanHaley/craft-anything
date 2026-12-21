@@ -58,9 +58,10 @@ const EXCERPT: usize = 1_500;
 pub(crate) mod hybrid;
 mod library;
 pub mod roadmap;
+pub mod shuffle;
 pub mod small_model;
 pub mod whole;
-pub use library::{LIBRARY, LIBRARY_TOOL, LibraryRecord, read_library};
+pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, read_library};
 
 pub fn specs() -> Vec<ToolSpec> {
     let mut v = vec![
@@ -90,6 +91,7 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(hybrid::specs());
     v.extend(library::specs());
     v.extend(roadmap::specs());
+    v.extend(shuffle::specs());
     v.extend(whole::specs());
     v
 }
@@ -173,6 +175,22 @@ pub struct Assembler {
     pub args: Vec<String>,
 }
 
+/// The functions a split of the program with this sha256 found, from the project's match folder:
+/// in a cartridge most are reached only through tables, which a fresh look from its entry doesn't
+/// follow (The Minish Cap's gave Ghidra 25 of the split's 8615).
+pub(super) fn split_functions(ctx: &Ctx<'_>, sha256: &str) -> Vec<(u64, String)> {
+    let Ok(ws) = super::build_tools::workspace(ctx) else { return Vec::new() };
+    let Ok(dirs) = std::fs::read_dir(ws.app_dir().join(crate::accuracy::MATCH_DIR)) else { return Vec::new() };
+    for d in dirs.flatten() {
+        let Ok(text) = std::fs::read(d.path().join(MANIFEST)) else { continue };
+        let Ok(m) = serde_json::from_slice::<Manifest>(&text) else { continue };
+        if m.original_sha256.eq_ignore_ascii_case(sha256) {
+            return m.functions.into_iter().map(|f| (f.entry, f.name)).collect();
+        }
+    }
+    Vec::new()
+}
+
 /// The split's record: what it came from, how it builds, and what it found.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -236,21 +254,6 @@ pub struct ManifestFunction {
 fn cancel_of(ctx: &Ctx<'_>) -> Cancel {
     let c = ctx.cancel.clone();
     Arc::new(move || c.is_cancelled())
-}
-
-/// The names a linker's output says are undefined, each once (ld.lld's `undefined symbol: `), as
-/// the C names them: a Microsoft C++ name's `@`s are written `~` for the link.
-fn undefined_in(output: &str) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for l in output.lines() {
-        if let Some(n) = l.split("undefined symbol: ").nth(1) {
-            let n = n.trim().replace('~', "@");
-            if !v.contains(&n) {
-                v.push(n);
-            }
-        }
-    }
-    v
 }
 
 fn excerpt(s: &str) -> String {
@@ -672,7 +675,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
         let r = run(&argv, &Runs::Host, folder, deadline, cancel)?;
         out.commands.push(r.line.clone());
         if let Some(f) = r.failed {
-            out.undefined = undefined_in(&r.output);
+            out.undefined = hybrid::undefined_names(&r.output);
             out.failed = Some((r.line, format!("{f}: {}", excerpt(&r.output))));
             return Ok(out);
         }

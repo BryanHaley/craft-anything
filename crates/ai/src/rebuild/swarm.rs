@@ -14,6 +14,7 @@ use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Effort, Stop, Usage};
 use craft_anything_engine::tools::reasm_tools::roadmap::SCORES;
+use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -294,6 +295,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let at_start = sm::Saved::take(folder, &source);
         let scores_at_start = std::fs::read(folder.join(SCORES)).ok();
         let best: RefCell<Option<((u64, u64), String)>> = RefCell::new(None);
+        // The kind of difference the best has left.
+        let left: RefCell<Option<String>> = RefCell::new(None);
         let pause = || {
             if quiet.load(Ordering::SeqCst) {
                 stop.stop_between_requests();
@@ -305,11 +308,12 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let _ = at_start.put_back();
             let mut this = next.clone();
             let built = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
-            if let Built::Scored { matched, out_of, broke, .. } = &built
+            if let Built::Scored { matched, out_of, broke, difference } = &built
                 && broke.is_empty()
                 && best.borrow().as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
             {
                 *best.borrow_mut() = Some(((*matched, *out_of), code.to_string()));
+                *left.borrow_mut() = difference.as_ref().and_then(smm::kind_left);
             }
             built
         };
@@ -373,6 +377,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             }
         } else if let (Some(code), Some(score)) = (&job.current, job.next.score) {
             *best.borrow_mut() = Some((score, code.clone()));
+            *left.borrow_mut() = smm::left_over(folder, next.entry);
         }
         // 3: the permuter, over the best C so far.
         let mut permuted: Option<permuter::Run> = None;
@@ -393,7 +398,17 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     say(format!("Swarm mode: {}, {}: the permuter kept a rewrite ({}: {}), {m} of {o}.", who(lane), label(&next), t.kind.name(), t.said));
                 }
             };
-            let run = permuter::run(&code, from, &names, passes, &mut rng, permuter::Hooks { build: &mut build, stop: &stopping, kept: &mut kept });
+            // Only registers or stack slots differ: the locals' orders first, as small model mode does.
+            let reorder = left.borrow().as_deref().is_some_and(shuffle::order_decides);
+            let hooks = permuter::Hooks { reorder, build: &mut build, stop: &stopping, kept: &mut kept };
+            let run = permuter::run(&code, from, &names, passes, &mut rng, hooks);
+            // A better order is noted beside the project's own split, for every function's work.
+            if let Some(t) = run.kept().into_iter().rfind(|t| t.kind == permuter::Kind::LocalsOrder)
+                && let Some((m, o)) = t.score
+            {
+                let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
+                shuffle::note_order(&split.folder, &names[0], from.0, m, o, t.said.trim_start_matches("declared them as "));
+            }
             say(format!(
                 "Swarm mode: {}, {}: the permuter made {} rewrites and kept {}, from {} of {} to {} of {}.",
                 who(lane),
@@ -418,7 +433,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 let _ = at_start.put_back();
             }
             let text = match sm::brief(folder, &next) {
-                Ok(b) => {
+                Ok(mut b) => {
+                    b.first_difference = sm::every_difference(folder, next.entry);
                     let mut t = smm::brief_text(&b, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), attempts);
                     t.push_str(&smm::second_pass_text(
                         from_first.as_ref().map(|(s, _)| *s),

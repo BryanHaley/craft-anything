@@ -296,7 +296,7 @@ fn set_up(ctx: &Ctx<'_>, folder: &Path) -> Result<(Compiler, Vec<String>, String
     Ok((compiler, probe.flags, format!("toolchain.json ({from}: {})", probe.flags_from), best_effort))
 }
 
-fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: HybridParams = parse_params(params)?;
     if p.seconds == 0 || p.seconds > MAX_SECONDS {
         return Err(ToolError::invalid(format!("seconds must be between 1 and {MAX_SECONDS}")));
@@ -1122,6 +1122,21 @@ fn language_flags(family: &str, source: &str, program_cpp: bool) -> Vec<String> 
 /// global but weak where the object defines them too, so a call to one reaches its own object's.
 /// The object's other definitions (constants, inline helpers, string literals) are its own, as
 /// another C function's object may define the same.
+/// A preprocess step with `{compiler_home}` filled in: the folder above the compiler's own `bin`
+/// (tmc's `AGBCC_PATH`, tools/agbcc), whose headers its C includes (`<string.h>` from
+/// tools/agbcc/include). An argument naming it is left out when the compiler has no such folder.
+fn with_compiler_home(step: &[String], program: &str) -> Vec<String> {
+    let parent = |p: &str| p.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']).map(|(a, _)| a.to_string());
+    let home = parent(program).and_then(|bin| parent(&bin)).filter(|h| !h.is_empty());
+    step.iter()
+        .filter_map(|a| match (&home, a.contains("{compiler_home}")) {
+            (_, false) => Some(a.clone()),
+            (Some(h), true) => Some(a.replace("{compiler_home}", h)),
+            (None, true) => None,
+        })
+        .collect()
+}
+
 /// `flags` parted into the preprocessor's (includes, defines, undefines, forced includes, each
 /// with its value when that is the next flag) and the rest.
 fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
@@ -1188,7 +1203,8 @@ fn compile(
             let (pre_flags, rest) = preprocessor_flags(&flags);
             flags = rest;
             let i = format!("{stem}.i");
-            steps.push((command_for(pre, &pre_flags, &source, &i), runs.clone(), i.clone()));
+            let pre = with_compiler_home(pre, &rec.compiler.program);
+            steps.push((command_for(&pre, &pre_flags, &source, &i), runs.clone(), i.clone()));
             i
         }
         None => source,
@@ -1919,9 +1935,13 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let name = Path::new(&m.program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "program".into());
     let _ = std::fs::copy(dir.join("out.bin"), dir.join(&name));
     ctx.report(None, "Scoring the C functions against their assembly");
-    let scores = score(ctx, folder, m, &from_c)?;
+    let mut scores = score(ctx, folder, m, &from_c)?;
     // Each function's score and the roadmap the builder works through one function at a time.
+    // The record keeps every difference; the result shows the first few.
     super::roadmap::record_scores(folder, &scores);
+    for s in &mut scores {
+        s["first_difference"] = super::roadmap::shown_difference(s["first_difference"].take());
+    }
     let _ = super::roadmap::write_roadmap(folder);
     let total_c = from_c.len();
     let aside = if set_aside.is_empty() {
@@ -2109,6 +2129,11 @@ fn link_name(name: &str) -> String {
     if name.contains("@@") { name.replace('@', "~") } else { name.to_string() }
 }
 
+/// The name [`link_name`] stands for.
+fn plain_name(name: &str) -> String {
+    name.replace('~', "@")
+}
+
 /// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place.
 fn rename_for_link(
     folder: &Path,
@@ -2136,6 +2161,20 @@ fn rename_for_link(
     argv.push(object.to_string());
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
     Ok(Some((argv, ran.failed.map(|_| excerpt(&ran.output)).unwrap_or_default())))
+}
+
+/// The names a linker's whole output says are undefined, each once.
+pub(super) fn undefined_names(output: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in output.lines() {
+        if let Some(n) = l.split("undefined symbol: ").nth(1) {
+            let n = plain_name(n.trim());
+            if !v.contains(&n) && v.len() < 50 {
+                v.push(n);
+            }
+        }
+    }
+    v
 }
 
 /// Each C function against its assembly in the moved build: the instructions that match.
@@ -2168,8 +2207,14 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
     for f in from_c {
         let p = pairs.iter().find(|p| p.0.entry == f.entry);
         let fs = p.and_then(|p| s.functions.iter().find(|x| x.original.entry == even(p.1)));
-        let first = fs.and_then(|x| x.first_difference.clone());
-        let in_prologue = first.as_ref().and_then(|d| serde_json::to_value(d).ok()).and_then(|d| d["index"].as_u64()).is_some_and(|i| i < PROLOGUE);
+        let first = fs.and_then(|x| x.first_difference.as_ref()).and_then(|d| {
+            let mut v = serde_json::to_value(d).ok()?;
+            if !d.later.is_empty() {
+                v["later"] = serde_json::to_value(&d.later).ok()?;
+            }
+            Some(v)
+        });
+        let in_prologue = first.as_ref().and_then(|d| d["index"].as_u64()).is_some_and(|i| i < PROLOGUE);
         let convention =
             if in_prologue { m.functions.iter().find(|x| x.entry == f.entry).and_then(|x| calling_convention_of(&folder.join(&x.file))) } else { None };
         out.push(json!({
@@ -2470,6 +2515,14 @@ mod tests {
     }
 
     #[test]
+    fn a_preprocess_step_reads_the_compilers_own_headers() {
+        let step: Vec<String> = ["cpp", "-I{compiler_home}", "-I{compiler_home}/include", "{source}"].map(String::from).to_vec();
+        let filled = with_compiler_home(&step, "/mnt/d/Craft/TMC/tools/agbcc/bin/agbcc");
+        assert_eq!(filled[1..3], ["-I/mnt/d/Craft/TMC/tools/agbcc", "-I/mnt/d/Craft/TMC/tools/agbcc/include"]);
+        assert_eq!(with_compiler_home(&step, "agbcc"), ["cpp", "{source}"], "a compiler on PATH has no folder of its own");
+    }
+
+    #[test]
     fn a_compiler_without_a_preprocessor_gets_only_its_own_flags() {
         let given: Vec<String> = ["-O2", "-I", "include", "-Isrc", "-DNDEBUG", "-include", "global.h", "-mthumb-interwork"].map(String::from).to_vec();
         let (pre, rest) = preprocessor_flags(&given);
@@ -2659,12 +2712,12 @@ mod tests {
             "a name the link asked for is defined outright, as ld.lld can read it: {s}"
         );
         // And the link's word for it is read back as the C's.
-        assert_eq!(super::super::undefined_in("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
         // A name past the excerpt a failure keeps is still found: FDNY's /GS check was not.
         let refs = ">>> referenced by D:/a/long/path/to/the/split/src/unit_49a5f0.cpp\n".repeat(40);
         let out = format!("ld.lld: error: undefined symbol: ___security_cookie\n{refs}ld.lld: error: undefined symbol: @__security_check_cookie@4\n");
         assert!(out.len() > super::super::EXCERPT);
-        assert_eq!(super::super::undefined_in(&out), ["___security_cookie", "@__security_check_cookie@4"]);
+        assert_eq!(undefined_names(&out), ["___security_cookie", "@__security_check_cookie@4"]);
         // An import is looked up as decorated, then plain.
         assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
         assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));

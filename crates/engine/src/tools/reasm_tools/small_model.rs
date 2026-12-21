@@ -264,6 +264,33 @@ fn last_identifier(s: &str) -> String {
     name_before(end, end.len())
 }
 
+/// One `#pragma pack` line: push (with a packing or not), set (none is the default) or pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pack {
+    Push(Option<u32>),
+    Set(Option<u32>),
+    Pop,
+}
+
+/// The `#pragma pack` a directive is, in the forms Visual C++ and GCC both take: `pack(n)`,
+/// `pack()`, `pack(push)`, `pack(push, n)` and `pack(pop)`. `None` for any other pragma, or a
+/// pack form with an identifier or a packing that isn't 1, 2, 4, 8 or 16.
+fn pragma_pack(directive: &str) -> Option<Pack> {
+    let t = strip_comments(directive);
+    let rest = t.trim().strip_prefix('#')?.trim_start().strip_prefix("pragma")?.trim_start().strip_prefix("pack")?.trim();
+    let args = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    let n = |s: &str| s.parse::<u32>().ok().filter(|n| [1, 2, 4, 8, 16].contains(n));
+    match parts.as_slice() {
+        [""] => Some(Pack::Set(None)),
+        ["push"] => Some(Pack::Push(None)),
+        ["pop"] => Some(Pack::Pop),
+        ["push", k] => n(k).map(|k| Pack::Push(Some(k))),
+        [k] => n(k).map(|k| Pack::Set(Some(k))),
+        _ => None,
+    }
+}
+
 /// What a piece is and its name.
 fn key_of(piece: &str, braced: bool) -> (Kind, String) {
     let text = strip_comments(piece);
@@ -372,12 +399,34 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     }
     let mut declarations = Vec::new();
     let mut renames = BTreeMap::new();
+    // The packing in force, from `#pragma pack` lines, as a stack: a struct declared under one
+    // keeps it, wrapped round its own declaration, since matched.h keeps declarations by name
+    // and a pragma line of its own would lose its place.
+    let mut packs: Vec<Option<u32>> = Vec::new();
+    let mut pack: Option<u32> = None;
     for i in all.iter().filter(|i| i.kind != Kind::Definition) {
         let text = &c[i.start..i.end];
         match i.kind {
             Kind::AsmStub => return Err("It has an INCLUDE_ASM line: answer with C only.".into()),
+            Kind::Directive if i.key.starts_with("#pragma") => {
+                match pragma_pack(text) {
+                    Some(Pack::Push(n)) => {
+                        packs.push(pack);
+                        pack = n.or(pack);
+                    }
+                    Some(Pack::Set(n)) => pack = n,
+                    Some(Pack::Pop) => pack = packs.pop().flatten(),
+                    None => {
+                        return Err(format!(
+                            "It has `{}`: of the #pragma lines only #pragma pack is taken (a struct's layout); the compiler's flags are fixed.",
+                            text.trim()
+                        ));
+                    }
+                }
+                continue;
+            }
             Kind::Directive if !(i.key.starts_with("#define ") || i.key.starts_with("#include")) => {
-                return Err(format!("It has `{}`: only #include and #define lines are taken; the compiler's flags are fixed.", text.trim()));
+                return Err(format!("It has `{}`: only #include, #define and #pragma pack lines are taken; the compiler's flags are fixed.", text.trim()));
             }
             _ => {}
         }
@@ -385,6 +434,11 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
             format!("extern \"C\" {}", text.trim())
         } else {
             own_name_by_tag(text.trim())
+        };
+        let laid_out = ["struct ", "union ", "class ", "typedef "].iter().any(|k| i.key.starts_with(k));
+        let text = match pack {
+            Some(n) if laid_out => format!("#pragma pack(push, {n})\n{text}\n#pragma pack(pop)"),
+            _ => text,
         };
         if let Some(name) = i.key.strip_prefix("decl ")
             && let Some(at) = address_after(&c[i.end..])
@@ -719,6 +773,93 @@ pub struct Brief {
     /// Its C so far.
     pub current: Option<String>,
     pub first_difference: Option<Value>,
+    /// Functions already matching whose instructions are most like its own ([`similar_matched`]).
+    pub references: Vec<Reference>,
+}
+
+/// A function of the program's own already matching from C, shown as an example of how the
+/// program's author wrote code that compiles to instructions like another function's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Reference {
+    pub name: String,
+    #[serde(with = "craft_anything_formats::hex_addr")]
+    pub entry: u64,
+    /// Of the longer one's instructions, the percentage the two have the same, in order
+    /// (operation names only).
+    pub percent: u32,
+    pub c: String,
+}
+
+/// The most references given, the least alike (percent) a reference is, and the most of its C.
+const REFERENCES: usize = 2;
+const REFERENCE_PERCENT: usize = 60;
+const REFERENCE_BYTES: usize = 3000;
+/// Functions shorter than this get no references: a few instructions are alike by chance.
+const REFERENCE_MIN_INSNS: usize = 8;
+
+/// The operations of an assembly file's instructions, in order (`mov`, `cmp`, `jg`).
+fn operations(asm: &str) -> Vec<String> {
+    asm.lines()
+        .filter_map(|l| {
+            let l = l.split_once("*/").map_or(l, |(_, rest)| rest).trim_start();
+            let mut l = l;
+            while let Some(rest) = l.strip_prefix('{').and_then(|r| r.split_once('}')).map(|(_, r)| r.trim_start()) {
+                l = rest;
+            }
+            let word = l.split_whitespace().next()?;
+            (word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.') && word.starts_with(|c: char| c.is_ascii_lowercase()))
+                .then(|| word.to_string())
+        })
+        .collect()
+}
+
+/// The functions of the split at `folder` already matching from C whose instructions are most
+/// like those of the function at `entry` (its disassembly `asm_file`): at most [`REFERENCES`],
+/// most alike first, each with [`REFERENCE_PERCENT`] or more of its operations the same, in order,
+/// and its C. Matching projects that finished whole programs gave each function its
+/// already-matched look-alikes as examples (Snowboard Kids' agent scheduler did, and found
+/// similar functions what moved a stalled project on): an author writes alike code alike, and
+/// the C that compiled to one gives the shape, types and idioms that compile to the other.
+pub fn similar_matched(folder: &Path, entry: u64, asm_file: &str) -> Vec<Reference> {
+    let Ok(text) = std::fs::read_to_string(folder.join(asm_file)) else { return Vec::new() };
+    let mine = operations(&text);
+    if mine.len() < REFERENCE_MIN_INSNS {
+        return Vec::new();
+    }
+    let Ok(rows) = rows(folder) else { return Vec::new() };
+    let record = load_record(folder).ok().flatten();
+    let matched = rows.iter().filter(|r| r.state == State::Matched && r.entry != entry).filter_map(|r| {
+        let f = record.as_ref()?.functions.iter().find(|f| f.entry == r.entry)?;
+        let path = Path::new(&f.source);
+        let path = if path.is_absolute() { path.to_path_buf() } else { folder.join(path) };
+        let ops = operations(&std::fs::read_to_string(folder.join(&r.file)).ok()?);
+        let c = (r.insns as usize * 2 >= mine.len() && r.insns as usize <= mine.len() * 2)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .and_then(|source| definition_in(&source, &[f.symbol.clone(), r.name.clone()]).map(str::to_string))?;
+        Some((f.symbol.clone(), r.entry, ops, c))
+    });
+    most_alike(&mine, matched)
+}
+
+/// Of `matched` (each one's name, entry, operations and C), the [`REFERENCES`] most like `mine`
+/// with [`REFERENCE_PERCENT`] or more of the longer one's operations the same, in order.
+fn most_alike(mine: &[String], matched: impl Iterator<Item = (String, u64, Vec<String>, String)>) -> Vec<Reference> {
+    let mut found: Vec<Reference> = matched
+        .filter_map(|(name, entry, theirs, c)| {
+            let longer = theirs.len().max(mine.len());
+            let (common, whole) = craft_anything_analysis::insn_match::common_length(mine, &theirs);
+            (whole && longer > 0 && common * 100 >= longer * REFERENCE_PERCENT).then(|| Reference {
+                name,
+                entry,
+                percent: u32::try_from(common * 100 / longer).unwrap_or(100),
+                c: cut(&c, REFERENCE_BYTES),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.percent.cmp(&a.percent).then(a.entry.cmp(&b.entry)));
+    found.truncate(REFERENCES);
+    found
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -734,7 +875,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// The definition of one of `names` in `text`, as written.
-fn definition_in<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
+pub(super) fn definition_in<'a>(text: &'a str, names: &[String]) -> Option<&'a str> {
     items(text)
         .into_iter()
         .find(|i| i.kind == Kind::Definition && names.iter().any(|n| i.key == *n || i.key.rsplit("::").next() == Some(n.as_str())))
@@ -853,11 +994,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     };
     let symbol =
         record.as_ref().and_then(|r| r.functions.iter().find(|f| f.entry == next.entry).map(|f| f.symbol.clone())).unwrap_or_else(|| next.name.clone());
-    let first_difference = std::fs::read(folder.join(super::roadmap::SCORES))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|s| s[format!("{:#x}", next.entry)].get("first_difference").cloned())
-        .filter(|d| !d.is_null());
+    let first_difference = every_difference(folder, next.entry).map(super::roadmap::shown_difference);
     Ok(Brief {
         next: next.clone(),
         symbol,
@@ -871,7 +1008,15 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         language,
         current,
         first_difference,
+        references: similar_matched(folder, next.entry, &next.asm_file),
     })
+}
+
+/// The first difference of the function at `entry` in its latest score, with every one after it;
+/// a brief has only the first few of those.
+pub fn every_difference(folder: &Path, entry: u64) -> Option<Value> {
+    let scores: Value = serde_json::from_slice(&std::fs::read(folder.join(super::roadmap::SCORES)).ok()?).ok()?;
+    scores[format!("{entry:#x}")].get("first_difference").filter(|d| !d.is_null()).cloned()
 }
 
 /// The compiler hybrid.json builds with, its version and all its flags, in one line.
@@ -1333,6 +1478,26 @@ pub fn look_up(folder: &Path, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A function's references are the matched functions most like it, most alike first, and
+    /// only those alike enough; the operations are read from the split's assembly lines.
+    #[test]
+    fn the_most_alike_matched_functions_are_its_references() {
+        let asm = "/* 1000 */\tpush %ebp\n/* 1001 */\t{disp32} jg .L_1\n.L_1:\n\t.globl f\n/* 1003 */\tret\n";
+        assert_eq!(operations(asm), ["push", "jg", "ret"]);
+        let ops = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mine = ops("push mov sub mov cmp jg mov add pop ret");
+        let matched = vec![
+            ("Near".to_string(), 0x10, ops("push mov sub mov cmp jg mov sub pop ret"), "int Near(void) { return 1; }".to_string()),
+            ("Same".to_string(), 0x20, mine.clone(), "int Same(void) { return 2; }".to_string()),
+            ("Unlike".to_string(), 0x30, ops("xor ret lea call lea call add ret nop nop"), "int Unlike(void) { return 3; }".to_string()),
+            ("Close".to_string(), 0x40, ops("push mov sub mov cmp jl mov sub pop ret"), "int Close(void) { return 4; }".to_string()),
+        ];
+        let got = most_alike(&mine, matched.into_iter());
+        let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Same", "Near"], "most alike first, at most two, never the unlike one");
+        assert!(got[0].percent > got[1].percent && got[1].c.contains("Near"));
+    }
+
     /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a
     /// float), once, and only from read-only data.
     #[test]
@@ -1403,7 +1568,19 @@ mod tests {
         assert!(parse_answer(two, &["sub_43d330"]).unwrap_err().contains("Define only"));
         assert_eq!(parse_answer(two, &["Camera_Update"]).unwrap().symbol, "Camera_Update", "the wanted one of two is taken");
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
-        assert!(parse_answer("#pragma pack(1)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        assert!(parse_answer("#pragma optimize(\"\", off)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        // A struct declared under #pragma pack keeps its packing, wrapped round its own
+        // declaration; one after the pop doesn't, and the pragma lines aren't declarations.
+        let packed = parse_answer(
+            "#pragma pack(push, 1)\nstruct Head { char k; int n; };\n#pragma pack(pop)\nstruct Body { int m; };\nint f(struct Head *h) { return h->n; }",
+            &["f"],
+        )
+        .unwrap();
+        let text = |k: &str| packed.declarations.iter().find(|(key, _)| key == k).map(|(_, t)| t.clone()).unwrap_or_default();
+        assert!(text("struct Head").starts_with("#pragma pack(push, 1)\n") && text("struct Head").ends_with("\n#pragma pack(pop)"), "{packed:?}");
+        assert!(!text("struct Body").contains("#pragma"), "{packed:?}");
+        assert!(!packed.declarations.iter().any(|(k, _)| k.starts_with("#pragma")));
+        assert!(parse_answer("#pragma pack(push, id, 3)\nint f(void) { return 0; }", &["f"]).is_err());
         assert!(parse_answer("INCLUDE_ASM(\"a.s\");\nint f(void) { return 0; }", &["f"]).is_err());
         // A guard round defines is taken apart, the defines kept; one round anything else isn't.
         let guarded = parse_answer("#ifndef NULL\n#define NULL 0\n#endif\nint f(void) { return NULL; }", &["f"]).unwrap();

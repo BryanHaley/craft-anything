@@ -297,6 +297,9 @@ fn own_ident(compiler: &FoundCompiler, runs: &Runs, named: &mut Option<NamedTool
     n.version = Some(version);
 }
 
+/// Where a probe's flags came from when they are the tells' suggestion.
+pub const FROM_TELLS: &str = "the tells' suggestion";
+
 /// The flags: given, else the trial's, else the tells' suggestion.
 /// The tells' suggestion is written for the original's compiler, so it is used only for a
 /// compiler of that family (another's switches, or GCC's guessed for an unknown one, it may refuse).
@@ -312,7 +315,7 @@ fn flags_of(given: Option<Vec<String>>, rec: Option<&ToolchainRecord>, family: &
         return (r.stated_flags.clone(), "the person's (stated with the compiler)");
     }
     match rec.and_then(|r| r.flags.as_ref()).filter(|f| same_family && !f.suggested.is_empty()) {
-        Some(f) => (f.suggested.clone(), "the tells' suggestion"),
+        Some(f) => (f.suggested.clone(), FROM_TELLS),
         None if same_family => (Vec::new(), "none (the compiler's defaults)"),
         None => (Vec::new(), "none (the compiler's defaults: the tells' suggestion isn't for this compiler)"),
     }

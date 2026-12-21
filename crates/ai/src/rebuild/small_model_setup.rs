@@ -19,6 +19,18 @@ pub(super) type Call<'a> = dyn FnMut(&str, Value) -> Result<Value, ToolError> + 
 /// What one remediation says when small model mode can't go on without the person.
 const TURN_OFF: &str = "or turn small model mode off (the project's settings) for the builder to do it in its own conversation";
 
+/// The libraries an older version's library.json in `folder` read (none when it read the set-up
+/// compiler's and found none), or None when it is this version's or can't be read.
+fn older_library(folder: &Path) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_slice(&std::fs::read(folder.join(LIBRARY)).ok()?).ok()?;
+    let version = v["version"].as_u64()?;
+    if version >= u64::from(craft_anything_engine::tools::reasm_tools::LIBRARY_VERSION) {
+        return None;
+    }
+    let read = v["archives"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Some(read.iter().filter(|a| a["skipped"].is_null()).filter_map(|a| a["path"].as_str().map(str::to_string)).collect())
+}
+
 /// Whether a split in `folder` is ready for small model mode's sessions: split, its library code
 /// found, and its compiler probed (or a hybrid build already made).
 pub(super) fn split_ready(app: &Path, folder: &Path) -> bool {
@@ -128,6 +140,44 @@ fn prepare_module(
             e.with_remediation(format!("Get the original's compiler (engines_compiler_install, or engines_compiler_ask for one that can't be downloaded) and save it as the build's ({why}), {TURN_OFF}."))
         })?;
     }
+    // A probe on the tells' suggestion, saved by an older reading of them, is done again when
+    // the tells now suggest other flags: FDNY's modules were built without the /GS an older
+    // reading left out, so no function with a cookie check could match.
+    let stale = read().filter(|r| r.flags.as_ref().is_none_or(|f| f.reading < craft_anything_formats::toolchain::flags::READING));
+    if let Some(was) = stale.and_then(|r| r.setup.and_then(|s| s.probe)).filter(|p| p.flags_from == craft_anything_engine::tools::compiler_probe::FROM_TELLS) {
+        call(craft_anything_engine::tools::native_toolchain::TOOLCHAIN_TOOL, with_module(json!({"path": program.display().to_string(), "save": true})))?;
+        let now = read().and_then(|r| r.flags).map(|f| f.suggested).unwrap_or_default();
+        if !now.is_empty() && now != was.flags {
+            say(format!(
+                "Small model mode: the tells of {shown} now suggest {} (it was built with {}), so its compiler is probed again…",
+                now.join(" "),
+                was.flags.join(" ")
+            ));
+            // The compiler the probe passed with, which may not be the one set up (FDNY's
+            // D3DDrv.dll had Visual Studio 2022 set up and .NET 2002 probed).
+            let family = was.named.as_ref().map_or(compiler.family.clone(), |n| n.family.clone());
+            call(
+                craft_anything_engine::tools::compiler_probe::PROBE_TOOL,
+                with_module(json!({"save": true, "program": was.program, "family": family, "runs_in": was.runs_in})),
+            )?;
+        }
+    }
+    // A split whose C was built with one compiler, and whose last probe was of another that
+    // failed, has the compiler its C was built with probed again.
+    if hybrid
+        && let Some(probe) = read().and_then(|r| r.setup).and_then(|s| s.probe).filter(|p| p.result != "passed")
+        && let Some(built) =
+            std::fs::read(folder.join("hybrid.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| v["compiler"].clone())
+        && let Some(with) = built["program"].as_str().filter(|p| *p != probe.program)
+    {
+        say(format!("Small model mode: {shown}'s C was built with {with}, not the {} its last probe tried, so it is probed again…", probe.program));
+        let family = built["family"].as_str().unwrap_or(&compiler.family);
+        let runs_in = built["runs_in"].as_str().unwrap_or("host");
+        call(
+            craft_anything_engine::tools::compiler_probe::PROBE_TOOL,
+            with_module(json!({"save": true, "program": with, "family": family, "runs_in": runs_in})),
+        )?;
+    }
     if !hybrid {
         let rec = read();
         let set_up = rec.as_ref().and_then(|r| r.setup.as_ref()).and_then(|s| s.compiler.as_ref()).map(|c| c.program.clone());
@@ -172,6 +222,18 @@ fn prepare_module(
     if !folder.join(LIBRARY).is_file() {
         say(format!("Small model mode: finding the toolchain's library code in {shown}…"));
         call(craft_anything_engine::tools::reasm_tools::LIBRARY_TOOL, json!({"folder": folder.display().to_string()}))?;
+    } else if let Some(archives) = older_library(folder) {
+        // An older reading misses library code a newer one finds (near versions of the runtime's
+        // functions), which a session would otherwise spend its answers on. The same libraries are
+        // read again; if that fails, the older record stands.
+        say(format!("Small model mode: finding the toolchain's library code in {shown} again, with this version's matching…"));
+        let mut p = json!({"folder": folder.display().to_string()});
+        if !archives.is_empty() {
+            p["archives"] = json!(archives);
+        }
+        if let Err(e) = call(craft_anything_engine::tools::reasm_tools::LIBRARY_TOOL, p) {
+            say(format!("Small model mode: {shown}'s library code couldn't be found again ({}), so its earlier list stands.", e.message));
+        }
     }
     if !split_ready(app, folder) {
         return Err(ToolError::new(
@@ -271,6 +333,17 @@ mod tests {
         // Ready: a second start calls nothing.
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
         prepare(&ws, &mut again, &mut |_| {}).unwrap();
+        // A library list of an older version is made again, from the same libraries.
+        let lib = app.join(kinds::matching::MATCH_DIR).join(LIBRARY);
+        let old = json!({"version": 1, "compiler": "given", "archives": [{"path": "C:/vc7/lib/LIBCMT.LIB", "members": 9, "functions": 9}], "functions": [], "at_ms": 0});
+        std::fs::write(&lib, old.to_string()).unwrap();
+        let mut asked = Vec::new();
+        let mut redo = |tool: &str, p: Value| {
+            asked.push((tool.to_string(), p["archives"].clone()));
+            Ok(fake_tool(&app, &target, tool, "passed"))
+        };
+        prepare(&ws, &mut redo, &mut |_| {}).unwrap();
+        assert_eq!(asked, [("native_reasm_library".to_string(), json!(["C:/vc7/lib/LIBCMT.LIB"]))]);
     }
 
     /// A step that needs the person's judgement ends the setup, saying what to do, before any
@@ -309,5 +382,80 @@ mod tests {
         let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
         assert!(e.message.contains("probe"), "{e:?}");
         assert!(!called.iter().any(|t| t == "native_reasm_split"), "no split on a compiler that failed its probe: {called:?}");
+    }
+
+    /// A split already made whose probe took the tells' suggestion from an older reading of them
+    /// has its tells read again, and its compiler probed again on what they now suggest; the
+    /// next start reads nothing again.
+    #[test]
+    fn a_probe_on_an_older_reading_of_the_tells_is_done_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), "{}").unwrap();
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+        rec["setup"]["probe"]["flags_from"] = json!(craft_anything_engine::tools::compiler_probe::FROM_TELLS);
+        rec["flags"] = json!({"findings": [], "suggested": ["/O2"]});
+        // Another compiler set up than the one its probe passed with: the probed one is probed again.
+        rec["setup"]["compiler"]["program"] = json!("C:/vs2022/cl.exe");
+        std::fs::write(&tc, rec.to_string()).unwrap();
+        let mut called = Vec::new();
+        let mut probed = Vec::new();
+        let mut call = |tool: &str, params: Value| {
+            called.push(tool.to_string());
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+            match tool {
+                "native_toolchain_identify" => {
+                    v["flags"] = json!({"findings": [], "suggested": ["/O2", "/GS"], "reading": craft_anything_formats::toolchain::flags::READING});
+                }
+                "native_compiler_probe" => {
+                    v["setup"]["probe"]["flags"] = v["flags"]["suggested"].clone();
+                    v["setup"]["probe"]["program"] = params["program"].clone();
+                    probed.push((params["program"].clone(), v["flags"]["suggested"].clone()));
+                }
+                other => panic!("the setup called {other}"),
+            }
+            std::fs::write(&tc, v.to_string()).unwrap();
+            Ok(json!({}))
+        };
+        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(called, ["native_toolchain_identify", "native_compiler_probe"]);
+        assert_eq!(probed, [(json!("C:/vc7/cl.exe"), json!(["/O2", "/GS"]))]);
+        let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
+        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+    }
+
+    /// A split whose C was built with one compiler, whose last probe failed on another, has the
+    /// compiler its C was built with probed again.
+    #[test]
+    fn a_failed_probe_of_another_compiler_than_the_splits_is_done_again_with_its() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        let hybrid = json!({"compiler": {"family": "msvc", "program": "C:/vc7/cl.exe", "runs_in": "host"}});
+        std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), hybrid.to_string()).unwrap();
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+        rec["flags"] = json!({"findings": [], "suggested": ["/O2"], "reading": craft_anything_formats::toolchain::flags::READING});
+        rec["setup"]["probe"]["program"] = json!("C:/vs2022/cl.exe");
+        rec["setup"]["probe"]["result"] = json!("failed");
+        std::fs::write(&tc, rec.to_string()).unwrap();
+        let mut probed = Vec::new();
+        let mut call = |tool: &str, params: Value| {
+            assert_eq!(tool, "native_compiler_probe");
+            probed.push(params["program"].clone());
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+            v["setup"]["probe"]["program"] = params["program"].clone();
+            v["setup"]["probe"]["result"] = json!("passed");
+            std::fs::write(&tc, v.to_string()).unwrap();
+            Ok(json!({}))
+        };
+        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(probed, [json!("C:/vc7/cl.exe")]);
+        let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
+        prepare(&ws, &mut again, &mut |_| {}).unwrap();
     }
 }
