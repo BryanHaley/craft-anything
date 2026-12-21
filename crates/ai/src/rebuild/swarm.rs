@@ -79,9 +79,10 @@ struct Job {
     pseudo: Option<String>,
     persons: Option<String>,
     note: Option<String>,
-    declarations: String,
-    /// The language its answers are in.
-    language: &'static str,
+    /// What the first session's brief was made from.
+    brief: sm::Brief,
+    /// The decompiler's source as an answer, built before the first session's model is asked.
+    decompiled: Option<String>,
 }
 
 /// What a lane's model used, and why it stopped early, if it did.
@@ -328,17 +329,26 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         };
         let look_up = |name: &str| sm::look_up(folder, name);
         let usage = RefCell::new(&mut out.usage);
-        // A session of the cycle: `which` names it in the log, `text` is its brief.
-        let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str| -> Result<smm::Ended, ToolError> {
+        // A session of the cycle: `which` names it in the log, `text` is its first message, and
+        // one that starts over is told `brief` again, then `more`.
+        let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
+            // The decompiler's source is the first session's alone: it would come to the same again.
+            let decompiled = job.decompiled.as_deref().filter(|_| which.is_empty());
+            let mut zero = decompiled.is_some();
             let effort = model.effort.unwrap_or_default();
             let stall = model.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let name = model.name.clone();
             let local = model.local;
             let mut n = 0u32;
             let mut build = |code: &str| -> Built {
-                n += 1;
+                let which = if std::mem::take(&mut zero) {
+                    "the decompiler's version".to_string()
+                } else {
+                    n += 1;
+                    format!("{which}answer {n} of {attempts}")
+                };
                 let built = attempt(code);
-                say(format!("Swarm mode: {}, {}, {which}answer {n} of {attempts}: {}.", who(lane), label(&next), said_of(&built)));
+                say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
                 built
             };
             let mut heard = |u: &Usage, model: &str| {
@@ -347,6 +357,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 usage.borrow_mut().push((*u, model.to_string()));
             };
             let wait = Wait { name: &name, stall, say };
+            let mut start_over = |s: &smm::StartOver<'_>| {
+                smm::start_over_text(brief, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), s) + more
+            };
             smm::session(
                 model.model.as_mut(),
                 effort,
@@ -354,7 +367,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 text,
                 attempts,
                 &stop,
-                Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language: lookup::language(job.language), wait },
+                Hands {
+                    build: &mut build,
+                    look_up: &look_up,
+                    heard: &mut heard,
+                    language: lookup::language(brief.language),
+                    first: decompiled,
+                    start_over: &mut start_over,
+                    wait,
+                },
             )
         };
         let about = |step: &str, model: &ModelSlot, level: Option<Effort>, ended: &smm::Ended, used: Option<String>| {
@@ -366,6 +387,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 "effort": level.unwrap_or(model.effort.unwrap_or_default()).as_str(),
                 "answers": ended.answers,
                 "repeats": ended.repeats,
+                "stalls": ended.stalls,
                 "matched": ended.matched,
                 "best": ended.best,
                 "impossible": ended.impossible,
@@ -378,7 +400,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
         if job.first {
-            match sitting("", slot, level, &job.text) {
+            match sitting("", slot, level, &job.text, &job.brief, "") {
                 Ok(ended) => {
                     answers += ended.answers;
                     impossible.clone_from(&ended.impossible);
@@ -444,32 +466,33 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             } else {
                 let _ = at_start.put_back();
             }
-            let text = match sm::brief(folder, &next) {
+            let told = match sm::brief(folder, &next) {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
-                    let mut t = smm::brief_text(&b, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), attempts);
-                    t.push_str(&smm::second_pass_text(
+                    b.next.score = now.as_ref().map(|(s, _)| *s);
+                    let t = smm::brief_text(&b, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), attempts);
+                    let more = smm::second_pass_text(
                         from_first.as_ref().map(|(s, _)| *s),
                         from_first.as_ref().map(|(_, c)| c.as_str()),
                         job.first,
                         permuted.as_ref(),
-                        &job.declarations,
+                        &job.brief.declarations,
                         &b.declarations,
-                    ));
-                    t
+                    );
+                    Some((t + &more + smm::START_FROM_IT, b, more))
                 }
                 Err(e) => {
                     failed = Some(e);
-                    String::new()
+                    None
                 }
             };
-            if failed.is_none() {
+            if let Some((text, brief, more)) = told {
                 let level2 = second_level.or(level);
                 let model: &mut ModelSlot = match second.as_deref_mut() {
                     Some(m) => m,
                     None => &mut *slot,
                 };
-                match sitting("second session, ", model, level2, &text) {
+                match sitting("second session, ", model, level2, &text, &brief, &more) {
                     Ok(ended) => {
                         answers += ended.answers;
                         if impossible.is_none() {
@@ -612,8 +635,9 @@ impl Worker {
                 let sessions = tried.get(&format!("{:#x}", next.entry)).map_or(0, |t| t.sessions);
                 let first = sessions == 0 || !next.in_c || brief.current.is_none();
                 let current = if first { None } else { brief.current.clone() };
-                let declarations = brief.declarations.clone();
-                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, declarations, language: brief.language });
+                let decompiled =
+                    pseudo.as_deref().filter(|_| first && !next.in_c).and_then(|p| smm::decompiled_answer(p, &brief.symbol, lookup::language(brief.language)));
+                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, brief, decompiled });
             }
         }
         Ok(jobs)
