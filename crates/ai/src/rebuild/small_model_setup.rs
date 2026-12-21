@@ -128,6 +128,22 @@ fn prepare_module(
             e.with_remediation(format!("Get the original's compiler (engines_compiler_install, or engines_compiler_ask for one that can't be downloaded) and save it as the build's ({why}), {TURN_OFF}."))
         })?;
     }
+    // A probe on the tells' suggestion, saved by an older reading of them, is done again when
+    // the tells now suggest other flags: FDNY's modules were built without the /GS an older
+    // reading left out, so no function with a cookie check could match.
+    let stale = read().filter(|r| r.flags.as_ref().is_none_or(|f| f.reading < craft_anything_formats::toolchain::flags::READING));
+    if let Some(was) = stale.and_then(|r| r.setup.and_then(|s| s.probe)).filter(|p| p.flags_from == craft_anything_engine::tools::compiler_probe::FROM_TELLS) {
+        call(craft_anything_engine::tools::native_toolchain::TOOLCHAIN_TOOL, with_module(json!({"path": program.display().to_string(), "save": true})))?;
+        let now = read().and_then(|r| r.flags).map(|f| f.suggested).unwrap_or_default();
+        if !now.is_empty() && now != was.flags {
+            say(format!(
+                "Small model mode: the tells of {shown} now suggest {} (it was built with {}), so its compiler is probed again…",
+                now.join(" "),
+                was.flags.join(" ")
+            ));
+            call(craft_anything_engine::tools::compiler_probe::PROBE_TOOL, with_module(json!({"save": true})))?;
+        }
+    }
     if !hybrid {
         let rec = read();
         let set_up = rec.as_ref().and_then(|r| r.setup.as_ref()).and_then(|s| s.compiler.as_ref()).map(|c| c.program.clone());
@@ -309,5 +325,45 @@ mod tests {
         let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
         assert!(e.message.contains("probe"), "{e:?}");
         assert!(!called.iter().any(|t| t == "native_reasm_split"), "no split on a compiler that failed its probe: {called:?}");
+    }
+
+    /// A split already made whose probe took the tells' suggestion from an older reading of them
+    /// has its tells read again, and its compiler probed again on what they now suggest; the
+    /// next start reads nothing again.
+    #[test]
+    fn a_probe_on_an_older_reading_of_the_tells_is_done_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
+        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), "{}").unwrap();
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+        rec["setup"]["probe"]["flags_from"] = json!(craft_anything_engine::tools::compiler_probe::FROM_TELLS);
+        rec["flags"] = json!({"findings": [], "suggested": ["/O2"]});
+        std::fs::write(&tc, rec.to_string()).unwrap();
+        let mut called = Vec::new();
+        let mut probed_with = Vec::new();
+        let mut call = |tool: &str, _: Value| {
+            called.push(tool.to_string());
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
+            match tool {
+                "native_toolchain_identify" => {
+                    v["flags"] = json!({"findings": [], "suggested": ["/O2", "/GS"], "reading": craft_anything_formats::toolchain::flags::READING});
+                }
+                "native_compiler_probe" => {
+                    v["setup"]["probe"]["flags"] = v["flags"]["suggested"].clone();
+                    probed_with = v["flags"]["suggested"].as_array().cloned().unwrap_or_default();
+                }
+                other => panic!("the setup called {other}"),
+            }
+            std::fs::write(&tc, v.to_string()).unwrap();
+            Ok(json!({}))
+        };
+        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(called, ["native_toolchain_identify", "native_compiler_probe"]);
+        assert_eq!(probed_with, [json!("/O2"), json!("/GS")]);
+        let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
+        prepare(&ws, &mut again, &mut |_| {}).unwrap();
     }
 }

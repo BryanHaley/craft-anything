@@ -404,6 +404,7 @@ fn flags_record(f: &toolchain::flags::Flags) -> FlagsRecord {
             .collect(),
         suggested: f.suggested.clone(),
         shape: f.shape.as_ref().and_then(|s| serde_json::to_value(s).ok()),
+        reading: craft_anything_formats::toolchain::flags::READING,
     }
 }
 

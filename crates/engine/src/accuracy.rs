@@ -835,6 +835,10 @@ pub struct FlagsRecord {
     /// The code shape measured (counts of functions and instructions), when the code was decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<Value>,
+    /// The reading of the tells that suggested them (`toolchain::flags::READING`); 0 for one
+    /// saved before readings were counted.
+    #[serde(default)]
+    pub reading: u32,
 }
 
 /// One flag, or one aspect of how the program was compiled.
