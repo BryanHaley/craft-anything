@@ -264,6 +264,33 @@ fn last_identifier(s: &str) -> String {
     name_before(end, end.len())
 }
 
+/// One `#pragma pack` line: push (with a packing or not), set (none is the default) or pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pack {
+    Push(Option<u32>),
+    Set(Option<u32>),
+    Pop,
+}
+
+/// The `#pragma pack` a directive is, in the forms Visual C++ and GCC both take: `pack(n)`,
+/// `pack()`, `pack(push)`, `pack(push, n)` and `pack(pop)`. `None` for any other pragma, or a
+/// pack form with an identifier or a packing that isn't 1, 2, 4, 8 or 16.
+fn pragma_pack(directive: &str) -> Option<Pack> {
+    let t = strip_comments(directive);
+    let rest = t.trim().strip_prefix('#')?.trim_start().strip_prefix("pragma")?.trim_start().strip_prefix("pack")?.trim();
+    let args = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    let n = |s: &str| s.parse::<u32>().ok().filter(|n| [1, 2, 4, 8, 16].contains(n));
+    match parts.as_slice() {
+        [""] => Some(Pack::Set(None)),
+        ["push"] => Some(Pack::Push(None)),
+        ["pop"] => Some(Pack::Pop),
+        ["push", k] => n(k).map(|k| Pack::Push(Some(k))),
+        [k] => n(k).map(|k| Pack::Set(Some(k))),
+        _ => None,
+    }
+}
+
 /// What a piece is and its name.
 fn key_of(piece: &str, braced: bool) -> (Kind, String) {
     let text = strip_comments(piece);
@@ -372,12 +399,34 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     }
     let mut declarations = Vec::new();
     let mut renames = BTreeMap::new();
+    // The packing in force, from `#pragma pack` lines, as a stack: a struct declared under one
+    // keeps it, wrapped round its own declaration, since matched.h keeps declarations by name
+    // and a pragma line of its own would lose its place.
+    let mut packs: Vec<Option<u32>> = Vec::new();
+    let mut pack: Option<u32> = None;
     for i in all.iter().filter(|i| i.kind != Kind::Definition) {
         let text = &c[i.start..i.end];
         match i.kind {
             Kind::AsmStub => return Err("It has an INCLUDE_ASM line: answer with C only.".into()),
+            Kind::Directive if i.key.starts_with("#pragma") => {
+                match pragma_pack(text) {
+                    Some(Pack::Push(n)) => {
+                        packs.push(pack);
+                        pack = n.or(pack);
+                    }
+                    Some(Pack::Set(n)) => pack = n,
+                    Some(Pack::Pop) => pack = packs.pop().flatten(),
+                    None => {
+                        return Err(format!(
+                            "It has `{}`: of the #pragma lines only #pragma pack is taken (a struct's layout); the compiler's flags are fixed.",
+                            text.trim()
+                        ));
+                    }
+                }
+                continue;
+            }
             Kind::Directive if !(i.key.starts_with("#define ") || i.key.starts_with("#include")) => {
-                return Err(format!("It has `{}`: only #include and #define lines are taken; the compiler's flags are fixed.", text.trim()));
+                return Err(format!("It has `{}`: only #include, #define and #pragma pack lines are taken; the compiler's flags are fixed.", text.trim()));
             }
             _ => {}
         }
@@ -385,6 +434,11 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
             format!("extern \"C\" {}", text.trim())
         } else {
             own_name_by_tag(text.trim())
+        };
+        let laid_out = ["struct ", "union ", "class ", "typedef "].iter().any(|k| i.key.starts_with(k));
+        let text = match pack {
+            Some(n) if laid_out => format!("#pragma pack(push, {n})\n{text}\n#pragma pack(pop)"),
+            _ => text,
         };
         if let Some(name) = i.key.strip_prefix("decl ")
             && let Some(at) = address_after(&c[i.end..])
@@ -1403,7 +1457,19 @@ mod tests {
         assert!(parse_answer(two, &["sub_43d330"]).unwrap_err().contains("Define only"));
         assert_eq!(parse_answer(two, &["Camera_Update"]).unwrap().symbol, "Camera_Update", "the wanted one of two is taken");
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
-        assert!(parse_answer("#pragma pack(1)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        assert!(parse_answer("#pragma optimize(\"\", off)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        // A struct declared under #pragma pack keeps its packing, wrapped round its own
+        // declaration; one after the pop doesn't, and the pragma lines aren't declarations.
+        let packed = parse_answer(
+            "#pragma pack(push, 1)\nstruct Head { char k; int n; };\n#pragma pack(pop)\nstruct Body { int m; };\nint f(struct Head *h) { return h->n; }",
+            &["f"],
+        )
+        .unwrap();
+        let text = |k: &str| packed.declarations.iter().find(|(key, _)| key == k).map(|(_, t)| t.clone()).unwrap_or_default();
+        assert!(text("struct Head").starts_with("#pragma pack(push, 1)\n") && text("struct Head").ends_with("\n#pragma pack(pop)"), "{packed:?}");
+        assert!(!text("struct Body").contains("#pragma"), "{packed:?}");
+        assert!(!packed.declarations.iter().any(|(k, _)| k.starts_with("#pragma")));
+        assert!(parse_answer("#pragma pack(push, id, 3)\nint f(void) { return 0; }", &["f"]).is_err());
         assert!(parse_answer("INCLUDE_ASM(\"a.s\");\nint f(void) { return 0; }", &["f"]).is_err());
         // A guard round defines is taken apart, the defines kept; one round anything else isn't.
         let guarded = parse_answer("#ifndef NULL\n#define NULL 0\n#endif\nint f(void) { return NULL; }", &["f"]).unwrap();
