@@ -51,6 +51,8 @@ pub struct Anthropic {
     pub fallbacks: bool,
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
+    /// The person's limit on one reply (`reply_tokens`), below the request's own.
+    pub reply_cap: Option<u32>,
     /// The model's context window from the Models API, once asked (`Some(None)`: it couldn't say).
     window: std::sync::Arc<craft_anything_platform::sync::Mutex<Option<Option<u64>>>>,
 }
@@ -63,6 +65,7 @@ impl Anthropic {
             model: if model.is_empty() { DEFAULT_MODEL.to_string() } else { model.to_string() },
             fallbacks: true,
             stream_limit: None,
+            reply_cap: None,
             window: std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None)),
         }
     }
@@ -89,7 +92,7 @@ impl Anthropic {
     pub fn body(&self, req: &TurnRequest<'_>) -> Value {
         let mut body = json!({
             "model": self.model,
-            "max_tokens": req.max_tokens,
+            "max_tokens": self.reply_cap.map_or(req.max_tokens, |c| c.min(req.max_tokens)),
             "stream": true,
             "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
             "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),

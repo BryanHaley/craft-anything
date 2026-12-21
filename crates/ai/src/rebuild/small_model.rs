@@ -60,11 +60,11 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
-/// The longest answer asked for, thinking included. An answer with its C has taken Qwen4 a few
-/// thousand; a first answer given 32,000 thought them all away and wrote nothing, an hour each
-/// time on FDNY, so a longer one is cut and asked again ([`CUT_OFFS`]).
-const MAX_TOKENS: u32 = 12_000;
-/// Answers cut off at [`MAX_TOKENS`] before any C that don't count as one of the session's.
+/// The longest answer asked for, thinking included, as an OpenAI-compatible server's default; a
+/// backend's own limit (`reply_tokens` in Settings → AI) is below it where it counts. Qwen4 has
+/// thought a whole answer away and written nothing, so a cut-off answer is asked again ([`CUT_OFFS`]).
+const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
+/// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
@@ -221,7 +221,8 @@ pub(super) fn session(
             messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's C.", look_up(&name))));
             continue;
         }
-        if r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none() && cut_offs < CUT_OFFS {
+        let cut_off = r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none();
+        if cut_off && cut_offs < CUT_OFFS {
             cut_offs += 1;
             if !model.keeps_thinking_level() {
                 once = match cut_offs {
@@ -237,9 +238,12 @@ pub(super) fn session(
         }
         answers += 1;
         let Some(code) = code_block(&text) else {
-            messages.push(Msg::user_text(
-                "There's no ```c block in that answer. Answer with the function's C in one ```c block: the declarations it needs, then its definition.",
-            ));
+            // Past its cut-offs an answer can still be cut short: say so, not that it left C out.
+            messages.push(Msg::user_text(if cut_off {
+                "That answer ran out of room before it had any C again. Answer with the function's C in one ```c block: the declarations it needs, then its definition."
+            } else {
+                "There's no ```c block in that answer. Answer with the function's C in one ```c block: the declarations it needs, then its definition."
+            }));
             continue;
         };
         let built = build(&code);

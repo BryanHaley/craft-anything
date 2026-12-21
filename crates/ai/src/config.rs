@@ -133,6 +133,12 @@ pub struct BackendOptions {
     /// Most model turns per user message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// The most tokens one reply may take, thinking included, in every request to this backend.
+    /// Unset (or zero): 32,768 on an OpenAI-compatible server (Qwen4, with no limit, thought for
+    /// 61,723 tokens in one answer and wrote nothing), 64,000 on the Claude API, and the service's
+    /// own on the rest. A reply cut off while thinking is asked again with less.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_tokens: Option<u32>,
     /// API backends: how long one request may go with nothing from the model (waiting for it to
     /// start included) before it's given up and sent again; each retry waits twice as long.
     /// Unset: 30 minutes, whatever `timeout_secs` allows in all.
