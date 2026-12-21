@@ -495,6 +495,9 @@ fn difference_text(d: &Value) -> String {
         list("original"),
         list("rebuild")
     );
+    if let Some(line) = d["source_line"]["text"].as_str().filter(|l| !l.is_empty()) {
+        text.push_str(&format!("\nThe line of the source that made your first instruction that differs: `{line}`"));
+    }
     // The ones after it, where the two are back in step in between: the first alone was a
     // prologue FDNY's answers kept circling while the differences in the body went unseen.
     if let Some(later) = d["later"].as_array().filter(|l| !l.is_empty()) {

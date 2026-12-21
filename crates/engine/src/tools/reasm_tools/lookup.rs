@@ -225,6 +225,102 @@ fn past_string(text: &str, quote: char, escapes: bool) -> usize {
     text.len()
 }
 
+/// How a compiler says which source line made which code, when asked in a second compile of the
+/// same file ([`super::hybrid`] keeps that compile's code out of the build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineInfo {
+    /// Microsoft's listing of source beside code, written to the file `{listing}` names.
+    Listing(&'static [&'static str]),
+    /// Debug information in the object.
+    Dwarf(&'static [&'static str]),
+}
+
+/// An error a compiler gives whose words don't say what the compiler wants, and what it means.
+/// It explains the compiler, never what the source should be.
+pub struct ErrorNote {
+    /// What the compiler's output holds, as a regular expression.
+    pub says: &'static str,
+    /// The languages it means this in; empty for all.
+    pub languages: &'static [&'static str],
+    pub means: &'static str,
+}
+
+/// What is known of one compiler family beyond the catalogue's.
+pub struct CompilerFacts {
+    /// The families (as toolchain.json names them) it is true of.
+    pub families: &'static [&'static str],
+    /// `None` where asking for lines changes the code, or the object's kind isn't read here.
+    pub lines: Option<LineInfo>,
+    pub errors: &'static [ErrorNote],
+}
+
+const BLOCK_START: &str = "this compiler's C takes declarations only at the start of a block, before its first statement";
+
+/// The compilers known.
+pub const COMPILERS: &[CompilerFacts] = &[
+    CompilerFacts {
+        families: &["msvc"],
+        lines: Some(LineInfo::Listing(&["/FAsc", "/Fa{listing}"])),
+        errors: &[
+            ErrorNote { says: r"C2143[^\n]*missing ';' before 'type'", languages: &["C"], means: BLOCK_START },
+            ErrorNote {
+                says: r"C2275",
+                languages: &["C"],
+                means: "a type's name is used where an expression goes: in C, usually a declaration after a statement, as this compiler takes declarations only at the start of a block",
+            },
+            ErrorNote { says: r"C2371", languages: &[], means: "the name was declared before, there or in a header it includes, with another type" },
+            ErrorNote { says: r"C2037", languages: &[], means: "the structure is only named so far: its members aren't declared before this line" },
+            ErrorNote { says: r"C2109", languages: &[], means: "the value before the [ is a number or a structure there, not a pointer or an array" },
+            ErrorNote { says: r"C2061", languages: &[], means: "a name isn't known as a type at that line: it is declared later, or not at all" },
+        ],
+    },
+    CompilerFacts {
+        families: &["gcc", "clang", "mingw", "agbcc"],
+        lines: Some(LineInfo::Dwarf(&["-g"])),
+        errors: &[
+            ErrorNote {
+                says: r"(?:parse|syntax) error before",
+                languages: &["C"],
+                means: "old GCC says this of a name it doesn't know as a type, and of a declaration after a statement: its C takes declarations only at the start of a block",
+            },
+            ErrorNote {
+                says: r"(?:dereferencing pointer to|invalid use of|has) incomplete type",
+                languages: &[],
+                means: "the structure is only named so far: its members aren't declared before this line",
+            },
+            ErrorNote {
+                says: r"conflicting types for",
+                languages: &[],
+                means: "the name was declared before, there or in a header it includes, with another type",
+            },
+        ],
+    },
+    // Its -g turns the optimiser off.
+    CompilerFacts { families: &["ido"], lines: None, errors: &[] },
+    CompilerFacts {
+        families: &["borland"],
+        lines: None,
+        errors: &[ErrorNote { says: r"(?i)declaration is not allowed here", languages: &["C"], means: BLOCK_START }],
+    },
+];
+
+/// What is known of the compiler family `family`.
+pub fn compiler(family: &str) -> Option<&'static CompilerFacts> {
+    COMPILERS.iter().find(|c| c.families.contains(&family))
+}
+
+/// What the errors in `output` mean, each once, for a compiler and language with an entry.
+pub fn error_notes(family: &str, language: Option<&Language>, output: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for e in compiler(family).map(|c| c.errors).unwrap_or_default() {
+        let here = e.languages.is_empty() || language.is_some_and(|l| e.languages.contains(&l.name));
+        if here && !out.contains(&e.means) && regex::Regex::new(e.says).is_ok_and(|r| r.is_match(output)) {
+            out.push(e.means);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +351,21 @@ mod tests {
         assert_ne!(same_code(None, "a { b }"), same_code(None, "a"));
         assert_eq!(same_code(None, "a  \n\nb"), "a\nb");
         assert_eq!(language_of("SArray.h", true).map(|l| l.name), Some("C++"));
+    }
+
+    /// An error is explained for the compiler and language it means that in, and nothing is said
+    /// for a compiler with no entry.
+    #[test]
+    fn a_compilers_error_is_explained_by_its_own_entry() {
+        let out = "x.c(95) : error C2143: syntax error : missing ';' before 'type'";
+        let notes = |family: &str, l: &str, out: &str| error_notes(family, language(l), out);
+        assert!(notes("msvc", "C", out).iter().any(|n| n.contains("start of a block")));
+        assert!(notes("msvc", "C++", out).is_empty(), "C++ takes them anywhere");
+        assert!(notes("msvc", "C", "error C2143: syntax error : missing ')' before ';'").is_empty());
+        assert!(!notes("agbcc", "C", "a.c:3: parse error before `int'").is_empty());
+        assert!(notes("watcom", "C", out).is_empty());
+        for e in COMPILERS.iter().flat_map(|c| c.errors) {
+            assert!(regex::Regex::new(e.says).is_ok(), "{}", e.says);
+        }
     }
 }

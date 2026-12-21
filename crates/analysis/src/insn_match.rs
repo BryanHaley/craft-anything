@@ -13,8 +13,8 @@
 //! rebuild count against it as much as missing ones. The program's share is weighted by
 //! instruction count over the original's functions in scope, a missing function counting 0.
 
-use crate::function_match;
-use craft_anything_disasm::{Control, DisasmError, Flow, Function, Image, Insn, Op, Program};
+use crate::{access_width, function_match};
+use craft_anything_disasm::{Control, DisasmError, Flow, Function, Image, Insn, Mode, Op, Program};
 use craft_anything_formats::{Relocation, is_label};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,6 +68,10 @@ pub struct Difference {
     /// What kind of difference is left over the whole function ([`wall`]), on the first only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall: Option<String>,
+    /// Where the rebuild's first instruction that differs is, in bytes from its function's entry,
+    /// on the first only: what finds the source line that made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuild_offset: Option<u64>,
 }
 
 /// The most differences listed after the first.
@@ -109,7 +113,7 @@ fn later_differences(a: &[String], b: &[String], mut i: usize) -> Vec<Difference
             break;
         }
         let take = |s: &[String], k: usize| s.iter().skip(k.saturating_sub(1)).take(CONTEXT).cloned().collect();
-        out.push(Difference { index: i, original: take(a, i), rebuild: take(b, j), later: Vec::new(), wall: None });
+        out.push(Difference { index: i, original: take(a, i), rebuild: take(b, j), later: Vec::new(), wall: None, rebuild_offset: None });
     }
     out.truncate(LATER);
     out
@@ -527,6 +531,11 @@ fn fill_gaps(img: &Image, prog: &Program, insns: &mut Vec<Insn>) {
 /// A function's instructions as tokens, in address order, calls named by `pairs` (`score.callees`;
 /// an empty one leaves every call `far`) as `side` sees them.
 pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: Which) -> Vec<String> {
+    placed_tokens(img, prog, f, pairs, side).0
+}
+
+/// [`tokens`], and each one's address.
+fn placed_tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: Which) -> (Vec<String>, Vec<u64>) {
     let callees = match side {
         Which::Original => &pairs.original,
         Which::Rebuild => &pairs.rebuild,
@@ -538,7 +547,8 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
     insns.truncate(MAX_INSNS);
     let index_of: HashMap<u64, usize> = insns.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
     let linked = img.bin.kind != "relocatable";
-    insns
+    let places = insns.iter().map(|i| i.addr).collect();
+    let tokens = insns
         .iter()
         .map(|i| {
             let relocated = img.bin.relocation_in(i.addr, u64::from(i.len)).map(|r| reloc_token(r, f, &index_of, callees, &pairs.names));
@@ -550,7 +560,8 @@ pub fn tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, side: 
             let floor = if pairs.mixed && linked { 0x1_0000 } else { 0 };
             token(i, &index_of, callees, relocated, linked, &|a| a >= floor && img.is_mapped(a))
         })
-        .collect()
+        .collect();
+    (tokens, places)
 }
 
 /// The longest common subsequence's length, and whether it's exact (false: too many edits, and
@@ -596,14 +607,14 @@ pub fn common_length(a: &[String], b: &[String]) -> (usize, bool) {
     (fixed, false)
 }
 
-fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
+fn first_difference(a: &[String], b: &[String], mode: Option<Mode>) -> Option<Difference> {
     let index = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     if index == a.len() && index == b.len() {
         return None;
     }
     let from = index.saturating_sub(1);
     let take = |s: &[String]| s.iter().skip(from).take(CONTEXT).cloned().collect();
-    Some(Difference { index, original: take(a), rebuild: take(b), later: later_differences(a, b, index), wall: wall(a, b) })
+    Some(Difference { index, original: take(a), rebuild: take(b), later: later_differences(a, b, index), wall: wall(a, b, mode), rebuild_offset: None })
 }
 
 /// The kind of difference left between the original's instructions `a` and a rebuild's `b`, the
@@ -611,11 +622,60 @@ fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
 /// count, then order, then operands), said with what that kind comes from. Matching projects
 /// classify a function's remaining difference before changing its source, as each kind has its
 /// own causes: a register-only difference is never fixed by restructuring, and a missing call
-/// never by renaming variables. None when they are the same.
-pub fn wall(a: &[String], b: &[String]) -> Option<String> {
+/// never by renaming variables. A load or store of another width is named beside any of them, as it
+/// comes from one type whatever else differs. None when they are the same.
+pub fn wall(a: &[String], b: &[String], mode: Option<Mode>) -> Option<String> {
     if a == b {
         return None;
     }
+    let width = mode.and_then(|m| width_difference(a, b, m));
+    // As many instructions, and every one that differs by more than registers is of another width.
+    if let (Some((said, all)), true) = (&width, a.len() == b.len())
+        && *all
+    {
+        return Some(format!("width: {said}"));
+    }
+    let kind = kind_of_difference(a, b);
+    Some(match width {
+        Some((said, _)) => format!("{kind} Also a width: {said}"),
+        None => kind,
+    })
+}
+
+/// The first load or store the two make of the same thing at another width or sign, said with what
+/// that comes from, and whether nothing but widths (and registers) differs.
+fn width_difference(a: &[String], b: &[String], mode: Mode) -> Option<(String, bool)> {
+    let (mut i, mut j) = (0, 0);
+    let mut found = None;
+    let mut all = true;
+    // Only instructions at the same place in a run that differs are one another's.
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        if x == y {
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        let (next_i, next_j) = back_in_step(a, b, i, j).unwrap_or((a.len(), b.len()));
+        for (k, (x, y)) in a[i..next_i].iter().zip(&b[j..next_j]).enumerate() {
+            match access_width::difference(mode, x, y) {
+                Some((original, rebuild)) => {
+                    found = found.or_else(|| {
+                        Some(format!(
+                            "at instruction {} the original {original} (`{x}`) and yours {rebuild} (`{y}`). The type of the field, variable or pointer it goes through is narrower, wider or of the other sign than the original's, or a cast is.",
+                            i + k
+                        ))
+                    });
+                }
+                None => all &= without_registers(x) == without_registers(y),
+            }
+        }
+        all &= next_i - i == next_j - j;
+        (i, j) = (next_i, next_j);
+    }
+    found.map(|f| (f, all))
+}
+
+/// [`wall`]'s kind, for two that differ.
+fn kind_of_difference(a: &[String], b: &[String]) -> String {
     let op = |t: &String| t.split(' ').next().unwrap_or("").to_string();
     let is_call = |t: &String| {
         let m = op(t);
@@ -629,44 +689,44 @@ pub fn wall(a: &[String], b: &[String]) -> Option<String> {
         } else {
             format!("the original makes {}, yours {}", ca.len(), cb.len())
         };
-        return Some(format!(
+        return format!(
             "calls: the calls differ ({how}). A call too many or too few, or one made inline instead, comes from which functions the source calls (or a macro or inline function), not from how its expressions are written."
-        ));
+        );
     }
     let branches = |s: &[String]| s.iter().filter(|t| !is_call(t) && t.contains('@')).count();
     let (ba, bb) = (branches(a), branches(b));
     if ba != bb {
-        return Some(format!(
+        return format!(
             "branches: the original has {ba} jumps within the function, yours {bb}. The shape of its ifs, loops, switch and early returns differs, or a condition written another way (&&, ||, ?:)."
-        ));
+        );
     }
     if a.len() != b.len() {
-        return Some(format!(
+        return format!(
             "instructions: the original has {} and yours {}, with the same calls and jumps. A statement or a part of an expression more or less, a cast or a type of another size or sign, or a value kept in a variable instead of computed again.",
             a.len(),
             b.len()
-        ));
+        );
     }
     let (mut sa, mut sb) = (a.to_vec(), b.to_vec());
     sa.sort();
     sb.sort();
     if sa == sb {
-        return Some("order: the same instructions, in another order. The order of the source's statements, or of an expression's parts (which operand first), or where a value is computed.".to_string());
+        return "order: the same instructions, in another order. The order of the source's statements, or of an expression's parts (which operand first), or where a value is computed.".to_string();
     }
     let ops_a: Vec<String> = a.iter().map(op).collect();
     let ops_b: Vec<String> = b.iter().map(op).collect();
     if ops_a != ops_b {
-        return Some("instructions: as many as the original's, with the same calls and jumps, but other instructions in places. An operation written another way (a shift for a multiply, a compare against another constant), a type of another size or sign, or a cast.".to_string());
+        return "instructions: as many as the original's, with the same calls and jumps, but other instructions in places. An operation written another way (a shift for a multiply, a compare against another constant), a type of another size or sign, or a cast.".to_string();
     }
     // The same instructions in the same order: only operands differ.
     let differing: Vec<(&String, &String)> = a.iter().zip(b).filter(|(x, y)| x != y).collect();
     if differing.iter().all(|(x, y)| without_registers(x) == without_registers(y)) {
-        return Some("registers: the same instructions in the same order, differing only in which registers they use. The compiler's choice of registers, which the order the locals are declared in, a temporary more or less, or an expression's shape decides; never a different structure.".to_string());
+        return "registers: the same instructions in the same order, differing only in which registers they use. The compiler's choice of registers, which the order the locals are declared in, a temporary more or less, or an expression's shape decides; never a different structure.".to_string();
     }
     if differing.iter().all(|(x, y)| without_stack(&without_registers(x)) == without_stack(&without_registers(y))) {
-        return Some("stack: the same instructions in the same order, differing in stack offsets. The locals: how many, their sizes and types, the order they are declared in, or an array's length.".to_string());
+        return "stack: the same instructions in the same order, differing in stack offsets. The locals: how many, their sizes and types, the order they are declared in, or an array's length.".to_string();
     }
-    Some("operands: the same instructions in the same order, differing in constants or what they address. A value, a structure member's offset, or which global or data it uses.".to_string())
+    "operands: the same instructions in the same order, differing in constants or what they address. A value, a structure member's offset, or which global or data it uses.".to_string()
 }
 
 /// Whether `w`, a word of an operand, is a register's name (x86's, ARM's, MIPS's, PowerPC's).
@@ -745,7 +805,11 @@ fn side(f: &Function, insns: usize) -> Side {
 /// Score one pair, calls named by `callees`.
 pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy, callees: &Callees) -> FunctionScore {
     let a = tokens(original.0, original.1, original.2, callees, Which::Original);
-    let b = tokens(rebuild.0, rebuild.1, rebuild.2, callees, Which::Rebuild);
+    let (b, places) = placed_tokens(rebuild.0, rebuild.1, rebuild.2, callees, Which::Rebuild);
+    let mut first = first_difference(&a, &b, Some(rebuild.1.mode));
+    if let Some(d) = &mut first {
+        d.rebuild_offset = places.get(d.index).and_then(|p| p.checked_sub(rebuild.2.entry));
+    }
     let (matched, exact) = common_length(&a, &b);
     let out_of = a.len().max(b.len());
     FunctionScore {
@@ -756,7 +820,7 @@ pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Pr
         out_of,
         percent: percent(matched as u64, out_of as u64),
         approximate: !exact || a.len() >= MAX_INSNS || b.len() >= MAX_INSNS,
-        first_difference: first_difference(&a, &b),
+        first_difference: first,
     }
 }
 
@@ -996,7 +1060,7 @@ mod tests {
     #[test]
     fn the_kind_of_difference_left_is_named() {
         let t = |s: &str| s.split(" | ").map(String::from).collect::<Vec<_>>();
-        let kind = |a: &str, b: &str| wall(&t(a), &t(b)).map(|w| w.split(':').next().unwrap_or("").to_string());
+        let kind = |a: &str, b: &str| wall(&t(a), &t(b), Some(Mode::X32)).map(|w| w.split(':').next().unwrap_or("").to_string());
         let base = "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | jne @7 | call fn#1 | ret ";
         assert_eq!(kind(base, base), None);
         assert_eq!(
@@ -1024,6 +1088,12 @@ mod tests {
             kind(base, "push ebp | mov ebp,esp | mov eax,[ebp+0x8]/4 | mov ecx,[ebp-0x4]/4 | add eax,ecx | jne @7 | call fn#2 | ret ").as_deref(),
             Some("calls")
         );
+        // A field of another type: alone it is the kind, beside another difference it is said too.
+        let narrow = base.replace("mov eax,[ebp+0x8]/4", "movsx eax,[ebp+0x8]/1");
+        assert_eq!(kind(&narrow, base).as_deref(), Some("width"));
+        let more = wall(&t(&narrow), &t(&base.replace(" | call fn#1", " | nop  | call fn#1")), Some(Mode::X32)).unwrap();
+        assert!(more.starts_with("instructions:") && more.contains("1 byte, sign-extended"), "{more}");
+        assert_eq!(wall(&t(&narrow), &t(base), None).map(|w| w.starts_with("width")), Some(false), "no processor, no widths");
     }
 
     #[test]
@@ -1031,14 +1101,14 @@ mod tests {
         let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         let a = t("p1 p2 a b c d e f X g h i j k Y l m n");
         let b = t("q1 a b c d e f g h i j k Z Z l m n");
-        let d = first_difference(&a, &b).expect("a difference");
+        let d = first_difference(&a, &b, None).expect("a difference");
         assert_eq!(d.index, 0);
         let at: Vec<usize> = d.later.iter().map(|l| l.index).collect();
         assert_eq!(at.len(), 2, "{at:?}");
         assert!(at[0] > d.index && at[1] > at[0], "{at:?}");
         assert!(d.later[0].original.iter().any(|x| x == "X"));
         assert!(d.later[1].original.iter().any(|x| x == "Y") && d.later[1].rebuild.iter().any(|x| x == "Z"));
-        assert!(first_difference(&a, &a).is_none());
+        assert!(first_difference(&a, &a, None).is_none());
     }
 
     use super::*;

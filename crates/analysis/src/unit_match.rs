@@ -74,6 +74,7 @@ fn first_difference(a: &[String], b: &[String]) -> Option<Difference> {
         rebuild: b.iter().skip(i).take(CONTEXT).cloned().collect(),
         later: Vec::new(),
         wall: None,
+        rebuild_offset: None,
     })
 }
 
