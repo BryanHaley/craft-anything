@@ -102,6 +102,16 @@ pub(super) struct Hooks<'a> {
     pub kept: &'a mut dyn FnMut(&Tried),
 }
 
+/// The type a type rewrite gives a local declared `w`.
+fn widened(w: &str) -> &'static str {
+    match w {
+        "int" => "long",
+        "long" => "int",
+        "float" => "double",
+        _ => "float",
+    }
+}
+
 /// A small, seeded random source: the same function and seed give the same run.
 pub(super) struct Rng(u64);
 
@@ -813,7 +823,23 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                 .collect();
             let (_, ty, names) = *wanted.get(rng.below(wanted.len()))?;
             let names: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
-            let was: String = ty.iter().map(|&i| toks[i].text.as_str()).collect::<Vec<_>>().join(" ");
+            let words: Vec<String> = ty.iter().map(|&i| toks[i].text.clone()).collect();
+            let was = words.join(" ");
+            let mut now = words.clone();
+            if kind == Kind::Signedness {
+                match now.iter().position(|w| w == "unsigned") {
+                    Some(u) if now.iter().any(|w| INTEGERS.contains(&w.as_str())) => {
+                        now.remove(u);
+                    }
+                    Some(u) => now[u] = "int".into(),
+                    None => {
+                        let first = now.iter().position(|w| INTEGERS.contains(&w.as_str()))?;
+                        now.insert(first, "unsigned".into());
+                    }
+                }
+            } else if let Some(w) = now.iter_mut().find(|w| matches!(w.as_str(), "int" | "long" | "float" | "double")) {
+                *w = widened(w).into();
+            }
             if kind == Kind::Signedness {
                 if let Some(&u) = ty.iter().find(|&&i| toks[i].text == "unsigned") {
                     // `unsigned x` is `unsigned int x`: it becomes `int x`.
@@ -834,15 +860,9 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                 }
             } else {
                 let &at = ty.iter().find(|&&i| matches!(toks[i].text.as_str(), "int" | "long" | "float" | "double"))?;
-                toks[at].text = match toks[at].text.as_str() {
-                    "int" => "long",
-                    "long" => "int",
-                    "float" => "double",
-                    _ => "float",
-                }
-                .into();
+                toks[at].text = widened(&toks[at].text).into();
             }
-            format!("declared {} as other than `{was}`", names.join(", "))
+            format!("declared {} as `{}` instead of `{was}`", names.join(", "), now.join(" "))
         }
         Kind::Cast => {
             // Take one away: `(int)x` → `x`; or cast an integer local where it's read.
@@ -982,6 +1002,11 @@ mod tests {
             let mut rng = Rng::new(7);
             let (said, out) = (0..50).find_map(|_| rewrite(F, &names(), kind, &mut rng)).unwrap_or_else(|| panic!("no {} rewrite", kind.name()));
             assert_ne!(out, F, "{said}");
+            // A type rewrite says the type it gives, so a second session reads what was tried.
+            if matches!(kind, Kind::Type | Kind::Signedness) {
+                let given = said.split('`').nth(1).unwrap_or_default();
+                assert!(!given.is_empty() && out.contains(given) && said.contains("instead of"), "{said}");
+            }
             assert!(out.starts_with("struct S { int a; };\nint __fastcall F(struct S *s, int n)\n{"), "{} changed the head:\n{out}", kind.name());
         }
     }
