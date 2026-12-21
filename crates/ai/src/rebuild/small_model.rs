@@ -137,6 +137,9 @@ pub(super) struct Hands<'a> {
     pub heard: &'a mut dyn FnMut(&Usage, &str),
     /// The language the answers are in, when the lookup has it.
     pub language: Option<&'static Language>,
+    /// The decompiler's source for the function, when it is in the answers' language: built
+    /// before the model is asked, as answer 0.
+    pub first: Option<&'a str>,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
@@ -153,20 +156,37 @@ pub(super) struct Wait<'a> {
     pub say: &'a (dyn Fn(String) + Sync),
 }
 
+/// The best answer of a session: its score, its source and its first difference.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Best {
+    pub matched: u64,
+    pub out_of: u64,
+    pub code: String,
+    pub difference: Option<Value>,
+}
+
 /// An answer already built in this session: its code as compared ([`lookup::same_code`]), its
 /// number and what came of it.
 struct Given {
     code: String,
+    /// 0 for the decompiler's source.
     number: u32,
     came_to: String,
+}
+
+impl Given {
+    fn called(&self) -> String {
+        if self.number == 0 { "the decompiler's version".to_string() } else { format!("answer {}", self.number) }
+    }
 }
 
 /// What an answer that is an earlier one again is told: which, what it came to, and that it needs
 /// a change. Building it again would say what the model has already been told.
 fn repeat_text(earlier: &Given) -> String {
     format!(
-        "That is your answer {} again, which {}. It wasn't built again, as it would come to the same. Change what its result said was wrong, and answer with the whole function again.",
-        earlier.number, earlier.came_to
+        "That is {} again, which {}. It wasn't built again, as it would come to the same. Change what its result said was wrong, and answer with the whole function again.",
+        earlier.called(),
+        earlier.came_to
     )
 }
 
@@ -179,17 +199,42 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, wait } = hands;
+    let Hands { build, look_up, heard, language, first, wait } = hands;
     let mut messages = vec![Msg::user_text(brief)];
     let mut given: Vec<Given> = Vec::new();
-    let mut repeats = 0u32;
+    let (mut answers, mut lookups, mut cut_offs, mut repeats) = (0u32, 0u32, 0u32, 0u32);
+    let mut best: Option<Best> = None;
     let fence = language.and_then(|l| l.fences.first()).copied().unwrap_or_default();
-    let (mut answers, mut lookups, mut cut_offs) = (0u32, 0u32, 0u32);
-    let mut best: Option<(u64, u64)> = None;
     // The answer asked for again after one that thought through the whole output limit is asked
     // at a lower level, then with no thinking: asked only in words, FDNY's Qwen4 thought through
     // the limit twice more on one function, 23 minutes each.
     let mut once: Option<crate::model::Effort> = None;
+    macro_rules! ended {
+        ($matched:expr, $impossible:expr) => {{
+            let best = best.as_ref().map(|b| (b.matched, b.out_of));
+            return Ok(Ended { answers, repeats, best, matched: $matched, impossible: $impossible, messages });
+        }};
+    }
+    // The decompiler's own source is built before the model is asked anything: some functions
+    // match as they are, and a score says how far off a guide it is.
+    if let Some(code) = first {
+        let built = build(code);
+        given.push(Given { code: lookup::same_code(language, code), number: 0, came_to: came_to(&built) });
+        match built {
+            Built::Impossible(why) => ended!(false, Some(why)),
+            Built::Scored { matched, out_of, difference, broke } if broke.is_empty() => {
+                let told = difference.as_ref().map(difference_text).unwrap_or_default();
+                best = Some(Best { matched, out_of, code: code.to_string(), difference });
+                if out_of > 0 && matched == out_of {
+                    ended!(true, None);
+                }
+                messages = vec![Msg::user_text(format!(
+                    "{brief}\n\nBuilt as it is, the decompiler's version above compiles, and {matched} of {out_of} instructions match.{told}"
+                ))];
+            }
+            Built::Scored { .. } | Built::Failed(_) => {}
+        }
+    }
     while answers < attempts {
         let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: once.take() };
         let r = ask(model, &req, stop, &wait)?;
@@ -200,10 +245,11 @@ pub(super) fn session(
             && lookups < LOOKUPS
         {
             lookups += 1;
-            messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's C.", look_up(&name))));
+            messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's source.", look_up(&name))));
             continue;
         }
-        if r.stop == crate::model::StopReason::MaxTokens && code_block(&text).is_none() && cut_offs < CUT_OFFS {
+        let code = code_block(&text);
+        if r.stop == crate::model::StopReason::MaxTokens && code.is_none() && cut_offs < CUT_OFFS {
             cut_offs += 1;
             // A self-hosted server keeps its level for its cache and reads only "none" (Qwen's
             // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
@@ -212,65 +258,62 @@ pub(super) fn session(
                 1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
                 _ => Some(crate::model::Effort::None),
             };
-            (wait.say)(format!("Small model mode: {}'s answer ran out of room before any C, so it was asked again, to answer straight away.", wait.name));
+            (wait.say)(format!("Small model mode: {}'s answer ran out of room before any source, so it was asked again, to answer straight away.", wait.name));
             messages.push(Msg::user_text(format!(
                 "That answer ran out of room before it had any source. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
             )));
             continue;
         }
-        let code = code_block(&text);
         let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
-        if let Some(earlier) = given.iter().find(|g| code.is_some() && g.code == same) {
+        let reply = if let Some(earlier) = given.iter().find(|g| code.is_some() && g.code == same) {
             repeats += 1;
-            // Past the limit it uses up an answer, still without a build.
-            if repeats > REPEATS {
-                answers += 1;
-            }
-            (wait.say)(format!("Small model mode: {} gave its answer {} again, so it was asked for a change.", wait.name, earlier.number));
-            if answers < attempts {
+            (wait.say)(format!("Small model mode: {} gave {} again, so it was asked for a change.", wait.name, earlier.called()));
+            if repeats <= REPEATS {
                 messages.push(Msg::user_text(repeat_text(earlier)));
+                continue;
             }
-            continue;
-        }
-        answers += 1;
-        let Some(code) = code else {
-            messages.push(Msg::user_text(format!(
+            // Past the limit it uses up an answer, still without a build.
+            answers += 1;
+            repeat_text(earlier)
+        } else if let Some(code) = code {
+            answers += 1;
+            let built = build(&code);
+            given.push(Given { code: same, number: answers, came_to: came_to(&built) });
+            match built {
+                Built::Impossible(why) => ended!(false, Some(why)),
+                Built::Failed(why) => {
+                    format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(&why, ERRORS_BYTES))
+                }
+                Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
+                    "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched more before or no longer compiles, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
+                    broke.join(", ")
+                ),
+                Built::Scored { matched, out_of, difference, .. } => {
+                    let told = difference.as_ref().map(difference_text).unwrap_or_default();
+                    let better = best.as_ref().is_none_or(|b| share(matched, out_of) > share(b.matched, b.out_of));
+                    if better {
+                        best = Some(Best { matched, out_of, code, difference });
+                    }
+                    if out_of > 0 && matched == out_of {
+                        ended!(true, None);
+                    }
+                    let best_note = best.as_ref().filter(|_| !better).map(|b| format!(" (the best so far: {} of {})", b.matched, b.out_of)).unwrap_or_default();
+                    format!(
+                        "It compiled: {matched} of {out_of} instructions match{best_note}.{told}\nChange the source where they differ and answer with the whole function again."
+                    )
+                }
+            }
+        } else {
+            answers += 1;
+            format!(
                 "There's no ```{fence} block in that answer. Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition."
-            )));
-            continue;
-        };
-        let built = build(&code);
-        given.push(Given { code: same, number: answers, came_to: came_to(&built) });
-        let reply = match &built {
-            Built::Impossible(why) => {
-                return Ok(Ended { answers, repeats, best, matched: false, impossible: Some(why.clone()), messages });
-            }
-            Built::Failed(why) => format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(why, ERRORS_BYTES)),
-            Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
-                "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched more before or no longer compiles, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
-                broke.join(", ")
-            ),
-            Built::Scored { matched, out_of, difference, .. } => {
-                let better = best.is_none_or(|(m, o)| share(*matched, *out_of) > share(m, o));
-                if better {
-                    best = Some((*matched, *out_of));
-                }
-                if *out_of > 0 && matched == out_of {
-                    return Ok(Ended { answers, repeats, best, matched: true, impossible: None, messages });
-                }
-                let (bm, bo) = best.unwrap_or((*matched, *out_of));
-                let best_note = if better { String::new() } else { format!(" (your best so far: {bm} of {bo})") };
-                format!(
-                    "It compiled: {matched} of {out_of} instructions match{best_note}.{}\nChange the source where they differ and answer with the whole function again.",
-                    difference.as_ref().map(difference_text).unwrap_or_default()
-                )
-            }
+            )
         };
         if answers < attempts {
             messages.push(Msg::user_text(reply));
         }
     }
-    Ok(Ended { answers, repeats, best, matched: false, impossible: None, messages })
+    ended!(false, None)
 }
 
 /// What a build came to, as a repeat of its answer is told it.
@@ -477,7 +520,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     if let Some(c) = &b.current {
         let score = n.score.map(|(m, o)| format!(" ({m} of {o} instructions match)")).unwrap_or_default();
-        p.push_str(&format!("\nIts C so far{score}:\n```c\n{}\n```\n", c.trim_end()));
+        p.push_str(&format!("\nIts source so far{score}:\n```c\n{}\n```\n", c.trim_end()));
         if let Some(d) = &b.first_difference {
             p.push_str(&difference_text(d));
             p.push('\n');
@@ -509,6 +552,16 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
     }
     p.push_str(&format!("\nAnswer with one ```c block: the declarations it needs that aren't above, then the definition of {}.", b.symbol));
     p
+}
+
+/// The decompiler's source `pseudo` as an answer for the function called `symbol`: under that
+/// name rather than the decompiler's, when it is one function in `language` that can be put in
+/// place. `None` for a language the decompiler doesn't write.
+fn decompiled_answer(pseudo: &str, symbol: &str, language: Option<&Language>) -> Option<String> {
+    language.filter(|l| l.decompiled && l.taken_apart)?;
+    let name = sm::parse_answer(pseudo, &[symbol]).ok()?.symbol;
+    let word = regex::Regex::new(&format!(r"\b{}\b", regex::escape(&name))).ok()?;
+    Some(word.replace_all(pseudo, regex::NoExpand(symbol)).into_owned())
 }
 
 /// The person's function at `at` (`supporting/x.c:12`, from the project folder): from that line to
@@ -852,12 +905,18 @@ impl Worker {
         if let Err(e) = at_start.keep(&in_flight) {
             log::warn!("small model mode couldn't keep the session's files: {}", e.message);
         }
+        // The decompiler's source, built before the model is asked, in the function's first session:
+        // it would come to the same in the next.
+        let language = lookup::language(brief.language);
+        let decompiled = pseudo.as_deref().filter(|_| tried.sessions == 1 && !next.in_c).and_then(|p| decompiled_answer(p, &brief.symbol, language));
+        let mut zero = decompiled.is_some();
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
         let mut last_best = false;
         // An answer was built and scored, so the build's scores follow the files put back.
         let mut scored = false;
         let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
         let mut answer_no = 0u32;
+        let mut placed = false;
         let mut this = next.clone();
         let stop = Stop::for_tool(self.stop.clone());
         // A pause asked from outside lets the answer in hand finish, then stops before the next
@@ -879,11 +938,17 @@ impl Worker {
                 // declarations stayed in matched.h under the next one, which was then told of
                 // errors that weren't its own (FDNY's THandle_Destroy: a `free` an earlier answer
                 // declared wrongly failed two that didn't declare it).
-                if answer_no > 0 {
+                if placed {
                     let _ = at_start.put_back();
                     this = next.clone();
                 }
-                answer_no += 1;
+                placed = true;
+                let which = if std::mem::take(&mut zero) {
+                    "the decompiler's version".to_string()
+                } else {
+                    answer_no += 1;
+                    format!("answer {answer_no} of {attempts}")
+                };
                 let built = self.small_model_build(&folder, &mut this, &source, code, &names);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
@@ -892,7 +957,7 @@ impl Worker {
                     Built::Scored { broke, .. } if !broke.is_empty() => format!("broke {}, so it was undone", broke.join(", ")),
                     Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
                 };
-                self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {label}, answer {answer_no} of {attempts}: {said}.") }));
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {label}, {which}: {said}.") }));
                 last_best = false;
                 scored |= matches!(built, Built::Scored { .. });
                 if let Built::Scored { matched, out_of, broke, .. } = &built
@@ -913,7 +978,7 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            let hands = Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language: lookup::language(brief.language), wait };
+            let hands = Hands { build: &mut build, look_up: &look_up, heard: &mut heard, language, first: decompiled.as_deref(), wait };
             session(small.slot.model.as_mut(), effort, &text, attempts, &stop, hands)
         };
         for (u, model) in &usage_seen {
@@ -975,7 +1040,7 @@ impl Worker {
             }
             tried.outcome = "matched".into();
             tried.best = ended.best;
-            format!("{label} matches ({} answers)", ended.answers)
+            if ended.answers == 0 { format!("{label} matches as the decompiler wrote it") } else { format!("{label} matches ({} answers)", ended.answers) }
         } else if let Some(((m, o), _, _)) = &best
             && let Some((m0, o0)) = next.score.filter(|_| next.in_c)
             && share(m0, o0) >= share(*m, *o)
@@ -1241,12 +1306,12 @@ mod tests {
         let say = |t: String| said.lock().unwrap_or_else(PoisonError::into_inner).push(t);
         let wait = || Wait { name: "Qwen4", stall: Duration::from_secs(1), say: &say };
         let mut build = |_: &str| Built::Scored { matched: 1, out_of: 1, difference: None, broke: Vec::new() };
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, wait: wait() };
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, first: None, wait: wait() };
         let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
         let mut build = |_: &str| Built::Failed("x".into());
-        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, wait: wait() };
+        let hands = Hands { build: &mut build, look_up: &|n| n.to_string(), heard: &mut |_, _| {}, language: None, first: None, wait: wait() };
         let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap_err();
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
@@ -1259,6 +1324,7 @@ mod tests {
             look_up: &|n| format!("{n} is int {n}(void);"),
             heard: &mut |_, _| {},
             language: lookup::language("C"),
+            first: None,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         let ended = session(&mut model, crate::model::Effort::default(), "Write f.", attempts, &Stop::default(), hands).unwrap();
@@ -1328,6 +1394,7 @@ mod tests {
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
             language: None,
+            first: None,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::High, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1345,6 +1412,7 @@ mod tests {
             look_up: &|n| n.to_string(),
             heard: &mut |_, _| {},
             language: None,
+            first: None,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         session(&mut model, Effort::Low, "Write f.", 3, &Stop::default(), hands).unwrap();
@@ -1401,6 +1469,50 @@ mod tests {
         let (ended, seen) = run(vec![c("int f(void) { return x; }"); 50], 4, &mut build);
         assert_eq!((ended.answers, built), (4, 1));
         assert!(seen[1].last().unwrap().text().contains("C2065"));
+    }
+
+    /// The decompiler's source is built before the model is asked: a match ends the session with
+    /// no request, a score is kept as the best and told, and a failure is said nothing of. It
+    /// isn't one of the answers.
+    #[test]
+    fn the_decompilers_source_is_built_before_the_model_is_asked() {
+        let run0 = |score: Option<(u64, u64)>| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut model = Scripted { answers: vec![c("int f(void) { return 2; }")], seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
+            let mut built = 0;
+            let mut build = |_: &str| {
+                built += 1;
+                match score.filter(|_| built == 1) {
+                    Some((matched, out_of)) => Built::Scored { matched, out_of, difference: Some(json!({"wall": "order: x"})), broke: Vec::new() },
+                    None => Built::Failed("undefined4".into()),
+                }
+            };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: Some("int f(void) { return 1; }"),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 1, &Stop::default(), hands).unwrap();
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            (ended, seen)
+        };
+        let (ended, seen) = run0(Some((9, 9)));
+        assert!(ended.matched && ended.answers == 0 && seen.is_empty(), "{ended:?}");
+        let (ended, seen) = run0(Some((5, 9)));
+        assert_eq!((ended.answers, ended.best), (1, Some((5, 9))));
+        let told = seen[0][0].text();
+        assert!(told.contains("5 of 9") && told.contains("order: x"), "{told}");
+        let (ended, seen) = run0(None);
+        assert_eq!((ended.answers, ended.best, seen[0][0].text().as_str()), (1, None, "Write f."));
+        // Under the function's own name, and only where the decompiler writes the language.
+        let pseudo = "int FUN_10(int a)\n{\n  return FUN_10(a) + FUN_100(a);\n}\n";
+        let own = decompiled_answer(pseudo, "sub_10", lookup::language("C")).unwrap();
+        assert!(own.contains("int sub_10(int a)") && own.contains("return sub_10(a) + FUN_100(a)"), "{own}");
+        assert_eq!(decompiled_answer(pseudo, "sub_10", lookup::language("Pascal")), None);
+        assert_eq!(decompiled_answer(pseudo, "sub_10", None), None);
     }
 
     /// A build that can't be C ends the session at once.
