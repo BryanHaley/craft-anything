@@ -600,8 +600,9 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
     // The names each one uses that others declare. A name counts as declared once any of its
     // declarations is in place: a forward `typedef struct X X;` is enough for a pointer to it, so
     // structs that point at each other through one (FDNY's geInterface and its vtable) don't hold
-    // back what only uses the name.
-    let uses: Vec<BTreeSet<&str>> = items
+    // back what only uses the name. One that holds a whole value of it (`true`) needs its
+    // definition: FDNY's Sub12C, which has a Vec3, came after `struct Vec3;` alone.
+    let uses: Vec<BTreeSet<(&str, bool)>> = items
         .iter()
         .enumerate()
         .map(|(i, (_, text))| {
@@ -610,10 +611,13 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
                 .iter()
                 .enumerate()
                 .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()) && needs_declared(text, n))
-                .map(|(_, n)| n.as_str())
+                .map(|(_, n)| (n.as_str(), holds_whole(text, n)))
                 .collect()
         })
         .collect();
+    // The definitions with a body, which a whole value needs where there is one.
+    let whole: Vec<bool> =
+        items.iter().map(|(k, text)| ["class ", "struct ", "union ", "typedef "].iter().any(|w| k.starts_with(w)) && text.contains('{')).collect();
     let mut placed = vec![false; items.len()];
     let mut order = Vec::with_capacity(items.len());
     // Headers first: what they declare is used by name, which the uses above can't see
@@ -624,18 +628,56 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
             order.push(i);
         }
     }
-    let declared = |placed: &[bool], name: &str| names.iter().zip(placed).any(|(n, p)| *p && n == name);
+    let declared = |placed: &[bool], (name, value): (&str, bool)| {
+        let of = || names.iter().zip(placed).zip(&whole).filter(|((n, _), _)| *n == name);
+        let whole_only = value && of().any(|(_, w)| *w);
+        of().any(|((_, p), w)| *p && (*w || !whole_only))
+    };
     while order.len() < items.len() {
-        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, n)));
+        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, *n)));
         // Names that use each other with nothing to break the circle: the one with the fewest
         // names still to come goes next (the first of those).
         let next =
-            ready.or_else(|| (0..items.len()).filter(|&i| !placed[i]).min_by_key(|&i| uses[i].iter().filter(|n| !declared(&placed, n)).count())).unwrap_or(0);
+            ready.or_else(|| (0..items.len()).filter(|&i| !placed[i]).min_by_key(|&i| uses[i].iter().filter(|n| !declared(&placed, **n)).count())).unwrap_or(0);
         placed[next] = true;
         order.push(next);
     }
     let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| items[i].take()).collect()
+}
+
+/// Whether the type `text` has a member or a base that is a whole `name` (`Vec3 at;`,
+/// `: public CString`), not a pointer or reference to one, a parameter or what a function returns.
+fn holds_whole(text: &str, name: &str) -> bool {
+    let text = strip_comments(text);
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let Some(open) = text.find('{') else { return false };
+    let (mut at, mut parens) = (0, 0i32);
+    while at < b.len() {
+        match b[at] {
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            c if word(c) => {
+                let from = at;
+                while at < b.len() && word(b[at]) {
+                    at += 1;
+                }
+                if &text[from..at] == name && parens == 0 {
+                    let rest = text[at..].trim_start();
+                    let member = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    let base = from < open && text[..from].contains(':');
+                    if base || (from > open && member.len() < rest.len() && member.trim_start().starts_with([';', '[', ',', '='])) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// Whether `text` uses `name` in a way C needs declared first: anything but a pointer to it by
@@ -2225,6 +2267,26 @@ mod tests {
         scrape(d.path(), &n, &a).unwrap();
         assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
+    }
+
+    /// What holds a whole value of a type, or is based on it, comes after its definition, not only
+    /// after its name; what points to it or takes one needs the name alone.
+    #[test]
+    fn a_type_that_holds_another_comes_after_its_definition() {
+        let d = |k: &str, t: &str| (k.to_string(), t.to_string());
+        let items = vec![
+            d("struct Holder", "struct Holder { char pad[4]; Vec v; };"),
+            d("class Based", "class Based : public Vec { int n; };"),
+            d("struct Points", "struct Points { Vec *v; Vec Get(Vec a); };"),
+            d("fwd struct Vec", "struct Vec;"),
+            d("struct Vec", "struct Vec { Late l; float x; };"),
+            d("struct Late", "struct Late { int i; };"),
+        ];
+        let keys: Vec<String> = used_first(items).into_iter().map(|(k, _)| k).collect();
+        let place = |k: &str| keys.iter().position(|x| x == k).unwrap();
+        assert!(place("struct Vec") < place("struct Holder") && place("struct Vec") < place("class Based"), "{keys:?}");
+        assert!(place("struct Late") < place("struct Vec") && place("fwd struct Vec") < place("struct Points"), "{keys:?}");
+        assert!(place("struct Points") < place("struct Vec"), "the name is enough: {keys:?}");
     }
 
     /// A class written again keeps the member functions it had that others call: not one it has
