@@ -442,6 +442,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 let built = attempt(code);
+                smm::keep_tried(records, &split.module, next.entry, &job.names, code, &built);
                 say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
                 built
             };
@@ -478,7 +479,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 follows: &[inside::EXPLORE_TOOL, inside::WATCH_TOOL],
                 call: &mut call_tool,
             });
-            let mut start_over = |s: &smm::StartOver<'_>| smm::start_over_text(brief, &split.module, &job.more(learned.as_deref()), s) + more;
+            let mut start_over = |s: &smm::StartOver<'_>| smm::start_over_text(brief, &split.module, &job.more(learned.as_deref()), s, records) + more;
             smm::session(
                 model.model.as_mut(),
                 effort,
@@ -526,7 +527,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
         if job.first {
             let more = job.again.as_ref().and_then(Answered::told).map(|t| t + &looks_first).unwrap_or_default();
-            match sitting("", slot, level, &(job.text.clone() + &more), &job.brief, &more) {
+            let tried = smm::tried_text(records, &split.module, next.entry, job.brief.current.as_deref());
+            match sitting("", slot, level, &(job.text.clone() + &tried + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
                     impossible.clone_from(&ended.impossible);
@@ -609,7 +611,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                         &job.brief.declarations,
                         &b.declarations,
                     );
-                    Some((t + &more + &looks_first + smm::START_FROM_IT, b, more))
+                    let tried = smm::tried_text(records, &split.module, next.entry, b.current.as_deref());
+                    Some((t + &tried + &more + &looks_first + smm::START_FROM_IT, b, more))
                 }
                 Err(e) => {
                     failed = Some(e);

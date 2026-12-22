@@ -107,7 +107,7 @@ const PERSONS_LINES: usize = 200;
 const REQUEST_WAITS: &[u64] = &[30, 120];
 
 /// What each session is told it is.
-pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again. The compiler's own headers and the SDKs installed with it (the Windows and DirectX headers, for one) are on its include path: for a type or constant of the system or a library (HANDLE, GUID, DDSURFACEDESC2), #include its header, as the author's file does, instead of declaring it yourself.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given: Craft Anything links them. To give one a better name, declare it under that name with its address in a comment after it (`void Camera_Reset(struct TCamera *c); /* 0x43d300 */`): later functions get that name and declaration. A class's functions, its constructors and destructor too, are given theirs the same way in the class (`~TCamera(); /* 0x43d300 */`), and so are operator new and delete, declared outside one. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
+pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again. A small helper of your own that the compiler is to put in place (marked static __inline) goes before it. The compiler's own headers and the SDKs installed with it (the Windows and DirectX headers, for one) are on its include path: for a type or constant of the system or a library (HANDLE, GUID, DDSURFACEDESC2), #include its header, as the author's file does, instead of declaring it yourself.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given: Craft Anything links them. To give one a better name, declare it under that name with its address in a comment after it (`void Camera_Reset(struct TCamera *c); /* 0x43d300 */`): later functions get that name and declaration. A class's functions, its constructors and destructor too, are given theirs the same way in the class (`~TCamera(); /* 0x43d300 */`), and so are operator new and delete, declared outside one. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
 
 /// The builder's model, for small model mode's sessions.
 pub(super) struct SmallModel {
@@ -927,7 +927,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
 /// The first message of a conversation that starts over: the brief again with the best answer in
 /// place of what the function had, unless that was better, and another look-alike than the ones
 /// shown, if there is one.
-pub(super) fn start_over_text(brief: &sm::Brief, module: &str, more: &More<'_>, s: &StartOver<'_>) -> String {
+pub(super) fn start_over_text(brief: &sm::Brief, module: &str, more: &More<'_>, s: &StartOver<'_>, records: &Path) -> String {
     let mut b = brief.clone();
     if let Some(best) = s.best
         && b.next.score.filter(|_| b.current.is_some()).is_none_or(|(m, o)| share(best.matched, best.out_of) > share(m, o))
@@ -939,7 +939,7 @@ pub(super) fn start_over_text(brief: &sm::Brief, module: &str, more: &More<'_>, 
     if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
         b.references = vec![other.clone()];
     }
-    brief_text(&b, module, more, s.left)
+    brief_text(&b, module, more, s.left) + &tried_text(records, module, b.next.entry, b.current.as_deref())
 }
 
 /// The decompiler's source `pseudo` as an answer for the function called `symbol`: under that
@@ -1328,17 +1328,98 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
     }
 }
 
+/// The most earlier answers a brief tells of, how much of each one's difference, and how many are kept.
+const TRIED_SHOWN: usize = 8;
+const TRIED_BYTES: usize = 900;
+const TRIED_KEPT: usize = 200;
+
+/// An answer that was built and scored, as every later session of the function is told of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Scored {
+    /// Its definition, after any helpers of its own.
+    code: String,
+    matched: u64,
+    out_of: u64,
+}
+
+fn tried_file(records: &Path, module: &str, entry: u64) -> PathBuf {
+    records.join(SESSIONS_DIR).join("tried").join(format!("{}_{entry:x}.json", module.replace(['/', '\\', ' '], "_")))
+}
+
+fn read_tried(path: &Path) -> Vec<Scored> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Keep what an answer came to, the moment it's scored: a conversation that started over, and the
+/// next after a pause, began from the brief alone, and FDNY's model gave sub_49e790 the same three
+/// versions in every one of them.
+pub(super) fn keep_tried(records: &Path, module: &str, entry: u64, names: &[String; 3], code: &str, built: &Built) {
+    let Built::Scored { matched, out_of, broke, .. } = built else { return };
+    if !broke.is_empty() {
+        return;
+    }
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Ok(answer) = sm::parse_answer(code, &wanted) else { return };
+    let mut parts: Vec<&str> = answer.declarations.iter().filter(|(_, t)| sm::is_helper(t)).map(|(_, t)| t.as_str()).collect();
+    parts.push(&answer.definition);
+    let code = parts.join("\n\n");
+    let path = tried_file(records, module, entry);
+    let mut all = read_tried(&path);
+    if all.iter().any(|t| t.code == code) {
+        return;
+    }
+    all.push(Scored { code, matched: *matched, out_of: *out_of });
+    // The oldest go first once there are too many.
+    let over = all.len().saturating_sub(TRIED_KEPT);
+    all.drain(..over);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+        let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
+    }
+}
+
+/// What earlier answers changed in `current` (the C the brief gives) and came to: the closest
+/// ones, the newest first among equals. Empty when there is nothing to tell.
+pub(super) fn tried_text(records: &Path, module: &str, entry: u64, current: Option<&str>) -> String {
+    let Some(current) = current else { return String::new() };
+    let now = current.trim();
+    let mut all = read_tried(&tried_file(records, module, entry));
+    all.retain(|t| t.code.trim() != now);
+    all.reverse();
+    all.sort_by(|a, b| share(b.matched, b.out_of).total_cmp(&share(a.matched, a.out_of)));
+    let mut told = String::new();
+    for t in &all {
+        let changed = super::permuter::diff(now, t.code.trim());
+        // One that is another function altogether tells nothing of this one.
+        if changed.trim().is_empty() || changed.len() > 4 * TRIED_BYTES {
+            continue;
+        }
+        told.push_str(&format!("{} of {}:\n```diff\n{}\n```\n", t.matched, t.out_of, cut(&changed, TRIED_BYTES)));
+        if told.matches("```diff").count() >= TRIED_SHOWN {
+            break;
+        }
+    }
+    if told.is_empty() {
+        return told;
+    }
+    format!(
+        "\nWhat earlier answers changed in the C above, and how many instructions each matched (- the C above, + the answer). Don't give one of these again. Where several ways of writing the same lines have been tried and none is right, the answer isn't among them: write those lines in a way that isn't here.\n{told}"
+    )
+}
+
 /// What a second session is told of the tools it has: from the second try at a function on, why
 /// the compiler chose otherwise is worth more than another guess.
 pub(super) fn look_first(attempts: u32) -> String {
     let looks = looks_for(attempts);
     format!(
-        "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. Its answer names the place that decided: read on there before comparing another pair, native_compiler_watch for the values it decided by and native_compiler_explore for the function's code. Those two are free; you have {looks} comparisons for the whole session, at most 3 before each answer, so make each settle something, then answer and see whether you read it right. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n"
+        "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. Its answer names the place that decided: read on there before comparing another pair, native_compiler_watch for the values it decided by and native_compiler_explore for the function's code. Those two are free; you have {looks} comparisons for the whole session, at most 3 before each answer, so make each settle something, then answer and see whether you read it right. Hold both sides of a comparison against the original's instructions, not only against each other: when neither side makes them, stop comparing those two and try a third way. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n"
     )
 }
 
 /// What ends a second session's first message.
-pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to.";
+pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to. The decompiler writes out in full what the compiler put in place, so lines that come again and again in a function (the same fields copied, the same check) were probably a small inline function, a macro or a class's operator in the author's source: when no way of writing them out matches, write them as one, and vary how it is written.";
 
 /// What a function's second session is told after its brief: where the first left off (`first`:
 /// its best, when one scored; `had_first`: whether it ran in this cycle), what the permuter kept
@@ -1618,7 +1699,8 @@ impl Worker {
         let more = More { pseudo: pseudo.as_deref(), persons: persons.as_deref(), note: note.as_deref(), compiler: learned.as_deref() };
         // The first try is the function's alone; one come back to has what the compiler does too.
         let first = More { compiler: more.compiler.filter(|_| tried.sessions > 1), ..more };
-        let text = brief_text(&brief, &split.module, &first, small.attempts);
+        let records = ws.records_dir();
+        let text = brief_text(&brief, &split.module, &first, small.attempts) + &tried_text(&records, &split.module, next.entry, brief.current.as_deref());
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
         let in_flight = in_flight_dir(ws);
@@ -1672,6 +1754,7 @@ impl Worker {
                     Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 let (built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                keep_tried(&records, &split.module, next.entry, &names, code, &built);
                 let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
@@ -1704,7 +1787,7 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            let mut start_over = |s: &StartOver<'_>| start_over_text(&brief, &split.module, &more, s);
+            let mut start_over = |s: &StartOver<'_>| start_over_text(&brief, &split.module, &more, s, &records);
             let hands = Hands {
                 build: &mut build,
                 look_up: &look_up,
@@ -2259,6 +2342,27 @@ mod tests {
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
         assert!(told[0].contains("5 of 9 instructions match (the best so far: 7 of 9)") && !told[1].contains("best so far"), "{told:?}");
+    }
+
+    /// What was tried is told to a later conversation as changes to the C it's given, helpers of
+    /// the answer's own included, the closest first; one that broke another function isn't, nor
+    /// the C itself.
+    #[test]
+    fn a_later_conversation_is_told_what_was_tried() {
+        let d = tempfile::tempdir().unwrap();
+        let names = ["f".to_string(), "f".to_string(), "sub_10".to_string()];
+        let scored = |matched, broke: Vec<String>| Built::Scored { matched, out_of: 9, difference: None, broke };
+        let now = "void f(T *a, T *b)\n{\n    memcpy(a, b, 12);\n}";
+        let keep = |code: &str, built: &Built| keep_tried(d.path(), "a.exe", 0x10, &names, code, built);
+        keep(&format!("struct T {{ int a[3]; }};\n{now}"), &scored(7, Vec::new()));
+        assert!(tried_text(d.path(), "a.exe", 0x10, Some(now)).is_empty(), "the C itself is nothing tried");
+        keep(&now.replace("memcpy(a, b, 12)", "a[1] = b[1]"), &scored(2, Vec::new()));
+        keep(&now.replace("memcpy(a, b, 12)", "a[2] = b[2]"), &scored(6, vec!["g".into()]));
+        keep(&format!("static __inline void Copy(T *d, T *s) {{ *d = *s; }}\n{}", now.replace("memcpy(a, b, 12)", "Copy(a, b)")), &scored(5, Vec::new()));
+        let told = tried_text(d.path(), "a.exe", 0x10, Some(now));
+        let (helper, other) = (told.find("+ static __inline void Copy"), told.find("a[1] = b[1]"));
+        assert!(helper.is_some() && helper < other && told.contains("5 of 9") && !told.contains("a[2]"), "{told}");
+        assert!(tried_text(d.path(), "a.exe", 0x20, Some(now)).is_empty() && tried_text(d.path(), "a.exe", 0x10, None).is_empty());
     }
 
     /// A second comparison waits, once, for the first to be read on from; reading on lets it through.

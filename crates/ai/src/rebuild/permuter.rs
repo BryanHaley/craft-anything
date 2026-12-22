@@ -26,11 +26,14 @@ pub(super) enum Kind {
     Signedness,
     OperandOrder,
     Type,
+    /// A structure copied through a small inline function that hands back what it filled, as a
+    /// class's `operator=` does: the compiler puts it in place but keeps the copy's own order.
+    InlineHelper,
 }
 
 impl Kind {
     /// The kinds a pass picks from; the locals' orders are a list of their own.
-    const ALL: [Kind; 6] = [Kind::StatementOrder, Kind::Temporary, Kind::Cast, Kind::Signedness, Kind::OperandOrder, Kind::Type];
+    const ALL: [Kind; 7] = [Kind::StatementOrder, Kind::Temporary, Kind::Cast, Kind::Signedness, Kind::OperandOrder, Kind::Type, Kind::InlineHelper];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -41,6 +44,7 @@ impl Kind {
             Kind::Signedness => "signedness",
             Kind::OperandOrder => "operand order",
             Kind::Type => "types",
+            Kind::InlineHelper => "inline helpers",
         }
     }
 }
@@ -757,6 +761,39 @@ fn said_of(toks: &[Tok], from: usize, to: usize) -> String {
     toks[from..=to].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
 }
 
+/// The inline function [`Kind::InlineHelper`] copies through. `void *` takes any type, in C too.
+const COPY_NAME: &str = "CopyOver";
+const COPY: &str = "static __inline void *CopyOver(void *to, const void *from, unsigned int size)\n{\n    memcpy(to, from, size);\n    return to;\n}\n\n";
+
+/// The assignments between two places in memory (`a->b = *c;`), each as its first token, its `=`
+/// and its `;`: what may copy a structure. Which do isn't known here; one that copies a number
+/// scores no better and isn't kept.
+fn memory_copies(toks: &[Tok], open: usize, close: usize) -> Vec<(usize, usize, usize)> {
+    let place = |from: usize, to: usize| {
+        let t = &toks[from..to];
+        t.iter().any(|t| matches!(t.text.as_str(), "->" | "." | "*"))
+            && t.iter().enumerate().all(|(i, t)| match t.class {
+                Class::Ident | Class::Number => !KEYWORDS.contains(&t.text.as_str()),
+                // A `*` reads through a pointer only where nothing comes before it.
+                Class::Punct => matches!(t.text.as_str(), "->" | "." | "[" | "]") || (t.text == "*" && i == 0),
+                Class::Text => false,
+            })
+    };
+    (open + 1..close)
+        .filter(|&k| toks[k].text == "=")
+        .filter_map(|k| {
+            let from = (open..k).rev().find(|&i| matches!(toks[i].text.as_str(), ";" | "{" | "}"))? + 1;
+            let end = (k..close).find(|&i| toks[i].text == ";")?;
+            // What a call hands back is copied through the pointer it gives: `a->b = *f(x);`.
+            let called = toks[k + 1].text == "*"
+                && toks.get(k + 2).is_some_and(|t| t.class == Class::Ident)
+                && toks.get(k + 3).is_some_and(|t| t.text == "(")
+                && close_of(toks, k + 3) == Some(end - 1);
+            (place(from, k) && (called || place(k + 1, end))).then_some((from, k, end))
+        })
+        .collect()
+}
+
 /// One rewrite of `code`'s definition of one of `names`, of `kind`: what it did and the new code.
 fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(String, String)> {
     let (mut toks, tail) = lex(code);
@@ -936,6 +973,56 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                 said
             }
         }
+        Kind::InlineHelper => {
+            let calls: Vec<usize> =
+                (open + 1..close).filter(|&k| toks[k].text == "memcpy" && toks[k].class == Class::Ident && toks[k + 1].text == "(").collect();
+            let said = if calls.is_empty() {
+                let copies = memory_copies(&toks, open, close);
+                let &(from, eq, end) = copies.get(rng.below(copies.len()))?;
+                let (to, of) = (join(&toks[from..eq], ""), join(&toks[eq + 1..end], ""));
+                let (to, of) = (to.trim(), of.trim());
+                let said = format!("copied `{of}` to `{to}` through an inline function that returns where it copied to");
+                let (mut new, _) = lex(&format!("{COPY_NAME}(&{to}, &{of}, sizeof({to}));"));
+                if let Some(f) = new.first_mut() {
+                    f.before.clone_from(&toks[from].before);
+                }
+                toks.splice(from..=end, new);
+                said
+            } else {
+                // An author's helper was used throughout, so all of them, or else one.
+                let one = (rng.below(2) == 1).then(|| calls[rng.below(calls.len())]);
+                for &k in calls.iter().filter(|&&k| one.is_none_or(|o| o == k)) {
+                    toks[k].text = COPY_NAME.into();
+                }
+                format!(
+                    "made {} through an inline function that returns where it copied to",
+                    if one.is_some() { "one memcpy".to_string() } else { format!("its {} memcpy calls", calls.len()) }
+                )
+            };
+            if !code.contains(COPY_NAME) {
+                let mut depth = 0i32;
+                let start = (0..open)
+                    .rev()
+                    .find(|&i| {
+                        match toks[i].text.as_str() {
+                            ")" => depth += 1,
+                            "(" => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0 && matches!(toks[i].text.as_str(), ";" | "}")
+                    })
+                    .map_or(0, |i| i + 1);
+                let lead = &mut toks[start].before;
+                if !lead.is_empty() && !lead.ends_with('\n') {
+                    lead.push('\n');
+                }
+                if !code.contains("memcpy") {
+                    lead.push_str("#include <string.h>\n");
+                }
+                lead.push_str(COPY);
+            }
+            said
+        }
         Kind::Temporary => {
             let decls = locals(&toks, open, close);
             let mut blocks = Vec::new();
@@ -1025,7 +1112,7 @@ mod tests {
     /// Every kind of rewrite changes only the definition's body, and each changes it.
     #[test]
     fn each_rewrite_changes_only_the_body() {
-        for kind in Kind::ALL {
+        for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::InlineHelper) {
             let mut rng = Rng::new(7);
             let (said, out) = (0..50).find_map(|_| rewrite(F, &names(), kind, &mut rng)).unwrap_or_else(|| panic!("no {} rewrite", kind.name()));
             assert_ne!(out, F, "{said}");
@@ -1036,6 +1123,26 @@ mod tests {
             }
             assert!(out.starts_with("struct S { int a; };\nint __fastcall F(struct S *s, int n)\n{"), "{} changed the head:\n{out}", kind.name());
         }
+    }
+
+    /// A structure's copies go through one inline function, put before the definition and once;
+    /// arithmetic and numbers' assignments to locals aren't copies.
+    #[test]
+    fn copies_go_through_an_inline_helper() {
+        let mut rng = Rng::new(3);
+        let mut go = |code: &str| rewrite(code, &names(), Kind::InlineHelper, &mut rng);
+        let code = "#include <string.h>\nstruct S { int a[3]; };\nstruct S *g(void);\nvoid F(struct S *s, struct S *t)\n{\n    memcpy(s, g(), 12);\n    memcpy(t, s, 12);\n}\n";
+        let all = (1..50).find_map(|_| go(code).filter(|(said, _)| said.contains("its 2 memcpy"))).expect("all of them").1;
+        assert!(all.contains("CopyOver(s, g(), 12);") && all.contains("CopyOver(t, s, 12);"), "{all}");
+        assert!(all.find("struct S *g(void);") < all.find("*CopyOver(void") && all.find("*CopyOver(void") < all.find("void F("), "{all}");
+        let code = "struct S { int a[3]; };\nstruct T { struct S x, y; };\nstruct S *g(int);\nvoid F(struct T *t, int n)\n{\n    n = n + 1;\n    t->x = *g(n);\n    if (n)\n        n = 2;\n    t->y = t->x;\n}\n";
+        let (_, one) = go(code).expect("a copy");
+        assert!(one.contains("#include <string.h>") && one.contains("n = n + 1;"), "{one}");
+        // Then the other copy, the helper still there once.
+        let (_, both) = go(&one).expect("the other");
+        assert!(both.contains("CopyOver(&t->x, &*g(n), sizeof(t->x));") && both.contains("CopyOver(&t->y, &t->x, sizeof(t->y));"), "{both}");
+        assert_eq!(both.matches("*CopyOver(void").count(), 1, "{both}");
+        assert!(go("void F(int *p)\n{\n    int i = 1;\n    p[0] = i + 2;\n}\n").is_none());
     }
 
     /// A constructor's body is found past the members it starts with, which stay as they are.
