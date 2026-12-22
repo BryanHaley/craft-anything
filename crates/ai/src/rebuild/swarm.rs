@@ -440,7 +440,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 }
             };
             let again = !which.is_empty() || job.again.is_some();
-            let look = (again && !tools.is_empty()).then(|| smm::Look { tools: tools.clone(), call: &mut call_tool });
+            let look = (again && !tools.is_empty()).then(|| smm::Look { tools: tools.clone(), keeps: NOTE_TOOL, call: &mut call_tool });
             let mut start_over = |s: &smm::StartOver<'_>| smm::start_over_text(brief, &split.module, &job.more(learned.as_deref()), s) + more;
             smm::session(
                 model.model.as_mut(),
