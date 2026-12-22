@@ -365,6 +365,9 @@ pub(super) fn session(
     let most = looks_for(attempts);
     // Looks, and looks further, since the last answer.
     let (mut since, mut further) = (0u32, 0u32);
+    // Where the last look said to read on, until it was: told so in the brief and in the result,
+    // FDNY's models compared another pair every time.
+    let mut read_on: Option<String> = None;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -451,6 +454,7 @@ pub(super) fn session(
                     (call(&name, input), String::new())
                 } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
                     further += 1;
+                    read_on = None;
                     (call(&name, input), String::new())
                 } else if looks >= most || since >= LOOKS_AT_ONCE || follows.contains(&name.as_str()) {
                     turned_away = true;
@@ -460,8 +464,17 @@ pub(super) fn session(
                         "That is enough looking for one answer. Answer now with the function's source, changed by what you saw: its score says whether you read it right, and you can look again after it"
                     };
                     (Err(format!("{why} ({} answers left).", attempts - answers)), String::new())
+                } else if let Some(next) = read_on.take() {
+                    // Once: asked again, it has its look.
+                    (
+                        Err(format!(
+                            "Not yet: read on from the last comparison first, as it only said where they part and not why. {next} Then compare again if you still need to. (This used up nothing.)"
+                        )),
+                        String::new(),
+                    )
                 } else {
                     let said = call(&name, input);
+                    read_on = said.as_ref().ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_on: "))).map(str::to_string);
                     if said.is_err() && failed_looks < FAILED_LOOKS {
                         // Sources that didn't compile showed nothing.
                         failed_looks += 1;
@@ -494,7 +507,7 @@ pub(super) fn session(
             continue;
         }
         let looked = since + further > 0;
-        (refused, since, further) = (0, 0, 0);
+        (refused, since, further, read_on) = (0, 0, 0, None);
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -2195,6 +2208,56 @@ mod tests {
         // One that goes on asking instead still comes to the session's end.
         let (ended, called, _) = go(500);
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+    }
+
+    /// A second comparison waits, once, for the first to be read on from; reading on lets it through.
+    #[test]
+    fn a_comparison_is_read_on_from_before_the_next() {
+        struct Script(Vec<&'static str>, Vec<Msg>);
+        impl ChatModel for Script {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.1 = req.messages.to_vec();
+                let block = match self.0.pop() {
+                    Some(name) => Block::ToolUse { id: format!("c{}", req.messages.len()), name: name.into(), input: json!({}) },
+                    None => Block::Text { text: c("int f(void) { return 1; }") },
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "script".into()
+            }
+        }
+        // Called last to first.
+        let go = |mut calls: Vec<&'static str>| {
+            calls.reverse();
+            let mut model = Script(calls, Vec::new());
+            let mut called = Vec::new();
+            let mut call = |name: &str, _: Value| {
+                called.push(name.to_string());
+                Ok(if name == "compare" { "summary: they part\nread_on: watch at 0x10.".to_string() } else { "eax 3".to_string() })
+            };
+            let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: None,
+                look: Some(Look { tools: Vec::new(), keeps: "note", follows: &["watch"], call: &mut call }),
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
+            assert!(ended.matched && ended.answers == 1, "{ended:?}");
+            (called, format!("{:?}", model.1))
+        };
+        let (called, told) = go(vec!["compare", "compare", "compare"]);
+        assert_eq!(called, ["compare", "compare"], "the second waited, and had its look when asked again");
+        assert!(told.contains("Not yet") && told.contains("watch at 0x10."), "{told}");
+        let (called, told) = go(vec!["compare", "watch", "compare"]);
+        assert!(called == ["compare", "watch", "compare"] && !told.contains("Not yet"), "{called:?}");
     }
 
     /// An answer whose class doesn't hold up beside another function's is kept with a copy of its
