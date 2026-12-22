@@ -424,6 +424,16 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     format!("{externs}{out}")
 }
 
+/// The library functions the split at `folder` builds from C that doesn't match: taken for the
+/// program's own before, when the original's code is what should run.
+pub fn library_in_c(folder: &Path) -> Vec<u64> {
+    let Ok(Some(record)) = load_record(folder) else { return Vec::new() };
+    let library = super::library_entries(folder);
+    let scores = super::roadmap::read_scores(folder);
+    let matches = |e: u64| scores.get(&format!("{e:#x}")).is_some_and(|s| s.matches());
+    record.functions.iter().filter(|f| f.from == "c" && library.contains(&f.entry) && !matches(f.entry)).map(|f| f.entry).collect()
+}
+
 /// Of the functions at `entries`, those that call another library: through an import, or through an
 /// object's table that the system's headers name.
 pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {

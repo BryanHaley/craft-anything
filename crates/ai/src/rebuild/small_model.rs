@@ -983,6 +983,22 @@ impl Worker {
     /// are what each answer is held to, so a matched function without one could be broken unseen
     /// (a failed answer left FDNY's D3DDrv.dll with 1 of its 22), and be given to the model again.
     fn rescore(&mut self, split: &Split, interrupted: bool) {
+        let library = sm::library_in_c(&split.folder);
+        if !library.is_empty() {
+            let which: Vec<String> = library.iter().map(|e| format!("{e:#x}")).collect();
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!(
+                    "Small model mode: {} of {} are library code, not the program's own, so they go back to the original's assembly.",
+                    which.join(", "),
+                    split.module
+                ),
+            }));
+            self.seen.insert(format!("rescored:{}", split.folder.display()));
+            if let Err(e) = self.call("native_reasm_hybrid", json!({"folder": split.folder.display().to_string(), "remove": which})) {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: they couldn't be put back: {}", e.message) }));
+            }
+            return;
+        }
         if !(interrupted || sm::unscored(&split.folder)) || !self.seen.insert(format!("rescored:{}", split.folder.display())) {
             return;
         }

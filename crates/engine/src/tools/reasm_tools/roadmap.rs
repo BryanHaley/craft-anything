@@ -9,7 +9,6 @@
 //! adjust until it matches, and read anything else only to finish that function.
 
 use super::hybrid::{load_manifest, load_record};
-use super::read_library;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
@@ -247,7 +246,7 @@ pub struct Score {
 }
 
 impl Score {
-    fn matches(&self) -> bool {
+    pub(super) fn matches(&self) -> bool {
         self.out_of > 0 && self.matched == self.out_of
     }
 }
@@ -448,7 +447,7 @@ fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
 /// first, then the one in progress, the rest not started in [`chunk_order`], and those waiting last.
 pub(super) fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let m = load_manifest(folder)?;
-    let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+    let library = super::library::library_entries(folder);
     let record = load_record(folder)?;
     // A function is from C when its C is there: an entry naming a file that doesn't exist has
     // nothing to finish (FDNY's builder added sub_47a38d from a file it never wrote).

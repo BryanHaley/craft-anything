@@ -124,6 +124,56 @@ pub fn read_library(folder: &Path) -> Option<LibraryRecord> {
     serde_json::from_str::<LibraryRecord>(&text).ok().filter(|r| (1..=LIBRARY_VERSION).contains(&r.version))
 }
 
+/// Of [`NEAR`] functions in a row, how many recognised ones make the start of a library's block,
+/// and the most in a row not recognised that one still has: `memcpy`'s jump targets are thirty.
+const NEAR: usize = 20;
+const DENSE: usize = 8;
+const GAP: usize = 40;
+
+/// The functions of the split at `folder` that are library code: those recognised, and those among
+/// them. A linker puts a library's objects one after another, after the program's own, so what lies
+/// between recognised library functions is the library's too, in a version or shape that wasn't
+/// recognised. FDNY's builder spent sessions on two of the C runtime's functions in D3DDrv.dll,
+/// where half of the runtime's 370 went unrecognised.
+pub fn library_entries(folder: &Path) -> BTreeSet<u64> {
+    let recognised: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+    let Ok(m) = super::hybrid::load_manifest(folder) else { return recognised };
+    let mut functions: Vec<(u64, bool)> = m.functions.iter().map(|f| (f.entry, recognised.contains(&f.entry))).collect();
+    functions.sort_unstable();
+    let named: BTreeSet<u64> = m.functions.iter().filter(|f| !f.name.starts_with("sub_") && !f.name.starts_with("L_")).map(|f| f.entry).collect();
+    let mut out = recognised;
+    // One the original itself names (an export) is the program's.
+    out.extend(among_library(&functions).into_iter().filter(|e| !named.contains(e)));
+    out
+}
+
+/// Of `functions` in order, each recognised as library code or not, those not recognised in a block
+/// of ones that are.
+fn among_library(functions: &[(u64, bool)]) -> Vec<u64> {
+    let known = |r: std::ops::Range<usize>| functions.get(r).unwrap_or_default().iter().filter(|(_, k)| *k).count();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < functions.len() {
+        if !functions[i].1 || known(i..(i + NEAR).min(functions.len())) < DENSE {
+            i += 1;
+            continue;
+        }
+        // To the last recognised one before too many that aren't, or before they thin out.
+        let mut last = i;
+        for (j, (_, k)) in functions.iter().enumerate().skip(i + 1) {
+            if j - last > GAP {
+                break;
+            }
+            if *k && (j - last < NEAR || known(j..(j + NEAR).min(functions.len())) >= DENSE) {
+                last = j;
+            }
+        }
+        out.extend(functions[i..=last].iter().filter(|(_, k)| !k).map(|(e, _)| *e));
+        i = last + 1;
+    }
+    out
+}
+
 /// A library function as found: its name, object and library.
 /// Each object (archive, member) with its short functions: instructions and name.
 type ShortOnes = HashMap<(String, String), Vec<(Vec<String>, String)>>;
@@ -736,5 +786,19 @@ mod tests {
         std::fs::write(old.join("LIB").join("LIBC.LIB"), b"!<arch>\n").unwrap_or_default();
         let (found, _) = msvc_archives(&old.join("BIN").join("CL.EXE"));
         assert!(found.iter().any(|p| p.ends_with("LIBC.LIB")), "{found:?}");
+    }
+
+    /// What lies among recognised library functions is the library's; the program's own code before
+    /// them isn't, nor a template's few copies in it, nor what comes long after the last.
+    #[test]
+    fn functions_among_the_librarys_are_its_own() {
+        // 100 of the program's with three recognised copies, 90 of a library every other one
+        // recognised but for thirty in a row, then 60 of the program's again.
+        let known = |i: u64| [20, 21, 50].contains(&i) || ((100..190).contains(&i) && i.is_multiple_of(2) && !(130..160).contains(&i));
+        let functions: Vec<(u64, bool)> = (0..250).map(|i| (i, known(i))).collect();
+        let among = among_library(&functions);
+        assert_eq!((among.first(), among.last()), (Some(&101), Some(&187)));
+        assert!(among.contains(&145) && among.iter().all(|e| !known(*e)));
+        assert!(among_library(&functions[..100]).is_empty());
     }
 }
