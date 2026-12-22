@@ -25,6 +25,7 @@ fn main() {
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "dump" => dump(&split),
         "ssa" => linked(&split, arg(2)),
+        "eh" => unwinding(&split),
         "shapes" => shapes(&split),
         "pcode" => pcode(&split, arg(2)),
         _ => eprintln!("list | score | show | pcode"),
@@ -207,5 +208,25 @@ fn linked(s: &Split, entry: &str) {
             }
         }
         println!("  {:?}", k.end);
+    }
+}
+
+/// Every function with an exception frame, and what each of its states cleans up.
+fn unwinding(s: &Split) {
+    for e in s.own() {
+        let code = s.program.instructions(&s.program.functions[&e]);
+        let Some(h) = code.iter().take(12).find(|i| i.mnemonic() == iced_x86::Mnemonic::Push && s.program.exceptions.contains_key(&i.immediate32())) else { continue };
+        let t = &s.program.exceptions[&h.immediate32()];
+        println!("{e:08x} {} tries {}", code.len(), t.tries.len());
+        for (k, (to, at)) in t.unwind.iter().enumerate() {
+            let mut text = Vec::new();
+            if *at != 0 && let Some(b) = s.program.image.from(*at) {
+                for i in craft_anything_decompile::program::decode(&b[..b.len().min(80)], *at) {
+                    text.push(i.to_string());
+                    if matches!(i.flow_control(), iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch) { break }
+                }
+            }
+            println!("   {k} -> {to} {at:x}: {}", text.join("; "));
+        }
     }
 }
