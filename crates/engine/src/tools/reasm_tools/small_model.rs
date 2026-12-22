@@ -1862,6 +1862,12 @@ pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
         .filter(|u| member_address(&members, u).map_or_else(|| address_of(&table, &bare_name(u)).is_none(), |a| a.len() != 1))
         .map(|u| {
             let bare = bare_name(u);
+            if u.starts_with('?') && (bare == "new" || bare == "delete") {
+                return format!(
+                    "`operator {bare}` has no address. Declare it with the address of the program's own, the function called where the original does this, in a comment after it (`{}; /* 0x43d300 */`).",
+                    if bare == "new" { "void *operator new(unsigned int n)" } else { "void operator delete(void *p)" }
+                );
+            }
             // A class's own function: names near it are no help, and how to say where it is.
             if let Some((class, name)) = super::hybrid::msvc_qualified(u).as_deref().and_then(|q| q.rsplit_once("::")) {
                 return if member_address(&members, u).is_some() {
@@ -2640,6 +2646,14 @@ mod tests {
         let told = unplaced(d.path(), &undefined);
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[0].contains("`Text::At` has no address") && told[1].contains("more than one address"), "{told:?}");
+        // The program's own delete is called by an operator, so its declaration says where it is.
+        let delete = "??3@YAXPAX@Z".to_string();
+        assert!(unplaced(d.path(), std::slice::from_ref(&delete))[0].contains("void operator delete(void *p); /* 0x"));
+        let n = next(d.path());
+        let a = parse_answer("void operator delete(void *p); /* 0x43d300 */\nint sub_43d330(char *p) { delete p; return 0; }\n", &["sub_43d330"]).unwrap();
+        assert_eq!(a.addresses.get("delete"), Some(&0x43d300));
+        scrape(d.path(), &n, &a).unwrap();
+        assert_eq!(addresses_for(d.path(), 0x43d330, std::slice::from_ref(&delete)).get(&delete), Some(&0x43d300));
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries

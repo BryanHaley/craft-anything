@@ -1046,8 +1046,13 @@ fn mangled_name(given: &str, defined: &[String]) -> Option<String> {
 
 /// A Microsoft C++ name's function with its classes and namespaces (`?Read@ByteStream@@QAEHXZ`
 /// is `ByteStream::Read`; `??0X@@…` and `??1X@@…` are `X::X` and `X::~X`); `None` for other names,
-/// and for templates and operators.
+/// and for templates and operators but the program's own `new` and `delete`, which go by those words.
 pub(super) fn msvc_qualified(decorated: &str) -> Option<String> {
+    for (code, word) in [("??2@Y", "new"), ("??3@Y", "delete")] {
+        if decorated.starts_with(code) {
+            return Some(word.to_string());
+        }
+    }
     let rest = decorated.strip_prefix('?')?;
     let (special, rest) = match rest.get(..2) {
         Some("?0") => (Some(false), &rest[2..]),
