@@ -302,8 +302,11 @@ pub(super) fn session(
             Built::Scored { .. } | Built::Failed(_) => {}
         }
     }
+    // Set once it has thought through the limit more often than is let go: it thinks no more.
+    let mut spent = false;
     while answers < attempts {
-        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning: once.take() };
+        let reasoning = once.take().or(spent.then_some(crate::model::Effort::None));
+        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning };
         let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
             // other, that is the session's end. If it doesn't match here, the model is asked again.
@@ -380,6 +383,15 @@ pub(super) fn session(
             }
         } else {
             answers += 1;
+            // Said: three such answers in a row on FDNY's sub_10004210 took 70 minutes with nothing
+            // in the log but that the model started over.
+            let ran_out = r.stop == crate::model::StopReason::MaxTokens;
+            spent |= ran_out;
+            (wait.say)(format!(
+                "Small model mode: {}'s answer {answers} of {attempts} had no source in it{}.",
+                wait.name,
+                if ran_out { " (it ran out of room again), so it answers straight away for the rest of this session" } else { "" }
+            ));
             format!(
                 "There's no ```{fence} block in that answer. Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition."
             )
@@ -1663,6 +1675,31 @@ mod tests {
         };
         session(&mut model, Effort::Low, "Write f.", 3, &Stop::default(), hands).unwrap();
         assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
+    }
+
+    /// A model that goes on thinking through the limit past the times that's let go is said to, and
+    /// thinks no more for the rest of the session.
+    #[test]
+    fn a_model_that_keeps_running_out_of_room_stops_thinking() {
+        use crate::model::Effort;
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let mut model = Scripted { answers: vec![String::new(); 6], seen: Arc::default(), efforts: efforts.clone(), keeps_level: true };
+        let said = Mutex::new(Vec::new());
+        let hands = Hands {
+            build: &mut |_: Which, _: &str| Built::Failed("never built".into()),
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: None,
+            first: None,
+            found: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|s| said.lock().unwrap_or_else(PoisonError::into_inner).push(s) },
+        };
+        session(&mut model, Effort::Low, "Write f.", 4, &Stop::default(), hands).unwrap();
+        let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(asked.len() == 6 && asked[3..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
+        let said = said.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(said.iter().filter(|s| s.contains("had no source in it")).count(), 4, "each that counted: {said:?}");
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
