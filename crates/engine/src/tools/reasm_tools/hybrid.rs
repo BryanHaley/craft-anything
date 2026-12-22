@@ -876,12 +876,17 @@ fn machine_shaped(source: &Path, symbol: &str) -> Option<String> {
     // A dereference of a cast pointer with a number added, either side of the cast.
     let raw = regex::Regex::new(r"\*\s*\(\s*\(?\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)?\s*\*+\s*\)\s*\(?\s*[A-Za-z_][\w.>-]*\s*\)?\s*[+-]\s*(?:0x[0-9A-Fa-f]+|\d+)").ok()?;
     let found: Vec<usize> = raw.find_iter(body).map(|m| m.start()).collect();
+    // A cast to a pointer to a pointer to a function: `*(int (__stdcall **)(int))(…)`.
+    let through_table = regex::Regex::new(r"\(\s*(?:\w+\s+)*\w*\s*\*?\s*\(\s*(?:\w+\s+)?\*\s*\*\s*\)\s*\(").ok()?;
     if found.len() > RAW_OFFSETS_ALLOWED {
         return Some(format!(
-            "{}:{} and {} more places read or write memory at a raw offset from a cast pointer",
+            "{}:{} and {} more places read or write memory at a raw offset from a cast pointer{}",
             source.display(),
             line_of(found.first().copied().unwrap_or(0)),
-            found.len() - 1
+            found.len() - 1,
+            // Two of FDNY's answers in a row were refused for calls through a Direct3D object, told
+            // only that memory is reached through structures.
+            if through_table.is_match(body) { format!("; where one of those is called, {}", super::lookup::NOT_A_FUNCTION) } else { String::new() }
         ));
     }
     None
@@ -3034,7 +3039,12 @@ mod tests {
         assert!(machine_shaped(&shaped, "_f").is_some_and(|w| w.contains(":2") && w.contains("edi")));
         let offsets = d.path().join("offsets.c");
         std::fs::write(&offsets, "int g(char *p)\n{\n    *(int *)(p + 0x10) = 1;\n    *(int *)(p + 0x14) = 2;\n    return *(int *)(p + 0x18);\n}\n").unwrap();
-        assert!(machine_shaped(&offsets, "g").is_some_and(|w| w.contains("raw offset")));
+        assert!(machine_shaped(&offsets, "g").is_some_and(|w| w.contains("raw offset") && !w.contains("table")));
+        // A call through an object's table by offset is told how one is written.
+        let calls = d.path().join("calls.c");
+        let call = |at: &str| format!("    v6 = (*(int (__fastcall **)(int))(*(_DWORD *)v5 + {at}))(v5, 8);\n");
+        std::fs::write(&calls, format!("int g(int v5)\n{{\n    int v6;\n{}{}{}    return v6;\n}}\n", call("0x50"), call("0x54"), call("0x58"))).unwrap();
+        assert!(machine_shaped(&calls, "g").is_some_and(|w| w.contains("raw offset") && w.contains("table->Method")));
         let real = d.path().join("real.c");
         std::fs::write(&real, "typedef struct Driver { int a, b, width; } Driver;\nint g(Driver *drv);\nint g(Driver *drv)\n{\n    drv->a = 1;\n    drv->b = 2;\n    return drv->width; /* was edi + 0x18 */\n}\n").unwrap();
         assert_eq!(machine_shaped(&real, "g"), None);

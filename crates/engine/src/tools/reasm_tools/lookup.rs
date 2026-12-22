@@ -286,7 +286,7 @@ pub struct CompilerFacts {
 
 /// Said when what is called has no function type. Three of FDNY's answers for one function failed on
 /// calls through a Direct3D object, with only the compiler's words to go by.
-const NOT_A_FUNCTION: &str = "what is called there isn't declared as a function or a pointer to one. For a call through an object's table of functions (`call *0x14(%edx)` after `mov (%eax),%edx`), declare the table as a struct whose members are pointers to functions, each with its parameters and calling convention (`int (__stdcall *Method)(struct TObject *, int);`, at the offset called), the object as a struct whose first member points to that table, and call `object->table->Method(object, x)`";
+pub(super) const NOT_A_FUNCTION: &str = "what is called there isn't declared as a function or a pointer to one. For a call through an object's table of functions (`call *0x14(%edx)` after `mov (%eax),%edx`), declare the table as a struct whose members are pointers to functions, each with its parameters and calling convention (`int (__stdcall *Method)(struct TObject *, int);`, at the offset called), the object as a struct whose first member points to that table, and call `object->table->Method(object, x)`";
 
 const BLOCK_START: &str = "this compiler's C takes declarations only at the start of a block, before its first statement";
 
