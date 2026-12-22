@@ -51,6 +51,8 @@ const GHIDRA_TYPES: &[(&str, &str)] = &[
     ("ulong", "unsigned long"),
     ("float10", "long double"),
     ("bool", "int"),
+    ("true", "1"),
+    ("false", "0"),
 ];
 
 const C: Language = Language {

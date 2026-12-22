@@ -205,7 +205,10 @@ fn address(s: &str) -> Option<u64> {
 /// `DAT_1001f040`): such a symbol's address is its name's, whatever value was given for it (FDNY's
 /// builder sent every value as `": 268535376"` and the build failed on the first).
 pub(super) fn address_in_name(name: &str) -> Option<u64> {
-    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
+    // `PTR_DAT_1001f29c` is a pointer at that address, and `iRam10114470` a number there.
+    let name = name.strip_prefix("PTR_").filter(|n| n.contains('_')).unwrap_or(name);
+    let ram = || name.split_once("Ram").filter(|(kind, hex)| kind.len() <= 3 && hex.len() >= 8).map(|(_, hex)| hex);
+    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_", "UNK_"].iter().find_map(|p| name.strip_prefix(p)).or_else(ram)?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 

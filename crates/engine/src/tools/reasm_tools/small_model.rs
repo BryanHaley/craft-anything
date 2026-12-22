@@ -384,6 +384,12 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     let mut said: BTreeSet<&str> = BTreeSet::new();
     let mut rest = source;
     while !rest.is_empty() {
+        // A string's words are the program's own: a `byte` in a message isn't a type.
+        if let Some(quoted) = quoted(rest) {
+            out.push_str(&rest[..quoted]);
+            rest = &rest[quoted..];
+            continue;
+        }
         let word = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if word == 0 {
             let c = rest.chars().next().map_or(1, char::len_utf8);
@@ -400,20 +406,58 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
         let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
         out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str()));
-        let data = (name.starts_with("DAT_") || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
+        let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
+        let data = (unnamed || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
+        let ty = || if name.starts_with("PTR_") || through_pointer(source, name) { "int *" } else { "int " };
         if data && said.insert(name) {
             match known {
                 Some(n) if declared.contains(&n.name) => {}
                 Some(n) => match &n.declaration {
                     Some(d) => externs.push_str(&format!("{}\n", d.trim())),
-                    None => externs.push_str(&format!("extern int {};\n", n.name)),
+                    None => externs.push_str(&format!("extern {}{};\n", ty(), n.name)),
                 },
                 None if declared.contains(name) => {}
-                None => externs.push_str(&format!("extern int {name};\n")),
+                None => externs.push_str(&format!("extern {}{name};\n", ty())),
             }
         }
     }
     format!("{externs}{out}")
+}
+
+/// How long the string or character that `source` starts with is, quotes included.
+fn quoted(source: &str) -> Option<usize> {
+    let quote = source.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    for (i, c) in source.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '\n' => return None,
+            c if c == quote => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `source` goes through `name` to what it points at (`*name`, `name[2]`), so it is
+/// declared a pointer. A `*` after a value multiplies.
+fn through_pointer(source: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&source[..at], &source[at + name.len()..]);
+        // Ghidra's `_DAT_…` is the same data.
+        let before = before.strip_suffix('_').unwrap_or(before);
+        if before.ends_with(part) || after.starts_with(part) {
+            return false;
+        }
+        if after.trim_start().starts_with('[') {
+            return true;
+        }
+        let Some(left) = before.trim_end().strip_suffix('*') else { return false };
+        let left = left.trim_end_matches(|c: char| c == '*' || c.is_whitespace());
+        left.is_empty() || left.ends_with(['=', '(', ',', ';', '{', '}', '!', '<', '>', '+', '-', '/', '&', '|', '?', ':', '[']) || left.ends_with("return")
+    })
 }
 
 /// Take an answer's C apart. `wanted`: the function's names (its symbol, its split name); the
@@ -2229,6 +2273,15 @@ mod tests {
         let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
         assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
         assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        // Data read through is a pointer, a product isn't one, and a message's words are left alone.
+        let read = in_split_names(
+            d.path(),
+            "int f(int n) { say(\"a byte\", '\"'); return *DAT_004a9990 + PTR_DAT_004a9994[1] + n * DAT_004a9998 + iRam004a999c; }",
+            c,
+        );
+        for d in ["extern int *DAT_004a9990;", "extern int *PTR_DAT_004a9994;", "extern int DAT_004a9998;", "extern int iRam004a999c;", "\"a byte\", '\"'"] {
+            assert!(read.contains(d), "{d}: {read}");
+        }
         assert!(wider.contains("extern int DAT_004a9999;") && wider.contains("return DAT_004a9999 + g_Camera;"), "{wider}");
         assert!(named.contains("Camera_Reset(g_Camera)") && named.matches("extern int DAT_004a9999;").count() == 1, "{named}");
         assert!(!named.contains("extern int g_Camera") && !named.contains("DAT_004a1234"), "it has its own declaration: {named}");
