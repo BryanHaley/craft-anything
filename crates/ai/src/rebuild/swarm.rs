@@ -131,6 +131,32 @@ fn compiler_tools(engine: &Engine) -> Vec<crate::model::ToolDef> {
     tools
 }
 
+/// Where to read on from a comparison: the first place that decided by something of its own, as
+/// calls to make. FDNY's models were told of the place and compared another pair instead, 86 times
+/// to 2 looks at the code there and none at its values.
+fn read_on(result: &Value) -> Option<String> {
+    let places = result["parts_at"].as_array()?;
+    let place = places.iter().find(|p| p["goes_by_the_answer_of"].is_null()).or_else(|| places.first())?;
+    let function = place["function"].as_str()?;
+    let insns = place["branch"]["instructions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    // The comparison before the branch, with what it compares.
+    let tested = insns.iter().filter_map(Value::as_str).rev().find_map(|i| {
+        let (at, insn) = i.split_once("  ")?;
+        let operands = insn.trim().strip_prefix("cmp ").or_else(|| insn.trim().strip_prefix("test "))?;
+        let mut show: Vec<&str> = Vec::new();
+        for o in operands.split(',').map(|o| o.trim().trim_start_matches("dword ptr ")) {
+            // Numbers say themselves; a part of a register or another size is left to the model.
+            if (o.starts_with('[') || o.len() == 3) && !o.contains(' ') && !show.contains(&o) {
+                show.push(o);
+            }
+        }
+        (!show.is_empty()).then(|| {
+            format!("{} with one of your sources and points {} shows the values it decided by, and ", inside::WATCH_TOOL, json!([{"at": at, "show": show}]))
+        })
+    });
+    Some(format!("{}{} at {function} its code. Neither uses up a comparison.", tested.unwrap_or_default(), inside::EXPLORE_TOOL))
+}
+
 /// What a call to one of the [`compiler_tools`] is, for the activity.
 fn looking(name: &str, input: &Value) -> String {
     let word = |k: &str| input[k].as_str().map(|v| smm::cut(v, 120));
@@ -343,7 +369,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
     };
     let stop = Stop::for_tool(cancel.clone());
     let tools = compiler_tools(engine);
-    let looks_first = if tools.is_empty() { "" } else { smm::LOOK_FIRST };
+    let looks_first = if tools.is_empty() { String::new() } else { smm::look_first(attempts) };
     loop {
         // A pause asked from outside lands between functions.
         if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
@@ -435,12 +461,23 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 }
                 let _held = (name == NOTE_TOOL).then(|| answered.lock().unwrap_or_else(PoisonError::into_inner));
                 match call(name, input) {
-                    Ok(out) => Ok(smm::look_text(&out.to_json()["result"])),
+                    Ok(out) => {
+                        let mut result = out.to_json()["result"].clone();
+                        if let Some(next) = (name == inside::COMPARE_TOOL).then(|| read_on(&result)).flatten() {
+                            result["read_on"] = json!(next);
+                        }
+                        Ok(smm::look_text(&result))
+                    }
                     Err(e) => Err(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
                 }
             };
             let again = !which.is_empty() || job.again.is_some();
-            let look = (again && !tools.is_empty()).then(|| smm::Look { tools: tools.clone(), keeps: NOTE_TOOL, call: &mut call_tool });
+            let look = (again && !tools.is_empty()).then(|| smm::Look {
+                tools: tools.clone(),
+                keeps: NOTE_TOOL,
+                follows: &[inside::EXPLORE_TOOL, inside::WATCH_TOOL],
+                call: &mut call_tool,
+            });
             let mut start_over = |s: &smm::StartOver<'_>| smm::start_over_text(brief, &split.module, &job.more(learned.as_deref()), s) + more;
             smm::session(
                 model.model.as_mut(),
@@ -487,7 +524,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
         if job.first {
-            let more = job.again.as_ref().and_then(Answered::told).map(|t| t + looks_first).unwrap_or_default();
+            let more = job.again.as_ref().and_then(Answered::told).map(|t| t + &looks_first).unwrap_or_default();
             match sitting("", slot, level, &(job.text.clone() + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
@@ -571,7 +608,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                         &job.brief.declarations,
                         &b.declarations,
                     );
-                    Some((t + &more + looks_first + smm::START_FROM_IT, b, more))
+                    Some((t + &more + &looks_first + smm::START_FROM_IT, b, more))
                 }
                 Err(e) => {
                     failed = Some(e);
@@ -1074,6 +1111,18 @@ mod tests {
             let about: Value = serde_json::from_slice(&std::fs::read(dir.join("about").join(s.file_name())).unwrap()).unwrap();
             assert!(about["lane"].is_string() && about["entry"] == "0x1000", "{about}");
         }
+    }
+
+    /// A comparison says where to read on: at the first place that decided something itself, with
+    /// the values its branch tested.
+    #[test]
+    fn a_comparison_says_where_to_read_on() {
+        let r = json!({"parts_at": [
+            {"function": "0x10", "goes_by_the_answer_of": "0x99", "branch": {"instructions": ["0x11  test eax, eax", "0x13  jne 0x20"]}},
+            {"function": "0x40", "goes_by_the_answer_of": null, "branch": {"instructions": ["0x41  mov ecx, edx", "0x43  cmp dword ptr [esi+8], ebx", "0x46  je 0x50"]}}]});
+        let said = read_on(&r).unwrap();
+        assert!(said.contains(r#"[{"at":"0x43","show":["[esi+8]","ebx"]}]"#) && said.contains("native_compiler_explore at 0x40"), "{said}");
+        assert!(read_on(&json!({"parts_at": []})).is_none());
     }
 
     /// An answer the merge put back is told to the lane that does it again, with what it broke; one

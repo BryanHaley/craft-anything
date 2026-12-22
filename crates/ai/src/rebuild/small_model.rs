@@ -79,8 +79,17 @@ const REPEATS: u32 = 3;
 const FLAT_ANSWERS: u32 = 3;
 /// Looks inside the compiler a session has, and the most of what one says that goes back.
 const LOOKS: u32 = 12;
+/// The answers [`LOOKS`] are for: a session given more has more in proportion.
+const LOOKS_FOR: u32 = 8;
 const LOOK_BYTES: usize = 16 * 1024;
-/// Looks refused before an answer that cost it nothing: FDNY's second sessions each lost half
+/// Of those, the most before an answer: FDNY's second sessions spent all twelve before their first,
+/// with none left to look at what came of it.
+const LOOKS_AT_ONCE: u32 = 3;
+/// Looks further into what one showed, before an answer: they are quick, and count for none.
+const FOLLOWS_AT_ONCE: u32 = 4;
+/// Looks whose sources didn't compile that count for none.
+const FAILED_LOOKS: u32 = 4;
+/// Messages of refused looks before an answer that cost it nothing: FDNY's second sessions each lost half
 /// their answers to asking again after their last look.
 const REFUSED: u32 = 2;
 /// The most of a build's errors one message quotes.
@@ -254,6 +263,8 @@ pub(super) struct Look<'a> {
     pub tools: Vec<crate::model::ToolDef>,
     /// The one that keeps what was learned, which is no look.
     pub keeps: &'static str,
+    /// Those that look further into what another showed.
+    pub follows: &'static [&'static str],
     /// Calls one: what it answered, or why it couldn't.
     pub call: &'a mut dyn FnMut(&str, Value) -> Result<String, String>,
 }
@@ -333,6 +344,11 @@ fn repeat_text(earlier: &Given) -> String {
     )
 }
 
+/// The looks a session of `attempts` answers has.
+fn looks_for(attempts: u32) -> u32 {
+    LOOKS.max(attempts.saturating_mul(LOOKS) / LOOKS_FOR)
+}
+
 /// One function's session, apart from the files, which `hands` sees to.
 pub(super) fn session(
     model: &mut dyn ChatModel,
@@ -344,8 +360,11 @@ pub(super) fn session(
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
     let Hands { build, look_up, heard, language, first, found, look, start_over, wait } = hands;
-    let (tools, keeps, mut call) = look.map_or((Vec::new(), "", None), |l| (l.tools, l.keeps, Some(l.call)));
-    let (mut looks, mut refused, mut notes) = (0u32, 0u32, 0u32);
+    let (tools, keeps, follows, mut call) = look.map_or((Vec::new(), "", &[][..], None), |l| (l.tools, l.keeps, l.follows, Some(l.call)));
+    let (mut looks, mut refused, mut notes, mut failed_looks) = (0u32, 0u32, 0u32, 0u32);
+    let most = looks_for(attempts);
+    // Looks, and looks further, since the last answer.
+    let (mut since, mut further) = (0u32, 0u32);
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -425,26 +444,40 @@ pub(super) fn session(
             // The message goes back whole, as servers want what they sent with a call.
             messages.push(r.message);
             let mut results = Vec::new();
-            let before = refused;
+            let mut turned_away = false;
             for (id, name, input) in uses {
                 let (said, left) = if name == keeps && notes < LOOKS {
                     notes += 1;
                     (call(&name, input), String::new())
-                } else if looks >= LOOKS {
-                    refused += 1;
-                    (
-                        Err(format!("This session has no looks left. Answer now with the function's source ({} answers left).", attempts - answers)),
-                        String::new(),
-                    )
-                } else {
-                    looks += 1;
-                    let left = match LOOKS - looks {
-                        0 => format!(
-                            "\nThat was the last look this session has. If it taught you a rule that holds for other functions, keep it with {keeps}, then answer with the function's source."
-                        ),
-                        n => format!("\n({n} looks left.)"),
+                } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
+                    further += 1;
+                    (call(&name, input), String::new())
+                } else if looks >= most || since >= LOOKS_AT_ONCE || follows.contains(&name.as_str()) {
+                    turned_away = true;
+                    let why = if looks >= most {
+                        "This session has no looks left. Answer now with the function's source"
+                    } else {
+                        "That is enough looking for one answer. Answer now with the function's source, changed by what you saw: its score says whether you read it right, and you can look again after it"
                     };
-                    (call(&name, input), left)
+                    (Err(format!("{why} ({} answers left).", attempts - answers)), String::new())
+                } else {
+                    let said = call(&name, input);
+                    if said.is_err() && failed_looks < FAILED_LOOKS {
+                        // Sources that didn't compile showed nothing.
+                        failed_looks += 1;
+                        (said, "\n(That used up no look.)".to_string())
+                    } else {
+                        looks += 1;
+                        since += 1;
+                        let left = match (most - looks, LOOKS_AT_ONCE - since) {
+                            (0, _) => format!(
+                                "\nThat was the last look this session has. If it taught you a rule that holds for other functions, keep it with {keeps}, then answer with the function's source."
+                            ),
+                            (n, 0) => format!("\n({n} looks left, for after your next answer.)"),
+                            (n, now) => format!("\n({n} looks left, {} before your next answer.)", now.min(n)),
+                        };
+                        (said, left)
+                    }
                 };
                 let is_error = said.is_err();
                 let content = said.unwrap_or_else(|e| e);
@@ -452,12 +485,16 @@ pub(super) fn session(
             }
             messages.push(Msg { role: Speaker::User, blocks: results });
             // One that goes on asking instead of answering uses up its answers.
-            if refused > before && refused > REFUSED {
-                answers += 1;
+            if turned_away {
+                refused += 1;
+                if refused > REFUSED {
+                    answers += 1;
+                }
             }
             continue;
         }
-        refused = 0;
+        let looked = since + further > 0;
+        (refused, since, further) = (0, 0, 0);
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -518,6 +555,15 @@ pub(super) fn session(
                         ended!(true, None);
                     }
                     let best_note = best.as_ref().filter(|_| !better).map(|b| format!(" (the best so far: {} of {})", b.matched, b.out_of)).unwrap_or_default();
+                    // What a look taught is worth keeping when it turned out right.
+                    let keep = if better && looked && !keeps.is_empty() {
+                        format!(
+                            "\nThat is better than before you looked in the compiler. If a rule of the compiler's explains it that would hold for other functions, keep it with {keeps}."
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let told = told + &keep;
                     format!(
                         "It compiled: {matched} of {out_of} instructions match{best_note}.{told}\nChange the source where they differ and answer with the whole function again."
                     )
@@ -1255,7 +1301,12 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
 
 /// What a second session is told of the tools it has: from the second try at a function on, why
 /// the compiler chose otherwise is worth more than another guess.
-pub(super) const LOOK_FIRST: &str = "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. native_compiler_explore reads the compiler's own code, and native_compiler_watch shows its values as it compiles. You have 12 looks for the whole session, so make each settle something, and stop once you know what to change. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n";
+pub(super) fn look_first(attempts: u32) -> String {
+    let looks = looks_for(attempts);
+    format!(
+        "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. Its answer names the place that decided: read on there before comparing another pair, native_compiler_watch for the values it decided by and native_compiler_explore for the function's code. Those two are free; you have {looks} comparisons for the whole session, at most 3 before each answer, so make each settle something, then answer and see whether you read it right. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n"
+    )
+}
 
 /// What ends a second session's first message.
 pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to.";
@@ -2106,7 +2157,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: None,
                 found: None,
-                look: Some(Look { tools, keeps: "native_match_note", call: &mut call }),
+                look: Some(Look { tools, keeps: "native_match_note", follows: &["native_compiler_watch"], call: &mut call }),
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
@@ -2114,7 +2165,7 @@ mod tests {
             (ended, called, model.seen)
         };
         let (ended, called, seen) = go(2);
-        assert!(ended.matched && (ended.answers, ended.looks, called) == (1, 2, 2), "{ended:?}");
+        assert!(ended.matched && (ended.answers, ended.looks, called) == (1, 1, 2), "{ended:?}");
         let results: Vec<(String, bool)> = seen[2]
             .iter()
             .flat_map(|m| &m.blocks)
@@ -2123,22 +2174,27 @@ mod tests {
         assert!(results[0].0.contains("compare saw") && !results[0].1 && results[1].0.starts_with("no such place\n") && results[1].1, "{results:?}");
         let told = look_text(&json!({"deciding_function": "int f()\n{\n}".repeat(9), "summary": "They part at 0x10.", "none": null}));
         assert!(told.starts_with("summary: They part at 0x10.\ndeciding_function: int f()\n{"), "{told}");
-        let (ended, called, _) = go(500);
-        assert!(!ended.matched && ended.answers == 2 && called == LOOKS as usize, "{ended:?}");
-        // Asked for a look too many, it still has all its answers.
-        let (ended, called, seen) = go(LOOKS + REFUSED);
-        assert!(ended.matched && ended.answers == 1 && called == LOOKS as usize, "{ended:?}");
-        let last = seen
-            .last()
-            .unwrap()
-            .iter()
-            .flat_map(|m| &m.blocks)
-            .filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.as_str()) } else { None })
-            .collect::<Vec<_>>();
+        // Three before an answer, then it is told to give one; that costs none of its answers.
+        let results = |seen: &[Vec<Msg>]| {
+            seen.last()
+                .unwrap()
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.clone()) } else { None })
+                .collect::<Vec<_>>()
+        };
+        // The second look fails, so a fourth call is the third that counts.
+        let (ended, called, seen) = go(LOOKS_AT_ONCE + 1 + REFUSED);
+        assert!(ended.matched && ended.answers == 1 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+        let told = results(&seen);
+        assert!(told[0].contains("11 looks left, 2 before your next answer") && told[1].contains("used up no look"), "{told:?}");
         assert!(
-            last[0].contains("11 looks left") && last[LOOKS as usize - 1].contains("native_match_note") && last[LOOKS as usize].contains("2 answers left"),
-            "{last:?}"
+            told[3].contains("9 looks left, for after your next answer") && told[4].contains("enough looking") && told[4].contains("2 answers left"),
+            "{told:?}"
         );
+        // One that goes on asking instead still comes to the session's end.
+        let (ended, called, _) = go(500);
+        assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
     }
 
     /// An answer whose class doesn't hold up beside another function's is kept with a copy of its
