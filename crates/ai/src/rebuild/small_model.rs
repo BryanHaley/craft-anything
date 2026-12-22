@@ -701,7 +701,15 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
     if !b.data.is_empty() {
         p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
         for d in &b.data {
+            if let Some(text) = &d.text {
+                p.push_str(&format!("- {} at {:#x}: the string {text:?}. Write the string itself where it is used, as its author did.\n", d.name, d.address));
+                continue;
+            }
             match &d.declaration {
+                Some(decl) if d.settled => p.push_str(&format!(
+                    "- {} at {:#x}: `{decl}` (settled by the calls made on it: the C so far may still use an earlier guess at its type, which is wrong)\n",
+                    d.name, d.address
+                )),
                 Some(decl) => p.push_str(&format!("- {} at {:#x}: `{decl}`\n", d.name, d.address)),
                 None => p.push_str(&format!("- {} at {:#x}: declare it extern, with its type\n", d.name, d.address)),
             }
@@ -827,7 +835,8 @@ pub(super) struct Tried {
 /// to: one that ended without matching before gets one session more. 1: the functions of other
 /// libraries by name, their headers, and the methods called through an object's table.
 /// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
-const BRIEF: u32 = 3;
+/// 4: the types of the objects they are called on, and the text of its strings.
+const BRIEF: u32 = 4;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()

@@ -64,6 +64,8 @@ pub struct TableCall {
     pub methods: Vec<String>,
     /// The methods' names alone.
     names: Vec<String>,
+    /// Every interface that has one of them there, each version its own.
+    interfaces: BTreeSet<String>,
 }
 
 /// The folders the split's compiler looks for `<…>` headers in, when it runs here.
@@ -155,7 +157,7 @@ impl Headers {
     /// `asm` with what these headers and the import `slots` say of a line written after it: the
     /// method a call through a table is, the function a slot's address is of, and the one a register
     /// loaded from a slot calls. Said apart from the assembly, FDNY's builder didn't connect them.
-    pub fn annotated(&self, asm: &str, slots: &BTreeMap<u64, (String, Option<String>)>) -> String {
+    pub fn annotated(&self, asm: &str, slots: &BTreeMap<u64, (String, Option<String>)>, strings: &BTreeMap<u64, String>) -> String {
         let named: BTreeMap<usize, TableCall> = self.named_calls(asm).into_iter().collect();
         let slot = |code: &str| -> Option<&str> {
             let hex: String = code.split_once("A_")?.1.chars().take_while(char::is_ascii_hexdigit).collect();
@@ -173,7 +175,8 @@ impl Headers {
             } else if word.starts_with("call") {
                 slot(rest).or_else(|| held.get(rest.trim().trim_start_matches('*')).copied()).map(str::to_string)
             } else {
-                slot(rest).map(|n| format!("the address of {n}"))
+                let text = address_given(rest).and_then(|a| strings.get(&a)).map(|s| shortened(s));
+                slot(rest).map(|n| format!("the address of {n}")).or(text)
             };
             if !word.starts_with(['c', 't']) && !word.starts_with("push") && to.starts_with('%') {
                 match slot(rest).filter(|_| word.starts_with("mov")) {
@@ -187,6 +190,60 @@ impl Headers {
             out.push('\n');
         }
         out
+    }
+
+    /// The interface of each object the function keeps a pointer to in the program's data, by the
+    /// pointer's address: the newest that has every method called through it, when they are all of
+    /// one interface and its versions. FDNY's builder kept to an earlier answer's made-up type for
+    /// its surfaces, which the calls made on them settle.
+    pub fn objects(&self, asm: &str) -> BTreeMap<u64, String> {
+        /// What a register holds: the object at an address in the data, or that object's table.
+        #[derive(Clone, Copy)]
+        enum Held {
+            Object(u64),
+            Table(u64),
+        }
+        let named: BTreeMap<usize, TableCall> = self.named_calls(asm).into_iter().collect();
+        let mut held: BTreeMap<&str, Held> = BTreeMap::new();
+        let mut fits: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        for (i, line) in asm.lines().enumerate() {
+            let code = line.split_once("*/").map_or(line, |(_, c)| c).trim();
+            let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+            if word.starts_with("call") {
+                let through = rest.split_once('(').and_then(|(_, r)| r.trim().strip_suffix(')'));
+                if let (Some(call), Some(Held::Table(at))) = (named.get(&i), through.and_then(|r| held.get(r)).copied()) {
+                    fits.entry(at).and_modify(|f| f.retain(|n| call.interfaces.contains(n))).or_insert_with(|| call.interfaces.clone());
+                }
+                // What a call leaves in these is its own.
+                for r in ["%eax", "%ecx", "%edx"] {
+                    held.remove(r);
+                }
+                continue;
+            }
+            let Some((from, to)) = rest.rsplit_once(',').map(|(f, t)| (f.trim(), t.trim())).filter(|(_, t)| t.starts_with('%')) else { continue };
+            if ["cmp", "test", "push"].iter().any(|w| word.starts_with(w)) {
+                continue;
+            }
+            let moved = ["mov", "movl", "mov.s"].contains(&word);
+            let now = match from {
+                _ if !moved => None,
+                f if f.starts_with("A_") => u64::from_str_radix(&f[2..], 16).ok().map(Held::Object),
+                f if f.starts_with('%') => held.get(f).copied(),
+                f => match f.strip_prefix('(').and_then(|r| r.strip_suffix(')')).and_then(|r| held.get(r)) {
+                    Some(Held::Object(at)) => Some(Held::Table(*at)),
+                    _ => None,
+                },
+            };
+            match now {
+                Some(h) => held.insert(to, h),
+                None => held.remove(to),
+            };
+        }
+        let version = |n: &str| n[n.trim_end_matches(|c: char| c.is_ascii_digit()).len()..].parse::<u32>().unwrap_or(1);
+        fits.into_iter()
+            .filter(|(_, f)| f.iter().map(|n| n.trim_end_matches(|c: char| c.is_ascii_digit())).collect::<BTreeSet<_>>().len() == 1)
+            .filter_map(|(at, f)| Some((at, f.into_iter().max_by_key(|n| version(n))?)))
+            .collect()
     }
 
     /// Each line that calls through an object's table, with its call.
@@ -209,6 +266,7 @@ impl Headers {
                 let family = interface.trim_end_matches(|c: char| c.is_ascii_digit());
                 families.entry((family, &method.name)).or_default().push((interface[family.len()..].parse().unwrap_or(1), method));
             }
+            let having: BTreeSet<String> = fit.iter().filter(|(_, _, n)| *n == arguments).map(|(i, _, _)| (*i).clone()).collect();
             let names: BTreeSet<String> = families.keys().take(METHODS).map(|(_, m)| (*m).to_string()).collect();
             let methods = families.into_iter().take(METHODS).map(|((family, method), mut versions)| {
                 versions.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(*v));
@@ -219,7 +277,7 @@ impl Headers {
                 let older = if older.is_empty() { String::new() } else { format!(" (or {} *)", older.join(" *, ")) };
                 format!("{newest} *object{older}: object->lpVtbl->{method}(object{parameters})")
             });
-            let call = TableCall { offset, arguments, methods: methods.collect(), names: names.into_iter().collect() };
+            let call = TableCall { offset, arguments, methods: methods.collect(), names: names.into_iter().collect(), interfaces: having };
             if !call.methods.is_empty() {
                 out.push((line, call));
             }
@@ -257,6 +315,18 @@ fn calls_through_tables(asm: &str) -> Vec<(usize, u64, usize, usize)> {
         }
     }
     out
+}
+
+/// The address an operand gives as itself, not what is there: `$A_10017830`.
+fn address_given(operands: &str) -> Option<u64> {
+    let hex: String = operands.split_once("$A_")?.1.chars().take_while(char::is_ascii_hexdigit).collect();
+    u64::from_str_radix(&hex, 16).ok()
+}
+
+/// A string as C writes it, its beginning when it is long.
+fn shortened(text: &str) -> String {
+    let short: String = text.chars().take(60).collect();
+    format!("{:?}{}", short, if short.len() < text.len() { "…" } else { "" }).replace("*/", "* /")
 }
 
 /// The offset in `*0x58(%eax)`: through a register and nothing else.
@@ -364,10 +434,35 @@ mod tests {
         std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
         let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
         let slots = BTreeMap::from([(0x1001_5124, ("SetRect".to_string(), None))]);
-        let asm = "f:\n/* 1 */\tmov A_10015124,%esi\n/* 2 */\tcall *%esi\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n/* 5 */\tcalll *A_10015124\n/* 6 */\tmov %eax,%esi\n/* 7 */\tcall *%esi\n/* 8 */\tmov A_10020000,%eax\n";
-        let said: Vec<Option<String>> = h.annotated(asm, &slots).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
-        let expected = [None, Some("the address of SetRect */"), Some("SetRect */"), None, Some("Release */"), Some("SetRect */"), None, None, None];
+        let asm = "f:\n/* 1 */\tmov A_10015124,%esi\n/* 2 */\tcall *%esi\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n/* 5 */\tcalll *A_10015124\n/* 6 */\tmov %eax,%esi\n/* 7 */\tcall *%esi\n/* 8 */\tmov A_10020000,%eax\n/* 9 */\tpush $A_10020000\n";
+        let strings = BTreeMap::from([(0x1002_0000, "Lost.\n".to_string())]);
+        let said: Vec<Option<String>> = h.annotated(asm, &slots, &strings).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
+        let expected = [
+            None,
+            Some("the address of SetRect */"),
+            Some("SetRect */"),
+            None,
+            Some("Release */"),
+            Some("SetRect */"),
+            None,
+            None,
+            None,
+            Some("\"Lost.\\n\" */"),
+        ];
         assert_eq!(said.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
+    }
+
+    /// An object kept in the data has the interface that every call made on it fits; one whose
+    /// calls several unrelated ones fit has none said.
+    #[test]
+    fn an_objects_interface_is_the_one_its_calls_fit() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
+        let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
+        let release = "/* 2 */\tmov (%eax),%ecx\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n";
+        let blt = "/* 5 */\tmov A_10020000,%edx\n/* 6 */\tmov (%edx),%eax\n/* 7 */\tpush $0\n/* 8 */\tpush $0\n/* 9 */\tpush $0\n/* a */\tpush $0\n/* b */\tpush $0\n/* c */\tpush %edx\n/* d */\tcalll *0xc(%eax)\n";
+        let asm = format!("f:\n/* 1 */\tmov A_10020000,%eax\n{release}{blt}/* e */\tmov A_10030000,%eax\n{release}");
+        assert_eq!(h.objects(&asm), BTreeMap::from([(0x1002_0000, "ISurface7".to_string())]));
     }
 
     /// A type is found in a header in place or one it includes, however it is defined; a use of the

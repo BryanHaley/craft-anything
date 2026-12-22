@@ -884,9 +884,31 @@ pub struct DataRef {
     pub address: u64,
     /// The name to declare it by, one the hybrid build links.
     pub name: String,
-    /// Its declaration, when an earlier answer gave one.
+    /// Its declaration, when an earlier answer gave one, or the calls made on the object it holds
+    /// settle it (`settled`).
     pub declaration: Option<String>,
+    pub settled: bool,
+    /// The text there, when it is a string the function takes the address of.
+    pub text: Option<String>,
 }
+
+/// The strings `asm` takes the addresses of (`push $A_10017830`) in `data` (the original program).
+/// Without them FDNY's builder guessed at what its messages said, and at the arguments they take.
+pub fn strings_used(asm: &str, data: &[u8]) -> BTreeMap<u64, String> {
+    let (Ok(bin), Ok(re)) = (craft_anything_formats::parse_binary(data), regex::Regex::new(r"\$A_([0-9a-f]{4,16})\b")) else { return BTreeMap::new() };
+    let text = |address: u64| -> Option<String> {
+        let s = bin.sections.iter().find(|s| !s.exec && address >= s.addr && address - s.addr < s.file_size)?;
+        let at = usize::try_from(s.file_offset? + (address - s.addr)).ok()?;
+        let bytes = data.get(at..)?;
+        let bytes = bytes.get(..bytes.iter().take(STRING_BYTES).position(|b| *b == 0)?)?;
+        let said = bytes.iter().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | b' '..=b'~')) && bytes.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 2;
+        said.then(|| String::from_utf8_lossy(bytes).into_owned())
+    };
+    re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter_map(|a| Some((a, text(a)?))).collect()
+}
+
+/// The longest string given.
+const STRING_BYTES: usize = 1024;
 
 /// A function of another library's the brief's function calls, through the pointer the system puts
 /// at `address` for it.
@@ -1270,14 +1292,28 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let imports: Vec<ImportRef> =
         used.iter().filter_map(|a| slots.get(a).map(|(name, library)| ImportRef { address: *a, name: name.clone(), library: library.clone() })).collect();
     let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
-    let data: Vec<DataRef> = used
+    let strings = std::fs::read(folder.join("original.bin")).map(|d| strings_used(&asm, &d)).unwrap_or_default();
+    let objects = headers.objects(&asm);
+    let mut data: Vec<DataRef> = used
         .into_iter()
         .filter(|a| !slots.contains_key(a))
         .map(|a| match table.get(&a).filter(|n| n.from != NameFrom::Split) {
-            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone() },
-            None => DataRef { address: a, name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")), declaration: None },
+            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone(), settled: false, text: strings.get(&a).cloned() },
+            None => DataRef {
+                address: a,
+                name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")),
+                declaration: None,
+                settled: false,
+                text: strings.get(&a).cloned(),
+            },
         })
         .collect();
+    for d in &mut data {
+        if let Some(interface) = objects.get(&d.address) {
+            d.declaration = Some(format!("extern {interface} *{};", d.name));
+            d.settled = true;
+        }
+    }
     // What it uses, and the types the declarations given for those name.
     let mut wanted: BTreeSet<String> = calls.iter().map(|c| c.name.clone()).chain(data.iter().map(|d| d.name.clone())).collect();
     for d in calls.iter().filter_map(|c| c.prototype.as_deref()).chain(data.iter().filter_map(|d| d.declaration.as_deref())) {
@@ -1288,6 +1324,9 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     }
     let mut declarations = declarations_for(&matched_h, &wanted);
     declarations.extend(declarations_for(context, &wanted).into_iter().filter(|d| d.starts_with("struct") || d.starts_with("typedef")));
+    // An earlier answer's guess at data whose type is settled, or that is a string, isn't repeated.
+    let known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
+    declarations.retain(|d| !items(d).first().is_some_and(|i| known.contains(&i.key)));
     let program_cpp = split_is_cpp(folder);
     let source_name = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let language = if compiled_as_cpp(&source_name, program_cpp) { "C++" } else { "C" };
@@ -1308,7 +1347,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     Ok(Brief {
         next: next.clone(),
         symbol,
-        asm: cut(&headers.annotated(&asm, &slots), ASM_BYTES),
+        asm: cut(&headers.annotated(&asm, &slots, &strings), ASM_BYTES),
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
