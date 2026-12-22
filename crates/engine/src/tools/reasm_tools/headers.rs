@@ -57,6 +57,8 @@ pub struct TableCall {
     pub offset: u64,
     pub arguments: usize,
     pub methods: Vec<String>,
+    /// The methods' names alone.
+    names: Vec<String>,
 }
 
 /// The folders the split's compiler looks for `<…>` headers in, when it runs here.
@@ -112,13 +114,61 @@ impl Headers {
     /// The calls through an object's table in a function's disassembly that these headers have a
     /// method for.
     pub fn table_calls(&self, asm: &str) -> Vec<TableCall> {
+        let mut out: Vec<TableCall> = Vec::new();
+        for (_, call) in self.named_calls(asm) {
+            if !out.contains(&call) {
+                out.push(call);
+            }
+        }
+        out
+    }
+
+    /// `asm` with what these headers and the import `slots` say of a line written after it: the
+    /// method a call through a table is, the function a slot's address is of, and the one a register
+    /// loaded from a slot calls. Said apart from the assembly, FDNY's builder didn't connect them.
+    pub fn annotated(&self, asm: &str, slots: &BTreeMap<u64, (String, Option<String>)>) -> String {
+        let named: BTreeMap<usize, TableCall> = self.named_calls(asm).into_iter().collect();
+        let slot = |code: &str| -> Option<&str> {
+            let hex: String = code.split_once("A_")?.1.chars().take_while(char::is_ascii_hexdigit).collect();
+            slots.get(&u64::from_str_radix(&hex, 16).ok()?).map(|(n, _)| n.as_str())
+        };
+        let mut held: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut out = String::with_capacity(asm.len() + 512);
+        for (i, line) in asm.lines().enumerate() {
+            out.push_str(line);
+            let code = line.split_once("*/").map_or(line, |(_, c)| c).trim();
+            let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+            let to = rest.rsplit(',').next().unwrap_or_default().trim();
+            let said = if let Some(call) = named.get(&i) {
+                Some(call.names.join(" or "))
+            } else if word.starts_with("call") {
+                slot(rest).or_else(|| held.get(rest.trim().trim_start_matches('*')).copied()).map(str::to_string)
+            } else {
+                slot(rest).map(|n| format!("the address of {n}"))
+            };
+            if !word.starts_with(['c', 't']) && !word.starts_with("push") && to.starts_with('%') {
+                match slot(rest).filter(|_| word.starts_with("mov")) {
+                    Some(n) => held.insert(to, n),
+                    None => held.remove(to),
+                };
+            }
+            if let Some(said) = said {
+                out.push_str(&format!(" /* {said} */"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Each line that calls through an object's table, with its call.
+    fn named_calls(&self, asm: &str) -> Vec<(usize, TableCall)> {
         let calls = calls_through_tables(asm);
         if calls.is_empty() {
             return Vec::new();
         }
         let interfaces = self.interfaces();
-        let mut out: Vec<TableCall> = Vec::new();
-        for (offset, least, most) in calls {
+        let mut out: Vec<(usize, TableCall)> = Vec::new();
+        for (line, offset, least, most) in calls {
             let Ok(slot) = usize::try_from(offset / 4) else { continue };
             let there = interfaces.iter().filter_map(|(i, methods)| methods.get(slot).map(|m| (i, m, m.parameters.len() + 1)));
             let fit: Vec<(&String, &Method, usize)> = there.filter(|(_, _, n)| (least..=most).contains(n)).collect();
@@ -130,6 +180,7 @@ impl Headers {
                 let family = interface.trim_end_matches(|c: char| c.is_ascii_digit());
                 families.entry((family, &method.name)).or_default().push((interface[family.len()..].parse().unwrap_or(1), method));
             }
+            let names: BTreeSet<String> = families.keys().take(METHODS).map(|(_, m)| (*m).to_string()).collect();
             let methods = families.into_iter().take(METHODS).map(|((family, method), mut versions)| {
                 versions.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(*v));
                 let of = |v: u32| if v == 1 { family.to_string() } else { format!("{family}{v}") };
@@ -139,24 +190,24 @@ impl Headers {
                 let older = if older.is_empty() { String::new() } else { format!(" (or {} *)", older.join(" *, ")) };
                 format!("{newest} *object{older}: object->lpVtbl->{method}(object{parameters})")
             });
-            let call = TableCall { offset, arguments, methods: methods.collect() };
-            if !call.methods.is_empty() && !out.contains(&call) {
-                out.push(call);
+            let call = TableCall { offset, arguments, methods: methods.collect(), names: names.into_iter().collect() };
+            if !call.methods.is_empty() {
+                out.push((line, call));
             }
         }
         out
     }
 }
 
-/// Each `call *0x58(%eax)` in x86 assembly as the split writes it: the offset, and the least and
+/// Each `call *0x58(%eax)` in x86 assembly as the split writes it: its line, the offset, and the least and
 /// most arguments it can have: what is pushed since the call before it, less the registers a
 /// function saves before its first call.
-fn calls_through_tables(asm: &str) -> Vec<(u64, usize, usize)> {
+fn calls_through_tables(asm: &str) -> Vec<(usize, u64, usize, usize)> {
     let mut out = Vec::new();
     let (mut pushed, mut saves) = (0usize, 0usize);
     let mut saved: BTreeSet<&str> = BTreeSet::new();
     let mut called = false;
-    for line in asm.lines() {
+    for (i, line) in asm.lines().enumerate() {
         // `/* 1000424f */	calll *0x58(%eax)`
         let code = line.split_once("*/").map_or(line, |(_, c)| c).trim();
         let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
@@ -168,7 +219,7 @@ fn calls_through_tables(asm: &str) -> Vec<(u64, usize, usize)> {
             }
             "call" | "calll" => {
                 if let Some(offset) = table_offset(rest) {
-                    out.push((offset, pushed.saturating_sub(saves).max(1), pushed));
+                    out.push((i, offset, pushed.saturating_sub(saves).max(1), pushed));
                 }
                 (pushed, saves) = (0, 0);
                 called = true;
@@ -261,6 +312,20 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// What a line calls is written after it: a method, an import, and an import held in a register
+    /// until something else is put there.
+    #[test]
+    fn calls_are_named_where_they_are_made() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
+        let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
+        let slots = BTreeMap::from([(0x1001_5124, ("SetRect".to_string(), None))]);
+        let asm = "f:\n/* 1 */\tmov A_10015124,%esi\n/* 2 */\tcall *%esi\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n/* 5 */\tcalll *A_10015124\n/* 6 */\tmov %eax,%esi\n/* 7 */\tcall *%esi\n/* 8 */\tmov A_10020000,%eax\n";
+        let said: Vec<Option<String>> = h.annotated(asm, &slots).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
+        let expected = [None, Some("the address of SetRect */"), Some("SetRect */"), None, Some("Release */"), Some("SetRect */"), None, None, None];
+        assert_eq!(said.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
     }
 
     /// The headers in place are listed once however they are spelled, and one the imports call for

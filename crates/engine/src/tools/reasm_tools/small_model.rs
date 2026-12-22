@@ -223,7 +223,11 @@ fn pointer_name(s: &str, open: usize) -> Option<String> {
     {
         return None;
     }
-    let after = inner[star + 1..close].trim();
+    // `(__cdecl **Handler)` and `(* const Handler)` are pointers too.
+    let mut after = inner[star + 1..close].trim();
+    while let Some(rest) = after.strip_prefix('*').or_else(|| after.strip_prefix("const ")).or_else(|| after.strip_prefix("volatile ")) {
+        after = rest.trim_start();
+    }
     let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     (!name.is_empty()).then_some(name)
 }
@@ -1253,7 +1257,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     Ok(Brief {
         next: next.clone(),
         symbol,
-        asm: cut(&asm, ASM_BYTES),
+        asm: cut(&headers.annotated(&asm, &slots), ASM_BYTES),
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
@@ -2450,6 +2454,9 @@ mod tests {
         let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
         assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
         assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        // A pointer to a pointer to a function is declared by its name, however it is written.
+        let pointers = "extern int (__fastcall **DAT_004a7780)();\nextern int (__cdecl *const DAT_004a7784)(int);\n";
+        assert_eq!(items(pointers).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["decl DAT_004a7780", "decl DAT_004a7784"]);
         // An answer's own data that nothing declares is declared, and what is declared left alone.
         let mut answer = parse_answer("int f(void) { return DAT_004a7770 + DAT_004a7774[2] + g_Camera; }", &["f"]).unwrap();
         assert_eq!(declare_missing(d.path(), &mut answer), ["DAT_004a7770", "DAT_004a7774"]);

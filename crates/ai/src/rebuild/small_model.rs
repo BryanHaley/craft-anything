@@ -810,8 +810,8 @@ pub(super) struct Tried {
 /// What a brief knows, counted up when it learns something that changes what a function can come
 /// to: one that ended without matching before gets one session more. 1: the functions of other
 /// libraries by name, their headers, and the methods called through an object's table.
-/// 2: those as whole calls, with their parameters.
-const BRIEF: u32 = 2;
+/// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
+const BRIEF: u32 = 3;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
