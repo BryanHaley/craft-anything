@@ -284,6 +284,10 @@ pub struct CompilerFacts {
     pub errors: &'static [ErrorNote],
 }
 
+/// Said when what is called has no function type. Three of FDNY's answers for one function failed on
+/// calls through a Direct3D object, with only the compiler's words to go by.
+const NOT_A_FUNCTION: &str = "what is called there isn't declared as a function or a pointer to one. For a call through an object's table of functions (`call *0x14(%edx)` after `mov (%eax),%edx`), declare the table as a struct whose members are pointers to functions, each with its parameters and calling convention (`int (__stdcall *Method)(struct TObject *, int);`, at the offset called), the object as a struct whose first member points to that table, and call `object->table->Method(object, x)`";
+
 const BLOCK_START: &str = "this compiler's C takes declarations only at the start of a block, before its first statement";
 
 /// The compilers known.
@@ -294,6 +298,7 @@ pub const COMPILERS: &[CompilerFacts] = &[
         optimiser: Some("c2.dll"),
         errors: &[
             ErrorNote { says: r"C2143[^\n]*missing ';' before 'type'", languages: &["C"], means: BLOCK_START },
+            ErrorNote { says: r"C2064", languages: &["C", "C++"], means: NOT_A_FUNCTION },
             ErrorNote {
                 says: r"C2275",
                 languages: &["C"],
@@ -395,6 +400,7 @@ mod tests {
         assert!(notes("msvc", "C", out).iter().any(|n| n.contains("start of a block")));
         assert!(notes("msvc", "C++", out).is_empty(), "C++ takes them anywhere");
         assert!(notes("msvc", "C", "error C2143: syntax error : missing ')' before ';'").is_empty());
+        assert!(notes("msvc", "C", "x.c(9) : error C2064: term does not evaluate to a function").iter().any(|n| n.contains("table->Method")));
         assert!(!notes("agbcc", "C", "a.c:3: parse error before `int'").is_empty());
         assert!(notes("watcom", "C", out).is_empty());
         for e in COMPILERS.iter().flat_map(|c| c.errors) {
