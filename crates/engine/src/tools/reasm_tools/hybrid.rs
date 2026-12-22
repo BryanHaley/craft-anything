@@ -805,10 +805,13 @@ pub(crate) const SPLIT_ASM_MACRO: &str = "INCLUDE_ASM";
 const HYBRID_DEFINE: &str = "CRAFT_HYBRID";
 
 /// The processor's register names, which name nothing in a program's own source.
-const REGISTER_NAMES: &[&str] = &[
-    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "ax", "bx", "cx", "dx", "al", "ah", "bl",
-    "bh", "cl", "ch", "dl", "dh", "st0",
-];
+const REGISTER_NAMES: &[&str] = &["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "st0"];
+
+/// The short ones, which programs use for themselves too: `cx` and `cy` are a width and a height to
+/// Windows, `dx` a distance, `ch` a character. This many different ones in a function are registers.
+/// FDNY's first answer to call SetWindowLongA and SetWindowPos by name was refused for its `cx`.
+const SHORT_REGISTER_NAMES: &[&str] = &["ax", "bx", "cx", "dx", "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"];
+const SHORT_NAMES_ARE_REGISTERS: usize = 3;
 
 /// How many reads or writes through a raw offset (`*(int *)(p + 0x14)`, `*((int *)p + 5)`) one
 /// function may make before it counts as the machine's memory rather than the program's types.
@@ -870,7 +873,9 @@ fn machine_shaped(source: &Path, symbol: &str) -> Option<String> {
     let name = regex::Regex::new(r"[A-Za-z_]\w*").ok()?;
     let block = regex::Regex::new(r"(?s)\b(?:__asm__|__asm|_asm|asm)\b\s*(?:volatile\s*)?(?:\{.*?\}|\(.*?\)\s*;|[^\n]*)").ok()?;
     let body = &block.replace_all(body, |c: &regex::Captures| c[0].chars().map(|ch| if ch == '\n' { '\n' } else { ' ' }).collect::<String>()).into_owned();
-    if let Some(w) = name.find_iter(body).find(|w| REGISTER_NAMES.contains(&w.as_str())) {
+    let short: BTreeSet<&str> = name.find_iter(body).map(|w| w.as_str()).filter(|w| SHORT_REGISTER_NAMES.contains(w)).collect();
+    let short = if short.len() >= SHORT_NAMES_ARE_REGISTERS { SHORT_REGISTER_NAMES } else { &[] };
+    if let Some(w) = name.find_iter(body).find(|w| REGISTER_NAMES.contains(&w.as_str()) || short.contains(&w.as_str())) {
         return Some(format!("{}:{} names a value `{}`, after a register", source.display(), line_of(w.start()), w.as_str()));
     }
     // A dereference of a cast pointer with a number added, either side of the cast.
@@ -3056,6 +3061,17 @@ mod tests {
         let real = d.path().join("real.c");
         std::fs::write(&real, "typedef struct Driver { int a, b, width; } Driver;\nint g(Driver *drv);\nint g(Driver *drv)\n{\n    drv->a = 1;\n    drv->b = 2;\n    return drv->width; /* was edi + 0x18 */\n}\n").unwrap();
         assert_eq!(machine_shaped(&real, "g"), None);
+        // A width called `cx` is Windows' own word for it; `al`, `cl` and `dx` together aren't names.
+        let sizes = d.path().join("sizes.c");
+        std::fs::write(
+            &sizes,
+            "int g(int full)\n{\n    int cx = GetSystemMetrics(0), cy = GetSystemMetrics(1);\n    char ch = 0;\n    return full ? cx * cy : ch;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(machine_shaped(&sizes, "g"), None);
+        let bytes = d.path().join("bytes.c");
+        std::fs::write(&bytes, "int g(int n)\n{\n    char al = n, cl = 2;\n    short dx = al + cl;\n    return dx;\n}\n").unwrap();
+        assert!(machine_shaped(&bytes, "g").is_some_and(|w| w.contains("after a register")));
         // Registers inside an assembly block are the block's own.
         let block = d.path().join("block.c");
         std::fs::write(&block, "int h(int n)\n{\n    __asm {\n        mov eax, n\n    }\n    return n;\n}\n").unwrap();
