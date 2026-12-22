@@ -296,7 +296,7 @@ mod tests {
     use super::*;
 
     fn known(entry: u64, insns: u32, branches: u32) -> sm::Known {
-        sm::Known { entry, name: format!("f{entry:x}"), language: "C", insns, branches, labels: branches }
+        sm::Known { entry, name: format!("f{entry:x}"), language: "C", insns, branches, labels: branches / 2 }
     }
 
     /// The same functions are chosen each time, some of each difficulty, spread over the program;
