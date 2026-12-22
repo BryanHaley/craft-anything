@@ -1384,6 +1384,13 @@ pub fn hide(folder: &Path, known: &Known) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Whether a function the split at `folder` builds from source has no score.
+pub fn unscored(folder: &Path) -> bool {
+    let Ok(Some(rec)) = load_record(folder) else { return false };
+    let scores = super::roadmap::read_scores(folder);
+    rec.functions.iter().any(|f| f.from == "c" && !scores.contains_key(&format!("{:#x}", f.entry)))
+}
+
 /// The index of the files [`Saved::keep`] keeps.
 const SAVED_INDEX: &str = "saved.json";
 
@@ -2108,6 +2115,7 @@ mod tests {
             "functions": [f(0x43d330, "src/a.c", "Cam"), f(0x43d400, "src/b.pas", "H")]});
         std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
         std::fs::write(d.path().join("scores.json"), r#"{"0x43d330": {"matched": 4, "out_of": 4}, "0x43d400": {"matched": 5, "out_of": 5}}"#).unwrap();
+        assert!(!unscored(d.path()));
         let k = known(d.path()).unwrap();
         assert_eq!(k.functions, [Known { entry: 0x43d330, name: "Cam".into(), language: "C", insns: 4, branches: 2, labels: 1 }]);
         assert!(k.left_out.len() == 1 && k.left_out[0].contains("Pascal"), "{:?}", k.left_out);
@@ -2117,6 +2125,8 @@ mod tests {
         let next = next_function(d.path(), &|e| e != 0x43d330).unwrap().unwrap();
         assert!(!next.in_c && next.score.is_none() && next.name == "Cam", "{next:?}");
         assert_eq!(name_table(d.path()).get(&0x43d330).map(|n| n.name.as_str()), Some("Cam"), "others still link to it by name");
+        std::fs::remove_file(d.path().join("scores.json")).unwrap();
+        assert!(unscored(d.path()), "one is still built from source");
         // Source outside the split is the person's: it is never written to.
         let outside = tempfile::tempdir().unwrap();
         let theirs = outside.path().join("a.c");

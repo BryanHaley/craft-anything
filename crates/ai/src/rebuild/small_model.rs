@@ -881,10 +881,10 @@ impl Worker {
     /// A session the app closed in the middle of left an answer's files in place: put them back as
     /// they were when it started, so the next session starts from files that built (FDNY's
     /// matched.h kept a failed answer's broken declarations after a restart, and nothing built).
-    fn put_back_interrupted(&self, ws: &Workspace) {
+    fn put_back_interrupted(&self, ws: &Workspace) -> bool {
         let dir = in_flight_dir(ws);
         if !dir.exists() {
-            return;
+            return false;
         }
         let line = match sm::Saved::kept(&dir).map(|s| s.put_back()) {
             Some(Ok(())) => "Small model mode: a session stopped in the middle left its files changed; they were put back as they were when it began.",
@@ -892,6 +892,23 @@ impl Worker {
         };
         let _ = std::fs::remove_dir_all(&dir);
         self.emit(RunEvent::Agent(AgentEvent::Status { text: line.to_string() }));
+        true
+    }
+
+    /// Build and score a split again, once a run, when its scores aren't its files': after a
+    /// session was stopped in the middle, or when a function built from source has no score. They
+    /// are what each answer is held to, so a matched function without one could be broken unseen
+    /// (a failed answer left FDNY's D3DDrv.dll with 1 of its 22), and be given to the model again.
+    fn rescore(&mut self, split: &Split, interrupted: bool) {
+        if !(interrupted || sm::unscored(&split.folder)) || !self.seen.insert(format!("rescored:{}", split.folder.display())) {
+            return;
+        }
+        self.emit(RunEvent::Agent(AgentEvent::Status {
+            text: format!("Small model mode: {}'s scores aren't its files' as they are now, so it is built and scored again first.", split.module),
+        }));
+        if let Err(e) = self.call("native_reasm_hybrid", json!({"folder": split.folder.display().to_string()})) {
+            self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {} couldn't be scored again: {}", split.module, e.message) }));
+        }
     }
 
     /// The person's messages, the latest last, kept as the note every function's session gets from
@@ -916,10 +933,13 @@ impl Worker {
     }
 
     fn small_model_round_with(&mut self, ws: &mut Workspace, small: &mut SmallModel) -> Result<Round, ToolError> {
-        self.put_back_interrupted(ws);
+        let interrupted = self.put_back_interrupted(ws);
         let splits = splits(ws);
         if splits.is_empty() {
             return Ok(Round::NotYet);
+        }
+        for split in &splits {
+            self.rescore(split, interrupted);
         }
         for split in &splits {
             if !self.seen.insert(format!("said:runs-on:{}", split.folder.display())) {
