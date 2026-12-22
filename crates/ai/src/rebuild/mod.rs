@@ -1401,7 +1401,15 @@ impl Worker {
             let said = opts.message.as_deref().map(|m| m.strip_prefix(REQUEST_CHANGED).unwrap_or(m).trim().to_string());
             self.small_model_note_from(ws, said.into_iter().collect());
         }
+        let mut compilers = std::collections::BTreeSet::new();
+        // Small model mode's sessions don't look in the compiler, but the swarm's do.
+        let looks = matching && self.small_model.as_ref().is_none_or(|m| !m.lock().unwrap_or_else(PoisonError::into_inner).workers.is_empty());
         loop {
+            // The compiler is analysed like the original, as soon as it is known, so the builder's
+            // looks into it don't wait.
+            if looks {
+                self.prepare_compilers(ws, &mut compilers);
+            }
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {

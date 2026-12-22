@@ -56,6 +56,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 const EXCERPT: usize = 1_500;
 
 pub(crate) mod hybrid;
+pub mod inside;
 mod library;
 pub mod lookup;
 pub mod roadmap;
@@ -93,6 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
     v.extend(library::specs());
     v.extend(roadmap::specs());
     v.extend(shuffle::specs());
+    v.extend(inside::specs());
     v.extend(whole::specs());
     v
 }
@@ -263,6 +265,21 @@ pub struct ManifestFunction {
 fn cancel_of(ctx: &Ctx<'_>) -> Cancel {
     let c = ctx.cancel.clone();
     Arc::new(move || c.is_cancelled())
+}
+
+/// The names a linker's output says are undefined, each once (ld.lld's `undefined symbol: `), as
+/// the C names them: a Microsoft C++ name's `@`s are written `~` for the link.
+fn undefined_in(output: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in output.lines() {
+        if let Some(n) = l.split("undefined symbol: ").nth(1) {
+            let n = n.trim().replace('~', "@");
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+    }
+    v
 }
 
 fn excerpt(s: &str) -> String {
@@ -684,7 +701,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
         let r = run(&argv, &Runs::Host, folder, deadline, cancel)?;
         out.commands.push(r.line.clone());
         if let Some(f) = r.failed {
-            out.undefined = hybrid::undefined_names(&r.output);
+            out.undefined = undefined_in(&r.output);
             out.failed = Some((r.line, format!("{f}: {}", excerpt(&r.output))));
             return Ok(out);
         }

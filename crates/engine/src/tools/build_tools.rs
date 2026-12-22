@@ -664,6 +664,10 @@ pub(super) fn writable(ctx: &Ctx<'_>, ws: &Workspace, rel: &str) -> Result<PathB
         return Err(ToolError::invalid(format!("{rel} is in {what}, which is read-only."))
             .with_remediation("Write the rebuild in rebuild/, what it builds in bin/, and your own scripts and notes in scratch/."));
     }
+    if super::reasm_tools::roadmap::is_notes(&path) {
+        return Err(ToolError::invalid(format!("{rel} holds what every builder has learned about the compiler, and is changed one note at a time."))
+            .with_remediation("Use native_match_note: it adds a note, and with replaces corrects one."));
+    }
     Ok(path)
 }
 
@@ -2298,6 +2302,11 @@ mod tests {
         let folder = ws.app_dir().join("match").join("p.exe");
         std::fs::create_dir_all(&folder).unwrap();
         let rows: String = (0..50).map(|i| format!("| [ ] | {i:#x} | f{i} | 9 | not started |  |\n")).collect();
+        // The compiler notes are changed by their own tool, a note at a time.
+        for rel in ["rebuild/match/COMPILER_NOTES.md", "rebuild/match/compiler-notes-history.jsonl"] {
+            let e = call(&e, "build_file_write", json!({"path": rel, "content": "- Mine."})).unwrap_err();
+            assert!(e.remediation.as_deref().is_some_and(|r| r.contains("native_match_note")), "{e:?}");
+        }
         std::fs::write(folder.join("ROADMAP.md"), format!("# Roadmap\n\nThe cycle\n\n| | Address |\n|---|---|\n{rows}")).unwrap();
         let v = call(&e, "build_file_read", json!({"path": "rebuild/match/p.exe/ROADMAP.md"})).unwrap();
         assert!(v["text"].as_str().unwrap().contains("| f40 |"), "not in small model mode: {v}");

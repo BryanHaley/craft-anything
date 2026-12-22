@@ -1171,15 +1171,15 @@ fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
 
 /// The program runs that compile one function's source: each command, where it runs and the file
 /// it writes; and the object they come to.
-struct Steps {
-    steps: Vec<(Vec<String>, Runs, String)>,
-    object: String,
-    env: BTreeMap<String, String>,
+pub(super) struct Steps {
+    pub(super) steps: Vec<(Vec<String>, Runs, String)>,
+    pub(super) object: String,
+    pub(super) env: BTreeMap<String, String>,
 }
 
 /// How `f`'s source is compiled to an object named from `stem`, with `more` flags after the
 /// record's.
-fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &str, more: &[String]) -> Result<Steps, ToolError> {
+pub(super) fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &str, more: &[String]) -> Result<Steps, ToolError> {
     let prog = setup::program(&rec.compiler.family)
         .ok_or_else(|| ToolError::invalid(format!("{:?} isn't a compiler family the catalogue knows", rec.compiler.family)))?;
     let runs = Runs::parse(&rec.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", rec.compiler.runs_in)))?;
@@ -1291,7 +1291,7 @@ fn add_source_lines(
 }
 
 /// The code an object holds: its code sections' bytes, in order.
-fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
     use object::{Object, ObjectSection};
     let file = object::File::parse(object).ok()?;
     let code: Vec<Vec<u8>> = file.sections().filter(|s| s.kind() == object::SectionKind::Text).filter_map(|s| Some(s.data().ok()?.to_vec())).collect();
@@ -2089,6 +2089,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     if let Some(why) = source_lines {
         v["source_lines"] = json!(why);
     }
+    if let Some(why) = super::roadmap::look_inside(folder) {
+        v["look_inside_the_compiler"] = json!(why);
+    }
     let placeholders = placeholder_calls(&from_c);
     if !placeholders.is_empty() {
         v["placeholder_names"] = json!(placeholders);
@@ -2249,11 +2252,6 @@ fn link_name(name: &str) -> String {
     if name.contains("@@") { name.replace('@', "~") } else { name.to_string() }
 }
 
-/// The name [`link_name`] stands for.
-fn plain_name(name: &str) -> String {
-    name.replace('~', "@")
-}
-
 /// Renames the symbols of `object` that ld.lld would misread ([`link_name`]), in place.
 fn rename_for_link(
     folder: &Path,
@@ -2281,20 +2279,6 @@ fn rename_for_link(
     argv.push(object.to_string());
     let ran = run_env(&argv, &Runs::Host, folder, &BTreeMap::new(), deadline, cancel)?;
     Ok(Some((argv, ran.failed.map(|_| excerpt(&ran.output)).unwrap_or_default())))
-}
-
-/// The names a linker's whole output says are undefined, each once.
-pub(super) fn undefined_names(output: &str) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for l in output.lines() {
-        if let Some(n) = l.split("undefined symbol: ").nth(1) {
-            let n = plain_name(n.trim());
-            if !v.contains(&n) && v.len() < 50 {
-                v.push(n);
-            }
-        }
-    }
-    v
 }
 
 /// Each C function against its assembly in the moved build: the instructions that match.
@@ -2851,12 +2835,12 @@ mod tests {
             "a name the link asked for is defined outright, as ld.lld can read it: {s}"
         );
         // And the link's word for it is read back as the C's.
-        assert_eq!(undefined_names("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
+        assert_eq!(super::super::undefined_in("ld.lld: error: undefined symbol: ?F~~YIXH~Z"), ["?F@@YIXH@Z"]);
         // A name past the excerpt a failure keeps is still found: FDNY's /GS check was not.
         let refs = ">>> referenced by D:/a/long/path/to/the/split/src/unit_49a5f0.cpp\n".repeat(40);
         let out = format!("ld.lld: error: undefined symbol: ___security_cookie\n{refs}ld.lld: error: undefined symbol: @__security_check_cookie@4\n");
         assert!(out.len() > super::super::EXCERPT);
-        assert_eq!(undefined_names(&out), ["___security_cookie", "@__security_check_cookie@4"]);
+        assert_eq!(super::super::undefined_in(&out), ["___security_cookie", "@__security_check_cookie@4"]);
         // An import is looked up as decorated, then plain.
         assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
         assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));

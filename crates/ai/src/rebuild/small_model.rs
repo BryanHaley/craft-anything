@@ -77,9 +77,16 @@ const CUT_OFFS: u32 = 2;
 const REPEATS: u32 = 3;
 /// Answers in a row no better than the best before the session's conversation starts over.
 const FLAT_ANSWERS: u32 = 3;
+/// Looks inside the compiler a session has, and the most of what one says that goes back.
+const LOOKS: u32 = 12;
+const LOOK_BYTES: usize = 16 * 1024;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
+
+/// At most this much of what's been learned about the compiler goes in a brief, the newest first
+/// to stay.
+const COMPILER_NOTES_BYTES: usize = 3 * 1024;
 
 /// At most this much of the person's note goes in a brief.
 const NOTE_BYTES: usize = 4 * 1024;
@@ -207,6 +214,8 @@ pub(super) struct Ended {
     pub repeats: u32,
     /// Times it started over, its answers getting no better.
     pub stalls: u32,
+    /// Calls it made to look inside the compiler.
+    pub looks: u32,
     /// The best score of an answer that broke nothing.
     pub best: Option<(u64, u64)>,
     pub matched: bool,
@@ -228,11 +237,30 @@ pub(super) struct Hands<'a> {
     /// Where an order of the best answer's locals that matches turns up while the model writes
     /// ([`Shuffler`]).
     pub found: Option<Found>,
+    /// Tools the model may call between its answers, when it has any.
+    pub look: Option<Look<'a>>,
     /// The first message of a conversation that starts over ([`FLAT_ANSWERS`]).
     pub start_over: &'a mut dyn FnMut(&StartOver<'_>) -> String,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
+}
+
+/// Tools for a session: the ones that look inside the original's compiler.
+pub(super) struct Look<'a> {
+    pub tools: Vec<crate::model::ToolDef>,
+    /// Calls one: what it answered, or why it couldn't.
+    pub call: &'a mut dyn FnMut(&str, Value) -> Result<String, String>,
+}
+
+/// A tool's result as a model reads it: each part on its own, the shortest first, so what a long
+/// one loses is the end of its listing and not the summary after it.
+pub(super) fn look_text(result: &Value) -> String {
+    let Some(parts) = result.as_object() else { return result.to_string() };
+    let mut parts: Vec<(&String, String)> =
+        parts.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k, v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+    parts.sort_by_key(|(_, v)| v.len());
+    parts.into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
 }
 
 /// Whose source a build is of.
@@ -310,7 +338,9 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, first, found, start_over, wait } = hands;
+    let Hands { build, look_up, heard, language, first, found, look, start_over, wait } = hands;
+    let (tools, mut call) = look.map_or((Vec::new(), None), |l| (l.tools, Some(l.call)));
+    let mut looks = 0u32;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -328,7 +358,7 @@ pub(super) fn session(
         ($matched:expr, $impossible:expr) => {{
             past.append(&mut messages);
             let best = best.as_ref().map(|b| (b.matched, b.out_of));
-            return Ok(Ended { answers, repeats, stalls, best, matched: $matched, impossible: $impossible, messages: past });
+            return Ok(Ended { answers, repeats, stalls, looks, best, matched: $matched, impossible: $impossible, messages: past });
         }};
     }
     macro_rules! shuffled {
@@ -370,7 +400,7 @@ pub(super) fn session(
         let req = TurnRequest {
             system: SYSTEM,
             messages: &messages,
-            tools: &[],
+            tools: &tools,
             effort: level.unwrap_or(effort),
             max_tokens: MAX_TOKENS,
             reasoning: once.take().or(level),
@@ -385,6 +415,29 @@ pub(super) fn session(
         };
         heard(&r.usage, &r.model);
         let text = r.message.text();
+        let uses = r.message.tool_uses();
+        if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
+            // The message goes back whole, as servers want what they sent with a call.
+            messages.push(r.message);
+            let mut results = Vec::new();
+            for (id, name, input) in uses {
+                looks += 1;
+                let said = if looks > LOOKS {
+                    Err("That was the last look this session has. Answer now with the function's source.".to_string())
+                } else {
+                    call(&name, input)
+                };
+                let is_error = said.is_err();
+                let content = said.unwrap_or_else(|e| e);
+                results.push(Block::ToolResult { tool_use_id: id, content: cut(&content, LOOK_BYTES), is_error });
+            }
+            messages.push(Msg { role: Speaker::User, blocks: results });
+            // One that goes on asking past the last uses up its answers.
+            if looks > LOOKS {
+                answers += 1;
+            }
+            continue;
+        }
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -661,8 +714,39 @@ fn difference_text(d: &Value) -> String {
     text
 }
 
+/// What a brief may have beside the split's own of the function.
+#[derive(Clone, Copy, Default)]
+pub(super) struct More<'a> {
+    /// The decompiler's source for it.
+    pub pseudo: Option<&'a str>,
+    /// The person's own.
+    pub persons: Option<&'a str>,
+    /// The person's latest message.
+    pub note: Option<&'a str>,
+    /// What's been learned about the compiler ([`compiler_notes`]): given when the function is
+    /// come back to, not the first time.
+    pub compiler: Option<&'a str>,
+}
+
+/// The program's compiler notes (`native_match_note`), the newest that fit.
+pub(super) fn compiler_notes(folder: &Path) -> Option<String> {
+    let all = craft_anything_engine::tools::reasm_tools::roadmap::notes_for(folder)?;
+    let mut size = 0;
+    let mut kept: Vec<&str> = all
+        .lines()
+        .rev()
+        .take_while(|l| {
+            size += l.len() + 1;
+            size <= COMPILER_NOTES_BYTES
+        })
+        .collect();
+    kept.reverse();
+    (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
 /// What a session's first message tells the model: the one function and what it needs.
-pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, persons: Option<&str>, note: Option<&str>, attempts: u32) -> String {
+pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts: u32) -> String {
+    let More { pseudo, persons, note, compiler } = *more;
     let n = &b.next;
     let file = n.source.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = format!(
@@ -735,6 +819,9 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
         }
         p.push_str(&format!("The instructions the compiler made of it, the original's exactly:\n```\n{}\n```\n", r.assembly.trim_end()));
     }
+    if let Some(notes) = compiler {
+        p.push_str(&format!("\nWhat has been learned about this compiler, from how it chooses its instructions. {} Where one of these explains a difference above, change what it names:\n{notes}\n", craft_anything_engine::tools::reasm_tools::roadmap::NOTES_CAUTION));
+    }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
     }
@@ -745,7 +832,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
 /// The first message of a conversation that starts over: the brief again with the best answer in
 /// place of what the function had, unless that was better, and another look-alike than the ones
 /// shown, if there is one.
-pub(super) fn start_over_text(brief: &sm::Brief, module: &str, pseudo: Option<&str>, persons: Option<&str>, note: Option<&str>, s: &StartOver<'_>) -> String {
+pub(super) fn start_over_text(brief: &sm::Brief, module: &str, more: &More<'_>, s: &StartOver<'_>) -> String {
     let mut b = brief.clone();
     if let Some(best) = s.best
         && b.next.score.filter(|_| b.current.is_some()).is_none_or(|(m, o)| share(best.matched, best.out_of) > share(m, o))
@@ -757,7 +844,7 @@ pub(super) fn start_over_text(brief: &sm::Brief, module: &str, pseudo: Option<&s
     if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
         b.references = vec![other.clone()];
     }
-    brief_text(&b, module, pseudo, persons, note, s.left)
+    brief_text(&b, module, more, s.left)
 }
 
 /// The decompiler's source `pseudo` as an answer for the function called `symbol`: under that
@@ -1146,6 +1233,10 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
     }
 }
 
+/// What a second session is told of the tools it has: from the second try at a function on, why
+/// the compiler chose otherwise is worth more than another guess.
+pub(super) const LOOK_FIRST: &str = "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. native_compiler_explore reads the compiler's own code, and native_compiler_watch shows its values as it compiles. Stop looking once you know what to change. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n";
+
 /// What ends a second session's first message.
 pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to.";
 
@@ -1423,7 +1514,11 @@ impl Worker {
         let pseudo = self.small_model_pseudo(split, next, opened);
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
         let note = small_model_note(ws);
-        let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
+        let learned = compiler_notes(&folder);
+        let more = More { pseudo: pseudo.as_deref(), persons: persons.as_deref(), note: note.as_deref(), compiler: learned.as_deref() };
+        // The first try is the function's alone; one come back to has what the compiler does too.
+        let first = More { compiler: more.compiler.filter(|_| tried.sessions > 1), ..more };
+        let text = brief_text(&brief, &split.module, &first, small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
         let in_flight = in_flight_dir(ws);
@@ -1436,7 +1531,7 @@ impl Worker {
         let decompiled = pseudo
             .as_deref()
             .filter(|_| tried.sessions == 1 && !next.in_c)
-            .and_then(|p| decompiled_answer(&sm::in_split_names(&folder, p, language?.decompiled?), &brief.symbol, language));
+            .and_then(|p| decompiled_answer(&sm::in_split_names(&folder, p, language.filter(|l| l.decompiled.is_some())?), &brief.symbol, language));
         let mut shuffler = Shuffler::new(&self.engine, ws, &folder, next.entry);
         let found = shuffler.found.clone();
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
@@ -1509,7 +1604,7 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            let mut start_over = |s: &StartOver<'_>| start_over_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), s);
+            let mut start_over = |s: &StartOver<'_>| start_over_text(&brief, &split.module, &more, s);
             let hands = Hands {
                 build: &mut build,
                 look_up: &look_up,
@@ -1517,6 +1612,7 @@ impl Worker {
                 language,
                 first: decompiled.as_deref(),
                 found: Some(found),
+                look: None,
                 start_over: &mut start_over,
                 wait,
             };
@@ -1787,6 +1883,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
@@ -1801,6 +1898,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
@@ -1818,6 +1916,7 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            look: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1890,6 +1989,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1910,6 +2010,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1942,6 +2043,68 @@ mod tests {
         assert_eq!((ended.answers, ended.best, ended.matched), (4, Some((6, 10)), false), "a broken answer isn't the best: {ended:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("int sub_10(void)") && told[2].contains("no ```c block") && told[3].contains("Other (0x10)"), "{told:?}");
+    }
+
+    /// A session with tools calls them between its answers, none of which a call uses up; past its
+    /// last look it is told to answer, and one that never does still ends.
+    #[test]
+    fn a_session_looks_in_the_compiler_between_answers() {
+        struct Looks {
+            calls: u32,
+            seen: Vec<Vec<Msg>>,
+        }
+        impl ChatModel for Looks {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.seen.push(req.messages.to_vec());
+                assert_eq!(req.tools.len(), 1);
+                let block = if self.calls > 0 {
+                    self.calls -= 1;
+                    Block::ToolUse { id: format!("c{}", self.seen.len()), name: "native_compiler_compare".into(), input: json!({"a": ["x"]}) }
+                } else {
+                    Block::Text { text: c("int f(void) { return 1; }") }
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "looks".into()
+            }
+        }
+        let go = |calls: u32| {
+            let mut model = Looks { calls, seen: Vec::new() };
+            let mut called = 0;
+            let mut call = |name: &str, input: Value| {
+                called += 1;
+                if called == 2 { Err("no such place".to_string()) } else { Ok(format!("{name} saw {input}")) }
+            };
+            let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+            let tools = vec![crate::model::ToolDef { name: "native_compiler_compare".into(), description: String::new(), schema: json!({"type": "object"}) }];
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: None,
+                look: Some(Look { tools, call: &mut call }),
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
+            (ended, called, model.seen)
+        };
+        let (ended, called, seen) = go(2);
+        assert!(ended.matched && (ended.answers, ended.looks, called) == (1, 2, 2), "{ended:?}");
+        let results: Vec<(String, bool)> = seen[2]
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| if let Block::ToolResult { content, is_error, .. } = b { Some((content.clone(), *is_error)) } else { None })
+            .collect();
+        assert!(results[0].0.contains("compare saw") && !results[0].1 && results[1] == ("no such place".to_string(), true), "{results:?}");
+        let told = look_text(&json!({"deciding_function": "int f()\n{\n}".repeat(9), "summary": "They part at 0x10.", "none": null}));
+        assert!(told.starts_with("summary: They part at 0x10.\ndeciding_function: int f()\n{"), "{told}");
+        let (ended, called, _) = go(500);
+        assert!(!ended.matched && ended.answers == 2 && called == LOOKS as usize, "{ended:?}");
     }
 
     /// An answer whose class doesn't hold up beside another function's is kept with a copy of its
@@ -2054,6 +2217,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: Some("int f(void) { return 1; }"),
                 found: None,
+                look: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
@@ -2098,6 +2262,7 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            look: None,
             start_over: &mut start_over,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -2134,6 +2299,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: None,
                 found: Some(found),
+                look: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
@@ -2429,6 +2595,23 @@ mod round_tests {
         let headers = headers.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert!(headers[1].contains("struct Leftover"), "the first answer was put in place: {headers:?}");
         assert!(!headers[2].contains("struct Leftover"), "and gone under the third: {headers:?}");
+    }
+
+    /// What's been learned about the compiler is in the brief of a function come back to, not in
+    /// its first.
+    #[test]
+    fn a_function_come_back_to_is_told_what_the_compiler_does() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
+        let folder = split(&ws);
+        craft_anything_engine::tools::reasm_tools::roadmap::add_note(&folder, "It expands a call costing under 74.").unwrap();
+        let seen = Seen::default();
+        let mut w = super::super::tests::check_worker(&ws, true);
+        w.small_model = Some(Mutex::new(small(&folder, &seen, 1)));
+        let _ = w.small_model_round(&mut ws).unwrap();
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told: Vec<bool> = seen.iter().filter(|(m, _, _)| m.len() == 1).map(|(m, _, _)| m[0].text().contains("costing under 74")).collect();
+        assert_eq!(told, [false, true, false, true], "each function's first session, then its second");
     }
 
     /// The author's function comes after the system headers its file includes, and only those.

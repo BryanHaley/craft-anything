@@ -84,7 +84,8 @@ pub const MATCHING_KIT: &[&str] = &[
 /// What an instruction matching build of a program is always offered, however small its tool
 /// budget: the decompiler each function's C starts from, opening the module it decompiles, the
 /// roadmap that gives the next function to match, the hybrid build that scores it and the naming
-/// tool (FDNY's builder had to search for those two).
+/// tool (FDNY's builder had to search for those two), and the ones that look in the compiler, which
+/// a builder that doesn't see them doesn't think to look for.
 pub const MATCHING_REQUIRED: &[&str] = &[
     "core_target_open",
     "native_function_pseudocode",
@@ -93,6 +94,9 @@ pub const MATCHING_REQUIRED: &[&str] = &[
     "native_name_set",
     "native_match_shuffle",
     "native_match_note",
+    "native_compiler_compare",
+    "native_compiler_explore",
+    "native_compiler_watch",
 ];
 /// What a High accuracy build of a .NET program adds too: its methods called by reflection.
 pub const DOTNET_ACCURACY_KIT: &[&str] = &["managed_method_run"];

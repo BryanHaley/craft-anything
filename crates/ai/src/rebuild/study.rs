@@ -395,6 +395,17 @@ impl Worker {
         Ok(kept)
     }
 
+    /// Start Ghidra's one-time analysis of each compiler a matching build has set up, but for those
+    /// `begun` already: `native_compiler_explore` and `native_compiler_compare` read it.
+    pub(super) fn prepare_compilers(&self, ws: &Workspace, begun: &mut std::collections::BTreeSet<std::path::PathBuf>) {
+        for part in craft_anything_engine::tools::reasm_tools::inside::compilers_of(&ws.app_dir()) {
+            if begun.insert(part.clone()) {
+                // Nobody waits here: a look that comes before it is done waits for it.
+                let _ = self.prepare_ghidra(&part, &ws.root);
+            }
+        }
+    }
+
     /// Deep mode with Ghidra installed: run Ghidra's one-time analysis of `program` on its own
     /// thread; the receiver gets its result. The builder's tools share the analysis (waiting for it
     /// rather than starting another), and it carries on if the person pauses, so nothing is lost.

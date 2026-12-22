@@ -13,8 +13,9 @@ use super::small_model::{self as smm, Built, Hands, Round, SmallModel, Split, Tr
 use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Effort, Stop, Usage};
+use craft_anything_engine::tools::reasm_tools::inside;
 use craft_anything_engine::tools::reasm_tools::lookup;
-use craft_anything_engine::tools::reasm_tools::roadmap::SCORES;
+use craft_anything_engine::tools::reasm_tools::roadmap::{NOTE_TOOL, SCORES};
 use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,44 @@ struct Job {
     decompiled: Option<String>,
     /// The function's answer the merge put back, when this is to do it again.
     again: Option<Answered>,
+}
+
+impl Job {
+    /// What its briefs have beside the split's own, with what's been learned about the compiler.
+    fn more<'a>(&'a self, compiler: Option<&'a str>) -> smm::More<'a> {
+        smm::More { pseudo: self.pseudo.as_deref(), persons: self.persons.as_deref(), note: self.note.as_deref(), compiler }
+    }
+}
+
+/// The tools that look inside the original's compiler, and the one that keeps what was learned, as
+/// a session is offered them: without the split's folder, which the lane gives.
+fn compiler_tools(engine: &Engine) -> Vec<crate::model::ToolDef> {
+    let wanted = [inside::COMPARE_TOOL, inside::EXPLORE_TOOL, inside::WATCH_TOOL, NOTE_TOOL];
+    let every = engine.registry().toolsets().into_iter().collect();
+    let mut tools: Vec<_> = crate::agent::registry_tools(engine.registry(), &every).into_iter().filter(|t| wanted.contains(&t.name.as_str())).collect();
+    for t in &mut tools {
+        if let Some(p) = t.schema["properties"].as_object_mut() {
+            p.remove("folder");
+        }
+        if let Some(r) = t.schema["required"].as_array_mut() {
+            r.retain(|x| x != "folder");
+        }
+    }
+    tools
+}
+
+/// What a call to one of the [`compiler_tools`] is, for the activity.
+fn looking(name: &str, input: &Value) -> String {
+    let word = |k: &str| input[k].as_str().map(|v| smm::cut(v, 120));
+    if name == NOTE_TOOL {
+        format!("notes about the compiler: {}", word("note").unwrap_or_default())
+    } else if name == inside::COMPARE_TOOL {
+        "looks in the compiler for where two versions part".to_string()
+    } else if name == inside::WATCH_TOOL {
+        "watches the compiler's values as it compiles".to_string()
+    } else {
+        word("at").or_else(|| word("find")).map_or_else(|| "looks around in the compiler".to_string(), |v| format!("looks in the compiler at {v}"))
+    }
 }
 
 /// What a lane's model used, and why it stopped early, if it did.
@@ -303,6 +342,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         engine.call(tool, params, opts)
     };
     let stop = Stop::for_tool(cancel.clone());
+    let tools = compiler_tools(engine);
+    let looks_first = if tools.is_empty() { "" } else { smm::LOOK_FIRST };
     loop {
         // A pause asked from outside lands between functions.
         if quiet.load(Ordering::SeqCst) || cancel.is_cancelled() {
@@ -356,6 +397,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             Built::Scored { matched, out_of, .. } => format!("{matched} of {out_of} instructions match"),
         };
         let look_up = |name: &str| sm::look_up(folder, name);
+        // What's been learned about the compiler, for a function come back to.
+        let learned = smm::compiler_notes(&split.folder);
         let usage = RefCell::new(&mut out.usage);
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
@@ -382,9 +425,23 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 usage.borrow_mut().push((*u, model.to_string()));
             };
             let wait = Wait { name: &name, stall, say };
-            let mut start_over = |s: &smm::StartOver<'_>| {
-                smm::start_over_text(brief, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), s) + more
+            // From the second try on it can look inside the compiler. What it learns there is kept
+            // beside the project's own split, a lane at a time, for every function's work.
+            let mut call_tool = |name: &str, mut input: Value| -> Result<String, String> {
+                say(format!("Swarm mode: {}, {}: {}.", who(lane), label(&next), looking(name, &input)));
+                let at = if name == NOTE_TOOL { &split.folder } else { folder };
+                if let Some(o) = input.as_object_mut() {
+                    o.insert("folder".into(), json!(at.display().to_string()));
+                }
+                let _held = (name == NOTE_TOOL).then(|| answered.lock().unwrap_or_else(PoisonError::into_inner));
+                match call(name, input) {
+                    Ok(out) => Ok(smm::look_text(&out.to_json()["result"])),
+                    Err(e) => Err(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
+                }
             };
+            let again = !which.is_empty() || job.again.is_some();
+            let look = (again && !tools.is_empty()).then(|| smm::Look { tools: tools.clone(), call: &mut call_tool });
+            let mut start_over = |s: &smm::StartOver<'_>| smm::start_over_text(brief, &split.module, &job.more(learned.as_deref()), s) + more;
             smm::session(
                 model.model.as_mut(),
                 effort,
@@ -401,6 +458,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     // The permuter tries the locals' orders once the session is over: a shuffler
                     // beside each lane would build at the same time as all of them.
                     found: None,
+                    look,
                     start_over: &mut start_over,
                     wait,
                 },
@@ -416,6 +474,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 "answers": ended.answers,
                 "repeats": ended.repeats,
                 "stalls": ended.stalls,
+                "looks": ended.looks,
                 "matched": ended.matched,
                 "best": ended.best,
                 "impossible": ended.impossible,
@@ -428,7 +487,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
         if job.first {
-            let more = job.again.as_ref().and_then(Answered::told).unwrap_or_default();
+            let more = job.again.as_ref().and_then(Answered::told).map(|t| t + looks_first).unwrap_or_default();
             match sitting("", slot, level, &(job.text.clone() + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
@@ -503,7 +562,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
                     b.next.score = now.as_ref().map(|(s, _)| *s);
-                    let t = smm::brief_text(&b, &split.module, job.pseudo.as_deref(), job.persons.as_deref(), job.note.as_deref(), attempts);
+                    let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts);
                     let more = smm::second_pass_text(
                         from_first.as_ref().map(|(s, _)| *s),
                         from_first.as_ref().map(|(_, c)| c.as_str()),
@@ -512,7 +571,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                         &job.brief.declarations,
                         &b.declarations,
                     );
-                    Some((t + &more + smm::START_FROM_IT, b, more))
+                    Some((t + &more + looks_first + smm::START_FROM_IT, b, more))
                 }
                 Err(e) => {
                     failed = Some(e);
@@ -685,7 +744,10 @@ impl Worker {
                 let pseudo = smm::pseudo_c(&|tool, params| self.call(tool, params), split, &next, &mut opened);
                 let persons = next.persons_source.as_deref().and_then(|at| smm::persons_function(&ws.root, at));
                 let note = smm::small_model_note(ws);
-                let text = smm::brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
+                let text = {
+                    let more = smm::More { pseudo: pseudo.as_deref(), persons: persons.as_deref(), note: note.as_deref(), compiler: None };
+                    smm::brief_text(&brief, &split.module, &more, small.attempts)
+                };
                 let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
                 // A function an earlier round gave a session (before the cycle) starts at the
                 // permuter from its C, when it has some.
@@ -693,10 +755,10 @@ impl Worker {
                 let again = answered.get(&format!("{:#x}", next.entry)).cloned();
                 let first = again.is_some() || sessions == 0 || !next.in_c || brief.current.is_none();
                 let current = if first { None } else { brief.current.clone() };
-                let decompiled = pseudo
-                    .as_deref()
-                    .filter(|_| first && !next.in_c && again.is_none())
-                    .and_then(|p| smm::decompiled_answer(p, &brief.symbol, lookup::language(brief.language)));
+                let decompiled = pseudo.as_deref().filter(|_| first && !next.in_c && again.is_none()).and_then(|p| {
+                    let language = lookup::language(brief.language).filter(|l| l.decompiled.is_some())?;
+                    smm::decompiled_answer(&sm::in_split_names(&split.folder, p, language), &brief.symbol, Some(language))
+                });
                 jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, brief, decompiled, again });
             }
         }

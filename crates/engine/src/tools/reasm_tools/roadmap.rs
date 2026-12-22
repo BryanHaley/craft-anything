@@ -30,6 +30,11 @@ const LISTED: usize = 2000;
 pub const NOTE_TOOL: &str = "native_match_note";
 /// What's been learned about the compiler, shared by every split beside it (in app/match).
 pub const NOTES: &str = "COMPILER_NOTES.md";
+/// Every change to [`NOTES`], a line each, beside it: a note replaced can be had back, and notes
+/// wiped out some other way than by [`NOTE_TOOL`] are made again from it.
+pub const NOTES_HISTORY: &str = "compiler-notes-history.jsonl";
+/// The least of a note's text that says which one is replaced.
+const REPLACES_AT_LEAST: usize = 20;
 /// The most notes kept (the oldest go first), the longest one, and the most shown at once.
 const MAX_NOTES: usize = 80;
 const MAX_NOTE: usize = 600;
@@ -51,7 +56,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: NOTE_TOOL,
             title: "Note something about the compiler",
-            summary: "In instruction matching, add a note to COMPILER_NOTES.md beside the program's splits (the folder holding the split's folder): something learned about how the original's compiler turns C into instructions, for every function after it (which source shape gave which instructions, what fixed a kind of difference). One line each, at most 600 characters; one already there isn't added again, and the oldest go once there are 80. native_match_next shows them. Writes that file only.",
+            summary: "In instruction matching, add a note to COMPILER_NOTES.md beside the program's splits (the folder holding the split's folder): something learned about how the original's compiler turns C into instructions, for every function after it (which source shape gave which instructions, what fixed a kind of difference). One line each, at most 600 characters; say how it was found out (read in the compiler, foretold and tried, or only seen). One already there isn't added again, and the oldest go once there are 80. replaces takes out a note that turned out wrong and puts this one in its place. native_match_next shows them. Writes that file only.",
             beginner: "Writes down something learned about the compiler, so later functions can use it.",
             toolset: Toolset::Native,
             effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -67,8 +72,13 @@ pub fn specs() -> Vec<ToolSpec> {
 pub struct NoteParams {
     /// Absolute path of a split's folder.
     pub folder: String,
-    /// What was learned, in a line.
+    /// What was learned, in a line, with how it was found out: read in the compiler (where), foretold
+    /// and tried on how many sources, or only seen.
     pub note: String,
+    /// A note already there that this one corrects, its text as shown (or a beginning no other note
+    /// has): it is taken out.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 /// COMPILER_NOTES.md for the split at `folder`: beside it, shared by the program's splits.
@@ -76,38 +86,118 @@ pub fn notes_path(folder: &Path) -> PathBuf {
     folder.parent().unwrap_or(folder).join(NOTES)
 }
 
+/// Said wherever the notes are shown: builders write them, and a builder can be wrong.
+pub const NOTES_CAUTION: &str = "Earlier builders found these, and any of them can be wrong or hold only for the sources it was found with. Use them as a place to start: when one doesn't fit what the compiler does here, believe the compiler.";
+
 /// Add `note` (one line) to the compiler notes beside the split at `folder`, unless it's there;
 /// keeps the newest [`MAX_NOTES`]. Whether it was added.
 pub fn add_note(folder: &Path, note: &str) -> Result<bool, ToolError> {
+    put_note(folder, note, None)
+}
+
+/// A change to the notes, in [`NOTES_HISTORY`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NoteChange {
+    added: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced: Option<String>,
+}
+
+/// A file's text, empty when there is none; one that can't be read isn't taken for an empty one.
+fn text_or_none(path: &Path) -> Result<String, ToolError> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(ToolError::io(path.display(), e)),
+    }
+}
+
+/// The notes beside the split at `folder`, oldest first: the file's, or its history's when the
+/// file is gone or has none left.
+fn read_notes(folder: &Path) -> Result<Vec<String>, ToolError> {
+    let path = notes_path(folder);
+    let notes: Vec<String> = text_or_none(&path)?.lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect();
+    if !notes.is_empty() {
+        return Ok(notes);
+    }
+    let mut again: Vec<String> = Vec::new();
+    for c in text_or_none(&path.with_file_name(NOTES_HISTORY))?.lines().filter_map(|l| serde_json::from_str::<NoteChange>(l).ok()) {
+        again.retain(|n| Some(n) != c.replaced.as_ref() && *n != c.added);
+        again.push(c.added);
+    }
+    Ok(again)
+}
+
+/// [`add_note`], in place of the one note that starts with `replaces`.
+fn put_note(folder: &Path, note: &str, replaces: Option<&str>) -> Result<bool, ToolError> {
+    use std::io::Write as _;
     let line: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return Err(ToolError::invalid("The note is empty"));
     }
     let line: String = line.chars().take(MAX_NOTE).collect();
-    let path = notes_path(folder);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut notes: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect();
-    if notes.iter().any(|n| n.eq_ignore_ascii_case(&line)) {
+    let mut notes = read_notes(folder)?;
+    let mut replaced = None;
+    if let Some(wrong) = replaces {
+        let wrong = wrong.trim().trim_start_matches("- ").to_lowercase();
+        let of: Vec<usize> = notes.iter().enumerate().filter(|(_, n)| n.to_lowercase().starts_with(&wrong)).map(|(i, _)| i).collect();
+        let long_enough = wrong.chars().count() >= REPLACES_AT_LEAST || of.iter().any(|i| notes[*i].to_lowercase() == wrong);
+        let one = match of[..] {
+            [one] if long_enough => one,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "replaces takes out one note, and what it gives is the start of {}{}. Nothing was changed.",
+                    of.len(),
+                    if long_enough { "" } else { " (and too short to be sure)" }
+                ))
+                .with_remediation("Give the wrong note's whole text, as native_match_next shows it in compiler_notes."));
+            }
+        };
+        replaced = Some(notes.remove(one));
+    } else if notes.iter().any(|n| n.eq_ignore_ascii_case(&line)) {
         return Ok(false);
     }
+    let path = notes_path(folder);
+    let history = path.with_file_name(NOTES_HISTORY);
+    let mut changes: Vec<NoteChange> = Vec::new();
+    if !history.is_file() {
+        // Notes from before there was a history start it.
+        changes.extend(notes.iter().chain(&replaced).map(|n| NoteChange { added: n.clone(), replaced: None }));
+    }
+    changes.push(NoteChange { added: line.clone(), replaced });
+    notes.retain(|n| !n.eq_ignore_ascii_case(&line));
     notes.push(line);
     let drop = notes.len().saturating_sub(MAX_NOTES);
     notes.drain(..drop);
-    let mut out = String::from(
-        "# What's been learned about the original's compiler\n\nShared by every function's work in these splits (native_match_note adds to it; native_match_next shows it).\n\n",
+    let mut out = format!(
+        "# What's been learned about the original's compiler\n\nShared by every function's work in these splits (native_match_note adds to it and corrects it; native_match_next shows it). {NOTES_CAUTION}\n\n",
     );
     for n in &notes {
         out.push_str(&format!("- {n}\n"));
     }
+    // The history first: what the file loses is then always there.
+    let lines: String = changes.iter().filter_map(|c| serde_json::to_string(c).ok()).map(|l| l + "\n").collect();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&history)
+        .and_then(|mut f| f.write_all(lines.as_bytes()))
+        .map_err(|e| ToolError::io(history.display(), e))?;
     craft_anything_platform::fs::write_atomic(&path, out.as_bytes())?;
     Ok(true)
+}
+
+/// Whether `path` is the notes or their history, which only [`NOTE_TOOL`] changes: a builder that
+/// writes a file whole leaves out what it didn't think of.
+pub fn is_notes(path: &Path) -> bool {
+    let named = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(NOTES) || n.eq_ignore_ascii_case(NOTES_HISTORY));
+    named && path.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(crate::accuracy::MATCH_DIR))
 }
 
 /// The compiler notes beside the split at `folder`, newest last, at most [`NOTES_SHOWN`] bytes
 /// (the newest kept). None when there are none.
 pub fn notes_for(folder: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(notes_path(folder)).ok()?;
-    let notes: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
+    let notes: Vec<String> = read_notes(folder).ok()?.into_iter().map(|n| format!("- {n}")).collect();
     let mut shown: Vec<&str> = Vec::new();
     let mut size = 0;
     for n in notes.iter().rev() {
@@ -127,7 +217,7 @@ fn native_match_note(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if !folder.is_absolute() || !folder.join(super::MANIFEST).is_file() {
         return Err(ToolError::invalid("folder must be the absolute path of a split's folder (with its reasm.json)"));
     }
-    let added = add_note(&folder, &p.note)?;
+    let added = put_note(&folder, &p.note, p.replaces.as_deref())?;
     Ok(ToolOutput::Value(json!({
         "summary": if added { format!("Added to {}.", notes_path(&folder).display()) } else { "That note is already there.".to_string() },
         "added": added,
@@ -421,6 +511,24 @@ fn chunk_order(a: u32, b: u32) -> std::cmp::Ordering {
     }
 }
 
+/// Said with a function that has been built from C and doesn't match: the next try starts from why
+/// the compiler chose otherwise, not from another guess.
+const LOOK_INSIDE: &str = "This function has been tried and doesn't match yet, so before another version of its C, find out why the compiler chose otherwise. native_compiler_explore looks anywhere in the compiler itself with Ghidra (find a word such as register, inline or spill in its messages; read a function as pseudo-C; follow what calls it and what it calls). native_compiler_compare takes two small sources alike but for one thing and reports where in the compiler they part and the values that decided it. native_compiler_watch gives the values it has at an instruction of its own. Foretell what the rule you find does with a source you haven't tried, compile that, and when it holds add it to the compiler notes with native_match_note and change this function's C by it. Stop there: once you can say what to change, the rest of how the compiler works can wait. compiler_notes has what earlier builders found: start there, but they can be wrong, so correct one that doesn't hold (native_match_note with replaces).";
+/// The same after a build, where it is said each time.
+const LOOK_INSIDE_BRIEFLY: &str = "It has been tried and doesn't match yet: before another version, find out why the compiler chose otherwise with native_compiler_compare (two small sources alike but for the one thing) and native_compiler_explore (the compiler's own code, with Ghidra).";
+
+/// Whether the function has been tried and its compiler can be asked why it came out otherwise.
+fn tried(folder: &Path, r: &Row) -> bool {
+    r.state != State::Matched && r.score.is_some() && super::inside::can_look(folder)
+}
+
+/// What a hybrid build says of the function being worked on, when it still doesn't match.
+pub(super) fn look_inside(folder: &Path) -> Option<String> {
+    let rows = rows(folder).ok()?;
+    let next = next_of(&rows).filter(|r| tried(folder, r))?;
+    Some(format!("{} at {:#x}: {LOOK_INSIDE_BRIEFLY}", next.name, next.entry))
+}
+
 fn state_words(r: &Row) -> String {
     let score = r.score.as_ref().map(|s| format!(" {}/{}", s.matched, s.out_of)).unwrap_or_default();
     match r.state {
@@ -506,6 +614,7 @@ pub const CYCLE: &[&str] = &[
     "Write its C: adapt the person's source, or start from the decompiled C (native_function_pseudocode with its address), with real names, types and structures.",
     "Add it with native_reasm_hybrid and read its score and first difference.",
     "Change the C where the difference is and build again, until it matches. Read anything else only to finish this function.",
+    "From the second try on, ask the compiler rather than guess: native_compiler_compare and native_compiler_explore show why it chose the instructions it did.",
     "Then call native_match_next for the next one. One that won't improve after a few builds waits; native_match_next moves on by itself.",
 ];
 
@@ -588,9 +697,10 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 .take(super::small_model::REFERENCES)
                 .collect::<Vec<_>>(),
             // What's been learned about this compiler so far, for every function (native_match_note).
-            "compiler_notes": notes_for(&folder),
+            "compiler_notes": notes_for(&folder).map(|n| format!("{NOTES_CAUTION}\n{n}")),
             "persons_source": next.source,
         },
+        "look_inside_the_compiler": tried(&folder, next).then_some(LOOK_INSIDE),
         "cycle": CYCLE,
         "matched": matched,
         "total": rows.len(),
@@ -621,6 +731,35 @@ mod tests {
         assert!(read_scores(d.path()).is_empty());
     }
 
+    /// From its second try a function comes with how to look in the compiler, when the compiler is
+    /// one that can be looked in: not its first, and not once it matches.
+    #[test]
+    fn a_function_tried_before_is_sent_to_the_compiler() {
+        let d = tempfile::tempdir().unwrap();
+        let compiler = |runs_in: &str| {
+            let r =
+                json!({"version": 1, "compiler": {"family": "msvc", "program": "cl.exe", "runs_in": runs_in}, "flags": [], "flags_from": "", "functions": []});
+            std::fs::write(d.path().join("hybrid.json"), r.to_string()).unwrap();
+        };
+        let row = |state: State, score: Option<Score>| Row {
+            entry: 16,
+            name: "f".into(),
+            file: String::new(),
+            insns: 9,
+            state,
+            score,
+            source: None,
+            runs_into: None,
+        };
+        record_scores(d.path(), &[json!({"entry": "0x10", "matched": 3, "out_of": 9})]);
+        let score = || read_scores(d.path()).remove("0x10");
+        compiler("host");
+        assert!(tried(d.path(), &row(State::InProgress, score())));
+        assert!(!tried(d.path(), &row(State::NotStarted, None)) && !tried(d.path(), &row(State::Matched, score())));
+        compiler("wsl:Ubuntu");
+        assert!(!tried(d.path(), &row(State::InProgress, score())), "it can't be looked in there");
+    }
+
     /// A note is added once, beside the split for every split there, and the newest are kept.
     #[test]
     fn compiler_notes_are_shared_beside_the_splits_and_kept_once() {
@@ -628,6 +767,25 @@ mod tests {
         let (a, b) = (d.path().join("A.dll"), d.path().join("B.exe"));
         assert!(add_note(&a, "Locals declared   later get lower registers.").unwrap());
         assert!(!add_note(&a, "locals declared later get lower registers.").unwrap(), "the same note again");
+        // One found wrong gives way to its correction; one that isn't there corrects nothing.
+        add_note(&a, "It expands calls under 80.").unwrap();
+        assert!(put_note(&b, "It expands calls costing under 74.", Some("it expands calls under")).unwrap());
+        assert!(put_note(&b, "Anything.", Some("Something else")).is_err());
+        // Nor does one that could be several, or too little to be sure.
+        add_note(&a, "Visual C++ 13.00 puts a loop's counter in esi.").unwrap();
+        add_note(&a, "Visual C++ 13.00 puts a loop's limit in edi.").unwrap();
+        for unsure in ["Visual C++ 13.00 puts a loop's", "Visual C++ 13.00 puts a loop's counter in esi, then", "A switch", ""] {
+            assert!(put_note(&b, "Anything.", Some(unsure)).is_err(), "{unsure}");
+        }
+        let now = notes_for(&a).unwrap();
+        assert_eq!(now.lines().count(), 4, "{now}");
+        // Emptied or deleted by something else, they are made again, but for the one replaced.
+        std::fs::write(notes_path(&a), "").unwrap();
+        assert_eq!(notes_for(&a).as_deref(), Some(now.as_str()));
+        std::fs::remove_file(notes_path(&a)).unwrap();
+        assert!(add_note(&b, "Another.").unwrap());
+        assert_eq!(notes_for(&a), Some(format!("{now}\n- Another.")));
+        assert!(now.contains("under 74") && !now.contains("under 80") && !now.contains("Anything"), "{now}");
         assert!(add_note(&b, "A switch of 4 cases or fewer is compares.").unwrap());
         let shown = notes_for(&b).unwrap();
         assert!(shown.contains("Locals declared later") && shown.contains("switch"), "{shown}");

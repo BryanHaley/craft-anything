@@ -371,8 +371,10 @@ pub struct Answer {
 /// (`FUN_100058f0`, `DAT_1001f040`) goes by the name the split has for it, and data nothing
 /// declares yet is declared as a whole number, which is what the decompiler takes unnamed data
 /// for. Its own names of types (`types`) are written as the language's, unless matched.h declares
-/// one. Without them hardly any of its source compiles, whatever its code is like.
-pub fn in_split_names(folder: &Path, source: &str, types: &[(&str, &str)]) -> String {
+/// one, and its `code` (a function known only by its address: `(**(code **)(*p + 0x58))(p)`) is
+/// declared. Without them hardly any of its source compiles, whatever its code is like.
+pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Language) -> String {
+    let types = language.decompiled.unwrap_or_default();
     let table = name_table(folder);
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
     let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
@@ -389,8 +391,12 @@ pub fn in_split_names(folder: &Path, source: &str, types: &[(&str, &str)]) -> St
             rest = &rest[c..];
             continue;
         }
-        let name = &rest[..word];
+        // Ghidra puts a `_` before data it reads at another width than it is defined at.
+        let name = rest[..word].strip_prefix('_').filter(|n| n.starts_with("DAT_")).unwrap_or(&rest[..word]);
         rest = &rest[word..];
+        if name == "code" && !typed.contains(name) && rest.trim_start().starts_with('*') && said.insert(name) {
+            externs.push_str(&format!("{}\n", language.decompiled_code));
+        }
         let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
         out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str()));
@@ -2493,8 +2499,15 @@ mod tests {
         assert!(b.data.iter().any(|x| x.name == "g_Camera" && x.declaration.as_deref().is_some_and(|t| t.contains("TCamera"))), "{:?}", b.data);
         assert!(b.declarations.contains("struct TCamera {"), "the struct it uses comes along: {}", b.declarations);
         // The decompiler's source goes by them too, and data nothing declares is declared.
-        let named = in_split_names(d.path(), "uint f(void) { FUN_0043d300(DAT_004a1234); return DAT_004a9999 + DAT_004a9999; }", &[("uint", "unsigned int")]);
+        let c = super::super::lookup::language("C").unwrap();
+        let named = in_split_names(d.path(), "uint f(void) { FUN_0043d300(DAT_004a1234); return DAT_004a9999 + DAT_004a9999; }", c);
         assert!(named.contains("unsigned int f(void)"), "{named}");
+        let wider = in_split_names(d.path(), "int f(void) { return _DAT_004a9999 + _DAT_004a1234; }", c);
+        // A call through an address needs the decompiler's own word for one declared, once.
+        let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
+        assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
+        assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        assert!(wider.contains("extern int DAT_004a9999;") && wider.contains("return DAT_004a9999 + g_Camera;"), "{wider}");
         assert!(named.contains("Camera_Reset(g_Camera)") && named.matches("extern int DAT_004a9999;").count() == 1, "{named}");
         assert!(!named.contains("extern int g_Camera") && !named.contains("DAT_004a1234"), "it has its own declaration: {named}");
         // A link by those names: plain ones from the table, before any build.
