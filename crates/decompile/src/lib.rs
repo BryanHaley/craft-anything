@@ -47,6 +47,8 @@ fn in_parallel<T: Send>(entries: &[u32], f: impl Fn(u32, &pcode::Lifter) -> Opti
 pub struct Destructors {
     linked: BTreeMap<u32, ssa::Ssa>,
     source: BTreeMap<u32, Arc<tree::Source>>,
+    /// The same, when what they stored and loaded is remembered.
+    kept: BTreeMap<u32, Arc<tree::Source>>,
 }
 
 impl Destructors {
@@ -83,6 +85,7 @@ impl Destructors {
         let mut out = Self::default();
         for (e, linked, source) in made {
             if inline.contains(&e) && source.params.is_empty() {
+                out.kept.insert(e, Arc::new(scope::kept(&source)));
                 out.source.insert(e, source);
             }
             out.linked.insert(e, linked);
@@ -142,7 +145,8 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     })).collect();
     while skip.len() < guard.states.len() {
         let mut x = linked.clone();
-        let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip);
+        let mut kept = BTreeSet::new();
+        let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip, &mut kept);
         if !bad.is_empty() {
             skip.extend(bad.keys());
             left.extend(bad);
@@ -150,8 +154,8 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         }
         let mut out = written(s, &x, choices, Some(&guard));
         out.things.retain(|k, _| !skip.contains(k));
-        for t in out.things.values_mut() {
-            t.code = destructors.source.get(&t.by).cloned();
+        for (k, t) in &mut out.things {
+            t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
         }
         let before = out.clone();
         match scope::scopes(&mut out) {
@@ -171,7 +175,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         }
     }
     let mut x = linked;
-    guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect());
+    guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect(), &mut BTreeSet::new());
     let mut out = written(s, &x, choices, Some(&guard));
     out.things.clear();
     out.left = left;

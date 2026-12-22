@@ -125,6 +125,10 @@ struct Found {
     same: HashMap<Id, Id>,
     blocks: HashMap<usize, usize>,
     gone: Vec<(usize, Id)>,
+    /// What it stored so far and where, as values of the function.
+    wrote: Vec<(Id, Id)>,
+    /// Whether it uses a value it had where the destructor by itself looks again.
+    kept: bool,
     join: Option<usize>,
     /// The blocks that go on to `join`.
     from: BTreeSet<usize>,
@@ -184,6 +188,12 @@ impl Matcher<'_> {
                 // The function may still have in a register what it knows to be there.
                 x.size == y.size && !matches!(y.kind, Kind::Undef)
             }
+            // Or what the destructor itself just put there.
+            (Kind::Load, _) if y.kind != Kind::Load && f.wrote.iter().any(|w| w.1 == c) => {
+                let at: Vec<Id> = f.wrote.iter().filter(|w| w.1 == c).map(|w| w.0).collect();
+                f.kept = true;
+                x.size == y.size && at.iter().any(|a| self.same(f, x.ins[0], *a, depth + 1))
+            }
             (Kind::Const(a), Kind::Const(b)) => a == b,
             (Kind::Call(a), Kind::Call(b)) => a.target == b.target && a.slot == b.slot && (all(f) || a.target != Target::Pointer && x.ins.get(1..).is_some_and(|i| i.len() + 1 == y.ins.len() && i.iter().zip(&y.ins[1..]).all(|(a, b)| self.same(f, *a, *b, depth + 1)))),
             (Kind::Op(a), Kind::Op(b)) if a == b && x.size == y.size => {
@@ -238,6 +248,10 @@ impl Matcher<'_> {
             }
             match hit {
                 Some(j) => {
+                    let n = self.s.node(ours[j]);
+                    if n.kind == Kind::Store {
+                        f.wrote.push((self.s.resolve(n.ins[0]), self.s.resolve(n.ins[1])));
+                    }
                     f.gone.push((cb, ours[j]));
                     k = j + 1;
                 }
@@ -321,7 +335,7 @@ impl Matcher<'_> {
 /// Turn the states a function stores into the comings and goings of its objects, and take out
 /// the code of the destructors that end them. Those in `skip` stay as they are; the ones found
 /// not to be understood are returned.
-pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &BTreeSet<usize>) -> BTreeMap<usize, &'static str> {
+pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &BTreeSet<usize>, kept: &mut BTreeSet<usize>) -> BTreeMap<usize, &'static str> {
     let mut bad = BTreeMap::new();
     match mend(s, g, skip, destructors) {
         Ok(into) => marks(s, g, skip, &into),
@@ -335,8 +349,14 @@ pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &
             let Some(e) = s.blocks[b].effects.get(i).copied() else { continue };
             let Kind::Mark(k, false) = s.node(e).kind else { continue };
             let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k) else { continue };
-            if let Err(why) = destroyed(s, b, i + 1, *place, *by, destructors) {
-                bad.insert(k, why);
+            match destroyed(s, b, i + 1, *place, *by, destructors) {
+                Ok(true) => {
+                    kept.insert(k);
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    bad.insert(k, why);
+                }
             }
         }
     }
@@ -364,7 +384,7 @@ pub fn part_of_this(s: &Ssa, place: Place) -> Option<i32> {
     }
 }
 
-fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destructors: &BTreeMap<u32, Ssa>) -> Result<(), &'static str> {
+fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destructors: &BTreeMap<u32, Ssa>) -> Result<bool, &'static str> {
     let Some(base) = base(s, place) else { return Err("its address is not known") };
     // Called.
     for (k, e) in s.blocks[b].effects.iter().enumerate().skip(from) {
@@ -374,7 +394,7 @@ fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destruct
                 let on = s.node(*e).ins.get(1).copied();
                 if on.is_some_and(|o| reaches(s, base, o) == Some(0)) {
                     s.blocks[b].effects.remove(k);
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             _ => {}
@@ -392,7 +412,7 @@ fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destruct
         *s = before;
         return Err("something in its destructor is used later");
     }
-    Ok(())
+    Ok(f.kept)
 }
 
 /// Take a found destructor out: its first block goes straight on to where it ended.

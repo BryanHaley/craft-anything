@@ -1,7 +1,7 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
 use crate::program::Program;
-use crate::scope::assigned;
+use crate::scope::{NEW, assigned};
 use crate::tree::{Bin, Call, Expr, INT, Loop, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -313,8 +313,8 @@ impl<'a> Printer<'a> {
     /// and size.
     fn class_of(&self, k: usize, c: &Call) -> String {
         let Some(t) = self.s.things.get(&k) else { return "R".to_string() };
-        if let (Who::At { at, member: true, .. }, Some(Expr::Local(v, 0))) = (&c.who, c.args.first())
-            && t.at == Where::Local(*v)
+        if let Who::At { at, member: true, .. } = &c.who
+            && c.args.first() == Some(&NEW)
         {
             return format!("C_{at:08x}");
         }

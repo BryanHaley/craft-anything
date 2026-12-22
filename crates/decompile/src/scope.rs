@@ -3,7 +3,7 @@
 //! or destructor this is.
 
 use crate::raise::add;
-use crate::tree::{Bin, Call, Expr, RETURNED, Who, Source, Stmt, Var, Where, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, RETURNED, Role, Slot, Who, Source, Stmt, Ty, Var, Where, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The state of an object that has no place in the source, and why.
@@ -14,10 +14,26 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     let mut body = std::mem::take(&mut s.body);
     let known: BTreeSet<usize> = s.things.keys().copied().collect();
     each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k))));
+    let last = body.last().filter(|x| matches!(x, Stmt::Return(_))).cloned();
+    let n = body.len();
+    early(&mut body[..n - usize::from(last.is_some())], &last.unwrap_or(Stmt::Return(None)));
+    each_body_mut(&mut body, &mut fall);
     let gotos = gotos(&body);
     // Arguments that keep the value they came with.
     let set = assigned(&body);
     let fixed: BTreeSet<Var> = s.params.iter().filter_map(|p| p.1).filter(|v| !set.contains(v)).collect();
+    let slots: Vec<(usize, Var)> = s.things.iter().filter_map(|(k, t)| if let Where::Param(v) = t.at { Some((*k, v)) } else { None }).collect();
+    for (k, v) in slots {
+        if !from_start(&body, k) {
+            // The compiler put a local where an argument was that nothing needs any more.
+            let new = s.vars.len();
+            s.vars.push(Slot { role: Role::Object(4), ty: INT });
+            each_body_mut(&mut body, &mut |b| apart(b, k, v, new));
+            if let Some(t) = s.things.get_mut(&k) {
+                t.at = Where::Local(new);
+            }
+        }
+    }
     let mut parts = Vec::new();
     for (k, t) in &s.things {
         match t.at {
@@ -79,6 +95,83 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     Ok(())
 }
 
+/// Where a branch ends an object that was there before it, and nothing more is done, the source
+/// returned: each return has the clean-up again.
+fn early(list: &mut [Stmt], leave: &Stmt) {
+    let Some(x) = list.last_mut() else { return };
+    if !matches!(x, Stmt::If(..)) {
+        return;
+    }
+    for b in x.bodies_mut() {
+        early(b, leave);
+        let tail = b.iter().rposition(|x| !matches!(x, Stmt::Mark(_, false) | Stmt::Set(..))).map_or(0, |i| i + 1);
+        let ended = b[tail..].iter().any(|x| matches!(x, Stmt::Mark(k, false) if !b.contains(&Stmt::Mark(*k, true))));
+        let plain = b[tail..].iter().all(|x| match x {
+            Stmt::Set(_, e) => count(&[Stmt::Do(e.clone())], |e| matches!(e, Expr::At(..) | Expr::Call(_))) == 0,
+            _ => true,
+        });
+        if !ended || !plain {
+            continue;
+        }
+        let mut leave = leave.clone();
+        if let (Some(Stmt::Set(v, e)), Stmt::Return(Some(r))) = (b.last(), &mut leave)
+            && *r == Expr::Var(*v)
+        {
+            *r = e.clone();
+            b.pop();
+        }
+        b.push(leave);
+    }
+}
+
+/// Whether nothing comes after a list, or only what's at a label.
+fn passes(list: &[Stmt], to: Option<u32>) -> bool {
+    match list.last() {
+        Some(Stmt::Return(_) | Stmt::Give(_) | Stmt::Break | Stmt::Continue) => true,
+        Some(Stmt::Goto(l)) => Some(*l) == to || to.is_some(),
+        Some(Stmt::If(_, a, b)) => passes(a, to) && passes(b, to),
+        _ => false,
+    }
+}
+
+fn drop_goto(list: &mut Vec<Stmt>, to: u32) {
+    match list.last_mut() {
+        Some(Stmt::Goto(l)) if *l == to => {
+            list.pop();
+        }
+        Some(Stmt::If(_, a, b)) => {
+            drop_goto(a, to);
+            drop_goto(b, to);
+        }
+        _ => {}
+    }
+}
+
+/// A branch that jumps into the start of the other only goes on after it, when the way that
+/// doesn't jump leaves.
+fn fall(list: &mut Vec<Stmt>) {
+    let mut i = 0;
+    while i < list.len() {
+        if let Stmt::If(c, a, b) = &mut list[i] {
+            if let Some(Stmt::Label(l)) = b.first()
+                && passes(a, Some(*l))
+            {
+                drop_goto(a, *l);
+                let rest = std::mem::take(b);
+                list.splice(i + 1..i + 1, rest);
+            } else if let Some(Stmt::Label(l)) = a.first()
+                && passes(b, Some(*l))
+            {
+                drop_goto(b, *l);
+                let rest = std::mem::replace(a, std::mem::take(b));
+                *c = c.clone().not();
+                list.splice(i + 1..i + 1, rest);
+            }
+        }
+        i += 1;
+    }
+}
+
 /// The part to leave out: one that shares its place with another, or isn't at a whole word.
 fn twice(parts: &[(usize, i32)]) -> usize {
     let mut seen = BTreeSet::new();
@@ -106,6 +199,29 @@ fn gotos(body: &[Stmt]) -> BTreeMap<u32, usize> {
         }
     });
     out
+}
+
+/// Whether an object is there before the function does anything.
+fn from_start(body: &[Stmt], k: usize) -> bool {
+    let at = body.iter().position(|s| *s == Stmt::Mark(k, true));
+    at.is_some_and(|at| body[..at].iter().all(|s| matches!(s, Stmt::Mark(..) | Stmt::Store(..) | Stmt::Set(..))))
+}
+
+/// Give an object a variable of its own from where it's made.
+fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
+    let Some(up) = list.iter().position(|s| *s == Stmt::Mark(k, true)) else { return };
+    let mut from = list[..up].iter().rposition(|s| touches(s, old)).unwrap_or(up);
+    while from > 0 && touches(&list[from - 1], old) && list[from - 1].bodies().is_empty() {
+        from -= 1;
+    }
+    let to = list.iter().rposition(|s| *s == Stmt::Mark(k, false)).filter(|t| *t > up).unwrap_or(list.len());
+    let mut part = list[from..to].to_vec();
+    each_expr_mut(&mut part, &mut |e| if let Expr::Local(v, _) = e
+        && *v == old
+    {
+        *v = new;
+    });
+    list[from..to].clone_from_slice(&part);
 }
 
 /// An object that lives as long as the function runs.
@@ -285,7 +401,10 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: 
         let mut inner: Vec<Stmt> = list.drain(at..end).collect();
         forget(&mut inner, k);
         let mut from = beginning(list, at, object, &inner, &list[at..], fixed);
+        // What's done between its making and its beginning, and isn't about it, comes after.
+        let last = list[from..at].iter().rposition(|x| touches(x, object)).map_or(from, |i| from + i + 1);
         let mut make: Vec<Stmt> = list.drain(from..at).collect();
+        inner.splice(0..0, make.drain(last - from..));
         let kept: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
         for s in kept {
             list.insert(from, s);
@@ -309,6 +428,9 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: 
     }
     Ok(())
 }
+
+/// The object a constructor in an expression makes.
+pub const NEW: Expr = Expr::Num(0, Ty::Void);
 
 /// The place among a call's arguments of the one that says where to put what it hands back.
 fn room(c: &Call) -> Option<usize> {
@@ -398,6 +520,8 @@ fn temporaries(list: &mut Vec<Stmt>, s: &Source) {
                         let mut c = c.clone();
                         if c.args.first() != Some(&Expr::Local(o, 0)) || !matches!(c.who, Who::At { member: true, .. }) {
                             c.args.remove(room(&c).unwrap_or(0));
+                        } else if let Some(a) = c.args.first_mut() {
+                            *a = NEW;
                         }
                         *x = Expr::Made(k, c);
                         done = true;
@@ -482,6 +606,66 @@ fn give(body: &mut Vec<Stmt>, v: Var) {
     }
 }
 
+/// A destructor whose compiler knew what it had just stored or loaded: each place is looked at
+/// once, and what's put in it is kept.
+pub fn kept(d: &Source) -> Source {
+    let mut out = d.clone();
+    let mut known: Vec<(Expr, Expr)> = Vec::new();
+    let mut body = std::mem::take(&mut out.body);
+    keep(&mut body, &mut known, &mut out);
+    out.body = body;
+    out
+}
+
+fn keep(list: &mut Vec<Stmt>, known: &mut Vec<(Expr, Expr)>, s: &mut Source) {
+    let mut i = 0;
+    while i < list.len() {
+        let calls = count(&list[i..=i], |e| matches!(e, Expr::Call(_))) > 0 && list[i].bodies().is_empty();
+        let mut swap = |e: &mut Expr| {
+            e.each_mut(&mut |e| {
+                if let Some(k) = known.iter().find(|k| k.0 == *e) {
+                    *e = k.1.clone();
+                }
+            });
+        };
+        match &mut list[i] {
+            Stmt::Store(_, at, v, _) => {
+                swap(at);
+                swap(v);
+            }
+            x => x.exprs_mut().into_iter().for_each(&mut swap),
+        }
+        match list[i].clone() {
+            Stmt::Set(v, e @ Expr::At(..)) => known.push((e, Expr::Var(v))),
+            Stmt::Store(t, at, v, a) => {
+                let place = Expr::At(t, Box::new(at.clone()));
+                known.retain(|k| k.0 != place);
+                if matches!(v, Expr::Num(..) | Expr::Global(_) | Expr::Var(_)) {
+                    known.push((place, v));
+                } else {
+                    let new = s.vars.len();
+                    s.vars.push(Slot { role: Role::Local, ty: t });
+                    list[i] = Stmt::Store(t, at, Expr::Var(new), a);
+                    list.insert(i, Stmt::Set(new, v));
+                    known.push((place, Expr::Var(new)));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        if calls {
+            known.clear();
+        }
+        let before = known.clone();
+        for b in list[i].bodies_mut() {
+            known.clone_from(&before);
+            keep(b, known, s);
+        }
+        known.clone_from(&before);
+        i += 1;
+    }
+}
+
 /// Rewrite a constructor's statements to be about its own object: `own` gives what a place in
 /// the object is from inside, and the function's own object is another there.
 fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
@@ -506,14 +690,13 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
         }
         if touches(s, object) {
             from = k;
-        } else if !matches!(s, Stmt::Set(..)) {
-            break;
         }
     }
     // What it works out must be for it alone.
+    let at = list[from..at].iter().rposition(|x| touches(x, object)).map_or(from, |i| from + i + 1);
     while from < at {
         let set: BTreeSet<Var> = assigned(&list[from..at]).into_iter().filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e, fixed)))).collect();
-        let elsewhere = |v: &Var| uses(&list[..from], *v) || uses(inner, *v) || uses(after, *v);
+        let elsewhere = |v: &Var| uses(&list[..from], *v) || uses(&list[at..], *v) || uses(inner, *v) || uses(after, *v);
         if !set.iter().any(elsewhere) {
             break;
         }
