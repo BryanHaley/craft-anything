@@ -121,6 +121,11 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
     let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;
     let Some(guard) = guard else { return Some(written(s, &linked, CHOICES, None)) };
+    // What it leaves in registers for nobody would keep a destructor's values alive.
+    let mut linked = linked;
+    let proto = s.shapes.protos.get(&entry).cloned().unwrap_or_default();
+    let gives = raise::returned(&mut linked, &proto, CHOICES);
+    let choices = Choices { gives: Some(gives.is_some()), ..CHOICES };
     // Objects that turn out not to be understood are left as the plain code they are.
     let mut skip: BTreeSet<usize> = guard.states.iter().enumerate().filter(|(_, (_, a))| match a {
         Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
@@ -140,7 +145,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
             skip.extend(bad);
             continue;
         }
-        let mut out = written(s, &x, CHOICES, Some(&guard));
+        let mut out = written(s, &x, choices, Some(&guard));
         out.things.retain(|k, _| !skip.contains(k));
         for t in out.things.values_mut() {
             t.code = destructors.source.get(&t.by).cloned();
@@ -160,7 +165,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     }
     let mut x = linked;
     guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect());
-    let mut out = written(s, &x, CHOICES, Some(&guard));
+    let mut out = written(s, &x, choices, Some(&guard));
     out.things.clear();
     out.left = left;
     Some(out)

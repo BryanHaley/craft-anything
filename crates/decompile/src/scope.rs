@@ -264,8 +264,13 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>) -> Resu
         // Leave out what comes after a way out that the object doesn't reach.
         let mut inner: Vec<Stmt> = list.drain(at..end).collect();
         forget(&mut inner, k);
-        let from = beginning(list, at, object, &inner, &list[at..]);
+        let mut from = beginning(list, at, object, &inner, &list[at..]);
         let mut make: Vec<Stmt> = list.drain(from..at).collect();
+        let kept: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
+        for s in kept {
+            list.insert(from, s);
+            from += 1;
+        }
         inside(&mut make, |e| if let Expr::Local(v, c) = e && *v == object { Some(add(Expr::This, i64::from(*c))) } else { None });
         local(&mut inner, s, gotos)?;
         list.insert(from, Stmt::Scope(k, make, inner));
@@ -315,7 +320,7 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
     }
     // What it works out must be for it alone.
     while from < at {
-        let set = assigned(&list[from..at]);
+        let set: BTreeSet<Var> = assigned(&list[from..at]).into_iter().filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e)))).collect();
         let elsewhere = |v: &Var| uses(&list[..from], *v) || uses(inner, *v) || uses(after, *v);
         if !set.iter().any(elsewhere) {
             break;
@@ -341,6 +346,13 @@ fn astray(list: &[Stmt], v: Var, s: &Source) -> bool {
             any
         }) || x.bodies().iter().any(|b| astray(b, v, s))
     })
+}
+
+/// Whether a value is the same whenever it's worked out: an address, not what's there.
+fn settled(e: &Expr) -> bool {
+    let mut ok = true;
+    e.each(&mut |x| ok &= matches!(x, Expr::This | Expr::Num(..) | Expr::Bin(..) | Expr::Local(..) | Expr::Global(_)));
+    ok
 }
 
 fn leaves(s: &Stmt) -> bool {
@@ -381,7 +393,10 @@ fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)]) -> Result<Vec<(usize, Vec<
         let off = parts.iter().find(|p| p.0 == k).map_or(0, |p| p.1);
         let mut make: Vec<Stmt> = body.drain(..=at).collect();
         make.pop();
-        let set = assigned(&make);
+        // An address it works out can be worked out again for what comes after.
+        let again: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e) && uses(body, *v))).cloned().collect();
+        body.splice(0..0, again.iter().cloned());
+        let set: BTreeSet<Var> = assigned(&make).difference(&assigned(&again)).copied().collect();
         if set.iter().any(|v| uses(body, *v)) || make.iter().any(leaves) || out.iter().any(|(j, _)| *j == k) {
             return Err(k);
         }

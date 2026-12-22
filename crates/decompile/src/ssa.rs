@@ -1268,17 +1268,12 @@ impl Build<'_> {
                 }
             }
         }
-        if self.is_fs(at) {
+        let i = self.s.code.partition_point(|i| i.ip32() < addr);
+        if self.s.code.get(i).is_some_and(|i| i.memory_segment() == Register::FS) {
             self.s.guarded = true;
             return;
         }
         self.effect(Kind::Store, vec![at, v], size, addr);
-    }
-
-    fn is_fs(&self, at: Id) -> bool {
-        let n = self.s.node(at);
-        let fs = |n: &Node| n.kind == Kind::Entry(Loc::Reg(self.s.regs.fs));
-        fs(n) || n.ins.iter().any(|i| fs(self.s.node(*i)))
     }
 
     fn block(&mut self, b: usize) {
@@ -1500,7 +1495,7 @@ impl Build<'_> {
             let Some(out) = o.out else { continue };
             let v = match o.code {
                 OpCode::Load => {
-                    if self.is_fs(ins[0]) { self.put(Kind::Undef, Vec::new(), out.size, addr) } else { self.load(ins[0], out.size, addr) }
+                    if i.memory_segment() == Register::FS { self.put(Kind::Undef, Vec::new(), out.size, addr) } else { self.load(ins[0], out.size, addr) }
                 }
                 // A push of ST0 by `fstp` narrows; copies between the registers are only that.
                 code => self.put(Kind::Op(code), ins, out.size, addr),

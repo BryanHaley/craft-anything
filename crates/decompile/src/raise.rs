@@ -138,8 +138,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
-fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
-    let zero = s.number(0, 4, 0);
+pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
+    let zero = s.raw(Kind::Undef, Vec::new(), 4, s.entry, 0);
     let mut gives = match proto.gives {
         Gives::Float => Some(Ty::Float(4)),
         Gives::Long => Some(Ty::Int(8, true)),
