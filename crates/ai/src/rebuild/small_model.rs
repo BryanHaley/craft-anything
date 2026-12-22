@@ -836,7 +836,8 @@ pub(super) struct Tried {
 /// libraries by name, their headers, and the methods called through an object's table.
 /// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
 /// 4: the types of the objects they are called on, and the text of its strings.
-const BRIEF: u32 = 4;
+/// 5: which of the functions it calls take a variable number of arguments.
+const BRIEF: u32 = 5;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1476,6 +1477,7 @@ impl Worker {
         };
         sm::leave_to_headers(folder, &mut answer);
         sm::declare_missing(folder, &mut answer);
+        sm::declare_variable(folder, next, &mut answer);
         let before = sm::Saved::take(folder, source);
         let scored_before = scored_now(folder);
         let spliced = match sm::splice(folder, next, &answer) {

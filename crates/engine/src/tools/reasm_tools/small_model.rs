@@ -471,6 +471,83 @@ pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
     manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
 }
 
+/// The functions `asm` (x86, as the split writes it) calls with differing numbers of arguments, and
+/// the fewest: what is taken off the stack right after a call is the most it was given, and what is
+/// pushed since the call before it the least. One given at most one here and at least two there
+/// takes a variable number, whatever an earlier answer declared.
+pub fn variable_arguments(asm: &str) -> BTreeMap<u64, usize> {
+    let mut bounds: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    let mut pushed = 0usize;
+    let mut last: Option<u64> = None;
+    for line in asm.lines() {
+        let code = line.split_once("*/").map_or(line, |(_, c)| c).split("/*").next().unwrap_or_default().trim();
+        let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+        let rest = rest.trim();
+        if code.is_empty() || code.ends_with(':') || code.starts_with(".globl") {
+            continue;
+        }
+        let called = last.take();
+        match word {
+            "push" | "pushl" => pushed += 1,
+            "call" | "calll" => {
+                if let Some(at) = rest.strip_prefix("L_").and_then(|h| u64::from_str_radix(h, 16).ok()) {
+                    let (_, least) = bounds.entry(at).or_insert((usize::MAX, 0));
+                    *least = (*least).max(pushed);
+                    last = Some(at);
+                }
+                pushed = 0;
+            }
+            "add" | "addl" => {
+                let off = rest.strip_suffix(",%esp").and_then(|n| n.strip_prefix('$'));
+                let off = off.and_then(|n| n.strip_prefix("0x").map_or_else(|| n.parse().ok(), |h| usize::from_str_radix(h, 16).ok()));
+                if let (Some(at), Some(off)) = (called, off)
+                    && let Some((most, _)) = bounds.get_mut(&at)
+                {
+                    *most = (*most).min(off / 4);
+                }
+            }
+            _ => {}
+        }
+    }
+    bounds.into_iter().filter(|(_, (most, least))| (1..*least).contains(most)).map(|(at, (most, _))| (at, most)).collect()
+}
+
+/// `prototype` with its first `fixed` parameters and `...` after them, when it says otherwise.
+fn with_variable_arguments(prototype: &str, fixed: usize) -> Option<String> {
+    let (head, rest) = prototype.split_once('(')?;
+    let (inside, after) = rest.rsplit_once(')')?;
+    // One that takes or gives a pointer to a function is left alone.
+    if inside.contains(['(', ')', '.']) || head.contains('(') {
+        return None;
+    }
+    let given: Vec<&str> = inside.split(',').map(str::trim).filter(|p| !p.is_empty() && *p != "void").collect();
+    (given.len() >= fixed).then(|| format!("{head}({}, ...){after}", given[..fixed].join(", ")))
+}
+
+/// Declare anew, in an answer that doesn't, each function the original calls with differing numbers
+/// of arguments that matched.h gives a fixed one: LogLastError, declared with two by an answer that
+/// didn't match, cost FDNY's builder an answer in each of four sessions.
+pub fn declare_variable(folder: &Path, next: &Next, answer: &mut Answer) {
+    let asm = std::fs::read_to_string(folder.join(&next.asm_file)).unwrap_or_default();
+    let varied = variable_arguments(&asm);
+    if varied.is_empty() {
+        return;
+    }
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared = items(&header);
+    for (at, fixed) in varied {
+        let key = format!("decl {}", table.get(&at).map_or_else(|| format!("sub_{at:x}"), |n| n.name.clone()));
+        if answer.declarations.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        let now = declared.iter().find(|i| i.kind == Kind::Declaration && i.key == key).map(|i| header[i.start..i.end].trim());
+        if let Some(text) = now.and_then(|d| with_variable_arguments(d, fixed)) {
+            answer.declarations.push((key, text));
+        }
+    }
+}
+
 /// Take out of an answer the types the system's headers in place already define: given again, even
 /// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
 /// Returns their names.
@@ -1250,6 +1327,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         .map(|r| r.symbols.iter().filter(|(n, _)| !n.starts_with("sub_") && !n.starts_with('_')).map(|(n, a)| (*a, n.clone())).collect())
         .unwrap_or_default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let varied = variable_arguments(&asm);
     let mut calls = Vec::new();
     for c in calls_in_order(&asm, &rows) {
         let Some(address) = c["address"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { continue };
@@ -1281,6 +1359,9 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
             let path = if Path::new(&f.source).is_absolute() { PathBuf::from(&f.source) } else { folder.join(&f.source) };
             let text = files.entry(path.display().to_string()).or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
             prototype = definition_in(text, std::slice::from_ref(&f.symbol)).map(prototype_of);
+        }
+        if let Some(text) = varied.get(&address).and_then(|fixed| with_variable_arguments(prototype.as_deref()?, *fixed)) {
+            prototype = Some(text);
         }
         let convention = split_fn.and_then(|f| super::hybrid::calling_convention_of(&folder.join(&f.file)));
         calls.push(Callee { address, name, state, convention, prototype });
@@ -1325,7 +1406,8 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let mut declarations = declarations_for(&matched_h, &wanted);
     declarations.extend(declarations_for(context, &wanted).into_iter().filter(|d| d.starts_with("struct") || d.starts_with("typedef")));
     // An earlier answer's guess at data whose type is settled, or that is a string, isn't repeated.
-    let known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
+    let mut known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
+    known.extend(calls.iter().filter(|c| varied.contains_key(&c.address)).map(|c| format!("decl {}", c.name)));
     declarations.retain(|d| !items(d).first().is_some_and(|i| known.contains(&i.key)));
     let program_cpp = split_is_cpp(folder);
     let source_name = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -2263,6 +2345,20 @@ mod tests {
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
+    }
+
+    /// A function given one argument here and two there takes a variable number; one whose fewer
+    /// pushes are only another call's argument in between doesn't.
+    #[test]
+    fn calls_with_differing_arguments_are_of_a_variable_number() {
+        let asm = "f:\n/* 1 */\tpush %eax\n/* 2 */\tcall L_1000\n/* 3 */\tpush %eax\n/* 4 */\tpush $A_2000 /* \"%s\" */\n/* 5 */\tcall L_3000\n/* 6 */\tadd $0xc,%esp\n.L_7:\n/* 7 */\tpush $A_2008\n/* 8 */\tcall L_3000\n/* 9 */\tadd $4,%esp\n";
+        assert_eq!(variable_arguments(asm), BTreeMap::from([(0x3000, 1)]));
+        // g(h(1), 2) and g(3, 4): one push, then two, but eight bytes and more come off for each.
+        let nested = "/* 1 */\tpush $2\n/* 2 */\tpush $1\n/* 3 */\tcall L_1000\n/* 4 */\tpush %eax\n/* 5 */\tcall L_3000\n/* 6 */\tadd $0xc,%esp\n/* 7 */\tpush $4\n/* 8 */\tpush $3\n/* 9 */\tcall L_3000\n/* a */\tadd $8,%esp\n";
+        assert!(variable_arguments(nested).is_empty());
+        assert_eq!(with_variable_arguments("void Log(const char *, char *);", 1).as_deref(), Some("void Log(const char *, ...);"));
+        assert_eq!(with_variable_arguments("void Log(const char *, ...);", 1), None);
+        assert_eq!(with_variable_arguments("void Log(void);", 1), None);
     }
 
     /// An answer's own copies are named after its function wherever it uses them, with what it
