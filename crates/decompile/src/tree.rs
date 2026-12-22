@@ -1,6 +1,7 @@
 //! The source tree: what's printed as C and C++, and what the search changes.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ty {
@@ -166,6 +167,8 @@ pub enum Expr {
     Func(u32),
     Var(Var),
     This,
+    /// In a constructor written out for an object inside the function: the function's own object.
+    Outer,
     /// The address of a local object, or a place in it.
     Local(Var, i32),
     Un(Un, Box<Expr>),
@@ -220,6 +223,38 @@ pub enum Stmt {
     Label(u32),
     Break,
     Continue,
+    /// The object that a state looks after begins, or ends.
+    Mark(usize, bool),
+    /// An object with a destructor: what makes it, and what's done while it's there.
+    Scope(usize, Vec<Stmt>, Vec<Stmt>),
+}
+
+/// Where an object with a destructor is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Where {
+    Local(Var),
+    Param(Var),
+    /// A part of `this`, so far in.
+    Member(i32),
+}
+
+/// An object with a destructor, by the state that looks after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thing {
+    pub at: Where,
+    pub by: u32,
+    /// The destructor's own source, when the original had it where it could be inlined.
+    pub code: Option<Arc<Source>>,
+}
+
+/// What the function is to its class.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Whole {
+    #[default]
+    Plain,
+    /// Each part's state and the statements that make it.
+    Constructor(Vec<(usize, Vec<Stmt>)>),
+    Destructor,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +285,10 @@ pub struct Source {
     pub body: Vec<Stmt>,
     /// The first argument is room for the object it hands back.
     pub object: bool,
+    pub things: BTreeMap<usize, Thing>,
+    pub whole: Whole,
+    /// States whose objects are left as plain code, and why.
+    pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.
     pub notes: BTreeMap<u32, String>,
 }
@@ -274,7 +313,7 @@ impl Expr {
         match self {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
-            Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Local(..) => INT,
+            Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) => INT,
             Self::Var(v) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
@@ -391,7 +430,7 @@ impl Stmt {
 
     pub fn bodies(&self) -> Vec<&Vec<Self>> {
         match self {
-            Self::If(_, a, b) => vec![a, b],
+            Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
             Self::Loop(_, _, b) => vec![b],
             Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
             _ => Vec::new(),
@@ -400,7 +439,7 @@ impl Stmt {
 
     pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
         match self {
-            Self::If(_, a, b) => vec![a, b],
+            Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
             Self::Loop(_, _, b) => vec![b],
             Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
             _ => Vec::new(),

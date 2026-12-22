@@ -3,12 +3,14 @@
 
 pub mod compiler;
 pub mod facts;
+pub mod guard;
 pub mod image;
 pub mod object;
 pub mod pcode;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod scope;
 pub mod score;
 pub mod shape;
 pub mod split;
@@ -16,24 +18,94 @@ pub mod ssa;
 pub mod structure;
 pub mod tree;
 
+use guard::{Act, Guard, Place};
 use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Write each function's source, in one pass with no search.
 pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
+    let destructors = Destructors::of(s);
+    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &source(s, e, l, &destructors)?))))
+}
+
+/// SLEIGH is set up once for each stretch of work: it can't be shared.
+fn in_parallel<T: Send>(entries: &[u32], f: impl Fn(u32, &pcode::Lifter) -> Option<T> + Sync) -> Vec<T> {
     let Some(x86) = pcode::processor("x86") else { return Vec::new() };
-    // SLEIGH is set up once for each stretch of work: it can't be shared.
+    let f = &f;
     entries
         .par_chunks(entries.len().div_ceil(64).max(1))
         .flat_map_iter(|c| {
             let lifter = pcode::Lifter::new(x86).ok();
-            c.iter().filter_map(move |e| Some((*e, source(s, *e, lifter.as_ref()?)?))).collect::<Vec<_>>()
+            c.iter().filter_map(move |e| f(*e, lifter.as_ref()?)).collect::<Vec<_>>()
         })
         .collect()
 }
 
+/// The program's destructors that are small enough for its compiler to have put them inline.
+#[derive(Debug, Default)]
+pub struct Destructors {
+    linked: BTreeMap<u32, ssa::Ssa>,
+    source: BTreeMap<u32, Arc<tree::Source>>,
+}
+
+impl Destructors {
+    pub fn of(s: &split::Split) -> Self {
+        let mut all = BTreeSet::new();
+        // Those some function has without calling them were where it could see them.
+        let mut inline = BTreeSet::new();
+        for e in s.own() {
+            let (Some(f), Some(shape)) = (s.program.functions.get(&e), s.shapes.shapes.get(&e)) else { continue };
+            let Some(g) = Guard::read(&s.program, f, shape) else { continue };
+            let calls: BTreeSet<u32> = s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
+            for (_, a) in &g.states {
+                if let Some(Act::Destroy(_, by)) = a {
+                    all.insert(*by);
+                    if !calls.contains(by) {
+                        inline.insert(*by);
+                    }
+                }
+            }
+        }
+        let list: Vec<u32> = all.into_iter().collect();
+        let made = in_parallel(&list, |e, l| {
+            let f = s.program.functions.get(&e)?;
+            let shape = s.shapes.shapes.get(&e)?;
+            if Guard::read(&s.program, f, shape).is_some() || s.program.instructions(f).len() > 60 {
+                return None;
+            }
+            let mut linked = ssa::build(&s.program, f, &s.shapes, l, None)?;
+            let source = written(s, &linked, Choices { gives: Some(false), ..CHOICES }, None);
+            // What it leaves in registers is nobody's.
+            linked.forget_results();
+            Some((e, linked, Arc::new(source)))
+        });
+        let mut out = Self::default();
+        for (e, linked, source) in made {
+            if inline.contains(&e) && source.params.is_empty() {
+                out.source.insert(e, source);
+            }
+            out.linked.insert(e, linked);
+        }
+        out
+    }
+}
+
+use raise::Choices;
+
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true };
+
+fn written(s: &split::Split, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
+    let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
+    let mut source = raised.source.clone();
+    source.body = structure::structure(&s.program, &raised);
+    shape_up(&mut source, &linked.code);
+    source
+}
+
 /// Changes to the tree that every function gets.
 fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
-    let mut uses: std::collections::HashMap<tree::Var, u32> = std::collections::HashMap::new();
+    let mut uses: HashMap<tree::Var, u32> = HashMap::new();
     tree::each_expr(&source.body, &mut |e| {
         if let tree::Expr::Var(v) = e {
             *uses.entry(*v).or_default() += 1;
@@ -44,12 +116,52 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
     source.body = body;
 }
 
-fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter) -> Option<String> {
+fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors) -> Option<tree::Source> {
     let f = s.program.functions.get(&entry)?;
-    let ssa = ssa::build(&s.program, f, &s.shapes, lifter)?;
-    let raised = raise::raise(&ssa, &s.program, &s.shapes, raise::Choices { pointers: true, structures: true, object: true, ..raise::Choices::default() });
-    let mut source = raised.source.clone();
-    source.body = structure::structure(&s.program, &raised);
-    shape_up(&mut source, &ssa.code);
-    Some(print::print(&s.program, &source))
+    let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
+    let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;
+    let Some(guard) = guard else { return Some(written(s, &linked, CHOICES, None)) };
+    // Objects that turn out not to be understood are left as the plain code they are.
+    let mut skip: BTreeSet<usize> = guard.states.iter().enumerate().filter(|(_, (_, a))| match a {
+        Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
+        Some(Act::Destroy(..)) => false,
+        _ => true,
+    }).map(|k| k.0).collect();
+    let mut left: Vec<(usize, &'static str)> = skip.iter().filter(|k| guard.states[**k].1.is_some()).map(|k| (*k, match guard.states[*k].1 {
+        Some(Act::Free(_)) => "memory given back when a constructor fails",
+        Some(Act::Destroy(..)) => "part of something else than this",
+        _ => "a clean-up of another kind",
+    })).collect();
+    while skip.len() < guard.states.len() {
+        let mut x = linked.clone();
+        let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip);
+        if !bad.is_empty() {
+            left.extend(bad.iter().map(|k| (*k, "its destructor isn't where it ends")));
+            skip.extend(bad);
+            continue;
+        }
+        let mut out = written(s, &x, CHOICES, Some(&guard));
+        out.things.retain(|k, _| !skip.contains(k));
+        for t in out.things.values_mut() {
+            t.code = destructors.source.get(&t.by).cloned();
+        }
+        match scope::scopes(&mut out) {
+            Ok(()) => {
+                out.left = left;
+                return Some(out);
+            }
+            Err(k) => {
+                left.push((k, "its life isn't one scope"));
+                if !skip.insert(k) {
+                    break;
+                }
+            }
+        }
+    }
+    let mut x = linked;
+    guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect());
+    let mut out = written(s, &x, CHOICES, Some(&guard));
+    out.things.clear();
+    out.left = left;
+    Some(out)
 }

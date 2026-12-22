@@ -197,7 +197,9 @@ fn linked(s: &Split, entry: &str) {
     let Some(f) = u32::from_str_radix(entry, 16).ok().and_then(|e| s.program.functions.get(&e)) else { return };
     let Some(Ok(l)) = pcode::processor("x86").map(pcode::Lifter::new) else { return };
     println!("{:?}", ssa::Regs::new(&l));
-    let Some(x) = ssa::build(&s.program, f, &s.shapes, &l) else { return };
+    let guard = s.shapes.shapes.get(&f.entry).and_then(|h| craft_anything_decompile::guard::Guard::read(&s.program, f, h));
+    println!("{guard:x?}");
+    let Some(x) = ssa::build(&s.program, f, &s.shapes, &l, guard.as_ref()) else { return };
     println!("objects {:?} guarded {} zeroed {:?} {:?}", x.objects, x.guarded, x.zeroed, s.shapes.protos.get(&f.entry));
     let live = x.live();
     for (b, k) in x.blocks.iter().enumerate() {

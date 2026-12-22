@@ -8,6 +8,7 @@
 //! takes their address).
 
 use crate::facts::{self, Helper};
+use crate::guard::{Act, Guard, Place};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate, signed};
 use crate::program::{Function, Program, table_of};
 use crate::shape::{Convention, Gives, Proto, Shape, Shapes, Target, call_target};
@@ -57,6 +58,10 @@ pub enum Kind {
     /// The callee, then its arguments: `ecx`, `edx`, those on the floating-point stack, the
     /// stack's in order.
     Call(Box<Callee>),
+    /// The number of the newest object with a destructor is stored: so many as this are there.
+    State(i32),
+    /// The object that a state looks after begins, or ends.
+    Mark(usize, bool),
     /// What a call left in a register.
     Gave(Loc),
 }
@@ -121,6 +126,8 @@ pub struct Ssa {
     /// Zeros put in slots nothing reads. The compiler does this when it hands back an object
     /// that has a destructor.
     pub zeroed: BTreeSet<i32>,
+    /// What's been put in each slot of a function with an exception frame.
+    pub kept: BTreeMap<i32, Vec<Id>>,
     moved: Vec<Id>,
 }
 
@@ -180,10 +187,11 @@ struct Build<'a> {
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
+    guard: Option<&'a Guard>,
 }
 
 /// Build a function's linked P-code.
-pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Option<Ssa> {
+pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard: Option<&Guard>) -> Option<Ssa> {
     let shape = shapes.shapes.get(&f.entry)?;
     let regs = Regs::new(lifter)?;
     let code = p.instructions(f);
@@ -210,6 +218,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
             regs,
             guarded: false,
             zeroed: BTreeSet::new(),
+            kept: BTreeMap::new(),
             moved: Vec::new(),
         };
         let n = blocks.len();
@@ -229,6 +238,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
             stored: BTreeSet::new(),
+            guard,
         };
         b.run();
         b.s.settle();
@@ -855,6 +865,16 @@ impl Ssa {
         live
     }
 
+    /// Take what's in the registers on return to be nothing anyone wants.
+    pub fn forget_results(&mut self) {
+        let zero = self.number(0, 4, 0);
+        for b in &mut self.blocks {
+            if let End::Return { .. } = b.end {
+                b.end = End::Return { eax: zero, edx: zero, st0: zero };
+            }
+        }
+    }
+
     /// Simplify until nothing changes.
     pub fn settle(&mut self) {
         for _ in 0..6 {
@@ -1216,6 +1236,18 @@ impl Build<'_> {
         let at = self.s.resolve(at);
         let size = self.s.nodes[v as usize].size;
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
+            if let Some(g) = self.guard {
+                if k == g.state
+                    && let Some(c) = self.s.constant(v)
+                {
+                    let n = if size == 4 { c as u32 as i32 } else { c as i32 };
+                    self.effect(Kind::State(n), Vec::new(), 0, addr);
+                    return;
+                }
+                if size == 4 {
+                    self.s.kept.entry(k).or_default().push(v);
+                }
+            }
             let i = self.s.code.partition_point(|i| i.ip32() < addr);
             self.stored.insert(k);
             if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
@@ -1665,6 +1697,11 @@ impl Build<'_> {
 
     /// The stack addresses used for anything but loading and storing right there.
     fn find_escapes(&mut self) {
+        for (_, a) in self.guard.map_or(&[][..], |g| &g.states) {
+            if let Some(Act::Destroy(Place::Stack(k), _)) = a {
+                self.escapes.insert(*k);
+            }
+        }
         let live = self.s.live();
         for (id, n) in self.s.nodes.iter().enumerate() {
             if !live[id] {
@@ -1689,8 +1726,8 @@ impl Build<'_> {
         let mut out: Vec<(i32, i32)> = Vec::new();
         for (n, k) in list.iter().enumerate() {
             let mut end = if *k < 0 { 0 } else { k.div_euclid(4) * 4 + 4 };
-            if self.s.guarded && *k < -12 {
-                end = -12;
+            if let Some(g) = self.guard.filter(|g| *k < g.state - 8) {
+                end = g.state - 8;
             }
             end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
             if let Some(next) = list.get(n + 1) {

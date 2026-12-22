@@ -1,7 +1,8 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
 use crate::program::Program;
-use crate::tree::{Bin, Call, Expr, INT, Loop, Role, Source, Stmt, Ty, Un, Who, each_expr, each_stmt};
+use crate::scope::assigned;
+use crate::tree::{Bin, Call, Expr, INT, Loop, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -16,6 +17,8 @@ struct Printer<'a> {
     /// Writing the constructor of the object that's handed back: `this` is the object, and the
     /// function's own object is `self`.
     inside: bool,
+    /// Writing the constructor of an object in the function: `this` is that object.
+    making: bool,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -24,7 +27,7 @@ pub fn function_name(a: u32) -> String {
 
 /// The whole file.
 pub fn print(p: &Program, s: &Source) -> String {
-    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), tables: Vec::new(), inside: false };
+    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), tables: Vec::new(), inside: false, making: false };
     pr.file();
     pr.out
 }
@@ -43,7 +46,27 @@ const KNOWN: &[(&str, &str)] = &[
     ("strlen", "unsigned int strlen(const char *)"),
 ];
 
-impl Printer<'_> {
+/// Every list of statements of a function's own.
+fn lists(s: &Source) -> Vec<&Vec<Stmt>> {
+    let mut out = vec![&s.body];
+    if let Whole::Constructor(parts) = &s.whole {
+        out.extend(parts.iter().map(|p| &p.1));
+    }
+    out
+}
+
+fn scopes<'s>(list: &'s [Stmt], out: &mut BTreeMap<usize, &'s Vec<Stmt>>) {
+    for s in list {
+        if let Stmt::Scope(k, make, _) = s {
+            out.insert(*k, make);
+        }
+        for b in s.bodies() {
+            scopes(b, out);
+        }
+    }
+}
+
+impl<'a> Printer<'a> {
     fn ty(&self, e: &Expr) -> Ty {
         e.ty(&self.s.vars)
     }
@@ -56,16 +79,35 @@ impl Printer<'_> {
         }
     }
 
+    /// The function's source, and the destructors written out with it.
+    fn sources(&self) -> Vec<&'a Source> {
+        let s: &'a Source = self.s;
+        let mut out = vec![s];
+        for t in s.things.values() {
+            if let Some(c) = &t.code
+                && !out.iter().any(|o| o.entry == c.entry)
+            {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     fn file(&mut self) {
-        let mut calls: Vec<Call> = Vec::new();
+        let mut calls: Vec<(Call, Vec<Ty>)> = Vec::new();
         let (mut data, mut code) = (BTreeSet::new(), BTreeSet::new());
         let mut named: BTreeSet<&'static str> = BTreeSet::new();
-        each_expr(&self.s.body, &mut |e| match e {
+        let mut copies = BTreeSet::new();
+        let main = self.s;
+        for source in self.sources() {
+        self.s = source;
+        for list in lists(source) {
+        each_expr(list, &mut |e| match e {
             Expr::Call(c) => {
                 if let Who::Named(n) = c.who {
                     named.insert(n);
                 }
-                calls.push((**c).clone());
+                calls.push(((**c).clone(), c.args.iter().map(|a| self.arg_type(a)).collect()));
             }
             Expr::Global(a) => {
                 data.insert(*a);
@@ -75,15 +117,21 @@ impl Printer<'_> {
             }
             _ => {}
         });
-        let mut copies = BTreeSet::new();
-        each_stmt(&self.s.body, &mut |s| {
+        each_stmt(list, &mut |s| {
             if let Stmt::CopyAll(n, ..) = s {
                 copies.insert(*n);
             }
         });
+        }
+        }
+        self.s = main;
+        for t in self.s.things.values().filter(|t| t.code.is_none()) {
+            let c = Call { who: Who::At { at: t.by, member: true, fast: false, stdcall: false }, args: vec![Expr::This], gives: Ty::Void, varargs: false, returns: true, addr: 0 };
+            calls.push((c, vec![INT]));
+        }
         let mut decls: BTreeMap<u32, Call> = BTreeMap::new();
-        for c in &calls {
-            let types: Vec<Ty> = c.args.iter().map(|a| self.arg_type(a)).collect();
+        for (c, types) in &calls {
+            let types = types.clone();
             if let Some(k) = key(&c.who) {
                 let have = self.args.entry(k).or_insert_with(|| types.clone());
                 for (h, t) in have.iter_mut().zip(&types) {
@@ -131,7 +179,7 @@ impl Printer<'_> {
                 }
                 Who::At { fast, stdcall, .. } => {
                     let never = if c.returns { "" } else { "__declspec(noreturn) " };
-                    let _ = writeln!(o, "extern \"C\" {never}{gives} {}{name}({});", how(*fast, *stdcall), list(&types, c.varargs));
+                    let _ = writeln!(o, "{}{never}{gives} {}{name}({});", self.linkage(*k), how(*fast, *stdcall), list(&types, c.varargs));
                 }
                 Who::Import { fast, stdcall, .. } => {
                     let _ = writeln!(o, "extern \"C\" __declspec(dllimport) {gives} {}{}({});", how(*fast, *stdcall), self.import(*k), list(&types, c.varargs));
@@ -140,7 +188,7 @@ impl Printer<'_> {
             }
         }
         for f in code.iter().filter(|f| !decls.contains_key(f) && **f != self.s.entry) {
-            let _ = writeln!(o, "extern \"C\" void {}(...);", function_name(*f));
+            let _ = writeln!(o, "{}void {}(...);", self.linkage(*f), function_name(*f));
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");
@@ -150,7 +198,105 @@ impl Printer<'_> {
             let _ = writeln!(o, "virtual {} call({}); }};", gives.name(), list(types, false));
         }
         self.out = o;
+        for (k, why) in &self.s.left {
+            let _ = writeln!(self.out, "// State {k}: {why}.");
+        }
+        self.classes();
         self.function();
+    }
+
+    /// The compiler takes a C function never to throw, so only a library's are declared so.
+    fn linkage(&self, at: u32) -> &'static str {
+        if self.p.names.get(&at).is_some_and(|n| !n.starts_with('?')) { "extern \"C\" " } else { "" }
+    }
+
+    /// A class for each object with a destructor.
+    fn classes(&mut self) {
+        let s: &'a Source = self.s;
+        let mut makes: BTreeMap<usize, &'a Vec<Stmt>> = BTreeMap::new();
+        for l in lists(s) {
+            scopes(l, &mut makes);
+        }
+        if let Whole::Constructor(parts) = &s.whole {
+            makes.extend(parts.iter().map(|(k, m)| (*k, m)));
+        }
+        let offsets: Vec<i32> = s.things.values().filter_map(|t| if let Where::Member(o) = t.at { Some(o) } else { None }).collect();
+        for (k, t) in &s.things {
+            let bytes = match t.at {
+                Where::Local(v) if !makes.contains_key(k) || v >= s.vars.len() => continue,
+                Where::Local(v) => match s.vars[v].role {
+                    Role::Object(n) => n,
+                    _ => 4,
+                },
+                Where::Param(_) => 4,
+                Where::Member(o) => offsets.iter().filter(|x| **x > o).min().map_or(4, |n| (n - o) as u32),
+            };
+            let _ = writeln!(self.out, "struct T{k} {{\n    int w[{}];", bytes.div_ceil(4).max(1));
+            if let Some(make) = makes.get(k) {
+                let takes: Vec<String> = self.taken(make).iter().map(|(t, n, _)| format!("{t} {n}")).collect();
+                let _ = writeln!(self.out, "    __forceinline T{k}({}) {{", takes.join(", "));
+                self.making = true;
+                self.variables(&assigned(make));
+                self.body(make, 2);
+                self.making = false;
+                self.line(1, "}");
+            }
+            self.destructor(*k, t);
+            self.out.push_str("};\n");
+        }
+    }
+
+    fn destructor(&mut self, k: usize, t: &'a Thing) {
+        match &t.code {
+            Some(d) => {
+                let _ = writeln!(self.out, "    ~T{k}() {{");
+                let main = self.s;
+                self.s = d;
+                self.locals();
+                self.body(&d.body, 2);
+                self.s = main;
+                self.line(1, "}");
+            }
+            None => {
+                let _ = writeln!(self.out, "    ~T{k}() {{ ((C_{:08x} *)this)->{}(); }}", t.by, function_name(t.by));
+            }
+        }
+    }
+
+    /// What a constructor needs from the function: a type, a name inside, and what to pass.
+    fn taken(&self, make: &[Stmt]) -> Vec<(String, String, String)> {
+        let own = assigned(make);
+        let (mut vars, mut places, mut outer) = (BTreeSet::new(), BTreeSet::new(), false);
+        each_expr(make, &mut |e| match e {
+            Expr::Var(v) if !own.contains(v) => {
+                vars.insert(*v);
+            }
+            Expr::Local(v, _) => {
+                places.insert(*v);
+            }
+            Expr::Outer => outer = true,
+            _ => {}
+        });
+        let mut out = Vec::new();
+        if outer {
+            out.push(("int".to_string(), "me".to_string(), if self.inside { "(int)self" } else { "(int)this" }.to_string()));
+        }
+        for v in vars {
+            out.push((self.s.vars.get(v).map_or(INT, |s| s.ty).name().to_string(), self.var(v), self.var(v)));
+        }
+        for v in places {
+            out.push(("int".to_string(), format!("p{v}"), self.e(&Expr::Local(v, 0), 1)));
+        }
+        out
+    }
+
+    fn pass(&self, make: &[Stmt]) -> String {
+        self.taken(make).into_iter().map(|t| t.2).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The state that looks after a variable.
+    fn thing(&self, v: Var) -> Option<usize> {
+        self.s.things.iter().find(|(_, t)| matches!(t.at, Where::Local(x) | Where::Param(x) if x == v)).map(|t| *t.0)
     }
 
     fn import(&self, at: u32) -> String {
@@ -178,16 +324,43 @@ impl Printer<'_> {
         let s = self.s;
         let gives = s.gives.unwrap_or(Ty::Void).name();
         let name = function_name(s.entry);
-        let params: Vec<String> = s.params.iter().enumerate().map(|(k, (t, _))| format!("{} a{}", t.name(), k + 1)).collect();
+        let params: Vec<String> = s.params.iter().enumerate().map(|(k, (t, v))| match v.and_then(|v| self.thing(v)) {
+            Some(n) => format!("T{n} a{}", k + 1),
+            None => format!("{} a{}", t.name(), k + 1),
+        }).collect();
         if s.object {
             self.handing_back(&params);
             return;
         }
         let params = params.join(", ");
+        if s.whole != Whole::Plain {
+            let class = format!("C_{:08x}", s.entry);
+            let _ = writeln!(self.out, "\nstruct {class} {{");
+            let mut parts: Vec<(i32, usize)> = s.things.iter().filter_map(|(k, t)| if let Where::Member(o) = t.at { Some((o, *k)) } else { None }).collect();
+            parts.sort_unstable();
+            let mut at = 0;
+            for (n, (o, k)) in parts.iter().enumerate() {
+                if *o > at {
+                    let _ = writeln!(self.out, "    int x{at}[{}];", (o - at) / 4);
+                }
+                let _ = writeln!(self.out, "    T{k} m{k};");
+                at = parts.get(n + 1).map_or(o + 4, |p| p.0);
+            }
+            if let Whole::Constructor(made) = &s.whole {
+                let list: Vec<String> = made.iter().map(|(k, m)| (k, self.pass(m))).filter(|m| !m.1.is_empty()).map(|(k, m)| format!("m{k}({m})")).collect();
+                let _ = writeln!(self.out, "    {class}({params});\n}};\n\n{class}::{class}({params}){}{}\n{{", if list.is_empty() { "" } else { " : " }, list.join(", "));
+            } else {
+                let _ = writeln!(self.out, "    ~{class}();\n}};\n\n{class}::~{class}()\n{{");
+            }
+            self.locals();
+            self.body(&s.body, 1);
+            self.out.push_str("}\n");
+            return;
+        }
         let _ = if s.member {
             writeln!(self.out, "\nstruct C_{:08x} {{ {gives} {name}({params}); }};\n\n{gives} C_{:08x}::{name}({params})\n{{", s.entry, s.entry)
         } else {
-            writeln!(self.out, "\nextern \"C\" {gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
+            writeln!(self.out, "\n{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
         self.body(&s.body, 1);
@@ -221,17 +394,17 @@ impl Printer<'_> {
     fn locals(&mut self) {
         let s = self.s;
         let mut used = BTreeSet::new();
-        each_expr(&s.body, &mut |e| {
-            if let Expr::Var(v) | Expr::Local(v, _) = e {
-                used.insert(*v);
-            }
-        });
-        each_stmt(&s.body, &mut |x| {
-            if let Stmt::Set(v, _) = x {
-                used.insert(*v);
-            }
-        });
+        outside(&s.body, &mut used);
+        self.variables(&used);
+    }
+
+    fn variables(&mut self, used: &BTreeSet<Var>) {
+        let s = self.s;
         for v in used {
+            let v = *v;
+            if matches!(self.thing(v), Some(k) if matches!(s.things[&k].at, Where::Local(_))) {
+                continue;
+            }
             let Some(slot) = s.vars.get(v) else { continue };
             let n = self.var(v);
             let _ = match slot.role {
@@ -323,6 +496,18 @@ impl Printer<'_> {
             }
             Stmt::Goto(l) => self.line(depth, &format!("goto L{l:x};")),
             Stmt::Label(l) => self.line(depth.saturating_sub(1), &format!("L{l:x}:;")),
+            Stmt::Mark(..) => {}
+            Stmt::Scope(k, make, body) => {
+                self.line(depth, "{");
+                let object = match self.s.things.get(k).map(|t| t.at) {
+                    Some(Where::Local(v)) => self.var(v),
+                    _ => "o".to_string(),
+                };
+                let args = self.pass(make);
+                self.line(depth + 1, &if args.is_empty() { format!("T{k} {object};") } else { format!("T{k} {object}({args});") });
+                self.body(body, depth + 1);
+                self.line(depth, "}");
+            }
             Stmt::Break => self.line(depth, "break;"),
             Stmt::Continue => self.line(depth, "continue;"),
         }
@@ -355,6 +540,8 @@ impl Printer<'_> {
         if let Expr::Local(v, 0) = a
             && self.is_param(*v)
             && t == INT
+            && !self.making
+            && self.thing(*v).is_none()
         {
             return self.var(*v);
         }
@@ -372,9 +559,11 @@ impl Printer<'_> {
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) => self.var(*v),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
+            Expr::Outer => "me".to_string(),
+            Expr::Local(v, k) if self.making => if *k == 0 { format!("p{v}") } else { wrap(format!("p{v} + {k}"), 9) },
             Expr::Local(v, k) => {
                 let n = self.var(*v);
-                let base = if self.is_param(*v) { format!("(int)&{n}") } else { format!("(int){n}") };
+                let base = if self.is_param(*v) || self.thing(*v).is_some() { format!("(int)&{n}") } else { format!("(int){n}") };
                 if *k == 0 { wrap(base, 11) } else { wrap(format!("{base} + {k}"), 9) }
             }
             Expr::Un(o, a) => {
@@ -417,7 +606,7 @@ impl Printer<'_> {
         };
         let args = |from: usize| c.args.iter().enumerate().skip(from).map(|(k, a)| one(k, a)).collect::<Vec<_>>().join(", ");
         let me = |class: String| match c.args.first() {
-            Some(Expr::This) if class == format!("C_{:08x}", self.s.entry) && self.s.member && !self.inside => String::new(),
+            Some(Expr::This) if class == format!("C_{:08x}", self.s.entry) && self.s.member && !self.inside && !self.making && self.s.whole == Whole::Plain => String::new(),
             Some(o) => format!("(({class} *){})->", self.tight(o)),
             None => String::new(),
         };
@@ -435,6 +624,37 @@ impl Printer<'_> {
                 format!("(({} ({}*)({})){})({})", c.gives.name(), how(false, *stdcall), types.join(", "), self.tight(at), args(0))
             }
             Who::Named(n) => format!("{n}({})", args(0)),
+        }
+    }
+}
+
+/// The variables a list needs declared: those a constructor in it has for itself aren't.
+fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
+    for s in list {
+        if let Stmt::Scope(_, make, body) = s {
+            let own = assigned(make);
+            each_expr(make, &mut |e| {
+                if let Expr::Var(v) | Expr::Local(v, _) = e
+                    && !own.contains(v)
+                {
+                    out.insert(*v);
+                }
+            });
+            outside(body, out);
+            continue;
+        }
+        if let Stmt::Set(v, _) = s {
+            out.insert(*v);
+        }
+        for e in s.exprs() {
+            e.each(&mut |e| {
+                if let Expr::Var(v) | Expr::Local(v, _) = e {
+                    out.insert(*v);
+                }
+            });
+        }
+        for b in s.bodies() {
+            outside(b, out);
         }
     }
 }

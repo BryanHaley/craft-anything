@@ -6,7 +6,8 @@ use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
 use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Ssa, Text, is_float};
-use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Ty, Un, Var, Who};
+use crate::guard::{Act, Guard, Place, part_of_this};
+use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole};
 use iced_x86::{Instruction, OpKind, Register};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -89,7 +90,7 @@ fn is_named(kind: &Kind) -> bool {
     matches!(kind, Kind::Phi)
 }
 
-pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices) -> Raised {
+pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Option<&Guard>) -> Raised {
     let proto = shapes.protos.get(&s.entry).cloned().unwrap_or_default();
     let mut s = s.clone();
     let gives = returned(&mut s, &proto, choices);
@@ -117,6 +118,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices) -> Raised 
     r.name(&proto);
     let (blocks, edges) = r.statements(gives);
     let params = r.arguments(&proto);
+    let things = r.things(guard);
     let source = Source {
         entry: s.entry,
         vars: r.vars,
@@ -127,6 +129,9 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices) -> Raised 
         params,
         body: Vec::new(),
         object: choices.object && s.zeroed.iter().any(|k| *k != -4 || !s.guarded) && hands_back(&s),
+        things,
+        whole: Whole::Plain,
+        left: Vec::new(),
         notes: BTreeMap::new(),
     };
     Raised { source, blocks, edges }
@@ -521,7 +526,7 @@ impl<'a> Raise<'a> {
                 End::Tail(c) => end(*c),
                 _ => {}
             }
-            self.clobbers[b] = block.effects.iter().filter(|e| !matches!(self.s.nodes[**e as usize].kind, Kind::Load)).map(|e| self.s.nodes[*e as usize].at).collect();
+            self.clobbers[b] = block.effects.iter().filter(|e| !matches!(self.s.nodes[**e as usize].kind, Kind::Load | Kind::State(_) | Kind::Mark(_, true))).map(|e| self.s.nodes[*e as usize].at).collect();
         }
     }
 
@@ -617,7 +622,7 @@ impl<'a> Raise<'a> {
         let points = self.points(id);
         let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
         let keep = match &n.kind {
-            Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) => false,
+            Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) | Kind::State(_) | Kind::Mark(..) => false,
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
@@ -911,7 +916,7 @@ impl<'a> Raise<'a> {
                 }
                 Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
             }
-            Kind::Store => Expr::num(0),
+            Kind::Store | Kind::State(_) | Kind::Mark(..) => Expr::num(0),
             Kind::Op(op) => self.op(n, *op),
         }
     }
@@ -1252,6 +1257,7 @@ impl<'a> Raise<'a> {
                         };
                         list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e, n.addr)));
                     }
+                    Kind::Mark(k, up) => list.push((n.at, Stmt::Mark(*k, *up))),
                     Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
                     Kind::Text(Text::Copy) => {
                         let (to, from, size) = (self.arg(n, 0), self.arg(n, 1), self.arg(n, 2));
@@ -1398,6 +1404,22 @@ impl<'a> Raise<'a> {
             let a = self.argument(v, out.len());
             n += if a.0.size() == 8 { 2 } else { 1 };
             out.push(a);
+        }
+        out
+    }
+
+    /// The objects a function's states look after that have a place in the source.
+    fn things(&self, guard: Option<&Guard>) -> BTreeMap<usize, Thing> {
+        let mut out = BTreeMap::new();
+        for (k, (_, a)) in guard.map_or(&[][..], |g| &g.states).iter().enumerate() {
+            let Some(Act::Destroy(place, by)) = a else { continue };
+            let at = match place {
+                Place::Stack(j) => self.objects.iter().find(|o| o.0 == *j).map(|o| if *j >= 4 { Where::Param(o.2) } else { Where::Local(o.2) }),
+                place => part_of_this(self.s, *place).map(Where::Member),
+            };
+            if let Some(at) = at {
+                out.insert(k, Thing { at, by: *by, code: None });
+            }
         }
         out
     }

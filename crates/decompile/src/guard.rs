@@ -1,0 +1,467 @@
+//! Exception frames: what each of a function's states cleans up, and where the program itself
+//! does the same clean-up on its normal way, called or inlined.
+//!
+//! The compiler numbers the objects with destructors as they come to life, stores the number of
+//! the newest in the frame, and keeps a small routine for each that destroys it. That tells
+//! which objects a function has and which destructor each one's class has.
+
+use crate::pcode::{IntOp, OpCode, signed};
+use crate::program::{Function, Program, decode};
+use crate::shape::{Shape, Target};
+use crate::ssa::{End, Id, Kind, Loc, Ssa};
+use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Where an object a state looks after is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// On the stack, by its distance from the return address: an argument from four up.
+    Stack(i32),
+    /// So far from the pointer kept in a stack slot.
+    Held(i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// Call the destructor on the object.
+    Destroy(Place, u32),
+    /// Give back the memory of an object whose constructor didn't finish; the slot its address
+    /// is kept in.
+    Free(i32),
+    Other,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Guard {
+    /// The slot the state is kept in.
+    pub state: i32,
+    /// For each state: the one outside it, and what it cleans up.
+    pub states: Vec<(i32, Option<Act>)>,
+    pub tries: usize,
+}
+
+impl Guard {
+    pub fn read(p: &Program, f: &Function, shape: &Shape) -> Option<Self> {
+        let code = p.instructions(f);
+        let first = code.iter().take(14);
+        let handler = first.clone().find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32 && p.exceptions.contains_key(&i.immediate32()))?.immediate32();
+        let outside = first.clone().find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() != OpKind::Register && i.op_count() > 0 && i.immediate(0) as u32 == u32::MAX)?;
+        let state = shape.depth.get(&outside.ip32())? - 4;
+        let table = p.exceptions.get(&handler)?;
+        let states = table.unwind.iter().map(|(to, at)| (*to, if *at == 0 { None } else { Some(act(p, *at, state + 4)) })).collect();
+        Some(Self { state, states, tries: table.tries.len() })
+    }
+
+    /// The states from `s` outwards.
+    pub fn chain(&self, s: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut at = s;
+        while at >= 0 && out.len() <= self.states.len() {
+            out.push(at);
+            at = self.states.get(at as usize).map_or(-1, |s| s.0);
+        }
+        out
+    }
+}
+
+/// What a clean-up routine does; `ebp` is where the frame register points in it.
+fn act(p: &Program, at: u32, ebp: i32) -> Act {
+    let Some(bytes) = p.image.from(at) else { return Act::Other };
+    let mut code = Vec::new();
+    for i in decode(bytes.get(..bytes.len().min(48)).unwrap_or(bytes), at) {
+        code.push(i);
+        if matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch) {
+            break;
+        }
+    }
+    let slot = |i: &iced_x86::Instruction| (i.memory_base() == Register::EBP && i.memory_index() == Register::None).then(|| ebp + i.memory_displacement32() as i32);
+    let Some(first) = code.first() else { return Act::Other };
+    let Some(place) = slot(first) else { return Act::Other };
+    let jump = |k: usize| code.get(k).filter(|i| i.is_jmp_short_or_near()).map(|i| i.near_branch32());
+    match (first.mnemonic(), first.op0_register()) {
+        (Mnemonic::Lea, Register::ECX) => jump(1).map_or(Act::Other, |d| Act::Destroy(Place::Stack(place), d)),
+        (Mnemonic::Mov, Register::ECX) => {
+            if let Some(d) = jump(1) {
+                return Act::Destroy(Place::Held(place, 0), d);
+            }
+            let Some(i) = code.get(1).filter(|i| i.op0_register() == Register::ECX && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory) else { return Act::Other };
+            let n = i.immediate(1) as i32;
+            match (i.mnemonic(), jump(2)) {
+                (Mnemonic::Add, Some(d)) => Act::Destroy(Place::Held(place, n), d),
+                (Mnemonic::Sub, Some(d)) => Act::Destroy(Place::Held(place, n.wrapping_neg()), d),
+                _ => Act::Other,
+            }
+        }
+        (Mnemonic::Mov, Register::EAX) if code.len() == 5 && code[2].is_call_near() => Act::Free(place),
+        _ => Act::Other,
+    }
+}
+
+/// Where the object being destroyed is, as a value in the function.
+#[derive(Debug, Clone, Copy)]
+enum Base {
+    Stack(i32),
+    At(Id, i32),
+}
+
+struct Matcher<'a> {
+    d: &'a Ssa,
+    s: &'a Ssa,
+    base: Base,
+    first: usize,
+}
+
+/// What's been found so far of one destructor in the function.
+#[derive(Clone, Default)]
+struct Found {
+    same: HashMap<Id, Id>,
+    blocks: HashMap<usize, usize>,
+    gone: Vec<(usize, Id)>,
+    join: Option<usize>,
+    /// The blocks that go on to `join`.
+    from: BTreeSet<usize>,
+}
+
+fn distance(s: &Ssa, id: Id, from: impl Fn(Id) -> bool) -> Option<i32> {
+    let id = s.resolve(id);
+    if from(id) {
+        return Some(0);
+    }
+    let n = s.node(id);
+    if n.kind == Kind::Op(OpCode::Int(IntOp::Add))
+        && from(s.resolve(n.ins[0]))
+        && let Some(c) = s.constant(n.ins[1])
+    {
+        return Some(signed(c, 4) as i32);
+    }
+    None
+}
+
+/// How far into the object an address is.
+fn reaches(s: &Ssa, base: Base, id: Id) -> Option<i32> {
+    match base {
+        Base::Stack(k) => match s.node(id).kind {
+            Kind::Stack(j) => Some(j - k),
+            _ => None,
+        },
+        Base::At(p, k) => distance(s, id, |i| i == s.resolve(p)).map(|d| d - k),
+    }
+}
+
+impl Matcher<'_> {
+    /// How far into the destroyed object an address of the destructor is.
+    fn theirs(&self, id: Id) -> Option<i32> {
+        distance(self.d, id, |i| self.d.node(i).kind == Kind::Entry(Loc::Reg(self.d.regs.ecx)))
+    }
+
+    fn ours(&self, id: Id) -> Option<i32> {
+        reaches(self.s, self.base, id)
+    }
+
+    fn same(&self, f: &mut Found, d: Id, c: Id, depth: u32) -> bool {
+        let (d, c) = (self.d.resolve(d), self.s.resolve(c));
+        if let Some(k) = f.same.get(&d) {
+            return *k == c;
+        }
+        if depth > 40 {
+            return false;
+        }
+        if let Some(k) = self.theirs(d) {
+            return self.ours(c) == Some(k);
+        }
+        let (x, y) = (self.d.node(d), self.s.node(c));
+        let all = |f: &mut Found| x.ins.len() == y.ins.len() && x.ins.iter().zip(&y.ins).all(|(a, b)| self.same(f, *a, *b, depth + 1));
+        let ok = match (&x.kind, &y.kind) {
+            (Kind::Load, _) if self.theirs(x.ins[0]).is_some() && !(y.kind == Kind::Load && self.ours(y.ins[0]) == self.theirs(x.ins[0])) => {
+                // The function may still have in a register what it knows to be there.
+                x.size == y.size && !matches!(y.kind, Kind::Undef)
+            }
+            (Kind::Const(a), Kind::Const(b)) => a == b,
+            (Kind::Call(a), Kind::Call(b)) => a.target == b.target && a.slot == b.slot && (all(f) || a.target != Target::Pointer && x.ins.get(1..).is_some_and(|i| i.len() + 1 == y.ins.len() && i.iter().zip(&y.ins[1..]).all(|(a, b)| self.same(f, *a, *b, depth + 1)))),
+            (Kind::Op(a), Kind::Op(b)) if a == b && x.size == y.size => {
+                let before = f.same.clone();
+                all(f) || {
+                    f.same = before;
+                    let turns = matches!(a, OpCode::Int(IntOp::Add | IntOp::Multiply | IntOp::Equal | IntOp::NotEqual | IntOp::Bitwise(_)));
+                    turns && x.ins.len() == 2 && y.ins.len() == 2 && self.same(f, x.ins[0], y.ins[1], depth + 1) && self.same(f, x.ins[1], y.ins[0], depth + 1)
+                }
+            }
+            (Kind::Phi | Kind::Undef | Kind::Entry(_), _) => false,
+            (a, b) => a == b && x.size == y.size && all(f),
+        };
+        if ok {
+            f.same.insert(d, c);
+        }
+        ok
+    }
+
+    /// Whether a store is one the compiler can leave out: into the object, about to be gone.
+    fn spare(&self, id: Id) -> bool {
+        let n = self.d.node(id);
+        n.kind == Kind::Store && self.theirs(n.ins[0]).is_some()
+    }
+
+    fn matters<'s>(s: &'s Ssa, b: usize, from: usize) -> impl Iterator<Item = Id> + 's {
+        s.blocks[b].effects.iter().copied().skip(from).filter(|e| !matches!(s.node(*e).kind, Kind::Load))
+    }
+
+    fn block(&self, f: &mut Found, db: usize, cb: usize, from: usize) -> bool {
+        f.blocks.insert(db, cb);
+        let start = cb == self.first;
+        let theirs: Vec<Id> = Self::matters(self.d, db, 0).collect();
+        let ours: Vec<Id> = Self::matters(self.s, cb, from).collect();
+        let mut k = 0;
+        for e in theirs {
+            let mut hit = None;
+            for (j, c) in ours.iter().enumerate().skip(k) {
+                if matches!(self.s.node(*c).kind, Kind::State(_) | Kind::Mark(..)) {
+                    break;
+                }
+                let mut trial = f.clone();
+                if self.same(&mut trial, e, *c, 0) {
+                    *f = trial;
+                    hit = Some(j);
+                    break;
+                }
+                // Only where it starts can something else be in between.
+                if !start {
+                    break;
+                }
+            }
+            match hit {
+                Some(j) => {
+                    f.gone.push((cb, ours[j]));
+                    k = j + 1;
+                }
+                None if self.spare(e) => {}
+                None => return false,
+            }
+        }
+        let end = |f: &mut Found| {
+            // A destructor all in one block leaves the function's blocks alone.
+            if start {
+                return true;
+            }
+            k == ours.len() && matches!(self.s.blocks[cb].end, End::To(j) if self.leaf(f, cb, j))
+        };
+        match (&self.d.blocks[db].end, &self.s.blocks[cb].end) {
+            (End::Return { .. } | End::Tail(_), _) => end(f),
+            (End::If { cond, yes, no }, End::If { cond: c, yes: y, no: n }) => {
+                let mut trial = f.clone();
+                if self.same(&mut trial, *cond, *c, 0) && self.edge(&mut trial, *yes, cb, *y) && self.edge(&mut trial, *no, cb, *n) {
+                    *f = trial;
+                    return true;
+                }
+                self.opposite(f, *cond, *c) && self.edge(f, *yes, cb, *n) && self.edge(f, *no, cb, *y)
+            }
+            (End::To(t), End::To(u)) => self.edge(f, *t, cb, *u),
+            (End::Stop, End::Stop) => true,
+            _ => false,
+        }
+    }
+
+    fn opposite(&self, f: &mut Found, d: Id, c: Id) -> bool {
+        let (x, y) = (self.d.node(d), self.s.node(c));
+        let turned = matches!((&x.kind, &y.kind), (Kind::Op(OpCode::Int(IntOp::Equal)), Kind::Op(OpCode::Int(IntOp::NotEqual))) | (Kind::Op(OpCode::Int(IntOp::NotEqual)), Kind::Op(OpCode::Int(IntOp::Equal))));
+        if turned {
+            return x.ins.iter().zip(&y.ins).all(|(a, b)| self.same(f, *a, *b, 0));
+        }
+        let not = Kind::Op(OpCode::Bool(crate::pcode::BoolOp::Negate));
+        if x.kind == not {
+            return self.same(f, x.ins[0], c, 0);
+        }
+        y.kind == not && self.same(f, d, y.ins[0], 0)
+    }
+
+    fn leaf(&self, f: &mut Found, from: usize, join: usize) -> bool {
+        f.from.insert(from);
+        *f.join.get_or_insert(join) == join
+    }
+
+    fn edge(&self, f: &mut Found, dt: usize, from: usize, ct: usize) -> bool {
+        if let Some(c) = f.blocks.get(&dt) {
+            return *c == ct;
+        }
+        let known = |f: &Found, b: usize| b == self.first || f.blocks.values().any(|v| *v == b);
+        if f.join != Some(ct) && self.s.blocks[ct].preds.iter().all(|p| known(f, *p)) {
+            let mut trial = f.clone();
+            if self.block(&mut trial, dt, ct, 0) {
+                *f = trial;
+                return true;
+            }
+        }
+        // Nothing left to do on this way.
+        let empty = matches!(self.d.blocks[dt].end, End::Return { .. }) && Self::matters(self.d, dt, 0).all(|e| self.spare(e));
+        empty && self.leaf(f, from, ct)
+    }
+}
+
+/// Turn the states a function stores into the comings and goings of its objects, and take out
+/// the code of the destructors that end them. Those in `skip` stay as they are; the ones found
+/// not to be understood are returned.
+pub fn resolve(s: &mut Ssa, g: &Guard, destructors: &BTreeMap<u32, Ssa>, skip: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut bad = BTreeSet::new();
+    if !marks(s, g, skip) {
+        return (0..g.states.len()).filter(|k| !skip.contains(k)).collect();
+    }
+    // Later ones first: what's taken out of a block doesn't move what's before it.
+    for b in 0..s.blocks.len() {
+        let mut i = s.blocks[b].effects.len();
+        while i > 0 {
+            i -= 1;
+            let Some(e) = s.blocks[b].effects.get(i).copied() else { continue };
+            let Kind::Mark(k, false) = s.node(e).kind else { continue };
+            let Some((_, Some(Act::Destroy(place, by)))) = g.states.get(k) else { continue };
+            if !destroyed(s, b, i + 1, *place, *by, destructors) {
+                bad.insert(k);
+            }
+        }
+    }
+    bad
+}
+
+fn base(s: &Ssa, place: Place) -> Option<Base> {
+    match place {
+        Place::Stack(k) => Some(Base::Stack(k)),
+        Place::Held(slot, k) => {
+            let all: BTreeSet<Id> = s.kept.get(&slot)?.iter().map(|i| s.resolve(*i)).collect();
+            (all.len() == 1).then(|| all.first().map(|i| Base::At(*i, k)))?
+        }
+    }
+}
+
+/// Whether what a state looks after is part of `this`: how far into it.
+pub fn part_of_this(s: &Ssa, place: Place) -> Option<i32> {
+    match base(s, place)? {
+        Base::At(i, k) => {
+            let this = |i: Id| s.node(i).kind == Kind::Entry(Loc::Reg(s.regs.ecx));
+            distance(s, i, this).map(|d| d + k)
+        }
+        Base::Stack(_) => None,
+    }
+}
+
+fn destroyed(s: &mut Ssa, b: usize, from: usize, place: Place, by: u32, destructors: &BTreeMap<u32, Ssa>) -> bool {
+    let Some(base) = base(s, place) else { return false };
+    // Called.
+    for (k, e) in s.blocks[b].effects.iter().enumerate().skip(from) {
+        match &s.node(*e).kind {
+            Kind::State(_) | Kind::Mark(..) => break,
+            Kind::Call(c) if c.target == Target::Direct(by) => {
+                let on = s.node(*e).ins.get(1).copied();
+                if on.is_some_and(|o| reaches(s, base, o) == Some(0)) {
+                    s.blocks[b].effects.remove(k);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(d) = destructors.get(&by) else { return false };
+    let mut f = Found::default();
+    let m = Matcher { d, s, base, first: b };
+    if !m.block(&mut f, 0, b, from) {
+        return false;
+    }
+    let before = s.clone();
+    let kept = collapse(s, b, &f);
+    if !kept {
+        *s = before;
+    }
+    kept
+}
+
+/// Take a found destructor out: its first block goes straight on to where it ended.
+fn collapse(s: &mut Ssa, first: usize, f: &Found) -> bool {
+    for (b, e) in &f.gone {
+        s.blocks[*b].effects.retain(|x| x != e);
+    }
+    let Some(join) = f.join else { return !used(s, &BTreeSet::new(), &f.gone) };
+    let region: BTreeSet<usize> = f.blocks.values().copied().filter(|b| *b != first).collect();
+    let live = s.live();
+    let preds = s.blocks[join].preds.clone();
+    let ours: Vec<usize> = (0..preds.len()).filter(|k| f.from.contains(&preds[*k])).collect();
+    let Some(keep) = ours.first().copied() else { return false };
+    for phi in s.blocks[join].phis.clone() {
+        let n = &s.nodes[phi as usize];
+        let extra = n.ins.len() - preds.len().min(n.ins.len());
+        let values: BTreeSet<Id> = ours.iter().filter_map(|k| n.ins.get(k + extra)).map(|i| s.resolve(*i)).collect();
+        if values.len() > 1 && live[phi as usize] {
+            return false;
+        }
+        for k in ours[1..].iter().rev() {
+            if k + extra < s.nodes[phi as usize].ins.len() {
+                s.nodes[phi as usize].ins.remove(k + extra);
+            }
+        }
+    }
+    s.blocks[join].preds[keep] = first;
+    for k in ours[1..].iter().rev() {
+        s.blocks[join].preds.remove(*k);
+    }
+    s.blocks[first].end = End::To(join);
+    s.blocks[first].succs = vec![join];
+    for b in &region {
+        let b = &mut s.blocks[*b];
+        b.effects.clear();
+        b.phis.clear();
+        b.preds.clear();
+        b.succs.clear();
+        b.end = End::Stop;
+    }
+    !used(s, &region, &f.gone)
+}
+
+/// Whether something that's left needs a value from what was taken out.
+fn used(s: &Ssa, region: &BTreeSet<usize>, gone: &[(usize, Id)]) -> bool {
+    let live = s.live();
+    s.nodes.iter().enumerate().any(|(k, n)| live[k] && (region.contains(&(n.block as usize)) && !matches!(n.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Entry(_)) || gone.iter().any(|g| g.1 as usize == k)))
+}
+
+/// Replace each stored state by what it says ended and what it says began.
+fn marks(s: &mut Ssa, g: &Guard, skip: &BTreeSet<usize>) -> bool {
+    let n = s.blocks.len();
+    let mut into: Vec<Option<i32>> = vec![None; n];
+    into[0] = Some(-1);
+    let mut todo = vec![0usize];
+    let mut done = vec![false; n];
+    while let Some(b) = todo.pop() {
+        if std::mem::replace(&mut done[b], true) {
+            continue;
+        }
+        let mut now = into[b].unwrap_or(-1);
+        let mut effects = Vec::new();
+        for e in s.blocks[b].effects.clone() {
+            let Kind::State(to) = s.node(e).kind else {
+                effects.push(e);
+                continue;
+            };
+            let (from, inner) = (g.chain(now), g.chain(to));
+            let (at, addr) = (s.node(e).at, s.node(e).addr);
+            let mut mark = |s: &mut Ssa, k: i32, up: bool| {
+                if !skip.contains(&(k as usize)) {
+                    let id = s.raw(Kind::Mark(k as usize, up), Vec::new(), 0, addr, b as u32);
+                    s.nodes[id as usize].at = at;
+                    effects.push(id);
+                }
+            };
+            for k in from.iter().filter(|k| !inner.contains(k)) {
+                mark(s, *k, false);
+            }
+            for k in inner.iter().rev().filter(|k| !from.contains(k)) {
+                mark(s, *k, true);
+            }
+            now = to;
+        }
+        s.blocks[b].effects = effects;
+        for t in s.blocks[b].succs.clone() {
+            match into[t] {
+                None => into[t] = Some(now),
+                Some(x) if x != now => return false,
+                _ => {}
+            }
+            todo.push(t);
+        }
+    }
+    true
+}
