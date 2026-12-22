@@ -354,6 +354,24 @@ fn key_of(piece: &str, braced: bool) -> (Kind, String) {
     (Kind::Declaration, format!("decl {}", last_identifier(before_init)))
 }
 
+/// Whether `definition` is a helper of the answer's own: a function written `inline` or `static`,
+/// which the compiler puts into its callers, as the author's small functions were.
+pub fn is_helper(definition: &str) -> bool {
+    let head = strip_comments(definition.split('{').next().unwrap_or_default());
+    let head = head.split('(').next().unwrap_or_default();
+    identifiers(head).iter().any(|w| ["inline", "__inline", "__inline__", "__forceinline", "static"].contains(w))
+}
+
+/// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
+/// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
+fn kept_as(i: &Item) -> String {
+    match i.kind {
+        Kind::Definition if i.key.contains("::") => format!("inline {}", i.key),
+        Kind::Definition => format!("decl {}", i.key),
+        _ => i.key.clone(),
+    }
+}
+
 /// An answer taken apart: the function's definition and the declarations it brought.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
@@ -510,14 +528,22 @@ fn through_pointer(source: &str, name: &str) -> bool {
 }
 
 /// Take an answer's C apart. `wanted`: the function's names (its symbol, its split name); the
-/// definition of one of them is the function, and any other definition is refused, since the
-/// program's other functions stay as they are until their turn.
+/// definition of one of them is the function. Its inline helpers go with its declarations, and any
+/// other definition is refused, since the program's other functions stay as they are until their
+/// turn.
 pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     let unguarded = unguarded(c);
     let c = unguarded.as_str();
     let all = items(c);
-    let defs: Vec<&Item> = all.iter().filter(|i| i.kind == Kind::Definition).collect();
     let bare = |k: &str| k.rsplit("::").next().unwrap_or(k).to_string();
+    // Left out without a word, FDNY's helpers came back as "undeclared identifier", and the models
+    // gave up on what the author's own inline functions had made.
+    let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && is_helper(&c[i.start..i.end]);
+    let defined = || all.iter().filter(|i| i.kind == Kind::Definition);
+    let mut defs: Vec<&Item> = defined().filter(|i| !helper(i)).collect();
+    if defs.is_empty() {
+        defs = defined().collect();
+    }
     let def = match defs.as_slice() {
         [] => return Err("It holds no function definition (a body in braces). Answer with the whole function: its declarations, then its definition.".into()),
         [one] => *one,
@@ -526,7 +552,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
             let [one] = named.as_slice() else {
                 let names: Vec<String> = many.iter().map(|d| d.key.clone()).collect();
                 return Err(format!(
-                    "It defines {} functions ({}). Define only {}: declare the functions it calls (a prototype, ending in ;), as they stay as they are.",
+                    "It defines {} functions ({}). Define only {}: declare the functions it calls (a prototype, ending in ;), as they stay as they are. A small helper of your own that is to be inlined is marked static __inline.",
                     many.len(),
                     names.join(", "),
                     wanted.first().copied().unwrap_or("this function")
@@ -546,8 +572,15 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     // and a pragma line of its own would lose its place.
     let mut packs: Vec<Option<u32>> = Vec::new();
     let mut pack: Option<u32> = None;
-    for i in all.iter().filter(|i| i.kind != Kind::Definition) {
+    for i in all.iter().filter(|i| i.kind != Kind::Definition || (helper(i) && i.start != def.start)) {
         let text = &c[i.start..i.end];
+        if i.kind == Kind::Definition {
+            if let Some((_, word)) = super::hybrid::assembly_in(text).into_iter().next() {
+                return Err(format!("Its helper {} has {word}: answer with C only.", i.key));
+            }
+            declarations.push((kept_as(i), text.trim().to_string()));
+            continue;
+        }
         match i.kind {
             Kind::AsmStub => return Err("It has an INCLUDE_ASM line: answer with C only.".into()),
             Kind::Directive if i.key.starts_with("#pragma") => {
@@ -647,7 +680,7 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
     let mut kept: Vec<(String, String)> = items(old)
         .into_iter()
         .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
-        .map(|i| (i.key.clone(), old[i.start..i.end].trim().to_string()))
+        .map(|i| (kept_as(&i), old[i.start..i.end].trim().to_string()))
         .collect();
     let mut changed = Vec::new();
     for (key, text) in new {
@@ -1663,7 +1696,7 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         (COPIED.contains(&kind) && its_own && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
     };
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
-    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&i.key)).collect();
+    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i))).collect();
     // The function itself has one name.
     let mut its = names_of(folder, next);
     its.push(answer.symbol.clone());
@@ -2131,6 +2164,16 @@ mod tests {
         let two = "int helper(void) { return 1; }\nint Camera_Update(void) { return helper(); }\n";
         assert!(parse_answer(two, &["sub_43d330"]).unwrap_err().contains("Define only"));
         assert_eq!(parse_answer(two, &["Camera_Update"]).unwrap().symbol, "Camera_Update", "the wanted one of two is taken");
+        // A helper to be inlined goes with the declarations, after the types it uses, one of each.
+        let with =
+            "struct T { int m; };\nstatic __inline struct T *Copy(struct T *d, struct T *s) { *d = *s; return d; }\nvoid f(struct T *t) { Copy(t, t + 1); }\n";
+        let helped = parse_answer(with, &["f"]).unwrap();
+        assert!(helped.symbol == "f" && !helped.definition.contains("Copy(struct"), "{helped:?}");
+        let (h, _) = merge_header("", &helped.declarations);
+        let (again, changed) = merge_header(&h, &helped.declarations);
+        assert!(again == h && changed.is_empty() && h.matches("return d;").count() == 1 && h.find("struct T {") < h.find("*Copy("), "{h}");
+        assert_eq!(merge_header(&h, &[(helped.declarations[1].0.clone(), "static __inline void Copy(void) { }".into())]).1, ["decl Copy"]);
+        assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
         assert!(parse_answer("#pragma optimize(\"\", off)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
         // A struct declared under #pragma pack keeps its packing, wrapped round its own
