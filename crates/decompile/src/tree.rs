@@ -177,6 +177,9 @@ pub enum Expr {
     /// What's in memory there.
     At(Ty, Box<Expr>),
     Call(Box<Call>),
+    /// Where the object is that a call makes for this expression alone, by the state that looks
+    /// after it: the call hands it back, or is its constructor.
+    Made(usize, Box<Call>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
@@ -227,6 +230,8 @@ pub enum Stmt {
     Mark(usize, bool),
     /// An object with a destructor: what makes it, and what's done while it's there.
     Scope(usize, Vec<Stmt>, Vec<Stmt>),
+    /// Return an object, made by these.
+    Give(Vec<Stmt>),
 }
 
 /// Where an object with a destructor is.
@@ -246,6 +251,9 @@ pub struct Thing {
     /// The destructor's own source, when the original had it where it could be inlined.
     pub code: Option<Arc<Source>>,
 }
+
+/// The state of the object a function hands back.
+pub const RETURNED: usize = usize::MAX;
 
 /// What the function is to its class.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -313,7 +321,7 @@ impl Expr {
         match self {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
-            Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) => INT,
+            Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
             Self::Var(v) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
@@ -355,7 +363,7 @@ impl Expr {
             Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
             Self::Bin(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
-            Self::Call(c) => match &c.who {
+            Self::Call(c) | Self::Made(_, c) => match &c.who {
                 Who::Pointer { at, .. } => c.args.iter().chain([&**at]).collect(),
                 _ => c.args.iter().collect(),
             },
@@ -368,7 +376,7 @@ impl Expr {
             Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
             Self::Bin(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
-            Self::Call(c) => match &mut c.who {
+            Self::Call(c) | Self::Made(_, c) => match &mut c.who {
                 Who::Pointer { at, .. } => c.args.iter_mut().chain([&mut **at]).collect(),
                 _ => c.args.iter_mut().collect(),
             },
@@ -431,7 +439,7 @@ impl Stmt {
     pub fn bodies(&self) -> Vec<&Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) => vec![b],
             Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
             _ => Vec::new(),
         }
@@ -440,7 +448,7 @@ impl Stmt {
     pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
         match self {
             Self::If(_, a, b) | Self::Scope(_, a, b) => vec![a, b],
-            Self::Loop(_, _, b) => vec![b],
+            Self::Loop(_, _, b) | Self::Give(b) => vec![b],
             Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
             _ => Vec::new(),
         }

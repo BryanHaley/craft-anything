@@ -1235,8 +1235,18 @@ impl Build<'_> {
     fn store(&mut self, at: Id, v: Id, addr: u32) {
         let at = self.s.resolve(at);
         let size = self.s.nodes[v as usize].size;
+        let i = self.s.code.partition_point(|i| i.ip32() < addr);
+        // What the compiler writes for "four bytes less" on the stack.
+        let room = self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == Register::ECX);
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
+            if room && self.object_at(k) {
+                return;
+            }
             if let Some(g) = self.guard {
+                if g.states.iter().any(|s| s.1 == Some(Act::Flag(k))) {
+                    self.s.zeroed.insert(k);
+                    return;
+                }
                 if k == g.state
                     && let Some(c) = self.s.constant(v)
                 {
@@ -1244,11 +1254,10 @@ impl Build<'_> {
                     self.effect(Kind::State(n), Vec::new(), 0, addr);
                     return;
                 }
-                if size == 4 {
+                if size == 4 && !room {
                     self.s.kept.entry(k).or_default().push(v);
                 }
             }
-            let i = self.s.code.partition_point(|i| i.ip32() < addr);
             self.stored.insert(k);
             if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
                 self.s.zeroed.insert(k);
@@ -1268,7 +1277,6 @@ impl Build<'_> {
                 }
             }
         }
-        let i = self.s.code.partition_point(|i| i.ip32() < addr);
         if self.s.code.get(i).is_some_and(|i| i.memory_segment() == Register::FS) {
             self.s.guarded = true;
             return;
@@ -1693,7 +1701,9 @@ impl Build<'_> {
     /// The stack addresses used for anything but loading and storing right there.
     fn find_escapes(&mut self) {
         for (_, a) in self.guard.map_or(&[][..], |g| &g.states) {
-            if let Some(Act::Destroy(Place::Stack(k), _)) = a {
+            if let Some(Act::Destroy(Place::Stack(k), _)) = a
+                && (*k < g_state(self.guard) - 8 || *k >= 4)
+            {
                 self.escapes.insert(*k);
             }
         }
@@ -1723,6 +1733,13 @@ impl Build<'_> {
             let mut end = if *k < 0 { 0 } else { k.div_euclid(4) * 4 + 4 };
             if let Some(g) = self.guard.filter(|g| *k < g.state - 8) {
                 end = g.state - 8;
+                for s in &g.states {
+                    if let Some(Act::Flag(f)) = s.1
+                        && f > *k
+                    {
+                        end = end.min(f);
+                    }
+                }
             }
             end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
             if let Some(next) = list.get(n + 1) {
@@ -1745,4 +1762,9 @@ pub fn is_float(n: &Node, regs: &Regs) -> bool {
         Kind::Gave(l) => *l == regs.st(0),
         _ => n.size == 10,
     }
+}
+
+/// Where the exception frame's state is.
+fn g_state(g: Option<&Guard>) -> i32 {
+    g.map_or(0, |g| g.state)
 }

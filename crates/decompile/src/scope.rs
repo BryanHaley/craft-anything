@@ -3,15 +3,21 @@
 //! or destructor this is.
 
 use crate::raise::add;
-use crate::tree::{Bin, Expr, Source, Stmt, Var, Where, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Bin, Call, Expr, RETURNED, Who, Source, Stmt, Var, Where, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The state of an object that has no place in the source, and why.
+pub type Bad = (usize, &'static str);
+
 /// Give every marked object its place in the source; the state of one that has none fails.
-pub fn scopes(s: &mut Source) -> Result<(), usize> {
+pub fn scopes(s: &mut Source) -> Result<(), Bad> {
     let mut body = std::mem::take(&mut s.body);
     let known: BTreeSet<usize> = s.things.keys().copied().collect();
     each_body_mut(&mut body, &mut |b| b.retain(|x| !matches!(x, Stmt::Mark(k, _) if !known.contains(k))));
     let gotos = gotos(&body);
+    // Arguments that keep the value they came with.
+    let set = assigned(&body);
+    let fixed: BTreeSet<Var> = s.params.iter().filter_map(|p| p.1).filter(|v| !set.contains(v)).collect();
     let mut parts = Vec::new();
     for (k, t) in &s.things {
         match t.at {
@@ -28,11 +34,11 @@ pub fn scopes(s: &mut Source) -> Result<(), usize> {
         };
         let offsets: BTreeSet<i32> = parts.iter().map(|p| p.1).collect();
         if offsets.len() < parts.len() || parts.iter().any(|p| p.1 < 0 || p.1 % 4 != 0) {
-            return Err(twice(&parts));
+            return Err((twice(&parts), "two parts in one place"));
         }
         if parts.iter().all(|p| ends(p.0)) {
             if !s.params.is_empty() {
-                return Err(parts[0].0);
+                return Err((parts[0].0, "a destructor with arguments"));
             }
             for (k, _) in &parts {
                 whole(&mut body, *k, &gotos)?;
@@ -41,25 +47,32 @@ pub fn scopes(s: &mut Source) -> Result<(), usize> {
             s.gives = None;
             no_result(&mut body);
         } else if let Some(p) = parts.iter().find(|p| ends(p.0)) {
-            return Err(p.0);
+            return Err((p.0, "some parts end here and some do not"));
         } else {
             let first = parts[0].0;
             let mut wrong = false;
             each_stmt(&body, &mut |x| wrong |= matches!(x, Stmt::Return(Some(e)) if *e != Expr::This));
             if wrong || !s.member {
-                return Err(first);
+                return Err((first, "a constructor that returns something else"));
             }
-            s.whole = Whole::Constructor(made(&mut body, &parts)?);
+            s.whole = Whole::Constructor(made(&mut body, &parts, &fixed)?);
             s.gives = None;
             no_result(&mut body);
         }
     }
-    local(&mut body, s, &gotos)?;
+    each_body_mut(&mut body, &mut |b| temporaries(b, s));
+    if s.object
+        && !s.things.is_empty()
+        && let Some(Some(v)) = s.params.first().map(|p| p.1)
+    {
+        give(&mut body, v);
+    }
+    local(&mut body, s, &gotos, &fixed)?;
     for (k, t) in &s.things {
         if let Where::Local(v) = t.at
             && astray(&body, v, s)
         {
-            return Err(*k);
+            return Err((*k, "used where it is not there"));
         }
     }
     s.body = body;
@@ -96,15 +109,15 @@ fn gotos(body: &[Stmt]) -> BTreeMap<u32, usize> {
 }
 
 /// An object that lives as long as the function runs.
-fn whole(body: &mut Vec<Stmt>, k: usize, gotos: &BTreeMap<u32, usize>) -> Result<(), usize> {
-    let at = body.iter().position(|s| *s == Stmt::Mark(k, true)).ok_or(k)?;
+fn whole(body: &mut Vec<Stmt>, k: usize, gotos: &BTreeMap<u32, usize>) -> Result<(), Bad> {
+    let at = body.iter().position(|s| *s == Stmt::Mark(k, true)).ok_or((k, "it never begins"))?;
     if body[..at].iter().any(|s| !matches!(s, Stmt::Mark(..) | Stmt::Store(..) | Stmt::Set(..))) {
-        return Err(k);
+        return Err((k, "things are done before it begins"));
     }
     let mut r = Run { k, ..Run::default() };
     let end = r.list(&body[at + 1..], true, true)?;
     if end == Some(true) || !r.jumps_stay(&body[at + 1..], gotos) {
-        return Err(k);
+        return Err((k, "a jump goes into or out of its life"));
     }
     forget(body, k);
     Ok(())
@@ -128,12 +141,14 @@ struct Run {
 impl Run {
     /// `None` when nothing runs on after the list. `last`: nothing may be done after the object
     /// is gone.
-    fn list(&mut self, list: &[Stmt], mut alive: bool, last: bool) -> Result<Option<bool>, usize> {
+    fn list(&mut self, list: &[Stmt], mut alive: bool, last: bool) -> Result<Option<bool>, Bad> {
         let mut on = true;
+        let mut leaving = false;
         for s in list {
+            leaving |= matches!(s, Stmt::Give(_) | Stmt::Return(Some(Expr::Made(RETURNED, _))));
             if !on {
                 if let Stmt::Label(l) = s {
-                    alive = self.jumps.iter().find(|j| j.0 == *l).ok_or(self.k)?.1;
+                    alive = self.jumps.iter().find(|j| j.0 == *l).ok_or((self.k, "a jump leads to where it is not known"))?.1;
                     on = true;
                 } else {
                     continue;
@@ -144,10 +159,13 @@ impl Run {
                 None => on = false,
             }
         }
-        Ok(on.then_some(alive))
+        if leaving && alive {
+            return Err((self.k, "a return without its end"));
+        }
+        Ok((on && !leaving).then_some(alive))
     }
 
-    fn one(&mut self, s: &Stmt, alive: bool, last: bool) -> Result<Option<bool>, usize> {
+    fn one(&mut self, s: &Stmt, alive: bool, last: bool) -> Result<Option<bool>, Bad> {
         let k = self.k;
         if !alive && last {
             // Only what a return does anyway.
@@ -161,17 +179,19 @@ impl Run {
                 _ => false,
             };
             if !plain {
-                return Err(k);
+                return Err((k, "something is done after its end"));
             }
         }
         match s {
             Stmt::Mark(j, up) if *j == k => {
                 if *up || !alive {
-                    return Err(k);
+                    return Err((k, "it ends twice"));
                 }
                 Ok(Some(false))
             }
-            Stmt::Return(_) => if alive { Err(k) } else { Ok(None) },
+            // What comes after a return on the page is done before it leaves.
+            Stmt::Give(_) | Stmt::Return(Some(Expr::Made(RETURNED, _))) => Ok(Some(alive)),
+            Stmt::Return(_) => if alive { Err((k, "a return without its end")) } else { Ok(None) },
             Stmt::Goto(l) => {
                 self.jumps.push((*l, alive));
                 Ok(None)
@@ -183,18 +203,18 @@ impl Run {
             Stmt::Break => match self.around.last_mut() {
                 Some((_, at)) => {
                     if at.is_some_and(|a| a != alive) {
-                        return Err(k);
+                        return Err((k, "loops and it do not nest"));
                     }
                     *at = Some(alive);
                     Ok(None)
                 }
-                None => if alive { Err(k) } else { Ok(None) },
+                None => if alive { Err((k, "a break without its end")) } else { Ok(None) },
             },
-            Stmt::Continue => if self.around.iter().any(|a| a.0) == alive { Ok(None) } else { Err(k) },
+            Stmt::Continue => if self.around.iter().any(|a| a.0) == alive { Ok(None) } else { Err((k, "a loop goes round without its end")) },
             Stmt::If(_, a, b) => {
                 let (x, y) = (self.list(a, alive, true)?, self.list(b, alive, true)?);
                 match (x, y) {
-                    (Some(x), Some(y)) if x != y => Err(k),
+                    (Some(x), Some(y)) if x != y => Err((k, "it ends on one way only")),
                     (x, y) => Ok(x.or(y)),
                 }
             }
@@ -203,7 +223,7 @@ impl Run {
                 let end = self.list(b, alive, true)?;
                 let out = self.around.pop().and_then(|a| a.1);
                 if end.is_some_and(|e| e != alive) || out.is_some_and(|o| o != alive) {
-                    return Err(k);
+                    return Err((k, "it ends inside a loop"));
                 }
                 Ok(Some(alive))
             }
@@ -213,7 +233,7 @@ impl Run {
                 let mut from = None;
                 for c in cases {
                     if from.is_some_and(|f| f != alive) {
-                        return Err(k);
+                        return Err((k, "it ends in one case only"));
                     }
                     from = self.list(&c.body, alive, true)?;
                     end = from.or(end);
@@ -222,10 +242,10 @@ impl Run {
                 let rest = (!cases.iter().any(|c| c.default)).then_some(alive);
                 let all: BTreeSet<bool> = [from, out, rest].into_iter().flatten().collect();
                 let _ = end;
-                if all.len() > 1 { Err(k) } else { Ok(all.first().copied()) }
+                if all.len() > 1 { Err((k, "it ends in one case only")) } else { Ok(all.first().copied()) }
             }
             Stmt::Scope(_, make, body) => {
-                let a = self.list(make, alive, true)?.ok_or(k)?;
+                let a = self.list(make, alive, true)?.ok_or((k, "its constructor does not end"))?;
                 self.list(body, a, true)
             }
             _ => Ok(Some(alive)),
@@ -244,10 +264,10 @@ impl Run {
 
 /// Declare each local object where it begins, with the statements that made it as its
 /// constructor.
-fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>) -> Result<(), usize> {
+fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: &BTreeSet<Var>) -> Result<(), Bad> {
     loop {
         let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)) } else { None }) else { break };
-        let Some(Where::Local(object)) = s.things.get(&k).map(|t| t.at) else { return Err(k) };
+        let Some(Where::Local(object)) = s.things.get(&k).map(|t| t.at) else { return Err((k, "not a local")) };
         let mut r = Run { k, ..Run::default() };
         let mut alive = Some(true);
         let mut end = at + 1;
@@ -259,35 +279,207 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>) -> Resu
             end += 1;
         }
         if alive == Some(true) || !r.jumps_stay(&list[at + 1..end], gotos) {
-            return Err(k);
+            return Err((k, "no end found, or a jump across it"));
         }
         // Leave out what comes after a way out that the object doesn't reach.
         let mut inner: Vec<Stmt> = list.drain(at..end).collect();
         forget(&mut inner, k);
-        let mut from = beginning(list, at, object, &inner, &list[at..]);
+        let mut from = beginning(list, at, object, &inner, &list[at..], fixed);
         let mut make: Vec<Stmt> = list.drain(from..at).collect();
-        let kept: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
+        let kept: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
         for s in kept {
             list.insert(from, s);
             from += 1;
         }
         inside(&mut make, |e| if let Expr::Local(v, c) = e && *v == object { Some(add(Expr::This, i64::from(*c))) } else { None });
-        local(&mut inner, s, gotos)?;
+        local(&mut inner, s, gotos, fixed)?;
         list.insert(from, Stmt::Scope(k, make, inner));
     }
     for x in list {
         if matches!(x, Stmt::Mark(k, false) if s.things.contains_key(k)) {
             let Stmt::Mark(k, _) = x else { continue };
-            return Err(*k);
+            return Err((*k, "an end without a beginning"));
         }
         if matches!(x, Stmt::Scope(..)) {
             continue;
         }
         for b in x.bodies_mut() {
-            local(b, s, gotos)?;
+            local(b, s, gotos, fixed)?;
         }
     }
     Ok(())
+}
+
+/// The place among a call's arguments of the one that says where to put what it hands back.
+fn room(c: &Call) -> Option<usize> {
+    match c.who {
+        Who::At { member, fast: false, .. } => Some(usize::from(member)),
+        _ => None,
+    }
+}
+
+/// Whether a call makes the object in a variable: as what it hands back, or as its constructor.
+fn makes(c: &Call, o: Var) -> bool {
+    let place = Expr::Local(o, 0);
+    room(c).is_some_and(|k| c.args.get(k) == Some(&place)) || matches!(c.who, Who::At { member: true, .. }) && c.args.first() == Some(&place)
+}
+
+fn count(list: &[Stmt], f: impl Fn(&Expr) -> bool) -> usize {
+    let mut n = 0;
+    each_expr(list, &mut |e| n += usize::from(f(e)));
+    n
+}
+
+/// Objects that are there for one statement only, used through what the call that made them gave:
+/// parts of that statement's expression.
+fn temporaries(list: &mut Vec<Stmt>, s: &Source) {
+    let mut i = 0;
+    while i < list.len() {
+        let mut ends = Vec::new();
+        while let Some(Stmt::Mark(k, false)) = list.get(i + 1 + ends.len()) {
+            ends.push(*k);
+        }
+        if ends.is_empty() || matches!(list[i], Stmt::Mark(..)) {
+            i += 1;
+            continue;
+        }
+        for k in ends {
+            let Some(Where::Local(o)) = s.things.get(&k).map(|t| t.at) else { continue };
+            if !list[..i].contains(&Stmt::Mark(k, true)) {
+                continue;
+            }
+            let Some(down) = list.iter().skip(i).position(|x| *x == Stmt::Mark(k, false)).map(|d| d + i) else { continue };
+            // Take in what was worked out just before for this statement.
+            let mut trial = list[..=i].to_vec();
+            let mut at = i;
+            let mut m = i;
+            while m > 0 && count(&trial[at..=at], |e| matches!(e, Expr::Local(v, _) if *v == o)) == 0 {
+                m -= 1;
+                match &trial[m] {
+                    Stmt::Mark(_, true) => {}
+                    Stmt::Set(v, e) => {
+                        let (v, e) = (*v, e.clone());
+                        let used = |x: &Expr| *x == Expr::Var(v);
+                        if count(&trial[at..=at], used) != 1 || uses(&list[i + 1..], v) || !matches!(e, Expr::Call(_)) {
+                            break;
+                        }
+                        for x in trial[at].exprs_mut() {
+                            x.each_mut(&mut |x| {
+                                if *x == Expr::Var(v) {
+                                    *x = e.clone();
+                                }
+                            });
+                        }
+                        trial.remove(m);
+                        at -= 1;
+                    }
+                    _ => break,
+                }
+            }
+            let used = |e: &Expr| matches!(e, Expr::Local(v, _) if *v == o);
+            if count(&trial[at..=at], used) != 1 || !trial[at].bodies().is_empty() {
+                continue;
+            }
+            // Something else made it, and this only uses it.
+            let since = trial[..at].iter().rposition(|x| matches!(x, Stmt::Mark(j, false) if s.things.get(j).is_some_and(|t| t.at == Where::Local(o)))).map_or(0, |i| i + 1);
+            if count(&trial[since..at], used) > 0 {
+                continue;
+            }
+            let mut done = false;
+            for x in trial[at].exprs_mut() {
+                // A statement that only makes the object has nothing to give it to.
+                let whole = matches!(x, Expr::Call(_));
+                let top = x.clone();
+                x.each_mut(&mut |x| {
+                    if let Expr::Call(c) = x
+                        && makes(c, o)
+                        && !(whole && Expr::Call(c.clone()) == top)
+                    {
+                        let mut c = c.clone();
+                        if c.args.first() != Some(&Expr::Local(o, 0)) || !matches!(c.who, Who::At { member: true, .. }) {
+                            c.args.remove(room(&c).unwrap_or(0));
+                        }
+                        *x = Expr::Made(k, c);
+                        done = true;
+                    }
+                });
+            }
+            if !done {
+                continue;
+            }
+            list.remove(down);
+            list.splice(..=i, trial);
+            i = at;
+            if let Some(up) = list[..i].iter().rposition(|x| *x == Stmt::Mark(k, true)) {
+                list.remove(up);
+                i -= 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Returns that make the object they hand back in place, when all of them do.
+fn give(body: &mut Vec<Stmt>, v: Var) {
+    let mut out = body.clone();
+    let place = Expr::Var(v);
+    each_body_mut(&mut out, &mut |list| {
+        let mut i = 0;
+        while i < list.len() {
+            if !matches!(&list[i], Stmt::Return(None)) && !matches!(&list[i], Stmt::Return(Some(e)) if *e == place) {
+                i += 1;
+                continue;
+            }
+            let mut to = i;
+            while to > 0 && matches!(list[to - 1], Stmt::Mark(_, false)) {
+                to -= 1;
+            }
+            let mut from = to;
+            let mut k = to;
+            while k > 0 {
+                k -= 1;
+                let x = &list[k];
+                if matches!(x, Stmt::Mark(..) | Stmt::Label(_) | Stmt::Return(_) | Stmt::Goto(_)) {
+                    break;
+                }
+                if count(&list[k..=k], |e| *e == place) > 0 {
+                    from = k;
+                } else if !matches!(x, Stmt::Set(..)) {
+                    break;
+                }
+            }
+            while from < to && assigned(&list[from..to]).iter().any(|v| uses(&list[..from], *v) || uses(&list[to..], *v)) {
+                from += 1;
+            }
+            if from == to {
+                i += 1;
+                continue;
+            }
+            let mut make: Vec<Stmt> = list.drain(from..to).collect();
+            i -= make.len();
+            let direct = match make.as_slice() {
+                [Stmt::Do(Expr::Call(c))] if room(c).is_some_and(|k| c.args.get(k) == Some(&place)) && count(&make, |e| *e == place) == 1 => {
+                    let mut c = c.clone();
+                    c.args.remove(room(&c).unwrap_or(0));
+                    Some(Stmt::Return(Some(Expr::Made(RETURNED, c))))
+                }
+                _ => None,
+            };
+            let new = direct.unwrap_or_else(|| {
+                inside(&mut make, |e| (*e == place).then_some(Expr::This));
+                Stmt::Give(make)
+            });
+            // It's made first, and then what the function had goes.
+            list.remove(i);
+            list.insert(from, new);
+            i += 1;
+        }
+    });
+    let mut left = 0;
+    each_stmt(&out, &mut |x| left += usize::from(matches!(x, Stmt::Return(Some(e)) if !matches!(e, Expr::Made(RETURNED, _))) || matches!(x, Stmt::Return(None))));
+    if left == 0 && count(&out, |e| *e == place) == 0 {
+        *body = out;
+    }
 }
 
 /// Rewrite a constructor's statements to be about its own object: `own` gives what a place in
@@ -303,7 +495,7 @@ fn inside(make: &mut Vec<Stmt>, own: impl Fn(&Expr) -> Option<Expr>) {
 }
 
 /// Where the statements that make an object start, going back from where it's there.
-fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stmt]) -> usize {
+fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stmt], fixed: &BTreeSet<Var>) -> usize {
     let mut from = at;
     let mut k = at;
     while k > 0 {
@@ -320,7 +512,7 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
     }
     // What it works out must be for it alone.
     while from < at {
-        let set: BTreeSet<Var> = assigned(&list[from..at]).into_iter().filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e)))).collect();
+        let set: BTreeSet<Var> = assigned(&list[from..at]).into_iter().filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e, fixed)))).collect();
         let elsewhere = |v: &Var| uses(&list[..from], *v) || uses(inner, *v) || uses(after, *v);
         if !set.iter().any(elsewhere) {
             break;
@@ -337,7 +529,7 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
 fn astray(list: &[Stmt], v: Var, s: &Source) -> bool {
     list.iter().any(|x| {
         if let Stmt::Scope(k, make, body) = x {
-            let own = s.things.get(k).is_some_and(|t| t.at == Where::Local(v));
+            let own = s.things.get(k).is_some_and(|t| t.at == Where::Local(v)) || s.things.get(k).is_none();
             return astray(make, v, s) || !own && astray(body, v, s);
         }
         x.exprs().iter().any(|e| {
@@ -349,15 +541,15 @@ fn astray(list: &[Stmt], v: Var, s: &Source) -> bool {
 }
 
 /// Whether a value is the same whenever it's worked out: an address, not what's there.
-fn settled(e: &Expr) -> bool {
+fn settled(e: &Expr, fixed: &BTreeSet<Var>) -> bool {
     let mut ok = true;
-    e.each(&mut |x| ok &= matches!(x, Expr::This | Expr::Num(..) | Expr::Bin(..) | Expr::Local(..) | Expr::Global(_)));
+    e.each(&mut |x| ok &= matches!(x, Expr::Var(v) if fixed.contains(v)) || matches!(x, Expr::This | Expr::Num(..) | Expr::Bin(..) | Expr::Local(..) | Expr::Global(_)));
     ok
 }
 
 fn leaves(s: &Stmt) -> bool {
     let mut any = false;
-    each_stmt(std::slice::from_ref(s), &mut |x| any |= matches!(x, Stmt::Return(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_)));
+    each_stmt(std::slice::from_ref(s), &mut |x| any |= matches!(x, Stmt::Return(_) | Stmt::Give(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_)));
     any
 }
 
@@ -384,7 +576,7 @@ pub fn uses(list: &[Stmt], v: Var) -> bool {
 }
 
 /// Take each part's construction off the front of a constructor.
-fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)]) -> Result<Vec<(usize, Vec<Stmt>)>, usize> {
+fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)], fixed: &BTreeSet<Var>) -> Result<Vec<(usize, Vec<Stmt>)>, Bad> {
     let mut out = Vec::new();
     while let Some((at, k)) = body.iter().enumerate().find_map(|(i, s)| match s {
         Stmt::Mark(k, true) if parts.iter().any(|p| p.0 == *k) => Some((i, *k)),
@@ -394,11 +586,11 @@ fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)]) -> Result<Vec<(usize, Vec<
         let mut make: Vec<Stmt> = body.drain(..=at).collect();
         make.pop();
         // An address it works out can be worked out again for what comes after.
-        let again: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e) && uses(body, *v))).cloned().collect();
+        let again: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && uses(body, *v))).cloned().collect();
         body.splice(0..0, again.iter().cloned());
         let set: BTreeSet<Var> = assigned(&make).difference(&assigned(&again)).copied().collect();
         if set.iter().any(|v| uses(body, *v)) || make.iter().any(leaves) || out.iter().any(|(j, _)| *j == k) {
-            return Err(k);
+            return Err((k, "its constructor is mixed with other work"));
         }
         // `this` in the part's constructor is the part.
         each_expr_mut(&mut make, &mut |e| match e {
@@ -414,7 +606,7 @@ fn made(body: &mut Vec<Stmt>, parts: &[(usize, i32)]) -> Result<Vec<(usize, Vec<
         out.push((k, make));
     }
     match parts.iter().find(|p| !out.iter().any(|o| o.0 == p.0)) {
-        Some(p) => Err(p.0),
+        Some(p) => Err((p.0, "not every part is made")),
         None => Ok(out),
     }
 }

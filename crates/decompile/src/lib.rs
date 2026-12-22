@@ -132,7 +132,10 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         Some(Act::Destroy(..)) => false,
         _ => true,
     }).map(|k| k.0).collect();
-    let mut left: Vec<(usize, &'static str)> = skip.iter().filter(|k| guard.states[**k].1.is_some()).map(|k| (*k, match guard.states[*k].1 {
+    // The compiler keeps states for what it then found can't be there.
+    let entered: BTreeSet<i32> = linked.blocks.iter().flat_map(|b| &b.effects).filter_map(|e| if let ssa::Kind::State(n) = linked.node(*e).kind { Some(n) } else { None }).flat_map(|n| guard.chain(n)).collect();
+    skip.extend((0..guard.states.len()).filter(|k| !entered.contains(&(*k as i32))));
+    let mut left: Vec<(usize, &'static str)> = skip.iter().filter(|k| guard.states[**k].1.is_some_and(|a| !matches!(a, Act::Flag(_))) && entered.contains(&(**k as i32))).map(|k| (*k, match guard.states[*k].1 {
         Some(Act::Free(_)) => "memory given back when a constructor fails",
         Some(Act::Destroy(..)) => "part of something else than this",
         _ => "a clean-up of another kind",
@@ -141,8 +144,8 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         let mut x = linked.clone();
         let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip);
         if !bad.is_empty() {
-            left.extend(bad.iter().map(|k| (*k, "its destructor isn't where it ends")));
-            skip.extend(bad);
+            skip.extend(bad.keys());
+            left.extend(bad);
             continue;
         }
         let mut out = written(s, &x, choices, Some(&guard));
@@ -150,13 +153,17 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         for t in out.things.values_mut() {
             t.code = destructors.source.get(&t.by).cloned();
         }
+        let before = out.clone();
         match scope::scopes(&mut out) {
             Ok(()) => {
                 out.left = left;
                 return Some(out);
             }
-            Err(k) => {
-                left.push((k, "its life isn't one scope"));
+            Err((k, why)) => {
+                if std::env::var_os("DECOMP_TRACE").is_some() {
+                    eprintln!("== {k}: {why}\n{}", print::print(&s.program, &before));
+                }
+                left.push((k, why));
                 if !skip.insert(k) {
                     break;
                 }
