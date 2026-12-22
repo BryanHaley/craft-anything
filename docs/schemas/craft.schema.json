@@ -528,7 +528,7 @@
       "type": "object",
       "properties": {
         "architecture": {
-          "description": "`x86`, `x86_64`, `arm`, `arm64`.",
+          "description": "Any processor the engine reads: `x86`, `x86_64`, `arm`, `arm64`, `m68k`, `mips`, `ppc` and\nthe others [`craft_anything_formats::Arch::from_name`] names.",
           "type": "string"
         },
         "entry_point": {
