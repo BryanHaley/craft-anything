@@ -1566,17 +1566,83 @@ fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
         .or_else(|| table.iter().find(|(_, n)| n.from == NameFrom::Library && bare_name(&n.name) == bare).map(|(a, _)| *a))
 }
 
+/// The addresses comments give the member functions declared in `header`'s classes
+/// (`~CString(); /* 0x4011c0 */`), by qualified name (`CString::~CString`), where the program has a
+/// function: a constructor or destructor can't carry its address in its name, and without this
+/// FDNY's models had no way to call one, so their C failed to link answer after answer. Overloads
+/// given different addresses keep them all.
+fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, BTreeSet<u64>> {
+    let mut found: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for i in items(header) {
+        let Some(class) = ["class ", "struct ", "union "].iter().find_map(|k| i.key.strip_prefix(k)) else { continue };
+        let text = &header[i.start..i.end];
+        let b = text.as_bytes();
+        // What a member's declaration has so far, without comments and bodies.
+        let (mut at, mut depth, mut member) = (0, 0usize, String::new());
+        while at < b.len() {
+            match b[at] {
+                b'/' if b.get(at + 1) == Some(&b'*') => {
+                    at = text[at + 2..].find("*/").map_or(b.len(), |e| at + e + 4);
+                    continue;
+                }
+                b'/' if b.get(at + 1) == Some(&b'/') => {
+                    at = text[at..].find('\n').map_or(b.len(), |e| at + e);
+                    continue;
+                }
+                b'"' | b'\'' => {
+                    at = skip_literal(b, at).max(at + 1);
+                    continue;
+                }
+                b'{' => {
+                    depth += 1;
+                    if depth == 1 {
+                        member.clear();
+                    }
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1 {
+                        member.clear();
+                    }
+                }
+                b';' if depth == 1 => {
+                    let name = member
+                        .split_once('(')
+                        .and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
+                    if let Some(name) = name.filter(|n| !n.is_empty())
+                        && let Some(a) = address_after(&text[at + 1..]).filter(|a| table.contains_key(a))
+                    {
+                        found.entry(format!("{class}::{name}")).or_default().insert(a);
+                    }
+                    member.clear();
+                }
+                c if depth == 1 => member.push(char::from(c)),
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The addresses matched.h's classes give the member function `decorated` names, if any.
+fn member_address<'a>(members: &'a BTreeMap<String, BTreeSet<u64>>, decorated: &str) -> Option<&'a BTreeSet<u64>> {
+    members.get(&super::hybrid::msvc_qualified(decorated)?)
+}
+
 /// Linking by the names the C really uses, done by small model mode: each name a failed link
 /// left undefined, and each the function at `entry`'s compiled object uses without defining
 /// (however the compiler decorated or mangled it), that stands for one of the program's functions
 /// or data, with its address for hybrid.json's symbols.
 pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMap<String, u64> {
     let table = name_table(folder);
+    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
     let mut out = BTreeMap::new();
     let mut names: BTreeSet<String> = undefined.iter().cloned().collect();
     names.extend(object_undefined(folder, entry));
     for name in names {
-        if let Some(at) = address_of(&table, &bare_name(&name))
+        let member = member_address(&members, &name).filter(|a| a.len() == 1).and_then(|a| a.first().copied());
+        if let Some(at) = member.or_else(|| address_of(&table, &bare_name(&name)))
             && at != entry
             && super::hybrid::symbol_ok(&name)
         {
@@ -1591,11 +1657,20 @@ pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMa
 pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
     let table = name_table(folder);
     let known: Vec<&str> = table.values().map(|n| n.name.as_str()).collect();
+    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
     undefined
         .iter()
-        .filter(|u| address_of(&table, &bare_name(u)).is_none())
+        .filter(|u| member_address(&members, u).map_or_else(|| address_of(&table, &bare_name(u)).is_none(), |a| a.len() != 1))
         .map(|u| {
             let bare = bare_name(u);
+            // A class's own function: names near it are no help, and how to say where it is.
+            if let Some((class, name)) = super::hybrid::msvc_qualified(u).as_deref().and_then(|q| q.rsplit_once("::")) {
+                return if member_address(&members, u).is_some() {
+                    format!("`{class}::{name}` has more than one address in its class, and overloads aren't told apart: give only the one this function calls.")
+                } else {
+                    format!("`{class}::{name}` has no address. If it is one of the program's functions, give its address in a comment after its declaration in the class (`{name}(); /* 0x43d300 */`); if the program has none, it was inline: define it in the class, or don't declare it.")
+                };
+            }
             let mut near: Vec<(usize, &str)> = known.iter().map(|k| (distance(&bare.to_ascii_lowercase(), &k.to_ascii_lowercase()), *k)).collect();
             near.sort();
             let near: Vec<&str> = near.into_iter().take(5).map(|(_, k)| k).collect();
@@ -2264,6 +2339,25 @@ mod tests {
         let told = unplaced(d.path(), &["?g_Missing@@3HA".into(), "?Camera_Rest@@YAXPAUTCamera@@@Z".into()]);
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[1].starts_with("`Camera_Rest` isn't a known function or data name; the ones near it are Camera_Reset"), "{told:?}");
+    }
+
+    /// A class's functions, constructors and destructors among them, are linked by the addresses
+    /// comments give them in the class; an offset or an inline one's comment isn't one, and one
+    /// with none is told how to give it.
+    #[test]
+    fn a_classs_functions_are_linked_by_the_addresses_in_it() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n};\n";
+        std::fs::write(d.path().join(HEADER), header).unwrap();
+        let (ctor, dtor, at, set) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Set@Text@@QAEXH@Z");
+        let undefined: Vec<String> = [ctor, dtor, at, set].iter().map(|s| s.to_string()).collect();
+        let got = addresses_for(d.path(), 0x43d330, &undefined);
+        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 2), "{got:?}");
+        let told = unplaced(d.path(), &undefined);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("`Text::At` has no address") && told[1].contains("more than one address"), "{told:?}");
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries

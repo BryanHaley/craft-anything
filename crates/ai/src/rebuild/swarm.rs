@@ -155,9 +155,8 @@ fn record(folder: &Path, next: &sm::Next, attempts: u32, outcome: &str, best: Op
     let mut tried: Tried = all.get(&key).cloned().unwrap_or_default();
     tried.name.clone_from(&next.name);
     tried.sessions += 1;
-    if cycle {
-        tried.sessions = tried.sessions.max(smm::SESSIONS_PER_FUNCTION);
-    }
+    // One a pause cut short still has a session to come.
+    tried.sessions = if cycle { tried.sessions.max(smm::SESSIONS_PER_FUNCTION) } else { tried.sessions.min(smm::SESSIONS_PER_FUNCTION - 1) };
     tried.answers_each = attempts;
     if best.is_some() {
         tried.best = best;
@@ -536,11 +535,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         if let Some(bytes) = scores_at_start {
             let _ = craft_anything_platform::fs::write_atomic(&folder.join(SCORES), &bytes);
         }
+        let best = best.into_inner();
         if let Some(e) = failed {
             out.error = Some(e);
-            break;
+            // A pause in the middle of a session keeps the best it had come to.
+            let new = best.as_ref().is_some_and(|(_, code)| job.first || job.current.as_ref() != Some(code));
+            if !(quiet.load(Ordering::SeqCst) && new) {
+                break;
+            }
         }
-        let best = best.into_inner();
         let done = Answered {
             names: job.names.to_vec(),
             lane,
@@ -549,7 +552,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             matched: best.as_ref().is_some_and(|((m, o), _)| m == o && *o > 0),
             code: best.map(|(_, code)| code),
             impossible,
-            cycle: !paused,
+            cycle: !paused && out.error.is_none(),
             put_back: None,
             redone: job.again.is_some(),
         };
@@ -558,6 +561,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         all.insert(format!("{:#x}", job.next.entry), done);
         if let Err(e) = write_answered(&split.folder, &all) {
             out.error = Some(e);
+        }
+        if out.error.is_some() {
             break;
         }
     }
