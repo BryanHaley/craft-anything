@@ -60,7 +60,7 @@ pub struct ShuffleParams {
 /// of them in the definition (from the first's start to the last's end). Only plain ones count:
 /// `type name;`, `type *name, other;`, `type name[4];` and those with a literal initializer, as
 /// moving a declaration whose initializer calls or reads something could change what it does.
-fn locals(definition: &str) -> Option<(Vec<String>, std::ops::Range<usize>)> {
+pub(super) fn locals(definition: &str) -> Option<(Vec<String>, std::ops::Range<usize>)> {
     let open = definition.find('{')? + 1;
     let mut at = open;
     let mut found: Vec<String> = Vec::new();
@@ -105,7 +105,7 @@ fn is_plain_declaration(text: &str) -> bool {
 /// The orders to try for `n` locals (indices), the one written first left out: every order for
 /// up to [`ALL_ORDERS`], else the reversed one, each rotation, each neighbour swap and each moved
 /// to the front. At most `max`.
-fn orders(n: usize, max: usize) -> Vec<Vec<usize>> {
+pub(super) fn orders(n: usize, max: usize) -> Vec<Vec<usize>> {
     let start: Vec<usize> = (0..n).collect();
     let mut out: Vec<Vec<usize>> = Vec::new();
     let push = |o: Vec<usize>, out: &mut Vec<Vec<usize>>| {
@@ -250,6 +250,15 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         let s = Path::new(&f.source);
         if s.is_absolute() { s.to_path_buf() } else { folder.join(s) }
     };
+    // Its locals are read as C's: another language's file is left alone, and said so.
+    let language = super::lookup::language_of(&f.source, super::hybrid::split_is_cpp(&folder));
+    if !language.is_some_and(|l| l.taken_apart) {
+        let what = language.map_or_else(|| "its file's language".to_string(), |l| l.name.to_string());
+        return Ok(ToolOutput::Value(json!({
+            "summary": format!("{}'s locals can't be put in other orders: declarations in {what} aren't read here.", f.symbol),
+            "kept": false,
+        })));
+    }
     let original = std::fs::read_to_string(&source).map_err(|e| ToolError::io(source.display(), e))?;
     let names = [f.symbol.clone(), f.name.clone()];
     if super::small_model::definition_in(&original, &names).is_none() {
@@ -351,6 +360,24 @@ mod tests {
         assert!(def[span].starts_with("int i;"));
         assert!(locals("int f(void)\n{\n    int i;\n    int n = g();\n    return n;\n}").is_none(), "a call ends them, leaving one");
         assert!(locals("int f(void)\n{\n    return 1;\n}").is_none());
+    }
+
+    /// A function in a language whose declarations aren't read is left as it is, and told so.
+    #[test]
+    fn a_language_whose_locals_arent_read_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("Unit1.pas");
+        let text = "function F: Integer; var A: Integer; B: Integer; begin F := 1; end;\n";
+        std::fs::write(&source, text).unwrap();
+        let record = json!({"version": 1, "compiler": {"family": "borland", "program": "dcc32", "runs_in": "host"}, "flags": [], "flags_from": "",
+            "functions": [{"entry": 16, "name": "F", "source": source.display().to_string(), "symbol": "F", "from": "c"}]});
+        std::fs::write(d.path().join("hybrid.json"), record.to_string()).unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = true;
+        let opts = crate::CallOptions::new(crate::Caller::Cli).with_consent(crate::Consent::Granted);
+        let out = crate::Engine::new(s).call(SHUFFLE_TOOL, json!({"folder": d.path().display().to_string(), "entry": "0x10"}), opts).unwrap().to_json();
+        assert!(out["result"]["kept"] == false && out["result"]["summary"].as_str().unwrap().contains("Pascal"), "{out}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
     }
 
     /// Another order changes only where the locals are declared, in a text with more around them.

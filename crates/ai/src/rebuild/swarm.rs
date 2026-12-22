@@ -355,18 +355,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
             // The decompiler's source is the first session's alone: it would come to the same again.
             let decompiled = job.decompiled.as_deref().filter(|_| which.is_empty());
-            let mut zero = decompiled.is_some();
             let effort = model.effort.unwrap_or_default();
             let stall = model.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let name = model.name.clone();
             let local = model.local;
-            let mut n = 0u32;
-            let mut build = |code: &str| -> Built {
-                let which = if std::mem::take(&mut zero) {
-                    "the decompiler's version".to_string()
-                } else {
-                    n += 1;
-                    format!("{which}answer {n} of {attempts}")
+            let mut build = |of: smm::Which, code: &str| -> Built {
+                let which = match of {
+                    smm::Which::Decompiled => "the decompiler's version".to_string(),
+                    smm::Which::Answer(n) => format!("{which}answer {n} of {attempts}"),
+                    smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 let built = attempt(code);
                 say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
@@ -394,6 +391,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     heard: &mut heard,
                     language: lookup::language(brief.language),
                     first: decompiled,
+                    // The permuter tries the locals' orders once the session is over: a shuffler
+                    // beside each lane would build at the same time as all of them.
+                    found: None,
                     start_over: &mut start_over,
                     wait,
                 },
