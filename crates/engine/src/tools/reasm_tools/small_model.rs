@@ -555,6 +555,11 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
     let named = |k: &str| k.strip_prefix("class ").or_else(|| k.strip_prefix("struct ")).map(str::to_string);
     let mut changed = Vec::new();
     for (key, text) in new {
+        let was = kept.iter().find(|(k, _)| k == key || named(k).is_some_and(|n| named(key) == Some(n)));
+        let text = &match (named(key), was) {
+            (Some(class), Some((_, was))) => with_members_of(&class, was, text),
+            _ => text.clone(),
+        };
         let same = |k: &str| k == key || named(k).is_some_and(|n| named(key) == Some(n));
         match kept.iter_mut().find(|(k, _)| same(k)) {
             Some((_, was)) if was == text => {}
@@ -1582,54 +1587,114 @@ fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<Stri
     let mut found: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for i in items(header) {
         let Some(class) = ["class ", "struct ", "union "].iter().find_map(|k| i.key.strip_prefix(k)) else { continue };
-        let text = &header[i.start..i.end];
-        let b = text.as_bytes();
-        // What a member's declaration has so far, without comments and bodies.
-        let (mut at, mut depth, mut member) = (0, 0usize, String::new());
-        while at < b.len() {
-            match b[at] {
-                b'/' if b.get(at + 1) == Some(&b'*') => {
-                    at = text[at + 2..].find("*/").map_or(b.len(), |e| at + e + 4);
-                    continue;
-                }
-                b'/' if b.get(at + 1) == Some(&b'/') => {
-                    at = text[at..].find('\n').map_or(b.len(), |e| at + e);
-                    continue;
-                }
-                b'"' | b'\'' => {
-                    at = skip_literal(b, at).max(at + 1);
-                    continue;
-                }
-                b'{' => {
-                    depth += 1;
-                    if depth == 1 {
-                        member.clear();
-                    }
-                }
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 1 {
-                        member.clear();
-                    }
-                }
-                b';' if depth == 1 => {
-                    let name = member
-                        .split_once('(')
-                        .and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
-                    if let Some(name) = name.filter(|n| !n.is_empty())
-                        && let Some(a) = address_after(&text[at + 1..]).filter(|a| table.contains_key(a))
-                    {
-                        found.entry(format!("{class}::{name}")).or_default().insert(a);
-                    }
-                    member.clear();
-                }
-                c if depth == 1 => member.push(char::from(c)),
-                _ => {}
+        for m in member_functions(&header[i.start..i.end]) {
+            if let Some(a) = m.address.filter(|a| table.contains_key(a)) {
+                found.entry(format!("{class}::{}", m.name)).or_default().insert(a);
             }
-            at += 1;
         }
     }
     found
+}
+
+/// A member function a class declares without its body.
+struct Member {
+    name: String,
+    /// Its declaration, without comments.
+    text: String,
+    /// The address a comment after it gives.
+    address: Option<u64>,
+}
+
+/// The member functions the class `text` declares without their bodies.
+fn member_functions(text: &str) -> Vec<Member> {
+    let b = text.as_bytes();
+    let mut found = Vec::new();
+    // What a member's declaration has so far, without comments and bodies.
+    let (mut at, mut depth, mut member) = (0, 0usize, String::new());
+    while at < b.len() {
+        match b[at] {
+            b'/' if b.get(at + 1) == Some(&b'*') => {
+                at = text[at + 2..].find("*/").map_or(b.len(), |e| at + e + 4);
+                continue;
+            }
+            b'/' if b.get(at + 1) == Some(&b'/') => {
+                at = text[at..].find('\n').map_or(b.len(), |e| at + e);
+                continue;
+            }
+            b'"' | b'\'' => {
+                at = skip_literal(b, at).max(at + 1);
+                continue;
+            }
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    member.clear();
+                }
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    member.clear();
+                }
+            }
+            b';' if depth == 1 => {
+                // Past an access label, which isn't the declaration's.
+                let own = ["public:", "protected:", "private:"].iter().filter_map(|l| member.rfind(l).map(|p| p + l.len())).max().unwrap_or(0);
+                let own = member[own..].split_whitespace().collect::<Vec<_>>().join(" ");
+                let name =
+                    own.split_once('(').and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
+                if let Some(name) = name.filter(|n| !n.is_empty()).map(str::to_string) {
+                    found.push(Member { name, address: address_after(&text[at + 1..]), text: own });
+                }
+                member.clear();
+            }
+            c if depth == 1 => member.push(char::from(c)),
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// A member function's parameters' types, as far as their text says them: names and defaults left
+/// out, so the same function declared with other names is the same.
+fn parameter_types(declaration: &str) -> String {
+    let inside = declaration.split_once('(').map_or("", |(_, r)| r.rsplit_once(')').map_or(r, |(i, _)| i));
+    let one = |p: &str| {
+        let p = p.split('=').next().unwrap_or(p).trim();
+        let head = p.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').trim_end();
+        let kept = if head.is_empty() || matches!(head, "const" | "struct" | "class" | "union" | "enum" | "unsigned" | "signed") { p } else { head };
+        kept.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let types = inside.split(',').map(one).collect::<Vec<_>>().join(",");
+    if types == "void" { String::new() } else { types }
+}
+
+/// The class `new` with the member functions `old`, the same class before it, declared and it
+/// doesn't, which other functions' C calls or defines: FDNY's answers each wrote SArray and
+/// CStringRef again with only what they used themselves, and the C that used the rest stopped
+/// compiling. A declaration changes nothing of the class's layout or of what the compiler makes for
+/// it, so only plain ones are kept: a constructor, destructor, operator or virtual one would.
+fn with_members_of(class: &str, old: &str, new: &str) -> String {
+    if !(old.contains('{') && new.contains('{')) {
+        return new.to_string();
+    }
+    let has: BTreeSet<(String, String)> = member_functions(new).into_iter().map(|m| (m.name, parameter_types(&m.text))).collect();
+    // One it defines in the class is there too, whatever its parameters.
+    let defined = |name: &str| identifiers(new).contains(name) && !has.iter().any(|(n, _)| n == name);
+    let missing: Vec<Member> = member_functions(old)
+        .into_iter()
+        .filter(|m| m.name != class && !m.name.starts_with('~') && !m.text.contains("operator") && !m.text.contains('='))
+        .filter(|m| !["virtual ", "friend ", "typedef "].iter().any(|k| m.text.contains(k)) && !m.text.contains("(*"))
+        .filter(|m| !has.contains(&(m.name.clone(), parameter_types(&m.text))) && !defined(&m.name))
+        .collect();
+    let Some(close) = new.rfind('}').filter(|_| !missing.is_empty()) else { return new.to_string() };
+    let mut text = format!("{}\npublic:\n", new[..close].trim_end());
+    for m in &missing {
+        let address = m.address.map(|a| format!(" /* {a:#x} */")).unwrap_or_default();
+        text.push_str(&format!("    {};{address}\n", m.text));
+    }
+    text + &new[close..]
 }
 
 /// The addresses matched.h's classes give the member function `decorated` names, if any.
@@ -2049,6 +2114,25 @@ mod tests {
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
+    }
+
+    /// A class written again keeps the member functions it had that others call: not one it has
+    /// under other parameter names, or with a body, nor one that would change what is made for it.
+    #[test]
+    fn a_class_written_again_keeps_its_other_functions() {
+        let one = |t: &str| vec![("class T".to_string(), t.to_string())];
+        let old = "class T {\npublic:\n\tT(int a);\n\t~T();\n\tvirtual int V();\n\tvoid Empty(); /* 0x43d300 */\n\tint Get(int i, const char *s);\n\tint Len();\n\tint Two(int a);\n\tint n;\n};";
+        let (h, _) = merge_header("", &one(old));
+        let (h, changed) = merge_header(&h, &one("class T {\n\tint n;\n\tint Get(int k, const char *);\n\tint Len() { return n; }\n\tint Two(char *p);\n};"));
+        assert_eq!(changed, ["class T"]);
+        assert!(h.contains("public:\n    void Empty(); /* 0x43d300 */\n") && h.contains("int Two(char *p)") && h.contains("int Two(int a);"), "{h}");
+        assert!(
+            h.matches("Get(").count() == 1 && h.matches("Len(").count() == 1 && !h.contains("~T") && !h.contains("virtual") && !h.contains("T(int a)"),
+            "{h}"
+        );
+        // The same answer again changes nothing.
+        let again = merge_header(&h, &one("class T {\n\tint n;\n\tint Get(int k, const char *);\n\tint Len() { return n; }\n\tint Two(char *p);\n};"));
+        assert_eq!(again.1, Vec::<String>::new(), "{}", again.0);
     }
 
     /// A declaration changed to use a type the same answer adds goes after that type, and what
