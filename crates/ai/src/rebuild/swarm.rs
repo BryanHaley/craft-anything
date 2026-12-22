@@ -496,6 +496,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     // beside each lane would build at the same time as all of them.
                     found: None,
                     look,
+                    start: brief.next.score.filter(|_| brief.current.is_some()),
                     start_over: &mut start_over,
                     wait,
                 },
