@@ -63,7 +63,7 @@ impl Guard {
     pub fn chain(&self, s: i32) -> Vec<i32> {
         let mut out = Vec::new();
         let mut at = s;
-        while at >= 0 && out.len() <= self.states.len() {
+        while (0..self.states.len() as i32).contains(&at) && out.len() <= self.states.len() {
             out.push(at);
             at = self.states.get(at as usize).map_or(-1, |s| s.0);
         }
