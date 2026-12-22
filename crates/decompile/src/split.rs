@@ -1,0 +1,125 @@
+//! Opening a project's split folder: the original program, where its code starts, which functions
+//! are a library's, and the compiler that made it.
+
+use crate::compiler::Compiler;
+use crate::image::Image;
+use crate::object::{Compiled, Object};
+use crate::program::Program;
+use crate::score::{Score, Target, address_in, compare};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub struct Split {
+    pub program: Program,
+    /// Functions a library brought, by entry.
+    pub library: BTreeSet<u32>,
+    /// Stretches of code that are all library.
+    pub library_blocks: Vec<(u32, u32)>,
+    pub compiler: Compiler,
+    targets: BTreeMap<u32, Target>,
+}
+
+fn json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn words(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+impl Split {
+    pub fn open(folder: &Path) -> Result<Self, String> {
+        let original = folder.join("original.bin");
+        let bytes = std::fs::read(&original).map_err(|e| format!("{}: {e}", original.display()))?;
+        let image = Image::pe(bytes).ok_or_else(|| format!("{} isn't a 32-bit Windows program", original.display()))?;
+        let split = json(&folder.join("reasm.json"))?;
+        let entry = |f: &Value| f.get("entry").and_then(Value::as_u64).and_then(|e| u32::try_from(e).ok());
+        let list = |v: &Value| v.get("functions").and_then(Value::as_array).cloned().unwrap_or_default();
+        let starts: BTreeSet<u32> = list(&split).iter().filter_map(entry).collect();
+        let (mut library, mut names) = (BTreeSet::new(), BTreeMap::new());
+        if let Ok(l) = json(&folder.join("library.json")) {
+            for f in list(&l) {
+                let Some(e) = entry(&f) else { continue };
+                library.insert(e);
+                if let Some(n) = f.get("library_name").and_then(Value::as_str) {
+                    names.insert(e, n.to_string());
+                }
+            }
+        }
+        let program = Program::new(image, &starts, names);
+        let library_blocks = blocks(&program, &library);
+        let compiler = compiler(folder)?;
+        let mut s = Self { program, library, library_blocks, compiler, targets: BTreeMap::new() };
+        s.targets = s.own().into_iter().filter_map(|e| Some((e, Target::new(&s.program, s.program.functions.get(&e)?)))).collect();
+        Ok(s)
+    }
+
+    /// The program's own functions: neither a library's nor in a stretch of library code, nor
+    /// the clean-up code compilers put after everything else.
+    pub fn own(&self) -> Vec<u32> {
+        let last = self.library_blocks.iter().map(|b| b.0).max().unwrap_or(u32::MAX);
+        let inside = |e: u32| self.library_blocks.iter().any(|b| e >= b.0 && e <= b.1);
+        self.program.functions.keys().copied().filter(|e| *e < last && !self.library.contains(e) && !inside(*e)).collect()
+    }
+
+    pub fn target(&self, entry: u32) -> Target {
+        self.targets.get(&entry).cloned().or_else(|| Some(Target::new(&self.program, self.program.functions.get(&entry)?))).unwrap_or_default()
+    }
+
+    /// The object's function that stands for `entry`: the one carrying its address, else the only one.
+    pub fn compiled(&self, entry: u32, o: &Object) -> Option<Compiled> {
+        let named = o.functions().find(|n| address_in(n) == Some(entry));
+        let mut all = o.functions();
+        let only = all.next().filter(|_| all.next().is_none());
+        o.function(named.or(only)?)
+    }
+
+    pub fn score(&self, entry: u32, o: &Object) -> Option<Score> {
+        let c = self.compiled(entry, o)?;
+        let f = self.program.functions.get(&entry)?;
+        match self.targets.get(&entry) {
+            Some(t) => Some(compare(&self.program, f, t, &c)),
+            None => Some(compare(&self.program, f, &Target::new(&self.program, f), &c)),
+        }
+    }
+}
+
+/// Stretches where almost every function is a recognised library one: a linker puts a library's
+/// objects together, so what sits among them is library code too, recognised or not.
+fn blocks(p: &Program, library: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let all: Vec<u32> = p.functions.keys().copied().collect();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let (mut start, mut last, mut hits, mut misses) = (None, 0, 0usize, 0usize);
+    for e in all.iter().chain([&u32::MAX]) {
+        if library.contains(e) {
+            start.get_or_insert(*e);
+            last = *e;
+            hits += 1;
+            misses = 0;
+        } else {
+            misses += 1;
+        }
+        if misses > 40 || *e == u32::MAX {
+            if let Some(s) = start.filter(|_| hits >= 100) {
+                out.push((s, last));
+            }
+            (start, hits, misses) = (None, 0, 0);
+        }
+    }
+    out
+}
+
+fn compiler(folder: &Path) -> Result<Compiler, String> {
+    let h = json(&folder.join("hybrid.json"))?;
+    let program = h.get("compiler").and_then(|c| c.get("program")).and_then(Value::as_str).ok_or("hybrid.json names no compiler")?;
+    let program = PathBuf::from(program);
+    let root = program.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let mut flags = words(&h, "flags");
+    flags.extend(words(&h, "extra_flags"));
+    let mut include: Vec<PathBuf> = ["include", "DirectX81/include", "PlatformSDK/include", "atlmfc/include"].iter().map(|d| root.join(d)).filter(|p| p.is_dir()).collect();
+    include.push(folder.join("include"));
+    Ok(Compiler { program, flags, include, work: std::env::temp_dir().join("craft-decompile") })
+}

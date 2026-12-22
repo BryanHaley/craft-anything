@@ -1,0 +1,18 @@
+[package]
+name = "craft-anything-decompile"
+description = "Craft Anything's matching decompiler: machine code to P-code to source the original's compiler turns back into the same instructions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iced-x86 = { workspace = true, features = ["std", "decoder", "intel", "instr_info"] }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Ghidra's SLEIGH library (Apache-2.0), without its decompiler; the processor definitions are in sleigh/
+libsla = "1.2"
