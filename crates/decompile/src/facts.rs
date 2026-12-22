@@ -95,6 +95,12 @@ pub fn import(i: &Import, sizes: &HashMap<String, u32>) -> Proto {
         let stack = (n / 4).saturating_sub(2);
         return Proto { convention: Convention::Fast, ecx: n >= 4, edx: n >= 8, stack, pops: stack * 4, ..base };
     }
+    // `_Name@n`: the callee takes so many bytes off the stack.
+    if let Some((_, n)) = i.name.strip_prefix('_').and_then(|n| n.rsplit_once('@'))
+        && let Ok(n) = n.parse::<u32>()
+    {
+        return Proto { convention: Convention::Stdcall, stack: n / 4, pops: n, ..base };
+    }
     match sizes.get(&i.name) {
         Some(n) => Proto { convention: Convention::Stdcall, stack: n / 4, pops: *n, ..base },
         None => Proto { varargs: true, ..base },

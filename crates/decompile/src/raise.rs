@@ -948,6 +948,19 @@ impl<'a> Raise<'a> {
         v.is_finite().then_some(v)
     }
 
+    /// A floating-point number that's worked on as the whole number its bits are.
+    fn bits(&self, e: Expr) -> Expr {
+        if e.ty(&self.vars) != Ty::Float(4) {
+            return e;
+        }
+        match e {
+            Expr::Real(v, _) => Expr::num(i64::from((v as f32).to_bits() as i32)),
+            Expr::At(_, p) => Expr::At(INT, p),
+            Expr::Var(v) => Expr::At(INT, Box::new(Expr::Local(v, 0))),
+            e => e,
+        }
+    }
+
     fn unsigned(&self, e: Expr) -> Expr {
         let size = e.ty(&self.vars).size().max(1);
         match e {
@@ -969,8 +982,9 @@ impl<'a> Raise<'a> {
     }
 
     fn op(&self, n: &Node, op: OpCode) -> Expr {
-        let a = || self.arg(n, 0);
-        let b = || self.arg(n, 1);
+        let one = |k: usize| if matches!(op, OpCode::Int(_)) { self.bits(self.arg(n, k)) } else { self.arg(n, k) };
+        let a = || one(0);
+        let b = || one(1);
         let two = |o: Bin| Expr::bin(o, a(), b());
         let int = Ty::Int(n.size.min(8), true);
         match op {
@@ -1097,7 +1111,7 @@ impl<'a> Raise<'a> {
         if let Some(e) = self.linear(n) {
             return e;
         }
-        let (a, b) = (self.arg(n, 0), self.arg(n, 1));
+        let (a, b) = (self.bits(self.arg(n, 0)), self.bits(self.arg(n, 1)));
         if let Expr::Num(c, _) = b {
             // `sbb` and `inc`: the opposite of a condition.
             if let Expr::Un(Un::Neg, x) = &a

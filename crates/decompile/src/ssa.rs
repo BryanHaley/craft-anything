@@ -583,6 +583,7 @@ impl Ssa {
                     (BoolOp::And, Some(0)) => return Some(self.number(0, size, id)),
                     (BoolOp::And, Some(c)) if c == full => return Some(a),
                     (BoolOp::Or | BoolOp::Xor, Some(0)) => return Some(a),
+                    (BoolOp::Or, Some(c)) if c == full => return b.into(),
                     _ => {}
                 }
                 if o == BoolOp::And
@@ -1459,6 +1460,11 @@ impl Build<'_> {
     fn instruction(&mut self, k: usize, i: &Instruction, b: usize) {
         let ops = self.lifted;
         let addr = i.ip32();
+        // Nothing needs the half of `eax` that the status word leaves as it was.
+        if i.mnemonic() == Mnemonic::Fnstsw && i.op0_register() == Register::AX {
+            let zero = self.put(Kind::Const(0), Vec::new(), 4, addr);
+            self.write(b, Loc::Reg(self.s.regs.eax), zero);
+        }
         let mut temps: HashMap<u64, Id> = HashMap::new();
         for o in &ops[k] {
             match o.code {

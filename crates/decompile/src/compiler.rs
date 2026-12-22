@@ -87,7 +87,7 @@ impl Compiler {
 /// The errors a listing gives for a file: `u0.cpp(12) : error C2065: ...`.
 fn errors_of(text: &str, file: &str) -> Vec<(u32, String)> {
     text.lines()
-        .filter(|l| l.contains("error") && l.contains(file))
+        .filter(|l| (l.contains(" error C") || l.contains(" error D") || l.contains("fatal error")) && l.contains(file))
         .map(|l| {
             let rest = l.split_once(file).map_or("", |x| x.1);
             let line = rest.split_once('(').and_then(|x| x.1.split_once(')')).and_then(|x| x.0.parse().ok()).unwrap_or(0);

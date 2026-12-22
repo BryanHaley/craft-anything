@@ -11,7 +11,7 @@ struct Printer<'a> {
     s: &'a Source,
     out: String,
     /// Each callee's parameter types, as the calls here agree on them.
-    args: BTreeMap<u32, Vec<Ty>>,
+    args: BTreeMap<(u32, usize), Vec<Ty>>,
     /// The same for calls that make objects.
     made: BTreeMap<u32, (Call, Vec<Ty>, String)>,
     /// Table slots called: offset, parameters and result, a class made for each.
@@ -21,6 +21,8 @@ struct Printer<'a> {
     inside: bool,
     /// Writing the constructor of an object in the function: `this` is that object.
     making: bool,
+    /// Writing a destructor's body.
+    ending: bool,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -29,7 +31,7 @@ pub fn function_name(a: u32) -> String {
 
 /// The whole file.
 pub fn print(p: &Program, s: &Source) -> String {
-    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), made: BTreeMap::new(), tables: Vec::new(), inside: false, making: false };
+    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), made: BTreeMap::new(), tables: Vec::new(), inside: false, making: false, ending: false };
     pr.file();
     pr.out
 }
@@ -139,10 +141,11 @@ impl<'a> Printer<'a> {
             let c = Call { who: Who::At { at: t.by, member: true, fast: false, stdcall: false }, args: vec![Expr::This], gives: Ty::Void, varargs: false, returns: true, addr: 0 };
             calls.push((c, vec![INT]));
         }
-        let mut decls: BTreeMap<u32, Call> = BTreeMap::new();
+        let mut decls: BTreeMap<(u32, usize), Call> = BTreeMap::new();
         for (c, types) in &calls {
             let types = types.clone();
-            if let Some(k) = key(&c.who) {
+            // One called with different numbers of arguments is declared once for each.
+            if let Some(k) = key(&c.who).map(|k| (k, types.len())) {
                 let have = self.args.entry(k).or_insert_with(|| types.clone());
                 for (h, t) in have.iter_mut().zip(&types) {
                     if t.is_float() && h.size() == t.size() {
@@ -193,7 +196,7 @@ impl<'a> Printer<'a> {
                     let own = format!("C_{k:08x}");
                     if *class == own {
                         making.insert(own, format!("{class}({types}); "));
-                    } else if decls.contains_key(k) {
+                    } else if decls.keys().any(|d| d.0 == *k) {
                         making.insert(own, format!("{class} {}({types}); ", function_name(*k)));
                     } else {
                         apart.push(format!("struct {own} {{ {class} {}({types}); }};", function_name(*k)));
@@ -206,14 +209,14 @@ impl<'a> Printer<'a> {
         for a in &apart {
             let _ = writeln!(o, "{a}");
         }
-        for (k, c) in decls.iter().filter(|d| *d.0 != self.s.entry) {
-            let types = self.args.get(k).cloned().unwrap_or_default();
+        let mut classes: BTreeMap<u32, String> = BTreeMap::new();
+        for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry) {
+            let k = &key.0;
+            let types = self.args.get(key).cloned().unwrap_or_default();
             let (gives, name) = (c.gives.name(), function_name(*k));
             match &c.who {
                 Who::At { member: true, .. } => {
-                    let own = format!("C_{k:08x}");
-                    let more = making.get(&own).filter(|_| !self.made.values().any(|m| m.2 == own)).cloned().unwrap_or_default();
-                    let _ = writeln!(o, "struct {own} {{ {gives} {name}({}); {more}}};", list(types.get(1..).unwrap_or(&[]), c.varargs));
+                    let _ = write!(classes.entry(*k).or_default(), "{gives} {name}({}); ", list(types.get(1..).unwrap_or(&[]), c.varargs));
                 }
                 Who::At { fast, stdcall, .. } => {
                     let never = if c.returns { "" } else { "__declspec(noreturn) " };
@@ -225,7 +228,13 @@ impl<'a> Printer<'a> {
                 _ => {}
             }
         }
-        for f in code.iter().filter(|f| !decls.contains_key(f) && **f != self.s.entry) {
+        for (k, members) in classes {
+            let own = format!("C_{k:08x}");
+            let more = making.get(&own).filter(|_| !self.made.values().any(|m| m.2 == own)).cloned().unwrap_or_default();
+            let _ = writeln!(o, "struct {own} {{ {members}{more}}};");
+        }
+        let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
+        for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry) {
             let _ = writeln!(o, "{}void {}(...);", self.linkage(*f), function_name(*f));
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
@@ -328,7 +337,9 @@ impl<'a> Printer<'a> {
                 let main = self.s;
                 self.s = d;
                 self.locals();
+                self.ending = true;
                 self.body(&d.body, 2);
+                self.ending = false;
                 self.s = main;
                 self.line(1, "}");
             }
@@ -377,7 +388,10 @@ impl<'a> Printer<'a> {
     fn import(&self, at: u32) -> String {
         match self.p.image.imports.get(&at) {
             Some(i) if i.name.starts_with('@') => i.name[1..].split('@').next().unwrap_or_default().to_string(),
-            Some(i) if !i.name.starts_with(['#', '?']) => i.name.clone(),
+            Some(i) if !i.name.starts_with(['#', '?']) => {
+                let name = i.name.strip_prefix('_').filter(|n| n.contains('@')).unwrap_or(&i.name);
+                name.split('@').next().unwrap_or_default().to_string()
+            }
             _ => format!("g_{at:08x}"),
         }
     }
@@ -596,7 +610,7 @@ impl<'a> Printer<'a> {
                 self.line(depth, "}");
             }
             Stmt::Return(None) => self.line(depth, "return;"),
-            Stmt::Return(Some(_)) if self.inside => self.line(depth, "return;"),
+            Stmt::Return(Some(_)) if self.inside || self.ending => self.line(depth, "return;"),
             Stmt::Return(Some(Expr::Made(RETURNED, c))) => {
                 let c = self.calling(c, true);
                 self.line(depth, &format!("return {c};"));
@@ -679,7 +693,7 @@ impl<'a> Printer<'a> {
             Expr::Local(v, k) if self.making => if *k == 0 { format!("p{v}") } else { wrap(format!("p{v} + {k}"), 9) },
             Expr::Local(v, k) => {
                 let n = self.var(*v);
-                let base = if self.is_param(*v) || self.thing(*v).is_some() { format!("(int)&{n}") } else { format!("(int){n}") };
+                let base = if self.is_param(*v) || self.thing(*v).is_some() || self.s.vars.get(*v).is_some_and(|s| s.role == Role::Local) { format!("(int)&{n}") } else { format!("(int){n}") };
                 if *k == 0 { wrap(base, 11) } else { wrap(format!("{base} + {k}"), 9) }
             }
             Expr::Un(o, a) => {
@@ -711,7 +725,7 @@ impl<'a> Printer<'a> {
     }
 
     fn calling(&self, c: &Call, made: bool) -> String {
-        let types = key(&c.who).and_then(|k| if made { self.made.get(&k).map(|m| &m.1) } else { self.args.get(&k) });
+        let types = key(&c.who).and_then(|k| if made { self.made.get(&k).map(|m| &m.1) } else { self.args.get(&(k, c.args.len())) });
         let one = |k: usize, a: &Expr| {
             if let Some(t) = types.and_then(|t| t.get(k)) {
                 return self.as_type(a, *t);
