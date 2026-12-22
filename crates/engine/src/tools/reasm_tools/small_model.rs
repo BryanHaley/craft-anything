@@ -1533,6 +1533,82 @@ fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
     decls
 }
 
+/// Whether `name` is a function's own copy of a shared one.
+fn own_copy(name: &str) -> bool {
+    super::hybrid::shared_name(name) != name
+}
+
+/// `code`, an answer for `next` whose declarations `changed` ones the split at `folder` has, with
+/// copies of its own of those: each named after the function (`CString_in_sub_483f20`), as is
+/// every one it repeats that uses them. Names say nothing to the compiler of what to make, so it
+/// is the same function, and the others keep the declarations they were written with. For an answer
+/// that doesn't hold up beside them: the shared ones are earlier answers' guesses, and FDNY's
+/// functions each needed another CString. None when it changed nothing that can have a copy.
+pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String], code: &str) -> Option<String> {
+    const COPIED: &[&str] = &["class", "struct", "union", "enum", "typedef", "decl", "#define", "fwd"];
+    let named = |key: &str| -> Option<String> {
+        let (kind, _) = key.split_once(' ')?;
+        let name = key.rsplit(' ').next()?;
+        (COPIED.contains(&kind) && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
+    };
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&i.key)).collect();
+    // The function itself has one name.
+    let mut its = names_of(folder, next);
+    its.push(answer.symbol.clone());
+    let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| !its.contains(n)).collect();
+    loop {
+        let more: Vec<String> = answer
+            .declarations
+            .iter()
+            .filter_map(|(k, text)| named(k).map(|n| (n, text)))
+            .filter(|(n, text)| shared.contains(n) && !own.contains(n) && !its.contains(n) && identifiers(text).iter().any(|w| own.contains(*w)))
+            .map(|(n, _)| n)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        own.extend(more);
+    }
+    (!own.is_empty()).then(|| renamed(code, &own, &format!("{}{:x}", super::hybrid::OWN_COPY, next.entry)))
+}
+
+/// `code` with `suffix` after each of `names` in it, except in comments, strings and #includes.
+fn renamed(code: &str, names: &BTreeSet<String>, suffix: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = String::with_capacity(code.len() + 256);
+    let mut at = 0;
+    while at < b.len() {
+        let start = at;
+        if code[at..].starts_with("/*") {
+            at = code[at + 2..].find("*/").map_or(b.len(), |e| at + e + 4);
+        } else if code[at..].starts_with("//") || code[at..].starts_with("#include") {
+            at = code[at..].find('\n').map_or(b.len(), |e| at + e);
+        } else if b[at] == b'"' || b[at] == b'\'' {
+            at = skip_literal(b, at).clamp(at + 1, b.len());
+            while !code.is_char_boundary(at) {
+                at += 1;
+            }
+        } else if b[at].is_ascii_alphanumeric() || b[at] == b'_' {
+            while at < b.len() && (b[at].is_ascii_alphanumeric() || b[at] == b'_') {
+                at += 1;
+            }
+        } else {
+            at += code[at..].chars().next().map_or(1, char::len_utf8);
+        }
+        out.push_str(&code[start..at]);
+        if names.contains(&code[start..at]) {
+            out.push_str(suffix);
+        }
+    }
+    out
+}
+
+/// A build's words for the model that wrote `code`, which knows its declarations by their own names.
+pub fn without_own_copies(text: &str, entry: u64) -> String {
+    text.replace(&format!("{}{entry:x}", super::hybrid::OWN_COPY), "")
+}
+
 /// Record `next`'s C in hybrid.json: built from `source` under `symbol`, with `symbols` added.
 /// `false` when the split has no hybrid.json yet (the first build makes it, from its call).
 pub fn register(folder: &Path, next: &Next, source: &Path, symbol: &str, symbols: &BTreeMap<String, u64>) -> Result<bool, ToolError> {
@@ -1573,6 +1649,7 @@ fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
     // A library's names are its objects' (`_malloc`), and a call to one leaves the C name's own
     // decoration undefined (`__malloc`): both are compared bare (FDNY's Create3DTHandle and
     // Create2DTHandle failed to link on `__malloc`).
+    let bare = super::hybrid::shared_name(bare);
     address_in_name(bare)
         .or_else(|| table.iter().find(|(_, n)| n.name == bare).map(|(a, _)| *a))
         .or_else(|| table.iter().find(|(_, n)| n.from == NameFrom::Library && bare_name(&n.name) == bare).map(|(a, _)| *a))
@@ -1840,7 +1917,7 @@ pub fn name_table(folder: &Path) -> BTreeMap<u64, Named> {
         table.insert(l.entry, Named { name: l.library_name, kind: NameKind::Function, declaration: None, from: NameFrom::Library });
     }
     if let Ok(Some(rec)) = load_record(folder) {
-        for (name, at) in rec.symbols.iter().filter(|(n, _)| !n.starts_with(['_', '?', '@']) && address_in_name(n).is_none()) {
+        for (name, at) in rec.symbols.iter().filter(|(n, _)| !n.starts_with(['_', '?', '@']) && address_in_name(n).is_none() && !own_copy(n)) {
             let kind = if functions.contains(at) { NameKind::Function } else { NameKind::Data };
             table.insert(*at, Named { name: name.clone(), kind, declaration: None, from: NameFrom::C });
         }
@@ -1870,7 +1947,7 @@ pub fn scrape(folder: &Path, next: &Next, answer: &Answer) -> Result<Vec<String>
     let own = Named { name: answer.symbol.clone(), kind: NameKind::Function, declaration: Some(prototype_of(&answer.definition)), from: NameFrom::C };
     learn(next.entry, own, &mut learned);
     for (name, (at, declaration)) in &answer.renames {
-        if *at == next.entry {
+        if *at == next.entry || own_copy(name) {
             continue;
         }
         let kind = if functions.contains(at) { NameKind::Function } else { NameKind::Data };
@@ -1878,7 +1955,7 @@ pub fn scrape(folder: &Path, next: &Next, answer: &Answer) -> Result<Vec<String>
     }
     for (key, text) in &answer.declarations {
         let Some(name) = key.strip_prefix("decl ") else { continue };
-        if answer.renames.contains_key(name) {
+        if answer.renames.contains_key(name) || own_copy(name) {
             continue;
         }
         let Some(at) = address_of(&table, name).filter(|a| *a != next.entry) else { continue };
@@ -2114,6 +2191,34 @@ mod tests {
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
+    }
+
+    /// An answer's own copies are named after its function wherever it uses them, with what it
+    /// repeats that uses them; comments, text and the function's own name stay. They link to the
+    /// shared one's address and are no name for the functions after it.
+    #[test]
+    fn an_answer_can_have_its_own_copies_of_what_it_changed() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "class Str { int n; };\nvoid sub_43d300(Str *s);\nstruct Other { int o; };\n").unwrap();
+        let code = "#include <Str.h>\nclass Str { char *p; ~Str(); /* 0x43d400 */ };\nvoid sub_43d300(Str *s);\nstruct Other { int o; };\nint sub_43d330(Str *s) { sub_43d300(s); return \"Str\"[0]; /* Str */ }\n";
+        let n = next(d.path());
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        let own = own_copies(d.path(), &n, &a, &["class Str".into(), "decl sub_43d330".into()], code).unwrap();
+        assert!(own.contains("class Str_in_sub_43d330 {") && own.contains("~Str_in_sub_43d330();") && own.contains("#include <Str.h>"), "{own}");
+        assert!(own.contains("void sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && own.contains("{ sub_43d300_in_sub_43d330(s);"), "{own}");
+        assert!(own.contains("struct Other {") && own.contains("int sub_43d330(") && own.contains("\"Str\"[0]; /* Str */"), "{own}");
+        assert_eq!(without_own_copies(&own, 0x43d330), code);
+        let a = parse_answer(&own, &["sub_43d330"]).unwrap();
+        splice(d.path(), &n, &a).unwrap();
+        let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        assert!(header.contains("class Str { int n; };") && header.contains("void sub_43d300(Str *s);"), "{header}");
+        let link = addresses_for(d.path(), 0x43d330, &["?sub_43d300_in_sub_43d330@@YAXPAVStr_in_sub_43d330@@@Z".into(), "??1Str_in_sub_43d330@@QAE@XZ".into()]);
+        assert_eq!(link.values().copied().collect::<Vec<_>>(), [0x43d400, 0x43d300]);
+        scrape(d.path(), &n, &a).unwrap();
+        assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
     }
 
     /// A class written again keeps the member functions it had that others call: not one it has

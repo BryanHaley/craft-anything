@@ -955,7 +955,9 @@ pub(super) fn built_from(v: &Value, entry: &str, before: &BTreeMap<String, u64>)
 /// Put one answer in place in the split at `folder` and build it with `call` (the run's engine, or a
 /// swarm lane's own): its definition spliced in, its declarations in matched.h, hybrid.json told,
 /// and names a failed link left undefined given their addresses once. An answer that breaks a
-/// function that matched is undone.
+/// function that matched is undone. One whose declarations don't hold up beside the others'
+/// (it breaks another function, or doesn't build) is built again with its own copies of those it
+/// changed: when that holds up, it is kept so, and its code as kept comes back too.
 pub(super) fn build_answer(
     call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
     folder: &Path,
@@ -963,17 +965,53 @@ pub(super) fn build_answer(
     source: &Path,
     code: &str,
     names: &[String; 3],
-) -> Built {
+) -> (Built, Option<String>) {
+    let before = sm::Saved::take(folder, source);
+    let as_given = next.clone();
+    let (built, changed) = build_as_written(call, folder, next, source, code, names);
+    let conflicts = match &built {
+        Built::Failed(_) => true,
+        Built::Scored { broke, .. } => !broke.is_empty(),
+        Built::Impossible(_) => false,
+    };
+    if !conflicts || changed.is_empty() || before.put_back().is_err() {
+        return (built, None);
+    }
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else { return (built, None) };
+    let mut again = as_given;
+    let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
+    if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
+        *next = again;
+        return (with_own, Some(own));
+    }
+    let _ = before.put_back();
+    // Neither held up. With the others out of the way, what failed is the answer's own.
+    match (built, with_own) {
+        (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+        (built, _) => (built, None),
+    }
+}
+
+/// [`build_answer`]'s build of `code` as it is, and the shared declarations it changed.
+fn build_as_written(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    folder: &Path,
+    next: &mut sm::Next,
+    source: &Path,
+    code: &str,
+    names: &[String; 3],
+) -> (Built, Vec<String>) {
     let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
     let answer = match sm::parse_answer(code, &wanted) {
         Ok(a) => a,
-        Err(why) => return Built::Failed(why),
+        Err(why) => return (Built::Failed(why), Vec::new()),
     };
     let before = sm::Saved::take(folder, source);
     let scored_before = scored_now(folder);
     let spliced = match sm::splice(folder, next, &answer) {
         Ok(s) => s,
-        Err(why) => return Built::Failed(why),
+        Err(why) => return (Built::Failed(why), Vec::new()),
     };
     if !next.earlier.contains(&answer.symbol) {
         next.earlier.push(answer.symbol.clone());
@@ -1001,7 +1039,7 @@ pub(super) fn build_answer(
     }
     let mut v = match build(&symbols) {
         Ok(v) => v,
-        Err(e) => return Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
+        Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
     };
     if v["built"] == false {
         let undefined: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -1037,7 +1075,7 @@ pub(super) fn build_answer(
         }
         let _ = before.put_back();
     }
-    built
+    (built, spliced.changed)
 }
 
 /// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder, or
@@ -1438,7 +1476,8 @@ impl Worker {
                     Which::Answer(n) => format!("answer {n} of {attempts}"),
                     Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
-                let built = self.small_model_build(&folder, &mut this, &source, code, &names);
+                let (built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
                     Built::Failed(why) => format!("didn't build: {}", cut(error_line(why), 200)),
@@ -1632,7 +1671,7 @@ impl Worker {
     /// Put one answer in place and build it: its definition spliced in, its declarations in
     /// matched.h, hybrid.json told, and names a failed link left undefined given their addresses
     /// once. An answer that breaks a function that matched is undone.
-    fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> Built {
+    fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Option<String>) {
         build_answer(&|tool, params| self.call(tool, params), folder, next, source, code, names)
     }
 
@@ -1903,6 +1942,68 @@ mod tests {
         assert_eq!((ended.answers, ended.best, ended.matched), (4, Some((6, 10)), false), "a broken answer isn't the best: {ended:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("int sub_10(void)") && told[2].contains("no ```c block") && told[3].contains("Other (0x10)"), "{told:?}");
+    }
+
+    /// An answer whose class doesn't hold up beside another function's is kept with a copy of its
+    /// own, the shared one as it was; one that builds as written has none, and one that fails both
+    /// ways is told of its own errors in its own names.
+    #[test]
+    fn an_answer_that_breaks_another_is_kept_with_its_own_copies() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["src", "include"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        let source = d.path().join("src/a.cpp");
+        let asm = "asm/0_text/00000030_sub_30.s";
+        std::fs::write(&source, format!("INCLUDE_ASM(\"{asm}\");\n")).unwrap();
+        let header = d.path().join("include/matched.h");
+        std::fs::write(&header, "class Str { int n; };\n").unwrap();
+        std::fs::write(d.path().join("scores.json"), r#"{"0x10": {"matched": 4, "out_of": 4}}"#).unwrap();
+        let next = sm::Next {
+            entry: 0x30,
+            name: "sub_30".into(),
+            split_name: "sub_30".into(),
+            insns: 9,
+            asm_file: asm.into(),
+            source: Some(source.clone()),
+            in_c: false,
+            score: None,
+            persons_source: None,
+            earlier: Vec::new(),
+        };
+        let names = ["sub_30".to_string(), "sub_30".to_string(), "sub_30".to_string()];
+        // The other function matches only while the shared Str is as it was written for it.
+        let go = |code: &str, own_builds: bool| {
+            let builds = std::cell::Cell::new(0);
+            let call = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+                builds.set(builds.get() + 1);
+                let h = std::fs::read_to_string(&header).unwrap();
+                if h.contains("Str_in_sub_30") && !own_builds {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(3) : error C2065: 'q' in 'Str_in_sub_30'"})));
+                }
+                if !h.contains("class Str { int n; };") && !own_builds {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
+                }
+                let other = if h.contains("class Str { int n; };") { 4 } else { 1 };
+                Ok(ToolOutput::Value(
+                    json!({"built": true, "functions": [{"entry": "0x30", "matched": 5, "out_of": 9}, {"entry": "0x10", "matched": other, "out_of": 4}]}),
+                ))
+            };
+            let before = sm::Saved::take(d.path(), &source);
+            let out = build_answer(&call, d.path(), &mut next.clone(), &source, code, &names);
+            let now = std::fs::read_to_string(&header).unwrap();
+            before.put_back().unwrap();
+            (out.0, out.1, now, builds.get())
+        };
+        let code = "class Str { char *p; };\nint sub_30(Str *s) { return s != 0; }\n";
+        let (built, own, now, builds) = go(code, true);
+        assert!(matches!(&built, Built::Scored { matched: 5, broke, .. } if broke.is_empty()), "{built:?}");
+        assert!(own.is_some_and(|c| c.contains("int sub_30(Str_in_sub_30 *s)")) && builds == 2);
+        assert!(now.contains("class Str { int n; };") && now.contains("class Str_in_sub_30 { char *p; };"), "{now}");
+        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true);
+        assert!(matches!(built, Built::Scored { .. }) && own.is_none() && builds == 1);
+        let (built, own, _, _) = go(code, false);
+        assert!(matches!(&built, Built::Failed(why) if why.contains("C2065") && why.contains("'Str'")) && own.is_none(), "{built:?}");
     }
 
     /// An answer given again, whatever its comments and layout, isn't built again or counted: the

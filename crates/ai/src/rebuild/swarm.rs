@@ -331,7 +331,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             pause();
             let _ = at_start.put_back();
             let mut this = next.clone();
-            let built = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
+            let (built, own) = smm::build_answer(&call, folder, &mut this, &source, code, &job.names);
+            if own.is_some() {
+                say(format!(
+                    "Swarm mode: {}, {}: kept with its own copies of declarations it changed, as others use the shared ones.",
+                    who(lane),
+                    label(&next)
+                ));
+            }
+            let code = own.as_deref().unwrap_or(code);
             if let Built::Scored { matched, out_of, broke, difference } = &built
                 && broke.is_empty()
                 && best.borrow().as_ref().is_none_or(|((m, o), _)| smm::share(*matched, *out_of) > smm::share(*m, *o))
@@ -830,12 +838,15 @@ impl Worker {
                 let (Some(code), Some(source)) = (a.code.as_deref(), next.source.clone()) else { continue };
                 let names: [String; 3] = std::array::from_fn(|i| a.names.get(i).cloned().unwrap_or_default());
                 let lane_best = a.best.unwrap_or((0, 1));
+                let mut own = None;
                 let held = if together {
                     Some(lane_best)
                 } else {
                     let before = sm::Saved::take(base, &source);
                     let mut this = next.clone();
-                    match smm::build_answer(&|tool, params| self.call(tool, params), base, &mut this, &source, code, &names) {
+                    let (built, with_own) = smm::build_answer(&|tool, params| self.call(tool, params), base, &mut this, &source, code, &names);
+                    own = with_own;
+                    match built {
                         Built::Scored { matched, out_of, broke, .. }
                             if broke.is_empty() && smm::share(matched, out_of) >= smm::share(lane_best.0, lane_best.1) =>
                         {
@@ -867,7 +878,7 @@ impl Worker {
                 };
                 let Some((m, o)) = held else { continue };
                 let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
-                if let Ok(answer) = sm::parse_answer(code, &names_ref)
+                if let Ok(answer) = sm::parse_answer(own.as_deref().unwrap_or(code), &names_ref)
                     && let Ok(learned) = sm::scrape(base, &next, &answer)
                     && !learned.is_empty()
                 {

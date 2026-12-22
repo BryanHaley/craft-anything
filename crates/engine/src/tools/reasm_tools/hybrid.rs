@@ -205,8 +205,21 @@ fn address(s: &str) -> Option<u64> {
 /// `DAT_1001f040`): such a symbol's address is its name's, whatever value was given for it (FDNY's
 /// builder sent every value as `": 268535376"` and the build failed on the first).
 pub(super) fn address_in_name(name: &str) -> Option<u64> {
+    let name = shared_name(name);
     let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// What a function's own copy of a declaration is called after: `CString_in_sub_483f20` is
+/// sub_483f20's own `CString` (see [`super::small_model::own_copies`]).
+pub(super) const OWN_COPY: &str = "_in_sub_";
+
+/// The name shared by the program's functions that `name` is a function's own copy of, or `name`.
+pub(super) fn shared_name(name: &str) -> &str {
+    match name.rsplit_once(OWN_COPY) {
+        Some((shared, at)) if !shared.is_empty() && !at.is_empty() && at.chars().all(|c| c.is_ascii_hexdigit()) => shared,
+        _ => name,
+    }
 }
 
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
