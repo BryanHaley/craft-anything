@@ -1164,9 +1164,12 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// The split's source file `source`, matched.h and hybrid.json as they are now.
+    /// The split's source file `source`, matched.h, hybrid.json and the scores they came to, as
+    /// they are now. The scores go back with the files: left as a build of an undone answer made
+    /// them, a function it broke had that lower score as the one to keep, and the next answer to
+    /// break it wasn't noticed (FDNY's SetupCurrent3dDesc).
     pub fn take(folder: &Path, source: &Path) -> Saved {
-        let files = [source.to_path_buf(), folder.join(HEADER), folder.join("hybrid.json")].into_iter().map(|p| {
+        let files = [source.to_path_buf(), folder.join(HEADER), folder.join("hybrid.json"), folder.join(super::roadmap::SCORES)].into_iter().map(|p| {
             let bytes = std::fs::read(&p).ok();
             (p, bytes)
         });
@@ -2133,10 +2136,16 @@ mod tests {
         std::fs::create_dir_all(d.path().join("src")).unwrap();
         std::fs::write(d.path().join("src/SArray.h"), SPLIT).unwrap();
         let n = next(d.path());
+        let scored =
+            |matched: u64| super::super::roadmap::record_scores(d.path(), &[serde_json::json!({"entry": "0x43d300", "matched": matched, "out_of": 9})]);
+        scored(9);
         let saved = Saved::take(d.path(), &d.path().join("src/SArray.h"));
         let a = parse_answer("struct T { int a; };\nint f(void) { return 0; }\n", &["sub_43d330"]).unwrap();
         splice(d.path(), &n, &a).unwrap();
+        // The answer's build broke another function.
+        scored(4);
         saved.put_back().unwrap();
+        assert_eq!(super::super::roadmap::read_scores(d.path())["0x43d300"].matched, 9, "what it is held to is what it had");
         assert_eq!(std::fs::read_to_string(d.path().join("src/SArray.h")).unwrap(), SPLIT);
         assert!(!d.path().join(HEADER).exists());
     }
