@@ -9,7 +9,7 @@
 use super::matching::{MATCH_DIR, SHARE, scored, share};
 use super::*;
 use craft_anything_engine::tools::native_modules::{Inventory, Module};
-use craft_anything_engine::tools::reasm_tools::{read_library, whole};
+use craft_anything_engine::tools::reasm_tools::{library_entries, whole};
 use craft_anything_engine::workspace::{Claim, Score};
 use std::collections::BTreeSet;
 
@@ -64,7 +64,7 @@ fn score_module(cx: &mut CheckCx, inv: &Inventory, m: &Module) -> Result<ModuleS
         match cx.call("native_reasm_hybrid", json!({"folder": folder.display().to_string(), "seconds": seconds})) {
             Ok(out) => {
                 let hybrid = out.to_json().get("result").cloned().unwrap_or(Value::Null);
-                let library: BTreeSet<u64> = read_library(&folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+                let library: BTreeSet<u64> = library_entries(&folder);
                 let functions = scored(&split, &hybrid, &library);
                 let own: u64 = functions.iter().filter(|f| !f.library).map(|f| u64::from(f.insns)).sum();
                 row.out_of = own;

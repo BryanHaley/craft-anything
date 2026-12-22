@@ -206,7 +206,10 @@ fn address(s: &str) -> Option<u64> {
 /// builder sent every value as `": 268535376"` and the build failed on the first).
 pub(super) fn address_in_name(name: &str) -> Option<u64> {
     let name = shared_name(name);
-    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_"].iter().find_map(|p| name.strip_prefix(p))?;
+    // `PTR_DAT_1001f29c` is a pointer at that address, and `iRam10114470` a number there.
+    let name = name.strip_prefix("PTR_").filter(|n| n.contains('_')).unwrap_or(name);
+    let ram = || name.split_once("Ram").filter(|(kind, hex)| kind.len() <= 3 && hex.len() >= 8).map(|(_, hex)| hex);
+    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_", "UNK_"].iter().find_map(|p| name.strip_prefix(p)).or_else(ram)?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 
@@ -347,6 +350,10 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
         rec.extra_flags = f;
     }
     rec.extra_flags = one_flag_each(&rec.extra_flags);
+    let not_pentium = rec.compiler.family == "msvc" && rec.extra_flags.iter().any(|f| pentium_flag(f)) && not_tuned_for_pentium(&folder, &m);
+    if not_pentium {
+        rec.extra_flags.retain(|f| !pentium_flag(f));
+    }
     // Checked on every run, so a flag written into hybrid.json by hand is caught too.
     if let Some(why) = linker_flag(&rec.compiler.family, rec.flags.iter().chain(&rec.extra_flags)) {
         return Err(ToolError::invalid(why).with_remediation("Take it out of hybrid.json's extra_flags (or pass flags without it): each function's C is only compiled here, and the hybrid links the program itself at the original's addresses."));
@@ -395,7 +402,44 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
             )),
         );
     }
+    if not_pentium && let Value::Object(o) = &mut out {
+        o.insert("processor_flag_note".into(), json!(NOT_PENTIUM));
+    }
     Ok(ToolOutput::Value(with_seconds(out, started)))
+}
+
+/// Said when `/G5` was taken out of a build's flags.
+const NOT_PENTIUM: &str = "/G5 was taken out of extra_flags: the original widens bytes with movzx, which this compiler doesn't use when it tunes for the Pentium, so it was built with /G6 or no /G flag.";
+
+fn pentium_flag(flag: &str) -> bool {
+    matches!(flag.trim(), "/G5" | "-G5" | "/G4" | "-G4" | "/G3" | "-G3")
+}
+
+/// Whether the original's own code (its libraries' was built apart) wasn't tuned for the Pentium:
+/// an unsigned byte argument is widened by `movzx eax, byte ptr [esp+4]`, where `/G5` loads four
+/// bytes and masks them. FDNY's builder gave its exe `/G5`, and of 384 functions compiled both
+/// ways 37 more matched without it, and none fewer.
+fn not_tuned_for_pentium(folder: &Path, m: &Manifest) -> bool {
+    let library = super::library_entries(folder);
+    let (mut widened, mut masked) = (0usize, 0usize);
+    for f in m.functions.iter().filter(|f| !library.contains(&f.entry)) {
+        let (w, a) = widenings(&std::fs::read_to_string(folder.join(&f.file)).unwrap_or_default());
+        (widened, masked) = (widened + w, masked + a);
+    }
+    widened >= WIDENED && widened > 2 * masked
+}
+
+/// The fewest widened arguments that say how the original was tuned.
+const WIDENED: usize = 5;
+
+/// How many bytes on the stack `asm` widens with movzx, and how many values it masks to a byte.
+fn widenings(asm: &str) -> (usize, usize) {
+    let on = |line: &&str, op: &str, from: &dyn Fn(&str) -> bool| {
+        line.split_once("*/").is_some_and(|(_, c)| c.trim().strip_prefix(op).is_some_and(|r| from(r.trim())))
+    };
+    let widened = asm.lines().filter(|l| on(l, "movzbl", &|r| r.contains("(%esp)"))).count();
+    let masked = asm.lines().filter(|l| on(l, "and", &|r| r.starts_with("$0xff,%e") || r.starts_with("$255,%e"))).count();
+    (widened, masked)
 }
 
 fn native_reasm_swap(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -643,7 +687,7 @@ fn install_folders(program: &str) -> Option<(String, String)> {
 
 /// The environment for a compiler run here: its own folder first on PATH (its DLLs are there),
 /// and, when not given, INCLUDE and LIB from its install (`install_folders`).
-fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(super) fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = given.clone();
     if matches!(runs, Runs::Host)
         && !env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
@@ -815,10 +859,13 @@ pub(crate) const SPLIT_ASM_MACRO: &str = "INCLUDE_ASM";
 const HYBRID_DEFINE: &str = "CRAFT_HYBRID";
 
 /// The processor's register names, which name nothing in a program's own source.
-const REGISTER_NAMES: &[&str] = &[
-    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "ax", "bx", "cx", "dx", "al", "ah", "bl",
-    "bh", "cl", "ch", "dl", "dh", "st0",
-];
+const REGISTER_NAMES: &[&str] = &["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "st0"];
+
+/// The short ones, which programs use for themselves too: `cx` and `cy` are a width and a height to
+/// Windows, `dx` a distance, `ch` a character. This many different ones in a function are registers.
+/// FDNY's first answer to call SetWindowLongA and SetWindowPos by name was refused for its `cx`.
+const SHORT_REGISTER_NAMES: &[&str] = &["ax", "bx", "cx", "dx", "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"];
+const SHORT_NAMES_ARE_REGISTERS: usize = 3;
 
 /// How many reads or writes through a raw offset (`*(int *)(p + 0x14)`, `*((int *)p + 5)`) one
 /// function may make before it counts as the machine's memory rather than the program's types.
@@ -880,18 +927,26 @@ fn machine_shaped(source: &Path, symbol: &str) -> Option<String> {
     let name = regex::Regex::new(r"[A-Za-z_]\w*").ok()?;
     let block = regex::Regex::new(r"(?s)\b(?:__asm__|__asm|_asm|asm)\b\s*(?:volatile\s*)?(?:\{.*?\}|\(.*?\)\s*;|[^\n]*)").ok()?;
     let body = &block.replace_all(body, |c: &regex::Captures| c[0].chars().map(|ch| if ch == '\n' { '\n' } else { ' ' }).collect::<String>()).into_owned();
-    if let Some(w) = name.find_iter(body).find(|w| REGISTER_NAMES.contains(&w.as_str())) {
+    let short: BTreeSet<&str> = name.find_iter(body).map(|w| w.as_str()).filter(|w| SHORT_REGISTER_NAMES.contains(w)).collect();
+    let short = if short.len() >= SHORT_NAMES_ARE_REGISTERS { SHORT_REGISTER_NAMES } else { &[] };
+    if let Some(w) = name.find_iter(body).find(|w| REGISTER_NAMES.contains(&w.as_str()) || short.contains(&w.as_str())) {
         return Some(format!("{}:{} names a value `{}`, after a register", source.display(), line_of(w.start()), w.as_str()));
     }
     // A dereference of a cast pointer with a number added, either side of the cast.
     let raw = regex::Regex::new(r"\*\s*\(\s*\(?\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)?\s*\*+\s*\)\s*\(?\s*[A-Za-z_][\w.>-]*\s*\)?\s*[+-]\s*(?:0x[0-9A-Fa-f]+|\d+)").ok()?;
     let found: Vec<usize> = raw.find_iter(body).map(|m| m.start()).collect();
+    // A cast to a pointer to a function, or to a pointer to one: `(int (__stdcall *)(int))(…)`,
+    // `*(int (__stdcall **)(int))(…)`.
+    let through_table = regex::Regex::new(r"\(\s*(?:\w+\s+)*\w*\s*\*?\s*\(\s*(?:\w+\s+)?\*\s*\*?\s*\)\s*\(").ok()?;
     if found.len() > RAW_OFFSETS_ALLOWED {
         return Some(format!(
-            "{}:{} and {} more places read or write memory at a raw offset from a cast pointer",
+            "{}:{} and {} more places read or write memory at a raw offset from a cast pointer{}",
             source.display(),
             line_of(found.first().copied().unwrap_or(0)),
-            found.len() - 1
+            found.len() - 1,
+            // Two of FDNY's answers in a row were refused for calls through a Direct3D object, told
+            // only that memory is reached through structures.
+            if through_table.is_match(body) { format!("; where one of those is called, {}", super::lookup::NOT_A_FUNCTION) } else { String::new() }
         ));
     }
     None
@@ -916,7 +971,7 @@ pub(crate) fn assembly_in(text: &str) -> Vec<(usize, String)> {
 }
 
 /// C text with its comments blanked (line breaks kept, so line numbers hold).
-fn strip_comments(text: &str) -> String {
+pub(super) fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2172,6 +2227,14 @@ fn import_names(undefined: &str) -> Option<[&str; 2]> {
     Some([full, plain.split('@').next().unwrap_or(plain)])
 }
 
+/// The functions the original of the split at `folder` imports, by the slot each is called through:
+/// its name and the library it is from. One imported by number has none to give.
+pub(super) fn imports_of(folder: &Path) -> BTreeMap<u64, (String, Option<String>)> {
+    let Ok(data) = std::fs::read(folder.join("original.bin")) else { return BTreeMap::new() };
+    let Ok(b) = craft_anything_formats::parse_binary(&data) else { return BTreeMap::new() };
+    b.imports.into_iter().filter(|i| i.ordinal.is_none() && !i.name.is_empty()).filter_map(|i| Some((i.slot?, (i.name, i.library)))).collect()
+}
+
 fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(String, String)> {
     let wanted: Vec<(&String, [&str; 2])> = undefined.iter().filter_map(|u| Some((u, import_names(u)?))).collect();
     if wanted.is_empty() {
@@ -2770,6 +2833,16 @@ mod tests {
         assert_eq!(address_in_name("A_"), None);
     }
 
+    /// How the original widens bytes says whether it was tuned for the Pentium; other widenings and
+    /// masks don't count.
+    #[test]
+    fn how_bytes_are_widened_is_counted() {
+        let asm =
+            "f:\n/* 1 */\tmovzbl 0x4(%esp),%eax\n/* 2 */\tmovzbl (%ecx),%edx\n/* 3 */\tand $0xff,%eax\n/* 4 */\tand $0xff00,%eax\n/* 5 */\tmovzbl %al,%eax\n";
+        assert_eq!(widenings(asm), (1, 1));
+        assert!(pentium_flag("/G5") && !pentium_flag("/G6") && !pentium_flag("/GS"));
+    }
+
     /// Flags written by hand into "flags" are kept as extra_flags, one each; toolchain.json's own
     /// and those already kept aren't repeated.
     #[test]
@@ -3085,10 +3158,29 @@ mod tests {
         assert!(machine_shaped(&shaped, "_f").is_some_and(|w| w.contains(":2") && w.contains("edi")));
         let offsets = d.path().join("offsets.c");
         std::fs::write(&offsets, "int g(char *p)\n{\n    *(int *)(p + 0x10) = 1;\n    *(int *)(p + 0x14) = 2;\n    return *(int *)(p + 0x18);\n}\n").unwrap();
-        assert!(machine_shaped(&offsets, "g").is_some_and(|w| w.contains("raw offset")));
+        assert!(machine_shaped(&offsets, "g").is_some_and(|w| w.contains("raw offset") && !w.contains("table")));
+        // A call through an object's table by offset is told how one is written.
+        let calls = d.path().join("calls.c");
+        let call = |at: &str| format!("    v6 = (*(int (__fastcall **)(int))(*(_DWORD *)v5 + {at}))(v5, 8);\n");
+        std::fs::write(&calls, format!("int g(int v5)\n{{\n    int v6;\n{}{}{}    return v6;\n}}\n", call("0x50"), call("0x54"), call("0x58"))).unwrap();
+        assert!(machine_shaped(&calls, "g").is_some_and(|w| w.contains("raw offset") && w.contains("table->Method")));
         let real = d.path().join("real.c");
         std::fs::write(&real, "typedef struct Driver { int a, b, width; } Driver;\nint g(Driver *drv);\nint g(Driver *drv)\n{\n    drv->a = 1;\n    drv->b = 2;\n    return drv->width; /* was edi + 0x18 */\n}\n").unwrap();
         assert_eq!(machine_shaped(&real, "g"), None);
+        let call = |at: &str| format!("    v6 = ((HRESULT (__stdcall *)(int, DWORD))(*((unsigned int *)v5) + {at}))(v5, 8);\n");
+        std::fs::write(&calls, format!("int g(int v5)\n{{\n    int v6;\n{}{}{}    return v6;\n}}\n", call("0x50"), call("0x54"), call("0x58"))).unwrap();
+        assert!(machine_shaped(&calls, "g").is_some_and(|w| w.contains("table->Method")));
+        // A width called `cx` is Windows' own word for it; `al`, `cl` and `dx` together aren't names.
+        let sizes = d.path().join("sizes.c");
+        std::fs::write(
+            &sizes,
+            "int g(int full)\n{\n    int cx = GetSystemMetrics(0), cy = GetSystemMetrics(1);\n    char ch = 0;\n    return full ? cx * cy : ch;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(machine_shaped(&sizes, "g"), None);
+        let bytes = d.path().join("bytes.c");
+        std::fs::write(&bytes, "int g(int n)\n{\n    char al = n, cl = 2;\n    short dx = al + cl;\n    return dx;\n}\n").unwrap();
+        assert!(machine_shaped(&bytes, "g").is_some_and(|w| w.contains("after a register")));
         // Registers inside an assembly block are the block's own.
         let block = d.path().join("block.c");
         std::fs::write(&block, "int h(int n)\n{\n    __asm {\n        mov eax, n\n    }\n    return n;\n}\n").unwrap();

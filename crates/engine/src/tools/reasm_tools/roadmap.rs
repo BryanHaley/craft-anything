@@ -9,7 +9,6 @@
 //! adjust until it matches, and read anything else only to finish that function.
 
 use super::hybrid::{load_manifest, load_record};
-use super::read_library;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
@@ -247,7 +246,7 @@ pub struct Score {
 }
 
 impl Score {
-    fn matches(&self) -> bool {
+    pub(super) fn matches(&self) -> bool {
         self.out_of > 0 && self.matched == self.out_of
     }
 }
@@ -456,7 +455,7 @@ fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
 /// first, then the one in progress, the rest not started in [`chunk_order`], and those waiting last.
 pub(super) fn rows(folder: &Path) -> Result<Vec<Row>, ToolError> {
     let m = load_manifest(folder)?;
-    let library: BTreeSet<u64> = read_library(folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+    let library = super::library::library_entries(folder);
     let record = load_record(folder)?;
     // A function is from C when its C is there: an entry naming a file that doesn't exist has
     // nothing to finish (FDNY's builder added sub_47a38d from a file it never wrote).
@@ -570,7 +569,7 @@ pub(crate) fn write_roadmap(folder: &Path) -> Result<(), ToolError> {
 }
 
 /// What native_match_next's `calls` and `data` are for.
-const CALLS_NOTE: &str = "calls: the original's direct calls in order (address, the name it goes by); data: the addresses it reads or writes directly. Pair them with the functions and globals the person's source calls and uses, in the same order, and give each name its address in native_reasm_hybrid's symbols: functions the binary doesn't name (sub_…) aren't in reasm.json under the source's names.";
+const CALLS_NOTE: &str = "calls: the original's direct calls in order (address, the name it goes by); data: the addresses it reads or writes directly; imported_functions: those of them that are pointers to another library's function, called by its own name (declared as its header has it). Pair them with the functions and globals the person's source calls and uses, in the same order, and give each name its address in native_reasm_hybrid's symbols: functions the binary doesn't name (sub_…) aren't in reasm.json under the source's names.";
 
 /// The direct call targets in a function's disassembly (AT&T, as the split writes it), in order,
 /// each once, with the name the roadmap gives it. FDNY's builder, adapting geEngine_EndFrame from
@@ -600,6 +599,19 @@ pub(super) fn data_used(asm: &str) -> Vec<String> {
     let Ok(re) = regex::Regex::new(r"\b(?:A|DAT)_([0-9a-fA-F]{6,16})\b") else { return Vec::new() };
     let mut seen = BTreeSet::new();
     re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter(|a| seen.insert(*a)).map(|a| format!("{a:#x}")).take(64).collect()
+}
+
+/// The imported functions among the data a function's disassembly names: `0x10015124: SetRect
+/// (USER32.dll)`.
+fn imported(folder: &Path, asm: &str) -> Vec<String> {
+    let slots = super::hybrid::imports_of(folder);
+    data_used(asm)
+        .into_iter()
+        .filter_map(|a| {
+            let (name, library) = slots.get(&u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?)?;
+            Some(format!("{a}: {name}{}", library.as_ref().map(|l| format!(" ({l})")).unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// The address in a code label the split writes (`L_1002c240`, `sub_1002c240`).
@@ -667,6 +679,9 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         State::NotStarted => "The next function of the program's own not yet in C: the biggest of those small enough to finish in one go.",
         _ => "Every other function is matched or waiting; this one waited longest.",
     };
+    let record = super::hybrid::load_record(&folder).ok().flatten();
+    let slots = super::hybrid::imports_of(&folder);
+    let headers = super::headers::headers_of(&folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
     Ok(ToolOutput::Value(json!({
         "summary": format!(
             "Next: {} at {:#x} ({} instructions, {}). {why}{}",
@@ -689,6 +704,13 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
+            // The data that is a pointer to another library's function, by that function's name.
+            "imported_functions": std::fs::read_to_string(folder.join(&next.file)).map(|t| imported(&folder, &t)).unwrap_or_default(),
+            // The system's headers it can use, and its calls through an object's table by them.
+            "system_headers": {"in_place": headers.in_place, "also_there": headers.more},
+            "calls_through_objects": std::fs::read_to_string(folder.join(&next.file))
+                .map(|t| headers.table_calls(&t).iter().map(|c| format!("*{:#x}(table) with {} arguments: {}", c.offset, c.arguments, c.methods.join(" or "))).collect::<Vec<_>>())
+                .unwrap_or_default(),
             "calls_note": CALLS_NOTE,
             // Already-matching functions most like it, with their source and assembly: how this
             // program's author wrote code the compiler turned into instructions like these.
@@ -918,6 +940,27 @@ mod tests {
         let others = "/* 1 */\tjal L_100234f0\n/* 2 */\tbl L_1002c240\n/* 3 */\tjsr (L_10000000)\n/* 4 */\tb L_10000010\n";
         assert_eq!(calls_in_order(others, &rows).len(), 3);
         assert_eq!(data_used(asm), vec!["0x10051094".to_string(), "0x10060000".to_string()]);
+    }
+
+    /// A pointer the system fills in goes by its function's name, not as data to guess at.
+    #[test]
+    fn an_imported_function_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("original.bin"), craft_anything_testkit::pe64()).unwrap();
+        let slots = super::super::hybrid::imports_of(d.path());
+        let (at, (name, library)) = slots.first_key_value().unwrap();
+        assert_eq!((name.as_str(), library.as_deref()), ("puts", Some("msvcrt.dll")));
+        let asm = format!("/* 1 */\tcalll *A_{at:x}\n/* 2 */\tmov %eax,A_{:x}\n", at + 0x100);
+        assert_eq!(imported(d.path(), &asm), vec![format!("{at:#x}: puts (msvcrt.dll)")]);
+        // The function that calls it is one that calls another library, and one that doesn't isn't.
+        std::fs::write(d.path().join("f.s"), &asm).unwrap();
+        std::fs::write(d.path().join("g.s"), "/* 1 */\tcall L_1000\n").unwrap();
+        let f = |name: &str, entry: u64| json!({"name": name, "entry": entry, "file_offset": 0, "end": entry + 1, "file": format!("{name}.s"), "insns": 1, "as_bytes": 0, "data_bytes": 0});
+        let m = json!({"version": 1, "program": "p", "original_sha256": "", "processor": "x86", "file_len": 5,
+            "assembler": {"kind": "clang", "program": "clang", "runs_in": "host", "args": []}, "linker": "l", "objcopy": "o",
+            "units": [], "moved_units": ["m"], "functions": [f("f", 0x1000), f("g", 0x2000)], "as_bytes": []});
+        std::fs::write(d.path().join("reasm.json"), m.to_string()).unwrap();
+        assert_eq!(super::super::small_model::call_other_libraries(d.path(), &[0x1000, 0x2000]), BTreeSet::from([0x1000]));
     }
 
     /// The person's own definition of a named function is found; a call or a declaration isn't one.

@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const TRIES_PER_PASS: usize = 24;
 /// The longest a rewrite's description is.
 const SAID_BYTES: usize = 160;
+/// The most rewrites added at once to a version whose single ones have all been tried.
+const DEEPEST: usize = 4;
 /// Versions compiled before the next are made from what they came to.
 const BATCH: usize = 6;
 /// Tries with nothing better before the search goes back to the best.
@@ -250,17 +252,19 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
         let mut batch: Vec<Version> = Vec::new();
         while batch.len() < size {
             let next = orders.next().map(|(s, code)| Version { kind: Kind::LocalsOrder, said: vec![format!("declared them as {s}")], code }).or_else(|| {
-                (0..TRIES_PER_PASS).find_map(|_| {
+                (0..TRIES_PER_PASS * if quick.is_some() { DEEPEST } else { 1 }).find_map(|n| {
                     let kind = Kind::any(rng);
                     let (said, code) = rewrite(&now.0, names, kind, &types, rng)?;
                     let mut v = Version { kind, said: now.2.iter().cloned().chain([said]).collect(), code };
-                    // Two at once now and then, where one alone may do nothing.
-                    if quick.is_some()
-                        && rng.below(4) == 0
-                        && let Some((said, code)) = rewrite(&v.code, names, Kind::any(rng), &types, rng)
-                    {
-                        v.said.push(said);
-                        v.code = code;
+                    // Two at once now and then, where one alone may do nothing, and more once the
+                    // single ones are used up: most of a function's leave its code as it was, and
+                    // FDNY's sub_42b4e0, one instruction off, was given up on after 27.
+                    let more = n / TRIES_PER_PASS + usize::from(quick.is_some() && rng.below(4) == 0);
+                    for _ in 0..more {
+                        if let Some((said, code)) = rewrite(&v.code, names, Kind::any(rng), &types, rng) {
+                            v.said.push(said);
+                            v.code = code;
+                        }
                     }
                     (!seen.contains(&v.code)).then_some(v)
                 })
@@ -1447,6 +1451,23 @@ mod tests {
         // A quick score nowhere near the build's is no guide: each version is built.
         let r = go((5, 10), (9, 10));
         assert!(r.tried.len() <= SLOW_PASSES as usize && built.get() == r.tried.len());
+    }
+
+    /// With every single rewrite tried and none changing the code, several at once are tried too.
+    #[test]
+    fn a_search_goes_deeper_when_single_rewrites_run_out() {
+        let near = |_: &str, _: usize| Some(Near { matched: 9, out_of: 10, alike: 9, code: 1 });
+        let hooks = Hooks {
+            reorder: false,
+            declarations: "",
+            quick: Some(QuickScore { workers: 1, score: &near }),
+            build: &mut |_: &str| panic!("nothing came nearer"),
+            stop: &|| false,
+            kept: &mut |_| {},
+        };
+        let code = "int F(int a, int b)\n{\n    int c = a * b;\n    int d = a + b;\n    return c + d;\n}\n";
+        let r = run(code, (9, 10), &names(), 300, &mut Rng::new(2), hooks);
+        assert!(r.tried.iter().any(|t| t.said.matches("; then ").count() >= 2), "{}", r.tried.len());
     }
 
     /// Run on a real function: what the search finds of it, by the quick score alone.

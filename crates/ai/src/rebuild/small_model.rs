@@ -423,6 +423,8 @@ pub(super) fn session(
             Built::Scored { .. } | Built::Failed(_) => {}
         }
     }
+    // Set once it has thought through the limit more often than is let go: it thinks no more.
+    let mut spent = false;
     while answers < attempts {
         // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
         // backend is asked for it too (it otherwise sends only the backend's setting).
@@ -432,7 +434,7 @@ pub(super) fn session(
             tools: &tools,
             effort: level.unwrap_or(effort),
             max_tokens: MAX_TOKENS,
-            reasoning: once.take().or(level),
+            reasoning: once.take().or(spent.then_some(crate::model::Effort::None)).or(level),
         };
         let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
@@ -522,6 +524,9 @@ pub(super) fn session(
         let cut_off = r.stop == crate::model::StopReason::MaxTokens && code.is_none();
         if cut_off && cut_offs < CUT_OFFS {
             cut_offs += 1;
+            // A self-hosted model that thinks through the limit once does it again: one night on
+            // FDNY, about eighteen of Qwen4's twenty long thinks ended so, 24 minutes each.
+            spent |= model.keeps_thinking_level();
             // A self-hosted server keeps its level for its cache and reads only "none" (Qwen's
             // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
             // A session's prompt is short, so the cache is worth less than the minutes.
@@ -595,6 +600,15 @@ pub(super) fn session(
             }
         } else {
             answers += 1;
+            // Said: three such answers in a row on FDNY's sub_10004210 took 70 minutes with nothing
+            // in the log but that the model started over.
+            let ran_out = r.stop == crate::model::StopReason::MaxTokens;
+            spent |= ran_out;
+            (wait.say)(format!(
+                "Small model mode: {}'s answer {answers} of {attempts} had no source in it{}.",
+                wait.name,
+                if ran_out { " (it ran out of room again), so it answers straight away for the rest of this session" } else { "" }
+            ));
             // Past its cut-offs an answer can still be cut short: say so, not that it left the source out.
             let missing = if cut_off {
                 "That answer ran out of room before it had any source again.".to_string()
@@ -864,10 +878,45 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
             }
         }
     }
+    if !b.imports.is_empty() {
+        p.push_str("\nThe functions of the system's and other libraries it calls, each through the pointer at the address given (`call *A_…`, or the pointer read into a register that is called). Call each by its own name, declared as its library's header has it (its parameters, its calling convention and `__declspec(dllimport)` where the compiler has that, or `#include` that header); never declare the pointer:\n");
+        for i in &b.imports {
+            p.push_str(&format!("- {} at {:#x}{}\n", i.name, i.address, i.library.as_ref().map(|l| format!(", from {l}")).unwrap_or_default()));
+        }
+    }
+    if !b.headers.in_place.is_empty() || !b.headers.more.is_empty() {
+        p.push_str("\nThe system's headers");
+        if !b.headers.in_place.is_empty() {
+            p.push_str(&format!(" already included for you: {}.", b.headers.in_place.join(", ")));
+        }
+        if !b.headers.more.is_empty() {
+            p.push_str(&format!(" The compiler also has these, to `#include` when you use them: {}.", b.headers.more.join(", ")));
+        }
+        p.push_str(" Use their own types, constants and functions; never declare again or make up what they have.\n");
+    }
+    if !b.table_calls.is_empty() {
+        p.push_str("\nIts calls through an object's table of functions (`call *0x58(%eax)`), named from those headers by the place in the table and the arguments pushed (the object is the first), each as the call C makes of it, with its parameters' types. C has no `object->Method(...)`: that is C++. Declare the data that holds the object a pointer to its interface, in place of any guess in the declarations below. Where several fit, take the interface that has every call made on the same object:\n");
+        for c in &b.table_calls {
+            p.push_str(&format!(
+                "- {:#x} with {} arguments:\n{}\n",
+                c.offset,
+                c.arguments,
+                c.methods.iter().map(|m| format!("  - {m}")).collect::<Vec<_>>().join("\n")
+            ));
+        }
+    }
     if !b.data.is_empty() {
         p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
         for d in &b.data {
+            if let Some(text) = &d.text {
+                p.push_str(&format!("- {} at {:#x}: the string {text:?}. Write the string itself where it is used, as its author did.\n", d.name, d.address));
+                continue;
+            }
             match &d.declaration {
+                Some(decl) if d.settled => p.push_str(&format!(
+                    "- {} at {:#x}: `{decl}` (settled by the calls made on it: the C so far may still use an earlier guess at its type, which is wrong)\n",
+                    d.name, d.address
+                )),
                 Some(decl) => p.push_str(&format!("- {} at {:#x}: `{decl}`\n", d.name, d.address)),
                 None => p.push_str(&format!("- {} at {:#x}: declare it extern, with its type\n", d.name, d.address)),
             }
@@ -1002,7 +1051,17 @@ pub(super) struct Tried {
     pub best: Option<(u64, u64)>,
     /// `matched`, `best kept`, `none compiled` or `can't be C`.
     pub outcome: String,
+    /// The [`BRIEF`] its last session had.
+    #[serde(default)]
+    pub brief: u32,
 }
+
+/// What a brief knows, counted up when it learns something that changes what a function can come
+/// to: one that ended without matching before gets one session more. 1: the functions of other
+/// libraries by name, their headers, and the methods called through an object's table.
+/// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
+/// 4: the types of the objects they are called on, and the text of its strings.
+const BRIEF: u32 = 4;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1185,10 +1244,12 @@ fn build_as_written(
     names: &[String; 3],
 ) -> (Built, Vec<String>) {
     let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    let answer = match sm::parse_answer(code, &wanted) {
+    let mut answer = match sm::parse_answer(code, &wanted) {
         Ok(a) => a,
         Err(why) => return (Built::Failed(why), Vec::new()),
     };
+    sm::leave_to_headers(folder, &mut answer);
+    sm::declare_missing(folder, &mut answer);
     let before = sm::Saved::take(folder, source);
     let scored_before = scored_now(folder);
     let spliced = match sm::splice(folder, next, &answer) {
@@ -1557,6 +1618,22 @@ impl Worker {
     /// are what each answer is held to, so a matched function without one could be broken unseen
     /// (a failed answer left FDNY's D3DDrv.dll with 1 of its 22), and be given to the model again.
     fn rescore(&mut self, split: &Split, interrupted: bool) {
+        let library = sm::library_in_c(&split.folder);
+        if !library.is_empty() {
+            let which: Vec<String> = library.iter().map(|e| format!("{e:#x}")).collect();
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: format!(
+                    "Small model mode: {} of {} are library code, not the program's own, so they go back to the original's assembly.",
+                    which.join(", "),
+                    split.module
+                ),
+            }));
+            self.seen.insert(format!("rescored:{}", split.folder.display()));
+            if let Err(e) = self.call("native_reasm_hybrid", json!({"folder": split.folder.display().to_string(), "remove": which})) {
+                self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: they couldn't be put back: {}", e.message) }));
+            }
+            return;
+        }
         if !(interrupted || sm::unscored(&split.folder)) || !self.seen.insert(format!("rescored:{}", split.folder.display())) {
             return;
         }
@@ -1615,7 +1692,14 @@ impl Worker {
             let mut picked = None;
             for split in &splits {
                 let record = read_record(&split.folder);
-                let done = |e: u64| record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
+                // Those that ended before the brief knew what it does now, where that says more of them.
+                let older: Vec<u64> = record
+                    .iter()
+                    .filter(|(_, t)| t.brief < BRIEF && t.outcome != "matched" && t.outcome != "can't be C")
+                    .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
+                    .collect();
+                let again = sm::call_other_libraries(&split.folder, &older);
+                let done = |e: u64| !again.contains(&e) && record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
                 if let Some(next) = sm::next_function(&split.folder, &done)? {
                     picked = Some((split.clone(), next));
                     break;
@@ -1677,6 +1761,10 @@ impl Worker {
         let mut record = read_record(&folder);
         let mut tried = record.get(&entry).cloned().unwrap_or_default();
         tried.name.clone_from(&next.name);
+        if tried.brief < BRIEF && had_its_turns(&tried, small.attempts) {
+            tried.sessions = tried.sessions.min(SESSIONS_PER_FUNCTION - 1);
+        }
+        tried.brief = BRIEF;
         tried.sessions += 1;
         tried.answers_each = small.attempts;
         let finish = |record: &mut BTreeMap<String, Tried>, tried: Tried| -> Result<(), ToolError> {
@@ -1796,7 +1884,7 @@ impl Worker {
                 first: decompiled.as_deref(),
                 found: Some(found),
                 look: None,
-                start: None,
+                start: next.score.filter(|_| next.in_c),
                 start_over: &mut start_over,
                 wait,
             };
@@ -1948,9 +2036,6 @@ impl Worker {
         Ok(done)
     }
 
-    /// Put one answer in place and build it: its definition spliced in, its declarations in
-    /// matched.h, hybrid.json told, and names a failed link left undefined given their addresses
-    /// once. An answer that breaks a function that matched is undone.
     fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Option<String>) {
         build_answer(&|tool, params| self.call(tool, params), folder, next, source, code, names)
     }
@@ -2207,6 +2292,61 @@ mod tests {
         assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
     }
 
+    /// A self-hosted model that thinks through the limit thinks no more for the rest of the session,
+    /// and each answer it uses up without a source is said.
+    #[test]
+    fn a_model_that_keeps_running_out_of_room_stops_thinking() {
+        use crate::model::Effort;
+        let efforts = Arc::new(Mutex::new(Vec::new()));
+        let mut model = Scripted { answers: vec![String::new(); 6], seen: Arc::default(), efforts: efforts.clone(), keeps_level: true };
+        let said = Mutex::new(Vec::new());
+        let hands = Hands {
+            build: &mut |_: Which, _: &str| Built::Failed("never built".into()),
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: None,
+            first: None,
+            found: None,
+            look: None,
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|s| said.lock().unwrap_or_else(PoisonError::into_inner).push(s) },
+        };
+        session(&mut model, Effort::Low, None, "Write f.", 4, &Stop::default(), hands).unwrap();
+        let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(asked.len() == 6 && asked[0].is_none() && asked[1..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
+        let said = said.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(said.iter().filter(|s| s.contains("had no source in it")).count(), 4, "each that counted: {said:?}");
+    }
+
+    /// An answer is held to the C the function came with too: one below it isn't called the best,
+    /// though it is still the session's own.
+    #[test]
+    fn an_answer_below_the_c_it_was_given_is_no_better() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = (1..4).map(|n| c(&format!("int f(void) {{ return {n}; }}"))).collect();
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
+        let mut scores = vec![5, 8, 6].into_iter();
+        let mut build = |_: Which, _: &str| Built::Scored { matched: scores.next().unwrap(), out_of: 9, difference: None, broke: Vec::new() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: None,
+            start: Some((7, 9)),
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 3, &Stop::default(), hands).unwrap();
+        assert_eq!(ended.best, Some((8, 9)));
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
+        assert!(told[0].contains("5 of 9 instructions match (the best so far: 7 of 9)") && !told[1].contains("best so far"), "{told:?}");
+    }
+
     /// Without a match, a session stops at its answers' limit with its best score; an answer
     /// without C, one that broke another function and a lookup are each answered, and a lookup
     /// isn't an answer.
@@ -2314,34 +2454,6 @@ mod tests {
         // One that goes on asking instead still comes to the session's end.
         let (ended, called, _) = go(500);
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
-    }
-
-    /// An answer is held to the C the function came with too: one below it isn't called the best,
-    /// though it is still the session's own.
-    #[test]
-    fn an_answer_below_the_c_it_was_given_is_no_better() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let answers = (1..4).map(|n| c(&format!("int f(void) {{ return {n}; }}"))).collect();
-        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
-        let mut scores = vec![5, 8, 6].into_iter();
-        let mut build = |_: Which, _: &str| Built::Scored { matched: scores.next().unwrap(), out_of: 9, difference: None, broke: Vec::new() };
-        let hands = Hands {
-            build: &mut build,
-            look_up: &|n| n.to_string(),
-            heard: &mut |_, _| {},
-            language: lookup::language("C"),
-            first: None,
-            found: None,
-            look: None,
-            start: Some((7, 9)),
-            start_over: &mut |_| String::new(),
-            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
-        };
-        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 3, &Stop::default(), hands).unwrap();
-        assert_eq!(ended.best, Some((8, 9)));
-        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
-        assert!(told[0].contains("5 of 9 instructions match (the best so far: 7 of 9)") && !told[1].contains("best so far"), "{told:?}");
     }
 
     /// What was tried is told to a later conversation as changes to the C it's given, helpers of

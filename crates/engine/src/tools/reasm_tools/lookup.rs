@@ -51,6 +51,8 @@ const GHIDRA_TYPES: &[(&str, &str)] = &[
     ("ulong", "unsigned long"),
     ("float10", "long double"),
     ("bool", "int"),
+    ("true", "1"),
+    ("false", "0"),
 ];
 
 const C: Language = Language {
@@ -282,6 +284,18 @@ pub struct CompilerFacts {
     pub errors: &'static [ErrorNote],
 }
 
+/// Said when C calls a system interface's method as C++ does.
+const C_METHODS: &str =
+    "C has no methods: an interface's are in the table it points to, and the object is the first argument (`object->lpVtbl->Method(object, x)`)";
+
+/// Said when a call has more or fewer arguments than its function is declared with. FDNY's
+/// LogLastError was declared with two by an answer that didn't match, and prints like printf.
+const ANOTHER_COUNT: &str = "the function called is declared with another number of parameters than this call gives, and that declaration can be an earlier answer's guess: count what the original pushes for each call of it. Where the calls differ in number and the caller takes the arguments off (`add $n,%esp` after it), it takes a variable number: declare it again in your answer with the first ones and `...` (`void Log(const char *, ...);`)";
+
+/// Said when what is called has no function type. Three of FDNY's answers for one function failed on
+/// calls through a Direct3D object, with only the compiler's words to go by.
+pub(super) const NOT_A_FUNCTION: &str = "what is called there isn't declared as a function or a pointer to one. For a call through an object's table of functions (`call *0x14(%edx)` after `mov (%eax),%edx`), declare the table as a struct whose members are pointers to functions, each with its parameters and calling convention (`int (__stdcall *Method)(struct TObject *, int);`, at the offset called), the object as a struct whose first member points to that table, and call `object->table->Method(object, x)`";
+
 const BLOCK_START: &str = "this compiler's C takes declarations only at the start of a block, before its first statement";
 
 /// The compilers known.
@@ -292,6 +306,9 @@ pub const COMPILERS: &[CompilerFacts] = &[
         optimiser: Some("c2.dll"),
         errors: &[
             ErrorNote { says: r"C2143[^\n]*missing ';' before 'type'", languages: &["C"], means: BLOCK_START },
+            ErrorNote { says: r"C2064", languages: &["C", "C++"], means: NOT_A_FUNCTION },
+            ErrorNote { says: r"C2039[^\n]*is not a member of 'I[A-Z]", languages: &["C"], means: C_METHODS },
+            ErrorNote { says: r"C2197|C2198|C2660", languages: &["C", "C++"], means: ANOTHER_COUNT },
             ErrorNote {
                 says: r"C2275",
                 languages: &["C"],
@@ -393,6 +410,10 @@ mod tests {
         assert!(notes("msvc", "C", out).iter().any(|n| n.contains("start of a block")));
         assert!(notes("msvc", "C++", out).is_empty(), "C++ takes them anywhere");
         assert!(notes("msvc", "C", "error C2143: syntax error : missing ')' before ';'").is_empty());
+        assert!(notes("msvc", "C", "x.c(9) : error C2064: term does not evaluate to a function").iter().any(|n| n.contains("table->Method")));
+        assert!(notes("msvc", "C", "x.c(9) : error C2198: 'Log' : too few actual parameters").iter().any(|n| n.contains("variable number")));
+        assert!(notes("msvc", "C", "x.c(9) : error C2039: 'Blt' : is not a member of 'ISurface7'").iter().any(|n| n.contains("lpVtbl->Method")));
+        assert!(notes("msvc", "C", "x.c(9) : error C2039: 'x' : is not a member of 'Item'").is_empty());
         assert!(!notes("agbcc", "C", "a.c:3: parse error before `int'").is_empty());
         assert!(notes("watcom", "C", out).is_empty());
         for e in COMPILERS.iter().flat_map(|c| c.errors) {

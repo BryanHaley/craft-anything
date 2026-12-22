@@ -5,7 +5,7 @@
 //! counts only from the hybrid build, which also shows what it does to the others.
 
 use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, object_name};
-use super::small_model::{Next, names_of, parse_answer, splice_text};
+use super::small_model::{Next, declare_missing, leave_to_headers, names_of, parse_answer, splice_text, type_named};
 use super::{Layout, Runs, run_env};
 use crate::tools::native_common::disasm_err;
 use craft_anything_analysis::insn_match::{self, Callees, Which};
@@ -13,9 +13,10 @@ use craft_anything_disasm::{Image, Limits, NoControl, Program};
 use craft_anything_evidence::ToolError;
 use craft_anything_formats::{Symbol, SymbolKind};
 use craft_anything_platform::process::Cancel;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Where the copies are, in the split's folder.
@@ -59,6 +60,8 @@ pub struct Quick {
     shapes: Vec<String>,
     /// A cdecl name in this compiler's objects starts with `_`.
     underscored: bool,
+    /// The types of the first version that the system's headers define, left to them in every one.
+    theirs: OnceLock<BTreeSet<String>>,
     cancel: Cancel,
 }
 
@@ -119,6 +122,7 @@ impl Quick {
             shapes: original.iter().map(|t| insn_match::without_registers(t)).collect(),
             original,
             underscored: rec.compiler.family == "msvc" && manifest.processor.eq_ignore_ascii_case("x86"),
+            theirs: OnceLock::new(),
             cancel,
         };
         for n in 0..workers.max(1) {
@@ -149,7 +153,10 @@ impl Quick {
     pub fn score(&self, code: &str, worker: usize) -> Option<Near> {
         let c = self.copies.get(worker)?;
         let wanted: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let answer = parse_answer(code, &wanted).ok()?;
+        let mut answer = parse_answer(code, &wanted).ok()?;
+        let theirs = self.theirs.get_or_init(|| leave_to_headers(&self.folder, &mut answer.clone()));
+        answer.declarations.retain(|(k, _)| type_named(k).is_none_or(|n| !theirs.contains(n)));
+        declare_missing(&self.folder, &mut answer);
         let mut names = self.names.clone();
         names.push(answer.symbol.clone());
         let (source, header, _) = splice_text(&self.source, &self.header, &names, &self.asm_file, &answer)?;

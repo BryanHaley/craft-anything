@@ -223,7 +223,11 @@ fn pointer_name(s: &str, open: usize) -> Option<String> {
     {
         return None;
     }
-    let after = inner[star + 1..close].trim();
+    // `(__cdecl **Handler)` and `(* const Handler)` are pointers too.
+    let mut after = inner[star + 1..close].trim();
+    while let Some(rest) = after.strip_prefix('*').or_else(|| after.strip_prefix("const ")).or_else(|| after.strip_prefix("volatile ")) {
+        after = rest.trim_start();
+    }
     let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     (!name.is_empty()).then_some(name)
 }
@@ -426,6 +430,12 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     let mut said: BTreeSet<&str> = BTreeSet::new();
     let mut rest = source;
     while !rest.is_empty() {
+        // A string's words are the program's own: a `byte` in a message isn't a type.
+        if let Some(quoted) = quoted(rest) {
+            out.push_str(&rest[..quoted]);
+            rest = &rest[quoted..];
+            continue;
+        }
         let word = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if word == 0 {
             let c = rest.chars().next().map_or(1, char::len_utf8);
@@ -442,20 +452,123 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
         let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
         out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str()));
-        let data = (name.starts_with("DAT_") || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
+        let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
+        let data = (unnamed || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
+        let ty = || if name.starts_with("PTR_") || through_pointer(source, name) { "int *" } else { "int " };
         if data && said.insert(name) {
             match known {
                 Some(n) if declared.contains(&n.name) => {}
                 Some(n) => match &n.declaration {
                     Some(d) => externs.push_str(&format!("{}\n", d.trim())),
-                    None => externs.push_str(&format!("extern int {};\n", n.name)),
+                    None => externs.push_str(&format!("extern {}{};\n", ty(), n.name)),
                 },
                 None if declared.contains(name) => {}
-                None => externs.push_str(&format!("extern int {name};\n")),
+                None => externs.push_str(&format!("extern {}{name};\n", ty())),
             }
         }
     }
     format!("{externs}{out}")
+}
+
+/// The library functions the split at `folder` builds from C that doesn't match: taken for the
+/// program's own before, when the original's code is what should run.
+pub fn library_in_c(folder: &Path) -> Vec<u64> {
+    let Ok(Some(record)) = load_record(folder) else { return Vec::new() };
+    let library = super::library_entries(folder);
+    let scores = super::roadmap::read_scores(folder);
+    let matches = |e: u64| scores.get(&format!("{e:#x}")).is_some_and(|s| s.matches());
+    record.functions.iter().filter(|f| f.from == "c" && library.contains(&f.entry) && !matches(f.entry)).map(|f| f.entry).collect()
+}
+
+/// Of the functions at `entries`, those that call another library: through an import, or through an
+/// object's table that the system's headers name.
+pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
+    let (Ok(manifest), false) = (load_manifest(folder), entries.is_empty()) else { return BTreeSet::new() };
+    let slots = super::hybrid::imports_of(folder);
+    let record = load_record(folder).ok().flatten();
+    let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
+    let calls = |file: &str| {
+        let asm = std::fs::read_to_string(folder.join(file)).unwrap_or_default();
+        let imports = data_used(&asm).iter().any(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).is_ok_and(|a| slots.contains_key(&a)));
+        imports || !headers.table_calls(&asm).is_empty()
+    };
+    manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
+}
+
+/// The type a declaration kept under `key` defines (`struct TCamera`), if it is one.
+pub(super) fn type_named(key: &str) -> Option<&str> {
+    let (kind, name) = key.split_once(' ')?;
+    ["struct", "union", "enum", "class", "typedef"].contains(&kind).then_some(name)
+}
+
+/// Take out of an answer the types the system's headers in place already define: given again, even
+/// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
+/// Returns their names.
+pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
+    let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
+    if given.is_empty() {
+        return given;
+    }
+    let record = load_record(folder).ok().flatten();
+    let theirs = super::headers::headers_of(folder, record.as_ref(), std::iter::empty()).types_defined(&given);
+    answer.declarations.retain(|(k, _)| type_named(k).is_none_or(|n| !theirs.contains(n)));
+    theirs
+}
+
+/// Declare the program's data an answer uses by its address and nothing declares, as a whole number
+/// or a pointer to one: three of FDNY's answers for one function failed on `DAT_100307b8` alone.
+/// Returns the names declared.
+pub fn declare_missing(folder: &Path, answer: &mut Answer) -> Vec<String> {
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let mut known: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
+    known.extend(answer.declarations.iter().filter_map(|(k, _)| k.strip_prefix("decl ").map(str::to_string)));
+    let mut added = Vec::new();
+    for name in identifiers(&answer.definition) {
+        if name.starts_with("DAT_") && address_in_name(name).is_some() && known.insert(name.to_string()) {
+            added.push(name.to_string());
+        }
+    }
+    for name in &added {
+        let ty = if through_pointer(&answer.definition, name) { "int *" } else { "int " };
+        answer.declarations.push((format!("decl {name}"), format!("extern {ty}{name};")));
+    }
+    added
+}
+
+/// How long the string or character that `source` starts with is, quotes included.
+fn quoted(source: &str) -> Option<usize> {
+    let quote = source.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut escaped = false;
+    for (i, c) in source.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '\n' => return None,
+            c if c == quote => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `source` goes through `name` to what it points at (`*name`, `name[2]`), so it is
+/// declared a pointer. A `*` after a value multiplies.
+fn through_pointer(source: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&source[..at], &source[at + name.len()..]);
+        // Ghidra's `_DAT_…` is the same data.
+        let before = before.strip_suffix('_').unwrap_or(before);
+        if before.ends_with(part) || after.starts_with(part) {
+            return false;
+        }
+        if after.trim_start().starts_with('[') {
+            return true;
+        }
+        let Some(left) = before.trim_end().strip_suffix('*') else { return false };
+        let left = left.trim_end_matches(|c: char| c == '*' || c.is_whitespace());
+        left.is_empty() || left.ends_with(['=', '(', ',', ';', '{', '}', '!', '<', '>', '+', '-', '/', '&', '|', '?', ':', '[']) || left.ends_with("return")
+    })
 }
 
 /// Take an answer's C apart. `wanted`: the function's names (its symbol, its split name); the
@@ -851,8 +964,39 @@ pub struct DataRef {
     pub address: u64,
     /// The name to declare it by, one the hybrid build links.
     pub name: String,
-    /// Its declaration, when an earlier answer gave one.
+    /// Its declaration, when an earlier answer gave one, or the calls made on the object it holds
+    /// settle it (`settled`).
     pub declaration: Option<String>,
+    pub settled: bool,
+    /// The text there, when it is a string the function takes the address of.
+    pub text: Option<String>,
+}
+
+/// The strings `asm` takes the addresses of (`push $A_10017830`) in `data` (the original program).
+/// Without them FDNY's builder guessed at what its messages said, and at the arguments they take.
+pub fn strings_used(asm: &str, data: &[u8]) -> BTreeMap<u64, String> {
+    let (Ok(bin), Ok(re)) = (craft_anything_formats::parse_binary(data), regex::Regex::new(r"\$A_([0-9a-f]{4,16})\b")) else { return BTreeMap::new() };
+    let text = |address: u64| -> Option<String> {
+        let s = bin.sections.iter().find(|s| !s.exec && address >= s.addr && address - s.addr < s.file_size)?;
+        let at = usize::try_from(s.file_offset? + (address - s.addr)).ok()?;
+        let bytes = data.get(at..)?;
+        let bytes = bytes.get(..bytes.iter().take(STRING_BYTES).position(|b| *b == 0)?)?;
+        let said = bytes.iter().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | b' '..=b'~')) && bytes.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 2;
+        said.then(|| String::from_utf8_lossy(bytes).into_owned())
+    };
+    re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter_map(|a| Some((a, text(a)?))).collect()
+}
+
+/// The longest string given.
+const STRING_BYTES: usize = 1024;
+
+/// A function of another library's the brief's function calls, through the pointer the system puts
+/// at `address` for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRef {
+    pub address: u64,
+    pub name: String,
+    pub library: Option<String>,
 }
 
 /// A constant the function reads from the program's read-only data by its address.
@@ -922,6 +1066,12 @@ pub struct Brief {
     pub calls: Vec<Callee>,
     /// The data it reads or writes directly, by the names to declare them with.
     pub data: Vec<DataRef>,
+    /// The functions it calls that the system or another library has.
+    pub imports: Vec<ImportRef>,
+    /// The system's headers it can use the types of.
+    pub headers: super::headers::Headers,
+    /// Its calls through an object's table of functions that those headers name.
+    pub table_calls: Vec<super::headers::TableCall>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1215,14 +1365,35 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         let convention = split_fn.and_then(|f| super::hybrid::calling_convention_of(&folder.join(&f.file)));
         calls.push(Callee { address, name, state, convention, prototype });
     }
-    let data: Vec<DataRef> = data_used(&asm)
-        .iter()
-        .filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+    let used: Vec<u64> = data_used(&asm).iter().filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+    // A pointer the system fills in is a function with a name: listed as data, FDNY's builder
+    // guessed at what `DAT_10015124` was for sixteen answers, and it was USER32's SetRect.
+    let slots = super::hybrid::imports_of(folder);
+    let imports: Vec<ImportRef> =
+        used.iter().filter_map(|a| slots.get(a).map(|(name, library)| ImportRef { address: *a, name: name.clone(), library: library.clone() })).collect();
+    let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
+    let strings = std::fs::read(folder.join("original.bin")).map(|d| strings_used(&asm, &d)).unwrap_or_default();
+    let objects = headers.objects(&asm);
+    let mut data: Vec<DataRef> = used
+        .into_iter()
+        .filter(|a| !slots.contains_key(a))
         .map(|a| match table.get(&a).filter(|n| n.from != NameFrom::Split) {
-            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone() },
-            None => DataRef { address: a, name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")), declaration: None },
+            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone(), settled: false, text: strings.get(&a).cloned() },
+            None => DataRef {
+                address: a,
+                name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")),
+                declaration: None,
+                settled: false,
+                text: strings.get(&a).cloned(),
+            },
         })
         .collect();
+    for d in &mut data {
+        if let Some(interface) = objects.get(&d.address) {
+            d.declaration = Some(format!("extern {interface} *{};", d.name));
+            d.settled = true;
+        }
+    }
     // What it uses, and the types the declarations given for those name.
     let mut wanted: BTreeSet<String> = calls.iter().map(|c| c.name.clone()).chain(data.iter().map(|d| d.name.clone())).collect();
     for d in calls.iter().filter_map(|c| c.prototype.as_deref()).chain(data.iter().filter_map(|d| d.declaration.as_deref())) {
@@ -1233,6 +1404,9 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     }
     let mut declarations = declarations_for(&matched_h, &wanted);
     declarations.extend(declarations_for(context, &wanted).into_iter().filter(|d| d.starts_with("struct") || d.starts_with("typedef")));
+    // An earlier answer's guess at data whose type is settled, or that is a string, isn't repeated.
+    let known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
+    declarations.retain(|d| !items(d).first().is_some_and(|i| known.contains(&i.key)));
     let program_cpp = split_is_cpp(folder);
     let source_name = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let language = if compiled_as_cpp(&source_name, program_cpp) { "C++" } else { "C" };
@@ -1249,10 +1423,13 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     Ok(Brief {
         next: next.clone(),
         symbol,
-        asm: cut(&asm, ASM_BYTES),
+        asm: cut(&headers.annotated(&asm, &slots, &strings), ASM_BYTES),
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
+        imports,
+        table_calls: headers.table_calls(&asm),
+        headers,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
         compiler,
@@ -2656,6 +2833,23 @@ mod tests {
         let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
         assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
         assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        // A pointer to a pointer to a function is declared by its name, however it is written.
+        let pointers = "extern int (__fastcall **DAT_004a7780)();\nextern int (__cdecl *const DAT_004a7784)(int);\n";
+        assert_eq!(items(pointers).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["decl DAT_004a7780", "decl DAT_004a7784"]);
+        // An answer's own data that nothing declares is declared, and what is declared left alone.
+        let mut answer = parse_answer("int f(void) { return DAT_004a7770 + DAT_004a7774[2] + g_Camera; }", &["f"]).unwrap();
+        assert_eq!(declare_missing(d.path(), &mut answer), ["DAT_004a7770", "DAT_004a7774"]);
+        assert!(answer.declarations.iter().any(|(_, t)| t == "extern int *DAT_004a7774;"), "{:?}", answer.declarations);
+        assert!(declare_missing(d.path(), &mut answer).is_empty());
+        // Data read through is a pointer, a product isn't one, and a message's words are left alone.
+        let read = in_split_names(
+            d.path(),
+            "int f(int n) { say(\"a byte\", '\"'); return *DAT_004a9990 + PTR_DAT_004a9994[1] + n * DAT_004a9998 + iRam004a999c; }",
+            c,
+        );
+        for d in ["extern int *DAT_004a9990;", "extern int *PTR_DAT_004a9994;", "extern int DAT_004a9998;", "extern int iRam004a999c;", "\"a byte\", '\"'"] {
+            assert!(read.contains(d), "{d}: {read}");
+        }
         assert!(wider.contains("extern int DAT_004a9999;") && wider.contains("return DAT_004a9999 + g_Camera;"), "{wider}");
         assert!(named.contains("Camera_Reset(g_Camera)") && named.matches("extern int DAT_004a9999;").count() == 1, "{named}");
         assert!(!named.contains("extern int g_Camera") && !named.contains("DAT_004a1234"), "it has its own declaration: {named}");

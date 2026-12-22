@@ -11,7 +11,7 @@
 //! behaviour: that's said, and the share alone decides.
 
 use super::*;
-use craft_anything_engine::tools::reasm_tools::read_library;
+use craft_anything_engine::tools::reasm_tools::library_entries;
 use craft_anything_engine::workspace::{Claim, MatchGoal, Score};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -274,7 +274,7 @@ impl Check for MatchCheck {
             let detail: String = detail.chars().take(2000).collect();
             return Ok(CheckResult::new(ID, round, false, format!("The hybrid didn't build: {why}. {detail}")));
         }
-        let library: BTreeSet<u64> = read_library(&folder).map(|l| l.functions.iter().map(|f| f.entry).collect()).unwrap_or_default();
+        let library: BTreeSet<u64> = library_entries(&folder);
         let functions = scored(&split, &hybrid, &library);
         let Some((share, out_of)) = share(&functions) else {
             return Ok(CheckResult::new(ID, round, false, "The split has no functions of the program's own to score."));

@@ -55,6 +55,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
+pub mod headers;
 pub(crate) mod hybrid;
 pub mod inside;
 mod library;
@@ -64,7 +65,7 @@ pub mod roadmap;
 pub mod shuffle;
 pub mod small_model;
 pub mod whole;
-pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, read_library};
+pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, library_entries, read_library};
 
 pub fn specs() -> Vec<ToolSpec> {
     let mut v = vec![
