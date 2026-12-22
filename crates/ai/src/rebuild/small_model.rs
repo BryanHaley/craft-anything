@@ -328,6 +328,9 @@ pub(super) fn session(
         let code = code_block(&text);
         if r.stop == crate::model::StopReason::MaxTokens && code.is_none() && cut_offs < CUT_OFFS {
             cut_offs += 1;
+            // A self-hosted model that thinks through the limit once does it again: one night on
+            // FDNY, about eighteen of Qwen4's twenty long thinks ended so, 24 minutes each.
+            spent |= model.keeps_thinking_level();
             // A self-hosted server keeps its level for its cache and reads only "none" (Qwen's
             // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
             // A session's prompt is short, so the cache is worth less than the minutes.
@@ -1719,8 +1722,8 @@ mod tests {
         assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
     }
 
-    /// A model that goes on thinking through the limit past the times that's let go is said to, and
-    /// thinks no more for the rest of the session.
+    /// A self-hosted model that thinks through the limit thinks no more for the rest of the session,
+    /// and each answer it uses up without a source is said.
     #[test]
     fn a_model_that_keeps_running_out_of_room_stops_thinking() {
         use crate::model::Effort;
@@ -1739,7 +1742,7 @@ mod tests {
         };
         session(&mut model, Effort::Low, "Write f.", 4, &Stop::default(), hands).unwrap();
         let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        assert!(asked.len() == 6 && asked[3..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
+        assert!(asked.len() == 6 && asked[0].is_none() && asked[1..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
         let said = said.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(said.iter().filter(|s| s.contains("had no source in it")).count(), 4, "each that counted: {said:?}");
     }
