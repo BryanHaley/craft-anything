@@ -563,7 +563,7 @@ impl Ssa {
                     self.nodes[id as usize].ins = vec![b, a];
                     return Some(id);
                 }
-                if a == b {
+                if self.alike(a, b, 0) {
                     return Some(if o == BoolOp::Xor { self.number(0, size, id) } else { a });
                 }
                 let full = if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
@@ -634,6 +634,16 @@ impl Ssa {
             },
             _ => None,
         }
+    }
+
+    /// Whether two nodes are the same value: one node, or the same part of one.
+    fn alike(&self, a: Id, b: Id, depth: u32) -> bool {
+        let (a, b) = (self.resolve(a), self.resolve(b));
+        if a == b {
+            return true;
+        }
+        let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+        x.kind == y.kind && x.size == y.size && depth < 4 && matches!(x.kind, Kind::Const(_) | Kind::Op(OpCode::Subpiece)) && x.ins.len() == y.ins.len() && x.ins.iter().zip(&y.ins).all(|(p, q)| self.alike(*p, *q, depth + 1))
     }
 
     pub fn is_bool(&self, id: Id) -> bool {
@@ -1039,7 +1049,7 @@ impl Build<'_> {
             Loc::Reg(r) if r < 0x20 => 4,
             Loc::Reg(r) if r.wrapping_sub(self.s.regs.st0) < 8 * ST_STEP => 10,
             Loc::Reg(r) if r == self.s.regs.fs => 4,
-            Loc::Reg(r) if r >= self.s.regs.st0 => 2,
+            Loc::Reg(r) if (self.s.regs.status & !0xf..self.s.regs.st0).contains(&r) => 2,
             Loc::Reg(_) => 1,
             Loc::Slot(k) if self.wide.contains(&k) => 8,
             Loc::Slot(_) => 4,
@@ -1171,7 +1181,10 @@ impl Build<'_> {
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
         let at = self.s.resolve(at);
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
-            self.looked_at.insert(k);
+            let i = self.s.code.partition_point(|i| i.ip32() < addr);
+            if self.s.code.get(i).is_some_and(|i| i.mnemonic() != Mnemonic::Pop) {
+                self.looked_at.insert(k);
+            }
             let t = self.touched.entry(k).or_default();
             *t = (*t).max(size);
             if !self.object_at(k) {
@@ -1413,7 +1426,14 @@ impl Build<'_> {
             match o.code {
                 OpCode::Branch | OpCode::BranchConditional | OpCode::BranchIndirect | OpCode::Return => {
                     if o.code == OpCode::BranchConditional && i.flow_control() == FlowControl::ConditionalBranch {
-                        let cond = self.input(&o.ins[1], &temps, addr);
+                        let mut cond = self.input(&o.ins[1], &temps, addr);
+                        // `jbe` after `test` says the comparison was of unsigned numbers, though
+                        // it comes to the same as `je`.
+                        let n = self.s.node(cond).clone();
+                        if matches!(i.mnemonic(), Mnemonic::Jbe | Mnemonic::Ja) && n.ins.len() == 2 && self.s.constant(n.ins[1]) == Some(0) && matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual))) {
+                            let r = self.put(Kind::Op(OpCode::Int(IntOp::LessThanOrEqual(IntSign::Unsigned))), n.ins, 1, addr);
+                            cond = if i.mnemonic() == Mnemonic::Ja { self.put(Kind::Op(OpCode::Bool(BoolOp::Negate)), vec![r], 1, addr) } else { r };
+                        }
                         let s = &self.s.blocks[b].succs;
                         if let (Some(yes), Some(no)) = (s.first().copied(), s.get(1).copied()) {
                             self.s.blocks[b].end = End::If { cond, yes, no };
@@ -1545,6 +1565,14 @@ impl Build<'_> {
             let n = self.shape.waiting.get(&addr).copied().unwrap_or(0);
             let k = self.s.code.partition_point(|c| c.ip32() <= addr);
             proto.stack = crate::shape::cleaned(self.s.code.get(k..).unwrap_or(&[])).map_or(n, |c| c.min(n));
+        }
+        // The caller takes off fewer than the callee looks at: the last ones have defaults it
+        // tests for, or were never passed.
+        if proto.convention == Convention::Cdecl && proto.stack > 0 && !tail {
+            let k = self.s.code.partition_point(|c| c.ip32() <= addr);
+            if let Some(c) = self.s.code.get(k).filter(|c| c.mnemonic() == Mnemonic::Add && c.op0_register() == Register::ESP) {
+                proto.stack = proto.stack.min(c.immediate(1) as u32 / 4);
+            }
         }
         if proto.ecx {
             ins.push(self.get(Loc::Reg(regs.ecx), 0, 4, addr));

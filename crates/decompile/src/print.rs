@@ -130,10 +130,11 @@ impl Printer<'_> {
                     let _ = writeln!(o, "struct C_{k:08x} {{ {gives} {name}({}); }};", list(types.get(1..).unwrap_or(&[]), c.varargs));
                 }
                 Who::At { fast, stdcall, .. } => {
-                    let _ = writeln!(o, "extern \"C\" {gives} {}{name}({});", how(*fast, *stdcall), list(&types, c.varargs));
+                    let never = if c.returns { "" } else { "__declspec(noreturn) " };
+                    let _ = writeln!(o, "extern \"C\" {never}{gives} {}{name}({});", how(*fast, *stdcall), list(&types, c.varargs));
                 }
-                Who::Import { stdcall, .. } => {
-                    let _ = writeln!(o, "extern \"C\" __declspec(dllimport) {gives} {}{}({});", how(false, *stdcall), self.import(*k), list(&types, c.varargs));
+                Who::Import { fast, stdcall, .. } => {
+                    let _ = writeln!(o, "extern \"C\" __declspec(dllimport) {gives} {}{}({});", how(*fast, *stdcall), self.import(*k), list(&types, c.varargs));
                 }
                 _ => {}
             }
@@ -154,7 +155,8 @@ impl Printer<'_> {
 
     fn import(&self, at: u32) -> String {
         match self.p.image.imports.get(&at) {
-            Some(i) if !i.name.starts_with('#') => i.name.clone(),
+            Some(i) if i.name.starts_with('@') => i.name[1..].split('@').next().unwrap_or_default().to_string(),
+            Some(i) if !i.name.starts_with(['#', '?']) => i.name.clone(),
             _ => format!("g_{at:08x}"),
         }
     }

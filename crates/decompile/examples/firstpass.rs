@@ -24,6 +24,7 @@ fn main() {
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "dump" => dump(&split),
+        "ssa" => linked(&split, arg(2)),
         "shapes" => shapes(&split),
         "pcode" => pcode(&split, arg(2)),
         _ => eprintln!("list | score | show | pcode"),
@@ -186,5 +187,25 @@ fn dump(s: &Split) {
     for e in s.own() {
         let list: Vec<String> = s.program.instructions(&s.program.functions[&e]).iter().map(ToString::to_string).collect();
         println!("{e:08x} {}", list.join("; "));
+    }
+}
+
+/// A function's linked P-code: what's live, block by block.
+fn linked(s: &Split, entry: &str) {
+    use craft_anything_decompile::{pcode, ssa};
+    let Some(f) = u32::from_str_radix(entry, 16).ok().and_then(|e| s.program.functions.get(&e)) else { return };
+    let Some(Ok(l)) = pcode::processor("x86").map(pcode::Lifter::new) else { return };
+    println!("{:?}", ssa::Regs::new(&l));
+    let Some(x) = ssa::build(&s.program, f, &s.shapes, &l) else { return };
+    println!("objects {:?} guarded {} zeroed {:?} {:?}", x.objects, x.guarded, x.zeroed, s.shapes.protos.get(&f.entry));
+    let live = x.live();
+    for (b, k) in x.blocks.iter().enumerate() {
+        println!("block {b} {:x} from {:?}", k.start, k.preds);
+        for (i, n) in x.nodes.iter().enumerate() {
+            if n.block as usize == b && live[i] {
+                println!("  {i}:{} = {:?} {:?}   @{:x}", n.size, n.kind, n.ins, n.addr);
+            }
+        }
+        println!("  {:?}", k.end);
     }
 }

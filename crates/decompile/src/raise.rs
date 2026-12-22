@@ -147,6 +147,11 @@ fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
         if gives.is_some() && guess == Some(INT) {
             gives = guess;
         }
+        // Something is left on the floating-point stack.
+        let mut st = s.blocks.iter().filter_map(|b| if let End::Return { st0, .. } = b.end { Some(s.resolve(st0)) } else { None }).peekable();
+        if gives.is_none() && st.peek().is_some() && st.all(|v| !matches!(s.node(v).kind, Kind::Entry(_) | Kind::Undef)) {
+            gives = Some(Ty::Float(4));
+        }
         gives = match (choices.gives, gives) {
             (Some(false), _) => None,
             (Some(true), None) => guess.or(Some(INT)),
@@ -184,7 +189,17 @@ fn leaves(s: &Ssa) -> Option<Ty> {
     }
     let live = bare.live();
     let mut some = false;
+    // The last thing put in eax before a return is only a byte.
     let mut size = 4;
+    for b in &s.blocks {
+        if let End::Return { .. } = b.end {
+            use iced_x86::{OpKind, Register};
+            let last = s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev().find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
+            if last.is_some_and(|i| i.op0_register() == Register::AL && i.mnemonic() == iced_x86::Mnemonic::Mov) {
+                size = 1;
+            }
+        }
+    }
     // Look through what joins at the return.
     let mut todo = found;
     let mut seen = HashSet::new();
@@ -194,6 +209,11 @@ fn leaves(s: &Ssa) -> Option<Ty> {
             continue;
         }
         let n = s.node(id);
+        // The floating-point status word is only looked at, never handed back.
+        let k = s.code.partition_point(|i| i.ip32() < n.addr);
+        if s.code.get(k).is_some_and(|i| i.ip32() == n.addr && i.mnemonic() == iced_x86::Mnemonic::Fnstsw) {
+            return None;
+        }
         match &n.kind {
             Kind::Entry(l) if *l == Loc::Reg(s.regs.ecx) => some = true,
             Kind::Undef | Kind::Entry(Loc::Reg(_)) => return None,
@@ -234,7 +254,7 @@ fn join_texts(body: &mut Vec<Stmt>) {
                 _ => None,
             },
             (Stmt::CopyAll(x, a, b), Stmt::CopyAll(y, ..)) if x.is_multiple_of(4) && *y < 4 => {
-                let c = Call { who: Who::Named("memcpy"), args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))], gives: Ty::Void, varargs: false, addr: 0 };
+                let c = Call { who: Who::Named("memcpy"), args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))], gives: Ty::Void, varargs: false, returns: true, addr: 0 };
                 Some((Box::new(c), Expr::num(i64::from(x + y))))
             }
             _ => None,
@@ -306,7 +326,87 @@ fn apart(e: &Expr) -> (Expr, i64) {
 
 /// Words copied one after another from one place to another are a structure copied whole, when
 /// both sides start at the place itself: that's how the compiler does it.
-fn join_copies(body: &mut Vec<Stmt>) {
+///
+/// `uses` counts where each variable is read: a word may go through one of its own.
+pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>) {
+    // Bring each word's load to its store first, on a copy that's kept only if it helps.
+    let mut trial = body.clone();
+    let mut k = 0;
+    while k < trial.len() {
+        if let Stmt::Store(_, _, Expr::Var(v)) = &trial[k]
+            && uses.get(v) == Some(&1)
+            && let Some(j) = trial[..k].iter().rposition(|s| matches!(s, Stmt::Set(x, _) if x == v))
+            && let Stmt::Set(_, e @ Expr::At(Ty::Int(..), _)) = &trial[j]
+            && let Stmt::Store(_, to, _) = &trial[k]
+            && trial[j + 1..k].iter().all(|s| match s {
+                Stmt::Set(_, Expr::Call(_)) => false,
+                Stmt::Set(..) => true,
+                Stmt::Store(_, other, _) => apart(other).0 == apart(to).0,
+                _ => false,
+            })
+        {
+            let e = e.clone();
+            if let Stmt::Store(_, _, v) = &mut trial[k] {
+                *v = e;
+            }
+            trial.remove(j);
+        } else {
+            k += 1;
+        }
+    }
+    let count = |b: &[Stmt]| b.iter().filter(|s| matches!(s, Stmt::CopyAll(..))).count();
+    let before = count(body);
+    join_runs(&mut trial);
+    if count(&trial) > before {
+        *body = trial;
+    }
+    // An address worked out only for this is written where it's used.
+    let mut k = 0;
+    while k < body.len() {
+        if let Stmt::Set(v, e) = &body[k]
+            && !matches!(e, Expr::At(..) | Expr::Call(_))
+        {
+            let (v, e) = (*v, e.clone());
+            let mut inside = 0;
+            let mut hit = false;
+            for s in &mut body[k + 1..] {
+                if matches!(s, Stmt::Set(x, _) if *x == v) {
+                    break;
+                }
+                if let Stmt::CopyAll(_, a, b) = s {
+                    for x in [a, b] {
+                        x.each_mut(&mut |y| {
+                            if *y == Expr::Var(v) {
+                                *y = e.clone();
+                                hit = true;
+                            }
+                        });
+                    }
+                }
+            }
+            for s in &body[k + 1..] {
+                for x in s.exprs() {
+                    x.each(&mut |y| inside += u32::from(*y == Expr::Var(v)));
+                }
+            }
+            // Reads left in other blocks keep it.
+            let gone = hit && inside == 0 && uses.get(&v).is_some_and(|n| *n <= 8) && !body.iter().any(|s| s.bodies().iter().any(|b| reads(b, v)));
+            if gone {
+                body.remove(k);
+                continue;
+            }
+        }
+        k += 1;
+    }
+}
+
+fn reads(b: &[Stmt], v: Var) -> bool {
+    let mut found = false;
+    crate::tree::each_expr(b, &mut |e| found |= *e == Expr::Var(v) || matches!(e, Expr::Local(x, _) if *x == v));
+    found
+}
+
+fn join_runs(body: &mut Vec<Stmt>) {
     let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32)> {
         let Stmt::Store(t, to, Expr::At(u, from)) = s else { return None };
         if t.size() != u.size() || t.is_float() || u.is_float() {
@@ -496,6 +596,7 @@ impl<'a> Raise<'a> {
         let keep = match &n.kind {
             Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) => false,
             Kind::Phi => true,
+            Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -777,15 +878,15 @@ impl<'a> Raise<'a> {
                     Text::Length => ("strlen", INT),
                     Text::Compare => ("memcmp", INT),
                 };
-                let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, addr: n.addr }));
+                let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
             }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
                 if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
-                    return Expr::Call(Box::new(Call { who: Who::Named("atan"), args: args[..1].to_vec(), gives: Ty::Float(8), varargs: false, addr: n.addr }));
+                    return Expr::Call(Box::new(Call { who: Who::Named("atan"), args: args[..1].to_vec(), gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
                 }
-                Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, addr: n.addr }))
+                Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
             }
             Kind::Store => Expr::num(0),
             Kind::Op(op) => self.op(n, *op),
@@ -913,7 +1014,7 @@ impl<'a> Raise<'a> {
                 }
             },
             OpCode::Float(o) => {
-                let call = |name: &'static str| Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, addr: n.addr }));
+                let call = |name: &'static str| Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
                 match o {
                     FloatOp::Equal => two(Bin::Eq),
                     FloatOp::NotEqual => two(Bin::Ne),
@@ -1000,8 +1101,14 @@ impl<'a> Raise<'a> {
         if o != Bin::And {
             return None;
         }
-        let Expr::Num(n, _) = b else { return None };
         let zero = Box::new(Expr::num(0));
+        let Expr::Num(n, _) = b else {
+            return match a {
+                Expr::Un(Un::Neg, x) if x.ty(&self.vars) == Ty::Bool => Some(Expr::Choose(x, Box::new(b), zero)),
+                Expr::Bin(Bin::Sub, x, y) if x.ty(&self.vars) == Ty::Bool && matches!(*y, Expr::Num(1, _)) => Some(Expr::Choose(x, zero, Box::new(b))),
+                _ => None,
+            };
+        };
         match a {
             Expr::Un(Un::Neg, x) if x.ty(&self.vars) == Ty::Bool => Some(Expr::Choose(x, Box::new(Expr::num(n)), zero)),
             Expr::Bin(Bin::Sub, x, y) if x.ty(&self.vars) == Ty::Bool && matches!(*y, Expr::Num(1, _)) => Some(Expr::Choose(x, zero, Box::new(Expr::num(n)))),
@@ -1072,14 +1179,14 @@ impl<'a> Raise<'a> {
             Some(Helper::FloatToInt) => return Expr::cast(INT, args.pop().unwrap_or(Expr::num(0))),
             Some(Helper::Math(name, _)) => {
                 args.reverse();
-                return Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, addr: n.addr }));
+                return Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
             }
             _ => {}
         }
         let stdcall = c.proto.convention == Convention::Stdcall;
         let who = match c.target {
             Target::Direct(at) => Who::At { at, member: c.proto.convention == Convention::This, fast: c.proto.convention == Convention::Fast, stdcall },
-            Target::Import(at) => Who::Import { at, stdcall },
+            Target::Import(at) => Who::Import { at, fast: c.proto.convention == Convention::Fast, stdcall },
             Target::Pointer => match c.slot {
                 Some(k) => Who::Virtual(k),
                 None => Who::Pointer { at: Box::new(self.value(to)), stdcall },
@@ -1088,7 +1195,7 @@ impl<'a> Raise<'a> {
         if c.proto.convention == Convention::Fast && !c.proto.ecx {
             args.insert(0, Expr::num(0));
         }
-        Expr::Call(Box::new(Call { who, args, gives, varargs: c.proto.varargs, addr: n.addr }))
+        Expr::Call(Box::new(Call { who, args, gives, varargs: c.proto.varargs, returns: c.proto.returns, addr: n.addr }))
     }
 
     fn uses_result(&self, n: &Node) -> bool {
@@ -1157,9 +1264,6 @@ impl<'a> Raise<'a> {
             list.sort_by_key(|l| l.0);
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
-            if self.choices.structures {
-                join_copies(&mut body);
-            }
             // What the blocks after this one expect in their variables.
             for t in &block.succs {
                 let next = &self.s.blocks[*t];
@@ -1246,7 +1350,7 @@ impl<'a> Raise<'a> {
             e => e,
         };
         let args = vec![self.arg(n, 0), v, self.arg(n, 2)];
-        Stmt::Do(Expr::Call(Box::new(Call { who: Who::Named("memset"), args, gives: Ty::Void, varargs: false, addr: n.addr })))
+        Stmt::Do(Expr::Call(Box::new(Call { who: Who::Named("memset"), args, gives: Ty::Void, varargs: false, returns: true, addr: n.addr })))
     }
 
     fn arguments(&mut self, proto: &Proto) -> Vec<(Ty, Option<Var>)> {

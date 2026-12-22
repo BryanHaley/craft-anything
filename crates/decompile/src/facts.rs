@@ -88,6 +88,13 @@ pub fn library(name: &str) -> Option<Proto> {
 /// An imported function, its argument bytes from the import libraries' decorated names.
 pub fn import(i: &Import, sizes: &HashMap<String, u32>) -> Proto {
     let base = Proto { name: Some(i.name.clone()), returns: !matches!(i.name.as_str(), "ExitProcess" | "ExitThread"), gives: Gives::Int(4), ..Proto::default() };
+    // `@Name@n`: the first two arguments go in registers.
+    if let Some((_, n)) = i.name.strip_prefix('@').and_then(|n| n.rsplit_once('@'))
+        && let Ok(n) = n.parse::<u32>()
+    {
+        let stack = (n / 4).saturating_sub(2);
+        return Proto { convention: Convention::Fast, ecx: n >= 4, edx: n >= 8, stack, pops: stack * 4, ..base };
+    }
     match sizes.get(&i.name) {
         Some(n) => Proto { convention: Convention::Stdcall, stack: n / 4, pops: *n, ..base },
         None => Proto { varargs: true, ..base },

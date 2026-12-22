@@ -147,7 +147,7 @@ impl Bin {
 pub enum Who {
     /// A function of the program, by its address; `this` first when it's a member.
     At { at: u32, member: bool, fast: bool, stdcall: bool },
-    Import { at: u32, stdcall: bool },
+    Import { at: u32, fast: bool, stdcall: bool },
     /// Through the object's table: the slot's offset.
     Virtual(u32),
     Pointer { at: Box<Expr>, stdcall: bool },
@@ -183,6 +183,7 @@ pub struct Call {
     pub args: Vec<Expr>,
     pub gives: Ty,
     pub varargs: bool,
+    pub returns: bool,
     /// Where in the original the call is.
     pub addr: u32,
 }
