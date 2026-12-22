@@ -47,7 +47,12 @@ pub struct Headers {
     pub in_place: Vec<String>,
     pub more: Vec<String>,
     files: Vec<PathBuf>,
+    /// Where the compiler looks for them.
+    folders: Vec<PathBuf>,
 }
+
+/// The most files read for what a header and those it includes define.
+const FILES: usize = 300;
 
 /// A call through an object's table: the offset in it, the arguments pushed (the object among
 /// them), and the methods the headers have there with as many, each as the call C makes of it:
@@ -75,7 +80,7 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     let folders = include_folders(record);
     let find = |name: &str| folders.iter().map(|d| d.join(name)).find(|p| p.is_file());
     let text = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
-    let mut out = Headers::default();
+    let mut out = Headers { folders: folders.clone(), ..Headers::default() };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let included = text.lines().filter_map(|l| l.trim().strip_prefix("#include")?.trim().strip_prefix('<')?.split('>').next());
     for name in included {
@@ -98,6 +103,30 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
 }
 
 impl Headers {
+    /// Of `names`, the types those in place define, in themselves or in a header they include.
+    pub fn types_defined(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        // Those in place are found first in `files`.
+        let mut next: Vec<PathBuf> = self.files.iter().take(self.in_place.len()).rev().cloned().collect();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(file) = next.pop() {
+            let name = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if out.len() == names.len() || seen.len() >= FILES || !seen.insert(name) || !std::fs::metadata(&file).is_ok_and(|m| m.len() <= HEADER_BYTES) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file) else { continue };
+            let text = super::hybrid::strip_comments(&String::from_utf8_lossy(&bytes));
+            out.extend(names.iter().filter(|n| !out.contains(*n) && defines_type(&text, n)).cloned().collect::<Vec<_>>());
+            for line in text.lines() {
+                let Some(rest) = line.trim_start().strip_prefix('#').and_then(|l| l.trim_start().strip_prefix("include")) else { continue };
+                let included = rest.trim().trim_start_matches(['<', '"']).split(['>', '"']).next().unwrap_or_default();
+                let beside = file.parent().map(|d| d.join(included));
+                next.extend(beside.into_iter().chain(self.folders.iter().map(|d| d.join(included))).find(|p| p.is_file()));
+            }
+        }
+        out
+    }
+
     /// The interfaces they declare: each one's methods in the order of its table.
     fn interfaces(&self) -> BTreeMap<String, Vec<Method>> {
         let mut out = BTreeMap::new();
@@ -243,6 +272,19 @@ fn table_offset(operand: &str) -> Option<u64> {
     }
 }
 
+/// Whether a header's `text` defines a type called `name`: a structure with its body, an interface,
+/// or the name a typedef gives.
+fn defines_type(text: &str, name: &str) -> bool {
+    if !text.contains(name) {
+        return false;
+    }
+    let n = regex::escape(name);
+    regex::Regex::new(&format!(
+        r"\b(?:struct|union|enum|class)\s+{n}\s*\{{|\bDECLARE_INTERFACE_?\s*\(\s*{n}\b|\}}[^;{{}}]*\b{n}\b[^;{{}}]*;|\btypedef\b[^;{{}}]*\b{n}\s*;"
+    ))
+    .is_ok_and(|r| r.is_match(text))
+}
+
 /// A method as its interface's header declares it: the parameters after the object, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Method {
@@ -326,6 +368,23 @@ mod tests {
         let said: Vec<Option<String>> = h.annotated(asm, &slots).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
         let expected = [None, Some("the address of SetRect */"), Some("SetRect */"), None, Some("Release */"), Some("SetRect */"), None, None, None];
         assert_eq!(said.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
+    }
+
+    /// A type is found in a header in place or one it includes, however it is defined; a use of the
+    /// name isn't a definition.
+    #[test]
+    fn the_types_the_headers_define_are_known() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("Top.h"),
+            "#include \"base.h\"\ntypedef struct _FX {\n  int size;\n} FX, *LPFX;\nDECLARE_INTERFACE_( ISurface7, IUnknown )\n{\n};\nvoid Take(Mine *m);\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("base.h"), "# include <Top.h>\ntypedef long HRESULT;\nstruct tagRECT { long left; };\n").unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        let all = names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT", "Mine", "Other"]);
+        assert_eq!(h.types_defined(&all), names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT"]));
     }
 
     /// The headers in place are listed once however they are spelled, and one the imports call for

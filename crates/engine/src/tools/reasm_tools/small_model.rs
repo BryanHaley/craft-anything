@@ -471,6 +471,24 @@ pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
     manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
 }
 
+/// Take out of an answer the types the system's headers in place already define: given again, even
+/// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
+/// Returns their names.
+pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
+    let type_of = |key: &str| {
+        let (kind, name) = key.split_once(' ')?;
+        ["struct", "union", "enum", "class", "typedef"].contains(&kind).then(|| name.to_string())
+    };
+    let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_of(k)).collect();
+    if given.is_empty() {
+        return given;
+    }
+    let record = load_record(folder).ok().flatten();
+    let theirs = super::headers::headers_of(folder, record.as_ref(), std::iter::empty()).types_defined(&given);
+    answer.declarations.retain(|(k, _)| type_of(k).is_none_or(|n| !theirs.contains(&n)));
+    theirs
+}
+
 /// Declare the program's data an answer uses by its address and nothing declares, as a whole number
 /// or a pointer to one: three of FDNY's answers for one function failed on `DAT_100307b8` alone.
 /// Returns the names declared.

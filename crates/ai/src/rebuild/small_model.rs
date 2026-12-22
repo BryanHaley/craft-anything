@@ -1465,6 +1465,7 @@ impl Worker {
             Ok(a) => a,
             Err(why) => return (Built::Failed(why), Vec::new()),
         };
+        sm::leave_to_headers(folder, &mut answer);
         sm::declare_missing(folder, &mut answer);
         let before = sm::Saved::take(folder, source);
         let scored_before = scored_now(folder);
