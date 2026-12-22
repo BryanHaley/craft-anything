@@ -493,6 +493,13 @@ fn extension_of(given: Option<&String>) -> Result<String, ToolError> {
     Ok(e)
 }
 
+/// One side's sources, as whole files: a list where one has no function in it is one file given in
+/// pieces (its types, then its function), which Qwen4 did in comparison after comparison.
+fn whole_files(texts: &[String]) -> Vec<String> {
+    let bare = |t: &String| !super::small_model::items(t).iter().any(|i| i.kind == super::small_model::Kind::Definition);
+    if texts.len() > 1 && texts.iter().any(bare) { vec![texts.join("\n")] } else { texts.to_vec() }
+}
+
 /// The places any of `runs` ran.
 fn any_ran(runs: &[Traced]) -> BTreeSet<u64> {
     runs.iter().flat_map(|r| r.ran.iter().copied()).collect()
@@ -512,7 +519,8 @@ fn parted(a: &[Traced], b: &[Traced]) -> (BTreeSet<u64>, BTreeSet<u64>) {
 type Sides = (BTreeSet<u64>, BTreeSet<u64>);
 
 fn native_compiler_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: CompareParams = parse_params(params)?;
+    let mut p: CompareParams = parse_params(params)?;
+    (p.a, p.b) = (whole_files(&p.a), whole_files(&p.b));
     sources(&p.a, "a")?;
     sources(&p.b, "b")?;
     let extension = extension_of(p.extension.as_ref())?;
@@ -936,7 +944,7 @@ fn explore_at(ctx: &mut Ctx<'_>, inside: &Inside, at: u64, p: &ExploreParams) ->
                 "read_by": users(at, &|x| !stores(x, at)),
             })));
         }
-        return Err(ToolError::invalid(format!("{at:#x} is in no function or data of {}", inside.path.display()))
+        return Err(ToolError::invalid(format!("{at:#x} is in no function or data of {}. This looks inside the compiler, not the program you are matching: that program's addresses mean nothing here", inside.path.display()))
             .with_remediation("Pass an address this tool or native_compiler_compare gave, or find to look for one."));
     };
     let insns = prog.instructions(img, f, true);
@@ -984,8 +992,11 @@ fn native_compiler_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         let at = address(&point.at)?;
         let starts = inside.function_at(at).is_some_and(|f| inside.state.prog.instructions(&inside.state.img, f, false).iter().any(|i| i.addr == at));
         if !starts {
-            return Err(ToolError::invalid(format!("No instruction of {} starts at {at:#x}", inside.path.display()))
-                .with_remediation("Take the address from native_compiler_explore with assembly: true."));
+            return Err(ToolError::invalid(format!(
+                "No instruction of {} starts at {at:#x}. The points are places in the compiler, not in the program you are matching",
+                inside.path.display()
+            ))
+            .with_remediation("Take the address from native_compiler_explore with assembly: true."));
         }
         if watches.iter().any(|w| w.at == at - base) {
             return Err(ToolError::invalid(format!("{at:#x} is given twice: put everything to show there in one point")));
@@ -1144,6 +1155,14 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file given in pieces is put together; whole files stay apart.
+    #[test]
+    fn a_source_given_in_pieces_is_one_file() {
+        let list = |t: &[&str]| whole_files(&t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(list(&["struct V { int x; };", "void f(V *v) { v->x = 1; }"]), ["struct V { int x; };\nvoid f(V *v) { v->x = 1; }"]);
+        assert_eq!(list(&["void f() { }", "void f() { return; }"]).len(), 2);
+    }
 
     /// A value to show is read as written: memory within memory, its width, and an address of the
     /// module's told from a number.

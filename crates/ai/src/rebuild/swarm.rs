@@ -462,6 +462,11 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 let at = if name == NOTE_TOOL { &split.folder } else { folder };
                 if let Some(o) = input.as_object_mut() {
                     o.insert("folder".into(), json!(at.display().to_string()));
+                    // Said nothing of, a source is in the function's own language: taken as C,
+                    // first tries at C++ were lost to its keywords.
+                    if [inside::COMPARE_TOOL, inside::WATCH_TOOL].contains(&name) && brief.language == "C++" {
+                        o.entry("extension").or_insert_with(|| json!("cpp"));
+                    }
                 }
                 let _held = (name == NOTE_TOOL).then(|| answered.lock().unwrap_or_else(PoisonError::into_inner));
                 match call(name, input) {
