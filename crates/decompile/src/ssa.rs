@@ -179,6 +179,7 @@ struct Build<'a> {
     escapes: BTreeSet<i32>,
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
+    stored: BTreeSet<i32>,
 }
 
 /// Build a function's linked P-code.
@@ -227,6 +228,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
             escapes: BTreeSet::new(),
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
+            stored: BTreeSet::new(),
         };
         b.run();
         b.s.settle();
@@ -1215,6 +1217,7 @@ impl Build<'_> {
         let size = self.s.nodes[v as usize].size;
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
             let i = self.s.code.partition_point(|i| i.ip32() < addr);
+            self.stored.insert(k);
             if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
                 self.s.zeroed.insert(k);
             }
@@ -1670,7 +1673,7 @@ impl Build<'_> {
             for (k, i) in n.ins.iter().enumerate() {
                 if let Kind::Stack(o) = self.s.node(*i).kind {
                     let direct = k == 0 && matches!(n.kind, Kind::Load | Kind::Store);
-                    if !direct || self.object_at(o) {
+                    if !direct {
                         self.escapes.insert(o);
                     }
                 }
@@ -1692,6 +1695,10 @@ impl Build<'_> {
             end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
             if let Some(next) = list.get(n + 1) {
                 end = end.min(*next);
+            }
+            // What's both put there and read back right there is a variable of its own.
+            if let Some(own) = self.stored.range(k + 1..end).find(|k| self.looked_at.contains(k)) {
+                end = *own;
             }
             out.push((*k, end.max(k + 1)));
         }

@@ -208,7 +208,7 @@ pub struct Case {
 pub enum Stmt {
     Set(Var, Expr),
     /// Memory at the address gets the value.
-    Store(Ty, Expr, Expr),
+    Store(Ty, Expr, Expr, u32),
     /// So many bytes copied whole, as a structure is.
     CopyAll(u32, Expr, Expr),
     Do(Expr),
@@ -374,7 +374,7 @@ impl Stmt {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) => vec![a, b],
             Self::Return(e) => e.iter().collect(),
             _ => Vec::new(),
         }
@@ -383,7 +383,7 @@ impl Stmt {
     pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) => vec![a, b],
             Self::Return(e) => e.iter_mut().collect(),
             _ => Vec::new(),
         }

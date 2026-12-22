@@ -7,6 +7,7 @@ use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
 use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Ssa, Text, is_float};
 use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Ty, Un, Var, Who};
+use iced_x86::{Instruction, OpKind, Register};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Where something happens: a block, and the place in it.
@@ -193,7 +194,6 @@ fn leaves(s: &Ssa) -> Option<Ty> {
     let mut size = 4;
     for b in &s.blocks {
         if let End::Return { .. } = b.end {
-            use iced_x86::{OpKind, Register};
             let last = s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev().find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
             if last.is_some_and(|i| i.op0_register() == Register::AL && i.mnemonic() == iced_x86::Mnemonic::Mov) {
                 size = 1;
@@ -328,25 +328,25 @@ fn apart(e: &Expr) -> (Expr, i64) {
 /// both sides start at the place itself: that's how the compiler does it.
 ///
 /// `uses` counts where each variable is read: a word may go through one of its own.
-pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>) {
+pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instruction]) {
     // Bring each word's load to its store first, on a copy that's kept only if it helps.
     let mut trial = body.clone();
     let mut k = 0;
     while k < trial.len() {
-        if let Stmt::Store(_, _, Expr::Var(v)) = &trial[k]
+        if let Stmt::Store(_, _, Expr::Var(v), _) = &trial[k]
             && uses.get(v) == Some(&1)
             && let Some(j) = trial[..k].iter().rposition(|s| matches!(s, Stmt::Set(x, _) if x == v))
             && let Stmt::Set(_, e @ Expr::At(Ty::Int(..), _)) = &trial[j]
-            && let Stmt::Store(_, to, _) = &trial[k]
+            && let Stmt::Store(_, to, _, _) = &trial[k]
             && trial[j + 1..k].iter().all(|s| match s {
                 Stmt::Set(_, Expr::Call(_)) => false,
                 Stmt::Set(..) => true,
-                Stmt::Store(_, other, _) => apart(other).0 == apart(to).0,
+                Stmt::Store(_, other, _, _) => apart(other).0 == apart(to).0,
                 _ => false,
             })
         {
             let e = e.clone();
-            if let Stmt::Store(_, _, v) = &mut trial[k] {
+            if let Stmt::Store(_, _, v, _) = &mut trial[k] {
                 *v = e;
             }
             trial.remove(j);
@@ -356,7 +356,7 @@ pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>) {
     }
     let count = |b: &[Stmt]| b.iter().filter(|s| matches!(s, Stmt::CopyAll(..))).count();
     let before = count(body);
-    join_runs(&mut trial);
+    join_runs(&mut trial, code);
     if count(&trial) > before {
         *body = trial;
     }
@@ -406,24 +406,48 @@ fn reads(b: &[Stmt], v: Var) -> bool {
     found
 }
 
-fn join_runs(body: &mut Vec<Stmt>) {
-    let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32)> {
-        let Stmt::Store(t, to, Expr::At(u, from)) = s else { return None };
+/// How the program reached a copied word's two places: a register and how far from it.
+#[derive(Clone, Copy)]
+struct Reached {
+    to: (iced_x86::Register, i64),
+    from: (iced_x86::Register, i64),
+}
+
+fn reached(code: &[Instruction], at: u32) -> Option<Reached> {
+    let k = code.partition_point(|i| i.ip32() < at);
+    let store = code.get(k).filter(|i| i.ip32() == at && i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register)?;
+    let place = |i: &Instruction| (i.memory_index() == Register::None).then(|| (i.memory_base(), i64::from(i.memory_displacement32() as i32)));
+    let through = store.op1_register().full_register32();
+    let load = code[..k].iter().rev().take(24).find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == through)?;
+    (load.op1_kind() == OpKind::Memory).then_some(())?;
+    Some(Reached { to: place(store)?, from: place(load)? })
+}
+
+fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
+    let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32, Reached)> {
+        let Stmt::Store(t, to, Expr::At(u, from), at) = s else { return None };
         if t.size() != u.size() || t.is_float() || u.is_float() {
             return None;
         }
         let ((a, j), (b, k)) = (apart(to), apart(from));
-        Some((a, j, b, k, t.size()))
+        Some((a, j, b, k, t.size(), reached(code, *at)?))
+    };
+    // A register that points at the first word itself was made for the copy; one that points
+    // at the structure around it was not.
+    let whole = |(r, d): (Register, i64), logical: i64| -> Option<bool> {
+        if matches!(r, Register::ESP | Register::EBP | Register::None) { None } else if d == 0 { (logical != 0).then_some(true) } else { Some(false) }
     };
     let mut k = 0;
     while k < body.len() {
-        let Some((a, j, b, m, _)) = parts(&body[k]) else {
+        let Some((a, j, b, m, _, first)) = parts(&body[k]) else {
             k += 1;
             continue;
         };
         let (mut size, mut n) = (0, 0);
-        while let Some((c, x, d, y, s)) = body.get(k + n).and_then(parts) {
-            if c != a || d != b || x != j + size || y != m + size {
+        while let Some((c, x, d, y, s, r)) = body.get(k + n).and_then(parts) {
+            let to = r.to.1 == first.to.1 + size && (r.to.0 == first.to.0 || matches!(first.to.0, Register::ESP | Register::EBP));
+            let from = r.from.1 == first.from.1 + size && (r.from.0 == first.from.0 || matches!(first.from.0, Register::ESP | Register::EBP));
+            if c != a || d != b || x != j + size || y != m + size || !to || !from {
                 break;
             }
             size += i64::from(s);
@@ -432,9 +456,8 @@ fn join_runs(body: &mut Vec<Stmt>) {
                 break;
             }
         }
-        // One of the sides has to have been worked out first; both starting at a plain
-        // place says nothing, but then it's the same either way.
-        if n >= 2 && j == 0 && m == 0 || n >= 3 && (j == 0 || m == 0) {
+        let told = [whole(first.to, j), whole(first.from, m)];
+        if n >= 2 && size >= 4 && !told.contains(&Some(false)) {
             let s = Stmt::CopyAll(size as u32, add(a, j), add(b, m));
             body.splice(k..k + n, [s]);
         }
@@ -449,7 +472,7 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
         if s.resolve(eax) != id {
             return false;
         }
-        use iced_x86::{Mnemonic, OpKind, Register};
+        use iced_x86::Mnemonic;
         for i in s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev() {
             if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
                 return i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
@@ -1227,7 +1250,7 @@ impl<'a> Raise<'a> {
                             Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
                             e => e,
                         };
-                        list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e)));
+                        list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e, n.addr)));
                     }
                     Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
                     Kind::Text(Text::Copy) => {

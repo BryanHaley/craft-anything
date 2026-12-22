@@ -80,7 +80,7 @@ impl Program {
         let mut k = 0;
         while let Some(&entry) = list.get(k) {
             k += 1;
-            if tables.contains(&entry) || !p.image.is_code(entry) {
+            if p.starts_table(&tables, entry) || !p.image.is_code(entry) {
                 continue;
             }
             // Read on until a start that is a function of its own.
@@ -90,7 +90,7 @@ impl Program {
                 p.reach(&mut f, limit, &handlers);
                 let Some(&next) = list.get(k).filter(|n| **n == limit) else { break };
                 let own = p.called.contains(&next);
-                let table = tables.contains(&next) || f.tables.range(..=next).next_back().is_some_and(|(t, n)| next < t + 4 * n);
+                let table = p.starts_table(&tables, next) || f.tables.range(..=next).next_back().is_some_and(|(t, n)| next < t + 4 * n);
                 let aligned = next.is_multiple_of(16) && p.image.read(next - 1, 1).is_some_and(|b| matches!(b[0], 0x90 | 0xcc | 0xc3));
                 let into = p.jumps_past(&f, limit).is_some_and(|t| t > next || !aligned);
                 if own || !(table || into || handlers.contains(&next)) {
@@ -137,6 +137,13 @@ impl Program {
         self.called.extend(held);
         self.called.retain(|c| !handlers.contains(c));
         tables
+    }
+
+    /// Whether a table is here, or just past what fills the gap before it.
+    fn starts_table(&self, tables: &BTreeSet<u32>, at: u32) -> bool {
+        tables.range(at..at + 16).next().is_some_and(|t| {
+            *t == at || self.image.read(at, (*t - at) as usize).is_some_and(|b| decode(b, at).iter().all(|i| is_padding(i) || matches!(i.mnemonic(), Mnemonic::Lea | Mnemonic::Mov) && i.op0_register() == i.op1_register().max(i.memory_base())))
+        })
     }
 
     fn section_end(&self, va: u32) -> u32 {

@@ -32,7 +32,7 @@ pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
 }
 
 /// Changes to the tree that every function gets.
-fn shape_up(source: &mut tree::Source) {
+fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
     let mut uses: std::collections::HashMap<tree::Var, u32> = std::collections::HashMap::new();
     tree::each_expr(&source.body, &mut |e| {
         if let tree::Expr::Var(v) = e {
@@ -40,7 +40,7 @@ fn shape_up(source: &mut tree::Source) {
         }
     });
     let mut body = std::mem::take(&mut source.body);
-    tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses));
+    tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code));
     source.body = body;
 }
 
@@ -50,6 +50,6 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter) -> Option<String
     let raised = raise::raise(&ssa, &s.program, &s.shapes, raise::Choices { pointers: true, structures: true, object: true, ..raise::Choices::default() });
     let mut source = raised.source.clone();
     source.body = structure::structure(&s.program, &raised);
-    shape_up(&mut source);
+    shape_up(&mut source, &ssa.code);
     Some(print::print(&s.program, &source))
 }

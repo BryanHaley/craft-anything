@@ -264,7 +264,7 @@ impl Printer<'_> {
                 let t = format!("{} = {};", self.var(*v), self.as_type(e, t));
                 self.line(depth, &t);
             }
-            Stmt::Store(t, a, e) => {
+            Stmt::Store(t, a, e, _) => {
                 let t = format!("{} = {};", self.at(*t, a), self.as_type(e, *t));
                 self.line(depth, &t);
             }
