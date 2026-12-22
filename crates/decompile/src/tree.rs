@@ -247,6 +247,8 @@ pub struct Source {
     /// Every argument in order: its type, and the variable that is it when it's used.
     pub params: Vec<(Ty, Option<Var>)>,
     pub body: Vec<Stmt>,
+    /// The first argument is room for the object it hands back.
+    pub object: bool,
     /// Labels something jumps to.
     pub notes: BTreeMap<u32, String>,
 }

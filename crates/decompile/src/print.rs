@@ -13,6 +13,9 @@ struct Printer<'a> {
     args: BTreeMap<u32, Vec<Ty>>,
     /// Table slots called: offset, parameters and result, a class made for each.
     tables: Vec<(u32, Vec<Ty>, Ty)>,
+    /// Writing the constructor of the object that's handed back: `this` is the object, and the
+    /// function's own object is `self`.
+    inside: bool,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -21,7 +24,7 @@ pub fn function_name(a: u32) -> String {
 
 /// The whole file.
 pub fn print(p: &Program, s: &Source) -> String {
-    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), tables: Vec::new() };
+    let mut pr = Printer { p, s, out: String::new(), args: BTreeMap::new(), tables: Vec::new(), inside: false };
     pr.file();
     pr.out
 }
@@ -174,12 +177,47 @@ impl Printer<'_> {
         let gives = s.gives.unwrap_or(Ty::Void).name();
         let name = function_name(s.entry);
         let params: Vec<String> = s.params.iter().enumerate().map(|(k, (t, _))| format!("{} a{}", t.name(), k + 1)).collect();
+        if s.object {
+            self.handing_back(&params);
+            return;
+        }
         let params = params.join(", ");
         let _ = if s.member {
             writeln!(self.out, "\nstruct C_{:08x} {{ {gives} {name}({params}); }};\n\n{gives} C_{:08x}::{name}({params})\n{{", s.entry, s.entry)
         } else {
             writeln!(self.out, "\nextern \"C\" {gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
+        self.locals();
+        self.body(&s.body, 1);
+        self.out.push_str("}\n");
+    }
+
+    /// A function that hands back an object: the object's constructor does the work.
+    fn handing_back(&mut self, params: &[String]) {
+        let s = self.s;
+        let rest = params.get(1..).unwrap_or(&[]);
+        let names: Vec<&str> = rest.iter().filter_map(|p| p.rsplit_once(' ').map(|p| p.1)).collect();
+        let name = function_name(s.entry);
+        let class = format!("C_{:08x}", s.entry);
+        let owner = if s.member { vec![format!("{class} *self")] } else { Vec::new() };
+        let takes = owner.iter().chain(rest).cloned().collect::<Vec<_>>().join(", ");
+        let _ = writeln!(self.out, "\nstruct {class};\nstruct R {{ int w; __forceinline R({takes}); ~R(); }};");
+        if s.member {
+            let _ = writeln!(self.out, "struct {class} {{ R {name}({}); }};", rest.join(", "));
+        }
+        let _ = writeln!(self.out, "\nR::R({takes})\n{{");
+        self.inside = true;
+        self.locals();
+        self.body(&s.body, 1);
+        self.inside = false;
+        let me = if s.member { vec!["this"] } else { Vec::new() };
+        let gives = me.into_iter().chain(names).collect::<Vec<_>>().join(", ");
+        // With nothing to pass, parentheses would make it a declaration.
+        let _ = writeln!(self.out, "}}\n\nR {}{}{name}({})\n{{\n    return R({gives});\n}}", how(s.fast, s.stdcall), if s.member { format!("{class}::") } else { String::new() }, rest.join(", "));
+    }
+
+    fn locals(&mut self) {
+        let s = self.s;
         let mut used = BTreeSet::new();
         each_expr(&s.body, &mut |e| {
             if let Expr::Var(v) | Expr::Local(v, _) = e {
@@ -201,8 +239,6 @@ impl Printer<'_> {
                 Role::Local => writeln!(self.out, "    {} {n};", slot.ty.name()),
             };
         }
-        self.body(&s.body, 1);
-        self.out.push_str("}\n");
     }
 
     fn line(&mut self, depth: usize, text: &str) {
@@ -278,6 +314,7 @@ impl Printer<'_> {
                 self.line(depth, "}");
             }
             Stmt::Return(None) => self.line(depth, "return;"),
+            Stmt::Return(Some(_)) if self.inside => self.line(depth, "return;"),
             Stmt::Return(Some(e)) => {
                 let t = format!("return {};", self.as_type(e, self.s.gives.unwrap_or(INT)));
                 self.line(depth, &t);
@@ -330,8 +367,9 @@ impl Printer<'_> {
             Expr::Text(s, _) => wrap(format!("(int){}", quoted(s)), 11),
             Expr::Global(a) => wrap(format!("(int)g_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("(int){}", function_name(*a)), 11),
+            Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) => self.var(*v),
-            Expr::This => wrap("(int)this".to_string(), 11),
+            Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Local(v, k) => {
                 let n = self.var(*v);
                 let base = if self.is_param(*v) { format!("(int)&{n}") } else { format!("(int){n}") };
@@ -377,7 +415,7 @@ impl Printer<'_> {
         };
         let args = |from: usize| c.args.iter().enumerate().skip(from).map(|(k, a)| one(k, a)).collect::<Vec<_>>().join(", ");
         let me = |class: String| match c.args.first() {
-            Some(Expr::This) if class == format!("C_{:08x}", self.s.entry) && self.s.member => String::new(),
+            Some(Expr::This) if class == format!("C_{:08x}", self.s.entry) && self.s.member && !self.inside => String::new(),
             Some(o) => format!("(({class} *){})->", self.tight(o)),
             None => String::new(),
         };

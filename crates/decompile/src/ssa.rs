@@ -52,6 +52,8 @@ pub enum Kind {
     /// To the first input, the second.
     Store,
     Text(Text),
+    /// A mathematical function done by the processor.
+    Math(&'static str),
     /// The callee, then its arguments: `ecx`, `edx`, those on the floating-point stack, the
     /// stack's in order.
     Call(Box<Callee>),
@@ -116,6 +118,9 @@ pub struct Ssa {
     pub regs: Regs,
     /// Stores to `fs:[0]`: an exception frame is set up.
     pub guarded: bool,
+    /// Zeros put in slots nothing reads. The compiler does this when it hands back an object
+    /// that has a destructor.
+    pub zeroed: BTreeSet<i32>,
     moved: Vec<Id>,
 }
 
@@ -173,6 +178,7 @@ struct Build<'a> {
     /// The stack's addresses that are used for something besides a load or a store.
     escapes: BTreeSet<i32>,
     touched: BTreeMap<i32, u32>,
+    looked_at: BTreeSet<i32>,
 }
 
 /// Build a function's linked P-code.
@@ -202,6 +208,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
             at_end: vec![HashMap::new(); blocks.len()],
             regs,
             guarded: false,
+            zeroed: BTreeSet::new(),
             moved: Vec::new(),
         };
         let n = blocks.len();
@@ -219,6 +226,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
             wide: wide.clone(),
             escapes: BTreeSet::new(),
             touched: BTreeMap::new(),
+            looked_at: BTreeSet::new(),
         };
         b.run();
         b.s.settle();
@@ -226,6 +234,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter) -> Opt
         let next = b.extents();
         let more: BTreeSet<i32> = b.touched.iter().filter(|(_, n)| **n == 8).map(|(k, _)| *k).collect();
         if round == 2 || (next == objects && more == wide) {
+            let looked_at = std::mem::take(&mut b.looked_at);
+            b.s.zeroed.retain(|k| !looked_at.contains(k));
             return Some(b.s);
         }
         objects = next;
@@ -341,6 +351,19 @@ impl Ssa {
     fn compares(&self, addr: u32) -> bool {
         let k = self.code.partition_point(|i| i.ip32() < addr);
         self.code.get(k).is_some_and(|i| i.ip32() == addr && matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test))
+    }
+
+    /// An address the program worked out by itself, not as part of a load: `lea`, or `add` with
+    /// a number.
+    pub fn pointed(&self, id: Id) -> bool {
+        let n = self.node(id);
+        let k = self.code.partition_point(|i| i.ip32() < n.addr);
+        let Some(i) = self.code.get(k).filter(|i| i.ip32() == n.addr) else { return false };
+        match i.mnemonic() {
+            Mnemonic::Lea => i.memory_index() == Register::None,
+            Mnemonic::Add | Mnemonic::Sub => i.op0_kind() == OpKind::Register && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory,
+            _ => false,
+        }
     }
 
     /// The same value by a simpler way, or `id` itself.
@@ -506,7 +529,7 @@ impl Ssa {
                     return Some(self.stack(k, id));
                 }
                 // One constant, not two.
-                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c)) = (&akind, cb)
+                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) = (&akind, cb, self.pointed(a))
                     && let (x, Some(d)) = (sub(self, 0)?, self.constant(*ains.get(1)?))
                 {
                     let sum = self.number(c.wrapping_add(d), size, id);
@@ -1148,6 +1171,7 @@ impl Build<'_> {
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
         let at = self.s.resolve(at);
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
+            self.looked_at.insert(k);
             let t = self.touched.entry(k).or_default();
             *t = (*t).max(size);
             if !self.object_at(k) {
@@ -1177,6 +1201,10 @@ impl Build<'_> {
         let at = self.s.resolve(at);
         let size = self.s.nodes[v as usize].size;
         if let Kind::Stack(k) = self.s.nodes[at as usize].kind {
+            let i = self.s.code.partition_point(|i| i.ip32() < addr);
+            if k < 0 && size == 4 && self.s.constant(v) == Some(0) && self.s.code.get(i).is_some_and(|i| i.mnemonic() == Mnemonic::Mov) {
+                self.s.zeroed.insert(k);
+            }
             let t = self.touched.entry(k).or_default();
             *t = (*t).max(size);
             if !self.object_at(k) {
@@ -1237,7 +1265,7 @@ impl Build<'_> {
                 FlowControl::Interrupt | FlowControl::Exception => return,
                 _ => {}
             }
-            if self.string(&i) {
+            if self.string(&i) || self.math(&i) {
                 continue;
             }
             self.instruction(k, &i, b);
@@ -1320,6 +1348,55 @@ impl Build<'_> {
         if repeated {
             let zero = self.put(Kind::Const(0), Vec::new(), 4, addr);
             self.write(self.here, Loc::Reg(r.ecx), zero);
+        }
+        true
+    }
+
+    /// Floating-point instructions that are a library function's whole work.
+    fn math(&mut self, i: &Instruction) -> bool {
+        let regs = self.s.regs;
+        let addr = i.ip32();
+        let two = |n: &'static str| (n, 2);
+        // The number the logarithm is multiplied by says which logarithm it is.
+        let scale = |s: &Self| {
+            let k = s.s.code.partition_point(|c| c.ip32() < addr);
+            s.s.code.get(..k).unwrap_or(&[]).iter().rev().take(6).find_map(|c| match c.mnemonic() {
+                Mnemonic::Fldln2 => Some("log"),
+                Mnemonic::Fldlg2 => Some("log10"),
+                _ => None,
+            })
+        };
+        let (name, takes) = match i.mnemonic() {
+            Mnemonic::Fsin => ("sin", 1),
+            Mnemonic::Fcos => ("cos", 1),
+            Mnemonic::Fsqrt => ("sqrt", 1),
+            Mnemonic::Fabs => ("fabs", 1),
+            Mnemonic::Fpatan => two("atan2"),
+            Mnemonic::Fyl2x => match scale(self) {
+                Some(n) => two(n),
+                None => return false,
+            },
+            Mnemonic::Fptan => ("tan", 1),
+            _ => return false,
+        };
+        let mut st: Vec<Id> = (0..8).map(|n| self.read(self.here, regs.st(n))).collect();
+        let x = st.remove(0);
+        let mut ins = vec![x];
+        if takes == 2 {
+            let y = st.remove(0);
+            if name == "atan2" {
+                // `atan` puts a one there.
+                ins = vec![y, x];
+            }
+        }
+        let v = self.put(Kind::Math(name), ins, 10, addr);
+        st.insert(0, v);
+        if i.mnemonic() == Mnemonic::Fptan {
+            let one = self.put(Kind::Undef, Vec::new(), 10, addr);
+            st.insert(0, one);
+        }
+        for (n, v) in st.into_iter().take(8).enumerate() {
+            self.write(self.here, regs.st(n as u32), v);
         }
         true
     }

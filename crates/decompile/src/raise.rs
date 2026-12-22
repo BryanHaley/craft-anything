@@ -24,6 +24,12 @@ pub struct Choices {
     pub gives: Option<bool>,
     /// Repeat a computed value where it's used instead of keeping it in a variable.
     pub repeat: bool,
+    /// Keep an address the original worked out once and used more than once.
+    pub pointers: bool,
+    /// Copies of whole structures, where words next to each other are copied.
+    pub structures: bool,
+    /// Hands back an object with a destructor, when it looks like it.
+    pub object: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +125,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices) -> Raised 
         stdcall: proto.convention == Convention::Stdcall,
         params,
         body: Vec::new(),
+        object: choices.object && s.zeroed.iter().any(|k| *k != -4 || !s.guarded) && hands_back(&s),
         notes: BTreeMap::new(),
     };
     Raised { source, blocks, edges }
@@ -137,6 +144,9 @@ fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
     };
     if gives.is_none() || gives == Some(Ty::Int(1, true)) {
         let guess = leaves(s);
+        if gives.is_some() && guess == Some(INT) {
+            gives = guess;
+        }
         gives = match (choices.gives, gives) {
             (Some(false), _) => None,
             (Some(true), None) => guess.or(Some(INT)),
@@ -185,7 +195,8 @@ fn leaves(s: &Ssa) -> Option<Ty> {
         }
         let n = s.node(id);
         match &n.kind {
-            Kind::Undef | Kind::Entry(_) => return None,
+            Kind::Entry(l) if *l == Loc::Reg(s.regs.ecx) => some = true,
+            Kind::Undef | Kind::Entry(Loc::Reg(_)) => return None,
             Kind::Phi => todo.extend(&n.ins),
             Kind::Gave(_) => {}
             // Only its low byte was set.
@@ -197,6 +208,138 @@ fn leaves(s: &Ssa) -> Option<Ty> {
         }
     }
     some.then_some(Ty::Int(size, true))
+}
+
+/// Whether every return gives back the first stack argument: room the caller made.
+fn hands_back(s: &Ssa) -> bool {
+    let mut any = false;
+    s.blocks.iter().all(|b| match b.end {
+        End::Return { eax, .. } => {
+            any = true;
+            s.node(eax).kind == Kind::Entry(Loc::Slot(4))
+        }
+        End::Tail(_) => false,
+        _ => true,
+    }) && any
+}
+
+/// `memset` and `memcpy` of a number of bytes are done in words and then what's left over.
+fn join_texts(body: &mut Vec<Stmt>) {
+    let mut k = 0;
+    while k + 1 < body.len() {
+        let joined = match (&body[k], &body[k + 1]) {
+            (Stmt::Do(Expr::Call(a)), Stmt::Do(Expr::Call(b))) if a.who == b.who && matches!(a.who, Who::Named("memset" | "memcpy")) => match (&a.args[2], &b.args[2]) {
+                (Expr::Num(x, _), Expr::Num(y, _)) => Some((a.clone(), Expr::num(x + y))),
+                (x, Expr::Bin(Bin::And, n, three)) if **three == Expr::num(3) && in_words(x, n) => Some((a.clone(), (**n).clone())),
+                _ => None,
+            },
+            (Stmt::CopyAll(x, a, b), Stmt::CopyAll(y, ..)) if x.is_multiple_of(4) && *y < 4 => {
+                let c = Call { who: Who::Named("memcpy"), args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))], gives: Ty::Void, varargs: false, addr: 0 };
+                Some((Box::new(c), Expr::num(i64::from(x + y))))
+            }
+            _ => None,
+        };
+        match joined {
+            Some((mut c, n)) => {
+                if c.who == Who::Named("memset") {
+                    c.args[1] = one_byte(&c.args[1]);
+                }
+                c.args[2] = n;
+                body[k] = Stmt::Do(Expr::Call(c));
+                body.remove(k + 1);
+            }
+            None => k += 1,
+        }
+    }
+    for s in body {
+        if let Stmt::Do(Expr::Call(c)) = s
+            && c.who == Who::Named("memset")
+        {
+            c.args[1] = one_byte(&c.args[1]);
+        }
+    }
+}
+
+/// Whether `x` is `n` with its last two bits cleared: `(n >> 2) * 4`.
+fn in_words(x: &Expr, n: &Expr) -> bool {
+    let Expr::Bin(Bin::Mul, s, four) = x else { return false };
+    let Expr::Bin(Bin::Shr, m, two) = &**s else { return false };
+    let m = match &**m {
+        Expr::Cast(_, m) => m,
+        m => m,
+    };
+    **four == Expr::num(4) && **two == Expr::num(2) && *m == *n
+}
+
+/// The byte a word is made of when it's one byte four times.
+fn one_byte(e: &Expr) -> Expr {
+    if let Expr::Num(v, _) = e {
+        return Expr::num(v & 0xff);
+    }
+    let mut low = None;
+    let mut at = e;
+    while let Expr::Bin(Bin::Or, _, b) = at {
+        low = Some(&**b);
+        at = b;
+    }
+    match low {
+        Some(b) => b.clone(),
+        None => e.clone(),
+    }
+}
+
+/// A place in memory as what it's counted from and how far.
+fn apart(e: &Expr) -> (Expr, i64) {
+    match e {
+        Expr::Bin(Bin::Add, a, b) => match &**b {
+            Expr::Num(n, _) => ((**a).clone(), *n),
+            _ => (e.clone(), 0),
+        },
+        Expr::Bin(Bin::Sub, a, b) => match &**b {
+            Expr::Num(n, _) => ((**a).clone(), -*n),
+            _ => (e.clone(), 0),
+        },
+        Expr::Local(v, k) => (Expr::Local(*v, 0), i64::from(*k)),
+        e => (e.clone(), 0),
+    }
+}
+
+/// Words copied one after another from one place to another are a structure copied whole, when
+/// both sides start at the place itself: that's how the compiler does it.
+fn join_copies(body: &mut Vec<Stmt>) {
+    let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32)> {
+        let Stmt::Store(t, to, Expr::At(u, from)) = s else { return None };
+        if t.size() != u.size() || t.is_float() || u.is_float() {
+            return None;
+        }
+        let ((a, j), (b, k)) = (apart(to), apart(from));
+        Some((a, j, b, k, t.size()))
+    };
+    let mut k = 0;
+    while k < body.len() {
+        let Some((a, j, b, m, _)) = parts(&body[k]) else {
+            k += 1;
+            continue;
+        };
+        let (mut size, mut n) = (0, 0);
+        while let Some((c, x, d, y, s)) = body.get(k + n).and_then(parts) {
+            if c != a || d != b || x != j + size || y != m + size {
+                break;
+            }
+            size += i64::from(s);
+            n += 1;
+            if s < 4 && body.get(k + n).and_then(parts).is_some_and(|p| p.4 >= s) {
+                break;
+            }
+        }
+        // One of the sides has to have been worked out first; both starting at a plain
+        // place says nothing, but then it's the same either way.
+        if n >= 2 && j == 0 && m == 0 || n >= 3 && (j == 0 || m == 0) {
+            let s = Stmt::CopyAll(size as u32, add(a, j), add(b, m));
+            body.splice(k..k + n, [s]);
+        }
+        k += 1;
+    }
 }
 
 /// `mov eax, r` right before the return.
@@ -362,6 +505,7 @@ impl<'a> Raise<'a> {
             Kind::Op(_) if points.len() <= 1 => false,
             Kind::Op(op) => !self.cheap(id, *op),
             Kind::Text(_) => false,
+            Kind::Math(_) => phi || points.len() > 1,
         };
         self.keep[id as usize] = keep;
     }
@@ -372,7 +516,7 @@ impl<'a> Raise<'a> {
         let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
         match op {
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
-            OpCode::Int(IntOp::Add) if plain(1) => true,
+            OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
             _ if self.choices.repeat => true,
             OpCode::Bool(BoolOp::Negate) => true,
             _ => self.s.is_bool(id) && self.users[id as usize].iter().all(|u| matches!(u, User::End(_))),
@@ -635,6 +779,13 @@ impl<'a> Raise<'a> {
                 };
                 let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, addr: n.addr }));
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
+            }
+            Kind::Math(name) => {
+                let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
+                if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
+                    return Expr::Call(Box::new(Call { who: Who::Named("atan"), args: args[..1].to_vec(), gives: Ty::Float(8), varargs: false, addr: n.addr }));
+                }
+                Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, addr: n.addr }))
             }
             Kind::Store => Expr::num(0),
             Kind::Op(op) => self.op(n, *op),
@@ -1005,6 +1156,10 @@ impl<'a> Raise<'a> {
             }
             list.sort_by_key(|l| l.0);
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
+            join_texts(&mut body);
+            if self.choices.structures {
+                join_copies(&mut body);
+            }
             // What the blocks after this one expect in their variables.
             for t in &block.succs {
                 let next = &self.s.blocks[*t];

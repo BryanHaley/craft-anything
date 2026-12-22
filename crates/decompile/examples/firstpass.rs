@@ -23,6 +23,7 @@ fn main() {
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
+        "dump" => dump(&split),
         "shapes" => shapes(&split),
         "pcode" => pcode(&split, arg(2)),
         _ => eprintln!("list | score | show | pcode"),
@@ -178,4 +179,12 @@ fn write(s: &Split, dir: &Path, file: &str) {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
     }
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
+}
+
+/// Every function's instructions, one function a line.
+fn dump(s: &Split) {
+    for e in s.own() {
+        let list: Vec<String> = s.program.instructions(&s.program.functions[&e]).iter().map(ToString::to_string).collect();
+        println!("{e:08x} {}", list.join("; "));
+    }
 }

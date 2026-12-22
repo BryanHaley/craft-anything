@@ -34,7 +34,7 @@ pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
 fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter) -> Option<String> {
     let f = s.program.functions.get(&entry)?;
     let ssa = ssa::build(&s.program, f, &s.shapes, lifter)?;
-    let raised = raise::raise(&ssa, &s.program, &s.shapes, raise::Choices::default());
+    let raised = raise::raise(&ssa, &s.program, &s.shapes, raise::Choices { pointers: true, structures: true, object: true, ..raise::Choices::default() });
     let mut source = raised.source.clone();
     source.body = structure::structure(&s.program, &raised);
     Some(print::print(&s.program, &source))
