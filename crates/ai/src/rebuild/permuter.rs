@@ -391,6 +391,15 @@ fn body(toks: &[Tok], names: &[String]) -> Option<(usize, usize)> {
             while toks.get(at).is_some_and(|t| t.text == "const") {
                 at += 1;
             }
+            // A constructor's members before its body: `: Base(a), m_p(0)`.
+            if toks.get(at).is_some_and(|t| t.text == ":") {
+                while let Some(open) = (at + 1..toks.len()).find(|i| matches!(toks[*i].text.as_str(), "(" | "{" | ";")).filter(|i| toks[*i].text == "(") {
+                    at = close_of(toks, open)? + 1;
+                    if toks.get(at).is_none_or(|t| t.text != ",") {
+                        break;
+                    }
+                }
+            }
             if toks.get(at).is_some_and(|t| t.text == "{") {
                 return Some((at, close_of(toks, at)?));
             }
@@ -1027,6 +1036,14 @@ mod tests {
             }
             assert!(out.starts_with("struct S { int a; };\nint __fastcall F(struct S *s, int n)\n{"), "{} changed the head:\n{out}", kind.name());
         }
+    }
+
+    /// A constructor's body is found past the members it starts with, which stay as they are.
+    #[test]
+    fn a_constructors_body_is_found_past_its_members() {
+        let code = "class T { public: T(int a); int x; int y; };\nT::T(int a)\n\t: Base(a, (1 + 2)), x(0)\n{\n\tx = a;\n\ty = 2;\n}";
+        let (said, now) = (1..200).find_map(|n| rewrite(code, &["T".to_string()], Kind::StatementOrder, &mut Rng::new(n))).expect("a rewrite");
+        assert!(now.contains(": Base(a, (1 + 2)), x(0)") && now.find("y = 2") < now.find("x = a"), "{said}: {now}");
     }
 
     /// Operands swap only where the operator binds them alone: `x - a + b` keeps its order.
