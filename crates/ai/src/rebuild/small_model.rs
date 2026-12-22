@@ -1026,9 +1026,15 @@ pub(super) fn build_answer(
             "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
         );
     }
-    if let Built::Scored { broke, .. } = &built
-        && !broke.is_empty()
+    if let Built::Scored { broke, .. } = &mut built
+        && let Some(last) = broke.last_mut()
     {
+        // What it changed that they share: FDNY's models gave CString another shape in answer after
+        // answer, told only which functions came out worse.
+        if !spliced.changed.is_empty() {
+            let changed: Vec<&str> = spliced.changed.iter().map(|k| k.strip_prefix("decl ").unwrap_or(k)).collect();
+            last.push_str(&format!(" (this answer changed the shared declarations of {})", changed.join(", ")));
+        }
         let _ = before.put_back();
     }
     built
