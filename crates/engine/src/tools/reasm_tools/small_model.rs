@@ -788,6 +788,15 @@ pub struct DataRef {
     pub declaration: Option<String>,
 }
 
+/// A function of another library's the brief's function calls, through the pointer the system puts
+/// at `address` for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRef {
+    pub address: u64,
+    pub name: String,
+    pub library: Option<String>,
+}
+
 /// A constant the function reads from the program's read-only data by its address.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Constant {
@@ -855,6 +864,8 @@ pub struct Brief {
     pub calls: Vec<Callee>,
     /// The data it reads or writes directly, by the names to declare them with.
     pub data: Vec<DataRef>,
+    /// The functions it calls that the system or another library has.
+    pub imports: Vec<ImportRef>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1148,9 +1159,15 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         let convention = split_fn.and_then(|f| super::hybrid::calling_convention_of(&folder.join(&f.file)));
         calls.push(Callee { address, name, state, convention, prototype });
     }
-    let data: Vec<DataRef> = data_used(&asm)
-        .iter()
-        .filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+    let used: Vec<u64> = data_used(&asm).iter().filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+    // A pointer the system fills in is a function with a name: listed as data, FDNY's builder
+    // guessed at what `DAT_10015124` was for sixteen answers, and it was USER32's SetRect.
+    let slots = super::hybrid::imports_of(folder);
+    let imports: Vec<ImportRef> =
+        used.iter().filter_map(|a| slots.get(a).map(|(name, library)| ImportRef { address: *a, name: name.clone(), library: library.clone() })).collect();
+    let data: Vec<DataRef> = used
+        .into_iter()
+        .filter(|a| !slots.contains_key(a))
         .map(|a| match table.get(&a).filter(|n| n.from != NameFrom::Split) {
             Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone() },
             None => DataRef { address: a, name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")), declaration: None },
@@ -1190,6 +1207,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
+        imports,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
         compiler,

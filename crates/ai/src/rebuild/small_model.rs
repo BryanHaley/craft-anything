@@ -652,6 +652,12 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
             }
         }
     }
+    if !b.imports.is_empty() {
+        p.push_str("\nThe functions of the system's and other libraries it calls, each through the pointer at the address given (`call *A_…`, or the pointer read into a register that is called). Call each by its own name, declared as its library's header has it (its parameters, its calling convention and `__declspec(dllimport)` where the compiler has that, or `#include` that header); never declare the pointer:\n");
+        for i in &b.imports {
+            p.push_str(&format!("- {} at {:#x}{}\n", i.name, i.address, i.library.as_ref().map(|l| format!(", from {l}")).unwrap_or_default()));
+        }
+    }
     if !b.data.is_empty() {
         p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
         for d in &b.data {

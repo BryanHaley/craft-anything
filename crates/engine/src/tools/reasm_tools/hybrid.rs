@@ -2154,6 +2154,14 @@ fn import_names(undefined: &str) -> Option<[&str; 2]> {
     Some([full, plain.split('@').next().unwrap_or(plain)])
 }
 
+/// The functions the original of the split at `folder` imports, by the slot each is called through:
+/// its name and the library it is from. One imported by number has none to give.
+pub(super) fn imports_of(folder: &Path) -> BTreeMap<u64, (String, Option<String>)> {
+    let Ok(data) = std::fs::read(folder.join("original.bin")) else { return BTreeMap::new() };
+    let Ok(b) = craft_anything_formats::parse_binary(&data) else { return BTreeMap::new() };
+    b.imports.into_iter().filter(|i| i.ordinal.is_none() && !i.name.is_empty()).filter_map(|i| Some((i.slot?, (i.name, i.library)))).collect()
+}
+
 fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(String, String)> {
     let wanted: Vec<(&String, [&str; 2])> = undefined.iter().filter_map(|u| Some((u, import_names(u)?))).collect();
     if wanted.is_empty() {
