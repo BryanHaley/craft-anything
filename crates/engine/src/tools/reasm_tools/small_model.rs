@@ -550,11 +550,18 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
         .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
         .map(|i| (i.key.clone(), old[i.start..i.end].trim().to_string()))
         .collect();
+    // C++ has one type of a name, whether it is written `class` or `struct`: kept as two, FDNY's
+    // CDebugStream was redefined and nothing that included matched.h compiled.
+    let named = |k: &str| k.strip_prefix("class ").or_else(|| k.strip_prefix("struct ")).map(str::to_string);
     let mut changed = Vec::new();
     for (key, text) in new {
-        match kept.iter_mut().find(|(k, _)| k == key) {
+        let same = |k: &str| k == key || named(k).is_some_and(|n| named(key) == Some(n));
+        match kept.iter_mut().find(|(k, _)| same(k)) {
             Some((_, was)) if was == text => {}
-            Some((_, was)) => {
+            // Naming the type again takes nothing from it.
+            Some((k, was)) if k != key && was.contains('{') && !text.contains('{') => {}
+            Some((k, was)) => {
+                k.clone_from(key);
                 *was = text.clone();
                 changed.push(key.clone());
             }
@@ -2035,6 +2042,10 @@ mod tests {
         assert!(changed.is_empty());
         let (h2, changed) = merge_header(&h, &[("struct T".into(), "struct T { int a; int b; };".into()), ("decl f".into(), "int f(void);".into())]);
         assert_eq!(changed, ["struct T"]);
+        // The same type written `class` takes its place; only naming it leaves it as it is.
+        let (h3, _) = merge_header(&h2, &[("class T".into(), "class T { public: int c; };".into())]);
+        assert!(h3.contains("class T {") && !h3.contains("struct T {"), "{h3}");
+        assert!(merge_header(&h3, &[("struct T".into(), "struct T;".into())]).0.contains("class T {"));
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
