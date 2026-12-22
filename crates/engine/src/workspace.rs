@@ -720,7 +720,7 @@ impl Default for SmallModelMode {
 
 /// Small model mode's swarm: `workers` models translate functions in parallel with the lead, each
 /// on its own copy of the split; the lead then merges their answers into the build in the
-/// program's order, as if it had answered each itself, and redoes any that don't hold up there.
+/// program's order, as if it had answered each itself, and any that don't hold up there are done again in the next round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SwarmMode {
     /// Workers beside the lead (1 to [`MAX_SWARM_WORKERS`]).

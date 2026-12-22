@@ -382,7 +382,7 @@ pub(super) fn session(
                     format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(&why, ERRORS_BYTES))
                 }
                 Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
-                    "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched more before or no longer compiles, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
+                    "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
                     broke.join(", ")
                 ),
                 Built::Scored { matched, out_of, difference, .. } => {
@@ -867,11 +867,19 @@ pub(super) fn built_from(v: &Value, entry: &str, before: &BTreeMap<String, u64>)
         return Built::Failed("It built, but it couldn't be scored: the build has no function at its place.".into());
     };
     let now: BTreeMap<&str, u64> = functions.iter().filter_map(|f| Some((f["entry"].as_str()?, f["matched"].as_u64().unwrap_or(0)))).collect();
+    // Each with what became of it: told only which, FDNY's models broke the same three functions
+    // four answers in a row.
     let broke = before
         .iter()
         .filter(|(e, m)| e.as_str() != entry && now.get(e.as_str()).copied().unwrap_or(0) < **m)
-        .map(|(e, _)| {
-            functions.iter().find(|f| f["entry"].as_str() == Some(e)).and_then(|f| f["symbol"].as_str()).map_or_else(|| e.clone(), |s| format!("{s} ({e})"))
+        .map(|(e, m)| {
+            let at = |list: &str| v[list].as_array().and_then(|a| a.iter().find(|f| f["entry"].as_str() == Some(e)));
+            let name = at("functions").or_else(|| at("set_aside")).and_then(|f| f["symbol"].as_str().or_else(|| f["name"].as_str()));
+            let name = name.map_or_else(|| e.clone(), |s| format!("{s} ({e})"));
+            if let Some(why) = at("set_aside").and_then(|f| f["why"].as_str()) {
+                return format!("{name}, which no longer compiles: {}", cut(error_line(why), 200));
+            }
+            now.get(e.as_str()).map_or_else(|| name.clone(), |n| format!("{name}, {n} instructions matching where {m} did"))
         })
         .collect();
     Built::Scored { matched, out_of, difference: f.get("first_difference").filter(|d| !d.is_null()).cloned(), broke }
@@ -1211,7 +1219,7 @@ impl Worker {
                 }
             }
             let Some((split, next)) = picked else { break };
-            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened, None)?);
+            lines.push(self.small_model_function(ws, small, &split, &next, &mut opened)?);
         }
         if lines.is_empty() {
             return Err(self.small_model_over(&splits, small.attempts));
@@ -1254,7 +1262,6 @@ impl Worker {
         split: &Split,
         next: &sm::Next,
         opened: &mut Option<PathBuf>,
-        hint: Option<&str>,
     ) -> Result<String, ToolError> {
         let folder = split.folder.clone();
         let entry = format!("{:#x}", next.entry);
@@ -1283,11 +1290,7 @@ impl Worker {
         let brief = sm::brief(&folder, next)?;
         let pseudo = self.small_model_pseudo(split, next, opened);
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
-        // A swarm's merge hands the lead a worker's answer that didn't hold up in the build.
-        let note = match (small_model_note(ws), hint) {
-            (Some(n), Some(h)) => Some(format!("{n}\n\n{h}")),
-            (n, h) => n.or_else(|| h.map(str::to_string)),
-        };
+        let note = small_model_note(ws);
         let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
@@ -1405,7 +1408,7 @@ impl Worker {
             }
         };
         let about = json!({
-            "lane": if hint.is_some() { "lead (redoing a swarm worker's answer)" } else { "lead" },
+            "lane": "lead",
             "backend": backend,
             "model": usage_seen.last().map(|(_, m)| m.clone()),
             "effort": small.level.unwrap_or(effort).as_str(),
@@ -1899,8 +1902,18 @@ mod tests {
         ]});
         assert_eq!(
             built_from(&v, "0x30", &before),
-            Built::Scored { matched: 5, out_of: 9, difference: Some(json!({"index": 5})), broke: vec!["Other (0x10)".into(), "0x40".into()] }
+            Built::Scored {
+                matched: 5,
+                out_of: 9,
+                difference: Some(json!({"index": 5})),
+                broke: vec!["Other (0x10), 3 instructions matching where 4 did".into(), "0x40".into()]
+            }
         );
+        // One that no longer compiles is said with its error.
+        let mut worse = v.clone();
+        worse["set_aside"] = json!([{"entry": "0x40", "symbol": "Third", "why": "it failed:\nx.c(3) : error C2039: 'a' : is not a member of 'T'"}]);
+        let Built::Scored { broke, .. } = built_from(&worse, "0x30", &before) else { panic!("scored") };
+        assert!(broke[1].starts_with("Third (0x40), which no longer compiles") && broke[1].contains("C2039"), "{broke:?}");
         let aside = json!({"built": true, "functions": [], "set_aside": [{"entry": "0x30", "why": "C2143: syntax error"}]});
         assert_eq!(built_from(&aside, "0x30", &BTreeMap::new()), Built::Failed("C2143: syntax error".into()));
         let link = json!({"built": false, "summary": "The hybrid build failed", "why": "undefined symbol", "undefined": ["_Foo"]});

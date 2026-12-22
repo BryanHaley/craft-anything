@@ -1,7 +1,7 @@
 //! Small model mode's swarm: the lead model and its workers translate functions at the same time,
 //! each on its own copy of the split, then the lead merges their answers into the build in the
-//! program's order, as if it had answered each itself, and redoes in a session of its own any
-//! that doesn't hold up beside the others.
+//! program's order, as if it had answered each itself, and any that
+//! does not hold up beside the others is done again by a lane in the next round.
 //!
 //! A hybrid build runs in an engine's session lock, so each lane builds in an engine of its own
 //! (the project opened in a session with the run's settings), in a copy of each split under the
@@ -48,6 +48,25 @@ struct Answered {
     /// its turns.
     #[serde(default)]
     cycle: bool,
+    /// Why the merge put it back: the next round gives the function to a lane again, with this
+    /// answer and what it broke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    put_back: Option<String>,
+    /// It is an answer to that: put back again, the function is left as it was.
+    #[serde(default)]
+    redone: bool,
+}
+
+impl Answered {
+    /// What a lane that takes the function again is told of this answer.
+    fn told(&self) -> Option<String> {
+        let what = self.put_back.as_deref()?;
+        let (m, o) = self.best.unwrap_or((0, 0));
+        Some(format!(
+            "\nAnother session answered this function with the C below, which came to {m} of {o} instructions on its own, but in the build beside the functions answered at the same time it {what}. Write it so it holds up with the declarations as they are now.\n```c\n{}\n```\n",
+            self.code.as_deref().unwrap_or_default().trim_end()
+        ))
+    }
 }
 
 fn read_answered(folder: &Path) -> BTreeMap<String, Answered> {
@@ -83,6 +102,8 @@ struct Job {
     brief: sm::Brief,
     /// The decompiler's source as an answer, built before the first session's model is asked.
     decompiled: Option<String>,
+    /// The function's answer the merge put back, when this is to do it again.
+    again: Option<Answered>,
 }
 
 /// What a lane's model used, and why it stopped early, if it did.
@@ -400,11 +421,12 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let mut failed = None;
         // 1 and 2: the first session, from the decompiler's C, unless an earlier round gave it one.
         if job.first {
-            match sitting("", slot, level, &job.text, &job.brief, "") {
+            let more = job.again.as_ref().and_then(Answered::told).unwrap_or_default();
+            match sitting("", slot, level, &(job.text.clone() + &more), &job.brief, &more) {
                 Ok(ended) => {
                     answers += ended.answers;
                     impossible.clone_from(&ended.impossible);
-                    let a = about("first session", slot, level, &ended, last_model(&usage));
+                    let a = about(if job.again.is_some() { "redo session" } else { "first session" }, slot, level, &ended, last_model(&usage));
                     smm::keep_transcript(records, split, &job.next, &ended.messages, a);
                 }
                 Err(e) => failed = Some(e),
@@ -459,7 +481,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         }
         // 4: the second session, from the best so far, told what changed and every difference.
         // A pause before it leaves the cycle unfinished: a later round starts from here.
-        let due = failed.is_none() && impossible.is_none() && !exact(&best);
+        // A function done again has had its second session, unless a pause came before it.
+        let due = failed.is_none() && impossible.is_none() && !exact(&best) && !job.again.as_ref().is_some_and(|a| a.cycle);
         let paused = due && quiet.load(Ordering::SeqCst);
         if due && !paused {
             let now = best.borrow().clone();
@@ -527,6 +550,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             code: best.map(|(_, code)| code),
             impossible,
             cycle: !paused,
+            put_back: None,
+            redone: job.again.is_some(),
         };
         let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = read_answered(&split.folder);
@@ -608,12 +633,28 @@ impl Worker {
             let tried = smm::read_record(&split.folder);
             let answered = read_answered(&split.folder);
             let mut picked = std::collections::BTreeSet::new();
+            // Those the last merge put back come first.
+            let mut again: Vec<u64> = answered
+                .iter()
+                .filter(|(_, a)| a.put_back.is_some())
+                .rev()
+                .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
+                .collect();
             while jobs.len() < most {
                 let done = |e: u64| {
                     let key = format!("{e:#x}");
                     picked.contains(&e) || answered.contains_key(&key) || tried.get(&key).is_some_and(|t| smm::had_its_turns(t, small.attempts))
                 };
-                let Some(next) = sm::next_function(&split.folder, &done)? else { break };
+                let next = match again.pop() {
+                    Some(at) => {
+                        let Some(next) = pending(&split.folder, at)? else { continue };
+                        next
+                    }
+                    None => {
+                        let Some(next) = sm::next_function(&split.folder, &done)? else { break };
+                        next
+                    }
+                };
                 picked.insert(next.entry);
                 if next.source.is_none() {
                     record(&split.folder, &next, small.attempts, "none compiled", None, false)?;
@@ -636,11 +677,14 @@ impl Worker {
                 // A function an earlier round gave a session (before the cycle) starts at the
                 // permuter from its C, when it has some.
                 let sessions = tried.get(&format!("{:#x}", next.entry)).map_or(0, |t| t.sessions);
-                let first = sessions == 0 || !next.in_c || brief.current.is_none();
+                let again = answered.get(&format!("{:#x}", next.entry)).cloned();
+                let first = again.is_some() || sessions == 0 || !next.in_c || brief.current.is_none();
                 let current = if first { None } else { brief.current.clone() };
-                let decompiled =
-                    pseudo.as_deref().filter(|_| first && !next.in_c).and_then(|p| smm::decompiled_answer(p, &brief.symbol, lookup::language(brief.language)));
-                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, brief, decompiled });
+                let decompiled = pseudo
+                    .as_deref()
+                    .filter(|_| first && !next.in_c && again.is_none())
+                    .and_then(|p| smm::decompiled_answer(p, &brief.symbol, lookup::language(brief.language)));
+                jobs.push(Job { split: i, next, text, names, first, current, pseudo, persons, note, brief, decompiled, again });
             }
         }
         Ok(jobs)
@@ -724,7 +768,6 @@ impl Worker {
     /// still doesn't hold up gets a session of the lead's own, shown the lane's answer.
     fn swarm_merge(&mut self, ws: &mut Workspace, small: &mut SmallModel, splits: &[Split]) -> Result<Vec<String>, ToolError> {
         let mut lines = Vec::new();
-        let mut opened = None;
         let records = ws.records_dir();
         // One line per decision in the records' merges.jsonl: which lane's answer, and what the
         // lead did with it and why.
@@ -744,10 +787,14 @@ impl Worker {
             // Each with the function as the split had it before the merge: one that matches once
             // merged is no longer pending.
             let mut placed: Vec<(sm::Next, Answered)> = Vec::new();
+            // What stays for the next round: answers put back, now or before, to be done again.
+            let mut left: BTreeMap<String, Answered> = BTreeMap::new();
             for (entry, a) in &answered {
                 let Some(at) = u64::from_str_radix(entry.trim_start_matches("0x"), 16).ok() else { continue };
                 let Some(next) = pending(base, at)? else { continue };
-                if let Some(why) = &a.impossible {
+                if a.put_back.is_some() {
+                    left.insert(entry.clone(), a.clone());
+                } else if let Some(why) = &a.impossible {
                     record(base, &next, small.attempts, "can't be C", None, a.cycle)?;
                     log(&next, &split.module, a, "left in assembly", None, why);
                     lines.push(format!("{}: {why} It stays in assembly", label(&next)));
@@ -771,7 +818,6 @@ impl Worker {
             }
             placed.sort_by_key(|(next, _)| next.entry);
             let together = self.swarm_merge_together(base, &placed)?;
-            let mut redo: Vec<(u64, Answered, String)> = Vec::new();
             let mut put_back_any = false;
             for (found, a) in &placed {
                 let at = &found.entry;
@@ -799,8 +845,17 @@ impl Worker {
                                 Built::Failed(why) => format!("didn't build: {}", smm::cut(smm::error_line(&why), 300)),
                                 Built::Impossible(why) => why,
                             };
-                            log(&next, &split.module, a, "put back; the lead redoes it", None, &what);
-                            redo.push((*at, a.clone(), what));
+                            if a.redone {
+                                // Its second time: as many turns as a function gets.
+                                let had = next.score.filter(|_| next.in_c);
+                                record(base, &next, small.attempts, if had.is_some() { "best kept" } else { "didn't hold up" }, had, a.cycle)?;
+                                log(&next, &split.module, a, "put back again; left as it was", had, &what);
+                                lines.push(format!("{}: {}'s answer {what} in the merge again, so it was left as it was", label(&next), who(a.lane)));
+                            } else {
+                                log(&next, &split.module, a, "put back; done again next round", None, &what);
+                                lines.push(format!("{}: {}'s answer {what} in the merge, so the next round does it again", label(&next), who(a.lane)));
+                                left.insert(format!("{at:#x}"), Answered { put_back: Some(what), ..a.clone() });
+                            }
                             None
                         }
                     }
@@ -828,29 +883,7 @@ impl Worker {
             if put_back_any {
                 let _ = self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()}));
             }
-            // Those to redo stay until they are: a pause before then leaves them for the next
-            // round's merge (FDNY's lost six functions' best answers to one).
-            let mut left: BTreeMap<String, Answered> = redo.iter().map(|(at, a, _)| (format!("{at:#x}"), a.clone())).collect();
             write_answered(base, &left)?;
-            for (at, a, what) in redo {
-                if self.quiet.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Some(next) = pending(base, at)? else {
-                    left.remove(&format!("{at:#x}"));
-                    write_answered(base, &left)?;
-                    continue;
-                };
-                let (m, o) = a.best.unwrap_or((0, 0));
-                let hint = format!(
-                    "Another session answered this function with the C below, which came to {m} of {o} instructions on its own, but in the build beside the functions answered at the same time it {what}. Write it so it holds up with the declarations as they are now.\n\n```c\n{}\n```",
-                    a.code.as_deref().unwrap_or_default()
-                );
-                let line = self.small_model_function(ws, small, split, &next, &mut opened, Some(&hint))?;
-                left.remove(&format!("{at:#x}"));
-                write_answered(base, &left)?;
-                lines.push(format!("{line} (redone by the lead after {}'s answer {what} in the merge)", who(a.lane)));
-            }
         }
         Ok(lines)
     }
@@ -963,6 +996,18 @@ mod tests {
             let about: Value = serde_json::from_slice(&std::fs::read(dir.join("about").join(s.file_name())).unwrap()).unwrap();
             assert!(about["lane"].is_string() && about["entry"] == "0x1000", "{about}");
         }
+    }
+
+    /// An answer the merge put back is told to the lane that does it again, with what it broke; one
+    /// written before that was kept is read as not put back.
+    #[test]
+    fn a_put_back_answer_is_told_to_the_next_lane() {
+        let old: Answered =
+            serde_json::from_str(r#"{"names": ["f"], "lane": 1, "answers": 8, "code": "int f(void) { return 1; }", "best": [5, 9], "matched": false}"#)
+                .unwrap();
+        assert!(old.told().is_none() && !old.redone);
+        let told = Answered { put_back: Some("broke g (0x20)".into()), ..old }.told().unwrap();
+        assert!(told.contains("5 of 9") && told.contains("broke g (0x20)") && told.contains("return 1;"), "{told}");
     }
 
     /// A merge that doesn't hold up puts the split back: changed files as they were, new ones gone.

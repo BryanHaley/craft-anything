@@ -511,7 +511,7 @@ pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::worksp
     }
     ui.label(
         RichText::new(tr(
-            "Workers translate functions at the same time as the model above, each on its own copy of the split. The model above then merges their answers into the build in the program's order and redoes any that don't hold up there.",
+            "Workers translate functions at the same time as the model above, each on its own copy of the split. The model above then merges their answers into the build in the program's order and any that don't hold up there are done again in the next round.",
         ))
         .size(theme::SMALL)
         .color(t.text_faint),
