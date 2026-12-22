@@ -389,7 +389,8 @@ pub fn in_split_names(folder: &Path, source: &str, types: &[(&str, &str)]) -> St
             rest = &rest[c..];
             continue;
         }
-        let name = &rest[..word];
+        // Ghidra puts a `_` before data it reads at another width than it is defined at.
+        let name = rest[..word].strip_prefix('_').filter(|n| n.starts_with("DAT_")).unwrap_or(&rest[..word]);
         rest = &rest[word..];
         let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
@@ -2217,6 +2218,8 @@ mod tests {
         // The decompiler's source goes by them too, and data nothing declares is declared.
         let named = in_split_names(d.path(), "uint f(void) { FUN_0043d300(DAT_004a1234); return DAT_004a9999 + DAT_004a9999; }", &[("uint", "unsigned int")]);
         assert!(named.contains("unsigned int f(void)"), "{named}");
+        let wider = in_split_names(d.path(), "int f(void) { return _DAT_004a9999 + _DAT_004a1234; }", &[]);
+        assert!(wider.contains("extern int DAT_004a9999;") && wider.contains("return DAT_004a9999 + g_Camera;"), "{wider}");
         assert!(named.contains("Camera_Reset(g_Camera)") && named.matches("extern int DAT_004a9999;").count() == 1, "{named}");
         assert!(!named.contains("extern int g_Camera") && !named.contains("DAT_004a1234"), "it has its own declaration: {named}");
         // A link by those names: plain ones from the table, before any build.
