@@ -8,6 +8,7 @@
 
 pub mod cancel;
 pub mod capture;
+pub mod debug;
 pub mod display;
 pub mod fs;
 pub mod process;
