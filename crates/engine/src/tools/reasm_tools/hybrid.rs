@@ -881,8 +881,9 @@ fn machine_shaped(source: &Path, symbol: &str) -> Option<String> {
     // A dereference of a cast pointer with a number added, either side of the cast.
     let raw = regex::Regex::new(r"\*\s*\(\s*\(?\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)?\s*\*+\s*\)\s*\(?\s*[A-Za-z_][\w.>-]*\s*\)?\s*[+-]\s*(?:0x[0-9A-Fa-f]+|\d+)").ok()?;
     let found: Vec<usize> = raw.find_iter(body).map(|m| m.start()).collect();
-    // A cast to a pointer to a pointer to a function: `*(int (__stdcall **)(int))(…)`.
-    let through_table = regex::Regex::new(r"\(\s*(?:\w+\s+)*\w*\s*\*?\s*\(\s*(?:\w+\s+)?\*\s*\*\s*\)\s*\(").ok()?;
+    // A cast to a pointer to a function, or to a pointer to one: `(int (__stdcall *)(int))(…)`,
+    // `*(int (__stdcall **)(int))(…)`.
+    let through_table = regex::Regex::new(r"\(\s*(?:\w+\s+)*\w*\s*\*?\s*\(\s*(?:\w+\s+)?\*\s*\*?\s*\)\s*\(").ok()?;
     if found.len() > RAW_OFFSETS_ALLOWED {
         return Some(format!(
             "{}:{} and {} more places read or write memory at a raw offset from a cast pointer{}",
@@ -3061,6 +3062,9 @@ mod tests {
         let real = d.path().join("real.c");
         std::fs::write(&real, "typedef struct Driver { int a, b, width; } Driver;\nint g(Driver *drv);\nint g(Driver *drv)\n{\n    drv->a = 1;\n    drv->b = 2;\n    return drv->width; /* was edi + 0x18 */\n}\n").unwrap();
         assert_eq!(machine_shaped(&real, "g"), None);
+        let call = |at: &str| format!("    v6 = ((HRESULT (__stdcall *)(int, DWORD))(*((unsigned int *)v5) + {at}))(v5, 8);\n");
+        std::fs::write(&calls, format!("int g(int v5)\n{{\n    int v6;\n{}{}{}    return v6;\n}}\n", call("0x50"), call("0x54"), call("0x58"))).unwrap();
+        assert!(machine_shaped(&calls, "g").is_some_and(|w| w.contains("table->Method")));
         // A width called `cx` is Windows' own word for it; `al`, `cl` and `dx` together aren't names.
         let sizes = d.path().join("sizes.c");
         std::fs::write(
