@@ -61,7 +61,7 @@ pub struct SearchBytesParams {
     /// Text to find (exact, case-sensitive).
     #[serde(default)]
     pub text: Option<String>,
-    /// How `text` is encoded in the file: utf8, utf16le or both (default).
+    /// How `text` is encoded in the file.
     #[serde(default)]
     pub encoding: TextEncoding,
     /// First match of the page (0-based).
