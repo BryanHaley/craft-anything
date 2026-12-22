@@ -167,6 +167,8 @@ pub(super) struct Hands<'a> {
     /// Where an order of the best answer's locals that matches turns up while the model writes
     /// ([`Shuffler`]).
     pub found: Option<Found>,
+    /// The score of the C the brief gives as the function's so far: an answer below it is no better.
+    pub start: Option<(u64, u64)>,
     /// The first message of a conversation that starts over ([`FLAT_ANSWERS`]).
     pub start_over: &'a mut dyn FnMut(&StartOver<'_>) -> String,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
@@ -248,7 +250,7 @@ pub(super) fn session(
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, first, found, start_over, wait } = hands;
+    let Hands { build, look_up, heard, language, first, found, start, start_over, wait } = hands;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -371,14 +373,23 @@ pub(super) fn session(
                 ),
                 Built::Scored { matched, out_of, difference, .. } => {
                     let told = difference.as_ref().map(difference_text).unwrap_or_default();
-                    better = best.as_ref().is_none_or(|b| share(matched, out_of) > share(b.matched, b.out_of));
-                    if better {
+                    // Against the C it was given too: told that 151 was its best, FDNY's session on a
+                    // function that stood at 172 was sent back to the worse one.
+                    let now = share(matched, out_of);
+                    let given_better = start.filter(|(m, o)| best.as_ref().is_none_or(|b| share(*m, *o) >= share(b.matched, b.out_of)));
+                    let highest = best.as_ref().is_none_or(|b| now > share(b.matched, b.out_of));
+                    better = highest && given_better.is_none_or(|(m, o)| now > share(m, o));
+                    if highest {
                         best = Some(Best { matched, out_of, code, difference });
                     }
                     if out_of > 0 && matched == out_of {
                         ended!(true, None);
                     }
-                    let best_note = best.as_ref().filter(|_| !better).map(|b| format!(" (the best so far: {} of {})", b.matched, b.out_of)).unwrap_or_default();
+                    let best_note = given_better
+                        .or(best.as_ref().map(|b| (b.matched, b.out_of)))
+                        .filter(|_| !better)
+                        .map(|(m, o)| format!(" (the best so far: {m} of {o})"))
+                        .unwrap_or_default();
                     format!(
                         "It compiled: {matched} of {out_of} instructions match{best_note}.{told}\nChange the source where they differ and answer with the whole function again."
                     )
@@ -414,7 +425,12 @@ pub(super) fn session(
         (wait.say)(format!(
             "Small model mode: {FLAT_ANSWERS} answers in a row no better, so {} starts over from {}.",
             wait.name,
-            best.as_ref().map_or_else(|| "the brief".to_string(), |b| format!("its best ({} of {})", b.matched, b.out_of))
+            best.as_ref()
+                .map(|b| (b.matched, b.out_of))
+                .into_iter()
+                .chain(start)
+                .max_by(|a, b| share(a.0, a.1).total_cmp(&share(b.0, b.1)))
+                .map_or_else(|| "the brief".to_string(), |(m, o)| format!("its best ({m} of {o})"))
         ));
         messages.push(Msg::user_text(reply));
         past.append(&mut messages);
@@ -1264,6 +1280,7 @@ impl Worker {
                 language,
                 first: decompiled.as_deref(),
                 found: Some(found),
+                start: next.score.filter(|_| next.in_c),
                 start_over: &mut start_over,
                 wait,
             };
@@ -1651,6 +1668,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
@@ -1665,6 +1683,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
@@ -1682,6 +1701,7 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1754,6 +1774,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1774,6 +1795,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1796,6 +1818,7 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|s| said.lock().unwrap_or_else(PoisonError::into_inner).push(s) },
         };
@@ -1804,6 +1827,33 @@ mod tests {
         assert!(asked.len() == 6 && asked[0].is_none() && asked[1..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
         let said = said.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(said.iter().filter(|s| s.contains("had no source in it")).count(), 4, "each that counted: {said:?}");
+    }
+
+    /// An answer is held to the C the function came with too: one below it isn't called the best,
+    /// though it is still the session's own.
+    #[test]
+    fn an_answer_below_the_c_it_was_given_is_no_better() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = (1..4).map(|n| c(&format!("int f(void) {{ return {n}; }}"))).collect();
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
+        let mut scores = vec![5, 8, 6].into_iter();
+        let mut build = |_: Which, _: &str| Built::Scored { matched: scores.next().unwrap(), out_of: 9, difference: None, broke: Vec::new() };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            start: Some((7, 9)),
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 3, &Stop::default(), hands).unwrap();
+        assert_eq!(ended.best, Some((8, 9)));
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
+        assert!(told[0].contains("5 of 9 instructions match (the best so far: 7 of 9)") && !told[1].contains("best so far"), "{told:?}");
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
@@ -1881,6 +1931,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: Some("int f(void) { return 1; }"),
                 found: None,
+                start: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
@@ -1925,6 +1976,7 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            start: None,
             start_over: &mut start_over,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
@@ -1961,6 +2013,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: None,
                 found: Some(found),
+                start: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
