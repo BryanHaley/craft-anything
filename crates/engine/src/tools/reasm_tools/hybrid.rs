@@ -2187,7 +2187,17 @@ fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(Strin
 
 /// One runtime object's other names: `chkstk.obj` defines `__alloca_probe` at `__chkstk`, which
 /// is the one the split's library list names.
-const RUNTIME_ALIASES: &[(&str, &str)] = &[("__alloca_probe", "__chkstk"), ("__chkstk", "__alloca_probe")];
+/// Microsoft's operator delete only frees, and the array forms only call the plain ones; the
+/// compiler calls delete by itself in the code it makes for a virtual destructor, whether or not
+/// the source does, so FDNY's C with such a class in its header never linked.
+const RUNTIME_ALIASES: &[(&str, &str)] = &[
+    ("__alloca_probe", "__chkstk"),
+    ("__chkstk", "__alloca_probe"),
+    ("??3@YAXPAX@Z", "_free"),
+    ("??_V@YAXPAX@Z", "??3@YAXPAX@Z"),
+    ("??_V@YAXPAX@Z", "_free"),
+    ("??_U@YAPAXI@Z", "??2@YAPAXI@Z"),
+];
 
 /// The runtime's names a link asked for that the split names otherwise or not at all: another name
 /// of a library function it gives ([`RUNTIME_ALIASES`]), and /GS's cookie and check, which are
@@ -2215,11 +2225,18 @@ fn runtime_slots(folder: &Path, m: &Manifest, undefined: &[String], provide: &[(
 
 /// The undefined names that are another name of a runtime function the hybrid gives.
 fn alias_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(String, String)> {
-    RUNTIME_ALIASES
-        .iter()
-        .filter(|(a, _)| undefined.iter().any(|u| u == a) && !provide.iter().any(|(n, _)| n == a))
-        .filter_map(|(a, b)| provide.iter().find(|(n, _)| n == b).map(|(_, v)| (a.to_string(), v.clone())))
-        .collect()
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (a, b) in RUNTIME_ALIASES {
+        // One given its own address, under any decoration, keeps it.
+        let given = provide.iter().any(|(n, _)| n == a || msvc_qualified(a).is_some_and(|q| q == *n)) || out.iter().any(|(n, _)| n == a);
+        if undefined.iter().any(|u| u == a)
+            && !given
+            && let Some((_, v)) = provide.iter().find(|(n, _)| n == b)
+        {
+            out.push((a.to_string(), v.clone()));
+        }
+    }
+    out
 }
 
 /// The undefined names a link asked for that decorate a name the hybrid already gives: a call
@@ -2846,6 +2863,11 @@ mod tests {
         let out = format!("ld.lld: error: undefined symbol: ___security_cookie\n{refs}ld.lld: error: undefined symbol: @__security_check_cookie@4\n");
         assert!(out.len() > super::super::EXCERPT);
         assert_eq!(super::super::undefined_in(&out), ["___security_cookie", "@__security_check_cookie@4"]);
+        // The compiler's own calls to delete go to the program's free, unless delete was given.
+        let undefined: Vec<String> = ["??3@YAXPAX@Z", "??_V@YAXPAX@Z", "_other"].map(String::from).to_vec();
+        let given = |names: &[(&str, &str)]| names.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(alias_slots(&undefined, &given(&[("_free", "0x10")])), given(&[("??3@YAXPAX@Z", "0x10"), ("??_V@YAXPAX@Z", "0x10")]));
+        assert_eq!(alias_slots(&undefined, &given(&[("_free", "0x10"), ("delete", "0x20")])), given(&[("??_V@YAXPAX@Z", "0x10")]));
         // An import is looked up as decorated, then plain.
         assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
         assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));
