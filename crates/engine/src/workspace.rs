@@ -758,11 +758,11 @@ impl SwarmMode {
 
 /// The most workers a swarm may have beside its lead.
 pub const MAX_SWARM_WORKERS: u32 = 8;
-/// The permuter's passes per function unless the person sets another number: about 13 minutes
-/// of builds for FDNY Firefighter's exe, at 26 seconds a build.
-pub const DEFAULT_PERMUTER_PASSES: u32 = 30;
+/// The permuter's passes per function unless the person sets another number: a few minutes for
+/// FDNY Firefighter's exe, where a version compiled by itself takes under a second.
+pub const DEFAULT_PERMUTER_PASSES: u32 = 1000;
 /// The most passes the permuter may be given per function.
-pub const MAX_PERMUTER_PASSES: u32 = 1000;
+pub const MAX_PERMUTER_PASSES: u32 = 100_000;
 
 /// How many answers a function gets in small model mode unless the person says otherwise.
 pub const SMALL_MODEL_ATTEMPTS: u32 = 8;

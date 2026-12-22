@@ -15,6 +15,7 @@ use crate::agent::ModelSlot;
 use crate::model::{Effort, Stop, Usage};
 use craft_anything_engine::tools::reasm_tools::inside;
 use craft_anything_engine::tools::reasm_tools::lookup;
+use craft_anything_engine::tools::reasm_tools::quick::Quick;
 use craft_anything_engine::tools::reasm_tools::roadmap::{NOTE_TOOL, SCORES};
 use craft_anything_engine::tools::reasm_tools::shuffle;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
@@ -28,6 +29,8 @@ use std::sync::atomic::AtomicUsize;
 const ANSWERED: &str = "swarm.json";
 /// Where the lanes' copies of the splits are, under the project's records.
 const LANES_DIR: &str = "swarm";
+/// The versions of a function a lane's permuter compiles at once.
+const PERMUTER_WORKERS: usize = 3;
 
 /// A lane's best answer to a function, waiting for the lead to merge it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -562,7 +565,24 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             };
             // Only registers or stack slots differ: the locals' orders first, as small model mode does.
             let reorder = left.borrow().as_deref().is_some_and(shuffle::order_decides);
-            let hooks = permuter::Hooks { reorder, build: &mut build, stop: &stopping, kept: &mut kept };
+            // Each version compiled by itself, from the files as an answer is put into them.
+            let _ = at_start.put_back();
+            let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
+            let halt = cancel.clone();
+            let quick = Quick::open(folder, &next, PERMUTER_WORKERS, Arc::new(move || halt.is_cancelled()))
+                .map_err(|e| log::warn!("the permuter builds the whole program for each version: {}", e.message))
+                .ok();
+            // The helpers its answers brought are its own C too, though matched.h has them.
+            let code = sm::with_helpers(&declarations, &code);
+            let score = |code: &str, worker: usize| quick.as_ref().and_then(|q| q.score(code, worker));
+            let hooks = permuter::Hooks {
+                reorder,
+                declarations: &declarations,
+                quick: quick.as_ref().map(|q| permuter::QuickScore { workers: q.workers(), score: &score }),
+                build: &mut build,
+                stop: &stopping,
+                kept: &mut kept,
+            };
             let run = permuter::run(&code, from, &names, passes, &mut rng, hooks);
             // A better order is noted beside the project's own split, for every function's work.
             if let Some(t) = run.kept().into_iter().rfind(|t| t.kind == permuter::Kind::LocalsOrder)

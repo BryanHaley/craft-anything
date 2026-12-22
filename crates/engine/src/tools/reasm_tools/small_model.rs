@@ -358,6 +358,30 @@ pub fn is_helper(definition: &str) -> bool {
     identifiers(head).iter().any(|w| ["inline", "__inline", "__inline__", "__forceinline", "static"].contains(w))
 }
 
+/// `code` with the inline helpers of matched.h (`header`) that it uses and doesn't define, theirs
+/// too, before it: what of the function's own C is kept there.
+pub fn with_helpers(header: &str, code: &str) -> String {
+    let own: BTreeSet<String> = items(code).iter().filter(|i| i.kind == Kind::Definition).map(|i| i.key.clone()).collect();
+    let helpers: Vec<(String, &str)> = items(header)
+        .into_iter()
+        .filter(|i| i.kind == Kind::Definition && !own.contains(&i.key) && is_helper(&header[i.start..i.end]))
+        .map(|i| (i.key, &header[i.start..i.end]))
+        .collect();
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    let mut look = vec![code];
+    while let Some(text) = look.pop() {
+        let words = identifiers(text);
+        for (name, body) in &helpers {
+            if words.contains(name.as_str()) && used.insert(name) {
+                look.push(body);
+            }
+        }
+    }
+    let mut out: String = helpers.iter().filter(|(n, _)| used.contains(n.as_str())).map(|(_, body)| format!("{body}\n\n")).collect();
+    out.push_str(code);
+    out
+}
+
 /// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
 /// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
 fn kept_as(i: &Item) -> String {
@@ -793,7 +817,7 @@ pub fn next_function(folder: &Path, done: &dyn Fn(u64) -> bool) -> Result<Option
 }
 
 /// The names a function's C may go by: its symbol in hybrid.json, its roadmap name and the split's.
-fn names_of(folder: &Path, next: &Next) -> Vec<String> {
+pub(super) fn names_of(folder: &Path, next: &Next) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(Some(rec)) = load_record(folder)
         && let Some(f) = rec.functions.iter().find(|f| f.entry == next.entry)
@@ -1552,21 +1576,29 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
         return Err(format!("Another of the program's functions is already called {}: give this one a name of its own.", answer.symbol));
     }
     names.push(answer.symbol.clone());
+    let header_path = folder.join(HEADER);
+    let old = std::fs::read_to_string(&header_path).unwrap_or_default();
+    let (out, header, changed) = splice_text(&text, &old, &names, &next.asm_file, answer)
+        .ok_or_else(|| format!("{} has neither {}'s INCLUDE_ASM line nor its C.", source.display(), next.name))?;
+    craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
+    craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
+    Ok(Spliced { source, changed })
+}
+
+/// `answer` put in place in a source file's `text` and matched.h's (`header`), as [`splice`] does:
+/// both, and the declarations that changed. `names`: the function's, the answer's own among them.
+/// None when the file has neither the function's stub nor its C.
+pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: &str, answer: &Answer) -> Option<(String, String, Vec<String>)> {
     let declared: BTreeSet<&str> = answer.declarations.iter().map(|(k, _)| k.as_str()).collect();
-    let found = items(&text);
+    let found = items(text);
     let ours = |i: &Item| match i.kind {
         Kind::Definition => names.iter().any(|n| i.key == *n || i.key.rsplit("::").next() == Some(n.as_str())),
-        Kind::AsmStub => i.key == next.asm_file,
+        Kind::AsmStub => i.key == asm_file,
         Kind::Declaration => declared.contains(i.key.as_str()) && i.key != "decl ",
         Kind::Directive => false,
     };
     let gone: Vec<&Item> = found.iter().filter(|i| ours(i)).collect();
-    let at = gone
-        .iter()
-        .find(|i| i.kind == Kind::Definition)
-        .or_else(|| gone.iter().find(|i| i.kind == Kind::AsmStub))
-        .map(|i| i.start)
-        .ok_or_else(|| format!("{} has neither {}'s INCLUDE_ASM line nor its C.", source.display(), next.name))?;
+    let at = gone.iter().find(|i| i.kind == Kind::Definition).or_else(|| gone.iter().find(|i| i.kind == Kind::AsmStub)).map(|i| i.start)?;
     let mut out = String::with_capacity(text.len() + answer.definition.len());
     let mut pos = 0;
     for i in &gone {
@@ -1592,12 +1624,8 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
             None => format!("{INCLUDE_LINE}\n{out}"),
         };
     }
-    let header_path = folder.join(HEADER);
-    let old = std::fs::read_to_string(&header_path).unwrap_or_default();
-    let (header, changed) = merge_header(&old, &with_own_prototype(answer));
-    craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
-    craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
-    Ok(Spliced { source, changed })
+    let (header, changed) = merge_header(header, &with_own_prototype(answer));
+    Some((out, header, changed))
 }
 
 /// An answer's declarations with the function's own prototype, as its definition gives it, in
@@ -2252,6 +2280,9 @@ mod tests {
         let (h, _) = merge_header("", &helped.declarations);
         let (again, changed) = merge_header(&h, &helped.declarations);
         assert!(again == h && changed.is_empty() && h.matches("return d;").count() == 1 && h.find("struct T {") < h.find("*Copy("), "{h}");
+        assert!(
+            with_helpers(&h, &helped.definition).starts_with("static __inline struct T *Copy(") && with_helpers(&h, "void g(void) { }") == "void g(void) { }"
+        );
         assert_eq!(merge_header(&h, &[(helped.declarations[1].0.clone(), "static __inline void Copy(void) { }".into())]).1, ["decl Copy"]);
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));

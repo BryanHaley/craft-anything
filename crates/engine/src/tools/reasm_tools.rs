@@ -59,6 +59,7 @@ pub(crate) mod hybrid;
 pub mod inside;
 mod library;
 pub mod lookup;
+pub mod quick;
 pub mod roadmap;
 pub mod shuffle;
 pub mod small_model;

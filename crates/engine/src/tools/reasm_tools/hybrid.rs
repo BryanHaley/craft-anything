@@ -1003,9 +1003,13 @@ pub(super) fn object_undefined(folder: &Path, entry: u64) -> Vec<String> {
 }
 
 fn defined_globals(path: &Path) -> Vec<String> {
+    std::fs::read(path).map(|d| defined_in(&d)).unwrap_or_default()
+}
+
+/// The global names the object `data` defines; none when it can't be read.
+pub(super) fn defined_in(data: &[u8]) -> Vec<String> {
     use object::{Object, ObjectSymbol};
-    let Ok(data) = std::fs::read(path) else { return Vec::new() };
-    let Ok(file) = object::File::parse(&*data) else { return Vec::new() };
+    let Ok(file) = object::File::parse(data) else { return Vec::new() };
     file.symbols().filter(|s| s.is_global() && s.is_definition()).filter_map(|s| s.name().ok().map(str::to_string)).take(100_000).collect()
 }
 
@@ -1024,7 +1028,7 @@ fn decorated_name(want: &str, defined: &[String]) -> Option<String> {
 /// The name to keep and place: the expected one (`_f` for a 32-bit Microsoft cdecl `f`) or its
 /// decoration, else the name as given (which may already be `_f` or `_f@12`) or its decoration;
 /// the expected one when the object defines neither.
-fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
+pub(super) fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
     decorated_name(expected, defined)
         .or_else(|| decorated_name(given, defined))
         .or_else(|| mangled_name(given, defined))

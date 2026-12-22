@@ -1,10 +1,18 @@
 //! The permuter: after a function's first session, its best C is rewritten mechanically, one
-//! small change at a time (two statements' order, a temporary, a cast, signedness, an operand
-//! order, a type), each built with the project's own compiler and kept only when it matches more
-//! instructions. No model is asked, and the C stays the model's: the rewrites change how it is
-//! written, never what it says it does, apart from the integer and floating types it is tried with.
+//! small change at a time (two statements' order, a temporary, a cast, a type, an early return
+//! against a wrapped body: [`Kind`]), each compiled with the project's own compiler and kept only
+//! when it matches more instructions. No model is asked, and the C stays the model's: the rewrites
+//! change how it is written, not what it says it does, apart from the types it is tried with and
+//! when a value kept in a local is read, which the original's instructions decide.
+//!
+//! Each version is compiled by itself ([`Near`]), many a second between a few workers, and one that
+//! comes nearer is then built with the whole program, which alone says what it scores and whether
+//! another function suffers. The search takes some steps that are no better, as two changes are
+//! often needed at once, and goes back to the best when that leads nowhere.
 
+use super::permuter_shapes::{self as shapes, Types};
 use super::small_model::{self as smm, Built};
+use craft_anything_engine::tools::reasm_tools::quick::Near;
 use craft_anything_engine::tools::reasm_tools::shuffle::{DEFAULT_TRIES, Locals};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +20,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Tries at finding a rewrite that changes something, in one pass.
 const TRIES_PER_PASS: usize = 24;
 /// The longest a rewrite's description is.
-const SAID_BYTES: usize = 120;
+const SAID_BYTES: usize = 160;
+/// Versions compiled before the next are made from what they came to.
+const BATCH: usize = 6;
+/// Tries with nothing better before the search goes back to the best.
+const ASTRAY: u32 = 60;
+/// The most versions a run builds when each takes the whole program's build.
+pub(super) const SLOW_PASSES: u32 = 30;
+/// How far the quick score of the C it starts from may be from the build's, in percent of its
+/// instructions: further, and it isn't a guide to this function.
+const APART: u64 = 10;
 
 /// The kinds of rewrite, as the second session's brief groups them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -29,11 +46,46 @@ pub(super) enum Kind {
     /// A structure copied through a small inline function that hands back what it filled, as a
     /// class's `operator=` does: the compiler puts it in place but keeps the copy's own order.
     InlineHelper,
+    /// The same choices and returns in another shape: branches swapped, an early return against a
+    /// wrapped body, one way out, a `switch` for a chain of tests.
+    Flow,
+    /// A place or what a call returns kept in a local, or written out again.
+    KeptValue,
+    /// Assignments chained or apart, a structure copied whole, by its fields or with memcpy.
+    Assignment,
+    Comparison,
+    /// Divisions as shifts, constants as float or double, a sum's terms in another order.
+    Arithmetic,
 }
 
 impl Kind {
-    /// The kinds a pass picks from; the locals' orders are a list of their own.
-    const ALL: [Kind; 7] = [Kind::StatementOrder, Kind::Temporary, Kind::Cast, Kind::Signedness, Kind::OperandOrder, Kind::Type, Kind::InlineHelper];
+    /// The kinds a try picks from, each with how often: the ones that changed what Visual C++ 7
+    /// made of small functions most, the locals' orders being a list of their own.
+    const WEIGHTS: [(Kind, usize); 12] = [
+        (Kind::Flow, 16),
+        (Kind::KeptValue, 16),
+        (Kind::Assignment, 10),
+        (Kind::StatementOrder, 12),
+        (Kind::Temporary, 4),
+        (Kind::InlineHelper, 6),
+        (Kind::Type, 8),
+        (Kind::Signedness, 6),
+        (Kind::Cast, 5),
+        (Kind::OperandOrder, 6),
+        (Kind::Comparison, 4),
+        (Kind::Arithmetic, 5),
+    ];
+
+    fn any(rng: &mut Rng) -> Kind {
+        let mut at = rng.below(Kind::WEIGHTS.iter().map(|(_, w)| w).sum());
+        for (k, w) in Kind::WEIGHTS {
+            if at < w {
+                return k;
+            }
+            at -= w;
+        }
+        Kind::StatementOrder
+    }
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -45,6 +97,11 @@ impl Kind {
             Kind::OperandOrder => "operand order",
             Kind::Type => "types",
             Kind::InlineHelper => "inline helpers",
+            Kind::Flow => "control flow",
+            Kind::KeptValue => "values kept in locals",
+            Kind::Assignment => "assignments and copies",
+            Kind::Comparison => "comparisons",
+            Kind::Arithmetic => "arithmetic",
         }
     }
 }
@@ -54,7 +111,8 @@ impl Kind {
 pub(super) struct Tried {
     pub kind: Kind,
     pub said: String,
-    /// "kept", "no better", "scored less", "didn't build" or "broke another function".
+    /// "kept", "made the same code", "no better", "scored less", "didn't build" or "broke another
+    /// function".
     pub result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<(u64, u64)>,
@@ -102,11 +160,22 @@ impl Run {
 /// A kind's rewrites that didn't help: how many, each result's count, and a few of them.
 type Tally<'a> = (usize, BTreeMap<&'a str, usize>, Vec<&'a str>);
 
+/// Says how near a version comes, compiled by itself by one of `workers`; None when it doesn't
+/// compile.
+pub(super) struct QuickScore<'a> {
+    pub workers: usize,
+    pub score: &'a (dyn Fn(&str, usize) -> Option<Near> + Sync),
+}
+
 /// What a permuter run builds with and answers to.
 pub(super) struct Hooks<'a> {
     /// True to try the locals in other orders before anything else.
     pub reorder: bool,
-    /// Builds an answer and scores it.
+    /// The declarations the C is compiled with beside its own, for the types of what it uses.
+    pub declarations: &'a str,
+    /// Compiles a version by itself, when that can be done.
+    pub quick: Option<QuickScore<'a>>,
+    /// Builds an answer with the whole program and scores it.
     pub build: &'a mut dyn FnMut(&str) -> Built,
     /// True when it is to stop (a pause).
     pub stop: &'a dyn Fn() -> bool,
@@ -114,14 +183,18 @@ pub(super) struct Hooks<'a> {
     pub kept: &'a mut dyn FnMut(&Tried),
 }
 
-/// The type a type rewrite gives a local declared `w`.
-fn widened(w: &str) -> &'static str {
-    match w {
-        "int" => "long",
-        "long" => "int",
-        "float" => "double",
-        _ => "float",
-    }
+/// Another type for a local declared `w`.
+fn another_type(w: &str, rng: &mut Rng) -> &'static str {
+    let others: &[&str] = match w {
+        "int" => &["long", "short", "char", "bool"],
+        "long" => &["int"],
+        "short" => &["int", "char"],
+        "char" => &["bool", "int", "short"],
+        "bool" => &["char", "int"],
+        "float" => &["double"],
+        _ => &["float"],
+    };
+    others[rng.below(others.len())]
 }
 
 /// A small, seeded random source: the same function and seed give the same run.
@@ -141,61 +214,157 @@ impl Rng {
         x
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         if n == 0 { 0 } else { usize::try_from(self.next() % n as u64).unwrap_or(0) }
     }
 }
 
+/// A version made: its last rewrite's kind, every step from the best to it, and its code.
+struct Version {
+    kind: Kind,
+    said: Vec<String>,
+    code: String,
+}
+
 /// Run the permuter over `code` (an answer: declarations and the definition of one of `names`),
-/// which scored `from`: `passes` rewrites built with `hooks.build`, each kept when it matches
-/// more. `hooks.stop` ends it early (a pause); `hooks.kept` hears each improvement.
+/// which scored `from`: up to `passes` versions, each a rewrite or two away from the last, the best
+/// kept. `hooks.stop` ends it early (a pause); `hooks.kept` hears each improvement.
 pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, rng: &mut Rng, hooks: Hooks<'_>) -> Run {
-    let Hooks { reorder, build, stop, kept } = hooks;
-    let mut best = (from, code.to_string());
-    let mut tried = Vec::new();
+    let Hooks { reorder, declarations, quick, build, stop, kept } = hooks;
+    let types = Types::of(declarations, code);
+    // Compiled by itself the C it starts from must come to about what the build said of it.
+    let near = quick.as_ref().and_then(|q| (q.score)(code, 0)).filter(|n| n.matched.abs_diff(from.0) * 100 <= from.1 * APART);
+    let quick = quick.filter(|_| near.is_some());
+    let passes = if quick.is_some() { passes } else { passes.min(SLOW_PASSES) };
+    let mut best = (from, code.to_string(), near);
+    let mut now = (code.to_string(), near, Vec::<String>::new());
+    let mut tried: Vec<Tried> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::from([code.to_string()]);
     let locals = Locals::of(code, names).filter(|_| reorder);
     let mut orders =
         locals.iter().flat_map(|l| l.orders(DEFAULT_TRIES).into_iter().map(|o| (l.declared(&o), l.with_order(&o)))).collect::<Vec<_>>().into_iter();
-    for _ in 0..passes {
-        if stop() || best.0.0 == best.0.1 {
-            break;
+    let left = |tried: &[Tried]| usize::try_from(passes).unwrap_or(usize::MAX).saturating_sub(tried.len());
+    let mut astray = 0;
+    while left(&tried) > 0 && !stop() && best.0.0 != best.0.1 {
+        let size = if quick.is_some() { BATCH.min(left(&tried)) } else { 1 };
+        let mut batch: Vec<Version> = Vec::new();
+        while batch.len() < size {
+            let next = orders.next().map(|(s, code)| Version { kind: Kind::LocalsOrder, said: vec![format!("declared them as {s}")], code }).or_else(|| {
+                (0..TRIES_PER_PASS).find_map(|_| {
+                    let kind = Kind::any(rng);
+                    let (said, code) = rewrite(&now.0, names, kind, &types, rng)?;
+                    let mut v = Version { kind, said: now.2.iter().cloned().chain([said]).collect(), code };
+                    // Two at once now and then, where one alone may do nothing.
+                    if quick.is_some()
+                        && rng.below(4) == 0
+                        && let Some((said, code)) = rewrite(&v.code, names, Kind::any(rng), &types, rng)
+                    {
+                        v.said.push(said);
+                        v.code = code;
+                    }
+                    (!seen.contains(&v.code)).then_some(v)
+                })
+            });
+            let Some(v) = next else { break };
+            seen.insert(v.code.clone());
+            batch.push(v);
         }
-        let next = orders.next().map(|(s, c)| (Kind::LocalsOrder, format!("declared them as {s}"), c)).or_else(|| {
-            (0..TRIES_PER_PASS).find_map(|_| {
-                let kind = Kind::ALL[rng.below(Kind::ALL.len())];
-                rewrite(&best.1, names, kind, rng).filter(|(_, c)| !seen.contains(c)).map(|(s, c)| (kind, s, c))
-            })
-        });
-        let Some((kind, said, candidate)) = next else {
-            break;
-        };
-        seen.insert(candidate.clone());
-        let (result, score) = match build(&candidate) {
-            Built::Scored { broke, matched, out_of, .. } if !broke.is_empty() => ("broke another function", Some((matched, out_of))),
-            Built::Scored { matched, out_of, .. } => {
-                let (m0, o0) = best.0;
-                if smm::share(matched, out_of) > smm::share(m0, o0) {
-                    best = ((matched, out_of), candidate);
-                    ("kept", Some((matched, out_of)))
-                } else if smm::share(matched, out_of) < smm::share(m0, o0) {
-                    ("scored less", Some((matched, out_of)))
-                } else {
-                    ("no better", Some((matched, out_of)))
+        if batch.is_empty() {
+            // Nothing new to do here: from the best again, or there is nothing left at all.
+            if now.2.is_empty() {
+                break;
+            }
+            now = (best.1.clone(), best.2, Vec::new());
+            continue;
+        }
+        let scores: Vec<Option<Near>> = quick.as_ref().map_or_else(|| vec![None; batch.len()], |q| at_once(q, &batch));
+        for (v, near) in batch.into_iter().zip(scores) {
+            // An order is noted for other functions' work, so it is kept whole.
+            let said = if v.kind == Kind::LocalsOrder { v.said.join("; then ") } else { smm::cut(&v.said.join("; then "), SAID_BYTES * v.said.len().min(4)) };
+            let mut done = |result, score| {
+                let t = Tried { kind: v.kind, said: said.clone(), result, score };
+                if result == "kept" {
+                    kept(&t);
+                }
+                tried.push(t);
+            };
+            astray += 1;
+            if quick.is_some() {
+                let (Some(n), Some(top), Some(at)) = (near, best.2, now.1) else {
+                    done("didn't build", None);
+                    continue;
+                };
+                let score = Some((n.matched, n.out_of));
+                let rank = |n: Near| (smm::share(n.matched, n.out_of), smm::share(n.alike, n.out_of));
+                if rank(n).0 <= rank(top).0 {
+                    let same = n.code == at.code;
+                    // A step that is no worse is sometimes where the next one starts.
+                    if !same && rank(n) >= rank(at) && (rank(n) > rank(at) || rng.below(3) == 0) {
+                        now = (v.code, near, v.said);
+                    }
+                    done(
+                        if same {
+                            "made the same code"
+                        } else if rank(n).0 < rank(at).0 {
+                            "scored less"
+                        } else {
+                            "no better"
+                        },
+                        score,
+                    );
+                    continue;
                 }
             }
-            Built::Failed(_) | Built::Impossible(_) => ("didn't build", None),
-        };
-        // An order is noted for other functions' work, so it is kept whole.
-        let said = if kind == Kind::LocalsOrder { said } else { smm::cut(&said, SAID_BYTES) };
-        let t = Tried { kind, said, result, score };
-        if result == "kept" {
-            kept(&t);
+            if stop() {
+                break;
+            }
+            let (result, score) = match build(&v.code) {
+                Built::Scored { broke, matched, out_of, .. } if !broke.is_empty() => ("broke another function", Some((matched, out_of))),
+                Built::Scored { matched, out_of, .. } => {
+                    let (was, is) = (smm::share(best.0.0, best.0.1), smm::share(matched, out_of));
+                    if is > was {
+                        best = ((matched, out_of), v.code.clone(), near);
+                        now = (v.code, near, Vec::new());
+                        astray = 0;
+                        ("kept", Some((matched, out_of)))
+                    } else {
+                        (if is < was { "scored less" } else { "no better" }, Some((matched, out_of)))
+                    }
+                }
+                Built::Failed(_) | Built::Impossible(_) => ("didn't build", None),
+            };
+            done(result, score);
+            if best.0.0 == best.0.1 {
+                break;
+            }
         }
-        tried.push(t);
+        if astray >= ASTRAY {
+            astray = 0;
+            now = (best.1.clone(), best.2, Vec::new());
+        }
     }
     let improved = best.0 != from;
     Run { passes: u32::try_from(tried.len()).unwrap_or(u32::MAX), from, to: best.0, code: improved.then_some(best.1), tried }
+}
+
+/// How near each version comes, between the workers.
+fn at_once(q: &QuickScore<'_>, batch: &[Version]) -> Vec<Option<Near>> {
+    let workers = q.workers.max(1);
+    let mut out = vec![None; batch.len()];
+    std::thread::scope(|s| {
+        let running: Vec<_> = (0..workers)
+            .map(|w| {
+                let mine = batch.iter().enumerate().skip(w).step_by(workers);
+                s.spawn(move || mine.map(|(i, v)| (i, (q.score)(&v.code, w))).collect::<Vec<_>>())
+            })
+            .collect();
+        for (i, near) in running.into_iter().filter_map(|h| h.join().ok()).flatten() {
+            if let Some(slot) = out.get_mut(i) {
+                *slot = near;
+            }
+        }
+    });
+    out
 }
 
 /// `before` and `after` as a line diff (`-` and `+` lines, with a line of context each side).
@@ -235,7 +404,7 @@ pub(super) fn diff(before: &str, after: &str) -> String {
 // --- The C it reads: tokens, and the definition's body ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub(super) enum Class {
     Ident,
     Number,
     Text,
@@ -243,17 +412,17 @@ enum Class {
 }
 
 #[derive(Debug, Clone)]
-struct Tok {
+pub(super) struct Tok {
     /// The whitespace, comments and preprocessor lines before it.
-    before: String,
-    text: String,
-    class: Class,
+    pub before: String,
+    pub text: String,
+    pub class: Class,
 }
 
 const PUNCT: &[&str] =
     &[">>=", "<<=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::"];
 
-fn lex(src: &str) -> (Vec<Tok>, String) {
+pub(super) fn lex(src: &str) -> (Vec<Tok>, String) {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -317,7 +486,7 @@ fn lex(src: &str) -> (Vec<Tok>, String) {
     (out, before)
 }
 
-fn join(toks: &[Tok], tail: &str) -> String {
+pub(super) fn join(toks: &[Tok], tail: &str) -> String {
     let mut s = String::new();
     for t in toks {
         s.push_str(&t.before);
@@ -327,7 +496,7 @@ fn join(toks: &[Tok], tail: &str) -> String {
     s
 }
 
-fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
+pub(super) fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
     let (o, c) = match toks.get(open)?.text.as_str() {
         "(" => ("(", ")"),
         "[" => ("[", "]"),
@@ -350,7 +519,7 @@ fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
     None
 }
 
-fn open_of(toks: &[Tok], close: usize) -> Option<usize> {
+pub(super) fn open_of(toks: &[Tok], close: usize) -> Option<usize> {
     let (o, c) = match toks.get(close)?.text.as_str() {
         ")" => ("(", ")"),
         "]" => ("[", "]"),
@@ -413,7 +582,7 @@ fn body(toks: &[Tok], names: &[String]) -> Option<(usize, usize)> {
     None
 }
 
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "if",
     "else",
     "for",
@@ -461,14 +630,16 @@ const KEYWORDS: &[&str] = &[
     "__cdecl",
     "__int64",
 ];
-const SCALARS: &[&str] = &["unsigned", "signed", "int", "char", "short", "long", "float", "double", "__int64"];
+pub(super) const SCALARS: &[&str] = &["unsigned", "signed", "int", "char", "short", "long", "float", "double", "__int64"];
 const INTEGERS: &[&str] = &["int", "char", "short", "long"];
+/// Types a local is tried with others of.
+const TYPED: &[&str] = &["int", "long", "short", "char", "bool", "float", "double"];
 
 /// A statement of a block: its first and last token (its `;`), and whether it declares.
 #[derive(Debug, Clone, Copy)]
-struct Stmt {
-    from: usize,
-    to: usize,
+pub(super) struct Stmt {
+    pub from: usize,
+    pub to: usize,
     declares: bool,
 }
 
@@ -610,9 +781,9 @@ fn effects(toks: &[Tok], s: Stmt) -> (BTreeSet<String>, BTreeSet<String>, bool, 
 
 /// A body's local declarations: each statement that declares, its type's tokens (up to the
 /// first name), and its names, each with whether it is a pointer.
-type Local = (Stmt, Vec<usize>, Vec<(String, bool)>);
+pub(super) type Local = (Stmt, Vec<usize>, Vec<(String, bool)>);
 
-fn locals(toks: &[Tok], open: usize, close: usize) -> Vec<Local> {
+pub(super) fn locals(toks: &[Tok], open: usize, close: usize) -> Vec<Local> {
     let mut singles = Vec::new();
     let mut k = open + 1;
     while k < close {
@@ -675,7 +846,7 @@ fn locals(toks: &[Tok], open: usize, close: usize) -> Vec<Local> {
 }
 
 /// Precedence of a binary operator (higher binds tighter); `None` for anything else.
-fn precedence(op: &str) -> Option<u8> {
+pub(super) fn precedence(op: &str) -> Option<u8> {
     Some(match op {
         "*" | "/" | "%" => 13,
         "+" | "-" => 12,
@@ -696,12 +867,20 @@ fn precedence(op: &str) -> Option<u8> {
 
 /// The operand ending at `end`: an atom (a name, a number, a group) with what follows it
 /// (`.x`, `->x`, `[i]`, `(args)`); `None` when a cast or unary operator is part of it.
-fn operand_back(toks: &[Tok], end: usize) -> Option<usize> {
+pub(super) fn operand_back(toks: &[Tok], end: usize) -> Option<usize> {
     let mut k = end;
     loop {
         let t = toks.get(k)?;
         if t.text == ")" || t.text == "]" {
             let o = open_of(toks, k)?;
+            // `(void **) &x`: a cast, and what follows it no operator.
+            if t.text == ")"
+                && k > o + 1
+                && toks[o + 1..k].iter().all(|t| t.text == "*" || t.class == Class::Ident)
+                && (toks[k - 1].text == "*" || KEYWORDS.contains(&toks[k - 1].text.as_str()))
+            {
+                return None;
+            }
             // A call or index: what it's on is part of it.
             if o > 0 && (toks[o - 1].class == Class::Ident || matches!(toks[o - 1].text.as_str(), ")" | "]")) && !KEYWORDS.contains(&toks[o - 1].text.as_str())
             {
@@ -725,7 +904,7 @@ fn operand_back(toks: &[Tok], end: usize) -> Option<usize> {
 }
 
 /// The operand starting at `from` (see [`operand_back`]): its last token.
-fn operand_forward(toks: &[Tok], from: usize) -> Option<usize> {
+pub(super) fn operand_forward(toks: &[Tok], from: usize) -> Option<usize> {
     let t = toks.get(from)?;
     let mut k = if t.text == "(" {
         let c = close_of(toks, from)?;
@@ -757,13 +936,37 @@ fn bounds(t: Option<&Tok>, op: u8, left: bool) -> bool {
     if left { matches!(t.text.as_str(), "(" | "[" | "{" | ";" | "return") } else { matches!(t.text.as_str(), ")" | "]" | "}" | ";") }
 }
 
-fn said_of(toks: &[Tok], from: usize, to: usize) -> String {
+pub(super) fn said_of(toks: &[Tok], from: usize, to: usize) -> String {
     toks[from..=to].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
 }
 
 /// The inline function [`Kind::InlineHelper`] copies through. `void *` takes any type, in C too.
 const COPY_NAME: &str = "CopyOver";
 const COPY: &str = "static __inline void *CopyOver(void *to, const void *from, unsigned int size)\n{\n    memcpy(to, from, size);\n    return to;\n}\n\n";
+
+/// Make the first inline helper before the function that returns nothing hand back its first
+/// parameter, a pointer, as an `operator=` does.
+fn helper_returning(toks: &mut Vec<Tok>, open: usize) -> Option<()> {
+    let k = (0..open).find(|&k| {
+        toks[k].text == "void" && toks[k + 1].class == Class::Ident && toks[k + 2].text == "(" && {
+            let start = (0..k).rev().find(|&i| matches!(toks[i].text.as_str(), ";" | "}")).map_or(0, |i| i + 1);
+            toks[start..k].iter().any(|t| matches!(t.text.as_str(), "inline" | "__inline" | "__forceinline" | "static"))
+        }
+    })?;
+    let params = close_of(toks, k + 2)?;
+    let body = params + 1;
+    let end = close_of(toks, body).filter(|_| toks[body].text == "{" && body < open)?;
+    let first = (k + 3..params).find(|&i| toks[i].text == ",").unwrap_or(params) - 1;
+    let ty = &toks[k + 3..first];
+    if toks[first].class != Class::Ident || ty.last().is_none_or(|t| t.text != "*") || ty.iter().any(|t| t.text == "const") {
+        return None;
+    }
+    let (ty, name) = (join(ty, "").trim().to_string(), toks[first].text.clone());
+    let (back, _) = lex(&format!(" return {name};"));
+    toks.splice(end..end, back);
+    toks[k].text = ty;
+    Some(())
+}
 
 /// The assignments between two places in memory (`a->b = *c;`), each as its first token, its `=`
 /// and its `;`: what may copy a structure. Which do isn't known here; one that copies a number
@@ -795,12 +998,13 @@ fn memory_copies(toks: &[Tok], open: usize, close: usize) -> Vec<(usize, usize, 
 }
 
 /// One rewrite of `code`'s definition of one of `names`, of `kind`: what it did and the new code.
-fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(String, String)> {
+pub(super) fn rewrite(code: &str, names: &[String], kind: Kind, types: &Types, rng: &mut Rng) -> Option<(String, String)> {
     let (mut toks, tail) = lex(code);
     let (open, close) = body(&toks, names)?;
     let said = match kind {
         // Tried from its own list, all at once ([`Locals`]).
         Kind::LocalsOrder => return None,
+        Kind::Flow | Kind::KeptValue | Kind::Assignment | Kind::Comparison | Kind::Arithmetic => shapes::rewrite(&mut toks, (open, close), kind, types, rng)?,
         Kind::StatementOrder => {
             let mut blocks = Vec::new();
             runs(&toks, open, close, &mut blocks);
@@ -881,7 +1085,7 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                     if kind == Kind::Signedness {
                         words.iter().any(|w| INTEGERS.contains(w) || *w == "unsigned")
                     } else {
-                        words.iter().any(|w| matches!(*w, "int" | "long" | "float" | "double"))
+                        words.iter().any(|w| TYPED.contains(w))
                     }
                 })
                 .collect();
@@ -901,8 +1105,8 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                         now.insert(first, "unsigned".into());
                     }
                 }
-            } else if let Some(w) = now.iter_mut().find(|w| matches!(w.as_str(), "int" | "long" | "float" | "double")) {
-                *w = widened(w).into();
+            } else if let Some(w) = now.iter_mut().find(|w| TYPED.contains(&w.as_str())) {
+                *w = another_type(w, rng).into();
             }
             if kind == Kind::Signedness {
                 if let Some(&u) = ty.iter().find(|&&i| toks[i].text == "unsigned") {
@@ -923,8 +1127,9 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                     toks.insert(first, t);
                 }
             } else {
-                let &at = ty.iter().find(|&&i| matches!(toks[i].text.as_str(), "int" | "long" | "float" | "double"))?;
-                toks[at].text = widened(&toks[at].text).into();
+                let &at = ty.iter().find(|&&i| TYPED.contains(&toks[i].text.as_str()))?;
+                let was = ty.iter().position(|&i| i == at)?;
+                toks[at].text.clone_from(&now[was]);
             }
             format!("declared {} as `{}` instead of `{was}`", names.join(", "), now.join(" "))
         }
@@ -973,6 +1178,7 @@ fn rewrite(code: &str, names: &[String], kind: Kind, rng: &mut Rng) -> Option<(S
                 said
             }
         }
+        Kind::InlineHelper if rng.below(2) == 0 && helper_returning(&mut toks, open).is_some() => "made an inline helper return where it wrote to".to_string(),
         Kind::InlineHelper => {
             let calls: Vec<usize> =
                 (open + 1..close).filter(|&k| toks[k].text == "memcpy" && toks[k].class == Class::Ident && toks[k + 1].text == "(").collect();
@@ -1112,9 +1318,10 @@ mod tests {
     /// Every kind of rewrite changes only the definition's body, and each changes it.
     #[test]
     fn each_rewrite_changes_only_the_body() {
-        for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::InlineHelper) {
+        for kind in [Kind::StatementOrder, Kind::Temporary, Kind::Cast, Kind::Signedness, Kind::OperandOrder, Kind::Type] {
             let mut rng = Rng::new(7);
-            let (said, out) = (0..50).find_map(|_| rewrite(F, &names(), kind, &mut rng)).unwrap_or_else(|| panic!("no {} rewrite", kind.name()));
+            let (said, out) =
+                (0..50).find_map(|_| rewrite(F, &names(), kind, &Types::default(), &mut rng)).unwrap_or_else(|| panic!("no {} rewrite", kind.name()));
             assert_ne!(out, F, "{said}");
             // A type rewrite says the type it gives, so a second session reads what was tried.
             if matches!(kind, Kind::Type | Kind::Signedness) {
@@ -1130,7 +1337,7 @@ mod tests {
     #[test]
     fn copies_go_through_an_inline_helper() {
         let mut rng = Rng::new(3);
-        let mut go = |code: &str| rewrite(code, &names(), Kind::InlineHelper, &mut rng);
+        let mut go = |code: &str| rewrite(code, &names(), Kind::InlineHelper, &Types::default(), &mut rng);
         let code = "#include <string.h>\nstruct S { int a[3]; };\nstruct S *g(void);\nvoid F(struct S *s, struct S *t)\n{\n    memcpy(s, g(), 12);\n    memcpy(t, s, 12);\n}\n";
         let all = (1..50).find_map(|_| go(code).filter(|(said, _)| said.contains("its 2 memcpy"))).expect("all of them").1;
         assert!(all.contains("CopyOver(s, g(), 12);") && all.contains("CopyOver(t, s, 12);"), "{all}");
@@ -1142,6 +1349,14 @@ mod tests {
         let (_, both) = go(&one).expect("the other");
         assert!(both.contains("CopyOver(&t->x, &*g(n), sizeof(t->x));") && both.contains("CopyOver(&t->y, &t->x, sizeof(t->y));"), "{both}");
         assert_eq!(both.matches("*CopyOver(void").count(), 1, "{both}");
+        // A helper of its own that returns nothing is made to.
+        let code = "static __inline void Copy(struct S *d, const struct S *s) { *d = *s; }\nvoid F(struct S *s, struct S *t)\n{\n    Copy(s, t);\n}\n";
+        let (_, now) = (1..50).find_map(|_| go(code)).expect("a returning helper");
+        assert!(
+            now.contains("struct S * Copy(struct S *d, const struct S *s) { *d = *s; return d; }")
+                || now.contains("struct S * Copy(struct S *d, const struct S *s) { *d = *s; return d;}"),
+            "{now}"
+        );
         assert!(go("void F(int *p)\n{\n    int i = 1;\n    p[0] = i + 2;\n}\n").is_none());
     }
 
@@ -1149,7 +1364,8 @@ mod tests {
     #[test]
     fn a_constructors_body_is_found_past_its_members() {
         let code = "class T { public: T(int a); int x; int y; };\nT::T(int a)\n\t: Base(a, (1 + 2)), x(0)\n{\n\tx = a;\n\ty = 2;\n}";
-        let (said, now) = (1..200).find_map(|n| rewrite(code, &["T".to_string()], Kind::StatementOrder, &mut Rng::new(n))).expect("a rewrite");
+        let (said, now) =
+            (1..200).find_map(|n| rewrite(code, &["T".to_string()], Kind::StatementOrder, &Types::default(), &mut Rng::new(n))).expect("a rewrite");
         assert!(now.contains(": Base(a, (1 + 2)), x(0)") && now.find("y = 2") < now.find("x = a"), "{said}: {now}");
     }
 
@@ -1158,9 +1374,12 @@ mod tests {
     fn operands_swap_only_where_it_means_the_same() {
         let code = "int F(int x, int a, int b)\n{\n    return x - a + b;\n}\n";
         let mut rng = Rng::new(1);
-        assert!((0..20).all(|_| rewrite(code, &names(), Kind::OperandOrder, &mut rng).is_none()));
+        assert!((0..20).all(|_| rewrite(code, &names(), Kind::OperandOrder, &Types::default(), &mut rng).is_none()));
+        // A cast's brackets are no operand of the `&` or `*` after them.
+        let code = "int F(int *a)\n{\n    return f((void **) &a, (int *) *a);\n}\n";
+        assert!((0..20).all(|_| rewrite(code, &names(), Kind::OperandOrder, &Types::default(), &mut rng).is_none()));
         let code = "int F(int a, int b)\n{\n    return a < b;\n}\n";
-        let (_, out) = rewrite(code, &names(), Kind::OperandOrder, &mut rng).expect("a swap");
+        let (_, out) = rewrite(code, &names(), Kind::OperandOrder, &Types::default(), &mut rng).expect("a swap");
         assert!(out.contains("return b > a;"), "{out}");
     }
 
@@ -1169,9 +1388,9 @@ mod tests {
     fn statements_swap_only_when_independent() {
         let code = "void F(int *p)\n{\n    p[0] = 1;\n    p[1] = p[0];\n    g();\n    h();\n}\n";
         let mut rng = Rng::new(3);
-        assert!((0..30).all(|_| rewrite(code, &names(), Kind::StatementOrder, &mut rng).is_none()));
+        assert!((0..30).all(|_| rewrite(code, &names(), Kind::StatementOrder, &Types::default(), &mut rng).is_none()));
         let code = "void F(int *p, int *q)\n{\n    p[0] = 1;\n    q[0] = 2;\n}\n";
-        let (_, out) = rewrite(code, &names(), Kind::StatementOrder, &mut rng).expect("a swap");
+        let (_, out) = rewrite(code, &names(), Kind::StatementOrder, &Types::default(), &mut rng).expect("a swap");
         assert!(out.find("q[0] = 2;") < out.find("p[0] = 1;"), "{out}");
     }
 
@@ -1187,10 +1406,76 @@ mod tests {
         };
         let mut rng = Rng::new(11);
         let mut heard = 0;
-        let r = run(F, (5, 10), &names(), 200, &mut rng, Hooks { reorder: false, build: &mut build, stop: &|| false, kept: &mut |_| heard += 1 });
+        let r = run(
+            F,
+            (5, 10),
+            &names(),
+            200,
+            &mut rng,
+            Hooks { reorder: false, declarations: "", quick: None, build: &mut build, stop: &|| false, kept: &mut |_| heard += 1 },
+        );
         assert_eq!((r.to, heard), ((10, 10), 1), "{:?}", r.tried);
         assert!(r.code.as_deref().is_some_and(|c| !c.contains("unsigned k")));
         assert!(r.tried.last().is_some_and(|t| t.result == "kept"), "it stops at the match");
+    }
+
+    /// Compiled by itself, only what comes nearer is built with the program; a step that is no
+    /// worse can lead to one that is, and what the program's build says is what counts.
+    #[test]
+    fn a_quick_search_builds_only_what_comes_nearer() {
+        // Two changes are needed at once: neither alone matches more.
+        let near = |c: &str, _: usize| {
+            let (k, i) = (!c.contains("unsigned k"), !c.contains("int i = n * 2"));
+            let matched = if k && i { 10 } else { 5 };
+            Some(Near { matched, out_of: 10, alike: matched, code: u64::from(k) * 2 + u64::from(i) })
+        };
+        let built = std::cell::Cell::new(0);
+        let go = |answers: (u64, u64), from| {
+            built.set(0);
+            let mut build = |_: &str| {
+                built.set(built.get() + 1);
+                Built::Scored { matched: answers.0, out_of: answers.1, difference: None, broke: Vec::new() }
+            };
+            let quick = Some(QuickScore { workers: 2, score: &near });
+            let hooks = Hooks { reorder: false, declarations: "", quick, build: &mut build, stop: &|| false, kept: &mut |_| {} };
+            run(F, from, &names(), 600, &mut Rng::new(4), hooks)
+        };
+        let r = go((10, 10), (5, 10));
+        assert!(r.to == (10, 10) && built.get() == 1 && r.tried.len() > 1, "{:?}", r.tried.last());
+        let r = go((4, 10), (5, 10));
+        assert!(r.code.is_none() && r.to == (5, 10) && built.get() > 1, "the program's build has the last word");
+        // A quick score nowhere near the build's is no guide: each version is built.
+        let r = go((5, 10), (9, 10));
+        assert!(r.tried.len() <= SLOW_PASSES as usize && built.get() == r.tried.len());
+    }
+
+    /// Run on a real function: what the search finds of it, by the quick score alone.
+    #[test]
+    #[ignore = "live: needs a split with a hybrid build and its compiler; set CRAFT_ANYTHING_QUICK_SPLIT to its folder, and CRAFT_ANYTHING_QUICK_ENTRIES"]
+    fn live_a_real_function_is_searched() {
+        use craft_anything_engine::tools::reasm_tools::{quick::Quick, small_model as sm};
+        let folder = std::path::PathBuf::from(std::env::var("CRAFT_ANYTHING_QUICK_SPLIT").unwrap());
+        for e in std::env::var("CRAFT_ANYTHING_QUICK_ENTRIES").unwrap().split(',') {
+            let entry = u64::from_str_radix(e.trim_start_matches("0x"), 16).unwrap();
+            let next = sm::next_function(&folder, &|x| x != entry).unwrap().unwrap();
+            let code = sm::brief(&folder, &next).unwrap().current.unwrap();
+            let quick = Quick::open(&folder, &next, 3, std::sync::Arc::new(|| false)).unwrap();
+            let score = |c: &str, w: usize| quick.score(c, w);
+            let at = quick.score(&code, 0).unwrap();
+            let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap();
+            let mut build = |c: &str| {
+                let n = quick.score(c, 0).unwrap();
+                Built::Scored { matched: n.matched, out_of: n.out_of, difference: None, broke: Vec::new() }
+            };
+            let names = [next.name.clone(), next.split_name.clone()];
+            let t = std::time::Instant::now();
+            let mut kept = |k: &Tried| println!("  {:?} {}: {} ({:?})", k.score, k.kind.name(), k.said, t.elapsed());
+            let quick = Some(QuickScore { workers: 3, score: &score });
+            let hooks = Hooks { reorder: false, declarations: &declarations, quick, build: &mut build, stop: &|| false, kept: &mut kept };
+            let passes = std::env::var("CRAFT_ANYTHING_QUICK_PASSES").ok().and_then(|p| p.parse().ok()).unwrap_or(300);
+            let r = run(&code, (at.matched, at.out_of), &names, passes, &mut Rng::new(entry), hooks);
+            println!("{e}: {:?} to {:?} in {} tries, {:?}\n{}", r.from, r.to, r.passes, t.elapsed(), r.unhelpful_summary());
+        }
     }
 
     /// Where only registers differ, the locals' orders are tried first, each from the C as it was.
@@ -1202,7 +1487,7 @@ mod tests {
             Built::Scored { matched: m, out_of: 10, difference: None, broke: Vec::new() }
         };
         let mut go = |reorder| {
-            let hooks = Hooks { reorder, build: &mut build, stop: &|| false, kept: &mut |_| {} };
+            let hooks = Hooks { reorder, declarations: "", quick: None, build: &mut build, stop: &|| false, kept: &mut |_| {} };
             run(code, (5, 10), &["f".to_string()], 1, &mut Rng::new(3), hooks)
         };
         let r = go(true);

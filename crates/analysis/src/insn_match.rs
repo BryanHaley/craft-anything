@@ -756,7 +756,7 @@ fn is_register(w: &str) -> bool {
 }
 
 /// A token with its register names as `R`.
-fn without_registers(t: &str) -> String {
+pub fn without_registers(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
