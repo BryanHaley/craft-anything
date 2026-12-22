@@ -34,6 +34,8 @@ pub struct Language {
     /// The decompiler's own names of types and what the language calls each, when the decompiler
     /// writes its pseudo-code in it.
     pub decompiled: Option<&'static [(&'static str, &'static str)]>,
+    /// What declares the decompiler's `code`, the type of a function it knows only the address of.
+    pub decompiled_code: &'static str,
 }
 
 /// Ghidra's types, in words every C compiler has.
@@ -65,12 +67,19 @@ const C: Language = Language {
     directive: Some('#'),
     taken_apart: true,
     decompiled: Some(GHIDRA_TYPES),
+    decompiled_code: "typedef int code();",
 };
 
 /// The languages known, C first.
 pub const LANGUAGES: &[Language] = &[
     C,
-    Language { name: "C++", extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl"], fences: &["cpp", "c++", "cxx"], ..C },
+    Language {
+        name: "C++",
+        extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl"],
+        fences: &["cpp", "c++", "cxx"],
+        decompiled_code: "typedef int code(...);",
+        ..C
+    },
     Language { name: "Objective-C", extensions: &["m", "mm"], fences: &["objc", "objective-c"], taken_apart: false, decompiled: None, ..C },
     Language {
         name: "Pascal",
@@ -267,6 +276,9 @@ pub struct CompilerFacts {
     pub families: &'static [&'static str],
     /// `None` where asking for lines changes the code, or the object's kind isn't read here.
     pub lines: Option<LineInfo>,
+    /// The file beside the compiler its instructions are chosen in, when it isn't the program
+    /// itself ([`super::inside`]).
+    pub optimiser: Option<&'static str>,
     pub errors: &'static [ErrorNote],
 }
 
@@ -277,6 +289,7 @@ pub const COMPILERS: &[CompilerFacts] = &[
     CompilerFacts {
         families: &["msvc"],
         lines: Some(LineInfo::Listing(&["/FAsc", "/Fa{listing}"])),
+        optimiser: Some("c2.dll"),
         errors: &[
             ErrorNote { says: r"C2143[^\n]*missing ';' before 'type'", languages: &["C"], means: BLOCK_START },
             ErrorNote {
@@ -293,6 +306,7 @@ pub const COMPILERS: &[CompilerFacts] = &[
     CompilerFacts {
         families: &["gcc", "clang", "mingw", "agbcc"],
         lines: Some(LineInfo::Dwarf(&["-g"])),
+        optimiser: None,
         errors: &[
             ErrorNote {
                 says: r"(?:parse|syntax) error before",
@@ -312,10 +326,11 @@ pub const COMPILERS: &[CompilerFacts] = &[
         ],
     },
     // Its -g turns the optimiser off.
-    CompilerFacts { families: &["ido"], lines: None, errors: &[] },
+    CompilerFacts { families: &["ido"], lines: None, optimiser: None, errors: &[] },
     CompilerFacts {
         families: &["borland"],
         lines: None,
+        optimiser: None,
         errors: &[ErrorNote { says: r"(?i)declaration is not allowed here", languages: &["C"], means: BLOCK_START }],
     },
 ];

@@ -81,6 +81,10 @@ const FLAT_ANSWERS: u32 = 3;
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
 
+/// At most this much of what's been learned about the compiler goes in a brief, the newest first
+/// to stay.
+const COMPILER_NOTES_BYTES: usize = 3 * 1024;
+
 /// At most this much of the person's note goes in a brief.
 const NOTE_BYTES: usize = 4 * 1024;
 const PERSONS_LINES: usize = 200;
@@ -581,8 +585,39 @@ fn difference_text(d: &Value) -> String {
     text
 }
 
+/// What a brief may have beside the split's own of the function.
+#[derive(Clone, Copy, Default)]
+pub(super) struct More<'a> {
+    /// The decompiler's source for it.
+    pub pseudo: Option<&'a str>,
+    /// The person's own.
+    pub persons: Option<&'a str>,
+    /// The person's latest message.
+    pub note: Option<&'a str>,
+    /// What's been learned about the compiler ([`compiler_notes`]): given when the function is
+    /// come back to, not the first time.
+    pub compiler: Option<&'a str>,
+}
+
+/// The program's compiler notes (`native_match_note`), the newest that fit.
+fn compiler_notes(folder: &Path) -> Option<String> {
+    let all = craft_anything_engine::tools::reasm_tools::roadmap::notes_for(folder)?;
+    let mut size = 0;
+    let mut kept: Vec<&str> = all
+        .lines()
+        .rev()
+        .take_while(|l| {
+            size += l.len() + 1;
+            size <= COMPILER_NOTES_BYTES
+        })
+        .collect();
+    kept.reverse();
+    (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
 /// What a session's first message tells the model: the one function and what it needs.
-pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, persons: Option<&str>, note: Option<&str>, attempts: u32) -> String {
+pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts: u32) -> String {
+    let More { pseudo, persons, note, compiler } = *more;
     let n = &b.next;
     let file = n.source.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = format!(
@@ -654,6 +689,9 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, pseudo: Option<&str>, pers
             p.push_str(&format!("The types it uses:\n```{fence}\n{}\n```\n", r.types.trim_end()));
         }
         p.push_str(&format!("The instructions the compiler made of it, the original's exactly:\n```\n{}\n```\n", r.assembly.trim_end()));
+    }
+    if let Some(notes) = compiler {
+        p.push_str(&format!("\nWhat has been learned about this compiler, from how it chooses its instructions. {} Where one of these explains a difference above, change what it names:\n{notes}\n", craft_anything_engine::tools::reasm_tools::roadmap::NOTES_CAUTION));
     }
     if let Some(note) = note {
         p.push_str(&format!("\nFrom the person this program is rebuilt for, about every function:\n{}\n", cut(note.trim(), NOTE_BYTES)));
@@ -1035,7 +1073,11 @@ impl Worker {
         let pseudo = self.small_model_pseudo(split, next, opened);
         let persons = next.persons_source.as_deref().and_then(|at| persons_function(&ws.root, at));
         let note = small_model_note(ws);
-        let text = brief_text(&brief, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), small.attempts);
+        let learned = compiler_notes(&folder);
+        let more = More { pseudo: pseudo.as_deref(), persons: persons.as_deref(), note: note.as_deref(), compiler: learned.as_deref() };
+        // The first try is the function's alone; one come back to has what the compiler does too.
+        let first = More { compiler: more.compiler.filter(|_| tried.sessions > 1), ..more };
+        let text = brief_text(&brief, &split.module, &first, small.attempts);
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
         let in_flight = in_flight_dir(ws);
@@ -1048,7 +1090,7 @@ impl Worker {
         let decompiled = pseudo
             .as_deref()
             .filter(|_| tried.sessions == 1 && !next.in_c)
-            .and_then(|p| decompiled_answer(&sm::in_split_names(&folder, p, language?.decompiled?), &brief.symbol, language));
+            .and_then(|p| decompiled_answer(&sm::in_split_names(&folder, p, language.filter(|l| l.decompiled.is_some())?), &brief.symbol, language));
         let mut shuffler = Shuffler::new(&self.engine, ws, &folder, next.entry);
         let found = shuffler.found.clone();
         let mut best: Option<((u64, u64), sm::Saved, String)> = None;
@@ -1134,7 +1176,7 @@ impl Worker {
                 if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
                     b.references = vec![other.clone()];
                 }
-                brief_text(&b, &split.module, pseudo.as_deref(), persons.as_deref(), note.as_deref(), s.left)
+                brief_text(&b, &split.module, &more, s.left)
             };
             let hands = Hands {
                 build: &mut build,
@@ -2049,6 +2091,23 @@ mod round_tests {
         let headers = headers.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert!(headers[1].contains("struct Leftover"), "the first answer was put in place: {headers:?}");
         assert!(!headers[2].contains("struct Leftover"), "and gone under the third: {headers:?}");
+    }
+
+    /// What's been learned about the compiler is in the brief of a function come back to, not in
+    /// its first.
+    #[test]
+    fn a_function_come_back_to_is_told_what_the_compiler_does() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Game", "Match it", TargetRef::None).unwrap();
+        let folder = split(&ws);
+        craft_anything_engine::tools::reasm_tools::roadmap::add_note(&folder, "It expands a call costing under 74.").unwrap();
+        let seen = Seen::default();
+        let mut w = super::super::tests::check_worker(&ws, true);
+        w.small_model = Some(Mutex::new(small(&folder, &seen, 1)));
+        let _ = w.small_model_round(&mut ws).unwrap();
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told: Vec<bool> = seen.iter().filter(|(m, _, _)| m.len() == 1).map(|(m, _, _)| m[0].text().contains("costing under 74")).collect();
+        assert_eq!(told, [false, true, false, true], "each function's first session, then its second");
     }
 
     /// The author's function comes after the system headers its file includes, and only those.

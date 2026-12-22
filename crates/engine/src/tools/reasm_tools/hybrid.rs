@@ -1158,15 +1158,15 @@ fn preprocessor_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
 
 /// The program runs that compile one function's source: each command, where it runs and the file
 /// it writes; and the object they come to.
-struct Steps {
-    steps: Vec<(Vec<String>, Runs, String)>,
-    object: String,
-    env: BTreeMap<String, String>,
+pub(super) struct Steps {
+    pub(super) steps: Vec<(Vec<String>, Runs, String)>,
+    pub(super) object: String,
+    pub(super) env: BTreeMap<String, String>,
 }
 
 /// How `f`'s source is compiled to an object named from `stem`, with `more` flags after the
 /// record's.
-fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &str, more: &[String]) -> Result<Steps, ToolError> {
+pub(super) fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &str, more: &[String]) -> Result<Steps, ToolError> {
     let prog = setup::program(&rec.compiler.family)
         .ok_or_else(|| ToolError::invalid(format!("{:?} isn't a compiler family the catalogue knows", rec.compiler.family)))?;
     let runs = Runs::parse(&rec.compiler.runs_in).ok_or_else(|| ToolError::invalid(format!("{:?} isn't a place to run", rec.compiler.runs_in)))?;
@@ -1278,7 +1278,7 @@ fn add_source_lines(
 }
 
 /// The code an object holds: its code sections' bytes, in order.
-fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
     use object::{Object, ObjectSection};
     let file = object::File::parse(object).ok()?;
     let code: Vec<Vec<u8>> = file.sections().filter(|s| s.kind() == object::SectionKind::Text).filter_map(|s| Some(s.data().ok()?.to_vec())).collect();
@@ -2071,6 +2071,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     });
     if let Some(why) = source_lines {
         v["source_lines"] = json!(why);
+    }
+    if let Some(why) = super::roadmap::look_inside(folder) {
+        v["look_inside_the_compiler"] = json!(why);
     }
     let placeholders = placeholder_calls(&from_c);
     if !placeholders.is_empty() {
