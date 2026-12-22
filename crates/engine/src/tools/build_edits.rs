@@ -81,8 +81,8 @@ pub struct OneEdit {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditsParams {
-    /// The file every edit without its own `path` changes (the xv6 builder named the file once,
-    /// not in each edit, and was refused twice).
+    /// The file every edit without its own `path` changes. The xv6 builder named the file once,
+    /// not in each edit, and was refused twice.
     #[serde(default)]
     pub path: Option<String>,
     /// The edits, applied in order (a later edit sees an earlier one's result in the same file).
@@ -350,7 +350,7 @@ pub enum HypothesisAction {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HypothesisParams {
-    /// What to do: open, rule_out, confirm or reopen.
+    /// What to do with it.
     pub action: HypothesisAction,
     /// The idea, in one line: for a new one (rule_out or confirm without id records it and its
     /// result at once). `content` and `text` are read as this too: the System 6 builder wrote

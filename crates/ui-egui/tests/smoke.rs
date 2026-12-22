@@ -4524,9 +4524,15 @@ fn settings_ai_shows_an_api_backends_long_build_options() {
     assert_eq!(h.get_all_by_label("Long builds").count(), 1, "the Claude API backend's, not the agent app's");
     h.get_by_label("Long builds").click();
     h.run_steps(3);
-    for row in
-        ["Sees pictures", "Picks its tools", "Most tools", "Summarises long conversations", "Context (tokens)", "Requests a minute", "Most steps for a message"]
-    {
+    for row in [
+        "Sees pictures",
+        "Offers only its most used tools",
+        "Most tools",
+        "Summarises long conversations",
+        "Context (tokens)",
+        "Requests a minute",
+        "Most steps for a message",
+    ] {
         h.get_by_label(row);
     }
 }

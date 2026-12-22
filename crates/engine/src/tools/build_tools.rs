@@ -137,7 +137,7 @@ pub fn specs() -> Vec<ToolSpec> {
 pub struct ProgramParams {
     /// "original" (the program being rebuilt), or a path: in app/ or scratch/, or absolute.
     pub program: String,
-    /// The arguments, each passed exactly as written (no quoting, no splitting). `arguments` is
+    /// The arguments, each passed exactly as written. Nothing is quoted or split. `arguments` is
     /// read as this too: the System 6 builder called it that, and the call was refused.
     #[serde(default, alias = "arguments")]
     pub args: Vec<String>,
@@ -151,7 +151,7 @@ pub struct ProgramParams {
     /// the same as "app").
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Show stdout as hex too (it's shown as hex anyway when it isn't text).
+    /// Show stdout as hex too. It's shown as hex anyway when it isn't text.
     #[serde(default)]
     pub hex: bool,
     /// Time limit in seconds (default 60, at most 1800).
