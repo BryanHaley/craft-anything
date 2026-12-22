@@ -672,9 +672,14 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
         p.push_str(" Use their own types, constants and functions; never declare again or make up what they have.\n");
     }
     if !b.table_calls.is_empty() {
-        p.push_str("\nIts calls through an object's table of functions (`call *0x58(%eax)`), named from those headers by the place in the table and the arguments pushed (the object is the first). In C a call is `object->lpVtbl->Method(object, ...)`, with the object declared a pointer to its interface: declare the data that holds it so, in place of any guess in the declarations below. Where several interfaces have it, take the one that fits every call on the same object:\n");
+        p.push_str("\nIts calls through an object's table of functions (`call *0x58(%eax)`), named from those headers by the place in the table and the arguments pushed (the object is the first), each as the call C makes of it, with its parameters' types. C has no `object->Method(...)`: that is C++. Declare the data that holds the object a pointer to its interface, in place of any guess in the declarations below. Where several fit, take the interface that has every call made on the same object:\n");
         for c in &b.table_calls {
-            p.push_str(&format!("- {:#x} with {} arguments: {}\n", c.offset, c.arguments, c.methods.join(" or ")));
+            p.push_str(&format!(
+                "- {:#x} with {} arguments:\n{}\n",
+                c.offset,
+                c.arguments,
+                c.methods.iter().map(|m| format!("  - {m}")).collect::<Vec<_>>().join("\n")
+            ));
         }
     }
     if !b.data.is_empty() {
@@ -805,7 +810,8 @@ pub(super) struct Tried {
 /// What a brief knows, counted up when it learns something that changes what a function can come
 /// to: one that ended without matching before gets one session more. 1: the functions of other
 /// libraries by name, their headers, and the methods called through an object's table.
-const BRIEF: u32 = 1;
+/// 2: those as whole calls, with their parameters.
+const BRIEF: u32 = 2;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1202,7 +1208,8 @@ impl Worker {
                     Which::Answer(n) => format!("answer {n} of {attempts}"),
                     Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
-                let built = self.small_model_build(&folder, &mut this, &source, code, &names);
+                let (built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
                     Built::Failed(why) => format!("didn't build: {}", cut(error_line(why), 200)),
@@ -1396,21 +1403,57 @@ impl Worker {
         Ok(done)
     }
 
+    /// Build one answer, and when its declarations don't hold up beside the others' (it breaks
+    /// another function, or doesn't build), build it again with its own copies of those it changed.
+    /// When that holds up it is kept so, and its code as kept comes back too. FDNY's sub_10004210
+    /// gave the surface it draws on its right type, and an older function written with a guess at
+    /// that type no longer compiled.
+    fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Option<String>) {
+        let before = sm::Saved::take(folder, source);
+        let as_given = next.clone();
+        let (built, changed) = self.build_as_written(folder, next, source, code, names);
+        let conflicts = match &built {
+            Built::Failed(_) => true,
+            Built::Scored { broke, .. } => !broke.is_empty(),
+            Built::Impossible(_) => false,
+        };
+        if !conflicts || changed.is_empty() || before.put_back().is_err() {
+            return (built, None);
+        }
+        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else {
+            return (built, None);
+        };
+        let mut again = as_given;
+        let (with_own, _) = self.build_as_written(folder, &mut again, source, &own, names);
+        if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
+            *next = again;
+            return (with_own, Some(own));
+        }
+        let _ = before.put_back();
+        // Neither held up. With the others out of the way, what failed is the answer's own.
+        match (built, with_own) {
+            (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+            (built, _) => (built, None),
+        }
+    }
+
     /// Put one answer in place and build it: its definition spliced in, its declarations in
     /// matched.h, hybrid.json told, and names a failed link left undefined given their addresses
     /// once. An answer that breaks a function that matched is undone.
-    fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> Built {
+    /// Returns the shared declarations it changed too.
+    fn build_as_written(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Vec<String>) {
         let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut answer = match sm::parse_answer(code, &wanted) {
             Ok(a) => a,
-            Err(why) => return Built::Failed(why),
+            Err(why) => return (Built::Failed(why), Vec::new()),
         };
         sm::declare_missing(folder, &mut answer);
         let before = sm::Saved::take(folder, source);
         let scored_before = scored_now(folder);
         let spliced = match sm::splice(folder, next, &answer) {
             Ok(s) => s,
-            Err(why) => return Built::Failed(why),
+            Err(why) => return (Built::Failed(why), Vec::new()),
         };
         if !next.earlier.contains(&answer.symbol) {
             next.earlier.push(answer.symbol.clone());
@@ -1438,7 +1481,7 @@ impl Worker {
         }
         let mut v = match build(&symbols) {
             Ok(v) => v,
-            Err(e) => return Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())),
+            Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
         };
         if v["built"] == false {
             let undefined: Vec<String> =
@@ -1469,7 +1512,7 @@ impl Worker {
         {
             let _ = before.put_back();
         }
-        built
+        (built, spliced.changed)
     }
 
     /// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder,

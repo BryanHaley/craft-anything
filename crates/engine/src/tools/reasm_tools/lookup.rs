@@ -284,6 +284,10 @@ pub struct CompilerFacts {
     pub errors: &'static [ErrorNote],
 }
 
+/// Said when C calls a system interface's method as C++ does.
+const C_METHODS: &str =
+    "C has no methods: an interface's are in the table it points to, and the object is the first argument (`object->lpVtbl->Method(object, x)`)";
+
 /// Said when a call has more or fewer arguments than its function is declared with. FDNY's
 /// LogLastError was declared with two by an answer that didn't match, and prints like printf.
 const ANOTHER_COUNT: &str = "the function called is declared with another number of parameters than this call gives, and that declaration can be an earlier answer's guess: count what the original pushes for each call of it. Where the calls differ in number and the caller takes the arguments off (`add $n,%esp` after it), it takes a variable number: declare it again in your answer with the first ones and `...` (`void Log(const char *, ...);`)";
@@ -303,6 +307,7 @@ pub const COMPILERS: &[CompilerFacts] = &[
         errors: &[
             ErrorNote { says: r"C2143[^\n]*missing ';' before 'type'", languages: &["C"], means: BLOCK_START },
             ErrorNote { says: r"C2064", languages: &["C", "C++"], means: NOT_A_FUNCTION },
+            ErrorNote { says: r"C2039[^\n]*is not a member of 'I[A-Z]", languages: &["C"], means: C_METHODS },
             ErrorNote { says: r"C2197|C2198|C2660", languages: &["C", "C++"], means: ANOTHER_COUNT },
             ErrorNote {
                 says: r"C2275",
@@ -407,6 +412,8 @@ mod tests {
         assert!(notes("msvc", "C", "error C2143: syntax error : missing ')' before ';'").is_empty());
         assert!(notes("msvc", "C", "x.c(9) : error C2064: term does not evaluate to a function").iter().any(|n| n.contains("table->Method")));
         assert!(notes("msvc", "C", "x.c(9) : error C2198: 'Log' : too few actual parameters").iter().any(|n| n.contains("variable number")));
+        assert!(notes("msvc", "C", "x.c(9) : error C2039: 'Blt' : is not a member of 'ISurface7'").iter().any(|n| n.contains("lpVtbl->Method")));
+        assert!(notes("msvc", "C", "x.c(9) : error C2039: 'x' : is not a member of 'Item'").is_empty());
         assert!(!notes("agbcc", "C", "a.c:3: parse error before `int'").is_empty());
         assert!(notes("watcom", "C", out).is_empty());
         for e in COMPILERS.iter().flat_map(|c| c.errors) {

@@ -50,8 +50,8 @@ pub struct Headers {
 }
 
 /// A call through an object's table: the offset in it, the arguments pushed (the object among
-/// them), and the methods the headers have there with as many, as `IDirectDrawSurface7::Blt`, the
-/// newest version of an interface first.
+/// them), and the methods the headers have there with as many, each as the call C makes of it:
+/// `IDirectDrawSurface7 *object: object->lpVtbl->GetSurfaceDesc(object, LPDDSURFACEDESC2)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCall {
     pub offset: u64,
@@ -96,9 +96,8 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
 }
 
 impl Headers {
-    /// The interfaces they declare: each one's methods in the order of its table, with how many
-    /// arguments a call of it pushes (the object is the first).
-    fn interfaces(&self) -> BTreeMap<String, Vec<(String, usize)>> {
+    /// The interfaces they declare: each one's methods in the order of its table.
+    fn interfaces(&self) -> BTreeMap<String, Vec<Method>> {
         let mut out = BTreeMap::new();
         for f in &self.files {
             if std::fs::metadata(f).is_ok_and(|m| m.len() <= HEADER_BYTES)
@@ -121,22 +120,24 @@ impl Headers {
         let mut out: Vec<TableCall> = Vec::new();
         for (offset, least, most) in calls {
             let Ok(slot) = usize::try_from(offset / 4) else { continue };
-            let there = interfaces.iter().filter_map(|(i, methods)| methods.get(slot).map(|(m, n)| (i, m, *n)));
-            let fit: Vec<(&String, &String, usize)> = there.filter(|(_, _, n)| (least..=most).contains(n)).collect();
+            let there = interfaces.iter().filter_map(|(i, methods)| methods.get(slot).map(|m| (i, m, m.parameters.len() + 1)));
+            let fit: Vec<(&String, &Method, usize)> = there.filter(|(_, _, n)| (least..=most).contains(n)).collect();
             // The registers saved aren't arguments, unless no method fits without them.
             let arguments = fit.iter().map(|(_, _, n)| *n).min().unwrap_or(least);
             // An interface's versions together (`ISurface`, `ISurface4`, `ISurface7`), by the newest.
-            let mut families: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
+            let mut families: BTreeMap<(&str, &str), Vec<(u32, &Method)>> = BTreeMap::new();
             for (interface, method, _) in fit.iter().filter(|(_, _, n)| *n == arguments) {
                 let family = interface.trim_end_matches(|c: char| c.is_ascii_digit());
-                families.entry((family, method)).or_default().push(interface[family.len()..].parse().unwrap_or(1));
+                families.entry((family, &method.name)).or_default().push((interface[family.len()..].parse().unwrap_or(1), method));
             }
             let methods = families.into_iter().take(METHODS).map(|((family, method), mut versions)| {
-                versions.sort_unstable_by(|a, b| b.cmp(a));
-                let of = |v: &u32| if *v == 1 { family.to_string() } else { format!("{family}{v}") };
-                let (newest, older) = versions.split_first().map(|(n, o)| (of(n), o)).unwrap_or_default();
-                let older: Vec<String> = older.iter().map(of).collect();
-                format!("{newest}::{method}{}", if older.is_empty() { String::new() } else { format!(" (or of {})", older.join(", ")) })
+                versions.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(*v));
+                let of = |v: u32| if v == 1 { family.to_string() } else { format!("{family}{v}") };
+                let newest = versions.first().map(|(v, _)| of(*v)).unwrap_or_default();
+                let parameters: String = versions.first().map(|(_, m)| m.parameters.iter().map(|p| format!(", {p}")).collect()).unwrap_or_default();
+                let older: Vec<String> = versions.iter().skip(1).map(|(v, _)| of(*v)).collect();
+                let older = if older.is_empty() { String::new() } else { format!(" (or {} *)", older.join(" *, ")) };
+                format!("{newest} *object{older}: object->lpVtbl->{method}(object{parameters})")
             });
             let call = TableCall { offset, arguments, methods: methods.collect() };
             if !call.methods.is_empty() && !out.contains(&call) {
@@ -191,9 +192,16 @@ fn table_offset(operand: &str) -> Option<u64> {
     }
 }
 
+/// A method as its interface's header declares it: the parameters after the object, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Method {
+    name: String,
+    parameters: Vec<String>,
+}
+
 /// The interfaces a header declares with `DECLARE_INTERFACE`, the way Microsoft's headers of the
 /// time do for C and C++ alike.
-fn interfaces(text: &str) -> BTreeMap<String, Vec<(String, usize)>> {
+fn interfaces(text: &str) -> BTreeMap<String, Vec<Method>> {
     let mut out = BTreeMap::new();
     let (Ok(start), Ok(method)) = (
         regex::Regex::new(r"\bDECLARE_INTERFACE_?\s*\(\s*(\w+)\s*(?:,\s*\w+\s*)?\)\s*\{"),
@@ -206,13 +214,14 @@ fn interfaces(text: &str) -> BTreeMap<String, Vec<(String, usize)>> {
         let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { continue };
         let body = text.get(all.end()..).unwrap_or_default();
         let body = body.get(..body.find('}').unwrap_or(body.len())).unwrap_or_default();
-        let methods: Vec<(String, usize)> = method
+        let methods: Vec<Method> = method
             .captures_iter(body)
             .filter_map(|m| {
                 let name = m.get(1).or(m.get(2))?.as_str().to_string();
                 // THIS alone, or THIS_ and the parameters after it.
-                let others = if m.get(3).is_some_and(|u| !u.is_empty()) { m.get(4).map_or(0, |p| p.as_str().matches(',').count() + 1) } else { 0 };
-                Some((name, others + 1))
+                let after = m.get(3).filter(|u| !u.is_empty()).and(m.get(4)).map(|p| p.as_str());
+                let parameters = after.map(|p| p.split(',').map(|x| x.split_whitespace().collect::<Vec<_>>().join(" ")).collect()).unwrap_or_default();
+                Some(Method { name, parameters })
             })
             .collect();
         if !methods.is_empty() {
@@ -241,8 +250,15 @@ mod tests {
         assert_eq!(
             named,
             vec![
-                (0xc, 6, vec!["ISurface7::Blt (or of ISurface)".to_string()]),
-                (0x8, 1, vec!["IOther::Release".to_string(), "ISurface7::Release (or of ISurface)".to_string()])
+                (0xc, 6, vec!["ISurface7 *object (or ISurface *): object->lpVtbl->Blt(object, LPRECT, LPSURFACE7, LPRECT, DWORD, LPFX)".to_string()]),
+                (
+                    0x8,
+                    1,
+                    vec![
+                        "IOther *object: object->lpVtbl->Release(object)".to_string(),
+                        "ISurface7 *object (or ISurface *): object->lpVtbl->Release(object)".to_string()
+                    ]
+                )
             ]
         );
     }

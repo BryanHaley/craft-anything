@@ -429,7 +429,7 @@ fn persons_definitions(project: &Path, trees: &[PathBuf], names: &BTreeSet<Strin
 /// own name, and names given to addresses in its `symbols`. FDNY's roadmap listed THandle_GetInfo
 /// as `sub_10008380`, so the person's THandle.cpp, which defines it, was never found or shown.
 fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
-    let made_up = |n: &str| n.is_empty() || n.starts_with("sub_");
+    let made_up = |n: &str| n.is_empty() || n.starts_with("sub_") || super::hybrid::shared_name(n) != n;
     let mut names: BTreeMap<u64, String> = BTreeMap::new();
     for (name, at) in &record.symbols {
         let name = name.trim_start_matches('_');
