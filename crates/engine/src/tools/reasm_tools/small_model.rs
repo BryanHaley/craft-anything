@@ -1597,7 +1597,9 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     let named = |key: &str| -> Option<String> {
         let (kind, _) = key.split_once(' ')?;
         let name = key.rsplit(' ').next()?;
-        (COPIED.contains(&kind) && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
+        // `operator new` is known by its last word, which is the language's.
+        let its_own = !["new", "delete", "operator"].contains(&name);
+        (COPIED.contains(&kind) && its_own && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
     };
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
     let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&i.key)).collect();
@@ -2267,6 +2269,11 @@ mod tests {
         scrape(d.path(), &n, &a).unwrap();
         assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
+        let code = "class Str { char *p; };\nvoid *operator new(unsigned int n);\nint sub_43d330(void) { return new Str != 0; }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        let changed: Vec<String> = a.declarations.iter().map(|(k, _)| k.clone()).collect();
+        let own = own_copies(d.path(), &n, &a, &changed, code).unwrap();
+        assert!(own.contains("operator new(") && own.contains("return new Str_in_sub_43d330"), "{own}");
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only
