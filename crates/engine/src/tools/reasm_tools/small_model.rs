@@ -1117,16 +1117,19 @@ fn compiler_line(r: &Record) -> String {
     format!("{}{} {}", r.compiler.family, r.compiler.version.as_ref().map(|v| format!(" {v}")).unwrap_or_default(), flags.join(" ")).trim().to_string()
 }
 
-/// The split's files a splice changes, as they were: put back to undo it.
+/// The split's files an answer and its build change, as they were: put back to undo it. The scores
+/// are among them, as the next answer is held to them: left as an undone build wrote them, FDNY's
+/// merge refused good answers for breaking a function that build alone had, and an answer that
+/// broke what the one before it broke went unnoticed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     files: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
 impl Saved {
-    /// The split's source file `source`, matched.h and hybrid.json as they are now.
+    /// The split's source file `source`, matched.h, hybrid.json and scores.json as they are now.
     pub fn take(folder: &Path, source: &Path) -> Saved {
-        let files = [source.to_path_buf(), folder.join(HEADER), folder.join("hybrid.json")].into_iter().map(|p| {
+        let files = [source.to_path_buf(), folder.join(HEADER), folder.join("hybrid.json"), folder.join(super::roadmap::SCORES)].into_iter().map(|p| {
             let bytes = std::fs::read(&p).ok();
             (p, bytes)
         });
@@ -1844,18 +1847,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.path().join("src/SArray.h")).unwrap(), text, "a refused answer changes nothing");
     }
 
-    /// Put back, the split's files are as they were before the splice, and a file that wasn't
-    /// there is gone again.
+    /// Put back, the split's files are as they were before the splice and its build, the scores the
+    /// next answer is held to among them, and a file that wasn't there is gone again.
     #[test]
     fn a_splice_is_undone_by_putting_the_files_back() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src")).unwrap();
         std::fs::write(d.path().join("src/SArray.h"), SPLIT).unwrap();
+        let scores = d.path().join(super::super::roadmap::SCORES);
+        std::fs::write(&scores, "{}").unwrap();
         let n = next(d.path());
         let saved = Saved::take(d.path(), &d.path().join("src/SArray.h"));
         let a = parse_answer("struct T { int a; };\nint f(void) { return 0; }\n", &["sub_43d330"]).unwrap();
         splice(d.path(), &n, &a).unwrap();
+        std::fs::write(&scores, r#"{"0x43d330": {"matched": 1, "out_of": 2}}"#).unwrap();
         saved.put_back().unwrap();
+        assert_eq!(std::fs::read_to_string(&scores).unwrap(), "{}");
         assert_eq!(std::fs::read_to_string(d.path().join("src/SArray.h")).unwrap(), SPLIT);
         assert!(!d.path().join(HEADER).exists());
     }

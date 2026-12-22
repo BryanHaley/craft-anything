@@ -458,7 +458,10 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             permuted = Some(run);
         }
         // 4: the second session, from the best so far, told what changed and every difference.
-        if failed.is_none() && impossible.is_none() && !exact(&best) && !quiet.load(Ordering::SeqCst) {
+        // A pause before it leaves the cycle unfinished: a later round starts from here.
+        let due = failed.is_none() && impossible.is_none() && !exact(&best);
+        let paused = due && quiet.load(Ordering::SeqCst);
+        if due && !paused {
             let now = best.borrow().clone();
             if let Some((_, code)) = &now {
                 // The best in place, so the brief reads it and its differences.
@@ -523,7 +526,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             matched: best.as_ref().is_some_and(|((m, o), _)| m == o && *o > 0),
             code: best.map(|(_, code)| code),
             impossible,
-            cycle: true,
+            cycle: !paused,
         };
         let _held = answered.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = read_answered(&split.folder);
@@ -825,18 +828,27 @@ impl Worker {
             if put_back_any {
                 let _ = self.call("native_reasm_hybrid", json!({"folder": base.display().to_string()}));
             }
-            write_answered(base, &BTreeMap::new())?;
+            // Those to redo stay until they are: a pause before then leaves them for the next
+            // round's merge (FDNY's lost six functions' best answers to one).
+            let mut left: BTreeMap<String, Answered> = redo.iter().map(|(at, a, _)| (format!("{at:#x}"), a.clone())).collect();
+            write_answered(base, &left)?;
             for (at, a, what) in redo {
                 if self.quiet.load(Ordering::SeqCst) {
                     break;
                 }
-                let Some(next) = pending(base, at)? else { continue };
+                let Some(next) = pending(base, at)? else {
+                    left.remove(&format!("{at:#x}"));
+                    write_answered(base, &left)?;
+                    continue;
+                };
                 let (m, o) = a.best.unwrap_or((0, 0));
                 let hint = format!(
                     "Another session answered this function with the C below, which came to {m} of {o} instructions on its own, but in the build beside the functions answered at the same time it {what}. Write it so it holds up with the declarations as they are now.\n\n```c\n{}\n```",
                     a.code.as_deref().unwrap_or_default()
                 );
                 let line = self.small_model_function(ws, small, split, &next, &mut opened, Some(&hint))?;
+                left.remove(&format!("{at:#x}"));
+                write_answered(base, &left)?;
                 lines.push(format!("{line} (redone by the lead after {}'s answer {what} in the merge)", who(a.lane)));
             }
         }
