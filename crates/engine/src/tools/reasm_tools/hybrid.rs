@@ -633,7 +633,7 @@ fn install_folders(program: &str) -> Option<(String, String)> {
 
 /// The environment for a compiler run here: its own folder first on PATH (its DLLs are there),
 /// and, when not given, INCLUDE and LIB from its install (`install_folders`).
-fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(super) fn compiler_env(program: &str, runs: &Runs, given: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = given.clone();
     if matches!(runs, Runs::Host)
         && !env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
@@ -917,7 +917,7 @@ pub(crate) fn assembly_in(text: &str) -> Vec<(usize, String)> {
 }
 
 /// C text with its comments blanked (line breaks kept, so line numbers hold).
-fn strip_comments(text: &str) -> String {
+pub(super) fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

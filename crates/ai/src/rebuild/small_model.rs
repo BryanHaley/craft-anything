@@ -658,6 +658,22 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
             p.push_str(&format!("- {} at {:#x}{}\n", i.name, i.address, i.library.as_ref().map(|l| format!(", from {l}")).unwrap_or_default()));
         }
     }
+    if !b.headers.in_place.is_empty() || !b.headers.more.is_empty() {
+        p.push_str("\nThe system's headers");
+        if !b.headers.in_place.is_empty() {
+            p.push_str(&format!(" already included for you: {}.", b.headers.in_place.join(", ")));
+        }
+        if !b.headers.more.is_empty() {
+            p.push_str(&format!(" The compiler also has these, to `#include` when you use them: {}.", b.headers.more.join(", ")));
+        }
+        p.push_str(" Use their own types, constants and functions; never declare again or make up what they have.\n");
+    }
+    if !b.table_calls.is_empty() {
+        p.push_str("\nIts calls through an object's table of functions (`call *0x58(%eax)`), named from those headers by the place in the table and the arguments pushed (the object is the first). In C a call is `object->lpVtbl->Method(object, ...)`, with the object declared a pointer to its interface: declare the data that holds it so, in place of any guess in the declarations below. Where several interfaces have it, take the one that fits every call on the same object:\n");
+        for c in &b.table_calls {
+            p.push_str(&format!("- {:#x} with {} arguments: {}\n", c.offset, c.arguments, c.methods.join(" or ")));
+        }
+    }
     if !b.data.is_empty() {
         p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
         for d in &b.data {
@@ -778,7 +794,15 @@ pub(super) struct Tried {
     pub best: Option<(u64, u64)>,
     /// `matched`, `best kept`, `none compiled` or `can't be C`.
     pub outcome: String,
+    /// The [`BRIEF`] its last session had.
+    #[serde(default)]
+    pub brief: u32,
 }
+
+/// What a brief knows, counted up when it learns something that changes what a function can come
+/// to: one that ended without matching before gets one session more. 1: the functions of other
+/// libraries by name, their headers, and the methods called through an object's table.
+const BRIEF: u32 = 1;
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1011,7 +1035,14 @@ impl Worker {
             let mut picked = None;
             for split in &splits {
                 let record = read_record(&split.folder);
-                let done = |e: u64| record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
+                // Those that ended before the brief knew what it does now, where that says more of them.
+                let older: Vec<u64> = record
+                    .iter()
+                    .filter(|(_, t)| t.brief < BRIEF && t.outcome != "matched" && t.outcome != "can't be C")
+                    .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
+                    .collect();
+                let again = sm::call_other_libraries(&split.folder, &older);
+                let done = |e: u64| !again.contains(&e) && record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
                 if let Some(next) = sm::next_function(&split.folder, &done)? {
                     picked = Some((split.clone(), next));
                     break;
@@ -1073,6 +1104,10 @@ impl Worker {
         let mut record = read_record(&folder);
         let mut tried = record.get(&entry).cloned().unwrap_or_default();
         tried.name.clone_from(&next.name);
+        if tried.brief < BRIEF && had_its_turns(&tried, small.attempts) {
+            tried.sessions = tried.sessions.min(SESSIONS_PER_FUNCTION - 1);
+        }
+        tried.brief = BRIEF;
         tried.sessions += 1;
         tried.answers_each = small.attempts;
         let finish = |record: &mut BTreeMap<String, Tried>, tried: Tried| -> Result<(), ToolError> {
@@ -1347,10 +1382,11 @@ impl Worker {
     /// once. An answer that breaks a function that matched is undone.
     fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> Built {
         let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-        let answer = match sm::parse_answer(code, &wanted) {
+        let mut answer = match sm::parse_answer(code, &wanted) {
             Ok(a) => a,
             Err(why) => return Built::Failed(why),
         };
+        sm::declare_missing(folder, &mut answer);
         let before = sm::Saved::take(folder, source);
         let scored_before = scored_now(folder);
         let spliced = match sm::splice(folder, next, &answer) {

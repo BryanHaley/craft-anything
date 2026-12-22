@@ -424,6 +424,41 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     format!("{externs}{out}")
 }
 
+/// Of the functions at `entries`, those that call another library: through an import, or through an
+/// object's table that the system's headers name.
+pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
+    let (Ok(manifest), false) = (load_manifest(folder), entries.is_empty()) else { return BTreeSet::new() };
+    let slots = super::hybrid::imports_of(folder);
+    let record = load_record(folder).ok().flatten();
+    let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
+    let calls = |file: &str| {
+        let asm = std::fs::read_to_string(folder.join(file)).unwrap_or_default();
+        let imports = data_used(&asm).iter().any(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).is_ok_and(|a| slots.contains_key(&a)));
+        imports || !headers.table_calls(&asm).is_empty()
+    };
+    manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
+}
+
+/// Declare the program's data an answer uses by its address and nothing declares, as a whole number
+/// or a pointer to one: three of FDNY's answers for one function failed on `DAT_100307b8` alone.
+/// Returns the names declared.
+pub fn declare_missing(folder: &Path, answer: &mut Answer) -> Vec<String> {
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let mut known: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
+    known.extend(answer.declarations.iter().filter_map(|(k, _)| k.strip_prefix("decl ").map(str::to_string)));
+    let mut added = Vec::new();
+    for name in identifiers(&answer.definition) {
+        if name.starts_with("DAT_") && address_in_name(name).is_some() && known.insert(name.to_string()) {
+            added.push(name.to_string());
+        }
+    }
+    for name in &added {
+        let ty = if through_pointer(&answer.definition, name) { "int *" } else { "int " };
+        answer.declarations.push((format!("decl {name}"), format!("extern {ty}{name};")));
+    }
+    added
+}
+
 /// How long the string or character that `source` starts with is, quotes included.
 fn quoted(source: &str) -> Option<usize> {
     let quote = source.chars().next().filter(|c| matches!(c, '"' | '\''))?;
@@ -866,6 +901,10 @@ pub struct Brief {
     pub data: Vec<DataRef>,
     /// The functions it calls that the system or another library has.
     pub imports: Vec<ImportRef>,
+    /// The system's headers it can use the types of.
+    pub headers: super::headers::Headers,
+    /// Its calls through an object's table of functions that those headers name.
+    pub table_calls: Vec<super::headers::TableCall>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1165,6 +1204,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let slots = super::hybrid::imports_of(folder);
     let imports: Vec<ImportRef> =
         used.iter().filter_map(|a| slots.get(a).map(|(name, library)| ImportRef { address: *a, name: name.clone(), library: library.clone() })).collect();
+    let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
     let data: Vec<DataRef> = used
         .into_iter()
         .filter(|a| !slots.contains_key(a))
@@ -1208,6 +1248,8 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         calls,
         data,
         imports,
+        table_calls: headers.table_calls(&asm),
+        headers,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
         compiler,
@@ -2291,6 +2333,11 @@ mod tests {
         let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
         assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
         assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        // An answer's own data that nothing declares is declared, and what is declared left alone.
+        let mut answer = parse_answer("int f(void) { return DAT_004a7770 + DAT_004a7774[2] + g_Camera; }", &["f"]).unwrap();
+        assert_eq!(declare_missing(d.path(), &mut answer), ["DAT_004a7770", "DAT_004a7774"]);
+        assert!(answer.declarations.iter().any(|(_, t)| t == "extern int *DAT_004a7774;"), "{:?}", answer.declarations);
+        assert!(declare_missing(d.path(), &mut answer).is_empty());
         // Data read through is a pointer, a product isn't one, and a message's words are left alone.
         let read = in_split_names(
             d.path(),

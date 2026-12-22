@@ -672,6 +672,9 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         State::NotStarted => "The next function of the program's own not yet in C: the biggest of those small enough to finish in one go.",
         _ => "Every other function is matched or waiting; this one waited longest.",
     };
+    let record = super::hybrid::load_record(&folder).ok().flatten();
+    let slots = super::hybrid::imports_of(&folder);
+    let headers = super::headers::headers_of(&folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
     Ok(ToolOutput::Value(json!({
         "summary": format!(
             "Next: {} at {:#x} ({} instructions, {}). {why}{}",
@@ -696,6 +699,11 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
             // The data that is a pointer to another library's function, by that function's name.
             "imported_functions": std::fs::read_to_string(folder.join(&next.file)).map(|t| imported(&folder, &t)).unwrap_or_default(),
+            // The system's headers it can use, and its calls through an object's table by them.
+            "system_headers": {"in_place": headers.in_place, "also_there": headers.more},
+            "calls_through_objects": std::fs::read_to_string(folder.join(&next.file))
+                .map(|t| headers.table_calls(&t).iter().map(|c| format!("*{:#x}(table) with {} arguments: {}", c.offset, c.arguments, c.methods.join(" or "))).collect::<Vec<_>>())
+                .unwrap_or_default(),
             "calls_note": CALLS_NOTE,
             // Already-matching functions most like it, with their source and assembly: how this
             // program's author wrote code the compiler turned into instructions like these.
@@ -937,6 +945,15 @@ mod tests {
         assert_eq!((name.as_str(), library.as_deref()), ("puts", Some("msvcrt.dll")));
         let asm = format!("/* 1 */\tcalll *A_{at:x}\n/* 2 */\tmov %eax,A_{:x}\n", at + 0x100);
         assert_eq!(imported(d.path(), &asm), vec![format!("{at:#x}: puts (msvcrt.dll)")]);
+        // The function that calls it is one that calls another library, and one that doesn't isn't.
+        std::fs::write(d.path().join("f.s"), &asm).unwrap();
+        std::fs::write(d.path().join("g.s"), "/* 1 */\tcall L_1000\n").unwrap();
+        let f = |name: &str, entry: u64| json!({"name": name, "entry": entry, "file_offset": 0, "end": entry + 1, "file": format!("{name}.s"), "insns": 1, "as_bytes": 0, "data_bytes": 0});
+        let m = json!({"version": 1, "program": "p", "original_sha256": "", "processor": "x86", "file_len": 5,
+            "assembler": {"kind": "clang", "program": "clang", "runs_in": "host", "args": []}, "linker": "l", "objcopy": "o",
+            "units": [], "moved_units": ["m"], "functions": [f("f", 0x1000), f("g", 0x2000)], "as_bytes": []});
+        std::fs::write(d.path().join("reasm.json"), m.to_string()).unwrap();
+        assert_eq!(super::super::small_model::call_other_libraries(d.path(), &[0x1000, 0x2000]), BTreeSet::from([0x1000]));
     }
 
     /// The person's own definition of a named function is found; a call or a declaration isn't one.

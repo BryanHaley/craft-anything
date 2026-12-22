@@ -1,0 +1,270 @@
+//! What the compiler's own headers say of a function's calls. A program that calls an object of
+//! another library's (a Direct3D surface) does it through the object's table of functions, so its
+//! code has only an offset: `call *0x58(%eax)`. The library's header lists that table in order,
+//! each method with its parameters, so the offset and how many arguments are pushed name it.
+//!
+//! FDNY's builder had `Windows.h`, `DDraw.h` and `D3D.h` in place from the start and wasn't told:
+//! it made up a type for the surface and failed on calls through it for four sessions.
+
+use super::hybrid::{Record, compiler_env};
+use super::small_model::HEADER;
+use crate::compilers::Runs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The biggest header read, and the most methods named for one call.
+const HEADER_BYTES: u64 = 8 << 20;
+const METHODS: usize = 6;
+
+/// The headers that declare what a Windows library gives, in the order they are included. One is
+/// named only when the compiler has it.
+const LIBRARY_HEADERS: &[(&str, &[&str])] = &[
+    ("kernel32.dll", &["windows.h"]),
+    ("user32.dll", &["windows.h"]),
+    ("gdi32.dll", &["windows.h"]),
+    ("advapi32.dll", &["windows.h"]),
+    ("shell32.dll", &["windows.h", "shellapi.h"]),
+    ("comctl32.dll", &["windows.h", "commctrl.h"]),
+    ("comdlg32.dll", &["windows.h", "commdlg.h"]),
+    ("ole32.dll", &["windows.h", "objbase.h"]),
+    ("winmm.dll", &["windows.h", "mmsystem.h"]),
+    ("wsock32.dll", &["windows.h", "winsock.h"]),
+    ("ws2_32.dll", &["winsock2.h", "windows.h"]),
+    ("ddraw.dll", &["windows.h", "ddraw.h", "d3d.h"]),
+    ("d3d8.dll", &["windows.h", "d3d8.h"]),
+    ("d3d9.dll", &["windows.h", "d3d9.h"]),
+    ("dsound.dll", &["windows.h", "dsound.h"]),
+    ("dinput.dll", &["windows.h", "dinput.h"]),
+    ("dinput8.dll", &["windows.h", "dinput.h"]),
+    ("dplayx.dll", &["windows.h", "dplay.h"]),
+    ("opengl32.dll", &["windows.h", "gl/gl.h"]),
+];
+
+/// The system's headers for a split: those its shared header includes, and others the libraries it
+/// imports from have, on the compiler's path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Headers {
+    pub in_place: Vec<String>,
+    pub more: Vec<String>,
+    files: Vec<PathBuf>,
+}
+
+/// A call through an object's table: the offset in it, the arguments pushed (the object among
+/// them), and the methods the headers have there with as many, as `IDirectDrawSurface7::Blt`, the
+/// newest version of an interface first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCall {
+    pub offset: u64,
+    pub arguments: usize,
+    pub methods: Vec<String>,
+}
+
+/// The folders the split's compiler looks for `<…>` headers in, when it runs here.
+fn include_folders(record: &Record) -> Vec<PathBuf> {
+    let Some(runs @ Runs::Host) = Runs::parse(&record.compiler.runs_in) else { return Vec::new() };
+    let env = compiler_env(&record.compiler.program, &runs, &record.env);
+    let listed = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("INCLUDE")).map(|(_, v)| v.as_str()).unwrap_or_default();
+    std::env::split_paths(listed).filter(|p| !p.as_os_str().is_empty()).collect()
+}
+
+/// The system's headers for the split at `folder`, whose imports are from `libraries`.
+pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl Iterator<Item = &'a str>) -> Headers {
+    let Some(record) = record else { return Headers::default() };
+    let folders = include_folders(record);
+    let find = |name: &str| folders.iter().map(|d| d.join(name)).find(|p| p.is_file());
+    let text = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let mut out = Headers::default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let included = text.lines().filter_map(|l| l.trim().strip_prefix("#include")?.trim().strip_prefix('<')?.split('>').next());
+    for name in included {
+        if seen.insert(name.to_ascii_lowercase()) {
+            out.in_place.push(name.to_string());
+            out.files.extend(find(name));
+        }
+    }
+    let wanted: BTreeSet<String> = libraries.map(str::to_ascii_lowercase).collect();
+    for name in LIBRARY_HEADERS.iter().filter(|(l, _)| wanted.contains(*l)).flat_map(|(_, h)| h.iter()) {
+        if !seen.contains(*name)
+            && let Some(file) = find(name)
+        {
+            seen.insert((*name).to_string());
+            out.more.push((*name).to_string());
+            out.files.push(file);
+        }
+    }
+    out
+}
+
+impl Headers {
+    /// The interfaces they declare: each one's methods in the order of its table, with how many
+    /// arguments a call of it pushes (the object is the first).
+    fn interfaces(&self) -> BTreeMap<String, Vec<(String, usize)>> {
+        let mut out = BTreeMap::new();
+        for f in &self.files {
+            if std::fs::metadata(f).is_ok_and(|m| m.len() <= HEADER_BYTES)
+                && let Ok(bytes) = std::fs::read(f)
+            {
+                out.extend(interfaces(&String::from_utf8_lossy(&bytes)));
+            }
+        }
+        out
+    }
+
+    /// The calls through an object's table in a function's disassembly that these headers have a
+    /// method for.
+    pub fn table_calls(&self, asm: &str) -> Vec<TableCall> {
+        let calls = calls_through_tables(asm);
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let interfaces = self.interfaces();
+        let mut out: Vec<TableCall> = Vec::new();
+        for (offset, least, most) in calls {
+            let Ok(slot) = usize::try_from(offset / 4) else { continue };
+            let there = interfaces.iter().filter_map(|(i, methods)| methods.get(slot).map(|(m, n)| (i, m, *n)));
+            let fit: Vec<(&String, &String, usize)> = there.filter(|(_, _, n)| (least..=most).contains(n)).collect();
+            // The registers saved aren't arguments, unless no method fits without them.
+            let arguments = fit.iter().map(|(_, _, n)| *n).min().unwrap_or(least);
+            // An interface's versions together (`ISurface`, `ISurface4`, `ISurface7`), by the newest.
+            let mut families: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
+            for (interface, method, _) in fit.iter().filter(|(_, _, n)| *n == arguments) {
+                let family = interface.trim_end_matches(|c: char| c.is_ascii_digit());
+                families.entry((family, method)).or_default().push(interface[family.len()..].parse().unwrap_or(1));
+            }
+            let methods = families.into_iter().take(METHODS).map(|((family, method), mut versions)| {
+                versions.sort_unstable_by(|a, b| b.cmp(a));
+                let of = |v: &u32| if *v == 1 { family.to_string() } else { format!("{family}{v}") };
+                let (newest, older) = versions.split_first().map(|(n, o)| (of(n), o)).unwrap_or_default();
+                let older: Vec<String> = older.iter().map(of).collect();
+                format!("{newest}::{method}{}", if older.is_empty() { String::new() } else { format!(" (or of {})", older.join(", ")) })
+            });
+            let call = TableCall { offset, arguments, methods: methods.collect() };
+            if !call.methods.is_empty() && !out.contains(&call) {
+                out.push(call);
+            }
+        }
+        out
+    }
+}
+
+/// Each `call *0x58(%eax)` in x86 assembly as the split writes it: the offset, and the least and
+/// most arguments it can have: what is pushed since the call before it, less the registers a
+/// function saves before its first call.
+fn calls_through_tables(asm: &str) -> Vec<(u64, usize, usize)> {
+    let mut out = Vec::new();
+    let (mut pushed, mut saves) = (0usize, 0usize);
+    let mut saved: BTreeSet<&str> = BTreeSet::new();
+    let mut called = false;
+    for line in asm.lines() {
+        // `/* 1000424f */	calll *0x58(%eax)`
+        let code = line.split_once("*/").map_or(line, |(_, c)| c).trim();
+        let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+        let rest = rest.trim();
+        match word {
+            "push" | "pushl" => {
+                pushed += 1;
+                saves += usize::from(!called && ["%ebx", "%esi", "%edi", "%ebp"].contains(&rest) && saved.insert(rest));
+            }
+            "call" | "calll" => {
+                if let Some(offset) = table_offset(rest) {
+                    out.push((offset, pushed.saturating_sub(saves).max(1), pushed));
+                }
+                (pushed, saves) = (0, 0);
+                called = true;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The offset in `*0x58(%eax)`: through a register and nothing else.
+fn table_offset(operand: &str) -> Option<u64> {
+    let (offset, register) = operand.strip_prefix('*')?.split_once('(')?;
+    let register = register.strip_suffix(')')?;
+    if !register.starts_with('%') || register.contains(',') || ["%esp", "%ebp"].contains(&register) {
+        return None;
+    }
+    match offset {
+        "" => Some(0),
+        o => o.strip_prefix("0x").map_or_else(|| o.parse().ok(), |h| u64::from_str_radix(h, 16).ok()).filter(|o| o.is_multiple_of(4)),
+    }
+}
+
+/// The interfaces a header declares with `DECLARE_INTERFACE`, the way Microsoft's headers of the
+/// time do for C and C++ alike.
+fn interfaces(text: &str) -> BTreeMap<String, Vec<(String, usize)>> {
+    let mut out = BTreeMap::new();
+    let (Ok(start), Ok(method)) = (
+        regex::Regex::new(r"\bDECLARE_INTERFACE_?\s*\(\s*(\w+)\s*(?:,\s*\w+\s*)?\)\s*\{"),
+        regex::Regex::new(r"\bSTDMETHOD(?:_\s*\([^,()]*(?:\([^()]*\))?[^,()]*,\s*(\w+)\s*\)|\s*\(\s*(\w+)\s*\))\s*\(\s*THIS(_?)\b([^;]*?)\)\s*PURE"),
+    ) else {
+        return out;
+    };
+    let text = super::hybrid::strip_comments(text);
+    for c in start.captures_iter(&text) {
+        let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { continue };
+        let body = text.get(all.end()..).unwrap_or_default();
+        let body = body.get(..body.find('}').unwrap_or(body.len())).unwrap_or_default();
+        let methods: Vec<(String, usize)> = method
+            .captures_iter(body)
+            .filter_map(|m| {
+                let name = m.get(1).or(m.get(2))?.as_str().to_string();
+                // THIS alone, or THIS_ and the parameters after it.
+                let others = if m.get(3).is_some_and(|u| !u.is_empty()) { m.get(4).map_or(0, |p| p.as_str().matches(',').count() + 1) } else { 0 };
+                Some((name, others + 1))
+            })
+            .collect();
+        if !methods.is_empty() {
+            out.insert(name.as_str().to_string(), methods);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SURFACE: &str = "/* a surface */\n#undef INTERFACE\nDECLARE_INTERFACE_( ISurface7, IUnknown )\n{\n    STDMETHOD(QueryInterface) (THIS_ REFIID riid, LPVOID FAR * ppv) PURE;\n    STDMETHOD_(ULONG,AddRef) (THIS)  PURE;\n    STDMETHOD_(ULONG,Release) (THIS) PURE;\n    // STDMETHOD(Gone)(THIS) PURE;\n    STDMETHOD(Blt)(THIS_ LPRECT,LPSURFACE7, LPRECT,DWORD, LPFX) PURE;\n};\nDECLARE_INTERFACE_( ISurface, IUnknown )\n{\n    STDMETHOD(QueryInterface) (THIS_ REFIID riid, LPVOID FAR * ppv) PURE;\n    STDMETHOD_(ULONG,AddRef) (THIS)  PURE;\n    STDMETHOD_(ULONG,Release) (THIS) PURE;\n    STDMETHOD(Blt)(THIS_ LPRECT,LPSURFACE, LPRECT,DWORD, LPFX) PURE;\n};\nDECLARE_INTERFACE_(IOther, IUnknown)\n{\n    STDMETHOD(QueryInterface)(THIS_ REFIID, LPVOID*) PURE;\n    STDMETHOD_(ULONG,AddRef)(THIS) PURE;\n    STDMETHOD_(ULONG,Release)(THIS) PURE;\n    STDMETHOD(Next)(THIS_ DWORD) PURE;\n};\n";
+
+    /// A call through an object's table is named by its place and how many arguments are pushed:
+    /// the registers a function saves first aren't arguments, and another interface's method at
+    /// the same place with other parameters isn't it.
+    #[test]
+    fn a_call_through_a_table_is_named_from_the_header() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
+        let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
+        let asm = "f:\n/* 1 */\tpush %esi\n/* 2 */\tpush %edi\n/* 3 */\tpush $0\n/* 4 */\tpush $1\n/* 5 */\tpush $0\n/* 6 */\tpush $0\n/* 7 */\tpush %ecx\n/* 8 */\tpush %eax\n/* 9 */\tcalll *0xc(%edx)\n/* a */\tpush %eax\n/* b */\tcall *0x8(%ecx)\n/* c */\tcall L_1000\n/* d */\tcalll *0x8(%esp)\n/* e */\tcall *%esi\n";
+        let named: Vec<(u64, usize, Vec<String>)> = h.table_calls(asm).into_iter().map(|c| (c.offset, c.arguments, c.methods)).collect();
+        assert_eq!(
+            named,
+            vec![
+                (0xc, 6, vec!["ISurface7::Blt (or of ISurface)".to_string()]),
+                (0x8, 1, vec!["IOther::Release".to_string(), "ISurface7::Release (or of ISurface)".to_string()])
+            ]
+        );
+    }
+
+    /// The headers in place are listed once however they are spelled, and one the imports call for
+    /// only when the compiler has it.
+    #[test]
+    fn the_headers_the_compiler_has_are_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let (split, inc) = (d.path().join("split"), d.path().join("inc"));
+        std::fs::create_dir_all(split.join("include")).unwrap();
+        std::fs::create_dir_all(&inc).unwrap();
+        for h in ["windows.h", "dsound.h"] {
+            std::fs::write(inc.join(h), "").unwrap();
+        }
+        std::fs::write(split.join(HEADER), "#include <Windows.h>\n#include <windows.h>\n#include \"own.h\"\n").unwrap();
+        let record: Record = serde_json::from_value(
+            serde_json::json!({"version": 1, "compiler": {"family": "msvc", "program": "cl.exe", "runs_in": "host"}, "flags": [], "flags_from": "",
+            "env": {"INCLUDE": inc.display().to_string()}, "functions": []}),
+        )
+        .unwrap();
+        let h = headers_of(&split, Some(&record), ["DSOUND.dll", "DINPUT.dll", "KERNEL32.dll"].into_iter());
+        assert_eq!((h.in_place, h.more), (vec!["Windows.h".to_string()], vec!["dsound.h".to_string()]));
+    }
+}
