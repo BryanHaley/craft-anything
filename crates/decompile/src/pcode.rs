@@ -1,0 +1,209 @@
+//! Machine code to P-code, for every processor there's a definition of.
+//!
+//! P-code is the decompiler's only intermediate form. SLEIGH, Ghidra's library for describing
+//! processors, turns each instruction into a short list of simple operations that keep its
+//! address, order, widths and flags; everything later is attached to these operations.
+
+pub use libsla::{AnalysisOp, BoolOp, FloatOp, IntOp, IntSign, OpCode, PseudoOp};
+use libsla::{Address, GhidraSleigh, InstructionLoader, Sleigh, VarnodeData};
+
+/// Where a value is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Space {
+    Const,
+    Register,
+    Unique,
+    Ram,
+}
+
+/// A place and a width: a register or part of one, memory, a temporary, or a constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Varnode {
+    pub space: Space,
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// One P-code operation, and the instruction it's from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Op {
+    pub addr: u64,
+    pub code: OpCode,
+    pub out: Option<Varnode>,
+    /// A load's or a store's first input (which memory it means) is left out.
+    pub ins: Vec<Varnode>,
+}
+
+/// What a processor needs from SLEIGH, and the facts about it that P-code doesn't say.
+#[derive(Debug, Clone, Copy)]
+pub struct Processor {
+    pub name: &'static str,
+    definition: &'static [u8],
+    settings: &'static str,
+    pub big_endian: bool,
+    pub word: u32,
+    pub stack: &'static str,
+    /// Bytes the branch-delay instruction after a jump takes (MIPS).
+    pub delay: u32,
+}
+
+macro_rules! file {
+    ($n:literal) => {
+        include_bytes!(concat!("../sleigh/", $n)) as &[u8]
+    };
+}
+
+/// Every processor the decompiler reads.
+pub const PROCESSORS: &[Processor] = &[
+    Processor { name: "x86", definition: file!("x86.sla"), settings: include_str!("../sleigh/x86.pspec"), big_endian: false, word: 4, stack: "ESP", delay: 0 },
+    Processor { name: "x64", definition: file!("x86-64.sla"), settings: include_str!("../sleigh/x86-64.pspec"), big_endian: false, word: 8, stack: "RSP", delay: 0 },
+    Processor { name: "arm", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMt.pspec"), big_endian: false, word: 4, stack: "sp", delay: 0 },
+    Processor { name: "arm64", definition: file!("AARCH64.sla"), settings: include_str!("../sleigh/AARCH64.pspec"), big_endian: false, word: 8, stack: "sp", delay: 0 },
+    Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1", delay: 0 },
+    Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP", delay: 0 },
+    Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp", delay: 4 },
+];
+
+/// The processor of that name.
+pub fn processor(name: &str) -> Option<&'static Processor> {
+    PROCESSORS.iter().find(|p| p.name == name)
+}
+
+/// Code at an address. SLEIGH reads past an instruction's end; past the code's, that's zeros.
+struct Code<'a> {
+    bytes: &'a [u8],
+    start: u64,
+}
+
+impl InstructionLoader for Code<'_> {
+    fn load_instruction_bytes(&self, at: &VarnodeData) -> Result<Vec<u8>, String> {
+        let from = at.address.offset.wrapping_sub(self.start) as usize;
+        Ok((from..from.saturating_add(at.size)).map(|i| self.bytes.get(i).copied().unwrap_or(0)).collect())
+    }
+}
+
+/// SLEIGH set up for one processor and one program. It remembers instructions by address, so
+/// each program needs its own.
+pub struct Lifter {
+    pub processor: &'static Processor,
+    sleigh: GhidraSleigh,
+}
+
+impl std::fmt::Debug for Lifter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lifter({})", self.processor.name)
+    }
+}
+
+impl Lifter {
+    pub fn new(processor: &'static Processor) -> Result<Self, String> {
+        let sleigh = GhidraSleigh::builder().processor_spec(processor.settings).map_err(|e| format!("{e:?}"))?.build(processor.definition).map_err(|e| format!("{e:?}"))?;
+        Ok(Self { processor, sleigh })
+    }
+
+    /// The register of that name.
+    pub fn register(&self, name: &str) -> Option<Varnode> {
+        let v = self.sleigh.register_from_name(name).ok()?;
+        Some(Varnode { space: Space::Register, offset: v.address.offset, size: v.size as u32 })
+    }
+
+    pub fn registers(&self) -> Vec<(Varnode, String)> {
+        self.sleigh.register_name_map().into_iter().map(|(v, n)| (Varnode { space: Space::Register, offset: v.address.offset, size: v.size as u32 }, n)).collect()
+    }
+
+    /// The P-code of the instruction at `addr` and its length in bytes. `code` starts at the
+    /// instruction and should go on past it: a branch may take the next one with it.
+    pub fn lift(&self, code: &[u8], addr: u64) -> Result<(Vec<Op>, u32), String> {
+        let space = self.sleigh.default_code_space();
+        let ram = space.name.to_string();
+        let p = self.sleigh.disassemble_pcode(&Code { bytes: code, start: addr }, Address::new(space, addr)).map_err(|e| format!("{addr:x}: {e:?}"))?;
+        let varnode = |v: &libsla::VarnodeData| {
+            let space = match v.address.address_space.name.as_ref() {
+                "const" => Space::Const,
+                "register" => Space::Register,
+                "unique" => Space::Unique,
+                n if n == ram => Space::Ram,
+                _ => Space::Ram,
+            };
+            Varnode { space, offset: v.address.offset, size: v.size as u32 }
+        };
+        let ops = p
+            .instructions
+            .iter()
+            .map(|i| {
+                let skip = usize::from(matches!(i.op_code, OpCode::Load | OpCode::Store));
+                Op { addr, code: i.op_code, out: i.output.as_ref().map(varnode), ins: i.inputs.iter().skip(skip).map(varnode).collect() }
+            })
+            .collect();
+        Ok((ops, p.origin.size as u32))
+    }
+}
+
+fn mask(size: u32) -> u64 {
+    if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }
+}
+
+/// `v`'s low `size` bytes as a signed number.
+pub fn signed(v: u64, size: u32) -> i64 {
+    if size == 0 || size >= 8 {
+        return v as i64;
+    }
+    let s = 64 - 8 * size;
+    ((v << s) as i64) >> s
+}
+
+/// What an operation on whole numbers gives; `sizes` are the inputs' and `out` the result's.
+/// `None` when it isn't one (or divides by zero).
+pub fn evaluate(code: OpCode, ins: &[u64], sizes: &[u32], out: u32) -> Option<u64> {
+    let s = sizes.first().copied().unwrap_or(out);
+    let a = *ins.first()? & mask(s);
+    let b = ins.get(1).copied().unwrap_or(0) & mask(sizes.get(1).copied().unwrap_or(s));
+    let (sa, sb) = (signed(a, s), signed(b, sizes.get(1).copied().unwrap_or(s)));
+    let bits = 8 * u64::from(s);
+    use IntSign::{Signed, Unsigned};
+    let r = match code {
+        OpCode::Copy => a,
+        OpCode::Piece => a.checked_shl(8 * sizes.get(1).copied()?).unwrap_or(0) | b,
+        OpCode::Subpiece => a.checked_shr(8 * b as u32).unwrap_or(0),
+        OpCode::Popcount => u64::from(a.count_ones()),
+        OpCode::LzCount => u64::from(a.leading_zeros()) - (64 - bits),
+        OpCode::Bool(BoolOp::Negate) => u64::from(a == 0),
+        OpCode::Bool(BoolOp::And) => a & b,
+        OpCode::Bool(BoolOp::Or) => a | b,
+        OpCode::Bool(BoolOp::Xor) => a ^ b,
+        OpCode::Int(o) => match o {
+            IntOp::Add => a.wrapping_add(b),
+            IntOp::Subtract => a.wrapping_sub(b),
+            IntOp::Negate => a.wrapping_neg(),
+            IntOp::Multiply => a.wrapping_mul(b),
+            IntOp::Divide(Unsigned) => a.checked_div(b)?,
+            IntOp::Divide(Signed) => sa.checked_div(sb)? as u64,
+            IntOp::Remainder(Unsigned) => a.checked_rem(b)?,
+            IntOp::Remainder(Signed) => sa.checked_rem(sb)? as u64,
+            IntOp::Equal => u64::from(a == b),
+            IntOp::NotEqual => u64::from(a != b),
+            IntOp::LessThan(Signed) => u64::from(sa < sb),
+            IntOp::LessThan(Unsigned) => u64::from(a < b),
+            IntOp::LessThanOrEqual(Signed) => u64::from(sa <= sb),
+            IntOp::LessThanOrEqual(Unsigned) => u64::from(a <= b),
+            IntOp::Extension(Signed) => sa as u64,
+            IntOp::Extension(Unsigned) => a,
+            IntOp::Carry(Unsigned) => u64::from(a.wrapping_add(b) & mask(s) < a),
+            IntOp::Carry(Signed) => u64::from(signed(a.wrapping_add(b), s) != sa.wrapping_add(sb) || (s == 8 && sa.checked_add(sb).is_none())),
+            IntOp::Borrow => u64::from(signed(a.wrapping_sub(b), s) != sa.wrapping_sub(sb) || (s == 8 && sa.checked_sub(sb).is_none())),
+            IntOp::ShiftLeft => {
+                if b >= bits { 0 } else { a << b }
+            }
+            IntOp::ShiftRight(Unsigned) => {
+                if b >= bits { 0 } else { a >> b }
+            }
+            IntOp::ShiftRight(Signed) => (sa >> b.min(bits - 1)) as u64,
+            IntOp::Bitwise(BoolOp::Negate) => !a,
+            IntOp::Bitwise(BoolOp::And) => a & b,
+            IntOp::Bitwise(BoolOp::Or) => a | b,
+            IntOp::Bitwise(BoolOp::Xor) => a ^ b,
+        },
+        _ => return None,
+    };
+    Some(r & mask(out))
+}

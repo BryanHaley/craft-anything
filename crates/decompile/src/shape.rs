@@ -1,0 +1,665 @@
+//! Each function's outside: how it's called, what it takes and gives back, and how deep the stack
+//! is at each of its instructions. Worked out for the whole program at once, as each function's
+//! depends on what it calls.
+
+use crate::facts;
+use crate::program::{Function, Program, table_of};
+use iced_x86::{FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Convention {
+    #[default]
+    Cdecl,
+    Stdcall,
+    /// `this` in ecx.
+    This,
+    /// First two in ecx and edx.
+    Fast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gives {
+    #[default]
+    Nothing,
+    /// In eax, this many bytes.
+    Int(u32),
+    /// In edx:eax.
+    Long,
+    /// In ST0.
+    Float,
+}
+
+/// How to call a function.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Proto {
+    pub convention: Convention,
+    pub ecx: bool,
+    pub edx: bool,
+    /// Four-byte words of arguments on the stack.
+    pub stack: u32,
+    /// Bytes the function itself takes off the stack.
+    pub pops: u32,
+    pub gives: Gives,
+    pub varargs: bool,
+    pub returns: bool,
+    /// Numbers it takes off the floating-point stack.
+    pub floats: u32,
+    /// Set when it's known by name, not worked out from its code.
+    pub name: Option<String>,
+}
+
+/// What the stack is like through one function.
+#[derive(Debug, Clone, Default)]
+pub struct Shape {
+    /// The stack pointer at each instruction, from its value at the entry (so 0 or less).
+    pub depth: HashMap<u32, i32>,
+    /// ebp at each instruction, where it points into the frame.
+    pub frame: HashMap<u32, i32>,
+    /// Calls through a pointer: words of arguments, and whether the callee takes them off.
+    pub indirect: HashMap<u32, (u32, bool)>,
+    /// Pushes that keep a register's old value.
+    pub saves: BTreeSet<u32>,
+    /// The depth on return, when paths disagree or the count is off.
+    pub unbalanced: bool,
+    pub pops: Option<u32>,
+    pub tail: Option<u32>,
+    pub float_at_return: Option<i32>,
+    pub args: BTreeMap<i32, u32>,
+    /// Words pushed and not yet taken by a call, at each call.
+    pub waiting: HashMap<u32, u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Shapes {
+    pub protos: BTreeMap<u32, Proto>,
+    pub shapes: BTreeMap<u32, Shape>,
+}
+
+/// What a pushed word is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Saved,
+    Pushed,
+    Local,
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    words: Vec<Word>,
+    ebp: Option<i32>,
+    /// Registers changed since the entry.
+    written: u32,
+    float: i32,
+}
+
+impl State {
+    fn depth(&self) -> i32 {
+        -4 * self.words.len() as i32
+    }
+
+    fn pop(&mut self, bytes: i32) {
+        for _ in 0..bytes / 4 {
+            self.words.pop();
+        }
+    }
+
+    fn pending(&self) -> u32 {
+        self.words.iter().rev().take_while(|w| **w == Word::Pushed).count() as u32
+    }
+}
+
+fn bit(r: Register) -> u32 {
+    match r.full_register32() {
+        Register::EAX => 1,
+        Register::ECX => 2,
+        Register::EDX => 4,
+        Register::EBX => 8,
+        Register::ESP => 16,
+        Register::EBP => 32,
+        Register::ESI => 64,
+        Register::EDI => 128,
+        _ => 0,
+    }
+}
+
+/// `xor r, r` and `sub r, r`: a zero, not a use of the register.
+pub fn clears(i: &Instruction) -> bool {
+    matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub) && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
+}
+
+pub fn call_target(p: &Program, i: &Instruction) -> Target {
+    if i.is_call_near() || i.is_jmp_short_or_near() {
+        return Target::Direct(i.near_branch32());
+    }
+    if i.op0_kind() == OpKind::Memory && i.memory_base() == Register::None && i.memory_index() == Register::None && p.image.imports.contains_key(&i.memory_displacement32()) {
+        return Target::Import(i.memory_displacement32());
+    }
+    Target::Pointer
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Direct(u32),
+    Import(u32),
+    Pointer,
+}
+
+impl Shapes {
+    pub fn new(p: &Program, imports: &HashMap<String, u32>) -> Self {
+        let mut s = Self::default();
+        for e in p.functions.keys() {
+            s.protos.insert(*e, Proto { returns: true, ..Proto::default() });
+        }
+        for (slot, i) in &p.image.imports {
+            s.protos.insert(*slot, facts::import(i, imports));
+        }
+        for (e, name) in &p.names {
+            if let Some(known) = facts::library(name) {
+                s.protos.insert(*e, known);
+            }
+        }
+        let code: BTreeMap<u32, Vec<Instruction>> = p.functions.values().map(|f| (f.entry, p.instructions(f))).collect();
+        s.pops(p, &code);
+        // What a function returns or reads can hang on what it calls, a few levels down.
+        for round in 0..4 {
+            let shapes: BTreeMap<u32, Shape> = p.functions.values().map(|f| (f.entry, s.walk(p, f, &code[&f.entry]))).collect();
+            let changed = s.absorb(&shapes);
+            s.shapes = shapes;
+            if !changed && round > 0 {
+                break;
+            }
+        }
+        s.registers(p, &code);
+        s.results(p, &code);
+        for (e, pr) in &mut s.protos {
+            if pr.name.is_some() || !p.functions.contains_key(e) {
+                continue;
+            }
+            pr.convention = match (pr.ecx, pr.edx, pr.pops) {
+                (true, false, _) => Convention::This,
+                (_, true, _) => Convention::Fast,
+                (false, false, 0) => Convention::Cdecl,
+                (false, false, _) => Convention::Stdcall,
+            };
+        }
+        s
+    }
+
+    fn known(&self, e: u32) -> bool {
+        self.protos.get(&e).is_some_and(|p| p.name.is_some())
+    }
+
+    fn pops(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let mut tails = Vec::new();
+        for (e, c) in code {
+            let mut pops = None;
+            for i in c {
+                match i.flow_control() {
+                    FlowControl::Return => pops = Some(if i.op_count() > 0 { u32::from(i.immediate16()) } else { 0 }),
+                    FlowControl::UnconditionalBranch => {
+                        let f = &p.functions[e];
+                        if i.near_branch32() < f.entry || i.near_branch32() >= f.end {
+                            tails.push((*e, i.near_branch32()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(n), Some(pr)) = (pops, self.protos.get_mut(e).filter(|p| p.name.is_none())) {
+                pr.pops = n;
+                pr.stack = pr.stack.max(n / 4);
+            }
+        }
+        for _ in 0..4 {
+            for (e, t) in &tails {
+                let Some(to) = self.protos.get(t).cloned() else { continue };
+                if let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.pops == 0) {
+                    pr.pops = to.pops;
+                    pr.stack = pr.stack.max(to.pops / 4);
+                }
+            }
+        }
+    }
+
+    /// Follow the stack through a function.
+    fn walk(&self, p: &Program, f: &Function, code: &[Instruction]) -> Shape {
+        let mut guess: HashMap<u32, (u32, bool)> = HashMap::new();
+        let mut best: Option<Shape> = None;
+        for _ in 0..6 {
+            let (sh, off, order) = self.walk_with(p, f, code, &guess);
+            let done = off == 0;
+            if best.is_none() || done {
+                best = Some(sh);
+            }
+            if done {
+                break;
+            }
+            // Some call through a pointer took a different number of words than were waiting.
+            let fix = order.iter().rev().find(|(at, n, _)| {
+                let want = i64::from(*n) - i64::from(off);
+                !guess.contains_key(at) && (0..=i64::from(*n)).contains(&want)
+            });
+            let Some((at, n, _)) = fix else { break };
+            guess.insert(*at, ((i64::from(*n) - i64::from(off)) as u32, true));
+        }
+        best.unwrap_or_default()
+    }
+
+    /// One walk; also how many words too few are left at a return, and the guessed calls.
+    fn walk_with(&self, p: &Program, f: &Function, code: &[Instruction], guess: &HashMap<u32, (u32, bool)>) -> (Shape, i32, Vec<(u32, u32, bool)>) {
+        let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
+        let mut sh = Shape::default();
+        let mut factory = InstructionInfoFactory::new();
+        let (mut off, mut order) = (0, Vec::new());
+        let mut todo = vec![(f.entry, State::default())];
+        while let Some((mut at, mut st)) = todo.pop() {
+            while let Some(&k) = index.get(&at) {
+                if sh.depth.contains_key(&at) {
+                    break;
+                }
+                let i = &code[k];
+                sh.depth.insert(at, st.depth());
+                if let Some(b) = st.ebp {
+                    sh.frame.insert(at, b);
+                }
+                let next = i.next_ip32();
+                // Arguments read, by how far above the return address.
+                for m in factory.info(i).used_memory() {
+                    let base = match m.base() {
+                        Register::ESP => Some(st.depth()),
+                        Register::EBP => st.ebp,
+                        _ => None,
+                    };
+                    if let Some(b) = base.filter(|_| m.index() == Register::None && matches!(m.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead)) {
+                        let k = b + m.displacement() as i32;
+                        if k >= 4 {
+                            let n = m.memory_size().size() as u32;
+                            let e = sh.args.entry(k).or_insert(n);
+                            *e = (*e).max(n);
+                        }
+                    }
+                }
+                if i.mnemonic() == Mnemonic::Lea && matches!(i.memory_base(), Register::ESP | Register::EBP) {
+                    let b = if i.memory_base() == Register::ESP { Some(st.depth()) } else { st.ebp };
+                    if let Some(k) = b.map(|b| b + i.memory_displacement32() as i32).filter(|k| *k >= 4 && i.memory_index() == Register::None) {
+                        sh.args.entry(k).or_insert(4);
+                    }
+                }
+                let mut written = 0;
+                for r in factory.info(i).used_registers() {
+                    if matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite) {
+                        written |= bit(r.register());
+                    }
+                }
+                match i.mnemonic() {
+                    Mnemonic::Push => {
+                        let saves = i.op0_kind() == OpKind::Register && facts::is_kept(i.op0_register()) && st.written & bit(i.op0_register()) == 0;
+                        if saves {
+                            sh.saves.insert(at);
+                        }
+                        st.words.push(if saves { Word::Saved } else { Word::Pushed });
+                    }
+                    Mnemonic::Pop => {
+                        st.words.pop();
+                    }
+                    Mnemonic::Sub if i.op0_register() == Register::ESP && i.op1_kind() != OpKind::Register => {
+                        let n = i.immediate(1) as i32;
+                        // Room for a floating-point argument is an argument.
+                        let args = n <= 16 && code[k + 1..].iter().take(8).any(|j| matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0) && k > 6;
+                        for _ in 0..n / 4 {
+                            st.words.push(if args { Word::Pushed } else { Word::Local });
+                        }
+                    }
+                    Mnemonic::Add if i.op0_register() == Register::ESP && i.op1_kind() != OpKind::Register => st.pop(i.immediate(1) as i32),
+                    Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op0_register() == Register::EBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ESP => {
+                        st.ebp = Some(st.depth());
+                        written &= !32;
+                    }
+                    Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op0_register() == Register::ESP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::EBP => {
+                        if let Some(b) = st.ebp {
+                            st.words.resize((-b / 4).max(0) as usize, Word::Local);
+                        }
+                    }
+                    Mnemonic::Lea if i.op0_register() == Register::EBP && i.memory_base() == Register::ESP && i.memory_index() == Register::None => {
+                        st.ebp = Some(st.depth() + i.memory_displacement32() as i32);
+                        written &= !32;
+                    }
+                    Mnemonic::Lea if i.op0_register() == Register::ESP && i.memory_base() == Register::EBP && i.memory_index() == Register::None => {
+                        if let Some(b) = st.ebp {
+                            st.words.resize((-(b + i.memory_displacement32() as i32) / 4).max(0) as usize, Word::Local);
+                        }
+                    }
+                    Mnemonic::Leave => {
+                        if let Some(b) = st.ebp {
+                            st.words.resize((-b / 4).max(0) as usize, Word::Local);
+                        }
+                        st.words.pop();
+                    }
+                    _ => {}
+                }
+                if written & 32 != 0 || i.mnemonic() == Mnemonic::Leave {
+                    st.ebp = None;
+                }
+                st.written |= written;
+                st.float += i.fpu_stack_increment_info().increment();
+                match i.flow_control() {
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        let known = match call_target(p, i) {
+                            Target::Direct(t) | Target::Import(t) => self.protos.get(&t),
+                            Target::Pointer => None,
+                        };
+                        sh.waiting.insert(at, st.pending());
+                        if let Some(c) = known {
+                            let taken = if c.varargs { cleaned(code.get(k + 1..).unwrap_or(&[])).unwrap_or(0).min(st.pending()) } else { c.stack - c.pops / 4 };
+                            st.pop(c.pops as i32);
+                            // The caller takes these off later; no other call gets them.
+                            for w in st.words.iter_mut().rev().take(taken as usize) {
+                                *w = Word::Local;
+                            }
+                            st.float += i32::from(c.gives == Gives::Float) - c.floats as i32;
+                            if !c.returns {
+                                break;
+                            }
+                        } else {
+                            let clean = cleaned(code.get(k + 1..).unwrap_or(&[]));
+                            let (n, own) = guess.get(&at).copied().unwrap_or_else(|| match clean {
+                                Some(n) if n <= st.words.len() as u32 => (n, false),
+                                _ => (st.pending(), true),
+                            });
+                            sh.indirect.insert(at, (n, own));
+                            order.push((at, n, own));
+                            if own {
+                                st.pop(4 * n as i32);
+                            } else {
+                                for w in st.words.iter_mut().rev().take(n as usize) {
+                                    *w = Word::Local;
+                                }
+                            }
+                        }
+                        st.written |= 1 | 2 | 4;
+                        if float_taken(code.get(k + 1..).unwrap_or(&[])) && known.is_none() {
+                            st.float += 1;
+                        }
+                    }
+                    FlowControl::ConditionalBranch => todo.push((i.near_branch32(), st.clone())),
+                    FlowControl::UnconditionalBranch => {
+                        let t = i.near_branch32();
+                        if index.contains_key(&t) {
+                            todo.push((t, st));
+                        } else {
+                            sh.tail = Some(t);
+                            if st.depth() != 0 && off == 0 {
+                                off = st.words.len() as i32;
+                            }
+                        }
+                        break;
+                    }
+                    FlowControl::IndirectBranch => {
+                        if let Some(t) = table_of(i) {
+                            for n in 0..f.tables.get(&t).copied().unwrap_or(0) {
+                                if let Some(a) = p.image.u32(t + 4 * n) {
+                                    todo.push((a, st.clone()));
+                                }
+                            }
+                        } else if st.depth() != 0 && off == 0 {
+                            off = st.words.len() as i32;
+                        }
+                        break;
+                    }
+                    FlowControl::Return => {
+                        sh.pops = Some(if i.op_count() > 0 { u32::from(i.immediate16()) } else { 0 });
+                        sh.float_at_return = Some(st.float);
+                        if st.depth() != 0 {
+                            sh.unbalanced = true;
+                            if off == 0 {
+                                off = st.words.len() as i32;
+                            }
+                        }
+                        break;
+                    }
+                    FlowControl::Interrupt | FlowControl::Exception => break,
+                    _ => {}
+                }
+                at = next;
+            }
+        }
+        // Too many words left means a call took more; the sum is over the guessed calls.
+        (sh, -off, order)
+    }
+
+    fn absorb(&mut self, shapes: &BTreeMap<u32, Shape>) -> bool {
+        let mut changed = false;
+        for (e, sh) in shapes {
+            let through = sh.tail.and_then(|t| self.protos.get(&t)).cloned();
+            let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none()) else { continue };
+            let before = pr.clone();
+            let most = sh.args.iter().map(|(k, n)| (*k as u32 - 4 + (*n).max(4)).div_ceil(4)).max().unwrap_or(0);
+            pr.stack = pr.stack.max(most.min(64));
+            if pr.pops > 0 {
+                pr.stack = pr.pops / 4;
+            }
+            if sh.float_at_return == Some(1) || (sh.float_at_return.is_none() && through.as_ref().is_some_and(|t| t.gives == Gives::Float)) {
+                pr.gives = Gives::Float;
+            }
+            if let Some(t) = through {
+                pr.stack = pr.stack.max(t.stack);
+            }
+            changed |= *pr != before;
+        }
+        changed
+    }
+
+    /// Which functions read ecx or edx before setting them, themselves or through what they call.
+    fn registers(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        for _ in 0..12 {
+            let mut found = Vec::new();
+            for (e, c) in code {
+                if self.known(*e) {
+                    continue;
+                }
+                let live = self.live_in(p, &p.functions[e], c);
+                let pr = &self.protos[e];
+                if (live & 2 != 0) != pr.ecx || (live & 4 != 0) != pr.edx {
+                    found.push((*e, live));
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            for (e, live) in found {
+                if let Some(pr) = self.protos.get_mut(&e) {
+                    pr.ecx |= live & 2 != 0;
+                    pr.edx |= live & 4 != 0;
+                }
+            }
+        }
+    }
+
+    fn live_in(&self, p: &Program, f: &Function, code: &[Instruction]) -> u32 {
+        let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
+        let mut factory = InstructionInfoFactory::new();
+        let (mut live, mut seen) = (0, HashMap::<u32, u32>::new());
+        let mut todo = vec![(f.entry, 0u32)];
+        while let Some((mut at, mut set)) = todo.pop() {
+            while let Some(&k) = index.get(&at) {
+                // Again only with fewer registers set than any time before.
+                match seen.get_mut(&at) {
+                    Some(s) if *s & !set == 0 => break,
+                    Some(s) => {
+                        *s &= set;
+                        set = *s;
+                    }
+                    None => {
+                        seen.insert(at, set);
+                    }
+                }
+                let i = &code[k];
+                let (mut reads, mut writes) = (0, 0);
+                for r in factory.info(i).used_registers() {
+                    match r.access() {
+                        OpAccess::Read | OpAccess::CondRead => reads |= bit(r.register()),
+                        OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                            reads |= bit(r.register());
+                            writes |= bit(r.register());
+                        }
+                        OpAccess::Write => writes |= bit(r.register()),
+                        _ => {}
+                    }
+                }
+                if clears(i) {
+                    reads = 0;
+                }
+                // `push ecx` is the short way to make room for a local.
+                if i.mnemonic() == Mnemonic::Push && matches!(i.op0_register(), Register::ECX) && k < 8 && !self.pushes_argument(p, code, k) {
+                    reads &= !2;
+                }
+                let flow = i.flow_control();
+                if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) || (flow == FlowControl::UnconditionalBranch && !index.contains_key(&i.near_branch32())) {
+                    if let Target::Direct(t) | Target::Import(t) = call_target(p, i)
+                        && let Some(c) = self.protos.get(&t)
+                    {
+                        reads |= if c.ecx { 2 } else { 0 } | if c.edx { 4 } else { 0 };
+                    }
+                    writes |= 1 | 2 | 4;
+                }
+                live |= reads & !set;
+                set |= writes;
+                match flow {
+                    FlowControl::ConditionalBranch => todo.push((i.near_branch32(), set)),
+                    FlowControl::UnconditionalBranch => {
+                        todo.push((i.near_branch32(), set));
+                        break;
+                    }
+                    FlowControl::IndirectBranch => {
+                        if let Some(t) = table_of(i) {
+                            for n in 0..f.tables.get(&t).copied().unwrap_or(0) {
+                                todo.extend(p.image.u32(t + 4 * n).map(|a| (a, set)));
+                            }
+                        }
+                        break;
+                    }
+                    FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => break,
+                    _ => {}
+                }
+                at = i.next_ip32();
+            }
+        }
+        live & (2 | 4)
+    }
+
+    /// Whether the word pushed at `k` is an argument of the next call, going by what that takes.
+    fn pushes_argument(&self, p: &Program, code: &[Instruction], k: usize) -> bool {
+        let mut waiting = 1;
+        for i in code.get(k + 1..).unwrap_or(&[]).iter().take(40) {
+            match i.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    return match call_target(p, i) {
+                        Target::Direct(t) | Target::Import(t) => self.protos.get(&t).is_some_and(|c| c.stack >= waiting),
+                        Target::Pointer => true,
+                    };
+                }
+                FlowControl::Next => {}
+                _ => return false,
+            }
+            match i.mnemonic() {
+                Mnemonic::Push => waiting += 1,
+                Mnemonic::Pop => return false,
+                Mnemonic::Sub if i.op0_register() == Register::ESP => return false,
+                _ => {}
+            }
+            // The word is written before anything reads it: it's room for a local.
+            if i.memory_base() == Register::ESP && i.op0_kind() == OpKind::Memory && i.mnemonic() == Mnemonic::Mov && i.memory_displacement32() == 4 * (waiting - 1) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Which functions' callers use what they leave in eax (and edx).
+    fn results(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let mut factory = InstructionInfoFactory::new();
+        let mut used: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+        for c in code.values() {
+            for (k, i) in c.iter().enumerate() {
+                if !matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+                    continue;
+                }
+                let (Target::Direct(t) | Target::Import(t)) = call_target(p, i) else { continue };
+                let (mut width, mut high) = (0u32, false);
+                let (mut eax, mut edx) = (true, true);
+                for j in c.get(k + 1..).unwrap_or(&[]).iter().take(24) {
+                    let clear = clears(j);
+                    for r in factory.info(j).used_registers() {
+                        let (reads, writes) = match r.access() {
+                            OpAccess::Read | OpAccess::CondRead => (true, false),
+                            OpAccess::ReadWrite | OpAccess::ReadCondWrite => (true, true),
+                            OpAccess::Write => (false, true),
+                            _ => (false, false),
+                        };
+                        let b = bit(r.register());
+                        if b == 1 {
+                            if reads && eax && !clear {
+                                width = width.max(r.register().size() as u32);
+                            }
+                            if writes && r.register().size() == 4 || clear {
+                                eax = false;
+                            }
+                        }
+                        if b == 4 {
+                            if reads && edx && eax && !clear {
+                                high = true;
+                            }
+                            if writes || clear {
+                                edx = false;
+                            }
+                        }
+                    }
+                    if !matches!(j.flow_control(), FlowControl::Next) || !eax {
+                        break;
+                    }
+                }
+                let e = used.entry(t).or_default();
+                e.0 = e.0.max(width);
+                e.1 |= high && width == 4;
+            }
+        }
+        for (e, (width, high)) in used {
+            if let Some(pr) = self.protos.get_mut(&e).filter(|p| p.name.is_none() && p.gives == Gives::Nothing && width > 0) {
+                pr.gives = if high { Gives::Long } else { Gives::Int(width) };
+            }
+        }
+    }
+}
+
+/// `add esp, n` soon after a call: how many words the caller takes off.
+pub fn cleaned(after: &[Instruction]) -> Option<u32> {
+    for i in after.iter().take(6) {
+        if i.mnemonic() == Mnemonic::Add && i.op0_register() == Register::ESP {
+            return Some(i.immediate(1) as u32 / 4);
+        }
+        if i.flow_control() != FlowControl::Next || matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop) {
+            break;
+        }
+    }
+    None
+}
+
+/// Whether the code right after a call uses a number the call left on the floating-point stack.
+pub fn float_taken(after: &[Instruction]) -> bool {
+    let mut n = 0;
+    for i in after.iter().take(8) {
+        let inc = i.fpu_stack_increment_info();
+        n += inc.increment();
+        if n < 0 {
+            return true;
+        }
+        if inc.increment() == 0 && matches!(i.mnemonic(), Mnemonic::Fmul | Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fdiv | Mnemonic::Fst | Mnemonic::Fchs | Mnemonic::Fcom | Mnemonic::Fabs) && n == 0 {
+            return true;
+        }
+        if i.flow_control() != FlowControl::Next {
+            break;
+        }
+    }
+    false
+}

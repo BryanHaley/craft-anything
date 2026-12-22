@@ -1,0 +1,444 @@
+//! The source tree: what's printed as C and C++, and what the search changes.
+
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ty {
+    Void,
+    /// Bytes, and whether it's signed.
+    Int(u32, bool),
+    Bool,
+    Float(u32),
+}
+
+pub const INT: Ty = Ty::Int(4, true);
+
+impl Ty {
+    pub fn size(self) -> u32 {
+        match self {
+            Self::Void => 0,
+            Self::Bool => 1,
+            Self::Int(n, _) | Self::Float(n) => n,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Void => "void",
+            Self::Bool => "bool",
+            Self::Int(1, true) => "char",
+            Self::Int(1, false) => "unsigned char",
+            Self::Int(2, true) => "short",
+            Self::Int(2, false) => "unsigned short",
+            Self::Int(8, true) => "__int64",
+            Self::Int(8, false) => "unsigned __int64",
+            Self::Int(_, true) => "int",
+            Self::Int(_, false) => "unsigned int",
+            Self::Float(4) => "float",
+            Self::Float(_) => "double",
+        }
+    }
+}
+
+pub type Var = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Un {
+    Neg,
+    Not,
+    /// `!`
+    No,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    Both,
+    Either,
+}
+
+impl Bin {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::And => "&",
+            Self::Or => "|",
+            Self::Xor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Both => "&&",
+            Self::Either => "||",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Mul | Self::Div | Self::Rem => 10,
+            Self::Add | Self::Sub => 9,
+            Self::Shl | Self::Shr => 8,
+            Self::Lt | Self::Le | Self::Gt | Self::Ge => 7,
+            Self::Eq | Self::Ne => 6,
+            Self::And => 5,
+            Self::Xor => 4,
+            Self::Or => 3,
+            Self::Both => 2,
+            Self::Either => 1,
+        }
+    }
+
+    pub fn compares(self) -> bool {
+        matches!(self, Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne)
+    }
+
+    pub fn swapped(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Gt => Self::Lt,
+            Self::Le => Self::Ge,
+            Self::Ge => Self::Le,
+            o => o,
+        }
+    }
+
+    pub fn opposite(self) -> Option<Self> {
+        Some(match self {
+            Self::Lt => Self::Ge,
+            Self::Ge => Self::Lt,
+            Self::Gt => Self::Le,
+            Self::Le => Self::Gt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            _ => return None,
+        })
+    }
+}
+
+/// How a call names what it calls.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Who {
+    /// A function of the program, by its address; `this` first when it's a member.
+    At { at: u32, member: bool, fast: bool, stdcall: bool },
+    Import { at: u32, stdcall: bool },
+    /// Through the object's table: the slot's offset.
+    Virtual(u32),
+    Pointer { at: Box<Expr>, stdcall: bool },
+    /// A C library function the compiler knows itself.
+    Named(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Num(i64, Ty),
+    Real(f64, u32),
+    /// A string of the program, and where it is.
+    Text(Vec<u8>, u32),
+    /// The address of data of the program.
+    Global(u32),
+    Func(u32),
+    Var(Var),
+    This,
+    /// The address of a local object, or a place in it.
+    Local(Var, i32),
+    Un(Un, Box<Expr>),
+    Bin(Bin, Box<Expr>, Box<Expr>),
+    Cast(Ty, Box<Expr>),
+    /// What's in memory there.
+    At(Ty, Box<Expr>),
+    Call(Box<Call>),
+    Choose(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub who: Who,
+    pub args: Vec<Expr>,
+    pub gives: Ty,
+    pub varargs: bool,
+    /// Where in the original the call is.
+    pub addr: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Loop {
+    /// Tested before each time round.
+    While,
+    /// Tested after.
+    Do,
+    Forever,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    pub values: Vec<i64>,
+    pub default: bool,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Set(Var, Expr),
+    /// Memory at the address gets the value.
+    Store(Ty, Expr, Expr),
+    /// So many bytes copied whole, as a structure is.
+    CopyAll(u32, Expr, Expr),
+    Do(Expr),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    Loop(Loop, Expr, Vec<Stmt>),
+    Switch(Expr, Vec<Case>),
+    Return(Option<Expr>),
+    Goto(u32),
+    Label(u32),
+    Break,
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Role {
+    Param(u32),
+    Local,
+    /// So many bytes of memory on the stack.
+    Object(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slot {
+    pub role: Role,
+    pub ty: Ty,
+}
+
+/// A function ready to print.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Source {
+    pub entry: u32,
+    pub vars: Vec<Slot>,
+    pub gives: Option<Ty>,
+    pub member: bool,
+    pub fast: bool,
+    pub stdcall: bool,
+    /// Every argument in order: its type, and the variable that is it when it's used.
+    pub params: Vec<(Ty, Option<Var>)>,
+    pub body: Vec<Stmt>,
+    /// Labels something jumps to.
+    pub notes: BTreeMap<u32, String>,
+}
+
+impl Expr {
+    pub fn num(v: i64) -> Self {
+        Self::Num(v, INT)
+    }
+
+    pub fn bin(op: Bin, a: Self, b: Self) -> Self {
+        Self::Bin(op, Box::new(a), Box::new(b))
+    }
+
+    pub fn cast(ty: Ty, e: Self) -> Self {
+        match e {
+            Self::Cast(t, x) if t.size() == ty.size() && !t.is_float() && !ty.is_float() => Self::cast(ty, *x),
+            e => Self::Cast(ty, Box::new(e)),
+        }
+    }
+
+    pub fn ty(&self, vars: &[Slot]) -> Ty {
+        match self {
+            Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
+            Self::Real(_, n) => Ty::Float(*n),
+            Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Local(..) => INT,
+            Self::Var(v) => vars.get(*v).map_or(INT, |s| s.ty),
+            Self::Un(Un::No, _) => Ty::Bool,
+            Self::Un(_, a) => promoted(a.ty(vars)),
+            Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,
+            Self::Bin(Bin::Shl | Bin::Shr, a, _) => promoted(a.ty(vars)),
+            Self::Bin(_, a, b) | Self::Choose(_, a, b) => together(a.ty(vars), b.ty(vars)),
+            Self::Call(c) => c.gives,
+        }
+    }
+
+    /// The opposite of a condition, in its simplest form.
+    pub fn not(self) -> Self {
+        match self {
+            Self::Un(Un::No, e) => *e,
+            Self::Bin(Bin::Both, a, b) => Self::bin(Bin::Either, a.not(), b.not()),
+            Self::Bin(Bin::Either, a, b) => Self::bin(Bin::Both, a.not(), b.not()),
+            Self::Bin(o @ (Bin::Eq | Bin::Ne), a, b) => Self::Bin(if o == Bin::Eq { Bin::Ne } else { Bin::Eq }, a, b),
+            Self::Bin(o, a, b) if o.compares() && !a.has_float() && !b.has_float() => Self::Bin(o.opposite().unwrap_or(o), a, b),
+            e => Self::Un(Un::No, Box::new(e)),
+        }
+    }
+
+    /// Whether a number of the floating-point kind may be compared here: then the opposite of
+    /// less isn't more or the same.
+    fn has_float(&self) -> bool {
+        match self {
+            Self::Real(..) => true,
+            Self::Cast(t, _) | Self::At(t, _) => t.is_float(),
+            Self::Un(_, a) => a.has_float(),
+            Self::Bin(_, a, b) => a.has_float() || b.has_float(),
+            Self::Call(c) => c.gives.is_float(),
+            Self::Choose(_, a, b) => a.has_float() || b.has_float(),
+            _ => false,
+        }
+    }
+
+    pub fn parts(&self) -> Vec<&Self> {
+        match self {
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
+            Self::Bin(_, a, b) => vec![a, b],
+            Self::Choose(a, b, c) => vec![a, b, c],
+            Self::Call(c) => match &c.who {
+                Who::Pointer { at, .. } => c.args.iter().chain([&**at]).collect(),
+                _ => c.args.iter().collect(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn parts_mut(&mut self) -> Vec<&mut Self> {
+        match self {
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
+            Self::Bin(_, a, b) => vec![a, b],
+            Self::Choose(a, b, c) => vec![a, b, c],
+            Self::Call(c) => match &mut c.who {
+                Who::Pointer { at, .. } => c.args.iter_mut().chain([&mut **at]).collect(),
+                _ => c.args.iter_mut().collect(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn each(&self, f: &mut dyn FnMut(&Self)) {
+        f(self);
+        for p in self.parts() {
+            p.each(f);
+        }
+    }
+
+    /// Every expression inside, the innermost first.
+    pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
+        for p in self.parts_mut() {
+            p.each_mut(f);
+        }
+        f(self);
+    }
+}
+
+pub fn promoted(t: Ty) -> Ty {
+    match t {
+        Ty::Bool | Ty::Int(1 | 2, _) => INT,
+        t => t,
+    }
+}
+
+pub fn together(a: Ty, b: Ty) -> Ty {
+    let (a, b) = (promoted(a), promoted(b));
+    match (a, b) {
+        (Ty::Float(x), Ty::Float(y)) => Ty::Float(x.max(y)),
+        (Ty::Float(x), _) | (_, Ty::Float(x)) => Ty::Float(x),
+        (Ty::Int(x, p), Ty::Int(y, q)) => Ty::Int(x.max(y), if x == y { p && q } else if x > y { p } else { q }),
+        (a, _) => a,
+    }
+}
+
+impl Stmt {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
+            Self::Store(_, a, b) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Return(e) => e.iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
+            Self::Store(_, a, b) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Return(e) => e.iter_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn bodies(&self) -> Vec<&Vec<Self>> {
+        match self {
+            Self::If(_, a, b) => vec![a, b],
+            Self::Loop(_, _, b) => vec![b],
+            Self::Switch(_, c) => c.iter().map(|c| &c.body).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn bodies_mut(&mut self) -> Vec<&mut Vec<Self>> {
+        match self {
+            Self::If(_, a, b) => vec![a, b],
+            Self::Loop(_, _, b) => vec![b],
+            Self::Switch(_, c) => c.iter_mut().map(|c| &mut c.body).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Every statement, outer ones first.
+pub fn each_stmt(body: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    for s in body {
+        f(s);
+        for b in s.bodies() {
+            each_stmt(b, f);
+        }
+    }
+}
+
+/// Every list of statements, inner ones first.
+pub fn each_body_mut(body: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>)) {
+    for s in body.iter_mut() {
+        for b in s.bodies_mut() {
+            each_body_mut(b, f);
+        }
+    }
+    f(body);
+}
+
+pub fn each_expr(body: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    each_stmt(body, &mut |s| {
+        for e in s.exprs() {
+            e.each(f);
+        }
+    });
+}
+
+pub fn each_expr_mut(body: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Expr)) {
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            for e in s.exprs_mut() {
+                e.each_mut(f);
+            }
+        }
+    });
+}

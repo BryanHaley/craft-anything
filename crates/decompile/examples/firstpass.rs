@@ -22,7 +22,10 @@ fn main() {
         "list" => list(&split),
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "show" => show(&split, arg(2), arg(3)),
-        _ => eprintln!("list | score | show"),
+        "write" => write(&split, Path::new(arg(2)), arg(3)),
+        "shapes" => shapes(&split),
+        "pcode" => pcode(&split, arg(2)),
+        _ => eprintln!("list | score | show | pcode"),
     }
 }
 
@@ -43,7 +46,8 @@ fn entries(s: &Split, file: &str) -> Vec<u32> {
 }
 
 fn score_folder(s: &Split, dir: &Path, file: &str) {
-    let want = entries(s, file);
+    let mut want = entries(s, file);
+    want.retain(|e| !file.is_empty() || dir.join(format!("{e:08x}.cpp")).exists() || dir.join(format!("{e:08x}.c")).exists());
     let mut units = Vec::new();
     for e in &want {
         for (ext, cpp) in [("cpp", true), ("c", false)] {
@@ -127,4 +131,51 @@ fn show(s: &Split, entry: &str, file: &str) {
         let line = |x: Option<&(u32, String)>| x.map(|x| format!("{:4x} {}", x.0, x.1)).unwrap_or_default();
         println!("{:<58}{}", line(x), line(y));
     }
+}
+
+fn pcode(s: &Split, entry: &str) {
+    use craft_anything_decompile::pcode::{Lifter, Space, processor};
+    let Some(f) = u32::from_str_radix(entry, 16).ok().and_then(|e| s.program.functions.get(&e)) else { return };
+    let l = match processor("x86").map(Lifter::new) {
+        Some(Ok(l)) => l,
+        e => return eprintln!("{e:?}"),
+    };
+    let names: std::collections::HashMap<_, _> = l.registers().into_iter().collect();
+    let name = |v: &craft_anything_decompile::pcode::Varnode| match v.space {
+        Space::Register => names.get(v).cloned().unwrap_or_else(|| format!("r{:x}:{}", v.offset, v.size)),
+        Space::Const => format!("{:x}:{}", v.offset, v.size),
+        Space::Unique => format!("u{:x}:{}", v.offset, v.size),
+        Space::Ram => format!("[{:x}]:{}", v.offset, v.size),
+    };
+    for i in s.program.instructions(f) {
+        println!("{:x} {i}", i.ip32());
+        match l.lift(s.program.image.from(i.ip32()).unwrap_or(&[]), i.ip()) {
+            Ok((ops, _)) => {
+                for o in ops {
+                    println!("      {} = {:?} {}", o.out.as_ref().map(&name).unwrap_or_default(), o.code, o.ins.iter().map(&name).collect::<Vec<_>>().join(", "));
+                }
+            }
+            Err(e) => println!("      {e}"),
+        }
+    }
+}
+
+fn shapes(s: &Split) {
+    let sh = &s.shapes;
+    for e in s.own() {
+        println!("{e:08x} {:?} unbalanced={}", sh.protos.get(&e), sh.shapes.get(&e).is_some_and(|s| s.unbalanced));
+    }
+}
+
+/// Decompile and score, leaving each function's source in a folder.
+fn write(s: &Split, dir: &Path, file: &str) {
+    let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
+    let _ = std::fs::create_dir_all(dir);
+    let start = std::time::Instant::now();
+    let made = craft_anything_decompile::decompile(s, &want);
+    eprintln!("written in {:.1}s", start.elapsed().as_secs_f32());
+    for (e, t) in &made {
+        let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
+    }
+    score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
 }
