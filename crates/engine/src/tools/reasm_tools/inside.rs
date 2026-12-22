@@ -96,7 +96,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             WATCH_TOOL,
             "See the compiler decide",
-            "In instruction matching, compile a source with the split's compiler and flags and show what is in its registers and memory each time it reaches given instructions of its own (addresses from native_compiler_explore with assembly: true): the cost it worked out, the limit it compares it with, which of several candidates it is looking at. show takes registers, numbers, +, -, * and [address] for the memory there (4 bytes unless :1, :2 or :8 follows): eax, [esp+4], [[esp+4]+0x78]:2, [0x1086f5a8] for a fixed address as native_compiler_explore gives it. Compiles in the split's folder (compiler/). Works for compilers that run on 64-bit Windows (Deep mode).",
+            "In instruction matching, compile a source with the split's compiler and flags and show what is in its registers and memory each time it reaches given instructions of its own (addresses from native_compiler_explore with assembly: true): the cost it worked out, the limit it compares it with, which of several candidates it is looking at. show takes registers (al and ax too, on their own), numbers, +, -, * and [address] for the memory there (4 bytes unless :1, :2 or :8 follows): eax, [esp+4], [[esp+4]+0x78]:2, [0x1086f5a8] for a fixed address as native_compiler_explore gives it. Compiles in the split's folder (compiler/). Works for compilers that run on 64-bit Windows (Deep mode).",
             "Watches the numbers the compiler is working with while it compiles some code.",
             schema_of::<WatchParams>,
             native_compiler_watch,
@@ -801,10 +801,7 @@ fn part_of(name: &str) -> Option<(String, u32, u32)> {
 fn values_apart(tested: &[Tested], a: &[&Hit], b: &[&Hit]) -> Value {
     let said_at = |h: &Hit| -> String {
         let one = |(v, got): (&Tested, &Option<u64>)| {
-            let value = match got {
-                Some(x) if v.bits < 32 => json!((x >> v.shift) & ((1 << v.bits) - 1)),
-                other => said(*other),
-            };
+            let value = said_part(*got, v.shift, v.bits);
             format!("{} = {}", v.name, value.as_str().map_or_else(|| value.to_string(), str::to_string))
         };
         tested.iter().zip(&h.values).map(one).collect::<Vec<_>>().join(", ")
@@ -993,7 +990,9 @@ fn native_compiler_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         if watches.iter().any(|w| w.at == at - base) {
             return Err(ToolError::invalid(format!("{at:#x} is given twice: put everything to show there in one point")));
         }
-        let show = point.show.iter().map(|e| expression(e, base, size)).collect::<Result<Vec<_>, _>>().map_err(ToolError::invalid)?;
+        // Part of a register (`al`) is read as the whole of it.
+        let whole = |e: &str| part_of(&e.trim().to_ascii_lowercase()).map_or_else(|| e.to_string(), |(r, _, _)| r);
+        let show = point.show.iter().map(|e| expression(&whole(e), base, size)).collect::<Result<Vec<_>, _>>().map_err(ToolError::invalid)?;
         watches.push(Watch { at: at - base, show });
     }
     ctx.report(None, "Following the compile");
@@ -1004,7 +1003,14 @@ fn native_compiler_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         .iter()
         .map(|h| {
             let shown = p.points.iter().zip(&watches).find(|(_, w)| w.at == h.at).map(|(x, _)| x.show.as_slice()).unwrap_or_default();
-            let values: serde_json::Map<String, Value> = shown.iter().cloned().zip(h.values.iter().map(|v| said(*v))).collect();
+            let values: serde_json::Map<String, Value> = shown
+                .iter()
+                .zip(&h.values)
+                .map(|(e, v)| {
+                    let (shift, bits) = part_of(&e.trim().to_ascii_lowercase()).map_or((0, 64), |(_, shift, bits)| (shift, bits));
+                    (e.clone(), said_part(*v, shift, bits))
+                })
+                .collect();
             json!({"at": format!("{:#x}", h.at + base), "values": values})
         })
         .collect();
@@ -1021,6 +1027,14 @@ fn native_compiler_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
 
 /// A value as a number, signed as a compiler's own counts are, with its hex when it is more than
 /// a few digits.
+/// [`said`] of the `bits` of a value from `shift` on.
+fn said_part(v: Option<u64>, shift: u32, bits: u32) -> Value {
+    match v {
+        Some(x) if bits < 32 => json!((x >> shift) & ((1 << bits) - 1)),
+        other => said(other),
+    }
+}
+
 fn said(v: Option<u64>) -> Value {
     let Some(v) = v else { return json!("unreadable") };
     let n = u32::try_from(v).map_or(v as i64, |x| i64::from(x as i32));
@@ -1186,6 +1200,7 @@ mod tests {
         assert_eq!(part_of("ch"), Some(("ecx".into(), 8, 8)));
         assert_eq!(part_of("si"), Some(("esi".into(), 0, 16)));
         assert_eq!(part_of("xmm0"), None);
+        assert_eq!((said_part(Some(0x1ff), 0, 8), said_part(Some(0xffff_ffff), 0, 32)), (json!(255), json!(-1)));
         let tested = [v("ch", "ecx", 8, 8), v("[0x10]", "[0x10]:4", 0, 32)];
         let hit = |x, y| Hit { at: 0, values: vec![Some(x), Some(y)] };
         let (a, b) = ([hit(0x1234, 74), hit(0x2034, 74)], [hit(0x12ff, 74), hit(0x2134, 74)]);
