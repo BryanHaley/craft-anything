@@ -11,6 +11,7 @@ use crate::score::Score;
 use crate::split::Split;
 use crate::seen::with_callees;
 use crate::tree::Source;
+use crate::types::Types;
 use crate::{CHOICES, Destructors, in_parallel, print};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -149,11 +150,11 @@ impl Job {
     }
 
     /// Changes to try, those near the first instruction that differs before others.
-    fn tries(&mut self, p: &Program, job: usize, each: usize, known: &Known) -> Vec<Try> {
+    fn tries(&mut self, p: &Program, types: &Types, job: usize, each: usize, known: &Known) -> Vec<Try> {
         let mut out = Vec::new();
         let after = self.found.after.clone();
         if !self.callees.is_empty() {
-            let text = print::print(p, &self.here);
+            let text = print::print(p, types, &self.here);
             let mut sets = vec![Vec::new(), self.callees.clone()];
             let near = if self.callees.len() <= 6 { self.callees.len() } else { 3 };
             for _ in 0..near {
@@ -173,7 +174,7 @@ impl Job {
         let good = std::mem::take(&mut self.good);
         for n in 2..=good.len() {
             let moves = good[..n].concat();
-            if let Some(text) = dressed(print::print(p, &changed(&here, &moves)), &after, known)
+            if let Some(text) = dressed(print::print(p, types, &changed(&here, &moves)), &after, known)
                 && self.seen.insert(hash(&text))
             {
                 out.push(Try { job, text, moves, after: after.clone() });
@@ -188,7 +189,7 @@ impl Job {
             while out.len() < each {
                 match moves::apply(&here, m) {
                     Done::Yes(x) => {
-                        if let Some(text) = dressed(print::print(p, &x), &after, known)
+                        if let Some(text) = dressed(print::print(p, types, &x), &after, known)
                             && self.seen.insert(hash(&text))
                         {
                             out.push(Try { job, text, moves: vec![m], after: after.clone() });
@@ -223,7 +224,7 @@ impl Job {
             }
             let after = if !self.callees.is_empty() && spare % 4 == 0 { let n = self.next(); other(&after, &self.callees, n) } else { after.clone() };
             if done.len() > 1
-                && let Some(text) = dressed(print::print(p, &now), &after, known)
+                && let Some(text) = dressed(print::print(p, types, &now), &after, known)
                 && self.seen.insert(hash(&text))
             {
                 out.push(Try { job, text, moves: done, after });
@@ -278,12 +279,13 @@ fn readings() -> Vec<(Choices, bool)> {
 pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, usize, usize)) -> Vec<Found> {
     let start = Instant::now();
     let destructors = Destructors::of(s);
+    let types = crate::types_of(s, &destructors);
     let drafts = in_parallel(entries, |e, l| {
         let mut seen = HashSet::new();
         let mut all = Vec::new();
         for (c, objects) in readings() {
             if let Some(x) = crate::source(s, e, l, &destructors, c, objects) {
-                let text = print::print(&s.program, &x);
+                let text = print::print(&s.program, &types, &x);
                 if seen.insert(hash(&text)) {
                     all.push((text, x));
                 }
@@ -291,7 +293,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         }
         Some((e, all, seen))
     });
-    let (inner, known) = callees(s, entries, &destructors);
+    let (inner, known) = callees(s, entries, &destructors, &types);
     let (mut jobs, mut tries, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     for (e, all, seen) in drafts {
         let Some((text, here)) = all.first().cloned() else { continue };
@@ -326,7 +328,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         if left == 0 || start.elapsed() > limits.time {
             break;
         }
-        let tries: Vec<Try> = jobs.par_iter_mut().enumerate().with_max_len(1).filter(|(_, j)| j.open(limits)).flat_map_iter(|(k, j)| j.tries(&s.program, k, limits.each, &known)).collect();
+        let tries: Vec<Try> = jobs.par_iter_mut().enumerate().with_max_len(1).filter(|(_, j)| j.open(limits)).flat_map_iter(|(k, j)| j.tries(&s.program, &types, k, limits.each, &known)).collect();
         let mut better: Vec<Better> = jobs.iter().map(|_| Vec::new()).collect();
         for part in tries.chunks(4800) {
             // Time may be up in the middle of a long round.
@@ -351,7 +353,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
 
 /// What each function calls that could have been in front of it, and those callees' sources: only
 /// ones that come out exactly or nearly.
-fn callees(s: &Split, entries: &[u32], destructors: &Destructors) -> (BTreeMap<u32, Vec<u32>>, Known) {
+fn callees(s: &Split, entries: &[u32], destructors: &Destructors, types: &Types) -> (BTreeMap<u32, Vec<u32>>, Known) {
     let own: BTreeSet<u32> = s.own().into_iter().collect();
     let mut inner: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for e in entries {
@@ -360,7 +362,7 @@ fn callees(s: &Split, entries: &[u32], destructors: &Destructors) -> (BTreeMap<u
         inner.insert(*e, called.into_iter().collect());
     }
     let all: Vec<u32> = inner.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().filter(|e| s.target(*e).len() <= 150).collect();
-    let made = in_parallel(&all, |e, l| Some((e, print::print(&s.program, &crate::source(s, e, l, destructors, CHOICES, true)?))));
+    let made = in_parallel(&all, |e, l| Some((e, print::print(&s.program, types, &crate::source(s, e, l, destructors, CHOICES, true)?))));
     let units: Vec<Unit> = made.iter().map(|m| Unit { text: m.1.clone(), cpp: true }).collect();
     let good = s.compiler.compile_each(&units, &|i, r| r.ok().and_then(|o| s.score(made[i].0, &o)).is_some_and(|n| n.share() >= 0.8));
     let known: Known = made.into_iter().zip(good).filter(|m| m.1 && with_callees("", &[(m.0.0, &m.0.1)]).is_some()).map(|m| m.0).collect();

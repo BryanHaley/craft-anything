@@ -21,6 +21,7 @@ pub mod split;
 pub mod ssa;
 pub mod structure;
 pub mod tree;
+pub mod types;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;
@@ -30,7 +31,15 @@ use std::sync::Arc;
 /// Write each function's source, in one pass with no search.
 pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
     let destructors = Destructors::of(s);
-    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &source(s, e, l, &destructors, CHOICES, true)?))))
+    let types = types_of(s, &destructors);
+    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &types, &source(s, e, l, &destructors, CHOICES, true)?))))
+}
+
+/// The program's structures, from the first draft of every function.
+pub fn types_of(s: &split::Split, destructors: &Destructors) -> types::Types {
+    let mut all = in_parallel(&s.own(), |e, l| source(s, e, l, destructors, CHOICES, false));
+    all.sort_by_key(|s| s.entry);
+    types::Types::of(&s.program, &all)
 }
 
 /// SLEIGH is set up once for each stretch of work: it can't be shared.
@@ -171,7 +180,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
             }
             Err((k, why)) => {
                 if std::env::var_os("DECOMP_TRACE").is_some() {
-                    eprintln!("== {k}: {why}\n{}", print::print(&s.program, &before));
+                    eprintln!("== {k}: {why}\n{}", print::print(&s.program, &types::Types::default(), &before));
                 }
                 left.push((k, why));
                 if !skip.insert(k) {

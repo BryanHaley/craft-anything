@@ -5,7 +5,7 @@
 //! original's inline functions were in every file that used them, so to get a caller's
 //! instructions back, the caller has to come after what it calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Words of C: names, and everything between them.
 fn words(t: &str) -> impl Iterator<Item = (bool, &str)> {
@@ -67,7 +67,7 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                 .collect()
         };
         for l in lines {
-            let l = renamed(l);
+            let l = if shared(l) { l.to_string() } else { renamed(l) };
             if have.insert(l.clone()) {
                 out.push_str(&l);
                 out.push('\n');
@@ -77,6 +77,15 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
         out.push_str(&renamed(body));
         out.push('\n');
         given.extend(own);
+    }
+    let mut classes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut top = String::new();
+    let theirs = std::mem::take(&mut out);
+    for l in theirs.lines() {
+        if !gathered(l, &mut classes, &BTreeSet::new()) {
+            out.push_str(l);
+            out.push('\n');
+        }
     }
     let mut before = true;
     for l in caller.split_inclusive('\n') {
@@ -90,9 +99,39 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                 let first = if let Some(s) = line.strip_prefix("struct ") { words(s).next() } else { words(line.split('(').next().unwrap_or("")).filter(|w| w.0).last() };
                 first.is_some_and(|w| given.contains(w.1))
             });
-        if !again {
+        if !again && !(before && gathered(line, &mut classes, &given)) {
             out.push_str(l);
         }
     }
-    Some(out)
+    for name in classes.keys() {
+        top.push_str(&format!("struct {name};\n"));
+    }
+    for (name, members) in &classes {
+        top.push_str(&format!("struct {name} {{ {} }};\n", members.join(" ")));
+    }
+    Some(top + &out)
+}
+
+/// A structure of the program's, the same in every file but for the members each needs.
+fn shared(l: &str) -> bool {
+    l.starts_with("struct Class_") || l.starts_with("struct Data_") || l.starts_with("struct Local_")
+}
+
+/// Add a structure's members to those other files gave it; `given` functions are declared already.
+fn gathered(l: &str, classes: &mut BTreeMap<String, Vec<String>>, given: &BTreeSet<String>) -> bool {
+    if !shared(l) {
+        return false;
+    }
+    let Some((name, rest)) = l.strip_prefix("struct ").and_then(|l| l.split_once(" { ")) else {
+        // Only named: every one is, at the top.
+        return l.ends_with(';');
+    };
+    let have = classes.entry(name.to_string()).or_default();
+    for m in rest.trim_end_matches("};").split_inclusive(';').map(str::trim).filter(|m| !m.is_empty()) {
+        let again = m.contains('(') && words(m).any(|w| w.0 && given.contains(w.1));
+        if !again && !have.iter().any(|h| h == m) {
+            have.push(m.to_string());
+        }
+    }
+    true
 }
