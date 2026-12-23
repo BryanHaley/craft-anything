@@ -604,6 +604,48 @@ pub fn call_by_name(folder: &Path, answer: &mut Answer) {
     }
 }
 
+/// `code` with a declaration of each object it calls methods on (`DAT_100307c4->lpVtbl`) and
+/// doesn't declare, whose type the original's calls settle: matched.h has an earlier answer's
+/// guess at it, which FDNY's answers were failed for twice in one session, having been told only
+/// that `lpVtbl` isn't a member of that. Part of the answer, so where another function needs the
+/// guess, this one has a copy of its own. None when there is nothing to add.
+pub fn with_settled(folder: &Path, next: &Next, code: &str) -> Option<String> {
+    if !code.contains("->lpVtbl") {
+        return None;
+    }
+    let asm = std::fs::read_to_string(folder.join(&next.asm_file)).ok()?;
+    let record = load_record(folder).ok().flatten();
+    let slots = super::hybrid::imports_of(folder);
+    let objects = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref())).objects(&asm);
+    let table = name_table(folder);
+    let mut settled = Vec::new();
+    for (at, interface) in objects {
+        settled.extend(table.get(&at).filter(|n| n.from != NameFrom::Split).map(|n| (n.name.clone(), interface.clone())));
+        settled.extend(["DAT_", "A_"].map(|p| (format!("{p}{at:08x}"), interface.clone())));
+    }
+    settle(code, &settled)
+}
+
+/// [`with_settled`], from the names of the settled objects and their interfaces.
+fn settle(code: &str, settled: &[(String, String)]) -> Option<String> {
+    let declared: BTreeSet<String> = items(code).into_iter().map(|i| i.key).collect();
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut added = BTreeMap::new();
+    for (name, interface) in settled {
+        let used = code.match_indices(&format!("{name}->lpVtbl")).any(|(at, _)| !code[..at].ends_with(part));
+        if used && !declared.contains(&format!("decl {name}")) {
+            added.insert(name, format!("extern {interface} *{name};\n"));
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    // After the answer's own #include lines, which can be what defines the interface.
+    let at = code.rfind("\n#include").map(|i| i + 1).or_else(|| code.starts_with("#include").then_some(0));
+    let at = at.map_or(0, |i| code[i..].find('\n').map_or(code.len(), |e| i + e + 1));
+    Some(format!("{}{}{}", &code[..at], added.into_values().collect::<String>(), &code[at..]))
+}
+
 /// `code` with the word `from` as `to`, except in comments and strings.
 fn with_word(code: &str, from: &str, to: &str) -> String {
     const MARK: &str = "@renamed@";
@@ -2673,6 +2715,16 @@ mod tests {
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn an_object_whose_type_is_settled_is_declared_for_the_answer() {
+        let settled = [("DAT_10020000".to_string(), "ISurface7".to_string())];
+        let code = "#include <surface.h>\nint f(void) { return DAT_10020000->lpVtbl->Release(DAT_10020000); }\n";
+        let out = settle(code, &settled).unwrap();
+        assert!(out.starts_with("#include <surface.h>\nextern ISurface7 *DAT_10020000;\nint f("), "{out}");
+        assert_eq!(settle(&out, &settled), None, "the answer's own declaration stands");
+        assert_eq!(settle("int f(void) { return *(int *)DAT_10020000; }", &settled), None);
     }
 
     #[test]

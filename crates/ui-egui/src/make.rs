@@ -537,7 +537,7 @@ pub fn small_model_options(ui: &mut Ui, mode: &mut craft_anything_engine::worksp
         });
         ui.label(
             RichText::new(tr(
-                "When a function's first session doesn't match, the permuter rewrites its best C mechanically up to this many times (statement order, control flow, values kept in locals, copies, casts, types and others), compiling each and keeping what matches more. Then a second session starts from the best so far, told what the permuter tried and every difference from the original. 0 skips the permuter.",
+                "When a function's first session doesn't match, the permuter rewrites its best C mechanically up to this many times (statement order, control flow, values kept in locals, copies, casts, types and others), compiling each and keeping what matches more. Then a second session starts from the best so far, told what the permuter tried and every difference from the original, and the permuter runs once more if it got further. 0 skips the permuter.",
             ))
             .size(theme::SMALL)
             .color(t.text_faint),
