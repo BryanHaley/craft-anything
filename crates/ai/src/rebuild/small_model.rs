@@ -815,7 +815,11 @@ pub(super) fn cut(text: &str, max: usize) -> String {
 /// A score's first difference (the scorer's `index`, `original` and `rebuild` instructions from
 /// just before it), as the model is told it.
 fn list_of(d: &Value, k: &str) -> String {
-    d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    // What the original's reach in a structure of the system's, where it is known.
+    let reached = |n: usize| d["reached"][n.to_string().as_str()].as_str().filter(|_| k == "original").map(|s| format!("    ; {s}")).unwrap_or_default();
+    d[k].as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).enumerate().map(|(n, l)| l.to_string() + &reached(n)).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
 }
 
 fn difference_text(d: &Value) -> String {
@@ -1106,7 +1110,8 @@ pub(super) struct Tried {
 /// 8: a member's name put right for it; only those near a match have another for that.
 /// 9: which member of a system's structure is at each offset.
 /// 10: that on each line of the assembly that reaches one in the frame.
-const BRIEF: u32 = 10;
+/// 11: and in the differences an answer is told.
+const BRIEF: u32 = 11;
 /// The last of those that said more of the functions that call other libraries.
 const LIBRARY_BRIEF: u32 = 10;
 
@@ -2127,7 +2132,10 @@ impl Worker {
                     Which::Answer(n) => format!("answer {n} of {attempts}"),
                     Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
-                let (built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                let (mut built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                if let Built::Scored { difference: Some(d), .. } = &mut built {
+                    sm::say_reached(d, &brief.reached);
+                }
                 keep_tried(&records, &split.module, next.entry, &names, code, &built);
                 let code = own.as_deref().unwrap_or(code);
                 let said = match &built {

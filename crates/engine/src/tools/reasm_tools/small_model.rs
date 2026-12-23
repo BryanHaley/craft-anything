@@ -1494,6 +1494,8 @@ pub struct Brief {
     pub table_calls: Vec<super::headers::TableCall>,
     /// How its compiler lays out the system's structures it uses.
     pub layouts: Vec<super::layouts::Layout>,
+    /// What its instructions reach in one of those in its frame, by the instruction's number.
+    pub reached: BTreeMap<u64, String>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1843,7 +1845,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     };
     let symbol =
         record.as_ref().and_then(|r| r.functions.iter().find(|f| f.entry == next.entry).map(|f| f.symbol.clone())).unwrap_or_else(|| next.name.clone());
-    let first_difference = every_difference(folder, next.entry).map(super::roadmap::shown_difference);
+    let mut first_difference = every_difference(folder, next.entry).map(super::roadmap::shown_difference);
     let declarations = cut(&declarations.join("\n\n"), DECLARATION_BYTES);
     let mut references = similar_matched(folder, next.entry, &next.asm_file, &declarations);
     let spare_references = references.split_off(references.len().min(REFERENCES));
@@ -1856,6 +1858,10 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         layouts = laid_out(super::layouts::types_named(table_calls.iter().flat_map(|c| c.methods.iter().map(String::as_str))));
     }
     let frame = super::layouts::in_the_frame(&asm, &layouts, &|line| cleaned.get(&line).copied());
+    let reached = by_instruction(&asm, &frame);
+    if let Some(d) = &mut first_difference {
+        say_reached(d, &reached);
+    }
     Ok(Brief {
         next: next.clone(),
         symbol,
@@ -1866,6 +1872,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         imports,
         table_calls,
         layouts,
+        reached,
         headers,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
@@ -1897,6 +1904,33 @@ fn calls_clean(folder: &Path, asm: &str, headers: &super::headers::Headers, mani
         }
     }
     out
+}
+
+/// What is said of `asm`'s lines, by the number of the instruction on each, as a difference counts
+/// them.
+fn by_instruction(asm: &str, said: &BTreeMap<usize, String>) -> BTreeMap<u64, String> {
+    let is_one = |l: &str| {
+        l.split_once("*/").is_some_and(|(at, code)| at.trim_start_matches("/*").trim().chars().all(|c| c.is_ascii_hexdigit()) && !code.trim().is_empty())
+    };
+    asm.lines().enumerate().filter(|(_, l)| is_one(l)).zip(0u64..).filter_map(|((line, _), n)| said.get(&line).map(|s| (n, s.clone()))).collect()
+}
+
+/// Put what the original's instructions in a difference reach (`reached`, by their numbers) beside
+/// them, as `reached`: by each one's place in the ones shown. FDNY's builder had it on the assembly
+/// at the head of its brief, and went on from the differences, which had offsets alone.
+pub fn say_reached(difference: &mut Value, reached: &BTreeMap<u64, String>) {
+    let say = |d: &mut Value| {
+        // They are shown from the one before the first that differs.
+        let (Some(index), Some(shown)) = (d["index"].as_u64(), d["original"].as_array().map(Vec::len)) else { return };
+        let from = index.saturating_sub(1);
+        let of: serde_json::Map<String, Value> =
+            (0u64..).take(shown).filter_map(|n| reached.get(&(from + n)).map(|s| (n.to_string(), Value::String(s.clone())))).collect();
+        if !of.is_empty() {
+            d["reached"] = Value::Object(of);
+        }
+    };
+    say(difference);
+    difference["later"].as_array_mut().into_iter().flatten().for_each(say);
 }
 
 /// `asm` with what lies in the frame where a line reaches written after it.
@@ -3080,6 +3114,20 @@ mod tests {
     fn a_structure_named_by_its_tag_is_said_to_be_one() {
         let out = tagged("int f(void) { _SYSTEMTIME a; struct _SYSTEMTIME *b; b = (_SYSTEMTIME *)&a; return _DAT_1 + _OTHER; }", |n| n == "_SYSTEMTIME");
         assert_eq!(out, "int f(void) { struct _SYSTEMTIME a; struct _SYSTEMTIME *b; b = (struct _SYSTEMTIME *)&a; return _DAT_1 + _OTHER; }");
+    }
+
+    #[test]
+    fn what_a_difference_reaches_is_put_by_its_place() {
+        let asm = "/* f: 0x10 to 0x20 */\n\t.code32\nf:\n/* 10 */\tpush %edi\n/* 11 */\tlea 0x50(%esp),%edx\n.L_1:\n/* 15 */\t.byte 0x33, 0xc0 /* xor %eax,%eax */\n/* 17 */\tmov 8(%esp),%eax\n";
+        let said = BTreeMap::from([(4, "pf".to_string()), (7, "size".to_string())]);
+        let reached = by_instruction(asm, &said);
+        assert_eq!(reached, BTreeMap::from([(1, "pf".to_string()), (3, "size".to_string())]));
+        let mut d = serde_json::json!({"index": 1, "original": ["a", "b", "c"], "later": [{"index": 3, "original": ["c", "d"]}]});
+        say_reached(&mut d, &reached);
+        assert_eq!((&d["reached"], &d["later"][0]["reached"]), (&serde_json::json!({"1": "pf"}), &serde_json::json!({"1": "size"})));
+        let mut none = serde_json::json!({"index": 0, "original": ["a"]});
+        say_reached(&mut none, &reached);
+        assert!(none.get("reached").is_none(), "{none}");
     }
 
     #[test]
