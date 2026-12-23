@@ -993,7 +993,11 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     let defined = || all.iter().filter(|i| i.kind == Kind::Definition);
     // A statement outside every function: told that it defined ten functions called `if`, FDNY's
     // builder gave the same answer again.
-    if let Some(i) = defined().find(|i| ["if", "for", "while", "switch", "else", "do"].contains(&i.key.as_str())) {
+    let statement = |i: &&Item| {
+        let first = c[i.start..].trim_start().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+        ["if", "for", "while", "switch", "else", "do", "return", "goto", "break", "continue"].contains(&first)
+    };
+    if let Some(i) = all.iter().find(statement) {
         let line = c[i.start..].lines().next().unwrap_or_default().trim();
         return Err(format!(
             "Its braces don't pair up: a `}}` closes the function before its end, so what comes after it, from `{line}`, is outside every function. Answer with the whole function again, each block closed once."
@@ -3024,6 +3028,9 @@ mod tests {
     #[test]
     fn a_function_closed_early_is_said_to_be() {
         let why = parse_answer("int f(int a)\n{\n  if (a) { g(); } }\n  if (a > 2) { h(); }\n  return 1;\n}\n", &["f"]).unwrap_err();
+        assert!(why.contains("braces") && why.contains("if (a > 2)"), "{why}");
+        // One without braces of its own would go among the declarations.
+        let why = parse_answer("int f(int a)\n{\n  if (a) { g(); } }\n  if (a > 2) h();\n  return 1;\n}\n", &["f"]).unwrap_err();
         assert!(why.contains("braces") && why.contains("if (a > 2)"), "{why}");
         assert!(parse_answer("int f(int a)\n{\n  if (a) { g(); }\n  return 1;\n}\n", &["f"]).is_ok());
     }
