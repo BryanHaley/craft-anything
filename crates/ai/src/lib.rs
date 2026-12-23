@@ -596,6 +596,7 @@ pub struct LongBuildOptions {
     pub requests_per_minute: Option<Option<u32>>,
     pub stall_secs: Option<Option<u64>>,
     pub max_turns: Option<Option<u32>>,
+    pub reply_tokens: Option<Option<u32>>,
 }
 
 impl LongBuildOptions {
@@ -617,6 +618,7 @@ impl LongBuildOptions {
         set(&mut o.requests_per_minute, self.requests_per_minute, true);
         set(&mut o.stall_secs, self.stall_secs, true);
         set(&mut o.max_turns, self.max_turns, true);
+        set(&mut o.reply_tokens, self.reply_tokens, true);
     }
 
     /// Every option as `o` has it, for showing (`Some(None)`: the default).
@@ -632,6 +634,7 @@ impl LongBuildOptions {
             requests_per_minute: Some(o.requests_per_minute),
             stall_secs: Some(o.stall_secs),
             max_turns: Some(o.max_turns),
+            reply_tokens: Some(o.reply_tokens),
         }
     }
 }
@@ -1401,9 +1404,14 @@ impl AiHub {
         let local = runs_here(c);
         let limit = stream_limit(&e.options);
         let reasoning = api_effort(c, Some(&e.options)).flatten();
+        // The person's limit on one reply, if any (`reply_tokens`); none is set for them.
+        let reply_cap = e.options.reply_tokens.filter(|&n| n > 0);
         let with_limit = |mut o: openai::OpenAi| {
             o.stream_limit = limit;
             o.reasoning = reasoning;
+            if let Some(cap) = reply_cap {
+                o.answer_cap = Some(cap.into());
+            }
             Box::new(o) as Box<dyn ChatModel>
         };
         let model: Box<dyn ChatModel> = match c.kind {
@@ -1411,6 +1419,7 @@ impl AiHub {
                 let mut a = anthropic::Anthropic::new(base, self.key_for(e)?, &c.model);
                 a.fallbacks = e.options.fallbacks_enabled.unwrap_or(true);
                 a.stream_limit = limit;
+                a.reply_cap = reply_cap;
                 Box::new(a)
             }
             BackendKind::Openai => with_limit(openai::OpenAi::official(base, self.key_for(e)?, &c.model)),
@@ -1424,7 +1433,7 @@ impl AiHub {
                 o.thinking_switch = true;
                 o.asks_window = true;
                 o.on_this_network = local;
-                o.answer_cap = Some(openai::SELF_HOSTED_ANSWER_CAP);
+                o.answer_cap = Some(openai::DEFAULT_REPLY_CAP.into());
                 with_limit(o)
             }
             BackendKind::AgentCli => return Err(ToolError::invalid(format!("{} is an agent app, not an API backend.", c.name))),

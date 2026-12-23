@@ -132,7 +132,17 @@ fn native_match_benchmark(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let model = slot.model.model();
     let ws = Workspace::create_at(&p.work, "Matching benchmark", "Match functions whose source is known", TargetRef::None, None)?;
     let mut worker = worker(&hub, &ws, ctx.cancel.clone());
-    let mut small = SmallModel { slot, prices: cfg.prices.clone(), attempts };
+    let mut small = SmallModel {
+        slot,
+        level: None,
+        prices: cfg.prices.clone(),
+        attempts,
+        workers: Vec::new(),
+        workers_level: None,
+        permuter_passes: 0,
+        second: Vec::new(),
+        second_level: None,
+    };
     let deadline = Instant::now() + Duration::from_secs(minutes * 60);
     let mut say = |done: usize, of: usize, text: String| ctx.report(Some(done as f32 / of.max(1) as f32), text);
     let mut report = run_all(&mut worker, ws, &mut small, &p.folder, &run, deadline, &mut say)?;

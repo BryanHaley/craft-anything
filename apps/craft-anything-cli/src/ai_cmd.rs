@@ -148,6 +148,9 @@ pub enum AiCommand {
         /// The most model steps for each message.
         #[arg(long)]
         max_turns: Option<String>,
+        /// The most tokens one reply may take, thinking included (`default`: 32,768 on an OpenAI-compatible server).
+        #[arg(long)]
+        reply_tokens: Option<String>,
     },
 }
 
@@ -507,6 +510,7 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
             requests_per_minute,
             stall_secs,
             max_turns,
+            reply_tokens,
         } => {
             let parsed = (|| -> Result<craft_anything_ai::LongBuildOptions, ToolError> {
                 Ok(craft_anything_ai::LongBuildOptions {
@@ -520,6 +524,7 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                     requests_per_minute: count("requests-per-minute", requests_per_minute.as_ref())?,
                     stall_secs: count("stall-secs", stall_secs.as_ref())?,
                     max_turns: count("max-turns", max_turns.as_ref())?,
+                    reply_tokens: count("reply-tokens", reply_tokens.as_ref())?,
                 })
             })();
             let change = match parsed {
@@ -548,6 +553,7 @@ pub fn ai(cli: &Cli, c: &AiCommand, f: Format) -> u8 {
                     "requests_per_minute": o.requests_per_minute,
                     "stall_secs": o.stall_secs,
                     "max_turns": o.max_turns,
+                    "reply_tokens": o.reply_tokens,
                 }),
                 f,
             );

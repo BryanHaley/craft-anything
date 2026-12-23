@@ -50,6 +50,8 @@ pub mod kinds;
 mod locate;
 pub mod notes;
 mod output;
+mod permuter;
+mod permuter_shapes;
 pub mod project;
 pub mod question;
 mod queued_request;
@@ -63,6 +65,7 @@ mod small_model_shuffle;
 pub mod stacks;
 pub mod stand_in;
 mod study;
+mod swarm;
 #[cfg(test)]
 mod tests;
 pub mod tools;
@@ -420,14 +423,18 @@ impl RebuildRun {
                 }
             })
             .flatten();
-        // Small model mode's sessions run on the builder's own model, outside its conversation.
-        let small_model = ws.manifest.match_small_model.filter(|_| entry.config.kind != BackendKind::AgentCli).and_then(|mode| match hub.build_model(&entry) {
-            Ok(slot) => Some(Mutex::new(small_model::SmallModel { slot, prices: cfg.prices.clone(), attempts: mode.attempts })),
-            Err(e) => {
-                log::warn!("Small model mode's model couldn't start: {}", e.message);
-                None
-            }
-        });
+        // Small model mode's sessions run outside the builder's conversation, on the model the
+        // project chose for them (the builder's unless it chose one), with swarm mode's workers.
+        let small_model =
+            ws.manifest.match_small_model.clone().filter(|_| entry.config.kind != BackendKind::AgentCli).and_then(|mode| {
+                match small_model::start(&cfg, &entry, &mode, &|e| hub.build_model(e)) {
+                    Ok(small) => Some(Mutex::new(small)),
+                    Err(e) => {
+                        log::warn!("Small model mode's model couldn't start: {}", e.message);
+                        None
+                    }
+                }
+            });
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -1396,10 +1403,12 @@ impl Worker {
             self.small_model_note_from(ws, said.into_iter().collect());
         }
         let mut compilers = std::collections::BTreeSet::new();
+        // Small model mode's sessions don't look in the compiler, but the swarm's do.
+        let looks = matching && self.small_model.as_ref().is_none_or(|m| !m.lock().unwrap_or_else(PoisonError::into_inner).workers.is_empty());
         loop {
             // The compiler is analysed like the original, as soon as it is known, so the builder's
-            // looks into it don't wait. Small model mode's sessions don't look.
-            if matching && !small_on {
+            // looks into it don't wait.
+            if looks {
                 self.prepare_compilers(ws, &mut compilers);
             }
             if !std::mem::take(&mut only_check) {

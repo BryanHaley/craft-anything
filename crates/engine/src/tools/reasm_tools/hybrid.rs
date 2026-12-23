@@ -1058,9 +1058,13 @@ pub(super) fn object_undefined(folder: &Path, entry: u64) -> Vec<String> {
 }
 
 fn defined_globals(path: &Path) -> Vec<String> {
+    std::fs::read(path).map(|d| defined_in(&d)).unwrap_or_default()
+}
+
+/// The global names the object `data` defines; none when it can't be read.
+pub(super) fn defined_in(data: &[u8]) -> Vec<String> {
     use object::{Object, ObjectSymbol};
-    let Ok(data) = std::fs::read(path) else { return Vec::new() };
-    let Ok(file) = object::File::parse(&*data) else { return Vec::new() };
+    let Ok(file) = object::File::parse(data) else { return Vec::new() };
     file.symbols().filter(|s| s.is_global() && s.is_definition()).filter_map(|s| s.name().ok().map(str::to_string)).take(100_000).collect()
 }
 
@@ -1079,7 +1083,7 @@ fn decorated_name(want: &str, defined: &[String]) -> Option<String> {
 /// The name to keep and place: the expected one (`_f` for a 32-bit Microsoft cdecl `f`) or its
 /// decoration, else the name as given (which may already be `_f` or `_f@12`) or its decoration;
 /// the expected one when the object defines neither.
-fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
+pub(super) fn object_name(expected: &str, given: &str, defined: &[String]) -> String {
     decorated_name(expected, defined)
         .or_else(|| decorated_name(given, defined))
         .or_else(|| mangled_name(given, defined))
@@ -1101,8 +1105,13 @@ fn mangled_name(given: &str, defined: &[String]) -> Option<String> {
 
 /// A Microsoft C++ name's function with its classes and namespaces (`?Read@ByteStream@@QAEHXZ`
 /// is `ByteStream::Read`; `??0X@@…` and `??1X@@…` are `X::X` and `X::~X`); `None` for other names,
-/// and for templates and operators.
+/// and for templates and operators but the program's own `new` and `delete`, which go by those words.
 pub(super) fn msvc_qualified(decorated: &str) -> Option<String> {
+    for (code, word) in [("??2@Y", "new"), ("??3@Y", "delete")] {
+        if decorated.starts_with(code) {
+            return Some(word.to_string());
+        }
+    }
     let rest = decorated.strip_prefix('?')?;
     let (special, rest) = match rest.get(..2) {
         Some("?0") => (Some(false), &rest[2..]),
@@ -2109,7 +2118,11 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let named: Vec<(&Function, String)> = from_c.iter().copied().zip(symbols.iter().cloned()).collect();
     let source_lines = add_source_lines(folder, rec, &named, &mut scores, deadline, &cancel)?;
     // Each function's score and the roadmap the builder works through one function at a time.
+    // The record keeps every difference; the result shows the first few.
     super::roadmap::record_scores(folder, &scores);
+    for s in &mut scores {
+        s["first_difference"] = super::roadmap::shown_difference(s["first_difference"].take());
+    }
     let _ = super::roadmap::write_roadmap(folder);
     let total_c = from_c.len();
     let aside = if set_aside.is_empty() {
@@ -2241,7 +2254,17 @@ fn import_slots(folder: &Path, m: &Manifest, undefined: &[String]) -> Vec<(Strin
 
 /// One runtime object's other names: `chkstk.obj` defines `__alloca_probe` at `__chkstk`, which
 /// is the one the split's library list names.
-const RUNTIME_ALIASES: &[(&str, &str)] = &[("__alloca_probe", "__chkstk"), ("__chkstk", "__alloca_probe")];
+/// Microsoft's operator delete only frees, and the array forms only call the plain ones; the
+/// compiler calls delete by itself in the code it makes for a virtual destructor, whether or not
+/// the source does, so FDNY's C with such a class in its header never linked.
+const RUNTIME_ALIASES: &[(&str, &str)] = &[
+    ("__alloca_probe", "__chkstk"),
+    ("__chkstk", "__alloca_probe"),
+    ("??3@YAXPAX@Z", "_free"),
+    ("??_V@YAXPAX@Z", "??3@YAXPAX@Z"),
+    ("??_V@YAXPAX@Z", "_free"),
+    ("??_U@YAPAXI@Z", "??2@YAPAXI@Z"),
+];
 
 /// The runtime's names a link asked for that the split names otherwise or not at all: another name
 /// of a library function it gives ([`RUNTIME_ALIASES`]), and /GS's cookie and check, which are
@@ -2269,11 +2292,18 @@ fn runtime_slots(folder: &Path, m: &Manifest, undefined: &[String], provide: &[(
 
 /// The undefined names that are another name of a runtime function the hybrid gives.
 fn alias_slots(undefined: &[String], provide: &[(String, String)]) -> Vec<(String, String)> {
-    RUNTIME_ALIASES
-        .iter()
-        .filter(|(a, _)| undefined.iter().any(|u| u == a) && !provide.iter().any(|(n, _)| n == a))
-        .filter_map(|(a, b)| provide.iter().find(|(n, _)| n == b).map(|(_, v)| (a.to_string(), v.clone())))
-        .collect()
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (a, b) in RUNTIME_ALIASES {
+        // One given its own address, under any decoration, keeps it.
+        let given = provide.iter().any(|(n, _)| n == a || msvc_qualified(a).is_some_and(|q| q == *n)) || out.iter().any(|(n, _)| n == a);
+        if undefined.iter().any(|u| u == a)
+            && !given
+            && let Some((_, v)) = provide.iter().find(|(n, _)| n == b)
+        {
+            out.push((a.to_string(), v.clone()));
+        }
+    }
+    out
 }
 
 /// The undefined names a link asked for that decorate a name the hybrid already gives: a call
@@ -2370,8 +2400,14 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
     for f in from_c {
         let p = pairs.iter().find(|p| p.0.entry == f.entry);
         let fs = p.and_then(|p| s.functions.iter().find(|x| x.original.entry == even(p.1)));
-        let first = fs.and_then(|x| x.first_difference.clone());
-        let in_prologue = first.as_ref().and_then(|d| serde_json::to_value(d).ok()).and_then(|d| d["index"].as_u64()).is_some_and(|i| i < PROLOGUE);
+        let first = fs.and_then(|x| x.first_difference.as_ref()).and_then(|d| {
+            let mut v = serde_json::to_value(d).ok()?;
+            if !d.later.is_empty() {
+                v["later"] = serde_json::to_value(&d.later).ok()?;
+            }
+            Some(v)
+        });
+        let in_prologue = first.as_ref().and_then(|d| d["index"].as_u64()).is_some_and(|i| i < PROLOGUE);
         let convention =
             if in_prologue { m.functions.iter().find(|x| x.entry == f.entry).and_then(|x| calling_convention_of(&folder.join(&x.file))) } else { None };
         out.push(json!({
@@ -2904,6 +2940,11 @@ mod tests {
         let out = format!("ld.lld: error: undefined symbol: ___security_cookie\n{refs}ld.lld: error: undefined symbol: @__security_check_cookie@4\n");
         assert!(out.len() > super::super::EXCERPT);
         assert_eq!(super::super::undefined_in(&out), ["___security_cookie", "@__security_check_cookie@4"]);
+        // The compiler's own calls to delete go to the program's free, unless delete was given.
+        let undefined: Vec<String> = ["??3@YAXPAX@Z", "??_V@YAXPAX@Z", "_other"].map(String::from).to_vec();
+        let given = |names: &[(&str, &str)]| names.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(alias_slots(&undefined, &given(&[("_free", "0x10")])), given(&[("??3@YAXPAX@Z", "0x10"), ("??_V@YAXPAX@Z", "0x10")]));
+        assert_eq!(alias_slots(&undefined, &given(&[("_free", "0x10"), ("delete", "0x20")])), given(&[("??_V@YAXPAX@Z", "0x10")]));
         // An import is looked up as decorated, then plain.
         assert_eq!(import_names("__imp_@gePath_Sample@12"), Some(["@gePath_Sample@12", "gePath_Sample"]));
         assert_eq!(import_names("__imp__Sleep@4"), Some(["_Sleep@4", "Sleep"]));

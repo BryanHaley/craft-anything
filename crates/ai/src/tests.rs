@@ -1054,6 +1054,31 @@ fn an_api_ais_effort_is_its_servers_until_chosen() {
     assert_eq!(effort(&h), Some(None));
 }
 
+/// An OpenAI-compatible server is sent its default reply limit until the person sets the backend's
+/// own (DeepInfra's DeepSeek thought past the default before writing its C), and then that one.
+#[test]
+fn a_reply_is_limited_by_the_backends_own_setting_once_set() {
+    use crate::model::{Msg, Stop, TurnRequest};
+    let reply = || (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]})]));
+    let (h, _d) = hub();
+    let (url, seen) = mock(vec![reply(), reply()]);
+    let config =
+        BackendConfig { name: "Box".into(), kind: BackendKind::OpenaiCompatible, model: "m".into(), base_url: Some(url), ssh_host: None, enabled: true };
+    h.add_backend(config, Some("k".into())).unwrap();
+    let ask = |h: &AiHub| {
+        let mut slot = h.build_model(&h.entry("Box").unwrap()).unwrap();
+        let messages = [Msg::user_text("hi")];
+        let request = TurnRequest { reasoning: None, system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 64_000 };
+        slot.model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
+    };
+    ask(&h);
+    assert!(h.set_long_build_options("Box", &crate::LongBuildOptions { reply_tokens: Some(Some(131_072)), ..Default::default() }).unwrap());
+    ask(&h);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].body["max_tokens"], openai::DEFAULT_REPLY_CAP, "{}", seen[0].body);
+    assert_eq!(seen[1].body["max_tokens"], 131_072);
+}
+
 /// #1813: an OpenAI-style API is sent a reasoning level only once the person chooses one, and
 /// only one of OpenAI's levels; OpenRouter gets it in its own field.
 #[test]

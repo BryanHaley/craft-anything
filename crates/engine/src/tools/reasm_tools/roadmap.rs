@@ -344,6 +344,14 @@ pub(super) fn write_scores(folder: &Path, scores: &BTreeMap<String, Score>) {
     }
 }
 
+/// A first difference kept in scores.json, with as many of those after it as a result shows.
+pub(super) fn shown_difference(mut d: Value) -> Value {
+    if let Some(later) = d.get_mut("later").and_then(Value::as_array_mut) {
+        later.truncate(craft_anything_analysis::insn_match::LATER_SHOWN);
+    }
+    d
+}
+
 /// Keep the hybrid build's `scored` functions (its `functions` result) in scores.json: each one's
 /// score, and how many builds its best hasn't risen in. A function no longer from C is dropped.
 pub(crate) fn record_scores(folder: &Path, scored: &[Value]) {
@@ -691,7 +699,7 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "state": state_words(next),
             "matched": next.score.as_ref().map(|s| s.matched),
             "out_of": next.score.as_ref().map(|s| s.out_of),
-            "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
+            "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()).map(shown_difference),
             "source_file": file_of,
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),

@@ -694,18 +694,75 @@ pub struct MatchGoal {
 /// program a function at a time, each in a fresh session holding only that function's
 /// disassembly, the declarations it touches and its compiler, and splices, builds and scores
 /// each answer itself. For a model that loses its place in the whole program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SmallModelMode {
     /// The most answers a function's session gets before its best one is kept and the next
     /// function starts.
     pub attempts: u32,
+    /// The AI backend (its name in Settings → AI) whose model answers; unset, the builder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How hard that model thinks (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or
+    /// `max`); unset, the backend's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Swarm mode: workers translate functions alongside the lead model, each on a copy of the
+    /// split, and the lead then puts every answer into the build. Unset, one function at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmMode>,
 }
 
 impl Default for SmallModelMode {
     fn default() -> Self {
-        SmallModelMode { attempts: SMALL_MODEL_ATTEMPTS }
+        SmallModelMode { attempts: SMALL_MODEL_ATTEMPTS, model: None, effort: None, swarm: None }
     }
 }
+
+/// Small model mode's swarm: `workers` models translate functions in parallel with the lead, each
+/// on its own copy of the split; the lead then merges their answers into the build in the
+/// program's order, as if it had answered each itself, and any that don't hold up there are done again in the next round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SwarmMode {
+    /// Workers beside the lead (1 to [`MAX_SWARM_WORKERS`]).
+    pub workers: u32,
+    /// The workers' AI backend (its name in Settings → AI); unset, the lead's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How hard the workers' model thinks; unset, the backend's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The permuter's passes over a function's best C when its first session doesn't match: each
+    /// a mechanical rewrite, built and kept when it matches more. Unset,
+    /// [`DEFAULT_PERMUTER_PASSES`]; 0, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permuter_passes: Option<u32>,
+    /// The AI backend of each function's second session, after the permuter; unset, the lane's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_model: Option<String>,
+    /// How hard the second session's model thinks; unset, the lane's level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_effort: Option<String>,
+}
+
+impl SwarmMode {
+    /// A swarm of `workers` with every other choice its default.
+    pub fn of(workers: u32) -> SwarmMode {
+        SwarmMode { workers, model: None, effort: None, permuter_passes: None, second_model: None, second_effort: None }
+    }
+
+    /// The permuter's passes as set, or the default.
+    pub fn passes(&self) -> u32 {
+        self.permuter_passes.unwrap_or(DEFAULT_PERMUTER_PASSES)
+    }
+}
+
+/// The most workers a swarm may have beside its lead.
+pub const MAX_SWARM_WORKERS: u32 = 8;
+/// The permuter's passes per function unless the person sets another number: a few minutes for
+/// FDNY Firefighter's exe, where a version compiled by itself takes under a second.
+pub const DEFAULT_PERMUTER_PASSES: u32 = 1000;
+/// The most passes the permuter may be given per function.
+pub const MAX_PERMUTER_PASSES: u32 = 100_000;
 
 /// How many answers a function gets in small model mode unless the person says otherwise.
 pub const SMALL_MODEL_ATTEMPTS: u32 = 8;
@@ -810,7 +867,7 @@ impl Manifest {
         self.check.clone_from(&other.check);
         self.matching = other.matching;
         self.match_exclude.clone_from(&other.match_exclude);
-        self.match_small_model = other.match_small_model;
+        self.match_small_model = other.match_small_model.clone();
     }
 }
 

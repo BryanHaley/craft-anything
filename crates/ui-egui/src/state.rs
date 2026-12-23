@@ -104,6 +104,9 @@ pub struct MakeDraft {
     /// Small model mode for the matching rebuild (off unless the person turns it on).
     #[serde(default)]
     pub match_small_model: bool,
+    /// Small model mode's model, thinking level and swarm, as set on Make.
+    #[serde(default)]
+    pub match_small_setup: craft_anything_engine::workspace::SmallModelMode,
 }
 
 impl Default for MakeDraft {
@@ -134,6 +137,7 @@ impl Default for MakeDraft {
             match_programs: Vec::new(),
             match_goal: None,
             match_small_model: false,
+            match_small_setup: Default::default(),
         }
     }
 }

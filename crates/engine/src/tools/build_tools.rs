@@ -997,7 +997,7 @@ const ROADMAP_ROWS_SHOWN: usize = 10;
 /// costs a slow local model minutes each time. Any part still reads with offset and limit.
 fn outline_read(ws: &Workspace, path: &Path, lines: &[&str]) -> Option<Value> {
     // Small model mode's (`match_small_model`): a larger model reads a file whole when it asks to.
-    ws.manifest.match_small_model?;
+    ws.manifest.match_small_model.as_ref()?;
     let shown_path = shown(ws, path);
     let reply = |text: String, note: String| json!({"path": shown_path, "offset": 0, "total_lines": lines.len(), "more": true, "text": text, "note": note});
     let in_match = path.parent().and_then(Path::parent).is_some_and(|m| m == ws.app_dir().join("match"));
