@@ -10,6 +10,7 @@
 
 use super::hybrid::{load_manifest, load_record};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+pub use craft_anything_analysis::insn_match::SCORING;
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

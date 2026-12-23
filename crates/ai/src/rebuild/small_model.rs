@@ -17,6 +17,7 @@ use super::*;
 use crate::agent::ModelSlot;
 use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::lookup::{self, Language};
+use craft_anything_engine::tools::reasm_tools::roadmap::SCORING;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1128,6 +1129,32 @@ const LIBRARY_BRIEF: u32 = 11;
 /// 2: to move a statement past several others at once. 3: to start from other near answers.
 const PERMUTER: u32 = 3;
 
+/// Beside a split's scores, the [`SCORING`]
+/// they were counted by.
+const SCORED_AS: &str = "scored-as.txt";
+
+fn scored_as(folder: &Path) -> u32 {
+    std::fs::read_to_string(folder.join(SCORED_AS)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(1)
+}
+
+/// The record's bests as the split's scores, made anew, have them: an answer is held to those.
+fn count_anew(folder: &Path) {
+    let scores: Value = std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut record = read_record(folder);
+    for (entry, t) in record.iter_mut().filter(|(_, t)| t.outcome == "best kept") {
+        if let (Some(m), Some(o)) = (scores[entry.as_str()]["matched"].as_u64(), scores[entry.as_str()]["out_of"].as_u64()) {
+            t.best = Some((m, o));
+        }
+    }
+    let kept = serde_json::to_vec_pretty(&record).ok().map(|b| craft_anything_platform::fs::write_atomic(&folder.join(RECORD), &b));
+    if kept.is_some_and(|k| k.is_ok()) {
+        let _ = std::fs::write(folder.join(SCORED_AS), SCORING.to_string());
+    }
+}
+
 /// Times a split is built again without the functions that kept it from linking.
 const UNLINKED: usize = 8;
 
@@ -1802,7 +1829,8 @@ impl Worker {
             }
             return;
         }
-        if !(interrupted || sm::unscored(&split.folder)) || !self.seen.insert(format!("rescored:{}", split.folder.display())) {
+        let counted_before = scored_as(&split.folder) < SCORING && !scored_now(&split.folder).is_empty();
+        if !(interrupted || counted_before || sm::unscored(&split.folder)) || !self.seen.insert(format!("rescored:{}", split.folder.display())) {
             return;
         }
         self.emit(RunEvent::Agent(AgentEvent::Status {
@@ -1823,6 +1851,9 @@ impl Worker {
             };
             let which = unlinked(&built, &scored_now(&split.folder));
             if which.is_empty() {
+                if counted_before && built["built"] != false {
+                    count_anew(&split.folder);
+                }
                 return;
             }
             say(format!(
@@ -2834,6 +2865,20 @@ mod tests {
         // One that goes on asking instead still comes to the session's end.
         let (ended, called, _) = go(500);
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+    }
+
+    #[test]
+    fn bests_are_counted_anew_with_the_scores() {
+        let d = tempfile::tempdir().unwrap();
+        let of = |outcome: &str, best| Tried { outcome: outcome.into(), best, ..Tried::default() };
+        let record = BTreeMap::from([("0x10".to_string(), of("best kept", Some((121, 125)))), ("0x20".to_string(), of("matched", Some((9, 9))))]);
+        std::fs::write(d.path().join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::write(d.path().join("scores.json"), r#"{"0x10": {"matched": 123, "out_of": 125}, "0x20": {"matched": 9, "out_of": 9}}"#).unwrap();
+        assert!(scored_as(d.path()) < SCORING);
+        count_anew(d.path());
+        assert_eq!(scored_as(d.path()), SCORING);
+        let now = read_record(d.path());
+        assert_eq!((now["0x10"].best, now["0x20"].best), (Some((123, 125)), Some((9, 9))));
     }
 
     #[test]

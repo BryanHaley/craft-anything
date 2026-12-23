@@ -187,9 +187,10 @@ impl Quick {
         let prog = Program::analyze(&img, &Limits::default(), &NoControl).ok()?;
         let f = within(&prog, &img, &symbol)?;
         let tokens = insn_match::tokens(&img, &prog, f, &Callees { mixed: true, ..Callees::default() }, Which::Rebuild);
-        let shapes: Vec<String> = tokens.iter().map(|t| insn_match::without_registers(t)).collect();
         let mut h = std::hash::DefaultHasher::new();
         tokens.hash(&mut h);
+        let tokens = insn_match::jumps_as_in(&self.original, &tokens);
+        let shapes: Vec<String> = tokens.iter().map(|t| insn_match::without_registers(t)).collect();
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Some(Near {
             matched: count(insn_match::common_length(&self.original, &tokens).0),

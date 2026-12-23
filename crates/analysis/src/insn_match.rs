@@ -572,6 +572,64 @@ fn placed_tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, sid
     (tokens, places)
 }
 
+/// How functions are scored, counted up when the same two come to another score: those kept from
+/// before are then not to be held against new ones. 2: a jump by where it leads ([`jumps_as_in`]).
+pub const SCORING: u32 = 2;
+
+/// The most work lining two functions up ([`jumps_as_in`]) takes, in instructions times
+/// instructions; bigger ones have their jumps compared by number.
+const LINED_UP: usize = 2_000_000;
+
+/// `t`'s jump target, the number after its last `@`, and what is before it.
+fn jump(t: &str) -> Option<(&str, usize)> {
+    let (head, n) = t.rsplit_once('@')?;
+    n.parse().ok().map(|n| (head, n))
+}
+
+/// A rebuild's instructions `b` with each jump's target said as the original's `a` says it, where
+/// the two lead to the same place once lined up: a token names a target by its number, so one
+/// instruction missing made every jump past it differ. FDNY's sub_10003be0, two places from its
+/// original, stood at 116 of 125 for it, was told of ten differences, and came to 121 by an
+/// instruction put in that only filled the gap. One that leads elsewhere is marked (`@?41`), so
+/// it is never the same by its number alone. The same as before when `a` and `b` are the same.
+pub fn jumps_as_in(a: &[String], b: &[String]) -> Vec<String> {
+    if a == b || a.is_empty() || b.is_empty() || a.len().saturating_mul(b.len()) > LINED_UP {
+        return b.to_vec();
+    }
+    let bare = |s: &[String]| -> Vec<String> { s.iter().map(|t| jump(t).map_or_else(|| t.clone(), |(head, _)| format!("{head}@"))).collect() };
+    let (x, y) = (bare(a), bare(b));
+    // The longest run of instructions in both, from each place to the end.
+    let wide = y.len() + 1;
+    let mut longest = vec![0u32; (x.len() + 1) * wide];
+    for i in (0..x.len()).rev() {
+        for j in (0..y.len()).rev() {
+            longest[i * wide + j] = if x[i] == y[j] { longest[(i + 1) * wide + j + 1] + 1 } else { longest[(i + 1) * wide + j].max(longest[i * wide + j + 1]) };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() && j < y.len() {
+        if x[i] == y[j] {
+            pairs.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if longest[(i + 1) * wide + j] >= longest[i * wide + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    // Two targets are one place when as many of the instructions in both come before each.
+    let before_a = |n: usize| pairs.partition_point(|(i, _)| *i < n);
+    let before_b = |n: usize| pairs.partition_point(|(_, j)| *j < n);
+    let mut out = b.to_vec();
+    for (i, j) in &pairs {
+        if let (Some((_, to)), Some((head, by))) = (jump(&a[*i]), jump(&b[*j])) {
+            out[*j] = if before_a(to) == before_b(by) { a[*i].clone() } else { format!("{head}@?{by}") };
+        }
+    }
+    out
+}
+
 /// The longest common subsequence's length, and whether it's exact (false: too many edits, and
 /// the count is the common start and end only).
 pub fn common_length(a: &[String], b: &[String]) -> (usize, bool) {
@@ -855,6 +913,7 @@ fn side(f: &Function, insns: usize) -> Side {
 pub fn score_pair(original: (&Image, &Program, &Function), rebuild: (&Image, &Program, &Function), by: PairedBy, callees: &Callees) -> FunctionScore {
     let a = tokens(original.0, original.1, original.2, callees, Which::Original);
     let (b, places) = placed_tokens(rebuild.0, rebuild.1, rebuild.2, callees, Which::Rebuild);
+    let b = jumps_as_in(&a, &b);
     let mut first = first_difference(&a, &b, Some(rebuild.1.mode));
     if let Some(d) = &mut first {
         d.rebuild_offset = places.get(d.index).and_then(|p| p.checked_sub(rebuild.2.entry));
@@ -1104,6 +1163,24 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
 mod tests {
     /// The kind of difference left is the first that applies: calls, branches, count, order, then
     /// registers, stack offsets or other operands.
+    #[test]
+    fn jumps_are_the_same_when_they_lead_to_the_same_place() {
+        let t = |s: &str| s.split(" | ").map(str::to_string).collect::<Vec<_>>();
+        let a = t("cmp a | je @5 | jmp @7 | nop | jl @0 | load | push | ret");
+        // The original's `load`, a jump's target, is missing: only it is.
+        let b = jumps_as_in(&a, &t("cmp a | je @5 | jmp @6 | nop | jl @0 | push | ret"));
+        assert_eq!(b, t("cmp a | je @5 | jmp @7 | nop | jl @0 | push | ret"));
+        assert_eq!(common_length(&a, &b).0, 7);
+        // One that leads elsewhere differs, though its number is the original's.
+        let b = jumps_as_in(&a, &t("cmp a | je @5 | jmp @7 | nop | nop | jl @0 | load | push | ret"));
+        assert_eq!(b, t("cmp a | je @?5 | jmp @?7 | nop | nop | jl @0 | load | push | ret"));
+        // Another place with as many instructions is no match, and the same is as it was.
+        let other = t("cmp a | je @6 | jmp @7 | nop | jl @0 | load | push | ret");
+        assert_ne!(jumps_as_in(&a, &other), a);
+        assert_eq!(jumps_as_in(&a, &a), a);
+        assert_eq!(jumps_as_in(&a, &[]), Vec::<String>::new());
+    }
+
     #[test]
     fn an_array_named_at_its_field_is_told_where_it_starts() {
         let t = |s: &str| s.split(" | ").map(str::to_string).collect::<Vec<_>>();
