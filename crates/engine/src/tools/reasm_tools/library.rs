@@ -30,8 +30,10 @@ pub const LIBRARY_TOOL: &str = "native_reasm_library";
 /// What it writes in the split's folder.
 pub const LIBRARY: &str = "library.json";
 /// 2: near versions of library functions ([`near_versions`]) are found too, with `common`. A
-/// record of an older version is still read; small model mode's setup makes it again.
-pub const LIBRARY_VERSION: u32 = 2;
+/// record of an older version is still read; small model mode's setup makes it again. 3: libraries
+/// given have the other kind of the same runtime beside them read too ([`with_both_runtimes`]), and
+/// what several have the same is the one's that has the most of the program.
+pub const LIBRARY_VERSION: u32 = 3;
 /// The most libraries read, and the largest.
 const MAX_ARCHIVES: usize = 32;
 const MAX_ARCHIVE: u64 = 512 << 20;
@@ -209,7 +211,7 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             if given.len() > MAX_ARCHIVES {
                 return Err(ToolError::invalid(format!("at most {MAX_ARCHIVES} archives")));
             }
-            ("given".to_string(), given.iter().map(PathBuf::from).collect::<Vec<_>>(), Vec::new())
+            ("given".to_string(), with_both_runtimes(given.iter().map(PathBuf::from).collect()), Vec::new())
         }
         None => {
             let ws = workspace(ctx)?;
@@ -233,7 +235,8 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     // The library functions, by their instructions as compared.
     let ctl = CtxControl::of(ctx);
     let mixed = Callees { mixed: true, ..Callees::default() };
-    let mut known: HashMap<Vec<String>, Found> = HashMap::new();
+    // Each with the first of every library that has it.
+    let mut all: HashMap<Vec<String>, Vec<Found>> = HashMap::new();
     // Each object's functions too short to tell apart alone, found beside one that isn't.
     let mut short: ShortOnes = HashMap::new();
     let mut read = Vec::new();
@@ -273,7 +276,10 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                     continue;
                 }
                 functions += 1;
-                known.entry(toks).or_insert_with(|| Found { name, member: member.clone(), archive: shown.clone() });
+                let same = all.entry(toks).or_default();
+                if same.iter().all(|f| f.archive != shown) {
+                    same.push(Found { name, member: member.clone(), archive: shown.clone() });
+                }
             }
         }
         read.push(ArchiveRead { path: shown, members, functions, skipped: None });
@@ -292,7 +298,8 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mut proven = Vec::new();
     // The split's functions not found exactly, long enough to be found as a near version.
     let mut unproven: HashMap<u64, Vec<String>> = HashMap::new();
-    if !known.is_empty() {
+    let mut exact: Vec<(&super::ManifestFunction, Vec<String>)> = Vec::new();
+    if !all.is_empty() {
         let (_, img, prog, _) = analyse_side_with(ctx, &moved.display().to_string(), MAX_PROGRAM, "moved", &seeds, None, false)?;
         for f in &m.functions {
             ctx.cancel.check()?;
@@ -305,6 +312,14 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             if toks.len() < MIN_INSNS {
                 continue;
             }
+            if all.contains_key(&toks) {
+                exact.push((f, toks));
+            } else if toks.len() >= NEAR_MIN_INSNS {
+                unproven.insert(f.entry, toks);
+            }
+        }
+        let known = of_the_likeliest(all, exact.iter().map(|(_, t)| t));
+        for (f, toks) in exact {
             if let Some(found) = known.get(&toks) {
                 proven.push(LibraryFunction {
                     entry: f.entry,
@@ -315,8 +330,6 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                     insns: f.insns,
                     common: None,
                 });
-            } else if toks.len() >= NEAR_MIN_INSNS {
-                unproven.insert(f.entry, toks);
             }
         }
         // A short function beside one found, and the same as a short one of that object.
@@ -379,6 +392,44 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         "written": folder.join(LIBRARY).display().to_string(),
         "seconds": started.elapsed().as_secs(),
     })))
+}
+
+/// `given`, with the other kind of each of Microsoft's static runtimes among them that is beside
+/// it: single-threaded and multi-threaded are two libraries, and a program is linked with one.
+fn with_both_runtimes(given: Vec<PathBuf>) -> Vec<PathBuf> {
+    const KINDS: [[&str; 2]; 2] = [["LIBC.LIB", "LIBCMT.LIB"], ["LIBCP.LIB", "LIBCPMT.LIB"]];
+    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name));
+    let mut out = given.clone();
+    for path in &given {
+        for [a, b] in KINDS {
+            let other = if is(path, a) {
+                b
+            } else if is(path, b) {
+                a
+            } else {
+                continue;
+            };
+            let beside = path.with_file_name(other);
+            if beside.is_file() && !out.iter().any(|p| is(p, other)) {
+                out.push(beside);
+            }
+        }
+    }
+    out
+}
+
+/// One library function for each of `all`, by its instructions: where several libraries have the
+/// same, that of the one with the most of those `found` in the program. FDNY's D3DDrv.dll was
+/// linked with LIBC, and compared with LIBCMT alone its fwrite was called `__fwrite_lk`, the same
+/// code there, and its fclose nothing, so C that called either didn't link.
+fn of_the_likeliest<'a>(all: HashMap<Vec<String>, Vec<Found>>, found: impl Iterator<Item = &'a Vec<String>>) -> HashMap<Vec<String>, Found> {
+    let mut has: HashMap<String, usize> = HashMap::new();
+    for f in found.filter_map(|t| all.get(t)).flatten() {
+        *has.entry(f.archive.clone()).or_default() += 1;
+    }
+    let many = |f: &Found| has.get(&f.archive).copied().unwrap_or(0);
+    // The first of those with as many, so what was found before is found again.
+    all.into_iter().filter_map(|(t, same)| same.into_iter().reduce(|a, b| if many(&b) > many(&a) { b } else { a }).map(|f| (t, f))).collect()
 }
 
 fn now_ms() -> u64 {
@@ -722,6 +773,27 @@ mod tests {
     /// Microsoft's libraries are found beside cl.exe's version folder, for its target.
     /// A short function is library code only beside one that is, and only when that one's object
     /// has a short function the same.
+    #[test]
+    fn what_two_runtimes_share_is_the_likelier_ones() {
+        let toks = |s: &str| vec![s.to_string()];
+        let of = |name: &str, archive: &str| Found { name: name.into(), member: "m.obj".into(), archive: archive.into() };
+        let all = HashMap::from([
+            (toks("write"), vec![of("__fwrite_lk", "LIBCMT.LIB"), of("_fwrite", "LIBC.LIB")]),
+            (toks("close"), vec![of("_fclose", "LIBC.LIB")]),
+            (toks("lock"), vec![of("__lock", "LIBCMT.LIB")]),
+        ]);
+        let (write, close) = (toks("write"), toks("close"));
+        assert_eq!(of_the_likeliest(all.clone(), [&write, &close].into_iter())[&write].name, "_fwrite");
+        assert_eq!(of_the_likeliest(all, [&write].into_iter())[&write].name, "__fwrite_lk", "nothing says which: the first");
+        let d = tempfile::tempdir().unwrap();
+        for n in ["LIBC.LIB", "LIBCMT.LIB", "MSVCRT.LIB"] {
+            std::fs::write(d.path().join(n), "").unwrap();
+        }
+        let p = |n: &str| d.path().join(n);
+        assert_eq!(with_both_runtimes(vec![p("libcmt.lib"), p("MSVCRT.LIB")]), [p("libcmt.lib"), p("MSVCRT.LIB"), p("LIBC.LIB")]);
+        assert_eq!(with_both_runtimes(vec![p("LIBC.LIB"), p("LIBCMT.LIB")]).len(), 2);
+    }
+
     #[test]
     fn a_short_function_is_known_by_its_neighbour() {
         let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
