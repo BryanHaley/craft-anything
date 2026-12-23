@@ -105,13 +105,13 @@ builds:
 | | functions | exact functions | exact code | 80%+ | 80%+ strict | time | hybrid confirms |
 |---|---|---|---|---|---|---|---|
 | FDNYFirefighter.exe | 2,864 | 1,605 (56.0%) | 16.1% | 68.1% | 65.4% | 3 h 1 min | 1,593 |
+| The same, code as committed, no hand in it | 2,864 | 1,585 (55.3%) | 15.5% | 67.6% | 64.8% | 25 min | 1,573 |
 | D3DDrv.dll | 165 | 81 (49.1%) | 17.9% | 69.1% | 63.0% | 10 min | 77 |
 | Genesis.dll | 1,309 | 608 (46.4%) | 13.9% | 62.8% | 58.7% | 40 min | 592 |
 
-FDNYFirefighter.exe's run is from before the rewrites of the text joined the search. Its hybrid did not
-link as the run left it: four renamed names (below) were given their addresses, and five files' intrinsics
-their names, by hand. Both are fixed in the code since, but no run of the whole program has gone from
-start to finish without a hand yet. Of the 12 not confirmed, 3 have labels other code uses, so they stay
+FDNYFirefighter.exe's 3-hour run is from before the rewrites of the text joined the search, and its
+hybrid needed names corrected by hand before it linked. The 25-minute one went from the split to the
+confirmed hybrid by itself in 43 minutes, 17 of them the hybrid's. Of the 12 not confirmed in each, 3 have labels other code uses, so they stay
 assembly. The other 9 score below exact in the linked program: two (0x402930, 0x40c570) because the
 harness reads only the first part of a `switch`, and the rest call or point at another copy of a function.
 D3DDrv.dll has 2 set aside for such labels and 2 that differ, Genesis.dll 14 and 2.
