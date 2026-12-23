@@ -19,7 +19,7 @@ use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::lookup::{self, Language};
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions a round gives sessions to before the run's checks score the build.
 pub(super) const FUNCTIONS_PER_ROUND: usize = 4;
@@ -237,6 +237,8 @@ pub(super) struct Ended {
     pub best: Option<(u64, u64)>,
     pub matched: bool,
     pub impossible: Option<String>,
+    /// An answer ran out of room before any source.
+    pub ran_out: bool,
     pub messages: Vec<Msg>,
 }
 
@@ -395,7 +397,7 @@ pub(super) fn session(
         ($matched:expr, $impossible:expr) => {{
             past.append(&mut messages);
             let best = best.as_ref().map(|b| (b.matched, b.out_of));
-            return Ok(Ended { answers, repeats, stalls, looks, best, matched: $matched, impossible: $impossible, messages: past });
+            return Ok(Ended { answers, repeats, stalls, looks, best, matched: $matched, impossible: $impossible, ran_out: cut_offs > 0, messages: past });
         }};
     }
     macro_rules! shuffled {
@@ -1074,6 +1076,10 @@ pub(super) struct Tried {
     /// The score the permuter last worked from, so each best is given to it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permuted: Option<(u64, u64)>,
+    /// An answer of its last session ran out of room before any source; not known for one
+    /// before that was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_out: Option<bool>,
     /// The [`BRIEF`] its last session had.
     #[serde(default)]
     pub brief: u32,
@@ -1100,6 +1106,13 @@ fn left_near(t: &Tried) -> bool {
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Whether a self-hosted model is to answer a function's session without thinking first: in one
+/// come back to, unless its last is known to have thought within its room. Each of FDNY's last six
+/// began with 24 minutes of thinking cut off before any source.
+fn answers_straight(t: &Tried) -> bool {
+    t.sessions > 1 && t.ran_out != Some(false)
 }
 
 /// Whether a function has had its turns: matched, impossible, or its sessions had, unless the
@@ -1337,6 +1350,13 @@ fn build_as_written(
         }
     }
     let mut built = built_from(&v, &entry, &scored_before);
+    if let Built::Failed(why) = &mut built {
+        // Ahead of the errors, which the message to the model cuts at its end.
+        let members = sm::members_said(folder, why);
+        if !members.is_empty() {
+            *why = format!("{members}\n{why}");
+        }
+    }
     if let Built::Failed(why) = &mut built
         && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
     {
@@ -1740,8 +1760,15 @@ impl Worker {
                     .filter(|(_, t)| t.brief < BRIEF && t.outcome != "matched" && t.outcome != "can't be C")
                     .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
                     .collect();
-                let mut again = sm::call_other_libraries(&split.folder, &older);
-                again.extend(older.iter().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)));
+                let again = sm::call_other_libraries(&split.folder, &older);
+                // Those near a match go first: they are the likeliest to come to one.
+                let near: BTreeSet<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)).collect();
+                if !near.is_empty()
+                    && let Some(next) = sm::next_function(&split.folder, &|e| !near.contains(&e))?
+                {
+                    picked = Some((split.clone(), next));
+                    break;
+                }
                 let done = |e: u64| !again.contains(&e) && record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
                 if let Some(next) = sm::next_function(&split.folder, &done)? {
                     picked = Some((split.clone(), next));
@@ -1908,6 +1935,7 @@ impl Worker {
         tried.brief = BRIEF;
         tried.sessions += 1;
         tried.answers_each = small.attempts;
+        let level = if small.slot.model.keeps_thinking_level() && answers_straight(&tried) { Some(crate::model::Effort::None) } else { small.level };
         let finish = |record: &mut BTreeMap<String, Tried>, tried: Tried| -> Result<(), ToolError> {
             record.insert(entry.clone(), tried);
             let bytes = serde_json::to_vec_pretty(&*record).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -2029,7 +2057,7 @@ impl Worker {
                 start_over: &mut start_over,
                 wait,
             };
-            session(small.slot.model.as_mut(), effort, small.level, &text, attempts, &stop, hands)
+            session(small.slot.model.as_mut(), effort, level, &text, attempts, &stop, hands)
         };
         // Its copy goes, and its last build ends, before the session's files are put in order.
         drop(shuffler);
@@ -2064,11 +2092,12 @@ impl Worker {
                 return Err(e);
             }
         };
+        tried.ran_out = Some(ended.ran_out);
         let about = json!({
             "lane": "lead",
             "backend": backend,
             "model": usage_seen.last().map(|(_, m)| m.clone()),
-            "effort": small.level.unwrap_or(effort).as_str(),
+            "effort": level.unwrap_or(effort).as_str(),
             "answers": ended.answers,
             "repeats": ended.repeats,
             "stalls": ended.stalls,
@@ -2374,7 +2403,7 @@ mod tests {
         let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
         assert!(ended.matched && ended.answers == 1, "{ended:?}");
-        assert!(seen[1].last().unwrap().text().contains("ran out of room"));
+        assert!(seen[1].last().unwrap().text().contains("ran out of room") && ended.ran_out);
         let mut never = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, _) = run(vec![String::new(); 5], 2, &mut never);
         assert!(!ended.matched && ended.answers == 2, "cut-offs past the limit count: {ended:?}");
@@ -2964,6 +2993,8 @@ mod tests {
         assert!(had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 8));
         assert!(!had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 12), "more answers each now");
         let near = |best| left_near(&Tried { best, ..t("best kept", SESSIONS_PER_FUNCTION, 8) });
+        let straight = |sessions, ran_out| answers_straight(&Tried { ran_out, ..t("best kept", sessions, 8) });
+        assert!(straight(2, Some(true)) && straight(2, None) && !straight(2, Some(false)) && !straight(1, None));
         assert!(near(Some((61, 62))) && !near(Some((62, 62))) && !near(Some((20, 62))) && !near(None));
     }
 }

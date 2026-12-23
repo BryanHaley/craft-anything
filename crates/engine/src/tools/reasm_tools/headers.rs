@@ -104,6 +104,28 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     out
 }
 
+/// What is between the braces of `struct name { … }` (or a union or class) in `text`, on one line.
+pub(super) fn members_in(text: &str, name: &str) -> Option<String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).find_map(|(at, _)| {
+        let before = text[..at].trim_end();
+        if !["struct", "union", "class"].iter().any(|k| before.strip_suffix(k).is_some_and(|b| !b.ends_with(part))) || text[..at].ends_with(part) {
+            return None;
+        }
+        let body = text[at + name.len()..].trim_start().strip_prefix('{')?;
+        let mut depth = 1;
+        let (end, _) = body.char_indices().find(|(_, c)| {
+            depth += match c {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            depth == 0
+        })?;
+        Some(body[..end].split_whitespace().collect::<Vec<_>>().join(" "))
+    })
+}
+
 /// Whether a header's `text` declares a function `name`: its type before it, and only a `;` after
 /// its parameters. A call of it, in a macro or an inline function, isn't that.
 fn declares_function(text: &str, name: &str) -> bool {
@@ -144,17 +166,39 @@ impl Headers {
     /// Of `names`, those `is_in` finds in the text of a header in place or one it includes.
     fn found(&self, names: &BTreeSet<String>, is_in: fn(&str, &str) -> bool) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
+        self.read(|text| {
+            out.extend(names.iter().filter(|n| !out.contains(*n) && is_in(text, n)).cloned().collect::<Vec<_>>());
+            out.len() == names.len()
+        });
+        out
+    }
+
+    /// The members of the structure `name`, as a header in place or one it includes defines it.
+    pub fn members_of(&self, name: &str) -> Option<String> {
+        let mut out = None;
+        self.read(|text| {
+            out = members_in(text, name);
+            out.is_some()
+        });
+        out
+    }
+
+    /// Gives `see` the text, without comments, of each header in place and each they include,
+    /// until it has what it wants.
+    fn read(&self, mut see: impl FnMut(&str) -> bool) {
         // Those in place are found first in `files`.
         let mut next: Vec<PathBuf> = self.files.iter().take(self.in_place.len()).rev().cloned().collect();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         while let Some(file) = next.pop() {
             let name = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if out.len() == names.len() || seen.len() >= FILES || !seen.insert(name) || !std::fs::metadata(&file).is_ok_and(|m| m.len() <= HEADER_BYTES) {
+            if seen.len() >= FILES || !seen.insert(name) || !std::fs::metadata(&file).is_ok_and(|m| m.len() <= HEADER_BYTES) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&file) else { continue };
             let text = super::hybrid::strip_comments(&String::from_utf8_lossy(&bytes));
-            out.extend(names.iter().filter(|n| !out.contains(*n) && is_in(&text, n)).cloned().collect::<Vec<_>>());
+            if see(&text) {
+                return;
+            }
             for line in text.lines() {
                 let Some(rest) = line.trim_start().strip_prefix('#').and_then(|l| l.trim_start().strip_prefix("include")) else { continue };
                 let included = rest.trim().trim_start_matches(['<', '"']).split(['>', '"']).next().unwrap_or_default();
@@ -162,7 +206,6 @@ impl Headers {
                 next.extend(beside.into_iter().chain(self.folders.iter().map(|d| d.join(included))).find(|p| p.is_file()));
             }
         }
-        out
     }
 
     /// The interfaces they declare: each one's methods in the order of its table.
@@ -516,6 +559,20 @@ mod tests {
         let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
         let all = names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT", "Mine", "Other"]);
         assert_eq!(h.types_defined(&all), names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT"]));
+    }
+
+    #[test]
+    fn a_structures_members_are_read_from_the_header_that_has_it() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Top.h"), "#include \"base.h\"\nvoid Take(struct _DESC2 *d);\nstruct _DESC { int old; };\n").unwrap();
+        std::fs::write(
+            d.path().join("base.h"),
+            "typedef struct _DESC2 {\n  int dwSize; /* its size */\n  union { int lPitch; int dwLinear; } U(1);\n} DESC2;\n",
+        )
+        .unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        assert_eq!(h.members_of("_DESC2").as_deref(), Some("int dwSize; union { int lPitch; int dwLinear; } U(1);"));
+        assert_eq!(h.members_of("_DES"), None);
     }
 
     #[test]

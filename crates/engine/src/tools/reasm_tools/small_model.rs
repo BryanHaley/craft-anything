@@ -682,6 +682,30 @@ pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> 
     theirs
 }
 
+/// The members of each structure a build said has no such member, from matched.h or the system's
+/// headers. FDNY's builder was told only that `dwPitch`, then `u`, isn't one of _DDSURFACEDESC2's,
+/// and guessed again.
+pub fn members_said(folder: &Path, errors: &str) -> String {
+    /// The structures said, and how much of each one's members.
+    const SAID: usize = 2;
+    const MEMBERS_BYTES: usize = 1_600;
+    let Ok(re) = regex::Regex::new(r"C2039: '\w+' : is not a member of '(\w+)'") else { return String::new() };
+    let names: BTreeSet<&str> = re.captures_iter(errors).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let own = super::hybrid::strip_comments(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default());
+    let record = load_record(folder).ok().flatten();
+    let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
+    let mut out = String::new();
+    for name in names.into_iter().take(SAID) {
+        if let Some(members) = super::headers::members_in(&own, name).or_else(|| headers.members_of(name)) {
+            out.push_str(&format!("The members of {name}: {}\n", cut(&members, MEMBERS_BYTES)));
+        }
+    }
+    out
+}
+
 /// Declare the program's data an answer uses by its address and nothing declares, as a whole number
 /// or a pointer to one: three of FDNY's answers for one function failed on `DAT_100307b8` alone.
 /// Returns the names declared.
