@@ -7,6 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a name a callee's source declares starts with once it's made the callee's own; the
+/// callee's address follows it.
+pub(crate) const OF: &str = "of_";
+
 /// Words of C: names, and everything between them.
 fn words(t: &str) -> impl Iterator<Item = (bool, &str)> {
     let mut rest = t;
@@ -58,7 +62,9 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
         let own = [format!("sub_{e:08x}"), format!("C_{e:08x}")];
         let (lines, body) = parts(text, &own[0])?;
         // Its other names may be declared another way in the caller, so they're made its own.
-        let common = |n: &str| ["memset", "memcpy", "strlen", "strcpy", "strcmp", "strcat", "memcmp", "abs", "fabs"].contains(&n);
+        // What the compiler writes itself, it knows by name.
+        let inline: BTreeSet<&str> = lines.iter().filter_map(|l| l.strip_prefix("#pragma intrinsic(")?.strip_suffix(')')).collect();
+        let common = |n: &str| inline.contains(n);
         let theirs: BTreeSet<&str> = lines.iter().filter_map(|l| declared(l)).filter(|n| !common(n)).collect();
         // Members of the program's structures go by the same name in every file.
         let members: BTreeSet<&str> =
@@ -71,7 +77,7 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                         && !own.iter().any(|o| o == w)
                         && !members.contains(w)
                         && (w.starts_with("sub_") || helper(w) || w.starts_with("C_") || theirs.contains(w));
-                    [if other { "of_" } else { "" }, w, if other { own[0].get(3..).unwrap_or("") } else { "" }]
+                    [if other { OF } else { "" }, w, if other { own[0].get(3..).unwrap_or("") } else { "" }]
                 })
                 .collect()
         };
@@ -190,5 +196,16 @@ mod tests {
         assert_eq!(both.matches("sub_00000001();").count(), 2, "the member declared once and called once:\n{both}");
         assert!(!both.contains("of_sub"), "a member keeps its name in the callee's body");
         assert!(at("Class_1::sub_00000001") < at("void sub_00000002"), "the callee comes first");
+    }
+
+    /// FDNYFirefighter.exe's hybrid didn't link: nothing said where the renamed ones are.
+    #[test]
+    fn a_renamed_function_keeps_its_place_and_an_intrinsic_its_name() {
+        let callee = "extern \"C\" double sin(double);\n#pragma intrinsic(sin)\nextern \"C\" int sub_00000003(int);\nint sub_00000001(double a1)\n{\n    return sub_00000003((int)sin(a1));\n}\n";
+        let both = with_callees("int sub_00000002()\n{\n    return 1;\n}\n", &[(1, callee)]).unwrap_or_default();
+        assert!(both.contains("intrinsic(sin)") && both.contains("(int)sin(a1)"), "{both}");
+        let renamed = both.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find(|w| w.starts_with(super::OF)).unwrap_or_default();
+        assert_eq!(crate::score::address_in(&format!("_{renamed}")), Some(3));
+        assert_eq!(crate::score::address_in(&format!("?{renamed}@@YAHH@Z")), Some(3));
     }
 }

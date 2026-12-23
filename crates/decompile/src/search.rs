@@ -39,7 +39,8 @@ impl Default for Limits {
     }
 }
 
-/// One in this many of the changes tried is a rewrite of the text.
+/// One in this many of the changes tried is a rewrite of the text. (Fewer until the moves are
+/// stuck and half from then on came out no better.)
 const REWRITES: usize = 4;
 
 /// What came of a function.

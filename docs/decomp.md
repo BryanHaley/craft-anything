@@ -135,10 +135,20 @@ The last steps on FDNYFirefighter.exe, one pass:
 ## One search with the permuter
 
 The permuter's rewrites of C and C++ text and the walk over them are in `crates/decompile/src/rewrite`,
-used by both the permuter and the decompiler's search. A quarter of each round's changes are rewrites
-of the text. On 40 functions for 5 minutes each way, on a loaded PC, it came out even: 20 exact and 27
-at 80% or more with and without them, four functions nearer and three further. The comparison on the
-400 is still to be made, and decides whether they stay.
+used by both the permuter and the decompiler's search. On the 400, 20 minutes each, on a loaded PC:
+
+| Rewrites of the text | Exact | Exact code | 80%+ | 80%+ strict |
+|---|---|---|---|---|
+| none | 234 | 17.1% | 272 | 263 |
+| a quarter of the changes tried | 233 | 17.0% | 272 | 264 |
+| 1 in 16, half once stuck | 232 | 17.0% | 270 | 263 |
+
+The quarter stays: one exact function either way is chance, but 46 functions came out nearer and 18
+further, which is what the AI starts from.
+
+A callee put in front of its caller has its names made its own (`of_sub_…`), and the hybrid of the
+first long run did not link until those names had their functions' addresses. Intrinsics keep their
+names now, too.
 
 rev.ng did not finish on FDNYFirefighter.exe in 5,000 s, with its optimiser on or off; its baseline is
 D3DDrv.dll's only.

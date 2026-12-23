@@ -174,6 +174,10 @@ pub fn address_in(name: &str) -> Option<u32> {
         n = r.trim_start_matches(['?', '0', '1']).split('@').next()?;
     }
     n = n.trim_start_matches(['_', '@']).split('@').next()?;
+    // A callee put in front of its caller has its names made its own ([`crate::seen`]).
+    if let Some((theirs, _)) = n.strip_prefix(crate::seen::OF).and_then(|r| r.rsplit_once('_')) {
+        n = theirs;
+    }
     let (head, hex) = n.rsplit_once('_')?;
     if !matches!(head, "sub" | "DAT" | "g" | "vt" | "C") || hex.len() != 8 {
         return None;
