@@ -1097,7 +1097,10 @@ pub(super) struct Tried {
 /// 6: where an array named at one of its fields starts, and the settled types declared for it.
 /// 7: with an error, the real members, methods and names of the headers' for those it guessed, and
 /// the functions it gives to others declared for it.
-const BRIEF: u32 = 7;
+/// 8: a member's name put right for it; only those near a match have another for that.
+const BRIEF: u32 = 8;
+/// The last of those that said more of the functions that call other libraries.
+const LIBRARY_BRIEF: u32 = 7;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
@@ -1296,7 +1299,7 @@ pub(super) fn build_answer(
     let as_given = next.clone();
     let (mut built, mut changed) = build_as_written(call, folder, next, source, code, names);
     let unnamed = match &built {
-        Built::Failed(why) => without_union_names(code, why),
+        Built::Failed(why) => with_real_members(code, why),
         _ => None,
     };
     if let Some(unnamed) = unnamed
@@ -1335,12 +1338,21 @@ pub(super) fn build_answer(
 /// `code` without the names of unions that its compiler says a structure hasn't got: a system's
 /// header names them (`u1`, `s2`) only for a compiler that can't do without, and their members are
 /// the structure's own. FDNY's builder wrote `desc.u1.lPitch`, was told, and wrote `desc.u2` next.
-fn without_union_names(code: &str, why: &str) -> Option<String> {
+/// So with a member written in other capitals than the header's (`ddscaps`), which `why` lists.
+fn with_real_members(code: &str, why: &str) -> Option<String> {
     let said = regex::Regex::new(r"C2039: '([us]\d)' : is not a member of '").ok()?;
     let mut out = code.to_string();
     for name in said.captures_iter(why).map(|c| c[1].to_string()).collect::<BTreeSet<_>>() {
         let used = regex::Regex::new(&format!(r"(\.|->)\s*{name}\s*\.\s*")).ok()?;
         out = used.replace_all(&out, "$1").into_owned();
+    }
+    let said = regex::Regex::new(r"C2039: '(\w+)' : is not a member of '").ok()?;
+    let words = || why.lines().filter(|l| l.starts_with("The members of ")).flat_map(|l| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')));
+    for name in said.captures_iter(why).map(|c| c[1].to_string()).collect::<BTreeSet<_>>() {
+        if let Some(real) = words().find(|w| *w != name && w.eq_ignore_ascii_case(&name)) {
+            let used = regex::Regex::new(&format!(r"(\.|->)\s*{name}\b")).ok()?;
+            out = used.replace_all(&out, format!("${{1}}{real}")).into_owned();
+        }
     }
     (out != code).then_some(out)
 }
@@ -1844,7 +1856,8 @@ impl Worker {
                     .filter(|(_, t)| t.brief < BRIEF && t.outcome != "matched" && t.outcome != "can't be C")
                     .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
                     .collect();
-                let again = sm::call_other_libraries(&split.folder, &older);
+                let library: Vec<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < LIBRARY_BRIEF)).collect();
+                let again = sm::call_other_libraries(&split.folder, &library);
                 // Those near a match go first: they are the likeliest to come to one.
                 let near: BTreeSet<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)).collect();
                 if !near.is_empty()
@@ -3097,8 +3110,13 @@ mod tests {
         assert!(unlinked(&json!({"built": true}), &BTreeMap::new()).is_empty());
         let said = "x.c(3) : error C2039: 'u1' : is not a member of '_DESC'\nx.c(4) : error C2039: 's2' : is not a member of '_DESC'";
         let code = "int f(void) { d.u1.lPitch = p->u1 . n; d.s2.a = d.u3.b; return u1.c; }";
-        assert_eq!(without_union_names(code, said).as_deref(), Some("int f(void) { d.lPitch = p->n; d.a = d.u3.b; return u1.c; }"));
-        assert_eq!(without_union_names(code, "x.c(3) : error C2039: 'lPitch' : is not a member of '_DESC'"), None);
+        assert_eq!(with_real_members(code, said).as_deref(), Some("int f(void) { d.lPitch = p->n; d.a = d.u3.b; return u1.c; }"));
+        assert_eq!(with_real_members(code, "x.c(3) : error C2039: 'lPitch' : is not a member of '_DESC'"), None);
+        let said = "The members of _DESC: DWORD dwSize; DDSCAPS2 ddsCaps;\n\nx.c(3) : error C2039: 'ddscaps' : is not a member of '_DESC'";
+        assert_eq!(
+            with_real_members("int f(void) { ddscaps = 1; return d.ddscaps.dwCaps; }", said).as_deref(),
+            Some("int f(void) { ddscaps = 1; return d.ddsCaps.dwCaps; }")
+        );
         let had = |best, permuted, permuter| permuter_had(&Tried { best, permuted, permuter, ..t("best kept", 2, 8) });
         assert!(had(Some((46, 190)), Some((46, 190)), 0) && !had(Some((47, 190)), Some((46, 190)), PERMUTER) && !had(Some((46, 190)), None, 0));
         assert!(!had(Some((61, 62)), Some((61, 62)), 0) && had(Some((61, 62)), Some((61, 62)), PERMUTER));
