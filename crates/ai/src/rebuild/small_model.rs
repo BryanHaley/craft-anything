@@ -1125,8 +1125,8 @@ const LIBRARY_BRIEF: u32 = 11;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
-/// 2: to move a statement past several others at once.
-const PERMUTER: u32 = 2;
+/// 2: to move a statement past several others at once. 3: to start from other near answers.
+const PERMUTER: u32 = 3;
 
 /// Times a split is built again without the functions that kept it from linking.
 const UNLINKED: usize = 8;
@@ -1595,6 +1595,20 @@ pub(super) fn keep_tried(records: &Path, module: &str, entry: u64, names: &[Stri
     }
 }
 
+/// The most of a function's other answers the permuter starts from.
+const OTHERS: usize = 2;
+
+/// The source of a function's answers that came near a match, the nearest first and the newest of
+/// those alike, one for each score: more of one score were most often one answer again.
+fn near_answers(records: &Path, module: &str, entry: u64) -> Vec<String> {
+    let mut all = read_tried(&tried_file(records, module, entry));
+    all.retain(|t| t.matched < t.out_of && share(t.matched, t.out_of) >= NEAR);
+    all.reverse();
+    all.sort_by(|a, b| share(b.matched, b.out_of).total_cmp(&share(a.matched, a.out_of)));
+    all.dedup_by_key(|t| (t.matched, t.out_of));
+    all.into_iter().take(OTHERS).map(|t| t.code).collect()
+}
+
 /// What earlier answers changed in `current` (the C the brief gives) and came to: the closest
 /// ones, the newest first among equals. Empty when there is nothing to tell.
 pub(super) fn tried_text(records: &Path, module: &str, entry: u64, current: Option<&str>) -> String {
@@ -2014,6 +2028,39 @@ impl Worker {
         true
     }
 
+    /// The permuter from another answer than the C a function is kept with (`tried`, its best):
+    /// one near a match that scored no more can still be the one to finish. FDNY's sub_10003be0 had
+    /// 117 of 125 with a structure's wrong member compared, and an answer's 116 with the right one,
+    /// which small rewrites took to 119. In place when it comes to more; else the files are as they
+    /// were. What it came to, when more.
+    fn polish_another(&self, ws: &Workspace, split: &Split, entry: u64, label: &str, code: &str, tried: &Tried) -> Option<Tried> {
+        let folder = &split.folder;
+        let ahead = tried.best?;
+        let stopped = || self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled();
+        let next = sm::next_function(folder, &|e| e != entry).ok()?.filter(|n| n.entry == entry && !stopped())?;
+        let source = next.source.clone()?;
+        let symbol = sm::parse_answer(code, &[next.name.as_str(), next.split_name.as_str()]).ok()?.symbol;
+        let names = [symbol, next.name.clone(), next.split_name.clone()];
+        let at_start = sm::Saved::take(folder, &source);
+        // Closed in the middle, the files go back to the C that was ahead.
+        let in_flight = in_flight_dir(ws);
+        let _ = at_start.keep(&in_flight);
+        let mut more = None;
+        if let Built::Scored { matched, out_of, broke, .. } = self.small_model_build(folder, &mut next.clone(), &source, code, &names).0
+            && broke.is_empty()
+        {
+            let mut of_it = Tried { best: Some((matched, out_of)), ..tried.clone() };
+            self.small_model_permute(ws, split, entry, &format!("{label}, from another answer"), &mut of_it);
+            more = of_it.best.filter(|(m, o)| share(*m, *o) > share(ahead.0, ahead.1)).map(|_| of_it);
+        }
+        if more.is_none() {
+            let _ = at_start.put_back();
+            let _ = self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()}));
+        }
+        let _ = std::fs::remove_dir_all(&in_flight);
+        more
+    }
+
     /// Each function kept at a best that the permuter hasn't had: given to it before the model's
     /// next session.
     fn permute_kept(&self, ws: &Workspace, split: &Split) {
@@ -2026,9 +2073,22 @@ impl Worker {
             }
             let (Ok(entry), Some(mut t)) = (u64::from_str_radix(e.trim_start_matches("0x"), 16), record.get(&e).cloned()) else { continue };
             let label = format!("{} ({e})", t.name);
+            let before = t.permuter;
             if !self.small_model_permute(ws, split, entry, &label, &mut t) {
                 // Not one it can work on: it isn't asked again.
                 (t.permuted, t.permuter) = (t.best, PERMUTER);
+            }
+            // Those of its answers that came near too, once.
+            if left_near(&t) && before < PERMUTER {
+                for code in near_answers(&ws.records_dir(), &split.module, entry) {
+                    if let Some(more) = self.polish_another(ws, split, entry, &label, &code, &t) {
+                        t = more;
+                    }
+                }
+                if self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled() {
+                    // Stopped in the middle, they have their turn again.
+                    (t.permuted, t.permuter) = (None, before);
+                }
             }
             record.insert(e, t);
             if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
@@ -2282,7 +2342,19 @@ impl Worker {
             rebuild();
             tried.outcome = "best kept".into();
             tried.best = Some((m0, o0));
-            format!("{label}: its answers came to at most {m} of {o} instructions, no better than the {m0} of {o0} its C already had, so that C was kept")
+            let its_own = best.as_ref().filter(|_| share(m, o) >= NEAR).map(|(_, _, code)| code.clone());
+            match its_own.and_then(|code| self.polish_another(ws, split, next.entry, &label, &code, &tried)) {
+                Some(of_it) => {
+                    tried = of_it;
+                    let (m, o) = tried.best.unwrap_or((m0, o0));
+                    format!("{label}: small rewrites of its best answer came to {m} of {o} instructions, more than the {m0} of {o0} its C had, so that is kept")
+                }
+                None => {
+                    format!(
+                        "{label}: its answers came to at most {m} of {o} instructions, no better than the {m0} of {o0} its C already had, so that C was kept"
+                    )
+                }
+            }
         } else if let Some(((m, o), saved, code)) = best {
             if !last_best {
                 saved.put_back()?;
@@ -2762,6 +2834,19 @@ mod tests {
         // One that goes on asking instead still comes to the session's end.
         let (ended, called, _) = go(500);
         assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+    }
+
+    #[test]
+    fn the_answers_that_came_near_are_worked_from() {
+        let d = tempfile::tempdir().unwrap();
+        let names = ["f".to_string(), "f".to_string(), "f".to_string()];
+        for (n, matched) in [(1, 90), (2, 112), (3, 116), (4, 113), (5, 116), (6, 125), (7, 115)] {
+            let built = Built::Scored { matched, out_of: 125, difference: None, broke: Vec::new() };
+            keep_tried(d.path(), "a.dll", 0x10, &names, &format!("int f(void) {{ return {n}; }}"), &built);
+        }
+        let near = near_answers(d.path(), "a.dll", 0x10);
+        assert_eq!(near.iter().map(|c| c.trim()).collect::<Vec<_>>(), ["int f(void) { return 5; }", "int f(void) { return 7; }"], "the newest of each score");
+        assert!(near_answers(d.path(), "a.dll", 0x20).is_empty());
     }
 
     /// What was tried is told to a later conversation as changes to the C it's given, helpers of

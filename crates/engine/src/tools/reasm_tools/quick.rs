@@ -5,7 +5,9 @@
 //! counts only from the hybrid build, which also shows what it does to the others.
 
 use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, object_name};
-use super::small_model::{Next, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, parse_answer, splice_text};
+use super::small_model::{
+    Next, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, only_at_the_start, parse_answer, put_first, splice_text,
+};
 use super::{Layout, Runs, run_env};
 use crate::tools::native_common::disasm_err;
 use craft_anything_analysis::insn_match::{self, Callees, Which};
@@ -62,6 +64,8 @@ pub struct Quick {
     underscored: bool,
     /// The types of the first version that the system's headers define, left to them in every one.
     theirs: OnceLock<BTreeSet<String>>,
+    /// Its compiler takes declarations only at the start of a block.
+    declarations_first: bool,
     cancel: Cancel,
 }
 
@@ -123,6 +127,7 @@ impl Quick {
             original,
             underscored: rec.compiler.family == "msvc" && manifest.processor.eq_ignore_ascii_case("x86"),
             theirs: OnceLock::new(),
+            declarations_first: only_at_the_start(folder, next),
             cancel,
         };
         for n in 0..workers.max(1) {
@@ -159,6 +164,9 @@ impl Quick {
         call_by_name(&self.folder, &mut answer);
         declare_missing(&self.folder, &mut answer);
         declare_variable(&self.folder, &self.asm_file, &mut answer);
+        if self.declarations_first {
+            put_first(&mut answer);
+        }
         let mut names = self.names.clone();
         names.push(answer.symbol.clone());
         let (source, header, _) = splice_text(&self.source, &self.header, &names, &self.asm_file, &answer)?;

@@ -711,11 +711,21 @@ fn with_word(code: &str, from: &str, to: &str) -> String {
 /// where its compiler takes them nowhere else (Microsoft's, of C): it means the same. FDNY's
 /// builder, told the rule in the brief and with each error, still lost three answers to it.
 pub fn declarations_first(folder: &Path, next: &Next, answer: &mut Answer) {
+    if only_at_the_start(folder, next) {
+        put_first(answer);
+    }
+}
+
+/// Whether the compiler of `next`'s file takes declarations only at the start of a block.
+pub(super) fn only_at_the_start(folder: &Path, next: &Next) -> bool {
     let source = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
-    if msvc && !compiled_as_cpp(&source, split_is_cpp(folder)) {
-        answer.definition = in_blocks(&before_loops(&answer.definition));
-    }
+    msvc && !compiled_as_cpp(&source, split_is_cpp(folder))
+}
+
+/// [`declarations_first`], for a compiler known to need it.
+pub(super) fn put_first(answer: &mut Answer) {
+    answer.definition = in_blocks(&before_loops(&answer.definition));
 }
 
 /// `code` with a variable a `for` declares (`for (int i = 0;`) declared before the loop: C had no
