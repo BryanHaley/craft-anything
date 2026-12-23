@@ -4,6 +4,8 @@
 //! when it matches more instructions. No model is asked, and the C stays the model's: the rewrites
 //! change how it is written, not what it says it does, apart from the types it is tried with and
 //! when a value kept in a local is read, which the original's instructions decide.
+//! What the compiler puts into the function is rewritten too: its helpers, and the functions
+//! written in the classes it uses, of which it gets a copy of its own where others need them as is.
 //!
 //! Each version is compiled by itself ([`Near`]), many a second between a few workers, and one that
 //! comes nearer is then built with the whole program, which alone says what it scores and whether
