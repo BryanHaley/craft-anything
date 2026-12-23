@@ -714,8 +714,34 @@ pub fn declarations_first(folder: &Path, next: &Next, answer: &mut Answer) {
     let source = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
     if msvc && !compiled_as_cpp(&source, split_is_cpp(folder)) {
-        answer.definition = in_blocks(&answer.definition);
+        answer.definition = in_blocks(&before_loops(&answer.definition));
     }
+}
+
+/// `code` with a variable a `for` declares (`for (int i = 0;`) declared before the loop: C had no
+/// such thing until 1999. One in the place of a single statement (`if (x) for (int i`) is left.
+fn before_loops(code: &str) -> String {
+    let Ok(re) = regex::Regex::new(r"\bfor\s*\(\s*((?:(?:const|unsigned|signed|struct|long|short)\s+)*[A-Za-z_]\w*[\s*]+)([A-Za-z_]\w*)\s*=([^;]*);") else {
+        return code.to_string();
+    };
+    let mut out = String::with_capacity(code.len() + 32);
+    let mut from = 0;
+    for c in re.captures_iter(code) {
+        let (Some(whole), ty, name, first) = (c.get(0), &c[1], &c[2], &c[3]) else { continue };
+        let own_place = code[..whole.start()].trim_end().ends_with([';', '{', '}', ':', '/']);
+        let mut depth = 0;
+        let several = first.chars().any(|ch| {
+            depth += i32::from(ch == '(') - i32::from(ch == ')');
+            ch == ',' && depth == 0
+        });
+        if own_place && !several {
+            out.push_str(&code[from..whole.start()]);
+            out.push_str(&format!("{}{name}; for ({name} ={first};", ty.split_whitespace().collect::<Vec<_>>().join(" ") + " "));
+            from = whole.end();
+        }
+    }
+    out.push_str(&code[from..]);
+    out
 }
 
 /// Whether a statement's text, up to its `;`, declares something: a type's words, then a name.
@@ -3057,6 +3083,25 @@ mod tests {
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn a_loops_own_variable_is_declared_before_it() {
+        let to = |code: &str| in_blocks(&before_loops(code));
+        assert_eq!(to("void f(void) { for (int i = 0; i < 9; i++) g(i); }"), "void f(void) { int i; for (i = 0; i < 9; i++) g(i); }");
+        // A second of the same name has a block of its own.
+        assert_eq!(
+            to("void f(void) { for (int i = 0; i < 9; i++) g(i); for (int i = h(1, 2); i; i--) g(i); }"),
+            "void f(void) { int i; for (i = 0; i < 9; i++) g(i); { int i; for (i = h(1, 2); i; i--) g(i); }}"
+        );
+        assert_eq!(to("void f(char *s) { for (char *p = s; *p; p++) g(p); }"), "void f(char *s) { char * p; for (p = s; *p; p++) g(p); }");
+        for same in [
+            "void f(void) { if (a) for (int i = 0; i < 9; i++) g(i); }",
+            "void f(int i) { for (i = 0; i < 9; i++) g(i); }",
+            "void f(void) { for (int i = 0, j = 1; i; i++) g(j); }",
+        ] {
+            assert_eq!(before_loops(same), same);
+        }
     }
 
     #[test]
