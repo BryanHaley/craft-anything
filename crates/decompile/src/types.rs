@@ -194,7 +194,7 @@ fn same(out: &mut Vec<(usize, usize)>, a: Option<(usize, i32)>, b: Option<(usize
 }
 
 /// The functions of a table of virtual functions at an address.
-fn slots(p: &Program, at: u32) -> Vec<u32> {
+pub fn slots(p: &Program, at: u32) -> Vec<u32> {
     (0..512).map_while(|k| p.image.u32(at.wrapping_add(4 * k)).filter(|f| p.functions.contains_key(f))).collect()
 }
 
@@ -323,6 +323,11 @@ impl Types {
         let mut tables: BTreeSet<u32> = BTreeSet::new();
         for s in sources {
             let mut stores: Vec<(usize, u32)> = Vec::new();
+            if let Some(t) = s.table
+                && let Some((i, 0)) = g.of(&Expr::This, s, &own)
+            {
+                stores.push((i, t));
+            }
             each_stmt(&s.body, &mut |x| {
                 if let Stmt::Store(_, a, Expr::Global(t), _) = x
                     && !slots(p, *t).is_empty()
@@ -332,7 +337,9 @@ impl Types {
                 }
             });
             // A constructor sets its bases' tables before its own, a destructor after.
-            let ends = s.whole == crate::tree::Whole::Destructor;
+            let mut made = false;
+            each_stmt(&s.body, &mut |x| made |= matches!(x, Stmt::Return(Some(Expr::This))));
+            let ends = !made && s.params.is_empty();
             let mut seen = BTreeSet::new();
             let order: Vec<(usize, u32)> = if ends { stores } else { stores.into_iter().rev().collect() };
             for (i, t) in order {

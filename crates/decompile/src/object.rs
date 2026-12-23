@@ -95,6 +95,24 @@ impl Object {
         self.functions.keys().map(String::as_str)
     }
 
+    /// The names it uses and doesn't have.
+    pub fn missing(&self) -> impl Iterator<Item = &str> {
+        self.symbols.values().filter(|s| s.section == 0 && s.value == 0).map(|s| s.name.as_str())
+    }
+
+    /// The names in the data a name stands for, and how far in each is.
+    pub fn held(&self, name: &str) -> Vec<(u32, String)> {
+        let Some(y) = self.symbols.values().find(|s| s.name == name && s.section > 0) else { return Vec::new() };
+        let Some(s) = self.sections.get(y.section as usize - 1).filter(|s| !s.code) else { return Vec::new() };
+        (0..s.nrel)
+            .filter_map(|i| {
+                let o = (s.rel + 10 * i) as usize;
+                let (at, sym) = (u32_at(&self.bytes, o)?, u32_at(&self.bytes, o + 4)?);
+                Some((at.checked_sub(y.value)?, self.symbols.get(&sym)?.name.clone()))
+            })
+            .collect()
+    }
+
     /// The code that destroys a function's objects when something throws, as one piece: it's in a
     /// section of its own.
     pub fn cleanup(&self, name: &str) -> Option<Compiled> {

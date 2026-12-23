@@ -1952,7 +1952,18 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // The first pass doesn't choose what it writes, so one of its functions is set aside, not a
     // reason to build nothing.
     let mut early: Vec<&Function> = Vec::new();
+    // Other C can call an address inside one too: what the split has as one function can be a run
+    // of import stubs (FDNYFirefighter.exe's at 0x4a29c0), each called.
+    let given: BTreeSet<u64> = rec.symbols.values().copied().collect();
     from_c.retain(|f| {
+        if first_pass(folder, f)
+            && let Some(mf) = by_entry.get(&f.entry)
+        {
+            let inside: BTreeSet<String> = given.range(f.entry + 1..mf.end.max(f.entry + 1)).map(|a| format!("L_{a:x}")).collect();
+            if !inside.is_empty() {
+                used.entry(f.entry).or_default().extend(inside);
+            }
+        }
         let aside = first_pass(folder, f) && used.contains_key(&f.entry);
         if aside {
             early.push(f);
@@ -2482,8 +2493,19 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
     let (_, mi, mp, _) = analyse_side_with(ctx, &path(Layout::Moved), MAX_PROGRAM, "moved", &seeds_m, None, false)?;
     let (_, hi, hp, _) = analyse_side_with(ctx, &path(Layout::Hybrid), MAX_PROGRAM, "hybrid", &seeds_h, None, false)?;
     let wanted: Vec<Wanted> = pairs.iter().map(|p| Wanted { original: format!("{:#x}", even(p.1)), rebuild: format!("{:#x}", even(p.2)) }).collect();
-    let s =
-        insn_match::score_programs((&mi, &mp), (&hi, &hp), &wanted, &CtxControl::of(ctx)).map_err(|e| ToolError::invalid(format!("scoring failed: {e}")))?;
+    // The assembly keeps the original's number for a function whose address it takes, and the C
+    // has the function's name: FDNYFirefighter.exe's sub_43c630 pushes 0x470c40, which is
+    // L_470c40.
+    let places: Vec<insn_match::Moved> = m
+        .functions
+        .iter()
+        .filter_map(|f| {
+            let label = format!("L_{:x}", f.entry);
+            Some(insn_match::Moved { was: f.entry, original: even(*moved.get(&label)?), rebuild: even(*hybrid.get(&label)?) })
+        })
+        .collect();
+    let s = insn_match::score_programs_moved((&mi, &mp), (&hi, &hp), &wanted, &places, &CtxControl::of(ctx))
+        .map_err(|e| ToolError::invalid(format!("scoring failed: {e}")))?;
     let mut out = Vec::new();
     for f in from_c {
         let p = pairs.iter().find(|p| p.0.entry == f.entry);

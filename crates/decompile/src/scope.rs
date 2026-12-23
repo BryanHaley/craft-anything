@@ -189,6 +189,161 @@ fn twice(parts: &[(usize, i32)]) -> usize {
     parts.iter().find(|p| !seen.insert(p.1) || p.1 < 0 || p.1 % 4 != 0).map_or(0, |p| p.0)
 }
 
+/// A function that first gives `this` a table of virtual functions is a constructor or destructor
+/// of a class that has some: written as one, the compiler gives the object the table.
+pub fn table(s: &mut Source, is: impl Fn(u32) -> bool) {
+    if !s.member || s.object || s.fast || s.table.is_some() {
+        return;
+    }
+    let clear = |x: &Stmt| {
+        let mut ok = true;
+        each_expr(std::slice::from_ref(x), &mut |x| ok &= !matches!(x, Expr::Call(..) | Expr::Made(..)));
+        ok
+    };
+    // The compiler moves what's worked out from other places in front of it.
+    let next = |from: usize| s.body.iter().skip(from).position(|x| !(matches!(x, Stmt::Set(..)) && clear(x))).map(|k| from + k);
+    let Some(mut at) = next(0) else { return };
+    // What a constructor calls on `this` before anything else is the constructor of its base.
+    let mut base = None;
+    if let Some(Stmt::Do(Expr::Call(c))) = s.body.get(at)
+        && matches!(c.who, Who::At { member: true, .. })
+        && c.args.first() == Some(&Expr::This)
+        && !c.varargs
+    {
+        let mut known = true;
+        for a in &c.args {
+            each_expr(&[Stmt::Do(a.clone())], &mut |e| {
+                known &= match e {
+                    Expr::Var(v) | Expr::Local(v, _) => matches!(s.vars.get(*v).map(|v| &v.role), Some(Role::Param(_))),
+                    Expr::Call(_) | Expr::Made(..) => false,
+                    _ => true,
+                }
+            });
+        }
+        let Some(after) = next(at + 1).filter(|_| known) else { return };
+        base = Some((at, (**c).clone()));
+        at = after;
+    }
+    let Some(Stmt::Store(_, Expr::This, Expr::Global(t), _)) = s.body.get(at) else { return };
+    let t = *t;
+    if !is(t) || s.things.values().any(|x| x.at == Where::Member(0)) {
+        return;
+    }
+    if base.is_some() && s.whole == Whole::Destructor {
+        return;
+    }
+    if s.whole == Whole::Plain {
+        let (mut this, mut other, mut none) = (false, false, false);
+        each_stmt(&s.body, &mut |x| match x {
+            Stmt::Return(Some(e)) if *e == Expr::This => this = true,
+            Stmt::Return(Some(_)) => other = true,
+            Stmt::Return(None) => none = true,
+            _ => {}
+        });
+        s.whole = if this && !other && !none {
+            Whole::Constructor(Vec::new())
+        } else if base.is_none() && !this && !other && s.params.is_empty() {
+            Whole::Destructor
+        } else {
+            return;
+        };
+        s.gives = None;
+        no_result(&mut s.body);
+    }
+    s.body.remove(at);
+    s.table = Some(t);
+    if let Some((at, c)) = base {
+        s.body.remove(at);
+        s.base = Some(c);
+    }
+}
+
+/// Memory asked for, and an object made in it when there is any, is a `new`: only where a state
+/// gives the memory back. How many there were.
+pub fn allocations(body: &mut Vec<Stmt>, size_of: &dyn Fn(&Expr) -> Option<Var>) -> usize {
+    let mut n = 0;
+    each_body_mut(body, &mut |b| {
+        let mut i = 0;
+        while i < b.len() {
+            if allocation(b, i, size_of).is_some() {
+                n += 1;
+                i = 0;
+                continue;
+            }
+            i += 1;
+        }
+    });
+    n
+}
+
+fn allocation(b: &mut Vec<Stmt>, i: usize, tested: &dyn Fn(&Expr) -> Option<Var>) -> Option<()> {
+    let Stmt::If(c, yes, no) = &b[i] else { return None };
+    let (p, some) = match c {
+        Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, z) if matches!(**z, Expr::Num(0, _)) => (tested(a)?, *o == Bin::Ne),
+        _ => return None,
+    };
+    let (make, none) = if some { (yes, no) } else { (no, yes) };
+    let (last, before) = make.split_last()?;
+    let (into, call) = match last {
+        Stmt::Set(v, e) => (Some(*v), e),
+        Stmt::Do(e) => (None, e),
+        _ => return None,
+    };
+    let call = match call {
+        Expr::Cast(_, x) => &**x,
+        x => x,
+    };
+    let Expr::Call(call) = call else { return None };
+    let Who::At { at, member: true, .. } = call.who else { return None };
+    if tested(call.args.first()?)? != p {
+        return None;
+    }
+    // What's worked out for the constructor becomes its arguments.
+    let mut args: Vec<Stmt> = call.args.iter().skip(1).map(|a| Stmt::Do(a.clone())).collect();
+    for s in before.iter().rev() {
+        let Stmt::Set(v, e) = s else { return None };
+        if count(&args, |x| *x == Expr::Var(*v)) != 1 || uses(&b[i + 1..], *v) {
+            return None;
+        }
+        each_expr_mut(&mut args, &mut |x| {
+            if *x == Expr::Var(*v) {
+                *x = e.clone();
+            }
+        });
+    }
+    if uses(&args, p) || into != Some(p) && uses(&b[i + 1..], p) {
+        return None;
+    }
+    // The memory, and nothing in place of the object when there's none.
+    let k = b[..i].iter().rposition(|s| uses(std::slice::from_ref(s), p))?;
+    let Stmt::Set(_, Expr::Call(from)) = &b[k] else { return None };
+    let (Who::At { at: by, member: false, .. }, [Expr::Num(size, _)]) = (&from.who, from.args.as_slice()) else { return None };
+    let zero = |s: &Stmt, v: Var| matches!(s, Stmt::Set(w, Expr::Num(0, _)) if *w == v);
+    let mut gone = vec![k];
+    match (into, none.as_slice()) {
+        (None, []) => {}
+        (Some(v), [s]) if zero(s, v) => {}
+        (Some(v), []) if v == p => {}
+        (Some(v), []) => {
+            let z = b[..i].iter().rposition(|s| uses(std::slice::from_ref(s), v))?;
+            if !zero(&b[z], v) {
+                return None;
+            }
+            gone.push(z);
+        }
+        _ => return None,
+    }
+    let args: Vec<Expr> = args.into_iter().filter_map(|s| if let Stmt::Do(e) = s { Some(e) } else { None }).collect();
+    let who = Who::New { at, size: u32::try_from(*size).ok()?, from: *by };
+    let made = Expr::Call(Box::new(Call { who, args, gives: INT, varargs: false, returns: true, addr: from.addr }));
+    b[i] = into.map_or_else(|| Stmt::Do(made.clone()), |v| Stmt::Set(v, made.clone()));
+    gone.sort_unstable();
+    for k in gone.into_iter().rev() {
+        b.remove(k);
+    }
+    Some(())
+}
+
 fn no_result(body: &mut Vec<Stmt>) {
     each_body_mut(body, &mut |b| {
         for s in b {

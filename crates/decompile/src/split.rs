@@ -97,7 +97,17 @@ impl Split {
     /// `None` when it can't be said for one of them.
     pub fn places(&self, entry: u32, o: &Object) -> Option<Vec<(String, u32)>> {
         let name = Self::own_name(entry, o)?;
-        let mut out = self.places_in(entry, &o.function(name)?);
+        let code = o.function(name)?;
+        let mut out = self.places_in(entry, &code);
+        // The functions of a table of virtual ones are where the original's says.
+        for (at, (r, _)) in &code.refs {
+            if let Refers::Symbol { name, add, content: Some(_) } = r
+                && name.starts_with("??_7")
+                && let Some(table) = self.program.image.u32(entry.wrapping_add(*at)).map(|t| t.wrapping_sub(*add))
+            {
+                out.extend(o.held(name).into_iter().filter_map(|(k, n)| Some((n, self.program.image.u32(table.wrapping_add(k))?))));
+            }
+        }
         if let Some(c) = o.cleanup(name) {
             let start = self.cleanup(entry).filter(|s| self.same_but_places(*s, &c));
             match start {
@@ -114,6 +124,16 @@ impl Split {
                         }
                     }
                 }
+            }
+        }
+        // What the object has of its own beside the function, as a helper class's destructor called
+        // and not put inline, uses names too.
+        let known: BTreeSet<String> = out.iter().map(|p| p.0.clone()).collect();
+        for name in o.missing().filter(|n| !known.contains(*n)) {
+            match address_in(name) {
+                Some(a) => out.push((name.to_string(), a)),
+                None if name.starts_with("??") => return None,
+                None => {}
             }
         }
         Some(out)

@@ -166,6 +166,13 @@ pub enum Who {
     },
     /// A C library function the compiler knows itself.
     Named(&'static str),
+    /// `new`: the class's constructor, the memory's size and what gives the memory. The
+    /// arguments are the constructor's, without the object.
+    New {
+        at: u32,
+        size: u32,
+        from: u32,
+    },
     /// Assembly the author wrote, a line each; `{}` is the place that's the one argument.
     Assembly(Vec<String>),
 }
@@ -309,6 +316,11 @@ pub struct Source {
     pub object: bool,
     pub things: BTreeMap<usize, Thing>,
     pub whole: Whole,
+    /// The table of virtual functions a constructor or destructor gives the object: the compiler
+    /// does it, so it's not among the statements.
+    pub table: Option<u32>,
+    /// The constructor of the class its class is built on, which a constructor calls first.
+    pub base: Option<Call>,
     /// States whose objects are left as plain code, and why.
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.

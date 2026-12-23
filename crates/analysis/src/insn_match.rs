@@ -199,6 +199,29 @@ impl Callees {
         self.original.insert(original, id);
         self.rebuild.insert(rebuild, id);
     }
+
+    /// Give a moved function one id on both sides, where it was and where it is. Where it went is
+    /// known, so this stands over a pairing that was only worked out.
+    fn moved(&mut self, all: &[Moved]) {
+        let mut next = self.original.values().chain(self.rebuild.values()).max().map_or(0, |i| i + 1);
+        for m in all {
+            let (a, b) = (self.original.get(&m.original).copied(), self.rebuild.get(&m.rebuild).copied());
+            // One neither side paired stays a plain place: an exception handler's stub, which C
+            // brings its own copy of.
+            if a.is_none() && b.is_none() && !self.original.contains_key(&m.was) {
+                continue;
+            }
+            let both = a.filter(|_| a == b);
+            let id = both.unwrap_or(next);
+            next += usize::from(both.is_none());
+            for at in [m.was, m.original] {
+                self.original.insert(at, id);
+            }
+            for at in [m.was, m.rebuild] {
+                self.rebuild.insert(at, id);
+            }
+        }
+    }
 }
 
 /// Most instructions in a this-adjusting thunk.
@@ -957,6 +980,27 @@ fn percent(matched: u64, out_of: u64) -> f64 {
 /// Calls are named by the same pairing (the wanted pairs first, then names, the matcher's, and
 /// places), whatever the scope.
 pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program), wanted: &[Wanted], ctl: &dyn Control) -> Result<Score, DisasmError> {
+    score_programs_moved(original, rebuild, wanted, &[], ctl)
+}
+
+/// A function that was moved, by where it was, and where it is now on each side. Both programs
+/// still have it where it was too, and what kept a number for its address (`push $0x470c40`)
+/// means the same function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    pub was: u64,
+    pub original: u64,
+    pub rebuild: u64,
+}
+
+/// [`score_programs`] for two programs whose functions were moved from where they were.
+pub fn score_programs_moved(
+    original: (&Image, &Program),
+    rebuild: (&Image, &Program),
+    wanted: &[Wanted],
+    moved: &[Moved],
+    ctl: &dyn Control,
+) -> Result<Score, DisasmError> {
     let mut out = Score { different_processors: original.1.mode != rebuild.1.mode, ..Score::default() };
     out.callees.mixed = (original.0.bin.kind == "relocatable") != (rebuild.0.bin.kind == "relocatable");
     let mut pairs: Vec<(u64, Option<(u64, PairedBy)>)> = Vec::new();
@@ -1008,6 +1052,7 @@ pub fn score_programs(original: (&Image, &Program), rebuild: (&Image, &Program),
             }
         }
     }
+    out.callees.moved(moved);
     for (side, prog) in [(&out.callees.original, original.1), (&out.callees.rebuild, rebuild.1)] {
         for (entry, id) in side {
             if let Some(f) = prog.functions.get(entry) {
@@ -1223,6 +1268,26 @@ mod tests {
         assert_eq!(same.matched, same.out_of, "{:?}", same.first_difference);
         let other = caller_score(&caller_and_two(2, 0, true), &caller_and_two(1, 0, true));
         assert!(other.matched < other.out_of, "{other:?}");
+    }
+
+    #[test]
+    fn a_moved_functions_old_address_means_the_function() {
+        let mut c = Callees::default();
+        // Where it was is paired with something else by the matcher.
+        c.add(0x1000, 0x1000);
+        c.add(0x5000, 0x6000);
+        c.add(0x5100, 0x6200);
+        c.add(0x5200, 0x6100);
+        c.moved(&[Moved { was: 0x1000, original: 0x5000, rebuild: 0x6000 }, Moved { was: 0x1100, original: 0x5100, rebuild: 0x6100 }]);
+        assert_eq!(c.original[&0x1000], c.rebuild[&0x6000]);
+        assert_eq!(c.rebuild[&0x1000], c.original[&0x5000]);
+        assert_eq!(c.original[&0x5100], c.rebuild[&0x6100], "where it went is known, whatever was paired");
+        assert_ne!(c.original[&0x5200], c.rebuild[&0x6100]);
+        // Only its old address is known, as when nothing calls it and its address is taken.
+        c.add(0x1300, 0x1300);
+        c.moved(&[Moved { was: 0x1200, original: 0x5300, rebuild: 0x6300 }, Moved { was: 0x1300, original: 0x5400, rebuild: 0x6400 }]);
+        assert_eq!(c.original[&0x1300], c.rebuild[&0x6400]);
+        assert!(!c.original.contains_key(&0x1200), "what neither side paired stays a place");
     }
 
     #[test]

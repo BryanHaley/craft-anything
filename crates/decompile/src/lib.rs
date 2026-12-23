@@ -39,7 +39,7 @@ pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
 
 /// The program's structures, from the first draft of every function.
 pub fn types_of(s: &split::Split, destructors: &Destructors) -> types::Types {
-    let mut all = in_parallel(&s.own(), |e, l| source(s, e, l, destructors, CHOICES, false));
+    let mut all = in_parallel(&s.own(), |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
     all.sort_by_key(|s| s.entry);
     types::Types::of(&s.program, &all)
 }
@@ -112,7 +112,32 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true };
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true };
+
+const LEAKS: &str = "memory given back when a constructor fails";
+
+/// Write each `new` as one, where a state gives its memory back.
+fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &mut Vec<(usize, &'static str)>) {
+    let frees: Vec<usize> =
+        guard.states.iter().enumerate().filter(|(k, s)| matches!(s.1, Some(Act::Free(_))) && entered.contains(&(*k as i32))).map(|k| k.0).collect();
+    if frees.is_empty() {
+        return;
+    }
+    let tested = |e: &tree::Expr| match e {
+        tree::Expr::Var(v) => Some(*v),
+        tree::Expr::Cast(_, x) => {
+            if let tree::Expr::Var(v) = &**x {
+                Some(*v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if scope::allocations(&mut out.body, &tested) >= frees.len() {
+        left.retain(|l| l.1 != LEAKS);
+    }
+}
 
 fn written(s: &split::Split, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
     let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
@@ -120,6 +145,34 @@ fn written(s: &split::Split, linked: &ssa::Ssa, choices: Choices, guard: Option<
     source.body = structure::structure(&s.program, &raised);
     shape_up(&mut source, &linked.code);
     source
+}
+
+/// What works on whole numbers has whole numbers: a place that holds a fraction elsewhere is read
+/// as its bits here, and a constant that would be a fraction next to nothing is a whole number.
+fn as_whole(e: &mut tree::Expr, vars: &[tree::Slot]) {
+    use tree::{Bin, Expr, INT, Ty};
+    let Expr::Bin(o, a, b) = e else { return };
+    let sums = matches!(o, Bin::Add | Bin::Sub | Bin::Mul);
+    let odd = |x: &Expr| match x {
+        Expr::Real(v, 4) => *v != 0.0 && v.abs() < f64::from(f32::MIN_POSITIVE),
+        Expr::Num(v, Ty::Int(4, _)) => sums && *v != 0,
+        _ => false,
+    };
+    if !matches!(o, Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::Shr | Bin::Rem) && !odd(a) && !odd(b) {
+        return;
+    }
+    for x in [a, b] {
+        if x.ty(vars) != Ty::Float(4) {
+            continue;
+        }
+        match &mut **x {
+            Expr::Real(v, _) => **x = Expr::num(i64::from((*v as f32).to_bits() as i32)),
+            Expr::Var(v) => **x = Expr::At(INT, Box::new(Expr::Local(*v, 0))),
+            Expr::At(t, _) => *t = INT,
+            Expr::Call(c) => c.gives = INT,
+            _ => {}
+        }
+    }
 }
 
 /// Changes to the tree that every function gets.
@@ -132,12 +185,28 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
     });
     let mut body = std::mem::take(&mut source.body);
     tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code));
+    // One that never says what it gives back gives nothing: what's in the register is left over.
+    let mut says = false;
+    tree::each_stmt(&body, &mut |s| says |= matches!(s, tree::Stmt::Return(Some(_)) | tree::Stmt::Give(_)));
+    if !says && !source.object {
+        source.gives = None;
+    }
     source.body = body;
 }
 
 /// A function's source, read one way; `objects` when its objects with destructors are to be
 /// written as such.
 fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
+    let mut out = plain_source(s, entry, lifter, destructors, choices, objects)?;
+    if choices.table {
+        scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
+    }
+    let vars = out.vars.clone();
+    tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
+    Some(out)
+}
+
+fn plain_source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let f = s.program.functions.get(&entry)?;
     let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
     let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;
@@ -175,7 +244,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
             (
                 *k,
                 match guard.states[*k].1 {
-                    Some(Act::Free(_)) => "memory given back when a constructor fails",
+                    Some(Act::Free(_)) => LEAKS,
                     Some(Act::Destroy(..)) => "part of something else than this",
                     _ => "a clean-up of another kind",
                 },
@@ -192,6 +261,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
             continue;
         }
         let mut out = written(s, &x, choices, Some(&guard));
+        news(&mut out, &guard, &entered, &mut left);
         out.things.retain(|k, _| !skip.contains(k));
         for (k, t) in &mut out.things {
             t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
@@ -212,6 +282,9 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     let mut x = linked;
     guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect(), &mut BTreeSet::new());
     let mut out = written(s, &x, choices, Some(&guard));
+    if objects {
+        news(&mut out, &guard, &entered, &mut left);
+    }
     out.things.clear();
     out.left = left;
     Some(out)

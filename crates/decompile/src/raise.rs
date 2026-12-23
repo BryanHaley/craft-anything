@@ -32,6 +32,8 @@ pub struct Choices {
     pub structures: bool,
     /// Hands back an object with a destructor, when it looks like it.
     pub object: bool,
+    /// Its class has virtual functions, when it looks like a constructor or destructor of one.
+    pub table: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +136,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         object: choices.object && s.zeroed.iter().any(|k| *k != -4 || !s.guarded) && hands_back(&s),
         things,
         whole: Whole::Plain,
+        table: None,
+        base: None,
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
@@ -231,8 +235,11 @@ fn leaves(s: &Ssa) -> Option<Ty> {
         match &n.kind {
             Kind::Entry(l) if *l == Loc::Reg(s.regs.ecx) => some = true,
             Kind::Undef | Kind::Entry(Loc::Reg(_)) => return None,
-            Kind::Phi => todo.extend(&n.ins),
-            Kind::Gave(_) => {}
+            Kind::Phi => {
+                some |= copied_for_return(s, id);
+                todo.extend(&n.ins);
+            }
+            Kind::Gave(_) => some |= copied_for_return(s, id),
             // Only its low byte was set.
             Kind::Op(OpCode::Piece) if s.node(n.ins[1]).size == 1 => {
                 some |= !live[s.resolve(n.ins[1]) as usize];

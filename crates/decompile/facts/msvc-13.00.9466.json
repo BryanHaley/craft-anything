@@ -23,6 +23,9 @@
     { "about": "callees in the same file", "fact": "`--*p; if (*p <= 0) drop();` with drop defined above gives `mov ecx,[p]; dec ecx; mov eax,ecx; test eax,eax; mov [p],ecx; jg`. With drop only declared it gives `dec [p]`, then a load of p and `cmp [p],0`. Keeping the count in a variable gives neither.", "seen": "the same source with drop defined, and only declared" },
     { "about": "stack check", "fact": "A char array inside a structure gives a local of that structure a cookie too. Single char members do not.", "seen": "a local structure with its padding written both ways" },
     { "about": "results", "fact": "edx loaded just before a return and read by nothing is the upper half of a 64-bit result.", "seen": "a function returning a time stamp, as int and as __int64" },
-    { "about": "loops", "fact": "A `for` whose counter starts at a constant tests the limit alone first: `mov eax,[n]; xor i,i; test eax,eax; jle`.", "seen": "for (i = 0; i < n; i++)" }
+    { "about": "loops", "fact": "A `for` whose counter starts at a constant tests the limit alone first: `mov eax,[n]; xor i,i; test eax,eax; jle`.", "seen": "for (i = 0; i < n; i++)" },
+    { "about": "virtual tables", "fact": "A constructor stores its table after its base's constructor and before its members'. When what follows is plain stores to fields, the store of the table moves behind them; when it is an inline constructor of a member, it stays in front.", "seen": "the same constructor with its fields set in the body, and by a member's constructor" },
+    { "about": "virtual tables", "fact": "In a constructor or destructor written as one, the compiler's own store of the table comes before the first exception state. Written as an assignment it comes after.", "seen": "a destructor with a member that has one" },
+    { "about": "order of stores", "fact": "A store through a pointer that has just been put in a variable stays behind the stores before it. The same store written as a field of `this` can move in front of them.", "seen": "int *p = &x->b; *p = 0; against x->b = 0;" }
   ]
 }

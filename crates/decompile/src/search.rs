@@ -317,7 +317,7 @@ const TURNS: u32 = 4;
 
 /// The ways of reading a whole function, the likeliest first.
 fn readings() -> Vec<(Choices, bool)> {
-    let mut out = vec![(CHOICES, true), (CHOICES, false)];
+    let mut out = vec![(CHOICES, true), (CHOICES, false), (Choices { table: false, ..CHOICES }, true)];
     for objects in [true, false] {
         for n in 1..16 {
             let on = |k: u32| n >> k & 1 == 0;

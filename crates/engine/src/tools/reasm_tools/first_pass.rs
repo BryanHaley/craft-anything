@@ -178,6 +178,7 @@ mod tests {
             matched,
             alike: matched,
             out_of: 10,
+            instructions: 10,
             error: String::new(),
         }
     }

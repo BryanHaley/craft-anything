@@ -421,10 +421,12 @@ impl Shaper<'_> {
                 body.push(Stmt::Label(self.b[latch].start));
                 body.extend(self.b[latch].body.clone());
             }
-            while matches!(body.last(), Some(Stmt::Continue))
-                || matches!(body.last(), Some(Stmt::Label(_))) && matches!(body.iter().rev().nth(1), Some(Stmt::Continue))
-            {
-                body.pop();
+            while let Some(at) = match body.as_slice() {
+                [.., Stmt::Continue] => Some(body.len() - 1),
+                [.., Stmt::Continue, Stmt::Label(_)] => Some(body.len() - 2),
+                _ => None,
+            } {
+                body.remove(at);
             }
             let back = self.edge(latch, h);
             let away = follow.map(|f| self.edge(latch, f)).unwrap_or_default();
