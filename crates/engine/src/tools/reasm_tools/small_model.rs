@@ -652,6 +652,23 @@ fn with_word(code: &str, from: &str, to: &str) -> String {
     renamed(code, &BTreeSet::from([from.to_string()]), MARK).replace(&format!("{from}{MARK}"), to)
 }
 
+/// `code` with an array named at one of its fields named at its start, when by `difference` (its
+/// build's first) that is all that is wrong: FDNY's THandle_CheckCache stood at 61 of 62 on
+/// `A_10124330`, with `A_10124320` declared as the array it is, and three more answers told where
+/// it starts kept the name.
+pub fn with_array_start(folder: &Path, difference: &Value, code: &str) -> Option<String> {
+    let lines = |k: &str| -> Vec<String> { difference[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+    let (field, start) = craft_anything_analysis::insn_match::array_start(&lines("original"), &lines("rebuild"))?;
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
+    let names = |at: u64| table.get(&at).map(|n| n.name.clone()).into_iter().chain(["A_", "DAT_"].map(|p| format!("{p}{at:08x}")));
+    let used = identifiers(code);
+    let is = names(field).find(|n| used.contains(n.as_str()))?;
+    let to = names(start).find(|n| declared.contains(n)).unwrap_or_else(|| format!("DAT_{start:08x}"));
+    Some(with_word(code, &is, &to))
+}
+
 /// The type a declaration kept under `key` defines (`struct TCamera`), if it is one.
 pub(super) fn type_named(key: &str) -> Option<&str> {
     let (kind, name) = key.split_once(' ')?;
@@ -2749,6 +2766,20 @@ mod tests {
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn an_array_named_at_a_field_is_named_at_its_start() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "extern struct T A_00480010[4];\n").unwrap();
+        let shifted = |a: &str, b: &str| serde_json::json!({"original": ["push edi", format!("mov eax,{a}")], "rebuild": ["push edi", format!("mov eax,{b}")]});
+        let code = "int f(void) { struct T *t = (struct T *)A_00480020; return t->n; /* A_00480020 */ }";
+        let out = with_array_start(d.path(), &shifted("0x480020", "0x480030"), code).unwrap();
+        assert!(out.contains("(struct T *)A_00480010;") && out.contains("/* A_00480020 */"), "{out}");
+        assert!(with_array_start(d.path(), &shifted("0x490020", "0x490030"), code).is_none(), "one it doesn't name");
+        assert!(with_array_start(d.path(), &shifted("0x480020", "0x480020"), code).is_none());
     }
 
     #[test]

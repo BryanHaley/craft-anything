@@ -1076,6 +1076,9 @@ pub(super) struct Tried {
     /// The score the permuter last worked from, so each best is given to it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permuted: Option<(u64, u64)>,
+    /// The [`PERMUTER`] that was.
+    #[serde(default)]
+    pub permuter: u32,
     /// An answer of its last session ran out of room before any source; not known for one
     /// before that was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1093,6 +1096,10 @@ pub(super) struct Tried {
 /// 5: which of the functions it calls take a variable number of arguments.
 /// 6: where an array named at one of its fields starts, and the settled types declared for it.
 const BRIEF: u32 = 6;
+
+/// What the permuter knows, counted up when it learns something that can finish a function near a
+/// match: those have it again. 1: to name an array at its start.
+const PERMUTER: u32 = 1;
 
 /// How much of a function matches when it is near enough that anything more said can finish it.
 const NEAR: f64 = 0.9;
@@ -1834,16 +1841,26 @@ impl Worker {
         let at_start = sm::Saved::take(folder, &source);
         let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
         let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
-        let code = sm::with_helpers(&declarations, &code);
+        let mut code = sm::with_helpers(&declarations, &code);
+        let mut start = from;
         let built = std::cell::Cell::new(false);
         let mut build = |c: &str| {
             built.set(true);
             let _ = at_start.put_back();
             self.small_model_build(folder, &mut next.clone(), &source, c, &names).0
         };
+        // What is known to be wrong is put right first.
+        if let Some(named) = brief.first_difference.as_ref().and_then(|d| sm::with_array_start(folder, d, &code))
+            && let Built::Scored { matched, out_of, broke, .. } = build(&named)
+            && broke.is_empty()
+            && share(matched, out_of) > share(from.0, from.1)
+        {
+            say(format!("Small model mode: {label}: an array it named at one of its fields was named at its start, {matched} of {out_of}."));
+            (code, start) = (named, (matched, out_of));
+        }
         let run = permuter::run(
             &code,
-            from,
+            start,
             &names,
             craft_anything_engine::workspace::DEFAULT_PERMUTER_PASSES,
             &mut permuter::Rng::new(entry),
@@ -1862,7 +1879,7 @@ impl Worker {
         );
         keep_permuter(&ws.records_dir(), split, &next, &run, json!({"lane": "lead"}));
         // The best in place as the whole program's build has it, or the files as they were.
-        let better = run.code.as_deref().filter(|_| share(run.to.0, run.to.1) > share(from.0, from.1));
+        let better = run.code.as_deref().filter(|_| share(run.to.0, run.to.1) > share(start.0, start.1)).or((start != from).then_some(code.as_str()));
         let now = better.map(build);
         match now {
             Some(Built::Scored { matched, out_of, broke, .. }) if broke.is_empty() && share(matched, out_of) > share(from.0, from.1) => {
@@ -1880,6 +1897,7 @@ impl Worker {
         // Stopped in the middle, it has its turn again.
         let stopped = self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled();
         tried.permuted = tried.best.or(Some(from)).filter(|_| !stopped);
+        tried.permuter = PERMUTER;
         let (m, o) = tried.best.unwrap_or(from);
         say(format!("Small model mode: {label}: {} rewrites tried, from {} of {} to {m} of {o}.", run.passes, from.0, from.1));
         true
@@ -1889,8 +1907,8 @@ impl Worker {
     /// next session.
     fn permute_kept(&self, ws: &Workspace, split: &Split) {
         let mut record = read_record(&split.folder);
-        let due: Vec<String> =
-            record.iter().filter(|(_, t)| t.outcome == "best kept" && t.best.is_some() && t.permuted != t.best).map(|(e, _)| e.clone()).collect();
+        let had = |t: &Tried| t.permuted == t.best && (t.permuter >= PERMUTER || !left_near(t));
+        let due: Vec<String> = record.iter().filter(|(_, t)| t.outcome == "best kept" && t.best.is_some() && !had(t)).map(|(e, _)| e.clone()).collect();
         for e in due {
             if self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled() {
                 return;
@@ -1899,7 +1917,7 @@ impl Worker {
             let label = format!("{} ({e})", t.name);
             if !self.small_model_permute(ws, split, entry, &label, &mut t) {
                 // Not one it can work on: it isn't asked again.
-                t.permuted = t.best;
+                (t.permuted, t.permuter) = (t.best, PERMUTER);
             }
             record.insert(e, t);
             if let Ok(bytes) = serde_json::to_vec_pretty(&record) {

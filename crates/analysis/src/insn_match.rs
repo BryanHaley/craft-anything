@@ -744,6 +744,14 @@ fn kind_of_difference(a: &[String], b: &[String]) -> String {
     }
 }
 
+/// Where an array the source names at one of its fields is, and where it starts, by a difference's
+/// instructions (`original` and `rebuild`, beside each other) when that is all that differs there.
+pub fn array_start(original: &[String], rebuild: &[String]) -> Option<(u64, u64)> {
+    let differing: Vec<(&String, &String)> = original.iter().zip(rebuild).filter(|(x, y)| x != y).collect();
+    let (at, by) = shifted_address(&differing).filter(|_| original.len() == rebuild.len())?;
+    Some((u64::try_from(at).ok()?, u64::try_from(at - by).ok()?))
+}
+
 /// The first address of the original's, and how far past it the rebuild's is, when every one of
 /// `differing` differs only in one address, by the same small amount.
 fn shifted_address(differing: &[(&String, &String)]) -> Option<(i64, i64)> {
@@ -1102,6 +1110,8 @@ mod tests {
         let code = |at: &str| t(&format!("push edi | mov eax,{at} | mov dl,[eax+0x0]/1 | ret"));
         let said = |a: &str, b: &str| wall(&code(a), &code(b), Some(Mode::X32)).unwrap();
         assert!(said("0x10124330", "0x10124340").contains("starts at 0x10124320"));
+        assert_eq!(array_start(&code("0x10124330"), &code("0x10124340")), Some((0x1012_4330, 0x1012_4320)));
+        assert_eq!(array_start(&code("0x10124330"), &code("0x10124330")), None);
         // Another global, or a value, isn't that.
         assert!(!said("0x10124330", "0x10138000").contains("starts at"));
         assert!(!said("0x20", "0x30").contains("starts at"));
