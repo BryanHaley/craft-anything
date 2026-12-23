@@ -81,6 +81,22 @@ impl Split {
         o.function(named.or(only)?)
     }
 
+    /// Where each name an exactly matching function uses is, going by the original's own bytes:
+    /// what a linker needs to put the function back in its place. Not what the object holds itself.
+    pub fn places(&self, entry: u32, o: &Object) -> Vec<(String, u32)> {
+        let Some(c) = self.compiled(entry, o) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (at, (r, relative)) in &c.refs {
+            if let crate::object::Refers::Symbol { name, add, content: None } = r
+                && let Some(word) = self.program.image.u32(entry.wrapping_add(*at))
+            {
+                let to = if *relative { word.wrapping_add(entry).wrapping_add(at + 4) } else { word };
+                out.push((name.clone(), to.wrapping_sub(*add)));
+            }
+        }
+        out
+    }
+
     pub fn score(&self, entry: u32, o: &Object) -> Option<Score> {
         let c = self.compiled(entry, o)?;
         let f = self.program.functions.get(&entry)?;

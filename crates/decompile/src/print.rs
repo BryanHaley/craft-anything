@@ -194,11 +194,9 @@ impl<'a> Printer<'a> {
             let _ = writeln!(o, "struct S{n} {{ {} }};", if n.is_multiple_of(4) { format!("int w[{}];", n / 4) } else { format!("char b[{n}];") });
         }
         for g in &data {
-            let _ = writeln!(o, "extern char g_{g:08x}[];");
+            let _ = writeln!(o, "extern char DAT_{g:08x}[];");
         }
-        for n in self.made.values().map(|m| &m.2).collect::<BTreeSet<_>>() {
-            let _ = writeln!(o, "struct {n};");
-        }
+        self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.
         let mut making: BTreeMap<String, String> = BTreeMap::new();
         let mut apart = Vec::new();
@@ -340,7 +338,7 @@ impl<'a> Printer<'a> {
     /// An expression as a pointer to a structure.
     fn ptr(&self, e: &Expr, l: usize, rank: u8) -> String {
         match e {
-            Expr::Num(0, _) => return "0".to_string(),
+            Expr::Num(0, _) if rank < 12 => return "0".to_string(),
             // What it was given last is given on.
             Expr::Cast(t, x) if t.size() == 4 && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
@@ -356,11 +354,12 @@ impl<'a> Printer<'a> {
             _ => {}
         }
         let s = match e {
+            e if self.ty(e).is_float() => format!("({})({})", self.star(l), self.as_type(e, INT)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
-            Expr::Global(a) => format!("({})g_{a:08x}", self.star(l)),
+            Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
@@ -560,7 +559,7 @@ impl<'a> Printer<'a> {
                 let name = i.name.strip_prefix('_').filter(|n| n.contains('@')).unwrap_or(&i.name);
                 name.split('@').next().unwrap_or_default().to_string()
             }
-            _ => format!("g_{at:08x}"),
+            _ => format!("DAT_{at:08x}"),
         }
     }
 
@@ -866,7 +865,7 @@ impl<'a> Printer<'a> {
             Expr::Num(v, t) => wrap(number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("(int){}", quoted(s)), 11),
-            Expr::Global(a) => wrap(format!("(int)g_{a:08x}"), 11),
+            Expr::Global(a) => wrap(format!("(int)DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("(int){}", function_name(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("(int){}", self.var(*v)), 11),

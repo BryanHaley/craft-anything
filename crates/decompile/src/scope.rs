@@ -71,7 +71,16 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
             if wrong || !s.member {
                 return Err((first, "a constructor that returns something else"));
             }
-            s.whole = Whole::Constructor(made(&mut body, &parts, &fixed)?);
+            let made = made(&mut body, &parts, &fixed)?;
+            // Before the function's body there are no locals yet to make a part with.
+            for (k, m) in &made {
+                let mut local = false;
+                each_expr(m, &mut |e| local |= matches!(e, Expr::Local(v, _) if matches!(s.vars.get(*v).map(|v| &v.role), Some(Role::Object(_) | Role::Local))));
+                if local {
+                    return Err((*k, "a part made with something local"));
+                }
+            }
+            s.whole = Whole::Constructor(made);
             s.gives = None;
             no_result(&mut body);
         }

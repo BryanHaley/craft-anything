@@ -24,6 +24,7 @@ fn main() {
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
+        "hybrid" => hybrid(&split, arg(2), arg(3), arg(4)),
         "dump" => dump(&split),
         "ssa" => linked(&split, arg(2)),
         "eh" => unwinding(&split),
@@ -182,6 +183,36 @@ fn write(s: &Split, dir: &Path, file: &str) {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
     }
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
+}
+
+/// The name as the source gives it: `sub_x` of `?sub_x@…`, `X` of `??0X@…`, `~X` of `??1X@…`.
+fn spelled(name: &str) -> String {
+    let (end, rest) = match (name.strip_prefix("??1"), name.strip_prefix("??0")) {
+        (Some(r), _) => ("~", r),
+        (_, Some(r)) => ("", r),
+        _ => ("", name.trim_start_matches(['?', '_', '@'])),
+    };
+    format!("{end}{}", rest.split('@').next().unwrap_or(rest))
+}
+
+/// What native_reasm_hybrid takes to build the exact ones of a folder of sources:
+/// `hybrid <folder> <split's absolute path> <file to write>`.
+fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
+    let dir = std::fs::canonicalize(dir).unwrap_or_default().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let want: Vec<(u32, Unit)> = s.own().into_iter().filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(Path::new(&dir).join(format!("{e:08x}.cpp"))).ok()?, cpp: true }))).collect();
+    let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
+    let (mut functions, mut symbols) = (Vec::new(), BTreeMap::new());
+    for ((e, _), m) in want.iter().zip(s.compiler.compile(&texts)) {
+        let Ok(o) = m else { continue };
+        if s.score(*e, &o).is_some_and(|n| n.exact) {
+            let Some(name) = o.functions().find(|n| score::address_in(n) == Some(*e)).or_else(|| o.functions().next()) else { continue };
+            functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": spelled(name) }));
+            symbols.extend(s.places(*e, &o).into_iter().map(|(n, a)| (n, format!("{a:#x}"))));
+        }
+    }
+    eprintln!("{} functions, {} names", functions.len(), symbols.len());
+    let v = serde_json::json!({ "folder": folder, "functions": functions, "symbols": symbols, "seconds": 7200 });
+    let _ = std::fs::write(out, v.to_string());
 }
 
 /// Search for the best source of each function: `search <folder> [entries] [minutes]`.
