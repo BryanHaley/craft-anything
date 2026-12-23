@@ -254,14 +254,14 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
             let next = orders.next().map(|(s, code)| Version { kind: Kind::LocalsOrder, said: vec![format!("declared them as {s}")], code }).or_else(|| {
                 (0..TRIES_PER_PASS * if quick.is_some() { DEEPEST } else { 1 }).find_map(|n| {
                     let kind = Kind::any(rng);
-                    let (said, code) = rewrite(&now.0, names, kind, &types, rng)?;
+                    let (said, code) = rewritten(&now.0, names, kind, &types, rng)?;
                     let mut v = Version { kind, said: now.2.iter().cloned().chain([said]).collect(), code };
                     // Two at once now and then, where one alone may do nothing, and more once the
                     // single ones are used up: most of a function's leave its code as it was, and
                     // FDNY's sub_42b4e0, one instruction off, was given up on after 27.
                     let more = n / TRIES_PER_PASS + usize::from(quick.is_some() && rng.below(4) == 0);
                     for _ in 0..more {
-                        if let Some((said, code)) = rewrite(&v.code, names, Kind::any(rng), &types, rng) {
+                        if let Some((said, code)) = rewritten(&v.code, names, Kind::any(rng), &types, rng) {
                             v.said.push(said);
                             v.code = code;
                         }
@@ -349,6 +349,15 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
     }
     let improved = best.0 != from;
     Run { passes: u32::try_from(tried.len()).unwrap_or(u32::MAX), from, to: best.0, code: improved.then_some(best.1), tried }
+}
+
+/// [`rewrite`], with C it fails on left as it is: a crash took FDNY's lane with it, and forty
+/// minutes and its function's best answer too.
+fn rewritten(code: &str, names: &[String], kind: Kind, types: &Types, rng: &mut Rng) -> Option<(String, String)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rewrite(code, names, kind, types, rng))).unwrap_or_else(|_| {
+        log::warn!("the permuter failed on {} ({}); it goes on without that rewrite", names.first().map_or("a function", String::as_str), kind.name());
+        None
+    })
 }
 
 /// How near each version comes, between the workers.
@@ -957,7 +966,8 @@ fn helper_returning(toks: &mut Vec<Tok>, open: usize) -> Option<()> {
             toks[start..k].iter().any(|t| matches!(t.text.as_str(), "inline" | "__inline" | "__forceinline" | "static"))
         }
     })?;
-    let params = close_of(toks, k + 2)?;
+    // One with no parameters has nothing to hand back.
+    let params = close_of(toks, k + 2).filter(|&c| c > k + 3)?;
     let body = params + 1;
     let end = close_of(toks, body).filter(|_| toks[body].text == "{" && body < open)?;
     let first = (k + 3..params).find(|&i| toks[i].text == ",").unwrap_or(params) - 1;
@@ -1353,6 +1363,9 @@ mod tests {
         let (_, both) = go(&one).expect("the other");
         assert!(both.contains("CopyOver(&t->x, &*g(n), sizeof(t->x));") && both.contains("CopyOver(&t->y, &t->x, sizeof(t->y));"), "{both}");
         assert_eq!(both.matches("*CopyOver(void").count(), 1, "{both}");
+        // One with nothing to return is left alone.
+        let code = "static __inline void Log(void) { }\nstatic __inline void Tick() { }\nvoid F(struct S *s)\n{\n    Tick();\n}\n";
+        assert!((0..50).all(|_| go(code).is_none()));
         // A helper of its own that returns nothing is made to.
         let code = "static __inline void Copy(struct S *d, const struct S *s) { *d = *s; }\nvoid F(struct S *s, struct S *t)\n{\n    Copy(s, t);\n}\n";
         let (_, now) = (1..50).find_map(|_| go(code)).expect("a returning helper");
@@ -1468,6 +1481,36 @@ mod tests {
         let code = "int F(int a, int b)\n{\n    int c = a * b;\n    int d = a + b;\n    return c + d;\n}\n";
         let r = run(code, (9, 10), &names(), 300, &mut Rng::new(2), hooks);
         assert!(r.tried.iter().any(|t| t.said.matches("; then ").count() >= 2), "{}", r.tried.len());
+    }
+
+    /// Every kind of rewrite, on every answer a project has saved: none fails, whatever C a model wrote.
+    #[test]
+    #[ignore = "live: needs a project's saved answers; set CRAFT_ANYTHING_TRIED to its small-model/tried folder"]
+    fn live_no_saved_answer_fails_a_rewrite() {
+        let (mut codes, mut made, mut failed) = (0, 0, BTreeMap::<String, usize>::new());
+        for e in std::fs::read_dir(std::env::var("CRAFT_ANYTHING_TRIED").unwrap()).unwrap().flatten() {
+            let entry = e.path().file_stem().unwrap().to_string_lossy().rsplit('_').next().unwrap().to_string();
+            let all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+            for code in all.iter().filter_map(|a| a["code"].as_str()) {
+                codes += 1;
+                // The function is the last thing defined, whatever it is called.
+                let last = code.rfind("\n{").map_or(code, |i| &code[..i]);
+                let name = last.rsplit('(').nth(1).and_then(|h| h.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()));
+                let names = vec![format!("sub_{entry}"), name.unwrap_or_default().to_string()];
+                let types = Types::of("", code);
+                for (kind, _) in Kind::WEIGHTS {
+                    for seed in 0..12 {
+                        let mut rng = Rng::new(seed * 977 + 5);
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rewrite(code, &names, kind, &types, &mut rng))) {
+                            Ok(r) => made += usize::from(r.is_some()),
+                            Err(_) => *failed.entry(format!("{entry} {}", kind.name())).or_default() += 1,
+                        }
+                    }
+                }
+            }
+        }
+        println!("{codes} answers, {made} rewrites made");
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Run on a real function: what the search finds of it, by the quick score alone.
