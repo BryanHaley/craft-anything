@@ -23,6 +23,7 @@ fn main() {
         "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
+        "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
         "dump" => dump(&split),
         "ssa" => linked(&split, arg(2)),
         "eh" => unwinding(&split),
@@ -181,6 +182,27 @@ fn write(s: &Split, dir: &Path, file: &str) {
         let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
     }
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
+}
+
+/// Search for the best source of each function: `search <folder> [entries] [minutes]`.
+fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
+    use craft_anything_decompile::search::{Limits, search};
+    let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
+    let _ = std::fs::create_dir_all(dir);
+    let start = std::time::Instant::now();
+    let limits = Limits { time: std::time::Duration::from_secs(60 * minutes.parse().unwrap_or(10)), ..Limits::default() };
+    let made = search(s, &want, limits, &|exact, left, n| eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32()));
+    let mut res = BTreeMap::new();
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for f in made {
+        let _ = std::fs::write(dir.join(format!("{:08x}.cpp", f.entry)), &f.text);
+        for m in &f.moves {
+            *kinds.entry(format!("{:?}", m.kind)).or_default() += 1;
+        }
+        res.insert(f.entry, f.score.ok_or(f.error));
+    }
+    report(s, &want, &res);
+    eprintln!("{kinds:?}");
 }
 
 /// Every function's instructions, one function a line.

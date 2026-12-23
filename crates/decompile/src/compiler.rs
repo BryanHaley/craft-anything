@@ -35,8 +35,19 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 impl Compiler {
     /// Compile each unit; the results are in the same order.
     pub fn compile(&self, units: &[Unit]) -> Vec<Result<Object, Failure>> {
-        let per = units.len().div_ceil(24).clamp(1, 24);
-        units.par_chunks(per).flat_map_iter(|c| self.run(c)).collect()
+        self.compile_each(units, &|_, r| r)
+    }
+
+    /// Compile each unit and make something of it at once, so not every object is held.
+    pub fn compile_each<T: Send>(&self, units: &[Unit], f: &(dyn Fn(usize, Result<Object, Failure>) -> T + Sync)) -> Vec<T> {
+        // The compiler waits for the disk about half the time.
+        let threads = 2 * std::thread::available_parallelism().map_or(4, usize::from);
+        let per = units.len().div_ceil(threads).clamp(1, 48);
+        let go = || units.par_chunks(per).enumerate().flat_map_iter(|(k, c)| self.run(c).into_iter().enumerate().map(|(i, r)| f(k * per + i, r)).collect::<Vec<_>>()).collect();
+        match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(p) => p.install(go),
+            Err(_) => go(),
+        }
     }
 
     fn run(&self, units: &[Unit]) -> Vec<Result<Object, Failure>> {

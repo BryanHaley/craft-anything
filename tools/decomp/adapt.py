@@ -43,6 +43,8 @@ template <class T, class U> inline T bit_cast_(const U &u) { return *(T *)&u; }
 #define bit_cast(T, v) bit_cast_<T>(v)
 inline int llvm_smax_i32(int a, int b) { return a > b ? a : b; }
 '''
+GHIDRA = '''typedef unsigned char undefined, undefined1, byte, uchar; typedef unsigned short undefined2, ushort, word; typedef unsigned int undefined4, uint, dword; typedef unsigned __int64 undefined8, ulonglong; typedef __int64 longlong; typedef unsigned long ulong; typedef double float10; typedef void code; typedef int BOOL; typedef void *HANDLE; typedef char *LPCSTR, *LPSTR; typedef unsigned long DWORD; typedef struct { undefined4 a, b, c; } undefined12; typedef signed char sbyte;
+'''
 HERE = {}
 
 
@@ -62,6 +64,20 @@ def blocks(text, head):
 
 
 def load(kind, src, entries):
+    if kind == 'ghidra':
+        res = {}
+        for e in entries:
+            p = os.path.join(src, '%08x.c' % e)
+            if os.path.exists(p):
+                t = open(p, encoding='utf-8', errors='replace').read()
+                t = re.sub(r'\b_?(?:DAT|PTR_\w+?|PTR)_([0-9a-f]{8})\b', r'DAT_\1', t)
+                t = re.sub(r'\bs_\w*_([0-9a-f]{8})\b', r'DAT_\1', t)
+                t = re.sub(r'\bFUN_([0-9a-f]{8})', r'sub_\1', t)
+                # C has no __thiscall: the object in ecx and nothing in edx
+                t = re.sub(r'__thiscall (\w+)\((\w[\w ]*\**\s*this)', r'__fastcall \1(\2,int edx_', t)
+                t = re.sub(r'\bthis\b', 'this_', t)
+                res[e] = GHIDRA + t
+        return res
     if kind == 'angr':
         res = {}
         for e in entries:

@@ -43,8 +43,6 @@ pub struct Processor {
     pub big_endian: bool,
     pub word: u32,
     pub stack: &'static str,
-    /// Bytes the branch-delay instruction after a jump takes (MIPS).
-    pub delay: u32,
 }
 
 macro_rules! file {
@@ -55,13 +53,14 @@ macro_rules! file {
 
 /// Every processor the decompiler reads.
 pub const PROCESSORS: &[Processor] = &[
-    Processor { name: "x86", definition: file!("x86.sla"), settings: include_str!("../sleigh/x86.pspec"), big_endian: false, word: 4, stack: "ESP", delay: 0 },
-    Processor { name: "x64", definition: file!("x86-64.sla"), settings: include_str!("../sleigh/x86-64.pspec"), big_endian: false, word: 8, stack: "RSP", delay: 0 },
-    Processor { name: "arm", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMt.pspec"), big_endian: false, word: 4, stack: "sp", delay: 0 },
-    Processor { name: "arm64", definition: file!("AARCH64.sla"), settings: include_str!("../sleigh/AARCH64.pspec"), big_endian: false, word: 8, stack: "sp", delay: 0 },
-    Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1", delay: 0 },
-    Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP", delay: 0 },
-    Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp", delay: 4 },
+    Processor { name: "x86", definition: file!("x86.sla"), settings: include_str!("../sleigh/x86.pspec"), big_endian: false, word: 4, stack: "ESP" },
+    Processor { name: "x64", definition: file!("x86-64.sla"), settings: include_str!("../sleigh/x86-64.pspec"), big_endian: false, word: 8, stack: "RSP" },
+    Processor { name: "arm", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMt.pspec"), big_endian: false, word: 4, stack: "sp" },
+    Processor { name: "thumb", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMtTHUMB.pspec"), big_endian: false, word: 4, stack: "sp" },
+    Processor { name: "arm64", definition: file!("AARCH64.sla"), settings: include_str!("../sleigh/AARCH64.pspec"), big_endian: false, word: 8, stack: "sp" },
+    Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1" },
+    Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP" },
+    Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp" },
 ];
 
 /// The processor of that name.
@@ -111,7 +110,8 @@ impl Lifter {
         self.sleigh.register_name_map().into_iter().map(|(v, n)| (Varnode { space: Space::Register, offset: v.address.offset, size: v.size as u32 }, n)).collect()
     }
 
-    /// The P-code of the instruction at `addr` and its length in bytes. `code` starts at the
+    /// The P-code of the instruction at `addr` and its length in bytes, with that of the one done
+    /// along with it when it's a jump that has one (MIPS). `code` starts at the
     /// instruction and should go on past it: a branch may take the next one with it.
     pub fn lift(&self, code: &[u8], addr: u64) -> Result<(Vec<Op>, u32), String> {
         let space = self.sleigh.default_code_space();
@@ -127,7 +127,7 @@ impl Lifter {
             };
             Varnode { space, offset: v.address.offset, size: v.size as u32 }
         };
-        let ops = p
+        let mut ops: Vec<Op> = p
             .instructions
             .iter()
             .map(|i| {
@@ -135,7 +135,39 @@ impl Lifter {
                 Op { addr, code: i.op_code, out: i.output.as_ref().map(varnode), ins: i.inputs.iter().skip(skip).map(varnode).collect() }
             })
             .collect();
+        if self.processor.name == "68k" {
+            wrap_rotates(&mut ops);
+        }
         Ok((ops, p.origin.size as u32))
+    }
+}
+
+/// A 68k rotate by a register goes round as often as the register says, up to 63 places. The
+/// definition shifts by all of that, which leaves nothing: make it the places past whole turns.
+fn wrap_rotates(ops: &mut [Op]) {
+    let made = |ops: &[Op], v: Varnode| ops.iter().rposition(|o| o.out == Some(v));
+    for k in 0..ops.len() {
+        if ops[k].code != OpCode::Int(IntOp::Bitwise(BoolOp::Or)) {
+            continue;
+        }
+        let [Some(a), Some(b)] = [0, 1].map(|i| ops[k].ins.get(i).and_then(|v| made(&ops[..k], *v))) else { continue };
+        let (Some(by), Some(back)) = (ops[a].ins.get(1).copied(), ops[b].ins.get(1).copied()) else { continue };
+        let shifts = matches!(ops[a].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned))) && matches!(ops[b].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned)));
+        if !shifts || ops[a].ins[0] != ops[b].ins[0] {
+            continue;
+        }
+        // One of the two counts is the width less the other.
+        for (n, rest) in [(by, back), (back, by)] {
+            let bits = 8 * u64::from(ops[a].ins[0].size);
+            let turns = made(&ops[..k], rest).is_some_and(|r| ops[r].code == OpCode::Int(IntOp::Subtract) && ops[r].ins[0].offset == bits && ops[r].ins[0].space == Space::Const && ops[r].ins[1] == n);
+            if turns
+                && let Some(m) = made(&ops[..k], n)
+                && ops[m].code == OpCode::Int(IntOp::Bitwise(BoolOp::And))
+                && let Some(c) = ops[m].ins.get_mut(1).filter(|c| c.space == Space::Const && c.offset == 0x3f)
+            {
+                c.offset = bits - 1;
+            }
+        }
     }
 }
 

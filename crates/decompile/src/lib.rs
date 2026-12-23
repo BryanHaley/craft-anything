@@ -5,13 +5,16 @@ pub mod compiler;
 pub mod facts;
 pub mod guard;
 pub mod image;
+pub mod moves;
 pub mod object;
 pub mod pcode;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod run;
 pub mod scope;
 pub mod score;
+pub mod search;
 pub mod shape;
 pub mod split;
 pub mod ssa;
@@ -26,7 +29,7 @@ use std::sync::Arc;
 /// Write each function's source, in one pass with no search.
 pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
     let destructors = Destructors::of(s);
-    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &source(s, e, l, &destructors)?))))
+    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &source(s, e, l, &destructors, CHOICES, true)?))))
 }
 
 /// SLEIGH is set up once for each stretch of work: it can't be shared.
@@ -119,16 +122,18 @@ fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
     source.body = body;
 }
 
-fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors) -> Option<tree::Source> {
+/// A function's source, read one way; `objects` when its objects with destructors are to be
+/// written as such.
+fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
     let f = s.program.functions.get(&entry)?;
     let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
     let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;
-    let Some(guard) = guard else { return Some(written(s, &linked, CHOICES, None)) };
+    let Some(guard) = guard else { return Some(written(s, &linked, choices, None)) };
     // What it leaves in registers for nobody would keep a destructor's values alive.
     let mut linked = linked;
     let proto = s.shapes.protos.get(&entry).cloned().unwrap_or_default();
-    let gives = raise::returned(&mut linked, &proto, CHOICES);
-    let choices = Choices { gives: Some(gives.is_some()), ..CHOICES };
+    let gives = raise::returned(&mut linked, &proto, choices);
+    let choices = Choices { gives: Some(gives.is_some()), ..choices };
     // Objects that turn out not to be understood are left as the plain code they are.
     let mut skip: BTreeSet<usize> = guard.states.iter().enumerate().filter(|(_, (_, a))| match a {
         Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
@@ -143,7 +148,7 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         Some(Act::Destroy(..)) => "part of something else than this",
         _ => "a clean-up of another kind",
     })).collect();
-    while skip.len() < guard.states.len() {
+    while objects && skip.len() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
         let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip, &mut kept);

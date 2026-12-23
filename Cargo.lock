@@ -1424,6 +1424,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "unicorn-engine",
 ]
 
 [[package]]
