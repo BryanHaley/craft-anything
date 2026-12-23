@@ -652,6 +652,124 @@ fn with_word(code: &str, from: &str, to: &str) -> String {
     renamed(code, &BTreeSet::from([from.to_string()]), MARK).replace(&format!("{from}{MARK}"), to)
 }
 
+/// Put an answer's declarations that come after a statement at the start of a block of their own,
+/// where its compiler takes them nowhere else (Microsoft's, of C): it means the same. FDNY's
+/// builder, told the rule in the brief and with each error, still lost three answers to it.
+pub fn declarations_first(folder: &Path, next: &Next, answer: &mut Answer) {
+    let source = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
+    if msvc && !compiled_as_cpp(&source, split_is_cpp(folder)) {
+        answer.definition = in_blocks(&answer.definition);
+    }
+}
+
+/// Whether a statement's text, up to its `;`, declares something: a type's words, then a name.
+fn is_declaration(statement: &str) -> bool {
+    const NEVER: [&str; 13] = ["return", "goto", "else", "case", "default", "break", "continue", "if", "for", "while", "do", "switch", "sizeof"];
+    let first = statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+    static SHAPE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        // `T name`, `T *name`, `T (*name)(`, each with more words before; or a type defined there.
+        regex::Regex::new(
+            r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*?(?:\s+|\s*\*[\s*]*)[A-Za-z_]\w*\s*(?:\[|=[^=]|;|,)|^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*[\s*]*\(\s*(?:\w+\s+)?\*+\s*\w+\s*\)\s*\(|^(?:struct|union|enum)\b[\s\w]*\{",
+        )
+        .ok()
+    });
+    !NEVER.contains(&first) && SHAPE.as_ref().is_some_and(|r| r.is_match(statement))
+}
+
+/// [`declarations_first`], of one definition.
+fn in_blocks(code: &str) -> String {
+    // What the preprocessor takes out isn't known here, and assembly has no statements.
+    if code.lines().any(|l| l.trim_start().starts_with('#')) || code.contains("asm") {
+        return code.to_string();
+    }
+    let b = code.as_bytes();
+    // Past blanks and comments.
+    let skip = |mut at: usize| {
+        loop {
+            while at < b.len() && b[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            let rest = &code[at..];
+            at = if rest.starts_with("/*") {
+                rest.find("*/").map_or(b.len(), |e| at + e + 2)
+            } else if rest.starts_with("//") {
+                rest.find('\n').map_or(b.len(), |e| at + e)
+            } else {
+                return at;
+            };
+        }
+    };
+    // Each open block: whether a statement was seen in it, and the blocks opened in it here.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    let mut out = String::with_capacity(code.len() + 16);
+    let (mut from, mut at) = (0, code.find('{').unwrap_or(b.len()));
+    while at < b.len() {
+        match b[at] {
+            b'{' => {
+                if let Some(o) = open.last_mut() {
+                    o.0 = true;
+                }
+                open.push((false, 0));
+                at += 1;
+            }
+            b'}' => {
+                let Some((_, opened)) = open.pop() else { break };
+                out.push_str(&code[from..at]);
+                out.push_str(&"}".repeat(opened));
+                from = at;
+                at += 1;
+            }
+            _ => {
+                // To the statement's end, or the block it opens; a declaration's own braces are its.
+                let start = at;
+                let (mut parens, mut braces) = (0i32, 0i32);
+                let declares = is_declaration(&code[start..]);
+                while at < b.len() {
+                    match b[at] {
+                        b'"' | b'\'' => {
+                            at = skip_literal(b, at).clamp(at + 1, b.len());
+                            continue;
+                        }
+                        b'/' if code[at..].starts_with("/*") || code[at..].starts_with("//") => {
+                            at = skip(at);
+                            continue;
+                        }
+                        b'(' | b'[' => parens += 1,
+                        b')' | b']' => parens -= 1,
+                        b'{' if declares => braces += 1,
+                        b'}' if declares && braces > 0 => braces -= 1,
+                        b'{' | b'}' if parens == 0 => break,
+                        b';' if parens == 0 && braces == 0 => {
+                            at += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                if let Some(o) = open.last_mut() {
+                    if declares && o.0 {
+                        out.push_str(&code[from..start]);
+                        out.push_str("{ ");
+                        from = start;
+                        *o = (false, o.1 + 1);
+                    } else if !declares {
+                        o.0 = true;
+                    }
+                }
+            }
+        }
+        at = skip(at);
+    }
+    // Braces that don't pair up are the compiler's to say.
+    if !open.is_empty() {
+        return code.to_string();
+    }
+    out.push_str(&code[from..]);
+    out
+}
+
 /// `code` with an array named at one of its fields named at its start, when by `difference` (its
 /// build's first) that is all that is wrong: FDNY's THandle_CheckCache stood at 61 of 62 on
 /// `A_10124330`, with `A_10124320` declared as the array it is, and three more answers told where
@@ -2766,6 +2884,26 @@ mod tests {
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn a_declaration_after_a_statement_has_a_block_of_its_own() {
+        let same = [
+            "int f(int a)\n{\n\tint b = a * 2, c[2] = { 1, 2 };\n\tstruct T *t;\n\n\tif (a) { int d; d = 1; }\n\tfor (b = 0; b < 2; b++) c[b] = 0;\n\treturn b;\n}",
+            "void f(void) { int i; g(i); i *= 2; a.b = 1; if (x) return; else goto out; out: h(\"int x;\"); /* int y; */ }",
+            "int f(void) { x = 1;",
+            "void f(void) {\n#ifndef N\n\tg();\n#endif\n\tint a;\n}",
+        ];
+        for code in same {
+            assert_eq!(in_blocks(code), code);
+        }
+        let fixed = |code: &str, to: &str| assert_eq!(in_blocks(code), to);
+        fixed("void f(void) { g(); int a = 1; h(a); char *p; p = 0; }", "void f(void) { g(); { int a = 1; h(a); { char *p; p = 0; }}}");
+        fixed("void f(void) { while (x) { g(); struct T t = { 0 }; h(&t); } k(); }", "void f(void) { while (x) { g(); { struct T t = { 0 }; h(&t); }} k(); }");
+        fixed(
+            "void f(void) { g(); int (__stdcall *p)(int); unsigned int n; p(n); }",
+            "void f(void) { g(); { int (__stdcall *p)(int); unsigned int n; p(n); }}",
+        );
     }
 
     #[test]

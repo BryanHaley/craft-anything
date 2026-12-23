@@ -1314,6 +1314,7 @@ fn build_as_written(
     sm::call_by_name(folder, &mut answer);
     sm::declare_missing(folder, &mut answer);
     sm::declare_variable(folder, &next.asm_file, &mut answer);
+    sm::declarations_first(folder, next, &mut answer);
     let before = sm::Saved::take(folder, source);
     let scored_before = scored_now(folder);
     let spliced = match sm::splice(folder, next, &answer) {
