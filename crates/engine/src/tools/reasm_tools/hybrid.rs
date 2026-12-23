@@ -9,7 +9,10 @@ use super::super::build_tools::workspace;
 use super::super::native_common::CtxControl;
 use super::super::native_flags_trial::{command_for, wsl_path};
 use super::super::program_facts_tools::analyse_side_with;
-use super::{Layout, MANIFEST, MANIFEST_VERSION, MAX_PROGRAM, MAX_SECONDS, Manifest, build, cancel_of, default_seconds, excerpt, run_env, script_with, write};
+use super::{
+    Layout, MANIFEST, MANIFEST_VERSION, MAX_PROGRAM, MAX_SECONDS, Manifest, build, cancel_of, default_seconds, errors_first, excerpt, run_env, script_with,
+    write,
+};
 use crate::accuracy;
 use crate::compilers::{self, Runs};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -209,7 +212,7 @@ pub(super) fn address_in_name(name: &str) -> Option<u64> {
     // `PTR_DAT_1001f29c` is a pointer at that address, and `iRam10114470` a number there.
     let name = name.strip_prefix("PTR_").filter(|n| n.contains('_')).unwrap_or(name);
     let ram = || name.split_once("Ram").filter(|(kind, hex)| kind.len() <= 3 && hex.len() >= 8).map(|(_, hex)| hex);
-    let hex = ["A_", "sub_", "FUN_", "DAT_", "LAB_", "PTR_", "UNK_"].iter().find_map(|p| name.strip_prefix(p)).or_else(ram)?;
+    let hex = ["A_", "sub_", "FUN_", "func_0x", "DAT_", "LAB_", "PTR_", "UNK_"].iter().find_map(|p| name.strip_prefix(p)).or_else(ram)?;
     (!hex.is_empty() && hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 
@@ -1397,7 +1400,7 @@ fn compile(
         out.lines.push(ran.line.clone());
         let missing = !folder.join(&made).is_file();
         if ran.failed.is_some() || missing {
-            let mut why = format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&ran.output));
+            let mut why = format!("{}: {}", ran.failed.unwrap_or_else(|| format!("it wrote no {made}")), excerpt(&errors_first(&ran.output)));
             if let Some(note) = std::fs::read_to_string(&f.source).ok().and_then(|t| keyword_before_type(&t)) {
                 why.push_str(&format!(" ({note})"));
             }
@@ -2829,6 +2832,10 @@ mod tests {
     fn an_address_named_symbol_takes_its_address_from_its_name() {
         assert_eq!(address_in_name("A_10018650"), Some(0x1001_8650));
         assert_eq!(address_in_name("sub_10008990"), Some(0x1000_8990));
+        assert_eq!(address_in_name("func_0x10006510"), Some(0x1000_6510));
+        let warned = "a.c(1) : warning C4047: '=' : differs in levels of indirection\n".repeat(40);
+        let said = super::super::excerpt(&errors_first(&format!("a.c\n{warned}a.c(9) : error C2065: 'next' : undeclared identifier\n")));
+        assert!(said.starts_with("a.c(9) : error C2065") && said.contains("C4047"), "{said}");
         assert_eq!(address_in_name("THandle_Create"), None);
         assert_eq!(address_in_name("A_"), None);
     }

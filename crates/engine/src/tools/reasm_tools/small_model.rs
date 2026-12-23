@@ -421,6 +421,8 @@ pub struct Answer {
 /// declared. Without them hardly any of its source compiles, whatever its code is like.
 pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Language) -> String {
     let types = language.decompiled.unwrap_or_default();
+    // Microsoft's of the time have no `long long`, and all of them have this.
+    let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
     let table = name_table(folder);
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
     let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
@@ -451,7 +453,10 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
         }
         let known = address_in_name(name).and_then(|a| table.get(&a)).filter(|n| n.from != NameFrom::Split && !n.name.starts_with(['_', '?', '@']));
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
-        out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str()));
+        match ty.filter(|t| msvc && known.is_none() && t.ends_with("long long")) {
+            Some(t) => out.push_str(&t.replace("long long", "__int64")),
+            None => out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str())),
+        }
         let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
         let data = (unnamed || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
         let ty = || if name.starts_with("PTR_") || through_pointer(source, name) { "int *" } else { "int " };
@@ -795,13 +800,15 @@ pub(super) fn type_named(key: &str) -> Option<&str> {
 
 /// Take out of an answer the types the system's headers in place already define: given again, even
 /// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
-/// So with their functions, declared as pointers to one, as `lstrcpyA` was; one given an address
+/// So with a header the compiler hasn't got: `d3d7.h`, included beside the D3D.h that is in place,
+/// stopped every file of the split. So with their functions, declared as pointers to one, as `lstrcpyA` was; one given an address
 /// is the program's own. Returns the keys they were kept under.
 pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
     let function = |k: &str| k.strip_prefix("decl ").filter(|n| *n != answer.symbol && !answer.renames.contains_key(*n)).map(str::to_string);
     let types: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
     let functions: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| function(k)).collect();
-    if types.is_empty() && functions.is_empty() {
+    let included = |k: &str| k.strip_prefix("#include").map(|n| n.trim().trim_matches(['<', '>', '"']).to_string());
+    if types.is_empty() && functions.is_empty() && !answer.declarations.iter().any(|(k, _)| included(k).is_some()) {
         return types;
     }
     let record = load_record(folder).ok().flatten();
@@ -810,7 +817,11 @@ pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> 
     let theirs: BTreeSet<String> = answer
         .declarations
         .iter()
-        .filter(|(k, _)| type_named(k).is_some_and(|n| types.contains(n)) || k.strip_prefix("decl ").is_some_and(|n| functions.contains(n)))
+        .filter(|(k, _)| {
+            type_named(k).is_some_and(|n| types.contains(n))
+                || k.strip_prefix("decl ").is_some_and(|n| functions.contains(n))
+                || included(k).is_some_and(|n| !headers.has(folder, &n))
+        })
         .map(|(k, _)| k.clone())
         .collect();
     answer.declarations.retain(|(k, _)| !theirs.contains(k));
@@ -3251,6 +3262,8 @@ mod tests {
         let through = in_split_names(d.path(), "int f(int *p) { code *g; g = *(code **)(*p + 0x58); return (*g)(p); }", c);
         assert_eq!(through.matches("typedef int code();").count(), 1, "{through}");
         assert!(!in_split_names(d.path(), "int f(int code) { return code; }", c).contains("typedef"), "a name of the program's own");
+        let eight = in_split_names(d.path(), "int f(void) { undefined8 u; u = func_0x0043d300(); return (int)((ulonglong)u >> 0x20); }", c);
+        assert!(!eight.contains("undefined8") && !eight.contains("ulonglong") && eight.contains("unsigned long long u;"), "{eight}");
         // A pointer to a pointer to a function is declared by its name, however it is written.
         let pointers = "extern int (__fastcall **DAT_004a7780)();\nextern int (__cdecl *const DAT_004a7784)(int);\n";
         assert_eq!(items(pointers).iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["decl DAT_004a7780", "decl DAT_004a7784"]);

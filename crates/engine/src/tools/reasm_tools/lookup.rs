@@ -44,6 +44,10 @@ const GHIDRA_TYPES: &[(&str, &str)] = &[
     ("undefined1", "char"),
     ("undefined2", "short"),
     ("undefined4", "int"),
+    // As C99 has it: a compiler from before it has its own word.
+    ("undefined8", "unsigned long long"),
+    ("ulonglong", "unsigned long long"),
+    ("longlong", "long long"),
     ("byte", "unsigned char"),
     ("uchar", "unsigned char"),
     ("ushort", "unsigned short"),

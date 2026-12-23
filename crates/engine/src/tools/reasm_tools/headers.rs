@@ -73,7 +73,13 @@ fn include_folders(record: &Record) -> Vec<PathBuf> {
     let Some(runs @ Runs::Host) = Runs::parse(&record.compiler.runs_in) else { return Vec::new() };
     let env = compiler_env(&record.compiler.program, &runs, &record.env);
     let listed = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("INCLUDE")).map(|(_, v)| v.as_str()).unwrap_or_default();
-    std::env::split_paths(listed).filter(|p| !p.as_os_str().is_empty()).collect()
+    // Those of its flags too (`/I dir`, `-Idir`).
+    let flags: Vec<&str> = record.flags.iter().chain(&record.extra_flags).map(String::as_str).collect();
+    let given = flags.iter().enumerate().filter_map(|(i, f)| match f.strip_prefix("/I").or_else(|| f.strip_prefix("-I"))? {
+        "" => flags.get(i + 1).copied(),
+        dir => Some(dir),
+    });
+    std::env::split_paths(listed).chain(given.map(PathBuf::from)).filter(|p| !p.as_os_str().is_empty()).collect()
 }
 
 /// The system's headers for the split at `folder`, whose imports are from `libraries`.
@@ -171,6 +177,12 @@ impl Headers {
             out.len() == names.len()
         });
         out
+    }
+
+    /// Whether the compiler has a header of that name, in a folder of its own or the split's.
+    pub fn has(&self, split: &Path, name: &str) -> bool {
+        // With no folders known, there is nothing to say it by.
+        self.folders.is_empty() || split.join("include").join(name).is_file() || self.folders.iter().any(|d| d.join(name).is_file())
     }
 
     /// The members of the structure `name`, as a header in place or one it includes defines it.
@@ -603,6 +615,8 @@ mod tests {
         )
         .unwrap();
         let h = headers_of(&split, Some(&record), ["DSOUND.dll", "DINPUT.dll", "KERNEL32.dll"].into_iter());
+        std::fs::write(split.join("include/own.h"), "").unwrap();
+        assert!(h.has(&split, "dsound.h") && h.has(&split, "own.h") && !h.has(&split, "d3d7.h"));
         assert_eq!((h.in_place, h.more), (vec!["Windows.h".to_string()], vec!["dsound.h".to_string()]));
     }
 }

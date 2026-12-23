@@ -284,6 +284,18 @@ fn undefined_in(output: &str) -> Vec<String> {
     v
 }
 
+/// A compiler's output with its errors before its warnings, for an excerpt to hold them: an answer
+/// of FDNY's builder made so many warnings that it was told only that it failed.
+fn errors_first(output: &str) -> String {
+    // All of it is shown: as the compiler wrote it, each error with what it says beside it.
+    if output.trim().len() <= EXCERPT {
+        return output.to_string();
+    }
+    let is_error = |l: &&str| [": error", ": fatal error", " error:"].iter().any(|e| l.contains(e));
+    let (errors, rest): (Vec<&str>, Vec<&str>) = output.lines().partition(is_error);
+    errors.into_iter().chain(rest).collect::<Vec<_>>().join("\n")
+}
+
 fn excerpt(s: &str) -> String {
     let t = s.trim();
     if t.len() <= EXCERPT {

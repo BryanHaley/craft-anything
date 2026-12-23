@@ -1079,10 +1079,10 @@ pub(super) struct Tried {
     /// The [`PERMUTER`] that was.
     #[serde(default)]
     pub permuter: u32,
-    /// An answer of its last session ran out of room before any source; not known for one
-    /// before that was kept.
+    /// Whether an answer of its last session that thought first ran out of room before any
+    /// source; none before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_out: Option<bool>,
+    pub thought_out: Option<bool>,
     /// The [`BRIEF`] its last session had.
     #[serde(default)]
     pub brief: u32,
@@ -1100,6 +1100,20 @@ const BRIEF: u32 = 6;
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
 const PERMUTER: u32 = 1;
+
+/// Times a split is built again without the functions that kept it from linking.
+const UNLINKED: usize = 8;
+
+/// The functions a hybrid build that didn't link failed for: those using names nothing defines,
+/// of the ones never `scored`, so never in a build that did.
+fn unlinked(built: &Value, scored: &BTreeMap<String, u64>) -> Vec<String> {
+    let undefined = built["undefined"].as_array().is_some_and(|u| !u.is_empty());
+    let Some(why) = built["why"].as_str().filter(|_| built["built"] == false && undefined) else { return Vec::new() };
+    // Each function's object is named by its address: `build-hybrid/c_100260e0.reached.o:(.text+0x1c)`.
+    let Ok(re) = regex::Regex::new(r"\bc_([0-9a-f]+)\.[a-z.]*o(?:bj)?:") else { return Vec::new() };
+    let of: BTreeSet<String> = re.captures_iter(why).map(|c| format!("0x{}", &c[1])).filter(|e| !scored.contains_key(e)).collect();
+    of.into_iter().collect()
+}
 
 /// How much of a function matches when it is near enough that anything more said can finish it.
 const NEAR: f64 = 0.9;
@@ -1120,11 +1134,17 @@ fn permuter_had(t: &Tried) -> bool {
     t.permuted == t.best && (t.permuter >= PERMUTER || !left_near(t))
 }
 
+/// Sessions of a split's functions that thought past their room, with none that didn't, after
+/// which a self-hosted model isn't given the time in a function's first either.
+const THOUGHT_OUT: usize = 2;
+
 /// Whether a self-hosted model is to answer a function's session without thinking first: in one
-/// come back to, unless its last is known to have thought within its room. Each of FDNY's last six
-/// began with 24 minutes of thinking cut off before any source.
-fn answers_straight(t: &Tried) -> bool {
-    t.sessions > 1 && t.ran_out != Some(false)
+/// come back to, unless its last is known to have thought within its room, and in any once that is
+/// how the split's sessions go. Every one of FDNY's in a day began with 24 minutes of thinking cut
+/// off before any source, a new function's too.
+fn answers_straight(t: &Tried, record: &BTreeMap<String, Tried>) -> bool {
+    let of = |ran_out| record.values().filter(|r| r.thought_out == Some(ran_out)).count();
+    (t.sessions > 1 && t.thought_out != Some(false)) || (of(true) >= THOUGHT_OUT && of(false) == 0)
 }
 
 /// Whether a function has had its turns: matched, impossible, or its sessions had, unless the
@@ -1712,8 +1732,30 @@ impl Worker {
         self.emit(RunEvent::Agent(AgentEvent::Status {
             text: format!("Small model mode: {}'s scores aren't its files' as they are now, so it is built and scored again first.", split.module),
         }));
-        if let Err(e) = self.call("native_reasm_hybrid", json!({"folder": split.folder.display().to_string()})) {
-            self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode: {} couldn't be scored again: {}", split.module, e.message) }));
+        let say = |text: String| self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        let mut params = json!({"folder": split.folder.display().to_string()});
+        // One that doesn't link leaves the rest unbuilt, and every later answer's build with it, so
+        // it goes back to assembly, its source kept, and has a session as the others do: FDNY's
+        // Genesis.dll had built nothing since an earlier builder's one function in it.
+        for _ in 0..UNLINKED {
+            let built = match self.call("native_reasm_hybrid", params.clone()) {
+                Ok(out) => out.to_json()["result"].clone(),
+                Err(e) => {
+                    say(format!("Small model mode: {} couldn't be scored again: {}", split.module, e.message));
+                    return;
+                }
+            };
+            let which = unlinked(&built, &scored_now(&split.folder));
+            if which.is_empty() {
+                return;
+            }
+            say(format!(
+                "Small model mode: {} in {} uses names nothing defines, so {} doesn't link: it goes back to the original's assembly until its turn. Its source is kept.",
+                which.join(", "),
+                split.module,
+                split.module
+            ));
+            params["remove"] = json!(which);
         }
     }
 
@@ -1959,7 +2001,8 @@ impl Worker {
         tried.brief = BRIEF;
         tried.sessions += 1;
         tried.answers_each = small.attempts;
-        let level = if small.slot.model.keeps_thinking_level() && answers_straight(&tried) { Some(crate::model::Effort::None) } else { small.level };
+        let straight = small.slot.model.keeps_thinking_level() && answers_straight(&tried, &record);
+        let level = if straight { Some(crate::model::Effort::None) } else { small.level };
         let finish = |record: &mut BTreeMap<String, Tried>, tried: Tried| -> Result<(), ToolError> {
             record.insert(entry.clone(), tried);
             let bytes = serde_json::to_vec_pretty(&*record).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -2116,7 +2159,10 @@ impl Worker {
                 return Err(e);
             }
         };
-        tried.ran_out = Some(ended.ran_out);
+        // One told not to think says nothing of how it goes when it does.
+        if !straight {
+            tried.thought_out = Some(ended.ran_out);
+        }
         let about = json!({
             "lane": "lead",
             "backend": backend,
@@ -3017,11 +3063,19 @@ mod tests {
         assert!(had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 8));
         assert!(!had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 12), "more answers each now");
         let near = |best| left_near(&Tried { best, ..t("best kept", SESSIONS_PER_FUNCTION, 8) });
+        let link = json!({"built": false, "undefined": ["__i"], "why": "ld.lld: error: undefined symbol: __i\n>>> referenced by D:\\x\\a.c\n>>>               build-hybrid/c_100260e0.reached.o:(.text+0x1c)\n>>>               build-hybrid/c_10001000.kept.o:(.text+0x2)"});
+        assert_eq!(unlinked(&link, &BTreeMap::from([("0x10001000".to_string(), 0)])), ["0x100260e0"]);
+        assert!(unlinked(&json!({"built": true}), &BTreeMap::new()).is_empty());
         let had = |best, permuted, permuter| permuter_had(&Tried { best, permuted, permuter, ..t("best kept", 2, 8) });
         assert!(had(Some((46, 190)), Some((46, 190)), 0) && !had(Some((47, 190)), Some((46, 190)), PERMUTER) && !had(Some((46, 190)), None, 0));
         assert!(!had(Some((61, 62)), Some((61, 62)), 0) && had(Some((61, 62)), Some((61, 62)), PERMUTER));
-        let straight = |sessions, ran_out| answers_straight(&Tried { ran_out, ..t("best kept", sessions, 8) });
-        assert!(straight(2, Some(true)) && straight(2, None) && !straight(2, Some(false)) && !straight(1, None));
+        let one = |sessions, thought_out| Tried { thought_out, ..t("best kept", sessions, 8) };
+        let straight = |sessions, thought_out, others: &[bool]| {
+            let record = others.iter().enumerate().map(|(i, o)| (format!("{i:#x}"), one(1, Some(*o)))).collect();
+            answers_straight(&one(sessions, thought_out), &record)
+        };
+        assert!(straight(2, Some(true), &[]) && straight(2, None, &[]) && !straight(2, Some(false), &[]) && !straight(1, None, &[]));
+        assert!(straight(1, None, &[true, true]) && !straight(1, None, &[true]) && !straight(1, None, &[true, true, false]));
         assert!(near(Some((61, 62))) && !near(Some((62, 62))) && !near(Some((20, 62))) && !near(None));
     }
 }
