@@ -221,6 +221,16 @@ impl Headers {
         out
     }
 
+    /// The text, without comments, of every header in place and each they include.
+    pub fn texts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.read(|text| {
+            out.push(text.to_string());
+            false
+        });
+        out
+    }
+
     /// Gives `see` the text, without comments, of each header in place and each they include,
     /// until it has what it wants.
     fn read(&self, mut see: impl FnMut(&str) -> bool) {

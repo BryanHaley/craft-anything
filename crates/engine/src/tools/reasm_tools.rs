@@ -58,6 +58,7 @@ const EXCERPT: usize = 1_500;
 pub mod headers;
 pub(crate) mod hybrid;
 pub mod inside;
+pub mod layouts;
 mod library;
 pub mod lookup;
 pub mod quick;

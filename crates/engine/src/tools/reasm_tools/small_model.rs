@@ -991,6 +991,14 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     // gave up on what the author's own inline functions had made.
     let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && is_helper(&c[i.start..i.end]);
     let defined = || all.iter().filter(|i| i.kind == Kind::Definition);
+    // A statement outside every function: told that it defined ten functions called `if`, FDNY's
+    // builder gave the same answer again.
+    if let Some(i) = defined().find(|i| ["if", "for", "while", "switch", "else", "do"].contains(&i.key.as_str())) {
+        let line = c[i.start..].lines().next().unwrap_or_default().trim();
+        return Err(format!(
+            "Its braces don't pair up: a `}}` closes the function before its end, so what comes after it, from `{line}`, is outside every function. Answer with the whole function again, each block closed once."
+        ));
+    }
     let mut defs: Vec<&Item> = defined().filter(|i| !helper(i)).collect();
     if defs.is_empty() {
         defs = defined().collect();
@@ -1480,6 +1488,8 @@ pub struct Brief {
     pub headers: super::headers::Headers,
     /// Its calls through an object's table of functions that those headers name.
     pub table_calls: Vec<super::headers::TableCall>,
+    /// How its compiler lays out the system's structures it uses.
+    pub layouts: Vec<super::layouts::Layout>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1833,6 +1843,13 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let declarations = cut(&declarations.join("\n\n"), DECLARATION_BYTES);
     let mut references = similar_matched(folder, next.entry, &next.asm_file, &declarations);
     let spare_references = references.split_off(references.len().min(REFERENCES));
+    let table_calls = headers.table_calls(&asm);
+    // Its C's; before it has any, those the methods it calls are given.
+    let laid_out = |named: Vec<String>| super::layouts::layouts(folder, record.as_ref(), &headers, &named);
+    let mut layouts = laid_out(super::layouts::types_named(current.as_deref().into_iter()));
+    if layouts.is_empty() {
+        layouts = laid_out(super::layouts::types_named(table_calls.iter().flat_map(|c| c.methods.iter().map(String::as_str))));
+    }
     Ok(Brief {
         next: next.clone(),
         symbol,
@@ -1841,7 +1858,8 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         calls,
         data,
         imports,
-        table_calls: headers.table_calls(&asm),
+        table_calls,
+        layouts,
         headers,
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
@@ -2965,6 +2983,13 @@ mod tests {
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn a_function_closed_early_is_said_to_be() {
+        let why = parse_answer("int f(int a)\n{\n  if (a) { g(); } }\n  if (a > 2) { h(); }\n  return 1;\n}\n", &["f"]).unwrap_err();
+        assert!(why.contains("braces") && why.contains("if (a > 2)"), "{why}");
+        assert!(parse_answer("int f(int a)\n{\n  if (a) { g(); }\n  return 1;\n}\n", &["f"]).is_ok());
     }
 
     #[test]
