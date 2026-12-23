@@ -1530,14 +1530,7 @@ pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so fa
 /// What a function's second session is told after its brief: where the first left off (`first`:
 /// its best, when one scored; `had_first`: whether it ran in this cycle), what the permuter kept
 /// and what didn't help, and the declarations that differ from the first session's (`before`, `now`).
-pub(super) fn second_pass_text(
-    first: Option<(u64, u64)>,
-    first_code: Option<&str>,
-    had_first: bool,
-    permuted: Option<&super::permuter::Run>,
-    before: &str,
-    now: &str,
-) -> String {
+pub(super) fn second_pass_text(first: Option<(u64, u64)>, had_first: bool, permuted: Option<&super::permuter::Run>, before: &str, now: &str) -> String {
     let mut t = String::from("\nThis is the function's second session.");
     t.push_str(&match (first, had_first) {
         (Some((m, o)), true) => format!(" Its first session's best answer came to {m} of {o} instructions."),
@@ -1560,12 +1553,7 @@ pub(super) fn second_pass_text(
                 for k in &kept {
                     t.push_str(&format!("- {}: {}\n", k.kind.name(), k.said));
                 }
-                if let (Some(code), Some(was)) = (&run.code, first_code) {
-                    t.push_str(&format!(
-                        "The C it came to, against the first session's (- that, + now):\n```diff\n{}\n```\n",
-                        cut(&super::permuter::diff(was, code), 4_000)
-                    ));
-                }
+                t.push_str(&format!("The C it came to, against the first session's (- that, + now):\n```diff\n{}\n```\n", cut(&run.changes, 4_000)));
             }
             let unhelpful = run.unhelpful_summary();
             if !unhelpful.is_empty() {

@@ -17,10 +17,15 @@ use craft_anything_engine::tools::reasm_tools::shuffle::{DEFAULT_TRIES, Locals};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Tries at finding a rewrite that changes something, in one pass.
-const TRIES_PER_PASS: usize = 24;
+/// Tries at finding a rewrite that changes something, in one pass. Most kinds find nothing in a
+/// short function: with 24, FDNY's sub_4173b0 was given up on after 12 of its 1,000 versions.
+const TRIES_PER_PASS: usize = 200;
+/// One rewrite in this many is of the inline code a function uses, when it has some.
+const INLINE_SHARE: usize = 3;
 /// The longest a rewrite's description is.
 const SAID_BYTES: usize = 160;
+/// Kinds picked for a rewrite added to another, until one finds something to do.
+const PICKS: usize = 12;
 /// The most rewrites added at once to a version whose single ones have all been tried.
 const DEEPEST: usize = 4;
 /// Versions compiled before the next are made from what they came to.
@@ -129,6 +134,9 @@ pub(super) struct Run {
     /// The best C it came to, when that is better than where it started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// What it changed to come to that, as a line diff.
+    #[serde(skip)]
+    pub changes: String,
     pub tried: Vec<Tried>,
 }
 
@@ -261,7 +269,8 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
                     // FDNY's sub_42b4e0, one instruction off, was given up on after 27.
                     let more = n / TRIES_PER_PASS + usize::from(quick.is_some() && rng.below(4) == 0);
                     for _ in 0..more {
-                        if let Some((said, code)) = rewritten(&v.code, names, Kind::any(rng), &types, rng) {
+                        let another = (0..PICKS).find_map(|_| rewritten(&v.code, names, Kind::any(rng), &types, rng));
+                        if let Some((said, code)) = another {
                             v.said.push(said);
                             v.code = code;
                         }
@@ -348,7 +357,8 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
         }
     }
     let improved = best.0 != from;
-    Run { passes: u32::try_from(tried.len()).unwrap_or(u32::MAX), from, to: best.0, code: improved.then_some(best.1), tried }
+    let changes = if improved { diff(code, &best.1) } else { String::new() };
+    Run { passes: u32::try_from(tried.len()).unwrap_or(u32::MAX), from, to: best.0, code: improved.then_some(best.1), changes, tried }
 }
 
 /// [`rewrite`], with C it fails on left as it is: a crash took FDNY's lane with it, and forty
@@ -572,27 +582,83 @@ fn body(toks: &[Tok], names: &[String]) -> Option<(usize, usize)> {
             && names.iter().any(|n| !n.is_empty() && (t.text == *n || n.rsplit("::").next() == Some(t.text.as_str())))
             && toks.get(k + 1).is_some_and(|n| n.text == "(")
             && let Some(close) = close_of(toks, k + 1)
+            && let Some(at) = body_after(toks, close)
         {
-            let mut at = close + 1;
-            while toks.get(at).is_some_and(|t| t.text == "const") {
-                at += 1;
-            }
-            // A constructor's members before its body: `: Base(a), m_p(0)`.
-            if toks.get(at).is_some_and(|t| t.text == ":") {
-                while let Some(open) = (at + 1..toks.len()).find(|i| matches!(toks[*i].text.as_str(), "(" | "{" | ";")).filter(|i| toks[*i].text == "(") {
-                    at = close_of(toks, open)? + 1;
-                    if toks.get(at).is_none_or(|t| t.text != ",") {
-                        break;
-                    }
-                }
-            }
-            if toks.get(at).is_some_and(|t| t.text == "{") {
-                return Some((at, close_of(toks, at)?));
-            }
+            return Some((at, close_of(toks, at)?));
         }
         k += 1;
     }
     None
+}
+
+/// The `{` of the body of the function whose parameters end at `close`; None when it has none.
+fn body_after(toks: &[Tok], close: usize) -> Option<usize> {
+    let mut at = close + 1;
+    while toks.get(at).is_some_and(|t| t.text == "const") {
+        at += 1;
+    }
+    // A constructor's members before its body: `: Base(a), m_p(0)`.
+    if toks.get(at).is_some_and(|t| t.text == ":") {
+        while let Some(open) = (at + 1..toks.len()).find(|i| matches!(toks[*i].text.as_str(), "(" | "{" | ";")).filter(|i| toks[*i].text == "(") {
+            at = close_of(toks, open)? + 1;
+            if toks.get(at).is_none_or(|t| t.text != ",") {
+                break;
+            }
+        }
+    }
+    toks.get(at).is_some_and(|t| t.text == "{").then_some(at)
+}
+
+/// The other functions `toks` defines, between `from` and `to`: helpers, and those written in a
+/// class (`class`), which the compiler puts into the function that uses them. Each by its name and
+/// its body's braces.
+fn inlines(toks: &[Tok], from: usize, to: usize, class: Option<&str>, out: &mut Vec<(String, usize, usize)>) {
+    let mut k = from;
+    while k < to {
+        match toks[k].text.as_str() {
+            "struct" | "class" | "union" => {
+                let open = (k + 1..to).take_while(|&i| !matches!(toks[i].text.as_str(), ";" | "(" | "*" | ")" | "=")).find(|&i| toks[i].text == "{");
+                if let Some(open) = open
+                    && let Some(close) = close_of(toks, open)
+                {
+                    let name = toks.get(k + 1).filter(|n| n.class == Class::Ident).map(|n| n.text.as_str());
+                    inlines(toks, open + 1, close, name, out);
+                    k = close;
+                }
+            }
+            "(" => {
+                let Some(close) = close_of(toks, k) else { return };
+                let body = body_after(toks, close).filter(|&b| k > from && b < to).and_then(|b| Some((b, close_of(toks, b)?)));
+                k = close;
+                if let Some((open, end)) = body {
+                    // `operator=(`: its sign is its name's end.
+                    let paren = open_of(toks, close).unwrap_or(close);
+                    let start = (from..paren).rev().find(|&i| toks[i].class == Class::Ident).unwrap_or(paren);
+                    let tilde = start > from && toks[start - 1].text == "~";
+                    let name: String = toks[start - usize::from(tilde)..paren].iter().map(|t| t.text.as_str()).collect();
+                    out.push((class.map_or_else(|| name.clone(), |c| format!("{c}::{name}")), open, end));
+                    k = end;
+                }
+            }
+            // `extern "C" {` is no scope of its own.
+            "{" if k == 0 || toks[k - 1].class != Class::Text => k = close_of(toks, k).unwrap_or(to),
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+/// One of the inline functions beside the definition whose body opens at `main`, of those that can
+/// be in it: made without being named (a constructor, a destructor, an operator), or named elsewhere.
+fn an_inline(toks: &[Tok], main: usize, rng: &mut Rng) -> Option<(String, usize, usize)> {
+    let mut all = Vec::new();
+    inlines(toks, 0, toks.len(), None, &mut all);
+    all.retain(|(name, open, _)| {
+        let own = name.rsplit("::").next().unwrap_or(name);
+        let unsaid = own.starts_with(['~']) || own.starts_with("operator") || name.split("::").next() == Some(own) && name.contains("::");
+        *open != main && own != COPY_NAME && (unsaid || toks.iter().filter(|t| t.text == own).count() > 1)
+    });
+    (!all.is_empty()).then(|| all.swap_remove(rng.below(all.len())))
 }
 
 pub(super) const KEYWORDS: &[&str] = &[
@@ -1012,9 +1078,19 @@ fn memory_copies(toks: &[Tok], open: usize, close: usize) -> Vec<(usize, usize, 
 }
 
 /// One rewrite of `code`'s definition of one of `names`, of `kind`: what it did and the new code.
+/// One in [`INLINE_SHARE`] is of an inline function beside it instead.
 pub(super) fn rewrite(code: &str, names: &[String], kind: Kind, types: &Types, rng: &mut Rng) -> Option<(String, String)> {
     let (mut toks, tail) = lex(code);
-    let (open, close) = body(&toks, names)?;
+    let (mut open, mut close) = body(&toks, names)?;
+    let mut within = String::new();
+    // A helper to copy through goes before a definition, which a class has no room for.
+    if kind != Kind::InlineHelper
+        && let Some(other) = an_inline(&toks, open, rng)
+        && rng.below(INLINE_SHARE) == 0
+    {
+        within = format!("in {}: ", other.0);
+        (open, close) = (other.1, other.2);
+    }
     let said = match kind {
         // Tried from its own list, all at once ([`Locals`]).
         Kind::LocalsOrder => return None,
@@ -1316,7 +1392,7 @@ pub(super) fn rewrite(code: &str, names: &[String], kind: Kind, types: &Types, r
         }
     };
     let out = join(&toks, &tail);
-    (out != code).then_some((said, out))
+    (out != code).then_some((within + &said, out))
 }
 
 #[cfg(test)]
@@ -1384,6 +1460,21 @@ mod tests {
         let (said, now) =
             (1..200).find_map(|n| rewrite(code, &["T".to_string()], Kind::StatementOrder, &Types::default(), &mut Rng::new(n))).expect("a rewrite");
         assert!(now.contains(": Base(a, (1 + 2)), x(0)") && now.find("y = 2") < now.find("x = a"), "{said}: {now}");
+    }
+
+    /// The inline code a function uses is rewritten too, a class's constructors, destructor and
+    /// operators and the functions it names, and never one it can't have in it.
+    #[test]
+    fn the_inline_code_beside_a_function_is_rewritten_too() {
+        let code = "extern \"C\" { int z, y; }\nstruct D { int a, b; };\nclass Str : public D\n{\npublic:\n    D *p;\n    Str() : p(0) { a = 1; b = 2; }\n    ~Str() { a = 3; b = 4; }\n    Str &operator=(const Str &o) { a = o.a; b = o.b; return *this; }\n    void Used() const { z = 5; p->a = 6; }\n    void Unused() { a = 7; b = 8; }\n    void Declared(int);\n};\nstatic __inline void Help(D *d) { z = 9; y = 10; }\nvoid F(Str *s)\n{\n    s->Used();\n    Help(s->p);\n}\n";
+        let said: BTreeSet<String> = (1..400)
+            .filter_map(|n| rewrite(code, &names(), Kind::StatementOrder, &Types::default(), &mut Rng::new(n)))
+            .map(|(said, out)| {
+                assert!(out.contains("a = 7; b = 8;") && out.contains(": p(0) {"), "{out}");
+                said.split(": put").next().unwrap_or_default().to_string()
+            })
+            .collect();
+        assert_eq!(said.into_iter().collect::<Vec<_>>(), ["in Help", "in Str::Str", "in Str::Used", "in Str::operator=", "in Str::~Str"]);
     }
 
     /// Operands swap only where the operator binds them alone: `x - a + b` keeps its order.
@@ -1522,7 +1613,8 @@ mod tests {
         for e in std::env::var("CRAFT_ANYTHING_QUICK_ENTRIES").unwrap().split(',') {
             let entry = u64::from_str_radix(e.trim_start_matches("0x"), 16).unwrap();
             let next = sm::next_function(&folder, &|x| x != entry).unwrap().unwrap();
-            let code = sm::brief(&folder, &next).unwrap().current.unwrap();
+            let given = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap();
+            let code = sm::with_inline(&given, &sm::brief(&folder, &next).unwrap().current.unwrap());
             let quick = Quick::open(&folder, &next, 3, std::sync::Arc::new(|| false)).unwrap();
             let score = |c: &str, w: usize| quick.score(c, w);
             let at = quick.score(&code, 0).unwrap();

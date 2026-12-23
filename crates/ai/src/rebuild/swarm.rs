@@ -563,7 +563,6 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
             let mut rng = permuter::Rng::new(next.entry ^ u64::from(again));
             let names: Vec<String> = job.names.to_vec();
-            let mut build = |c: &str| attempt(c);
             let stopping = || quiet.load(Ordering::SeqCst) || cancel.is_cancelled();
             let mut kept = |t: &permuter::Tried| {
                 if let Some((m, o)) = t.score {
@@ -579,8 +578,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let quick = Quick::open(folder, &next, PERMUTER_WORKERS, Arc::new(move || halt.is_cancelled()))
                 .map_err(|e| log::warn!("the permuter builds the whole program for each version: {}", e.message))
                 .ok();
-            // The helpers its answers brought are its own C too, though matched.h has them.
-            let code = sm::with_helpers(&declarations, &code);
+            // What the compiler puts into it is its C too, though matched.h has it.
+            let code = sm::with_inline(&declarations, &code);
+            let mut build = |c: &str| attempt(&sm::without_given(&declarations, c));
             let score = |code: &str, worker: usize| quick.as_ref().and_then(|q| q.score(code, worker));
             let hooks = permuter::Hooks {
                 reorder,
@@ -590,7 +590,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 stop: &stopping,
                 kept: &mut kept,
             };
-            let run = permuter::run(&code, from, &names, passes, &mut rng, hooks);
+            let mut run = permuter::run(&code, from, &names, passes, &mut rng, hooks);
+            run.code = run.code.map(|c| sm::without_given(&declarations, &c));
             // A better order is noted beside the project's own split, for every function's work.
             if let Some(t) = run.kept().into_iter().rfind(|t| t.kind == permuter::Kind::LocalsOrder)
                 && let Some((m, o)) = t.score
@@ -635,14 +636,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     b.first_difference = sm::every_difference(folder, next.entry);
                     b.next.score = now.as_ref().map(|(s, _)| *s);
                     let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts);
-                    let more = smm::second_pass_text(
-                        from_first.as_ref().map(|(s, _)| *s),
-                        from_first.as_ref().map(|(_, c)| c.as_str()),
-                        job.first,
-                        permuted.as_ref(),
-                        &job.brief.declarations,
-                        &b.declarations,
-                    );
+                    let more =
+                        smm::second_pass_text(from_first.as_ref().map(|(s, _)| *s), job.first, permuted.as_ref(), &job.brief.declarations, &b.declarations);
                     let tried = smm::tried_text(records, &split.module, next.entry, b.current.as_deref());
                     Some((t + &tried + &more + &looks_first + smm::START_FROM_IT, b, more))
                 }
