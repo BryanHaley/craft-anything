@@ -1294,7 +1294,20 @@ pub(super) fn build_answer(
     let code = settled.as_deref().unwrap_or(code);
     let before = sm::Saved::take(folder, source);
     let as_given = next.clone();
-    let (built, changed) = build_as_written(call, folder, next, source, code, names);
+    let (mut built, mut changed) = build_as_written(call, folder, next, source, code, names);
+    let unnamed = match &built {
+        Built::Failed(why) => without_union_names(code, why),
+        _ => None,
+    };
+    if let Some(unnamed) = unnamed
+        && before.put_back().is_ok()
+    {
+        *next = as_given.clone();
+        (built, changed) = build_as_written(call, folder, next, source, &unnamed, names);
+        if matches!(&built, Built::Scored { broke, .. } if broke.is_empty()) {
+            return (built, None);
+        }
+    }
     let conflicts = match &built {
         Built::Failed(_) => true,
         Built::Scored { broke, .. } => !broke.is_empty(),
@@ -1317,6 +1330,19 @@ pub(super) fn build_answer(
         (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
         (built, _) => (built, None),
     }
+}
+
+/// `code` without the names of unions that its compiler says a structure hasn't got: a system's
+/// header names them (`u1`, `s2`) only for a compiler that can't do without, and their members are
+/// the structure's own. FDNY's builder wrote `desc.u1.lPitch`, was told, and wrote `desc.u2` next.
+fn without_union_names(code: &str, why: &str) -> Option<String> {
+    let said = regex::Regex::new(r"C2039: '([us]\d)' : is not a member of '").ok()?;
+    let mut out = code.to_string();
+    for name in said.captures_iter(why).map(|c| c[1].to_string()).collect::<BTreeSet<_>>() {
+        let used = regex::Regex::new(&format!(r"(\.|->)\s*{name}\s*\.\s*")).ok()?;
+        out = used.replace_all(&out, "$1").into_owned();
+    }
+    (out != code).then_some(out)
 }
 
 /// [`build_answer`]'s build of `code` as it is, and the shared declarations it changed.
@@ -3069,6 +3095,10 @@ mod tests {
         let link = json!({"built": false, "undefined": ["__i"], "why": "ld.lld: error: undefined symbol: __i\n>>> referenced by D:\\x\\a.c\n>>>               build-hybrid/c_100260e0.reached.o:(.text+0x1c)\n>>>               build-hybrid/c_10001000.kept.o:(.text+0x2)"});
         assert_eq!(unlinked(&link, &BTreeMap::from([("0x10001000".to_string(), 0)])), ["0x100260e0"]);
         assert!(unlinked(&json!({"built": true}), &BTreeMap::new()).is_empty());
+        let said = "x.c(3) : error C2039: 'u1' : is not a member of '_DESC'\nx.c(4) : error C2039: 's2' : is not a member of '_DESC'";
+        let code = "int f(void) { d.u1.lPitch = p->u1 . n; d.s2.a = d.u3.b; return u1.c; }";
+        assert_eq!(without_union_names(code, said).as_deref(), Some("int f(void) { d.lPitch = p->n; d.a = d.u3.b; return u1.c; }"));
+        assert_eq!(without_union_names(code, "x.c(3) : error C2039: 'lPitch' : is not a member of '_DESC'"), None);
         let had = |best, permuted, permuter| permuter_had(&Tried { best, permuted, permuter, ..t("best kept", 2, 8) });
         assert!(had(Some((46, 190)), Some((46, 190)), 0) && !had(Some((47, 190)), Some((46, 190)), PERMUTER) && !had(Some((46, 190)), None, 0));
         assert!(!had(Some((61, 62)), Some((61, 62)), 0) && had(Some((61, 62)), Some((61, 62)), PERMUTER));
