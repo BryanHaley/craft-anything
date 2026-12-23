@@ -1101,7 +1101,8 @@ const BRIEF: u32 = 7;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
-const PERMUTER: u32 = 1;
+/// 2: to move a statement past several others at once.
+const PERMUTER: u32 = 2;
 
 /// Times a split is built again without the functions that kept it from linking.
 const UNLINKED: usize = 8;

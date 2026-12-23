@@ -472,7 +472,21 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
             }
         }
     }
+    let headers = (language.name == "C").then(|| super::headers::headers_of(folder, load_record(folder).ok().flatten().as_ref(), std::iter::empty()));
+    if let Some(h) = headers {
+        out = tagged(&out, |name| h.members_of(name).is_some());
+    }
     format!("{externs}{out}")
+}
+
+/// `source` with `struct` before each of the system's structures it names by tag alone, as C needs:
+/// Ghidra writes `_SYSTEMTIME local_10;`. `is_structure` knows them.
+fn tagged(source: &str, is_structure: impl Fn(&str) -> bool) -> String {
+    let Ok(re) = regex::Regex::new(r"(struct\s+|union\s+)?\b(_[A-Z][A-Z0-9_]{2,})\b") else { return source.to_string() };
+    let known: BTreeSet<&str> = re.captures_iter(source).filter_map(|c| c.get(2)).map(|m| m.as_str()).collect();
+    let known: BTreeSet<&str> = known.into_iter().filter(|n| is_structure(n)).collect();
+    re.replace_all(source, |c: &regex::Captures<'_>| if known.contains(&c[2]) && c.get(1).is_none() { format!("struct {}", &c[2]) } else { c[0].to_string() })
+        .into_owned()
 }
 
 /// The library functions the split at `folder` builds from C that doesn't match: taken for the
@@ -2992,6 +3006,12 @@ mod tests {
         let own = "int __stdcall sub_43d300(int);";
         assert_eq!(after(&format!("{own}\nint sub_43d330(void) {{ return Each(sub_43d300); }}\n")), [own]);
         assert!(after("int sub_43d330(void) { return Each(DAT_0043d300); }\n").is_empty());
+    }
+
+    #[test]
+    fn a_structure_named_by_its_tag_is_said_to_be_one() {
+        let out = tagged("int f(void) { _SYSTEMTIME a; struct _SYSTEMTIME *b; b = (_SYSTEMTIME *)&a; return _DAT_1 + _OTHER; }", |n| n == "_SYSTEMTIME");
+        assert_eq!(out, "int f(void) { struct _SYSTEMTIME a; struct _SYSTEMTIME *b; b = (struct _SYSTEMTIME *)&a; return _DAT_1 + _OTHER; }");
     }
 
     #[test]

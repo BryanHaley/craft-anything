@@ -243,15 +243,19 @@ pub(super) fn run(code: &str, from: (u64, u64), names: &[String], passes: u32, r
     let mut tried: Vec<Tried> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::from([code.to_string()]);
     let locals = Locals::of(code, names).filter(|_| reorder);
-    let mut orders =
-        locals.iter().flat_map(|l| l.orders(DEFAULT_TRIES).into_iter().map(|o| (l.declared(&o), l.with_order(&o)))).collect::<Vec<_>>().into_iter();
+    let orders = locals
+        .iter()
+        .flat_map(|l| l.orders(DEFAULT_TRIES).into_iter().map(|o| (Kind::LocalsOrder, format!("declared them as {}", l.declared(&o)), l.with_order(&o))));
+    // Then each statement at each place it can go, where a version costs little.
+    let places = if quick.is_some() { moves(code, names) } else { Vec::new() };
+    let mut orders = orders.chain(places.into_iter().map(|(said, code)| (Kind::StatementOrder, said, code))).collect::<Vec<_>>().into_iter();
     let left = |tried: &[Tried]| usize::try_from(passes).unwrap_or(usize::MAX).saturating_sub(tried.len());
     let mut astray = 0;
     while left(&tried) > 0 && !stop() && best.0.0 != best.0.1 {
         let size = if quick.is_some() { BATCH.min(left(&tried)) } else { 1 };
         let mut batch: Vec<Version> = Vec::new();
         while batch.len() < size {
-            let next = orders.next().map(|(s, code)| Version { kind: Kind::LocalsOrder, said: vec![format!("declared them as {s}")], code }).or_else(|| {
+            let next = orders.next().map(|(kind, said, code)| Version { kind, said: vec![said], code }).or_else(|| {
                 (0..TRIES_PER_PASS * if quick.is_some() { DEEPEST } else { 1 }).find_map(|n| {
                     let kind = Kind::any(rng);
                     let (said, code) = rewrite(&now.0, names, kind, &types, rng)?;
@@ -739,6 +743,52 @@ fn declares(toks: &[Tok], from: usize) -> bool {
         k += 1;
     }
     toks.get(k).is_some_and(|n| n.class == Class::Ident) && toks.get(k + 1).is_some_and(|n| matches!(n.text.as_str(), "=" | ";" | "," | "["))
+}
+
+/// The most versions [`moves`] makes.
+const MOVES: usize = 200;
+
+/// `code` with one statement of a run moved past two or more others, once for each place it can
+/// go: neighbours are swapped at random, and FDNY's sub_100055d0, whose one counter was to be set
+/// two statements sooner, wasn't finished by a thousand of those.
+fn moves(code: &str, names: &[String]) -> Vec<(String, String)> {
+    let (toks, tail) = lex(code);
+    let Some((open, close)) = body(&toks, names) else { return Vec::new() };
+    let mut blocks = Vec::new();
+    runs(&toks, open, close, &mut blocks);
+    let mut out = Vec::new();
+    for run in &blocks {
+        let of: Vec<_> = run.iter().map(|s| effects(&toks, *s)).collect();
+        // Whether two may change places: as neighbours do.
+        let free = |i: usize, j: usize| {
+            let ((ua, wa, ca, la), (ub, wb, cb, lb)) = (&of[i], &of[j]);
+            run[i].declares == run[j].declares && !la && !lb && !ca && !cb && wa.is_disjoint(ub) && wb.is_disjoint(ua)
+        };
+        for i in 0..run.len() {
+            let up = (0..i).rev().take_while(|&j| free(j, i));
+            let down = (i + 1..run.len()).take_while(|&j| free(i, j));
+            for j in up.chain(down).filter(|j| j.abs_diff(i) > 1) {
+                if out.len() == MOVES {
+                    return out;
+                }
+                let mut order: Vec<usize> = (0..run.len()).collect();
+                let moved = order.remove(i);
+                order.insert(j, moved);
+                let mut now = toks[..run[0].from].to_vec();
+                for (place, &k) in order.iter().enumerate() {
+                    let at = now.len();
+                    now.extend_from_slice(&toks[run[k].from..=run[k].to]);
+                    // Each place keeps its own blanks.
+                    now[at].before.clone_from(&toks[run[place].from].before);
+                }
+                now.extend_from_slice(&toks[run[run.len() - 1].to + 1..]);
+                let (side, by) = if j < i { ("before", j) } else { ("after", j) };
+                let said = format!("put `{}` {side} `{}`", said_of(&toks, run[i].from, run[i].to), said_of(&toks, run[by].from, run[by].to));
+                out.push((said, join(&now, &tail)));
+            }
+        }
+    }
+    out
 }
 
 /// What a statement uses, what it writes, and whether it calls or leaves.
@@ -1396,6 +1446,18 @@ mod tests {
         let code = "void F(int *p, int *q)\n{\n    p[0] = 1;\n    q[0] = 2;\n}\n";
         let (_, out) = rewrite(code, &names(), Kind::StatementOrder, &Types::default(), &mut rng).expect("a swap");
         assert!(out.find("q[0] = 2;") < out.find("p[0] = 1;"), "{out}");
+    }
+
+    #[test]
+    fn a_statement_is_moved_to_each_place_it_can_go() {
+        let code = "int F(int *p)\n{\n    int a = 0;\n    int *q = p + 4;\n    int i = 9;\n    int b = 0;\n    int c = b;\n    g();\n    return a;\n}\n";
+        let all = moves(code, &names());
+        assert!(all.iter().any(|(_, c)| c.contains("int a = 0;\n    int b = 0;\n    int *q = p + 4;\n    int i = 9;\n    int c = b;")), "{all:?}");
+        // Never past what it uses or what uses it, a call, or a return.
+        for (_, c) in &all {
+            assert!(c.find("int b = 0") < c.find("int c = b") && c.find("g();") < c.find("return a") && c.find("int a = 0") < c.find("g();"), "{c}");
+        }
+        assert!(moves("int F(int a)\n{\n    a = 1;\n    g(a);\n    a = 2;\n    return a;\n}\n", &names()).is_empty());
     }
 
     /// A run keeps only what scores better, and stops at a match.
