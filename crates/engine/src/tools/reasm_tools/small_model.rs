@@ -587,6 +587,7 @@ fn bare_address(name: &str) -> Option<u64> {
 /// builder called LogLastError `_10002040`, then `__imp__10002040`, and neither linked. Its own
 /// declarations of those go, as they are of a pointer there and not of the function.
 pub fn call_by_name(folder: &Path, answer: &mut Answer) {
+    declare_functions(folder, answer);
     let bare: Vec<(String, u64)> = identifiers(&answer.definition).into_iter().filter_map(|w| Some((w.to_string(), bare_address(w)?))).collect();
     if bare.is_empty() {
         return;
@@ -606,6 +607,41 @@ pub fn call_by_name(folder: &Path, answer: &mut Answer) {
             let text = known.declaration.clone().unwrap_or_else(|| format!("int {}();", known.name));
             answer.declarations.push((key, text));
         }
+    }
+}
+
+/// Declare as functions those of the program an answer gives to another by address
+/// (`DirectDrawEnumerateA(FUN_10003e60, 0)`): undeclared, C takes such a name only where it is
+/// called, and declared as a variable, what is passed is what lies at the function. FDNY's answers
+/// and the decompiler's drafts did both.
+fn declare_functions(folder: &Path, answer: &mut Answer) {
+    let at = |w: &str| w.strip_prefix("L_").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| address_in_name(w).filter(|_| !w.starts_with(['D', 'A'])));
+    let named: Vec<(String, u64)> =
+        identifiers(&answer.definition).into_iter().filter(|w| *w != answer.symbol).filter_map(|w| Some((w.to_string(), at(w)?))).collect();
+    if named.is_empty() {
+        return;
+    }
+    let Ok(manifest) = load_manifest(folder) else { return };
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared = items(&header);
+    for (name, at) in named {
+        let Some(function) = manifest.functions.iter().find(|f| f.entry == at) else { continue };
+        let Ok(called) = regex::Regex::new(&format!(r"\b{name}\s*\(")) else { continue };
+        let Ok(any) = regex::Regex::new(&format!(r"\b{name}\b")) else { continue };
+        let Ok(pointer) = regex::Regex::new(&format!(r"\*\s*(?:const\s+)?{name}\s*\)")) else { continue };
+        let passed = any.find_iter(&answer.definition).count() > called.find_iter(&answer.definition).count();
+        let key = format!("decl {name}");
+        let given = answer.declarations.iter().find(|(k, _)| *k == key).map(|(_, t)| t.as_str());
+        let now = given.or_else(|| declared.iter().find(|i| i.key == key).map(|i| &header[i.start..i.end]));
+        if !passed || now.is_some_and(|t| !pointer.is_match(t)) {
+            continue;
+        }
+        let convention = super::hybrid::calling_convention_of(&folder.join(&function.file));
+        let convention = convention.as_deref().and_then(|c| c.split([':', ' ']).next()).filter(|c| c.starts_with("__")).unwrap_or("__cdecl").to_string();
+        answer.declarations.retain(|(k, _)| *k != key);
+        answer.declarations.push((key, format!("int {convention} {name}();")));
+        answer.renames.remove(&name);
+        answer.addresses.insert(name, at);
     }
 }
 
@@ -801,10 +837,10 @@ pub(super) fn type_named(key: &str) -> Option<&str> {
 /// Take out of an answer the types the system's headers in place already define: given again, even
 /// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
 /// So with a header the compiler hasn't got: `d3d7.h`, included beside the D3D.h that is in place,
-/// stopped every file of the split. So with their functions, declared as pointers to one, as `lstrcpyA` was; one given an address
-/// is the program's own. Returns the keys they were kept under.
+/// stopped every file of the split. So with their functions, declared as pointers to one, as `lstrcpyA` was; one given
+/// an address (`/* 0x10009336 */`, where the program jumps to it) is linked there. Returns the keys they were kept under.
 pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
-    let function = |k: &str| k.strip_prefix("decl ").filter(|n| *n != answer.symbol && !answer.renames.contains_key(*n)).map(str::to_string);
+    let function = |k: &str| k.strip_prefix("decl ").filter(|n| *n != answer.symbol).map(str::to_string);
     let types: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
     let functions: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| function(k)).collect();
     let included = |k: &str| k.strip_prefix("#include").map(|n| n.trim().trim_matches(['<', '>', '"']).to_string());
@@ -825,6 +861,7 @@ pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> 
         .map(|(k, _)| k.clone())
         .collect();
     answer.declarations.retain(|(k, _)| !theirs.contains(k));
+    answer.renames.retain(|n, _| !theirs.contains(&format!("decl {n}")));
     theirs
 }
 
@@ -833,20 +870,39 @@ pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> 
 /// and guessed again.
 pub fn members_said(folder: &Path, errors: &str) -> String {
     /// The structures said, and how much of each one's members.
-    const SAID: usize = 2;
+    const SAID: usize = 3;
     const MEMBERS_BYTES: usize = 1_600;
     let Ok(re) = regex::Regex::new(r"C2039: '\w+' : is not a member of '(\w+)'") else { return String::new() };
     let names: BTreeSet<&str> = re.captures_iter(errors).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
-    if names.is_empty() {
+    // A type or constant of the system's by a name it hasn't got (LPD3DENUMDESCA).
+    let Ok(re) = regex::Regex::new(r"C20(?:65: '|61: syntax error : identifier ')([A-Z][A-Z0-9_]{5,})'") else { return String::new() };
+    let unknown: BTreeSet<&str> = re.captures_iter(errors).filter_map(|c| c.get(1)).map(|m| m.as_str()).filter(|n| address_in_name(n).is_none()).collect();
+    if names.is_empty() && unknown.is_empty() {
         return String::new();
     }
     let own = super::hybrid::strip_comments(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default());
     let record = load_record(folder).ok().flatten();
     let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
     let mut out = String::new();
-    for name in names.into_iter().take(SAID) {
+    let mut said = 0;
+    for name in names {
+        if said == SAID {
+            break;
+        }
         if let Some(members) = super::headers::members_in(&own, name).or_else(|| headers.members_of(name)) {
-            out.push_str(&format!("The members of {name}: {}\n", cut(&members, MEMBERS_BYTES)));
+            // A union without a name has its members for the structure's own.
+            let unnamed = if members.contains("};") { " (those in braces with no name after them are its own too: `x.member`)" } else { "" };
+            out.push_str(&format!("The members of {name}{unnamed}: {}\n", cut(&members, MEMBERS_BYTES)));
+            said += 1;
+        } else if let Some(methods) = name.strip_suffix("Vtbl").and_then(|n| headers.methods_of(n)) {
+            out.push_str(&format!("The methods of {}: {}\n", name.trim_end_matches("Vtbl"), cut(&methods.join(", "), MEMBERS_BYTES)));
+            said += 1;
+        }
+    }
+    for name in unknown.into_iter().take(SAID) {
+        let like = headers.names_like(name);
+        if !like.is_empty() {
+            out.push_str(&format!("The headers have no {name}; they have {}.\n", like.join(", ")));
         }
     }
     out
@@ -2915,6 +2971,27 @@ mod tests {
             "void f(void) { g(); int (__stdcall *p)(int); unsigned int n; p(n); }",
             "void f(void) { g(); { int (__stdcall *p)(int); unsigned int n; p(n); }}",
         );
+    }
+
+    #[test]
+    fn a_function_given_by_address_is_declared_as_one() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "int (__cdecl *FUN_0043d300)();\n").unwrap();
+        let after = |code: &str| {
+            let mut a = parse_answer(code, &["sub_43d330"]).unwrap();
+            call_by_name(d.path(), &mut a);
+            a.declarations.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+        };
+        for name in ["FUN_0043d300", "L_0043d300"] {
+            let out = after(&format!("int sub_43d330(void) {{ return Each({name}, 0); }}\n"));
+            assert!(out.len() == 1 && out[0].starts_with("int __") && out[0].ends_with(&format!(" {name}();")), "{out:?}");
+        }
+        assert!(after("int sub_43d330(void) { return FUN_0043d300(1); }\n").is_empty(), "only called");
+        let own = "int __stdcall sub_43d300(int);";
+        assert_eq!(after(&format!("{own}\nint sub_43d330(void) {{ return Each(sub_43d300); }}\n")), [own]);
+        assert!(after("int sub_43d330(void) { return Each(DAT_0043d300); }\n").is_empty());
     }
 
     #[test]

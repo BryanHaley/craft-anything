@@ -128,7 +128,11 @@ pub(super) fn members_in(text: &str, name: &str) -> Option<String> {
             };
             depth == 0
         })?;
-        Some(body[..end].split_whitespace().collect::<Vec<_>>().join(" "))
+        // The names Microsoft's headers give an unnamed union or structure only where a compiler
+        // can't do without: FDNY's builder read `DUMMYUNIONNAMEN(1)` as a member `u1`, three times.
+        let unnamed = regex::Regex::new(r"\s*\bDUMMY(?:UNION|STRUCT)NAME(?:N?\(\d+\)|\d*)").ok()?;
+        let one_line = body[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(unnamed.replace_all(&one_line, "").into_owned())
     })
 }
 
@@ -177,6 +181,28 @@ impl Headers {
             out.len() == names.len()
         });
         out
+    }
+
+    /// The names in the headers in place nearest to one they haven't got: those that begin most like
+    /// it, no fewer than half of it, the shortest of them first.
+    pub fn names_like(&self, name: &str) -> Vec<String> {
+        const SHOWN: usize = 6;
+        let mut found: BTreeSet<(std::cmp::Reverse<usize>, usize, String)> = BTreeSet::new();
+        self.read(|text| {
+            for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                let alike = word.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
+                if alike * 2 >= name.len() && word != name {
+                    found.insert((std::cmp::Reverse(alike), word.len(), word.to_string()));
+                }
+            }
+            false
+        });
+        found.into_iter().take(SHOWN).map(|(_, _, w)| w).collect()
+    }
+
+    /// The methods of the interface `name`, in the order of its table.
+    pub fn methods_of(&self, name: &str) -> Option<Vec<String>> {
+        self.interfaces().remove(name).map(|m| m.into_iter().map(|m| m.name).collect())
     }
 
     /// Whether the compiler has a header of that name, in a folder of its own or the split's.
@@ -579,12 +605,14 @@ mod tests {
         std::fs::write(d.path().join("Top.h"), "#include \"base.h\"\nvoid Take(struct _DESC2 *d);\nstruct _DESC { int old; };\n").unwrap();
         std::fs::write(
             d.path().join("base.h"),
-            "typedef struct _DESC2 {\n  int dwSize; /* its size */\n  union { int lPitch; int dwLinear; } U(1);\n} DESC2;\n",
+            "typedef struct _DESC2 {\n  int dwSize; /* its size */\n  union { int lPitch; int dwLinear; } DUMMYUNIONNAMEN(1);\n} DESC2;\n",
         )
         .unwrap();
         let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
-        assert_eq!(h.members_of("_DESC2").as_deref(), Some("int dwSize; union { int lPitch; int dwLinear; } U(1);"));
+        assert_eq!(h.members_of("_DESC2").as_deref(), Some("int dwSize; union { int lPitch; int dwLinear; };"));
         assert_eq!(h.members_of("_DES"), None);
+        assert_eq!(h.names_like("DESC3"), ["DESC2"]);
+        assert!(h.names_like("Nothing").is_empty());
     }
 
     #[test]

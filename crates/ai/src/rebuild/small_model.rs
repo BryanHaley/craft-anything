@@ -1095,7 +1095,9 @@ pub(super) struct Tried {
 /// 4: the types of the objects they are called on, and the text of its strings.
 /// 5: which of the functions it calls take a variable number of arguments.
 /// 6: where an array named at one of its fields starts, and the settled types declared for it.
-const BRIEF: u32 = 6;
+/// 7: with an error, the real members, methods and names of the headers' for those it guessed, and
+/// the functions it gives to others declared for it.
+const BRIEF: u32 = 7;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
