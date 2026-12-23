@@ -194,6 +194,7 @@ fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
     let made = search(s, &want, limits, &|exact, left, n| eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32()));
     let mut res = BTreeMap::new();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    eprintln!("after callees: {}", made.iter().filter(|f| !f.after.is_empty()).count());
     for f in made {
         let _ = std::fs::write(dir.join(format!("{:08x}.cpp", f.entry)), &f.text);
         for m in &f.moves {

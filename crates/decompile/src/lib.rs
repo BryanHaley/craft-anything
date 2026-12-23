@@ -15,6 +15,7 @@ pub mod run;
 pub mod scope;
 pub mod score;
 pub mod search;
+pub mod seen;
 pub mod shape;
 pub mod split;
 pub mod ssa;

@@ -52,6 +52,14 @@ pub enum Kind {
     Regroup,
     /// `x > 0` and `x >= 1`.
     Edge,
+    /// `c ? a : b` and `!c ? b : a`.
+    Flip,
+    /// A condition's variable holds the opposite.
+    Negate,
+    /// A variable that's only used changed is changed first.
+    Reuse,
+    /// What was just stored is read back from memory, not from a variable.
+    Reload,
     /// A variable with or without a sign.
     Sign,
     /// A variable of the full width.
@@ -65,16 +73,16 @@ pub enum Kind {
 }
 
 use Kind::{
-    Both, Choose, Commute, Declare, Edge, Fields, First, Gives, Inline, IntoElse, Invert, InvertTail, LeaveEarly, Merge, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Repeat, Sign, Swap,
+    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, LeaveEarly, Merge, Negate, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Swap,
     Turn, TwoReturns, Widen,
 };
 
 /// Moves on a statement.
-const STATEMENT: &[Kind] = &[Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields];
+const STATEMENT: &[Kind] = &[Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields, Reuse, Reload];
 /// Moves on an expression.
-const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge];
+const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
 /// Moves on a variable.
-const VARIABLE: &[Kind] = &[Sign, Widen, Declare, Merge];
+const VARIABLE: &[Kind] = &[Sign, Widen, Declare, Merge, Negate];
 
 /// A move and where: a list of statements and a place in it, an expression, or a variable; and
 /// which of several ways.
@@ -110,7 +118,7 @@ pub fn places(s: &Source) -> Vec<(Move, f32)> {
         before += n;
     }
     let mut n = 0u32;
-    crate::tree::each_expr(&s.body, &mut |e| n += u32::from(matches!(e, Expr::Bin(..))));
+    crate::tree::each_expr(&s.body, &mut |e| n += u32::from(matches!(e, Expr::Bin(..) | Expr::Choose(..))));
     for i in 0..n {
         out.extend(EXPRESSION.iter().map(|k| (Move { kind: *k, list: 0, at: i, way: 0 }, i as f32 / n as f32)));
     }
@@ -144,8 +152,8 @@ pub fn apply(s: &Source, m: Move) -> Done {
     let mut c = s.clone();
     let way = m.way as usize;
     let done = match m.kind {
-        Commute | Regroup | Edge => expression(&mut c, m.kind, m.at, way),
-        Sign | Widen | Declare | Merge => variable(&mut c, m.kind, m.at as usize, way),
+        Commute | Regroup | Edge | Flip => expression(&mut c, m.kind, m.at, way),
+        Sign | Widen | Declare | Merge | Negate => variable(&mut c, m.kind, m.at as usize, way),
         Gives => gives(&mut c, way),
         k => {
             let facts = Facts::of(s);
@@ -434,10 +442,12 @@ fn statement(k: Kind, b: &mut Vec<Stmt>, i: usize, way: usize, last: bool, s: &m
         Choose => choose(b, i, way),
         Turn => turn(b, i, way),
         Fields => fields(b, i, way, s),
+        Reuse => reuse(b, i, way, s, f),
         _ if way > 0 => None,
         First => first(b, i),
         Inline => inline(b, i, s, f),
         Repeat => repeat(b, i, s, f),
+        Reload => reload(b, i, f),
         Rebase => rebase(b, i, f),
         _ => branch(k, b, i, last, s),
     }
@@ -811,9 +821,109 @@ fn turn(b: &mut Vec<Stmt>, i: usize, way: usize) -> Option<bool> {
             x.push(Stmt::If(c.not(), vec![Stmt::Continue], Vec::new()));
             x.extend(y);
         }
-        (0..=4, Stmt::Loop(..) | Stmt::If(..)) => return Some(false),
+        // `if (0 < n) { i = 0; do … while (i < n) }`: a `for` whose first test was worked out.
+        (5, Stmt::If(c, x, y)) if y.is_empty() && matches!(x.last(), Some(Stmt::Loop(Loop::Do, d, _)) if starts(&x[..x.len() - 1], c, d)) => {
+            let Stmt::If(_, mut x, _) = b.remove(i) else { return None };
+            let Some(Stmt::Loop(_, c, body)) = x.pop() else { return None };
+            x.push(Stmt::Loop(Loop::While, c, body));
+            b.splice(i..i, x);
+        }
+        // The same with the counter set before.
+        (6, Stmt::If(c, x, y)) if y.is_empty() && matches!(&x[..], [Stmt::Loop(Loop::Do, d, _)] if starts(&b[..i], c, d)) => {
+            let Stmt::If(_, mut x, _) = b.remove(i) else { return None };
+            let Some(Stmt::Loop(_, c, body)) = x.pop() else { return None };
+            b.insert(i, Stmt::Loop(Loop::While, c, body));
+        }
+        (0..=6, Stmt::Loop(..) | Stmt::If(..)) => return Some(false),
         _ => return None,
     }
+    Some(true)
+}
+
+/// Whether a loop's test comes to `c` with the variables as the statements before set them.
+fn starts(before: &[Stmt], c: &Expr, test: &Expr) -> bool {
+    let mut t = test.clone();
+    let mut any = false;
+    for s in before.iter().rev().take(4) {
+        let Stmt::Set(v, e) = s else { break };
+        if matches!(e, Expr::Num(..)) && uses(&t, *v) {
+            any = true;
+            t.each_mut(&mut |x| {
+                if *x == Expr::Var(*v) {
+                    *x = e.clone();
+                }
+            });
+        }
+    }
+    let turned = if let Expr::Bin(o, a, b) = &t { Expr::Bin(o.swapped(), b.clone(), a.clone()) } else { t.clone() };
+    any && (t == *c || turned == *c)
+}
+
+fn reuse(b: &mut Vec<Stmt>, i: usize, way: usize, s: &Source, f: &Facts) -> Option<bool> {
+    if matches!(b[i], Stmt::Loop(..)) {
+        return None;
+    }
+    let mut found: Vec<(Var, Expr)> = Vec::new();
+    for e in b[i].exprs() {
+        always(e, &mut |x| {
+            if !matches!(x, Expr::Bin(..) | Expr::Un(..) | Expr::At(..)) || calls(x) > 0 {
+                return;
+            }
+            x.each(&mut |v| {
+                if let Expr::Var(v) = v
+                    && *x != Expr::Var(*v)
+                    && !found.iter().any(|y| y.0 == *v && y.1 == *x)
+                {
+                    found.push((*v, x.clone()));
+                }
+            });
+        });
+    }
+    let (v, e) = found.get(way)?.clone();
+    let slot = s.vars.get(v)?;
+    // Set once, before here in the same list, and after here only ever used in this expression.
+    let mine = slot.role == Role::Local && f.sets(v) == 1 && b[..i].iter().any(|s| matches!(s, Stmt::Set(w, _) if *w == v));
+    if !mine || e.ty(&s.vars).size() != slot.ty.size() || e.ty(&s.vars).is_float() != slot.ty.is_float() {
+        return Some(false);
+    }
+    let (mut all, mut inside) = (0, 0);
+    let per = {
+        let mut n = 0;
+        e.each(&mut |x| n += usize::from(*x == Expr::Var(v)));
+        n
+    };
+    crate::tree::each_expr(&b[i..], &mut |x| {
+        all += usize::from(*x == Expr::Var(v));
+        inside += per * usize::from(*x == e);
+    });
+    let before: usize = b[..i].iter().map(|s| { let mut n = 0; crate::tree::each_expr(std::slice::from_ref(s), &mut |x| n += usize::from(*x == Expr::Var(v))); n }).sum();
+    if all != inside || all + before != f.uses(v) as usize || (!pure(&e) && all > per) {
+        return Some(false);
+    }
+    let mut rest = b.split_off(i);
+    replace(&mut rest, &e, &Expr::Var(v));
+    b.push(Stmt::Set(v, e));
+    b.extend(rest);
+    Some(true)
+}
+
+fn reload(b: &mut Vec<Stmt>, i: usize, f: &Facts) -> Option<bool> {
+    let (Stmt::Set(v, e), Some(Stmt::Store(t, a, Expr::Var(w), n)), Some(next)) = (&b[i], b.get(i + 1), b.get(i + 2)) else { return None };
+    let (v, e, t, a, n) = (*v, e.clone(), *t, a.clone(), *n);
+    let mut there = 0;
+    next.exprs().iter().for_each(|x| x.each(&mut |x| there += u32::from(*x == Expr::Var(v))));
+    if *w != v || f.sets(v) != 1 || there == 0 || there + 1 != f.uses(v) || uses(&a, v) || matches!(next, Stmt::Loop(..)) {
+        return None;
+    }
+    b[i + 1] = Stmt::Store(t, a.clone(), e, n);
+    for x in b[i + 2].exprs_mut() {
+        x.each_mut(&mut |x| {
+            if *x == Expr::Var(v) {
+                *x = Expr::At(t, Box::new(a.clone()));
+            }
+        });
+    }
+    b.remove(i);
     Some(true)
 }
 
@@ -846,7 +956,7 @@ fn expression(s: &mut Source, k: Kind, n: u32, way: usize) -> Option<bool> {
     let (mut at, mut done) = (0, None);
     let vars = std::mem::take(&mut s.vars);
     crate::tree::each_expr_mut(&mut s.body, &mut |e| {
-        if matches!(e, Expr::Bin(..)) {
+        if matches!(e, Expr::Bin(..) | Expr::Choose(..)) {
             at += 1;
             if at == n + 1 {
                 done = operate(e, k, way, &vars);
@@ -858,6 +968,22 @@ fn expression(s: &mut Source, k: Kind, n: u32, way: usize) -> Option<bool> {
 }
 
 fn operate(e: &mut Expr, k: Kind, way: usize, vars: &[Slot]) -> Option<bool> {
+    if let Expr::Choose(c, a, b) = e {
+        if k != Flip || way > 1 {
+            return None;
+        }
+        if way == 1 {
+            // `c ? 1 : 0` is the condition itself.
+            if !matches!((&**a, &**b), (Expr::Num(1, _), Expr::Num(0, _))) {
+                return None;
+            }
+            *e = Expr::Cast(INT, c.clone());
+            return Some(true);
+        }
+        std::mem::swap(a, b);
+        **c = std::mem::replace(&mut **c, Expr::num(0)).not();
+        return Some(true);
+    }
     let float = e.parts().iter().any(|p| p.ty(vars).is_float());
     let Expr::Bin(o, a, b) = e else { return None };
     match k {
@@ -954,6 +1080,24 @@ fn variable(s: &mut Source, k: Kind, v: Var, way: usize) -> Option<bool> {
                         && *w == v
                     {
                         *e = Expr::Cast(ty, Box::new(std::mem::replace(e, Expr::num(0))));
+                    }
+                }
+            });
+        }
+        (Negate, Ty::Bool) if way == 0 && slot.role == Role::Local => {
+            crate::tree::each_expr_mut(&mut s.body, &mut |e| {
+                if *e == Expr::Var(v) {
+                    *e = Expr::Var(v).not();
+                } else if matches!(e, Expr::Un(crate::tree::Un::No, x) if matches!(&**x, Expr::Un(crate::tree::Un::No, _))) {
+                    *e = std::mem::replace(e, Expr::num(0)).not().not();
+                }
+            });
+            crate::tree::each_body_mut(&mut s.body, &mut |l| {
+                for x in l {
+                    if let Stmt::Set(w, e) = x
+                        && *w == v
+                    {
+                        *e = std::mem::replace(e, Expr::num(0)).not();
                     }
                 }
             });
