@@ -1850,7 +1850,9 @@ impl Worker {
             }
             _ => {}
         }
-        tried.permuted = tried.best.or(Some(from));
+        // Stopped in the middle, it has its turn again.
+        let stopped = self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled();
+        tried.permuted = tried.best.or(Some(from)).filter(|_| !stopped);
         let (m, o) = tried.best.unwrap_or(from);
         say(format!("Small model mode: {label}: {} rewrites tried, from {} of {} to {m} of {o}.", run.passes, from.0, from.1));
         true
@@ -1871,10 +1873,6 @@ impl Worker {
             if !self.small_model_permute(ws, split, entry, &label, &mut t) {
                 // Not one it can work on: it isn't asked again.
                 t.permuted = t.best;
-            }
-            // Stopped in the middle: it has its turn again.
-            if self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled() {
-                t.permuted = None;
             }
             record.insert(e, t);
             if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
