@@ -60,6 +60,9 @@ x86, x64, ARM, Thumb, ARM64, PowerPC, 68k and MIPS (`tests/it/lift.rs`). Matchin
 functions where 80% of the instructions match, in order. "Strict" compares registers and offsets as
 the harness does.
 
+FDNYFirefighter.exe's own code has 2,864 functions. The split's 2,966 included 102 switch tables
+taken for functions.
+
 400 random functions of FDNYFirefighter.exe's own code, chosen once:
 
 | | compiled | exact functions | exact code | 80%+ |
@@ -72,16 +75,35 @@ the harness does.
 | Search, 10 minutes, first moves | 398 | 218 (54.6%) | 15.5% | 63.2% |
 | Search, callees in front, four more moves | 398 | 230 (57.6%) | 16.5% | 66.4% |
 | The same with structures, callees in front broken (below) | 398 | 230 (57.6%) | 16.5% | 67.2% |
+| Search, 29 minutes, restarts, callees in front mended | 398 | 232 (58.1%) | 16.7% | 67.4% |
 
-rev.ng with its optimiser off has not been run on this program.
+rev.ng on D3DDrv.dll, whose C is converted for this compiler (its headers, the calling conventions
+it notes, and a name for each variable):
+
+| | functions | compiled | exact functions | exact code | 80%+ |
+|---|---|---|---|---|---|
+| rev.ng as it comes | 114 | 108 | 8 (7.0%) | 0.4% | 10.5% |
+| rev.ng, optimiser off | 114 | 110 | 1 (0.9%) | 0.0% | 1.8% |
+| Ours, one pass, the same functions | 114 | 114 | 38 (33.3%) | 10.4% | 51.8% |
+
+"Off" leaves out `gvn`, `early-cse`, `jump-threading`, `licm`, `instsimplify` and `instcombine`.
+`instcombine-noarrays` and its loop passes stay: without them its later passes stop with an error.
+It does worse without the optimiser, which is what cleans up its own lifting.
 
 Whole programs, one pass with no search:
 
 | | functions | exact functions | exact code | 80%+ | 80%+ strict | time |
 |---|---|---|---|---|---|---|
-| FDNYFirefighter.exe | 2,864 | 1,376 (48.0%) | 11.7% | 61.1% | 58.6% | 22 s |
+| FDNYFirefighter.exe | 2,864 | 1,407 (49.1%) | 12.2% | 61.8% | 59.3% | 99 s |
 | D3DDrv.dll | 165 | 69 (41.8%) | 12.0% | 57.0% | 55.8% | 2 s |
-| Genesis.dll | 1,309 | 515 (39.3%) | 10.2% | 53.6% | 50.3% | 5 s |
+| Genesis.dll | 1,309 | 519 (39.6%) | 10.3% | 53.7% | 50.5% | 5 s |
+
+The last steps on FDNYFirefighter.exe, one pass:
+
+| Step | exact won | lost |
+|---|---|---|
+| Constructors and destructors with their virtual functions and base classes | 13 | 0 |
+| `new`, and a value kept for the return though a call gave it | 18 | 0 |
 
 ## What it cost to learn
 
@@ -96,6 +118,12 @@ Whole programs, one pass with no search:
 - **One merged class.** Joining every pointer passed to a function with its argument made one class
   of nearly the whole program: base classes and helpers take many kinds. Two pointers now join only
   when the sizes of their fields agree and their virtual tables are not different ones.
+- **Where the first store goes.** A constructor stores its table of virtual functions first. The
+  compiler moves that store later past plain stores to fields, but not past a member's inline
+  constructor or a store through a pointer just put in a variable (`facts/`).
+- **What a linker sees.** Comparing one object at a time says nothing about names. The first linked
+  builds failed on clean-up code, on helper classes that shared a name, and on tables of virtual
+  functions one place off.
 - **Padding as `char` arrays** in a structure on the stack turned on the stack check (`/GS`).
 
 ## Where code and facts came from
