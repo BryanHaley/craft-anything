@@ -1115,6 +1115,11 @@ pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// Whether the permuter has had a function's best as it is, with all it knows that can finish it.
+fn permuter_had(t: &Tried) -> bool {
+    t.permuted == t.best && (t.permuter >= PERMUTER || !left_near(t))
+}
+
 /// Whether a self-hosted model is to answer a function's session without thinking first: in one
 /// come back to, unless its last is known to have thought within its room. Each of FDNY's last six
 /// began with 24 minutes of thinking cut off before any source.
@@ -1907,8 +1912,8 @@ impl Worker {
     /// next session.
     fn permute_kept(&self, ws: &Workspace, split: &Split) {
         let mut record = read_record(&split.folder);
-        let had = |t: &Tried| t.permuted == t.best && (t.permuter >= PERMUTER || !left_near(t));
-        let due: Vec<String> = record.iter().filter(|(_, t)| t.outcome == "best kept" && t.best.is_some() && !had(t)).map(|(e, _)| e.clone()).collect();
+        let due: Vec<String> =
+            record.iter().filter(|(_, t)| t.outcome == "best kept" && t.best.is_some() && !permuter_had(t)).map(|(e, _)| e.clone()).collect();
         for e in due {
             if self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled() {
                 return;
@@ -2183,7 +2188,7 @@ impl Worker {
             tried.outcome = "none compiled".into();
             format!("{label}: none of {} answers built, so it was put back as it was", ended.answers)
         };
-        let permuted = tried.outcome == "best kept" && self.small_model_permute(ws, split, next.entry, &label, &mut tried);
+        let permuted = tried.outcome == "best kept" && !permuter_had(&tried) && self.small_model_permute(ws, split, next.entry, &label, &mut tried);
         // Kept without matching, and only registers or stack slots differ: the locals' order is
         // tried by the harness, not the model (see native_match_shuffle).
         if tried.outcome == "best kept"
@@ -3011,6 +3016,9 @@ mod tests {
         assert!(had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 8));
         assert!(!had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 12), "more answers each now");
         let near = |best| left_near(&Tried { best, ..t("best kept", SESSIONS_PER_FUNCTION, 8) });
+        let had = |best, permuted, permuter| permuter_had(&Tried { best, permuted, permuter, ..t("best kept", 2, 8) });
+        assert!(had(Some((46, 190)), Some((46, 190)), 0) && !had(Some((47, 190)), Some((46, 190)), PERMUTER) && !had(Some((46, 190)), None, 0));
+        assert!(!had(Some((61, 62)), Some((61, 62)), 0) && had(Some((61, 62)), Some((61, 62)), PERMUTER));
         let straight = |sessions, ran_out| answers_straight(&Tried { ran_out, ..t("best kept", sessions, 8) });
         assert!(straight(2, Some(true)) && straight(2, None) && !straight(2, Some(false)) && !straight(1, None));
         assert!(near(Some((61, 62))) && !near(Some((62, 62))) && !near(Some((20, 62))) && !near(None));
