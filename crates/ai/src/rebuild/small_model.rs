@@ -1085,7 +1085,18 @@ pub(super) struct Tried {
 /// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
 /// 4: the types of the objects they are called on, and the text of its strings.
 /// 5: which of the functions it calls take a variable number of arguments.
-const BRIEF: u32 = 5;
+/// 6: where an array named at one of its fields starts, and the settled types declared for it.
+const BRIEF: u32 = 6;
+
+/// How much of a function matches when it is near enough that anything more said can finish it.
+const NEAR: f64 = 0.9;
+
+/// Whether a function that had its turns was left near a match: it has another when the brief comes
+/// to say more, as one that calls other libraries does. FDNY's THandle_CheckCache stood at 61 of 62
+/// with none left when what it lacked could first be told.
+fn left_near(t: &Tried) -> bool {
+    t.best.is_some_and(|(m, o)| m < o && share(m, o) >= NEAR)
+}
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1729,7 +1740,8 @@ impl Worker {
                     .filter(|(_, t)| t.brief < BRIEF && t.outcome != "matched" && t.outcome != "can't be C")
                     .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
                     .collect();
-                let again = sm::call_other_libraries(&split.folder, &older);
+                let mut again = sm::call_other_libraries(&split.folder, &older);
+                again.extend(older.iter().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)));
                 let done = |e: u64| !again.contains(&e) && record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
                 if let Some(next) = sm::next_function(&split.folder, &done)? {
                     picked = Some((split.clone(), next));
@@ -2953,6 +2965,8 @@ mod tests {
         assert!(!had_its_turns(&t("best kept", 1, 8), 8));
         assert!(had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 8));
         assert!(!had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 12), "more answers each now");
+        let near = |best| left_near(&Tried { best, ..t("best kept", SESSIONS_PER_FUNCTION, 8) });
+        assert!(near(Some((61, 62))) && !near(Some((62, 62))) && !near(Some((20, 62))) && !near(None));
     }
 }
 
