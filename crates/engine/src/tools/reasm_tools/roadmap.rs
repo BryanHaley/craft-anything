@@ -901,6 +901,7 @@ mod tests {
             source: String::new(),
             symbol: symbol.into(),
             from: from.into(),
+            alone: false,
         };
         let record = super::super::hybrid::Record {
             version: 1,

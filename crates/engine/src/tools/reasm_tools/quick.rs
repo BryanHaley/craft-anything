@@ -6,7 +6,7 @@
 
 use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, object_name};
 use super::small_model::{
-    Next, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, only_at_the_start, parse_answer, put_first, splice_text,
+    Next, by_itself, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, only_at_the_start, parse_answer, put_first, splice_text,
 };
 use super::{Layout, Runs, run_env};
 use crate::tools::native_common::disasm_err;
@@ -66,6 +66,8 @@ pub struct Quick {
     theirs: OnceLock<BTreeSet<String>>,
     /// Its compiler takes declarations only at the start of a block.
     declarations_first: bool,
+    /// It is compiled without the split's other functions' bodies.
+    alone: bool,
     cancel: Cancel,
 }
 
@@ -128,6 +130,7 @@ impl Quick {
             underscored: rec.compiler.family == "msvc" && manifest.processor.eq_ignore_ascii_case("x86"),
             theirs: OnceLock::new(),
             declarations_first: only_at_the_start(folder, next),
+            alone: rec.functions.iter().any(|f| f.entry == next.entry && f.alone),
             cancel,
         };
         for n in 0..workers.max(1) {
@@ -140,8 +143,14 @@ impl Quick {
             for e in std::fs::read_dir(folder.join("include")).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
                 std::fs::copy(e.path(), include.join(e.file_name())).map_err(|x| ToolError::io(e.path().display(), x))?;
             }
-            let f =
-                Function { entry: next.entry, name: next.name.clone(), source: copy_source.display().to_string(), symbol: next.name.clone(), from: "c".into() };
+            let f = Function {
+                entry: next.entry,
+                name: next.name.clone(),
+                source: copy_source.display().to_string(),
+                symbol: next.name.clone(),
+                from: "c".into(),
+                alone: false,
+            };
             let Steps { steps, object, env } = compile_steps(folder, &rec, &f, &format!("{DIR}/{n}/out"), &[])?;
             quick.copies.push(Bench { source: copy_source, header: own.join(super::small_model::HEADER), steps, object: folder.join(object), env });
         }
@@ -156,6 +165,19 @@ impl Quick {
     /// How near `code` comes, compiled in `worker`'s copy; None when it doesn't compile or the
     /// function isn't in what it compiled to. One version at a time in each copy.
     pub fn score(&self, code: &str, worker: usize) -> Option<Near> {
+        self.score_as(code, worker, self.alone)
+    }
+
+    /// Whether `code` comes nearer compiled the other way than it is, without the bodies of the
+    /// split's other functions or with them: then which way that is.
+    pub fn other_way(&self, code: &str) -> Option<bool> {
+        let rank = |n: Near| (n.matched * u64::from(u32::MAX) / n.out_of.max(1), n.alike);
+        let (now, other) = (self.score_as(code, 0, self.alone).map(rank), self.score_as(code, 0, !self.alone).map(rank));
+        (other > now).then_some(!self.alone)
+    }
+
+    /// [`Quick::score`], `alone` or not.
+    fn score_as(&self, code: &str, worker: usize, alone: bool) -> Option<Near> {
         let c = self.copies.get(worker)?;
         let wanted: Vec<&str> = self.names.iter().map(String::as_str).collect();
         let mut answer = parse_answer(code, &wanted).ok()?;
@@ -170,7 +192,9 @@ impl Quick {
         let mut names = self.names.clone();
         names.push(answer.symbol.clone());
         let (source, header, _) = splice_text(&self.source, &self.header, &names, &self.asm_file, &answer)?;
-        std::fs::write(&c.source, source).ok()?;
+        // As the build compiles it.
+        let own: Vec<&str> = names.iter().map(String::as_str).collect();
+        std::fs::write(&c.source, by_itself(&source, &own).filter(|_| alone).unwrap_or(source)).ok()?;
         std::fs::write(&c.header, header).ok()?;
         for (argv, runs, made) in &c.steps {
             let _ = std::fs::remove_file(self.folder.join(made));

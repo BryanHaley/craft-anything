@@ -349,7 +349,7 @@ impl Inside {
         let (name, extension) = (w.name, w.extension);
         let source = self.folder.join(DIR).join(format!("{name}.{extension}"));
         write(&source, w.text.as_bytes())?;
-        let f = Function { entry: 0, name: name.into(), source: source.display().to_string(), symbol: name.into(), from: "c".into() };
+        let f = Function { entry: 0, name: name.into(), source: source.display().to_string(), symbol: name.into(), from: "c".into(), alone: false };
         let steps = compile_steps(&self.folder, &self.rec, &f, &format!("{DIR}/{name}"), &[])?;
         let deadline = Instant::now() + Duration::from_secs(SECONDS);
         let cancel = cancel_of(ctx);

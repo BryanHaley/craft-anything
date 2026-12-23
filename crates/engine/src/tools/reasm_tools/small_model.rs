@@ -362,6 +362,38 @@ pub fn is_helper(definition: &str) -> bool {
     identifiers(head).iter().any(|w| ["inline", "__inline", "__inline__", "__forceinline", "static"].contains(w))
 }
 
+/// One of the split's own files (`text`) with the functions other than those called `keep` declared
+/// where they are defined, on as many lines: what the compiler sees of the program besides the one
+/// it is compiled for. A split's file holds functions by address, not the files their authors had,
+/// and a function defined above another tells the compiler which registers it leaves alone, or is
+/// put in its place: FDNY's Create2DTHandle, CreateLightmapTHandle and Create3DTHandle matched
+/// exactly until GetLog, of another file, was put into C above them. None for a file that isn't
+/// the split's, whose functions its author did have together, or that includes ones beside it.
+pub(super) fn by_itself(text: &str, keep: &[&str]) -> Option<String> {
+    let mut quoted = text.lines().filter_map(|l| l.trim_start().strip_prefix("#include")).filter(|r| r.trim_start().starts_with('"'));
+    if !text.contains(INCLUDE_LINE) || quoted.any(|r| !r.contains("\"../include/")) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for i in items(text).into_iter().filter(|i| i.kind == Kind::Definition) {
+        let whole = &text[i.start..i.end];
+        let name = i.key.rsplit("::").next().unwrap_or(&i.key);
+        if keep.contains(&name) || is_helper(whole) || i.start < from {
+            continue;
+        }
+        out.push_str(&text[from..i.start]);
+        // A class's own is declared in it.
+        if !i.key.contains("::") {
+            out.push_str(&prototype_of(whole));
+        }
+        out.push_str(&"\n".repeat(whole.matches('\n').count()));
+        from = i.end;
+    }
+    out.push_str(&text[from..]);
+    Some(out)
+}
+
 /// `code` with the inline helpers of matched.h (`header`) that it uses and doesn't define, theirs
 /// too, before it: what of the function's own C is kept there.
 pub fn with_helpers(header: &str, code: &str) -> String {
@@ -2453,8 +2485,10 @@ pub fn without_own_copies(text: &str, entry: u64) -> String {
 /// `false` when the split has no hybrid.json yet (the first build makes it, from its call).
 pub fn register(folder: &Path, next: &Next, source: &Path, symbol: &str, symbols: &BTreeMap<String, u64>) -> Result<bool, ToolError> {
     let Some(mut rec) = load_record(folder)? else { return Ok(false) };
+    let alone = rec.functions.iter().any(|f| f.entry == next.entry && f.alone);
     rec.functions.retain(|f| f.entry != next.entry);
     rec.functions.push(super::hybrid::Function {
+        alone,
         entry: next.entry,
         name: next.split_name.clone(),
         source: source.display().to_string(),
@@ -2469,6 +2503,24 @@ pub fn register(folder: &Path, next: &Next, source: &Path, symbol: &str, symbols
     let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| ToolError::internal(e.to_string()))?;
     craft_anything_platform::fs::write_atomic(&folder.join("hybrid.json"), &bytes)?;
     Ok(true)
+}
+
+/// Have hybrid.json's functions at `entries` compiled `alone`, or with the split's others in sight.
+/// Whether that changed any.
+pub fn set_alone(folder: &Path, entries: &[u64], alone: bool) -> bool {
+    let Ok(Some(mut rec)) = load_record(folder) else { return false };
+    let mut changed = false;
+    for f in rec.functions.iter_mut().filter(|f| entries.contains(&f.entry) && f.alone != alone) {
+        (f.alone, changed) = (alone, true);
+    }
+    let bytes = serde_json::to_vec_pretty(&rec).ok();
+    changed && bytes.is_some_and(|b| craft_anything_platform::fs::write_atomic(&folder.join("hybrid.json"), &b).is_ok())
+}
+
+/// Whether `code` for `next` comes nearer compiled the other way ([`super::quick::Quick::other_way`]).
+pub fn other_way(folder: &Path, next: &Next, code: &str) -> Option<bool> {
+    let quick = super::quick::Quick::open(folder, next, 1, std::sync::Arc::new(|| false)).ok()?;
+    quick.other_way(code)
 }
 
 /// The name C wrote for a name as an object has it: `_f`, `_f@12` and `@f@8` are `f`, and a
@@ -3193,6 +3245,19 @@ mod tests {
         let mut none = serde_json::json!({"index": 0, "original": ["a"]});
         say_reached(&mut none, &reached);
         assert!(none.get("reached").is_none(), "{none}");
+    }
+
+    #[test]
+    fn a_function_is_compiled_without_the_others_bodies() {
+        let text = format!(
+            "#include \"../include/context.h\"\n{INCLUDE_LINE}\n\nint GetLog(int a, int b)\n{{\n    return a > b;\n}}\n\nstatic int Twice(int a) {{ return a * 2; }}\n\nvoid T::Set(int a)\n{{\n    n = a;\n}}\n\nint Create(int w)\n{{\n    return GetLog(w, 1);\n}}\n"
+        );
+        let out = by_itself(&text, &["Create"]).unwrap();
+        assert!(out.contains("int GetLog(int a, int b);\n") && !out.contains("a > b"), "{out}");
+        assert!(out.contains("static int Twice(int a) { return a * 2; }") && !out.contains("T::Set"), "{out}");
+        let line = |t: &str| t.lines().position(|l| l.starts_with("int Create(")).unwrap();
+        assert_eq!(line(&out), line(&text), "an error's line is the file's");
+        assert!(by_itself("#include <windows.h>\nint f(void) { return 1; }\n", &["f"]).is_none(), "an author's own file");
     }
 
     #[test]

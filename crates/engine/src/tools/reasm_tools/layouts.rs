@@ -171,7 +171,7 @@ fn ask(folder: &Path, record: &Record, headers: &Headers, wanted: &[(String, Vec
     let read = || -> Option<Vec<Layout>> {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(&source, &text).ok()?;
-        let f = Function { entry: 0, name: "layout".into(), source: source.display().to_string(), symbol: "layout".into(), from: "c".into() };
+        let f = Function { entry: 0, name: "layout".into(), source: source.display().to_string(), symbol: "layout".into(), from: "c".into(), alone: false };
         let Steps { steps, object, env } = compile_steps(folder, record, &f, &format!("{DIR}/layout"), &[]).ok()?;
         let cancel: craft_anything_platform::process::Cancel = Arc::new(|| false);
         for (argv, runs, _) in &steps {

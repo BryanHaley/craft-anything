@@ -1152,9 +1152,11 @@ fn count_anew(folder: &Path) {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let mut record = read_record(folder);
-    for (entry, t) in record.iter_mut().filter(|(_, t)| t.outcome == "best kept") {
+    for (entry, t) in record.iter_mut().filter(|(_, t)| t.outcome == "best kept" || t.outcome == "matched") {
         if let (Some(m), Some(o)) = (scores[entry.as_str()]["matched"].as_u64(), scores[entry.as_str()]["out_of"].as_u64()) {
             t.best = Some((m, o));
+            // One that matched and doesn't now is open again: three of FDNY's went unseen for days.
+            t.outcome = if m == o { "matched".into() } else { "best kept".into() };
         }
     }
     let kept = serde_json::to_vec_pretty(&record).ok().map(|b| craft_anything_platform::fs::write_atomic(&folder.join(RECORD), &b));
@@ -1480,6 +1482,42 @@ fn build_as_written(
         }
     }
     let mut built = built_from(&v, &entry, &scored_before);
+    // One that its function, in sight above it, made other code for is compiled without it.
+    if let Built::Scored { broke, .. } = &built
+        && !broke.is_empty()
+    {
+        let at = regex::Regex::new(r"\(0x([0-9a-f]+)\)");
+        let hurt: Vec<u64> = at.iter().flat_map(|r| broke.iter().filter_map(|b| r.captures(b))).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).collect();
+        if sm::set_alone(folder, &hurt, true)
+            && let Ok(again) = build(&symbols)
+        {
+            let now = built_from(&again, &entry, &scored_before);
+            if matches!(&now, Built::Scored { broke, .. } if broke.is_empty()) {
+                built = now;
+            }
+        }
+    }
+    // And it is compiled whichever way it comes nearer itself.
+    if let Built::Scored { matched, out_of, broke, .. } = &built
+        && broke.is_empty()
+        && matched < out_of
+        && let Some(alone) = sm::other_way(folder, next, code)
+    {
+        let was = share(*matched, *out_of);
+        let mut nearer = false;
+        if sm::set_alone(folder, &[next.entry], alone)
+            && let Ok(again) = build(&symbols)
+        {
+            let now = built_from(&again, &entry, &scored_before);
+            if matches!(&now, Built::Scored { matched, out_of, broke, .. } if broke.is_empty() && share(*matched, *out_of) > was) {
+                (built, nearer) = (now, true);
+            }
+        }
+        if !nearer {
+            sm::set_alone(folder, &[next.entry], !alone);
+            let _ = build(&symbols);
+        }
+    }
     if let Built::Failed(why) = &mut built {
         // Ahead of the errors, which the message to the model cuts at its end.
         let members = sm::members_said(folder, why);
@@ -1845,6 +1883,18 @@ impl Worker {
             text: format!("Small model mode: {}'s scores aren't its files' as they are now, so it is built and scored again first.", split.module),
         }));
         let say = |text: String| self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        // Those that don't match as they are compiled now may the other way.
+        if counted_before {
+            for entry in scored_now(&split.folder).keys().filter_map(|e| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok()) {
+                if let Ok(Some(next)) = sm::next_function(&split.folder, &|e| e != entry)
+                    && next.in_c
+                    && let Some(code) = sm::brief(&split.folder, &next).ok().and_then(|b| b.current)
+                    && let Some(alone) = sm::other_way(&split.folder, &next, &code)
+                {
+                    sm::set_alone(&split.folder, &[entry], alone);
+                }
+            }
+        }
         let mut params = json!({"folder": split.folder.display().to_string()});
         // One that doesn't link leaves the rest unbuilt, and every later answer's build with it, so
         // it goes back to assembly, its source kept, and has a session as the others do: FDNY's
@@ -2879,14 +2929,23 @@ mod tests {
     fn bests_are_counted_anew_with_the_scores() {
         let d = tempfile::tempdir().unwrap();
         let of = |outcome: &str, best| Tried { outcome: outcome.into(), best, ..Tried::default() };
-        let record = BTreeMap::from([("0x10".to_string(), of("best kept", Some((121, 125)))), ("0x20".to_string(), of("matched", Some((9, 9))))]);
+        let record = BTreeMap::from([
+            ("0x10".to_string(), of("best kept", Some((121, 125)))),
+            ("0x20".to_string(), of("matched", Some((9, 9)))),
+            ("0x30".to_string(), of("matched", Some((59, 59)))),
+        ]);
         std::fs::write(d.path().join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
-        std::fs::write(d.path().join("scores.json"), r#"{"0x10": {"matched": 123, "out_of": 125}, "0x20": {"matched": 9, "out_of": 9}}"#).unwrap();
+        std::fs::write(
+            d.path().join("scores.json"),
+            r#"{"0x10": {"matched": 123, "out_of": 125}, "0x20": {"matched": 9, "out_of": 9}, "0x30": {"matched": 34, "out_of": 68}}"#,
+        )
+        .unwrap();
         assert!(scored_as(d.path()) < SCORING);
         count_anew(d.path());
         assert_eq!(scored_as(d.path()), SCORING);
         let now = read_record(d.path());
         assert_eq!((now["0x10"].best, now["0x20"].best), (Some((123, 125)), Some((9, 9))));
+        assert_eq!((now["0x20"].outcome.as_str(), now["0x30"].outcome.as_str()), ("matched", "best kept"));
     }
 
     #[test]

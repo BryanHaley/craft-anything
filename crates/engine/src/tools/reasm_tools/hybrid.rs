@@ -197,6 +197,10 @@ pub struct Function {
     pub symbol: String,
     /// "c" or "assembly".
     pub from: String,
+    /// Compiled without the bodies of the split's other functions ([`by_itself`]): whichever way
+    /// comes nearer, as whether its author had them in its file is nowhere said.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 fn address(s: &str) -> Option<u64> {
@@ -386,8 +390,9 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
             return Err(ToolError::invalid(format!("{:?} isn't a C function's name", f.symbol)));
         }
         let name = m.functions.iter().find(|x| x.entry == entry).map(|x| x.name.clone()).unwrap_or_default();
+        let alone = rec.functions.iter().any(|x| x.entry == entry && x.alone);
         rec.functions.retain(|x| x.entry != entry);
-        rec.functions.push(Function { entry, name, source: f.source.clone(), symbol: f.symbol.clone(), from: "c".into() });
+        rec.functions.push(Function { entry, name, source: f.source.clone(), symbol: f.symbol.clone(), from: "c".into(), alone });
     }
     if rec.functions.len() > MAX_FUNCTIONS {
         return Err(ToolError::invalid(format!("at most {MAX_FUNCTIONS} functions")));
@@ -1284,6 +1289,23 @@ pub(super) fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &st
     Ok(Steps { steps, object, env })
 }
 
+/// `f` with a source of its own under `stem` in which the split's other functions are only declared
+/// ([`super::small_model::by_itself`]), errors and lines told as its file's; `f` as it is where
+/// it isn't to be alone, or its file isn't the split's.
+fn by_itself(folder: &Path, f: &Function, symbol: &str, stem: &str) -> Result<Function, ToolError> {
+    if !f.alone {
+        return Ok(f.clone());
+    }
+    let bare = symbol.trim_start_matches(['_', '@']).split('@').next().unwrap_or(symbol);
+    let alone = std::fs::read_to_string(&f.source).ok().and_then(|t| super::small_model::by_itself(&t, &[f.symbol.as_str(), symbol, bare]));
+    let Some(text) = alone else { return Ok(f.clone()) };
+    let extension = Path::new(&f.source).extension().map_or_else(|| "c".into(), |e| e.to_string_lossy().into_owned());
+    let own = folder.join(format!("{stem}.{extension}"));
+    let named = f.source.replace('\\', "\\\\");
+    write(&own, format!("#line 1 \"{named}\"\n{text}").as_bytes())?;
+    Ok(Function { source: own.display().to_string(), ..f.clone() })
+}
+
 /// The most functions a build finds source lines for, each a compile more: those whose source was
 /// given last, as they are the ones being worked on.
 const LINED: usize = 4;
@@ -1324,7 +1346,7 @@ fn add_source_lines(
         let listing = format!("{stem}.cod");
         let (super::lookup::LineInfo::Listing(flags) | super::lookup::LineInfo::Dwarf(flags)) = info;
         let more: Vec<String> = flags.iter().map(|x| x.replace("{listing}", &listing)).collect();
-        let Steps { steps, object, env } = compile_steps(folder, rec, f, &stem, &more)?;
+        let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, f, symbol, &stem)?, &stem, &more)?;
         let mut made = true;
         for (argv, r, _) in steps {
             made = made && run_env(&argv, &r, folder, &env, deadline, cancel)?.failed.is_none();
@@ -1391,7 +1413,7 @@ fn compile(
         ));
         return Ok(out);
     }
-    let Steps { steps, object, env } = compile_steps(folder, rec, f, &stem, &[])?;
+    let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, f, symbol, &stem)?, &stem, &[])?;
     let mut object = object;
     for (argv, r, made) in steps {
         let _ = std::fs::remove_file(folder.join(&made));
