@@ -452,6 +452,16 @@ impl Ssa {
                 if consts[0] == Some(0) {
                     return Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![b], size, id));
                 }
+                // `cdq`: the sign of a value above it.
+                if let Kind::Op(OpCode::Subpiece) = &akind
+                    && ains.get(1).and_then(|k| self.constant(*k)) == Some(u64::from(bsize))
+                    && let wide = sub(self, 0)?
+                    && let w = self.nodes[wide as usize].clone()
+                    && w.kind == Kind::Op(OpCode::Int(IntOp::Extension(Signed)))
+                    && self.resolve(w.ins[0]) == b
+                {
+                    return Some(if w.size == size { wide } else { self.derived(OpCode::Int(IntOp::Extension(Signed)), vec![b], size, id) });
+                }
                 // Two parts of one value put back together.
                 if let (Kind::Op(OpCode::Subpiece), Kind::Op(OpCode::Subpiece)) = (&akind, &self.nodes[b as usize].kind) {
                     let (x, y) = (sub(self, 0)?, self.resolve(self.nodes[b as usize].ins[0]));

@@ -160,6 +160,17 @@ impl Shapes {
             }
         }
         let code: BTreeMap<u32, Vec<Instruction>> = p.functions.values().map(|f| (f.entry, p.instructions(f))).collect();
+        // A stub that only jumps to an import takes what that does.
+        for (e, c) in &code {
+            if let [i] = &c[..]
+                && i.is_jmp_near_indirect()
+                && let Target::Import(slot) = call_target(p, i)
+                && let Some(to) = s.protos.get(&slot).cloned()
+                && !s.known(*e)
+            {
+                s.protos.insert(*e, Proto { name: None, ..to });
+            }
+        }
         s.pops(p, &code);
         // What a function returns or reads can hang on what it calls, a few levels down.
         for round in 0..4 {
@@ -170,6 +181,8 @@ impl Shapes {
                 break;
             }
         }
+        s.registers(p, &code);
+        s.given_this(p, &code);
         s.registers(p, &code);
         s.results(p, &code);
         for (e, pr) in &mut s.protos {
@@ -472,6 +485,47 @@ impl Shapes {
                     pr.ecx |= live & 2 != 0;
                     pr.edx |= live & 4 != 0;
                 }
+            }
+        }
+    }
+
+    /// Members that never look at `this`: their callers put it in ecx all the same, where nobody
+    /// reads it.
+    fn given_this(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let mut factory = InstructionInfoFactory::new();
+        let mut calls: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        for c in code.values() {
+            // What's in ecx was put there by a move, and nothing has read it since.
+            let mut unread = false;
+            for i in c {
+                let mut read = false;
+                let mut wrote = false;
+                for r in factory.info(i).used_registers() {
+                    if bit(r.register()) == 2 {
+                        read |= !matches!(r.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::NoMemAccess | OpAccess::None);
+                        wrote |= matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite);
+                    }
+                }
+                if let Target::Direct(t) = call_target(p, i)
+                    && (i.is_call_near() || (i.is_jmp_short_or_near() && code.contains_key(&t)))
+                {
+                    let n = calls.entry(t).or_default();
+                    n.0 += u32::from(unread);
+                    n.1 += 1;
+                }
+                if wrote {
+                    unread = matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea) && i.op0_register() == Register::ECX;
+                } else if read || i.flow_control() != FlowControl::Next {
+                    unread = false;
+                }
+            }
+        }
+        for (t, (given, all)) in calls {
+            if let Some(pr) = self.protos.get_mut(&t).filter(|p| p.name.is_none() && !p.ecx && !p.edx && !p.varargs)
+                && 2 * given > all
+                && code.get(&t).is_some_and(|c| !(c.len() == 1 && c[0].is_jmp_near_indirect()))
+            {
+                pr.ecx = true;
             }
         }
     }
