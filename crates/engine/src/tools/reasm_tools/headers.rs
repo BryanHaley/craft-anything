@@ -47,7 +47,12 @@ pub struct Headers {
     pub in_place: Vec<String>,
     pub more: Vec<String>,
     files: Vec<PathBuf>,
+    /// Where the compiler looks for them.
+    folders: Vec<PathBuf>,
 }
+
+/// The most files read for what a header and those it includes define.
+const FILES: usize = 300;
 
 /// A call through an object's table: the offset in it, the arguments pushed (the object among
 /// them), and the methods the headers have there with as many, each as the call C makes of it:
@@ -59,6 +64,8 @@ pub struct TableCall {
     pub methods: Vec<String>,
     /// The methods' names alone.
     names: Vec<String>,
+    /// Every interface that has one of them there, each version its own.
+    interfaces: BTreeSet<String>,
 }
 
 /// The folders the split's compiler looks for `<…>` headers in, when it runs here.
@@ -75,7 +82,7 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     let folders = include_folders(record);
     let find = |name: &str| folders.iter().map(|d| d.join(name)).find(|p| p.is_file());
     let text = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
-    let mut out = Headers::default();
+    let mut out = Headers { folders: folders.clone(), ..Headers::default() };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let included = text.lines().filter_map(|l| l.trim().strip_prefix("#include")?.trim().strip_prefix('<')?.split('>').next());
     for name in included {
@@ -97,7 +104,110 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     out
 }
 
+/// What is between the braces of `struct name { … }` (or a union or class) in `text`, on one line.
+pub(super) fn members_in(text: &str, name: &str) -> Option<String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).find_map(|(at, _)| {
+        let before = text[..at].trim_end();
+        if !["struct", "union", "class"].iter().any(|k| before.strip_suffix(k).is_some_and(|b| !b.ends_with(part))) || text[..at].ends_with(part) {
+            return None;
+        }
+        let body = text[at + name.len()..].trim_start().strip_prefix('{')?;
+        let mut depth = 1;
+        let (end, _) = body.char_indices().find(|(_, c)| {
+            depth += match c {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            depth == 0
+        })?;
+        Some(body[..end].split_whitespace().collect::<Vec<_>>().join(" "))
+    })
+}
+
+/// Whether a header's `text` declares a function `name`: its type before it, and only a `;` after
+/// its parameters. A call of it, in a macro or an inline function, isn't that.
+fn declares_function(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&text[..at], text[at + name.len()..].trim_start());
+        let typed = before.trim_end();
+        let line = text[..at].rsplit('\n').next().unwrap_or_default().trim_start();
+        let is_type = typed.ends_with(|c: char| part(c) || c == '*') && !typed.ends_with("return") && typed.len() < before.len();
+        let after_type = is_type || (typed.ends_with('*') && !before.ends_with(part));
+        let closed = after.strip_prefix('(').and_then(|a| {
+            let mut depth = 1;
+            let end = a.char_indices().find(|(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })?;
+            Some(a[end.0 + 1..].trim_start().starts_with(';'))
+        });
+        after_type && !line.starts_with('#') && closed == Some(true)
+    })
+}
+
 impl Headers {
+    /// Of `names`, the types those in place define, in themselves or in a header they include.
+    pub fn types_defined(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        self.found(names, defines_type)
+    }
+
+    /// Of `names`, the functions those in place declare, in themselves or in a header they include.
+    pub fn functions_declared(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        self.found(names, declares_function)
+    }
+
+    /// Of `names`, those `is_in` finds in the text of a header in place or one it includes.
+    fn found(&self, names: &BTreeSet<String>, is_in: fn(&str, &str) -> bool) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.read(|text| {
+            out.extend(names.iter().filter(|n| !out.contains(*n) && is_in(text, n)).cloned().collect::<Vec<_>>());
+            out.len() == names.len()
+        });
+        out
+    }
+
+    /// The members of the structure `name`, as a header in place or one it includes defines it.
+    pub fn members_of(&self, name: &str) -> Option<String> {
+        let mut out = None;
+        self.read(|text| {
+            out = members_in(text, name);
+            out.is_some()
+        });
+        out
+    }
+
+    /// Gives `see` the text, without comments, of each header in place and each they include,
+    /// until it has what it wants.
+    fn read(&self, mut see: impl FnMut(&str) -> bool) {
+        // Those in place are found first in `files`.
+        let mut next: Vec<PathBuf> = self.files.iter().take(self.in_place.len()).rev().cloned().collect();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(file) = next.pop() {
+            let name = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if seen.len() >= FILES || !seen.insert(name) || !std::fs::metadata(&file).is_ok_and(|m| m.len() <= HEADER_BYTES) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file) else { continue };
+            let text = super::hybrid::strip_comments(&String::from_utf8_lossy(&bytes));
+            if see(&text) {
+                return;
+            }
+            for line in text.lines() {
+                let Some(rest) = line.trim_start().strip_prefix('#').and_then(|l| l.trim_start().strip_prefix("include")) else { continue };
+                let included = rest.trim().trim_start_matches(['<', '"']).split(['>', '"']).next().unwrap_or_default();
+                let beside = file.parent().map(|d| d.join(included));
+                next.extend(beside.into_iter().chain(self.folders.iter().map(|d| d.join(included))).find(|p| p.is_file()));
+            }
+        }
+    }
+
     /// The interfaces they declare: each one's methods in the order of its table.
     fn interfaces(&self) -> BTreeMap<String, Vec<Method>> {
         let mut out = BTreeMap::new();
@@ -126,7 +236,7 @@ impl Headers {
     /// `asm` with what these headers and the import `slots` say of a line written after it: the
     /// method a call through a table is, the function a slot's address is of, and the one a register
     /// loaded from a slot calls. Said apart from the assembly, FDNY's builder didn't connect them.
-    pub fn annotated(&self, asm: &str, slots: &BTreeMap<u64, (String, Option<String>)>) -> String {
+    pub fn annotated(&self, asm: &str, slots: &BTreeMap<u64, (String, Option<String>)>, strings: &BTreeMap<u64, String>) -> String {
         let named: BTreeMap<usize, TableCall> = self.named_calls(asm).into_iter().collect();
         let slot = |code: &str| -> Option<&str> {
             let hex: String = code.split_once("A_")?.1.chars().take_while(char::is_ascii_hexdigit).collect();
@@ -144,7 +254,8 @@ impl Headers {
             } else if word.starts_with("call") {
                 slot(rest).or_else(|| held.get(rest.trim().trim_start_matches('*')).copied()).map(str::to_string)
             } else {
-                slot(rest).map(|n| format!("the address of {n}"))
+                let text = address_given(rest).and_then(|a| strings.get(&a)).map(|s| shortened(s));
+                slot(rest).map(|n| format!("the address of {n}")).or(text)
             };
             if !word.starts_with(['c', 't']) && !word.starts_with("push") && to.starts_with('%') {
                 match slot(rest).filter(|_| word.starts_with("mov")) {
@@ -158,6 +269,60 @@ impl Headers {
             out.push('\n');
         }
         out
+    }
+
+    /// The interface of each object the function keeps a pointer to in the program's data, by the
+    /// pointer's address: the newest that has every method called through it, when they are all of
+    /// one interface and its versions. FDNY's builder kept to an earlier answer's made-up type for
+    /// its surfaces, which the calls made on them settle.
+    pub fn objects(&self, asm: &str) -> BTreeMap<u64, String> {
+        /// What a register holds: the object at an address in the data, or that object's table.
+        #[derive(Clone, Copy)]
+        enum Held {
+            Object(u64),
+            Table(u64),
+        }
+        let named: BTreeMap<usize, TableCall> = self.named_calls(asm).into_iter().collect();
+        let mut held: BTreeMap<&str, Held> = BTreeMap::new();
+        let mut fits: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        for (i, line) in asm.lines().enumerate() {
+            let code = line.split_once("*/").map_or(line, |(_, c)| c).trim();
+            let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+            if word.starts_with("call") {
+                let through = rest.split_once('(').and_then(|(_, r)| r.trim().strip_suffix(')'));
+                if let (Some(call), Some(Held::Table(at))) = (named.get(&i), through.and_then(|r| held.get(r)).copied()) {
+                    fits.entry(at).and_modify(|f| f.retain(|n| call.interfaces.contains(n))).or_insert_with(|| call.interfaces.clone());
+                }
+                // What a call leaves in these is its own.
+                for r in ["%eax", "%ecx", "%edx"] {
+                    held.remove(r);
+                }
+                continue;
+            }
+            let Some((from, to)) = rest.rsplit_once(',').map(|(f, t)| (f.trim(), t.trim())).filter(|(_, t)| t.starts_with('%')) else { continue };
+            if ["cmp", "test", "push"].iter().any(|w| word.starts_with(w)) {
+                continue;
+            }
+            let moved = ["mov", "movl", "mov.s"].contains(&word);
+            let now = match from {
+                _ if !moved => None,
+                f if f.starts_with("A_") => u64::from_str_radix(&f[2..], 16).ok().map(Held::Object),
+                f if f.starts_with('%') => held.get(f).copied(),
+                f => match f.strip_prefix('(').and_then(|r| r.strip_suffix(')')).and_then(|r| held.get(r)) {
+                    Some(Held::Object(at)) => Some(Held::Table(*at)),
+                    _ => None,
+                },
+            };
+            match now {
+                Some(h) => held.insert(to, h),
+                None => held.remove(to),
+            };
+        }
+        let version = |n: &str| n[n.trim_end_matches(|c: char| c.is_ascii_digit()).len()..].parse::<u32>().unwrap_or(1);
+        fits.into_iter()
+            .filter(|(_, f)| f.iter().map(|n| n.trim_end_matches(|c: char| c.is_ascii_digit())).collect::<BTreeSet<_>>().len() == 1)
+            .filter_map(|(at, f)| Some((at, f.into_iter().max_by_key(|n| version(n))?)))
+            .collect()
     }
 
     /// Each line that calls through an object's table, with its call.
@@ -180,6 +345,7 @@ impl Headers {
                 let family = interface.trim_end_matches(|c: char| c.is_ascii_digit());
                 families.entry((family, &method.name)).or_default().push((interface[family.len()..].parse().unwrap_or(1), method));
             }
+            let having: BTreeSet<String> = fit.iter().filter(|(_, _, n)| *n == arguments).map(|(i, _, _)| (*i).clone()).collect();
             let names: BTreeSet<String> = families.keys().take(METHODS).map(|(_, m)| (*m).to_string()).collect();
             let methods = families.into_iter().take(METHODS).map(|((family, method), mut versions)| {
                 versions.sort_unstable_by_key(|(v, _)| std::cmp::Reverse(*v));
@@ -190,7 +356,7 @@ impl Headers {
                 let older = if older.is_empty() { String::new() } else { format!(" (or {} *)", older.join(" *, ")) };
                 format!("{newest} *object{older}: object->lpVtbl->{method}(object{parameters})")
             });
-            let call = TableCall { offset, arguments, methods: methods.collect(), names: names.into_iter().collect() };
+            let call = TableCall { offset, arguments, methods: methods.collect(), names: names.into_iter().collect(), interfaces: having };
             if !call.methods.is_empty() {
                 out.push((line, call));
             }
@@ -230,6 +396,18 @@ fn calls_through_tables(asm: &str) -> Vec<(usize, u64, usize, usize)> {
     out
 }
 
+/// The address an operand gives as itself, not what is there: `$A_10017830`.
+fn address_given(operands: &str) -> Option<u64> {
+    let hex: String = operands.split_once("$A_")?.1.chars().take_while(char::is_ascii_hexdigit).collect();
+    u64::from_str_radix(&hex, 16).ok()
+}
+
+/// A string as C writes it, its beginning when it is long.
+fn shortened(text: &str) -> String {
+    let short: String = text.chars().take(60).collect();
+    format!("{:?}{}", short, if short.len() < text.len() { "…" } else { "" }).replace("*/", "* /")
+}
+
 /// The offset in `*0x58(%eax)`: through a register and nothing else.
 fn table_offset(operand: &str) -> Option<u64> {
     let (offset, register) = operand.strip_prefix('*')?.split_once('(')?;
@@ -241,6 +419,19 @@ fn table_offset(operand: &str) -> Option<u64> {
         "" => Some(0),
         o => o.strip_prefix("0x").map_or_else(|| o.parse().ok(), |h| u64::from_str_radix(h, 16).ok()).filter(|o| o.is_multiple_of(4)),
     }
+}
+
+/// Whether a header's `text` defines a type called `name`: a structure with its body, an interface,
+/// or the name a typedef gives.
+fn defines_type(text: &str, name: &str) -> bool {
+    if !text.contains(name) {
+        return false;
+    }
+    let n = regex::escape(name);
+    regex::Regex::new(&format!(
+        r"\b(?:struct|union|enum|class)\s+{n}\s*\{{|\bDECLARE_INTERFACE_?\s*\(\s*{n}\b|\}}[^;{{}}]*\b{n}\b[^;{{}}]*;|\btypedef\b[^;{{}}]*\b{n}\s*;"
+    ))
+    .is_ok_and(|r| r.is_match(text))
 }
 
 /// A method as its interface's header declares it: the parameters after the object, as written.
@@ -322,10 +513,76 @@ mod tests {
         std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
         let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
         let slots = BTreeMap::from([(0x1001_5124, ("SetRect".to_string(), None))]);
-        let asm = "f:\n/* 1 */\tmov A_10015124,%esi\n/* 2 */\tcall *%esi\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n/* 5 */\tcalll *A_10015124\n/* 6 */\tmov %eax,%esi\n/* 7 */\tcall *%esi\n/* 8 */\tmov A_10020000,%eax\n";
-        let said: Vec<Option<String>> = h.annotated(asm, &slots).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
-        let expected = [None, Some("the address of SetRect */"), Some("SetRect */"), None, Some("Release */"), Some("SetRect */"), None, None, None];
+        let asm = "f:\n/* 1 */\tmov A_10015124,%esi\n/* 2 */\tcall *%esi\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n/* 5 */\tcalll *A_10015124\n/* 6 */\tmov %eax,%esi\n/* 7 */\tcall *%esi\n/* 8 */\tmov A_10020000,%eax\n/* 9 */\tpush $A_10020000\n";
+        let strings = BTreeMap::from([(0x1002_0000, "Lost.\n".to_string())]);
+        let said: Vec<Option<String>> = h.annotated(asm, &slots, &strings).lines().map(|l| l.rsplit_once(" /* ").map(|(_, s)| s.to_string())).collect();
+        let expected = [
+            None,
+            Some("the address of SetRect */"),
+            Some("SetRect */"),
+            None,
+            Some("Release */"),
+            Some("SetRect */"),
+            None,
+            None,
+            None,
+            Some("\"Lost.\\n\" */"),
+        ];
         assert_eq!(said.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
+    }
+
+    /// An object kept in the data has the interface that every call made on it fits; one whose
+    /// calls several unrelated ones fit has none said.
+    #[test]
+    fn an_objects_interface_is_the_one_its_calls_fit() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("surface.h"), SURFACE).unwrap();
+        let h = Headers { files: vec![d.path().join("surface.h")], ..Headers::default() };
+        let release = "/* 2 */\tmov (%eax),%ecx\n/* 3 */\tpush %eax\n/* 4 */\tcalll *0x8(%ecx)\n";
+        let blt = "/* 5 */\tmov A_10020000,%edx\n/* 6 */\tmov (%edx),%eax\n/* 7 */\tpush $0\n/* 8 */\tpush $0\n/* 9 */\tpush $0\n/* a */\tpush $0\n/* b */\tpush $0\n/* c */\tpush %edx\n/* d */\tcalll *0xc(%eax)\n";
+        let asm = format!("f:\n/* 1 */\tmov A_10020000,%eax\n{release}{blt}/* e */\tmov A_10030000,%eax\n{release}");
+        assert_eq!(h.objects(&asm), BTreeMap::from([(0x1002_0000, "ISurface7".to_string())]));
+    }
+
+    /// A type is found in a header in place or one it includes, however it is defined; a use of the
+    /// name isn't a definition.
+    #[test]
+    fn the_types_the_headers_define_are_known() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("Top.h"),
+            "#include \"base.h\"\ntypedef struct _FX {\n  int size;\n} FX, *LPFX;\nDECLARE_INTERFACE_( ISurface7, IUnknown )\n{\n};\nvoid Take(Mine *m);\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("base.h"), "# include <Top.h>\ntypedef long HRESULT;\nstruct tagRECT { long left; };\n").unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        let all = names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT", "Mine", "Other"]);
+        assert_eq!(h.types_defined(&all), names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT"]));
+    }
+
+    #[test]
+    fn a_structures_members_are_read_from_the_header_that_has_it() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Top.h"), "#include \"base.h\"\nvoid Take(struct _DESC2 *d);\nstruct _DESC { int old; };\n").unwrap();
+        std::fs::write(
+            d.path().join("base.h"),
+            "typedef struct _DESC2 {\n  int dwSize; /* its size */\n  union { int lPitch; int dwLinear; } U(1);\n} DESC2;\n",
+        )
+        .unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        assert_eq!(h.members_of("_DESC2").as_deref(), Some("int dwSize; union { int lPitch; int dwLinear; } U(1);"));
+        assert_eq!(h.members_of("_DES"), None);
+    }
+
+    #[test]
+    fn the_functions_the_headers_declare_are_known() {
+        let d = tempfile::tempdir().unwrap();
+        let text = "WINBASEAPI\nLPSTR\nWINAPI\nlstrcpyA(\n    LPSTR to,\n    int (*f)(int)\n    );\n#define Twice(x) Called(x);\n__inline int In(int a) { Called(a); return Called(a); }\nchar *Gives(void);\ntypedef int (*Taken)(int);\n";
+        std::fs::write(d.path().join("Top.h"), text).unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(h.functions_declared(&names(&["lstrcpyA", "Gives", "Called", "Taken", "strcpyA", "In"])), names(&["lstrcpyA", "Gives"]));
     }
 
     /// The headers in place are listed once however they are spelled, and one the imports call for

@@ -19,12 +19,12 @@ use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::lookup::{self, Language};
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions a round gives sessions to before the run's checks score the build.
 pub(super) const FUNCTIONS_PER_ROUND: usize = 4;
 /// Sessions a function gets (with the same number of answers each) before it's left as it is.
-const SESSIONS_PER_FUNCTION: u32 = 2;
+pub(super) const SESSIONS_PER_FUNCTION: u32 = 2;
 /// `LOOKUP:` answers a session takes, apart from its answers with C.
 const LOOKUPS: u32 = 3;
 /// Each split's record of what small model mode did with each function.
@@ -39,7 +39,7 @@ const NOTE_FILE: &str = "note.txt";
 /// The definition a compile error in `source` is in, when it's another function than `own`: an
 /// answer's changed declarations broke its C (FDNY's THandle_Destroy dropped a member of
 /// geRDriver_THandle that CreateLightmapTHandle uses, and was told only of a line it hadn't written).
-fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
+pub(super) fn failed_in_other(why: &str, source: &Path, own: &str) -> Option<String> {
     // The first error's file and line: the answer's own file, or one beside it that it includes
     // (FDNY's SArray.h, holding another function's C, failed in every .cpp that included it, and
     // the models weren't told the error wasn't theirs).
@@ -66,17 +66,37 @@ pub(super) fn small_model_note(ws: &Workspace) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
-/// The longest answer asked for, thinking included. An answer with its C has taken Qwen4 a few
-/// thousand; a first answer given 32,000 thought them all away and wrote nothing, an hour each
-/// time on FDNY, so a longer one is cut and asked again ([`CUT_OFFS`]).
-const MAX_TOKENS: u32 = 12_000;
-/// Answers cut off at [`MAX_TOKENS`] before any C that don't count as one of the session's.
+/// The longest answer asked for, thinking included, as an OpenAI-compatible server's default; a
+/// backend's own limit (`reply_tokens` in Settings → AI) is below it where it counts. Qwen4 has
+/// thought a whole answer away and written nothing, so a cut-off answer is asked again ([`CUT_OFFS`]).
+const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
+/// A self-hosted model's: Qwen4's long thinks end at the limit with nothing written, and at the
+/// speed it answers here this much is 24 minutes already.
+const LOCAL_TOKENS: u32 = 12_000;
+/// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
+/// Versions the permuter compiles at once, beside the model's server.
+const PERMUTER_WORKERS: usize = 3;
 /// Answers the same as an earlier one that don't count as one of the session's; more do, so a
 /// model that keeps giving one answer still comes to the session's end.
 const REPEATS: u32 = 3;
 /// Answers in a row no better than the best before the session's conversation starts over.
 const FLAT_ANSWERS: u32 = 3;
+/// Looks inside the compiler a session has, and the most of what one says that goes back.
+const LOOKS: u32 = 12;
+/// The answers [`LOOKS`] are for: a session given more has more in proportion.
+const LOOKS_FOR: u32 = 8;
+const LOOK_BYTES: usize = 16 * 1024;
+/// Of those, the most before an answer: FDNY's second sessions spent all twelve before their first,
+/// with none left to look at what came of it.
+const LOOKS_AT_ONCE: u32 = 3;
+/// Looks further into what one showed, before an answer: they are quick, and count for none.
+const FOLLOWS_AT_ONCE: u32 = 4;
+/// Looks whose sources didn't compile that count for none.
+const FAILED_LOOKS: u32 = 4;
+/// Messages of refused looks before an answer that cost it nothing: FDNY's second sessions each lost half
+/// their answers to asking again after their last look.
+const REFUSED: u32 = 2;
 /// The most of a build's errors one message quotes.
 const ERRORS_BYTES: usize = 3_000;
 const PSEUDO_BYTES: usize = 8 * 1024;
@@ -92,14 +112,79 @@ const PERSONS_LINES: usize = 200;
 const REQUEST_WAITS: &[u64] = &[30, 120];
 
 /// What each session is told it is.
-pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again. A small helper of your own that the compiler is to put in place (marked static __inline) goes before it. The compiler's own headers and the SDKs installed with it (the Windows and DirectX headers, for one) are on its include path: for a type or constant of the system or a library (HANDLE, GUID, DDSURFACEDESC2), #include its header, as the author's file does, instead of declaring it yourself.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given: Craft Anything links them. To give one a better name, declare it under that name with its address in a comment after it (`void Camera_Reset(struct TCamera *c); /* 0x43d300 */`): later functions get that name and declaration. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
+pub(super) const SYSTEM: &str = "You rewrite one function of a program in C (or C++) so that the program's own compiler, with its own flags, turns it into exactly the program's instructions. You see one function at a time and nothing else.\n\nAnswer with one ```c code block holding the declarations the function needs that aren't given to you (types, prototypes of the functions it calls, extern declarations of the data it uses), then the function's definition. Nothing else is needed: Craft Anything puts it in place, compiles it and tells you the compiler's errors, or how many instructions match and where the first difference is. Each answer is the whole function again. A small helper of your own that the compiler is to put in place (marked static __inline) goes before it. The compiler's own headers and the SDKs installed with it (the Windows and DirectX headers, for one) are on its include path: for a type or constant of the system or a library (HANDLE, GUID, DDSURFACEDESC2), #include its header, as the author's file does, instead of declaring it yourself.\n\nWrite it as its author did: values named for what they hold, memory reached through structures and their fields, real types, no inline assembly, and comments only on what the code does. Call the functions and use the data by the names given: Craft Anything links them. To give one a better name, declare it under that name with its address in a comment after it (`void Camera_Reset(struct TCamera *c); /* 0x43d300 */`): later functions get that name and declaration. A class's functions, its constructors and destructor too, are given theirs the same way in the class (`~TCamera(); /* 0x43d300 */`), and so are operator new and delete, declared outside one. To see a declaration or another function first, answer with the single line LOOKUP: <name>.";
 
 /// The builder's model, for small model mode's sessions.
 pub(super) struct SmallModel {
     pub slot: ModelSlot,
+    /// The thinking level the person chose for it; `None`, the backend's own.
+    pub level: Option<crate::model::Effort>,
     pub prices: BTreeMap<String, crate::config::Price>,
     /// Answers each function's session gets.
     pub attempts: u32,
+    /// Swarm mode's workers, beside the lead (`slot`): empty when it's off.
+    pub workers: Vec<ModelSlot>,
+    /// The thinking level chosen for the workers.
+    pub workers_level: Option<crate::model::Effort>,
+    /// The permuter's passes per function in swarm mode's cycle.
+    pub permuter_passes: u32,
+    /// The second session's model for each lane (lead first), when one is chosen; else each lane's own.
+    pub second: Vec<ModelSlot>,
+    /// The second session's thinking level, when one is chosen; else each lane's.
+    pub second_level: Option<crate::model::Effort>,
+}
+
+/// Small model mode's models as the project has chosen them: its own backend and level or the
+/// builder's, and swarm mode's workers. Each slot is a model of its own, so the workers answer
+/// at the same time as the lead.
+pub(super) fn start(
+    cfg: &crate::AiConfig,
+    builder: &crate::config::BackendEntry,
+    mode: &craft_anything_engine::workspace::SmallModelMode,
+    build: &dyn Fn(&crate::config::BackendEntry) -> Result<ModelSlot, ToolError>,
+) -> Result<SmallModel, ToolError> {
+    let named = |name: &Option<String>, fallback: &crate::config::BackendEntry| -> Result<crate::config::BackendEntry, ToolError> {
+        match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            None => Ok(fallback.clone()),
+            Some(n) => cfg.get(n).cloned().ok_or_else(|| {
+                ToolError::new(ErrorCode::NotFound, format!("Small model mode's backend {n:?} isn't in Settings → AI."))
+                    .with_remediation("Pick one of the backends Settings → AI lists for small model mode, or the builder's.")
+            }),
+        }
+    };
+    let lead = named(&mode.model, builder)?;
+    let level = mode.effort.as_deref().and_then(crate::model::Effort::parse);
+    let mut workers = Vec::new();
+    let mut workers_level = level;
+    let (mut permuter_passes, mut second, mut second_level) = (0, Vec::new(), None);
+    if let Some(swarm) = &mode.swarm {
+        let entry = named(&swarm.model, &lead)?;
+        for _ in 0..swarm.workers {
+            workers.push(build(&entry)?);
+        }
+        if let Some(e) = swarm.effort.as_deref().and_then(crate::model::Effort::parse) {
+            workers_level = Some(e);
+        }
+        permuter_passes = swarm.passes();
+        second_level = swarm.second_effort.as_deref().and_then(crate::model::Effort::parse);
+        if swarm.second_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            let entry = named(&swarm.second_model, &lead)?;
+            for _ in 0..=swarm.workers {
+                second.push(build(&entry)?);
+            }
+        }
+    }
+    Ok(SmallModel {
+        slot: build(&lead)?,
+        level,
+        prices: cfg.prices.clone(),
+        attempts: mode.attempts,
+        workers,
+        workers_level,
+        permuter_passes,
+        second,
+        second_level,
+    })
 }
 
 /// What a round of small model mode did.
@@ -146,10 +231,14 @@ pub(super) struct Ended {
     pub repeats: u32,
     /// Times it started over, its answers getting no better.
     pub stalls: u32,
+    /// Calls it made to look inside the compiler.
+    pub looks: u32,
     /// The best score of an answer that broke nothing.
     pub best: Option<(u64, u64)>,
     pub matched: bool,
     pub impossible: Option<String>,
+    /// An answer ran out of room before any source.
+    pub ran_out: bool,
     pub messages: Vec<Msg>,
 }
 
@@ -169,11 +258,34 @@ pub(super) struct Hands<'a> {
     pub found: Option<Found>,
     /// The score of the C the brief gives as the function's so far: an answer below it is no better.
     pub start: Option<(u64, u64)>,
+    /// Tools the model may call between its answers, when it has any.
+    pub look: Option<Look<'a>>,
     /// The first message of a conversation that starts over ([`FLAT_ANSWERS`]).
     pub start_over: &'a mut dyn FnMut(&StartOver<'_>) -> String,
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
+}
+
+/// Tools for a session: the ones that look inside the original's compiler.
+pub(super) struct Look<'a> {
+    pub tools: Vec<crate::model::ToolDef>,
+    /// The one that keeps what was learned, which is no look.
+    pub keeps: &'static str,
+    /// Those that look further into what another showed.
+    pub follows: &'static [&'static str],
+    /// Calls one: what it answered, or why it couldn't.
+    pub call: &'a mut dyn FnMut(&str, Value) -> Result<String, String>,
+}
+
+/// A tool's result as a model reads it: each part on its own, the shortest first, so what a long
+/// one loses is the end of its listing and not the summary after it.
+pub(super) fn look_text(result: &Value) -> String {
+    let Some(parts) = result.as_object() else { return result.to_string() };
+    let mut parts: Vec<(&String, String)> =
+        parts.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k, v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+    parts.sort_by_key(|(_, v)| v.len());
+    parts.into_iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
 }
 
 /// Whose source a build is of.
@@ -241,16 +353,33 @@ fn repeat_text(earlier: &Given) -> String {
     )
 }
 
+/// The looks a session of `attempts` answers has.
+fn looks_for(attempts: u32) -> u32 {
+    LOOKS.max(attempts.saturating_mul(LOOKS) / LOOKS_FOR)
+}
+
 /// One function's session, apart from the files, which `hands` sees to.
 pub(super) fn session(
     model: &mut dyn ChatModel,
     effort: crate::model::Effort,
+    level: Option<crate::model::Effort>,
     brief: &str,
     attempts: u32,
     stop: &Stop,
     hands: Hands<'_>,
 ) -> Result<Ended, ToolError> {
-    let Hands { build, look_up, heard, language, first, found, start, start_over, wait } = hands;
+    let Hands { build, look_up, heard, language, first, found, look, start, start_over, wait } = hands;
+    let (tools, keeps, follows, mut call) = look.map_or((Vec::new(), "", &[][..], None), |l| (l.tools, l.keeps, l.follows, Some(l.call)));
+    let (mut looks, mut refused, mut notes, mut failed_looks) = (0u32, 0u32, 0u32, 0u32);
+    let most = looks_for(attempts);
+    // Looks, and looks further, since the last answer.
+    let (mut since, mut further) = (0u32, 0u32);
+    // Where the last look said to read on, until it was: told so in the brief and in the result,
+    // FDNY's models compared another pair every time.
+    let mut read_on: Option<String> = None;
+    // The look asked for meanwhile, had as soon as that is done: only turned away, FDNY's model
+    // twice left the one comparison its function's last instructions hung on.
+    let mut held: Option<(String, Value)> = None;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -268,7 +397,7 @@ pub(super) fn session(
         ($matched:expr, $impossible:expr) => {{
             past.append(&mut messages);
             let best = best.as_ref().map(|b| (b.matched, b.out_of));
-            return Ok(Ended { answers, repeats, stalls, best, matched: $matched, impossible: $impossible, messages: past });
+            return Ok(Ended { answers, repeats, stalls, looks, best, matched: $matched, impossible: $impossible, ran_out: cut_offs > 0, messages: past });
         }};
     }
     macro_rules! shuffled {
@@ -307,8 +436,16 @@ pub(super) fn session(
     // Set once it has thought through the limit more often than is let go: it thinks no more.
     let mut spent = false;
     while answers < attempts {
-        let reasoning = once.take().or(spent.then_some(crate::model::Effort::None));
-        let req = TurnRequest { system: SYSTEM, messages: &messages, tools: &[], effort, max_tokens: MAX_TOKENS, reasoning };
+        // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
+        // backend is asked for it too (it otherwise sends only the backend's setting).
+        let req = TurnRequest {
+            system: SYSTEM,
+            messages: &messages,
+            tools: &tools,
+            effort: level.unwrap_or(effort),
+            max_tokens: if model.keeps_thinking_level() { LOCAL_TOKENS } else { MAX_TOKENS },
+            reasoning: once.take().or(spent.then_some(crate::model::Effort::None)).or(level),
+        };
         let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
             // other, that is the session's end. If it doesn't match here, the model is asked again.
@@ -319,6 +456,84 @@ pub(super) fn session(
         };
         heard(&r.usage, &r.model);
         let text = r.message.text();
+        let uses = r.message.tool_uses();
+        if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
+            // The message goes back whole, as servers want what they sent with a call.
+            messages.push(r.message);
+            let mut results = Vec::new();
+            let mut turned_away = false;
+            for (id, name, input) in uses {
+                let (said, left) = if name == keeps && notes < LOOKS {
+                    notes += 1;
+                    (call(&name, input), String::new())
+                } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
+                    further += 1;
+                    read_on = None;
+                    let said = call(&name, input);
+                    match held.take().filter(|_| said.is_ok() && looks < most && since < LOOKS_AT_ONCE) {
+                        Some((name, input)) => {
+                            looks += 1;
+                            since += 1;
+                            let had = call(&name, input).unwrap_or_else(|e| e);
+                            read_on = had.lines().find_map(|l| l.strip_prefix("read_on: ")).map(str::to_string);
+                            (said, format!("\n\nThe comparison you asked for before this:\n{}", cut(&had, LOOK_BYTES)))
+                        }
+                        None => (said, String::new()),
+                    }
+                } else if looks >= most || since >= LOOKS_AT_ONCE || follows.contains(&name.as_str()) {
+                    turned_away = true;
+                    let why = if looks >= most {
+                        "This session has no looks left. Answer now with the function's source"
+                    } else {
+                        "That is enough looking for one answer. Answer now with the function's source, changed by what you saw: its score says whether you read it right, and you can look again after it"
+                    };
+                    (Err(format!("{why} ({} answers left).", attempts - answers)), String::new())
+                } else if let Some(next) = read_on.take() {
+                    // Once: asked again, it has its look.
+                    held = Some((name, input));
+                    (
+                        Err(format!(
+                            "Not yet: read on from the last comparison first, as it only said where they part and not why. {next} This comparison is then made with it, without asking again. (This used up nothing.)"
+                        )),
+                        String::new(),
+                    )
+                } else {
+                    held = None;
+                    let said = call(&name, input);
+                    read_on = said.as_ref().ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_on: "))).map(str::to_string);
+                    if said.is_err() && failed_looks < FAILED_LOOKS {
+                        // Sources that didn't compile showed nothing.
+                        failed_looks += 1;
+                        (said, "\n(That used up no look.)".to_string())
+                    } else {
+                        looks += 1;
+                        since += 1;
+                        let left = match (most - looks, LOOKS_AT_ONCE - since) {
+                            (0, _) => format!(
+                                "\nThat was the last look this session has. If it taught you a rule that holds for other functions, keep it with {keeps}, then answer with the function's source."
+                            ),
+                            (n, 0) => format!("\n({n} looks left, for after your next answer.)"),
+                            (n, now) => format!("\n({n} looks left, {} before your next answer.)", now.min(n)),
+                        };
+                        (said, left)
+                    }
+                };
+                let is_error = said.is_err();
+                let content = said.unwrap_or_else(|e| e);
+                results.push(Block::ToolResult { tool_use_id: id, content: cut(&content, LOOK_BYTES) + &left, is_error });
+            }
+            messages.push(Msg { role: Speaker::User, blocks: results });
+            // One that goes on asking instead of answering uses up its answers.
+            if turned_away {
+                refused += 1;
+                if refused > REFUSED {
+                    answers += 1;
+                }
+            }
+            continue;
+        }
+        let looked = since + further > 0;
+        (refused, since, further, read_on, held) = (0, 0, 0, None, None);
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -328,7 +543,8 @@ pub(super) fn session(
             continue;
         }
         let code = code_block(&text);
-        if r.stop == crate::model::StopReason::MaxTokens && code.is_none() && cut_offs < CUT_OFFS {
+        let cut_off = r.stop == crate::model::StopReason::MaxTokens && code.is_none();
+        if cut_off && cut_offs < CUT_OFFS {
             cut_offs += 1;
             // A self-hosted model that thinks through the limit once does it again: one night on
             // FDNY, about eighteen of Qwen4's twenty long thinks ended so, 24 minutes each.
@@ -337,7 +553,7 @@ pub(super) fn session(
             // template switch): FDNY's Qwen4, only told in words, thought through the limit again.
             // A session's prompt is short, so the cache is worth less than the minutes.
             once = match cut_offs {
-                1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(effort)).or(Some(crate::model::Effort::None)),
+                1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
                 _ => Some(crate::model::Effort::None),
             };
             (wait.say)(format!("Small model mode: {}'s answer ran out of room before any source, so it was asked again, to answer straight away.", wait.name));
@@ -368,7 +584,7 @@ pub(super) fn session(
                     format!("That didn't build:\n```\n{}\n```\nAnswer with the whole function again, corrected.", cut(&why, ERRORS_BYTES))
                 }
                 Built::Scored { matched, out_of, broke, .. } if !broke.is_empty() => format!(
-                    "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, which matched more before or no longer compiles, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
+                    "It compiled ({matched} of {out_of} instructions match), but the declarations it changed broke {}, so it was undone. Keep what the declarations you were given have that other functions use, and answer again.",
                     broke.join(", ")
                 ),
                 Built::Scored { matched, out_of, difference, .. } => {
@@ -390,6 +606,15 @@ pub(super) fn session(
                         .filter(|_| !better)
                         .map(|(m, o)| format!(" (the best so far: {m} of {o})"))
                         .unwrap_or_default();
+                    // What a look taught is worth keeping when it turned out right.
+                    let keep = if better && looked && !keeps.is_empty() {
+                        format!(
+                            "\nThat is better than before you looked in the compiler. If a rule of the compiler's explains it that would hold for other functions, keep it with {keeps}."
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let told = told + &keep;
                     format!(
                         "It compiled: {matched} of {out_of} instructions match{best_note}.{told}\nChange the source where they differ and answer with the whole function again."
                     )
@@ -406,9 +631,13 @@ pub(super) fn session(
                 wait.name,
                 if ran_out { " (it ran out of room again), so it answers straight away for the rest of this session" } else { "" }
             ));
-            format!(
-                "There's no ```{fence} block in that answer. Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition."
-            )
+            // Past its cut-offs an answer can still be cut short: say so, not that it left the source out.
+            let missing = if cut_off {
+                "That answer ran out of room before it had any source again.".to_string()
+            } else {
+                format!("There's no ```{fence} block in that answer.")
+            };
+            format!("{missing} Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition.")
         };
         flat = if better { 0 } else { flat + 1 };
         if answers >= attempts {
@@ -452,7 +681,7 @@ fn came_to(built: &Built) -> String {
     }
 }
 
-fn share(matched: u64, out_of: u64) -> f64 {
+pub(super) fn share(matched: u64, out_of: u64) -> f64 {
     if out_of == 0 { 0.0 } else { matched as f64 / out_of as f64 }
 }
 
@@ -566,13 +795,13 @@ fn code_block(text: &str) -> Option<String> {
 /// The line of a failed build's reason that carries the error itself (a compiler's or linker's),
 /// for the activity: the reason starts with a summary ("it failed (exit 2): unit_10001000.c") that
 /// says only that it failed. The first line when none looks like an error.
-fn error_line(why: &str) -> &str {
+pub(super) fn error_line(why: &str) -> &str {
     const ERRORS: [&str; 8] = [" error C", " error LNK", "fatal error", "error:", "undefined symbol", "undefined reference", "Nothing defines:", " error A"];
     let lines = || why.lines().map(str::trim).filter(|l| !l.is_empty());
     lines().find(|l| ERRORS.iter().any(|e| l.contains(e))).or_else(|| lines().next()).unwrap_or("")
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -631,7 +860,7 @@ pub(super) struct More<'a> {
 }
 
 /// The program's compiler notes (`native_match_note`), the newest that fit.
-fn compiler_notes(folder: &Path) -> Option<String> {
+pub(super) fn compiler_notes(folder: &Path) -> Option<String> {
     let all = craft_anything_engine::tools::reasm_tools::roadmap::notes_for(folder)?;
     let mut size = 0;
     let mut kept: Vec<&str> = all
@@ -701,7 +930,15 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
     if !b.data.is_empty() {
         p.push_str("\nThe data it reads or writes directly, by the names to declare them by:\n");
         for d in &b.data {
+            if let Some(text) = &d.text {
+                p.push_str(&format!("- {} at {:#x}: the string {text:?}. Write the string itself where it is used, as its author did.\n", d.name, d.address));
+                continue;
+            }
             match &d.declaration {
+                Some(decl) if d.settled => p.push_str(&format!(
+                    "- {} at {:#x}: `{decl}` (settled by the calls made on it: the C so far may still use an earlier guess at its type, which is wrong)\n",
+                    d.name, d.address
+                )),
                 Some(decl) => p.push_str(&format!("- {} at {:#x}: `{decl}`\n", d.name, d.address)),
                 None => p.push_str(&format!("- {} at {:#x}: declare it extern, with its type\n", d.name, d.address)),
             }
@@ -758,10 +995,28 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
     p
 }
 
+/// The first message of a conversation that starts over: the brief again with the best answer in
+/// place of what the function had, unless that was better, and another look-alike than the ones
+/// shown, if there is one.
+pub(super) fn start_over_text(brief: &sm::Brief, module: &str, more: &More<'_>, s: &StartOver<'_>, records: &Path) -> String {
+    let mut b = brief.clone();
+    if let Some(best) = s.best
+        && b.next.score.filter(|_| b.current.is_some()).is_none_or(|(m, o)| share(best.matched, best.out_of) > share(m, o))
+    {
+        b.current = Some(best.code.clone());
+        b.next.score = Some((best.matched, best.out_of));
+        b.first_difference = best.difference.clone();
+    }
+    if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
+        b.references = vec![other.clone()];
+    }
+    brief_text(&b, module, more, s.left) + &tried_text(records, module, b.next.entry, b.current.as_deref())
+}
+
 /// The decompiler's source `pseudo` as an answer for the function called `symbol`: under that
 /// name rather than the decompiler's, when it is one function in `language` that can be put in
 /// place. `None` for a language the decompiler doesn't write.
-fn decompiled_answer(pseudo: &str, symbol: &str, language: Option<&Language>) -> Option<String> {
+pub(super) fn decompiled_answer(pseudo: &str, symbol: &str, language: Option<&Language>) -> Option<String> {
     language.filter(|l| l.decompiled.is_some() && l.taken_apart)?;
     let name = sm::parse_answer(pseudo, &[symbol]).ok()?.symbol;
     let word = regex::Regex::new(&format!(r"\b{}\b", regex::escape(&name))).ok()?;
@@ -818,6 +1073,16 @@ pub(super) struct Tried {
     pub best: Option<(u64, u64)>,
     /// `matched`, `best kept`, `none compiled` or `can't be C`.
     pub outcome: String,
+    /// The score the permuter last worked from, so each best is given to it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permuted: Option<(u64, u64)>,
+    /// The [`PERMUTER`] that was.
+    #[serde(default)]
+    pub permuter: u32,
+    /// An answer of its last session ran out of room before any source; not known for one
+    /// before that was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_out: Option<bool>,
     /// The [`BRIEF`] its last session had.
     #[serde(default)]
     pub brief: u32,
@@ -827,10 +1092,39 @@ pub(super) struct Tried {
 /// to: one that ended without matching before gets one session more. 1: the functions of other
 /// libraries by name, their headers, and the methods called through an object's table.
 /// 2: those as whole calls, with their parameters. 3: each named on its line of the assembly.
-const BRIEF: u32 = 3;
+/// 4: the types of the objects they are called on, and the text of its strings.
+/// 5: which of the functions it calls take a variable number of arguments.
+/// 6: where an array named at one of its fields starts, and the settled types declared for it.
+const BRIEF: u32 = 6;
+
+/// What the permuter knows, counted up when it learns something that can finish a function near a
+/// match: those have it again. 1: to name an array at its start.
+const PERMUTER: u32 = 1;
+
+/// How much of a function matches when it is near enough that anything more said can finish it.
+const NEAR: f64 = 0.9;
+
+/// Whether a function that had its turns was left near a match: it has another when the brief comes
+/// to say more, as one that calls other libraries does. FDNY's THandle_CheckCache stood at 61 of 62
+/// with none left when what it lacked could first be told.
+fn left_near(t: &Tried) -> bool {
+    t.best.is_some_and(|(m, o)| m < o && share(m, o) >= NEAR)
+}
 
 pub(super) fn read_record(folder: &Path) -> BTreeMap<String, Tried> {
     std::fs::read(folder.join(RECORD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Whether the permuter has had a function's best as it is, with all it knows that can finish it.
+fn permuter_had(t: &Tried) -> bool {
+    t.permuted == t.best && (t.permuter >= PERMUTER || !left_near(t))
+}
+
+/// Whether a self-hosted model is to answer a function's session without thinking first: in one
+/// come back to, unless its last is known to have thought within its room. Each of FDNY's last six
+/// began with 24 minutes of thinking cut off before any source.
+fn answers_straight(t: &Tried) -> bool {
+    t.sessions > 1 && t.ran_out != Some(false)
 }
 
 /// Whether a function has had its turns: matched, impossible, or its sessions had, unless the
@@ -871,18 +1165,21 @@ pub(super) fn splits(ws: &Workspace) -> Vec<Split> {
     if ready(&dir) { vec![Split { folder: dir, original, module }] } else { Vec::new() }
 }
 
+/// The kind of difference left in the function at `entry`, from its score's first difference
+/// (`registers`, `stack`, `calls` and so on), when it doesn't match.
+pub(super) fn left_over(folder: &Path, entry: u64) -> Option<String> {
+    kind_left(&sm::every_difference(folder, entry)?)
+}
+
+/// The kind of difference a score's first `difference` says is left.
+pub(super) fn kind_left(difference: &Value) -> Option<String> {
+    difference["wall"].as_str()?.split(':').next().map(str::to_string)
+}
+
 /// The split's functions built from C now, each with the instructions it matches, from its scores.
 /// Only exact matches were kept: FDNY's merged sub_448630 redeclared a global sub_43d330's C used,
 /// which then didn't compile, and its 127 matched instructions went unnoticed.
-/// The kind of difference left in the function at `entry`, from its score's first difference
-/// (`registers`, `stack`, `calls` and so on), when it doesn't match.
-fn left_over(folder: &Path, entry: u64) -> Option<String> {
-    let scores: Value = serde_json::from_slice(&std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES)).ok()?).ok()?;
-    let wall = scores[format!("{entry:#x}")]["first_difference"]["wall"].as_str()?;
-    wall.split(':').next().map(str::to_string)
-}
-
-fn scored_now(folder: &Path) -> BTreeMap<String, u64> {
+pub(super) fn scored_now(folder: &Path) -> BTreeMap<String, u64> {
     let scores: Value = std::fs::read(folder.join(craft_anything_engine::tools::reasm_tools::roadmap::SCORES))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -938,14 +1235,402 @@ pub(super) fn built_from(v: &Value, entry: &str, before: &BTreeMap<String, u64>)
         return Built::Failed("It built, but it couldn't be scored: the build has no function at its place.".into());
     };
     let now: BTreeMap<&str, u64> = functions.iter().filter_map(|f| Some((f["entry"].as_str()?, f["matched"].as_u64().unwrap_or(0)))).collect();
+    // Each with what became of it: told only which, FDNY's models broke the same three functions
+    // four answers in a row.
     let broke = before
         .iter()
         .filter(|(e, m)| e.as_str() != entry && now.get(e.as_str()).copied().unwrap_or(0) < **m)
-        .map(|(e, _)| {
-            functions.iter().find(|f| f["entry"].as_str() == Some(e)).and_then(|f| f["symbol"].as_str()).map_or_else(|| e.clone(), |s| format!("{s} ({e})"))
+        .map(|(e, m)| {
+            let at = |list: &str| v[list].as_array().and_then(|a| a.iter().find(|f| f["entry"].as_str() == Some(e)));
+            let name = at("functions").or_else(|| at("set_aside")).and_then(|f| f["symbol"].as_str().or_else(|| f["name"].as_str()));
+            let name = name.map_or_else(|| e.clone(), |s| format!("{s} ({e})"));
+            if let Some(why) = at("set_aside").and_then(|f| f["why"].as_str()) {
+                return format!("{name}, which no longer compiles: {}", cut(error_line(why), 200));
+            }
+            now.get(e.as_str()).map_or_else(|| name.clone(), |n| format!("{name}, {n} instructions matching where {m} did"))
         })
         .collect();
     Built::Scored { matched, out_of, difference: f.get("first_difference").filter(|d| !d.is_null()).cloned(), broke }
+}
+
+/// Put one answer in place in the split at `folder` and build it with `call` (the run's engine, or a
+/// swarm lane's own): its definition spliced in, its declarations in matched.h, hybrid.json told,
+/// and names a failed link left undefined given their addresses once. An answer that breaks a
+/// function that matched is undone. One whose declarations don't hold up beside the others'
+/// (it breaks another function, or doesn't build) is built again with its own copies of those it
+/// changed: when that holds up, it is kept so, and its code as kept comes back too.
+pub(super) fn build_answer(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    folder: &Path,
+    next: &mut sm::Next,
+    source: &Path,
+    code: &str,
+    names: &[String; 3],
+) -> (Built, Option<String>) {
+    let settled = sm::with_settled(folder, next, code);
+    let code = settled.as_deref().unwrap_or(code);
+    let before = sm::Saved::take(folder, source);
+    let as_given = next.clone();
+    let (built, changed) = build_as_written(call, folder, next, source, code, names);
+    let conflicts = match &built {
+        Built::Failed(_) => true,
+        Built::Scored { broke, .. } => !broke.is_empty(),
+        Built::Impossible(_) => false,
+    };
+    if !conflicts || changed.is_empty() || before.put_back().is_err() {
+        return (built, None);
+    }
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else { return (built, None) };
+    let mut again = as_given;
+    let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
+    if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
+        *next = again;
+        return (with_own, Some(own));
+    }
+    let _ = before.put_back();
+    // Neither held up. With the others out of the way, what failed is the answer's own.
+    match (built, with_own) {
+        (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+        (built, _) => (built, None),
+    }
+}
+
+/// [`build_answer`]'s build of `code` as it is, and the shared declarations it changed.
+fn build_as_written(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    folder: &Path,
+    next: &mut sm::Next,
+    source: &Path,
+    code: &str,
+    names: &[String; 3],
+) -> (Built, Vec<String>) {
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut answer = match sm::parse_answer(code, &wanted) {
+        Ok(a) => a,
+        Err(why) => return (Built::Failed(why), Vec::new()),
+    };
+    sm::leave_to_headers(folder, &mut answer);
+    sm::call_by_name(folder, &mut answer);
+    sm::declare_missing(folder, &mut answer);
+    sm::declare_variable(folder, &next.asm_file, &mut answer);
+    sm::declarations_first(folder, next, &mut answer);
+    let before = sm::Saved::take(folder, source);
+    let scored_before = scored_now(folder);
+    let spliced = match sm::splice(folder, next, &answer) {
+        Ok(s) => s,
+        Err(why) => return (Built::Failed(why), Vec::new()),
+    };
+    if !next.earlier.contains(&answer.symbol) {
+        next.earlier.push(answer.symbol.clone());
+    }
+    let next = &*next;
+    let entry = format!("{:#x}", next.entry);
+    let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
+        let mut params = json!({"folder": folder.display().to_string()});
+        if !sm::register(folder, next, source, &answer.symbol, symbols)? {
+            params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
+            params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
+        }
+        Ok(call("native_reasm_hybrid", params)?.to_json()["result"].clone())
+    };
+    // A build that couldn't run leaves the answer in place, as a compile error does: the next
+    // answer replaces it, and the session's end keeps the best or puts the files back.
+    // The program's names it uses that the name table knows link from the first build; the
+    // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
+    let mut symbols = answer.addresses.clone();
+    let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    for (n, a) in sm::addresses_for(folder, next.entry, &used) {
+        if used.contains(&n) {
+            symbols.entry(n).or_insert(a);
+        }
+    }
+    let mut v = match build(&symbols) {
+        Ok(v) => v,
+        Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
+    };
+    if v["built"] == false {
+        let undefined: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let named = sm::addresses_for(folder, next.entry, &undefined);
+        if !named.is_empty()
+            && let Ok(again) = build(&named)
+        {
+            v = again;
+        }
+        let left: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        if v["built"] == false && !left.is_empty() {
+            v["unplaced"] = json!(sm::unplaced(folder, &left));
+        }
+    }
+    let mut built = built_from(&v, &entry, &scored_before);
+    if let Built::Failed(why) = &mut built {
+        // Ahead of the errors, which the message to the model cuts at its end.
+        let members = sm::members_said(folder, why);
+        if !members.is_empty() {
+            *why = format!("{members}\n{why}");
+        }
+    }
+    if let Built::Failed(why) = &mut built
+        && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
+    {
+        let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
+        // Ahead of the errors, which the message to the model cuts at its end.
+        *why = format!(
+            "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
+        );
+    }
+    if let Built::Scored { broke, .. } = &mut built
+        && let Some(last) = broke.last_mut()
+    {
+        // What it changed that they share: FDNY's models gave CString another shape in answer after
+        // answer, told only which functions came out worse.
+        if !spliced.changed.is_empty() {
+            let changed: Vec<&str> = spliced.changed.iter().map(|k| k.strip_prefix("decl ").unwrap_or(k)).collect();
+            last.push_str(&format!(" (this answer changed the shared declarations of {})", changed.join(", ")));
+        }
+        let _ = before.put_back();
+    }
+    (built, spliced.changed)
+}
+
+/// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder, or
+/// decompiled now with `call` and kept there. `None` when the decompiler gives none.
+pub(super) fn pseudo_c(
+    call: &dyn Fn(&str, Value) -> Result<ToolOutput, ToolError>,
+    split: &Split,
+    next: &sm::Next,
+    opened: &mut Option<PathBuf>,
+) -> Option<String> {
+    let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return Some(text);
+    }
+    let original = split.original.as_ref()?;
+    if opened.as_ref() != Some(original) {
+        call("core_target_open", json!({"path": original.display().to_string()})).ok()?;
+        *opened = Some(original.clone());
+    }
+    let out =
+        call(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL, json!({"function": format!("{:#x}", next.entry), "limit": 5000})).ok()?.to_json();
+    let code = out["result"]["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?.to_string();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = craft_anything_platform::fs::write_atomic(&path, code.as_bytes());
+    Some(code)
+}
+
+/// Keep a session's conversation in the project's records (`records`), for the person to read.
+/// Every session is kept, a function's later ones beside its first (`<module>_<entry>.json`,
+/// then `_2`, `_3`…), with what the session was (`about`: which model answered, at what level, in
+/// which lane, and how it ended) in `about/` under the same name.
+pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, messages: &[Msg], about: Value) {
+    let dir = records.join(SESSIONS_DIR);
+    let stem = format!("{}_{:x}", split.module.replace(['/', '\\', ' '], "_"), next.entry);
+    let _ = std::fs::create_dir_all(dir.join(ABOUT_DIR));
+    let name =
+        (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") }).find(|name| !dir.join(name).exists()).unwrap_or_default();
+    if let Ok(bytes) = serde_json::to_vec_pretty(messages) {
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(&name), &bytes);
+    }
+    let mut about = about;
+    about["session"] = json!(name);
+    about["module"] = json!(split.module);
+    about["entry"] = json!(format!("{:#x}", next.entry));
+    about["function"] = json!(next.name);
+    about["ended_unix"] = json!(unix_now());
+    if let Ok(bytes) = serde_json::to_vec_pretty(&about) {
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(ABOUT_DIR).join(&name), &bytes);
+    }
+}
+
+/// Keep a permuter run in the records beside the sessions (`permuter/<module>_<entry>.json`, then
+/// `_2`…): where it started, what it tried and what it kept, with `about` (its lane).
+pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run: &super::permuter::Run, about: Value) {
+    let dir = records.join(SESSIONS_DIR).join("permuter");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = format!("{}_{:x}", split.module.replace(['/', '\\', ' '], "_"), next.entry);
+    let name =
+        (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") }).find(|name| !dir.join(name).exists()).unwrap_or_default();
+    let mut v = json!({"module": split.module, "entry": format!("{:#x}", next.entry), "function": next.name, "ended_unix": unix_now(), "run": run});
+    if let (Some(o), Some(a)) = (v.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+        let _ = craft_anything_platform::fs::write_atomic(&dir.join(name), &bytes);
+    }
+}
+
+/// The most earlier answers a brief tells of, how much of each one's difference, and how many are kept.
+const TRIED_SHOWN: usize = 8;
+const TRIED_BYTES: usize = 900;
+const TRIED_KEPT: usize = 200;
+
+/// An answer that was built and scored, as every later session of the function is told of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Scored {
+    /// Its definition, after any helpers of its own.
+    code: String,
+    matched: u64,
+    out_of: u64,
+}
+
+fn tried_file(records: &Path, module: &str, entry: u64) -> PathBuf {
+    records.join(SESSIONS_DIR).join("tried").join(format!("{}_{entry:x}.json", module.replace(['/', '\\', ' '], "_")))
+}
+
+fn read_tried(path: &Path) -> Vec<Scored> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Keep what an answer came to, the moment it's scored: a conversation that started over, and the
+/// next after a pause, began from the brief alone, and FDNY's model gave sub_49e790 the same three
+/// versions in every one of them.
+pub(super) fn keep_tried(records: &Path, module: &str, entry: u64, names: &[String; 3], code: &str, built: &Built) {
+    let Built::Scored { matched, out_of, broke, .. } = built else { return };
+    if !broke.is_empty() {
+        return;
+    }
+    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Ok(answer) = sm::parse_answer(code, &wanted) else { return };
+    let mut parts: Vec<&str> = answer.declarations.iter().filter(|(_, t)| sm::is_helper(t)).map(|(_, t)| t.as_str()).collect();
+    parts.push(&answer.definition);
+    let code = parts.join("\n\n");
+    let path = tried_file(records, module, entry);
+    let mut all = read_tried(&path);
+    if all.iter().any(|t| t.code == code) {
+        return;
+    }
+    all.push(Scored { code, matched: *matched, out_of: *out_of });
+    // The oldest go first once there are too many.
+    let over = all.len().saturating_sub(TRIED_KEPT);
+    all.drain(..over);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+        let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
+    }
+}
+
+/// What earlier answers changed in `current` (the C the brief gives) and came to: the closest
+/// ones, the newest first among equals. Empty when there is nothing to tell.
+pub(super) fn tried_text(records: &Path, module: &str, entry: u64, current: Option<&str>) -> String {
+    let Some(current) = current else { return String::new() };
+    let now = current.trim();
+    let mut all = read_tried(&tried_file(records, module, entry));
+    all.retain(|t| t.code.trim() != now);
+    all.reverse();
+    all.sort_by(|a, b| share(b.matched, b.out_of).total_cmp(&share(a.matched, a.out_of)));
+    let mut told = String::new();
+    for t in &all {
+        let changed = super::permuter::diff(now, t.code.trim());
+        // One that is another function altogether tells nothing of this one.
+        if changed.trim().is_empty() || changed.len() > 4 * TRIED_BYTES {
+            continue;
+        }
+        told.push_str(&format!("{} of {}:\n```diff\n{}\n```\n", t.matched, t.out_of, cut(&changed, TRIED_BYTES)));
+        if told.matches("```diff").count() >= TRIED_SHOWN {
+            break;
+        }
+    }
+    if told.is_empty() {
+        return told;
+    }
+    format!(
+        "\nWhat earlier answers changed in the C above, and how many instructions each matched (- the C above, + the answer). Don't give one of these again. Where several ways of writing the same lines have been tried and none is right, the answer isn't among them: write those lines in a way that isn't here.\n{told}"
+    )
+}
+
+/// What a second session is told of the tools it has: from the second try at a function on, why
+/// the compiler chose otherwise is worth more than another guess.
+pub(super) fn look_first(attempts: u32) -> String {
+    let looks = looks_for(attempts);
+    format!(
+        "\nBefore writing another version, find out why the compiler made other instructions where yours differ from the original's: you have the original's own compiler to look inside. native_compiler_compare takes two small sources, alike but for one thing, and shows where in the compiler they part and what decided it: start there, with the piece of this function that differs written two ways, not the whole function. Its answer names the place that decided: read on there before comparing another pair, native_compiler_watch for the values it decided by and native_compiler_explore for the function's code. Those two are free; you have {looks} comparisons for the whole session, at most 3 before each answer, so make each settle something, then answer and see whether you read it right. Hold both sides of a comparison against the original's instructions, not only against each other: when neither side makes them, stop comparing those two and try a third way. When you learn a rule of the compiler's that would hold for other functions too, keep it with native_match_note, in a line, with how you found it. Then answer with the function's source as always.\n"
+    )
+}
+
+/// What ends a second session's first message.
+pub(super) const START_FROM_IT: &str = "\nIts C so far, above, is the best so far, with every difference from the original listed after it. Start from it, and change what the differences point to. The decompiler writes out in full what the compiler put in place, so lines that come again and again in a function (the same fields copied, the same check) were probably a small inline function, a macro or a class's operator in the author's source: when no way of writing them out matches, write them as one, and vary how it is written.";
+
+/// What a function's second session is told after its brief: where the first left off (`first`:
+/// its best, when one scored; `had_first`: whether it ran in this cycle), what the permuter kept
+/// and what didn't help, and the declarations that differ from the first session's (`before`, `now`).
+pub(super) fn second_pass_text(
+    first: Option<(u64, u64)>,
+    first_code: Option<&str>,
+    had_first: bool,
+    permuted: Option<&super::permuter::Run>,
+    before: &str,
+    now: &str,
+) -> String {
+    let mut t = String::from("\nThis is the function's second session.");
+    t.push_str(&match (first, had_first) {
+        (Some((m, o)), true) => format!(" Its first session's best answer came to {m} of {o} instructions."),
+        (Some((m, o)), false) => format!(" An earlier session left it at {m} of {o} instructions."),
+        (None, _) => " Its first session had no answer that built and scored.".to_string(),
+    });
+    match permuted {
+        Some(run) => {
+            let kept = run.kept();
+            if kept.is_empty() {
+                t.push_str(&format!(" Since then, the permuter made {} mechanical rewrites of that C, building each, and none matched more.", run.passes));
+            } else {
+                t.push_str(&format!(
+                    " Since then, the permuter made {} mechanical rewrites of that C, building each, and kept {}, taking it to {} of {}:\n",
+                    run.passes,
+                    kept.len(),
+                    run.to.0,
+                    run.to.1
+                ));
+                for k in &kept {
+                    t.push_str(&format!("- {}: {}\n", k.kind.name(), k.said));
+                }
+                if let (Some(code), Some(was)) = (&run.code, first_code) {
+                    t.push_str(&format!(
+                        "The C it came to, against the first session's (- that, + now):\n```diff\n{}\n```\n",
+                        cut(&super::permuter::diff(was, code), 4_000)
+                    ));
+                }
+            }
+            let unhelpful = run.unhelpful_summary();
+            if !unhelpful.is_empty() {
+                t.push_str(&format!(
+                    "\nWhat the permuter tried that didn't help, by kind (the instructions it didn't change come from something else in the C):\n{unhelpful}\n"
+                ));
+            }
+        }
+        None => t.push_str(" The permuter didn't run on it."),
+    }
+    let changed = super::permuter::diff(before, now);
+    if before != now && !changed.trim().is_empty() {
+        t.push_str(&format!(
+            "\nThe declarations in place now differ from those the first session was given (- then, + now):\n```\n{}\n```\n",
+            cut(&changed, 3_000)
+        ));
+    }
+    t
+}
+
+/// Seconds since 1970, for the records' order.
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What each session was, beside its conversation.
+const ABOUT_DIR: &str = "about";
+
+/// Append one line to the swarm's record of the lead's merge decisions.
+pub(super) fn log_merge(records: &Path, line: Value) {
+    use std::io::Write;
+    let dir = records.join(SESSIONS_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut line = line;
+    line["at_unix"] = json!(unix_now());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("merges.jsonl")) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 impl Worker {
@@ -1070,6 +1755,12 @@ impl Worker {
                 self.emit(RunEvent::Agent(AgentEvent::Status { text: format!("Small model mode leaves a function of {} out: {line}.", split.module) }));
             }
         }
+        if !small.workers.is_empty() {
+            return self.swarm_round(ws, small, &splits);
+        }
+        for split in &splits {
+            self.permute_kept(ws, split);
+        }
         let mut lines = Vec::new();
         let mut opened = None;
         while lines.len() < FUNCTIONS_PER_ROUND {
@@ -1083,6 +1774,14 @@ impl Worker {
                     .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
                     .collect();
                 let again = sm::call_other_libraries(&split.folder, &older);
+                // Those near a match go first: they are the likeliest to come to one.
+                let near: BTreeSet<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)).collect();
+                if !near.is_empty()
+                    && let Some(next) = sm::next_function(&split.folder, &|e| !near.contains(&e))?
+                {
+                    picked = Some((split.clone(), next));
+                    break;
+                }
                 let done = |e: u64| !again.contains(&e) && record.get(&format!("{e:#x}")).is_some_and(|t| had_its_turns(t, small.attempts));
                 if let Some(next) = sm::next_function(&split.folder, &done)? {
                     picked = Some((split.clone(), next));
@@ -1099,7 +1798,7 @@ impl Worker {
     }
 
     /// Every function has had its turns: where they stand, as the run's end.
-    fn small_model_over(&self, splits: &[Split], attempts: u32) -> ToolError {
+    pub(super) fn small_model_over(&self, splits: &[Split], attempts: u32) -> ToolError {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for split in splits {
             for t in read_record(&split.folder).into_values() {
@@ -1122,6 +1821,115 @@ impl Worker {
             ),
         )
         .with_remediation("Give each function more answers (project_match_set small_model_attempts), or turn small model mode off for the builder to carry on in one conversation.")
+    }
+
+    /// The permuter over a function's kept C: small rewrites that say the same, each compiled by
+    /// itself, with no model. What it finds better stands only when the whole program's build says
+    /// so. Whether it ran.
+    fn small_model_permute(&self, ws: &Workspace, split: &Split, entry: u64, label: &str, tried: &mut Tried) -> bool {
+        use super::permuter;
+        use craft_anything_engine::tools::reasm_tools::{quick::Quick, shuffle};
+        let folder = &split.folder;
+        let Ok(Some(next)) = sm::next_function(folder, &|e| e != entry) else { return false };
+        let (Some(from), Some(source), true) = (next.score, next.source.clone(), next.in_c && next.entry == entry) else { return false };
+        let Ok(brief) = sm::brief(folder, &next) else { return false };
+        let Some(code) = brief.current.clone() else { return false };
+        let stop = self.stop.clone();
+        let quick = match Quick::open(folder, &next, PERMUTER_WORKERS, std::sync::Arc::new(move || stop.is_cancelled())) {
+            Ok(q) => q,
+            Err(e) => {
+                log::warn!("small model mode's permuter couldn't compile {label} by itself: {}", e.message);
+                return false;
+            }
+        };
+        let say = |text: String| self.emit(RunEvent::Agent(AgentEvent::Status { text }));
+        say(format!("Small model mode: {label}: trying small rewrites of its best ({} of {}), without the model…", from.0, from.1));
+        let at_start = sm::Saved::take(folder, &source);
+        let names = [brief.symbol.clone(), next.name.clone(), next.split_name.clone()];
+        let declarations = std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
+        let mut code = sm::with_helpers(&declarations, &code);
+        let mut start = from;
+        let built = std::cell::Cell::new(false);
+        let mut build = |c: &str| {
+            built.set(true);
+            let _ = at_start.put_back();
+            self.small_model_build(folder, &mut next.clone(), &source, c, &names).0
+        };
+        // What is known to be wrong is put right first.
+        if let Some(named) = brief.first_difference.as_ref().and_then(|d| sm::with_array_start(folder, d, &code))
+            && let Built::Scored { matched, out_of, broke, .. } = build(&named)
+            && broke.is_empty()
+            && share(matched, out_of) > share(from.0, from.1)
+        {
+            say(format!("Small model mode: {label}: an array it named at one of its fields was named at its start, {matched} of {out_of}."));
+            (code, start) = (named, (matched, out_of));
+        }
+        let run = permuter::run(
+            &code,
+            start,
+            &names,
+            craft_anything_engine::workspace::DEFAULT_PERMUTER_PASSES,
+            &mut permuter::Rng::new(entry),
+            permuter::Hooks {
+                reorder: left_over(folder, entry).as_deref().is_some_and(shuffle::order_decides),
+                declarations: &declarations,
+                quick: Some(permuter::QuickScore { workers: quick.workers(), score: &|c: &str, worker: usize| quick.score(c, worker) }),
+                build: &mut build,
+                stop: &|| self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled(),
+                kept: &mut |t: &permuter::Tried| {
+                    if let Some((m, o)) = t.score {
+                        say(format!("Small model mode: {label}: a rewrite was kept ({}: {}), {m} of {o}.", t.kind.name(), t.said));
+                    }
+                },
+            },
+        );
+        keep_permuter(&ws.records_dir(), split, &next, &run, json!({"lane": "lead"}));
+        // The best in place as the whole program's build has it, or the files as they were.
+        let better = run.code.as_deref().filter(|_| share(run.to.0, run.to.1) > share(start.0, start.1)).or((start != from).then_some(code.as_str()));
+        let now = better.map(build);
+        match now {
+            Some(Built::Scored { matched, out_of, broke, .. }) if broke.is_empty() && share(matched, out_of) > share(from.0, from.1) => {
+                tried.best = Some((matched, out_of));
+                if matched == out_of {
+                    tried.outcome = "matched".into();
+                }
+            }
+            _ if built.get() => {
+                let _ = at_start.put_back();
+                let _ = self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()}));
+            }
+            _ => {}
+        }
+        // Stopped in the middle, it has its turn again.
+        let stopped = self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled();
+        tried.permuted = tried.best.or(Some(from)).filter(|_| !stopped);
+        tried.permuter = PERMUTER;
+        let (m, o) = tried.best.unwrap_or(from);
+        say(format!("Small model mode: {label}: {} rewrites tried, from {} of {} to {m} of {o}.", run.passes, from.0, from.1));
+        true
+    }
+
+    /// Each function kept at a best that the permuter hasn't had: given to it before the model's
+    /// next session.
+    fn permute_kept(&self, ws: &Workspace, split: &Split) {
+        let mut record = read_record(&split.folder);
+        let due: Vec<String> =
+            record.iter().filter(|(_, t)| t.outcome == "best kept" && t.best.is_some() && !permuter_had(t)).map(|(e, _)| e.clone()).collect();
+        for e in due {
+            if self.quiet.load(Ordering::SeqCst) || self.stop.is_cancelled() {
+                return;
+            }
+            let (Ok(entry), Some(mut t)) = (u64::from_str_radix(e.trim_start_matches("0x"), 16), record.get(&e).cloned()) else { continue };
+            let label = format!("{} ({e})", t.name);
+            if !self.small_model_permute(ws, split, entry, &label, &mut t) {
+                // Not one it can work on: it isn't asked again.
+                (t.permuted, t.permuter) = (t.best, PERMUTER);
+            }
+            record.insert(e, t);
+            if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+                let _ = craft_anything_platform::fs::write_atomic(&split.folder.join(RECORD), &bytes);
+            }
+        }
     }
 
     /// One function's session, start to end: its files put back to its best answer (or as they
@@ -1151,6 +1959,7 @@ impl Worker {
         tried.brief = BRIEF;
         tried.sessions += 1;
         tried.answers_each = small.attempts;
+        let level = if small.slot.model.keeps_thinking_level() && answers_straight(&tried) { Some(crate::model::Effort::None) } else { small.level };
         let finish = |record: &mut BTreeMap<String, Tried>, tried: Tried| -> Result<(), ToolError> {
             record.insert(entry.clone(), tried);
             let bytes = serde_json::to_vec_pretty(&*record).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -1171,7 +1980,8 @@ impl Worker {
         let more = More { pseudo: pseudo.as_deref(), persons: persons.as_deref(), note: note.as_deref(), compiler: learned.as_deref() };
         // The first try is the function's alone; one come back to has what the compiler does too.
         let first = More { compiler: more.compiler.filter(|_| tried.sessions > 1), ..more };
-        let text = brief_text(&brief, &split.module, &first, small.attempts);
+        let records = ws.records_dir();
+        let text = brief_text(&brief, &split.module, &first, small.attempts) + &tried_text(&records, &split.module, next.entry, brief.current.as_deref());
         let at_start = sm::Saved::take(&folder, &source);
         // Kept on disk until the session ends, so closing the app in the middle can be undone.
         let in_flight = in_flight_dir(ws);
@@ -1225,6 +2035,7 @@ impl Worker {
                     Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 let (built, own) = self.small_model_build(&folder, &mut this, &source, code, &names);
+                keep_tried(&records, &split.module, next.entry, &names, code, &built);
                 let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
@@ -1257,22 +2068,7 @@ impl Worker {
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
             let stall = small.slot.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let wait = Wait { name: &backend, stall, say: &say };
-            // Starting over: the brief again with the best answer in place of what the function had,
-            // unless that was better, and another look-alike than the ones shown, if there is one.
-            let mut start_over = |s: &StartOver<'_>| {
-                let mut b = brief.clone();
-                if let Some(best) = s.best
-                    && next.score.filter(|_| next.in_c).is_none_or(|(m, o)| share(best.matched, best.out_of) > share(m, o))
-                {
-                    b.current = Some(best.code.clone());
-                    b.next.score = Some((best.matched, best.out_of));
-                    b.first_difference = best.difference.clone();
-                }
-                if let Some(other) = brief.spare_references.get(s.time as usize - 1) {
-                    b.references = vec![other.clone()];
-                }
-                brief_text(&b, &split.module, &more, s.left)
-            };
+            let mut start_over = |s: &StartOver<'_>| start_over_text(&brief, &split.module, &more, s, &records);
             let hands = Hands {
                 build: &mut build,
                 look_up: &look_up,
@@ -1280,11 +2076,12 @@ impl Worker {
                 language,
                 first: decompiled.as_deref(),
                 found: Some(found),
+                look: None,
                 start: next.score.filter(|_| next.in_c),
                 start_over: &mut start_over,
                 wait,
             };
-            session(small.slot.model.as_mut(), effort, &text, attempts, &stop, hands)
+            session(small.slot.model.as_mut(), effort, level, &text, attempts, &stop, hands)
         };
         // Its copy goes, and its last build ends, before the session's files are put in order.
         drop(shuffler);
@@ -1319,7 +2116,20 @@ impl Worker {
                 return Err(e);
             }
         };
-        self.keep_session_transcript(ws, split, next, &ended.messages);
+        tried.ran_out = Some(ended.ran_out);
+        let about = json!({
+            "lane": "lead",
+            "backend": backend,
+            "model": usage_seen.last().map(|(_, m)| m.clone()),
+            "effort": level.unwrap_or(effort).as_str(),
+            "answers": ended.answers,
+            "repeats": ended.repeats,
+            "stalls": ended.stalls,
+            "matched": ended.matched,
+            "best": ended.best,
+            "impossible": ended.impossible,
+        });
+        self.keep_session_transcript(ws, split, next, &ended.messages, about);
         let rebuild = || {
             let _ = self.call("native_reasm_hybrid", json!({"folder": folder.display().to_string()}));
         };
@@ -1379,11 +2189,13 @@ impl Worker {
             tried.outcome = "none compiled".into();
             format!("{label}: none of {} answers built, so it was put back as it was", ended.answers)
         };
+        let permuted = tried.outcome == "best kept" && !permuter_had(&tried) && self.small_model_permute(ws, split, next.entry, &label, &mut tried);
         // Kept without matching, and only registers or stack slots differ: the locals' order is
         // tried by the harness, not the model (see native_match_shuffle).
         if tried.outcome == "best kept"
+            && !permuted
             && let Some(kind) = left_over(&folder, next.entry)
-            && (kind == "registers" || kind == "stack")
+            && craft_anything_engine::tools::reasm_tools::shuffle::order_decides(&kind)
         {
             self.emit(RunEvent::Agent(AgentEvent::Status {
                 text: format!("Small model mode: {label} differs only in its {kind}; trying its locals in other orders…"),
@@ -1420,116 +2232,8 @@ impl Worker {
         Ok(done)
     }
 
-    /// Build one answer, and when its declarations don't hold up beside the others' (it breaks
-    /// another function, or doesn't build), build it again with its own copies of those it changed.
-    /// When that holds up it is kept so, and its code as kept comes back too. FDNY's sub_10004210
-    /// gave the surface it draws on its right type, and an older function written with a guess at
-    /// that type no longer compiled.
     fn small_model_build(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Option<String>) {
-        let before = sm::Saved::take(folder, source);
-        let as_given = next.clone();
-        let (built, changed) = self.build_as_written(folder, next, source, code, names);
-        let conflicts = match &built {
-            Built::Failed(_) => true,
-            Built::Scored { broke, .. } => !broke.is_empty(),
-            Built::Impossible(_) => false,
-        };
-        if !conflicts || changed.is_empty() || before.put_back().is_err() {
-            return (built, None);
-        }
-        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-        let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else {
-            return (built, None);
-        };
-        let mut again = as_given;
-        let (with_own, _) = self.build_as_written(folder, &mut again, source, &own, names);
-        if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
-            *next = again;
-            return (with_own, Some(own));
-        }
-        let _ = before.put_back();
-        // Neither held up. With the others out of the way, what failed is the answer's own.
-        match (built, with_own) {
-            (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
-            (built, _) => (built, None),
-        }
-    }
-
-    /// Put one answer in place and build it: its definition spliced in, its declarations in
-    /// matched.h, hybrid.json told, and names a failed link left undefined given their addresses
-    /// once. An answer that breaks a function that matched is undone.
-    /// Returns the shared declarations it changed too.
-    fn build_as_written(&self, folder: &Path, next: &mut sm::Next, source: &Path, code: &str, names: &[String; 3]) -> (Built, Vec<String>) {
-        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut answer = match sm::parse_answer(code, &wanted) {
-            Ok(a) => a,
-            Err(why) => return (Built::Failed(why), Vec::new()),
-        };
-        sm::declare_missing(folder, &mut answer);
-        let before = sm::Saved::take(folder, source);
-        let scored_before = scored_now(folder);
-        let spliced = match sm::splice(folder, next, &answer) {
-            Ok(s) => s,
-            Err(why) => return (Built::Failed(why), Vec::new()),
-        };
-        if !next.earlier.contains(&answer.symbol) {
-            next.earlier.push(answer.symbol.clone());
-        }
-        let next = &*next;
-        let entry = format!("{:#x}", next.entry);
-        let build = |symbols: &BTreeMap<String, u64>| -> Result<Value, ToolError> {
-            let mut params = json!({"folder": folder.display().to_string()});
-            if !sm::register(folder, next, source, &answer.symbol, symbols)? {
-                params["functions"] = json!([{"entry": entry, "source": source.display().to_string(), "symbol": answer.symbol}]);
-                params["symbols"] = symbols.iter().map(|(n, a)| (n.clone(), json!(format!("{a:#x}")))).collect::<serde_json::Map<_, _>>().into();
-            }
-            Ok(self.call("native_reasm_hybrid", params)?.to_json()["result"].clone())
-        };
-        // A build that couldn't run leaves the answer in place, as a compile error does: the next
-        // answer replaces it, and the session's end keeps the best or puts the files back.
-        // The program's names it uses that the name table knows link from the first build; the
-        // names its object uses as compiled (C++'s mangled ones) after a link that missed them.
-        let mut symbols = answer.addresses.clone();
-        let used: Vec<String> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect();
-        for (n, a) in sm::addresses_for(folder, next.entry, &used) {
-            if used.contains(&n) {
-                symbols.entry(n).or_insert(a);
-            }
-        }
-        let mut v = match build(&symbols) {
-            Ok(v) => v,
-            Err(e) => return (Built::Failed(format!("{}{}", e.message, e.remediation.map(|r| format!(" {r}")).unwrap_or_default())), spliced.changed),
-        };
-        if v["built"] == false {
-            let undefined: Vec<String> =
-                v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            let named = sm::addresses_for(folder, next.entry, &undefined);
-            if !named.is_empty()
-                && let Ok(again) = build(&named)
-            {
-                v = again;
-            }
-            let left: Vec<String> = v["undefined"].as_array().map(|u| u.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            if v["built"] == false && !left.is_empty() {
-                v["unplaced"] = json!(sm::unplaced(folder, &left));
-            }
-        }
-        let mut built = built_from(&v, &entry, &scored_before);
-        if let Built::Failed(why) = &mut built
-            && let Some(other) = failed_in_other(why, &spliced.source, &answer.symbol)
-        {
-            let changed = if spliced.changed.is_empty() { String::new() } else { format!(" ({})", spliced.changed.join(", ")) };
-            // Ahead of the errors, which the message to the model cuts at its end.
-            *why = format!(
-                "The error is in {other}, not in this function: the declarations this answer changed{changed} no longer have what {other} uses. Keep every member and parameter they had, adding to them rather than taking any away or renaming them.\n\n{why}"
-            );
-        }
-        if let Built::Scored { broke, .. } = &built
-            && !broke.is_empty()
-        {
-            let _ = before.put_back();
-        }
-        (built, spliced.changed)
+        build_answer(&|tool, params| self.call(tool, params), folder, next, source, code, names)
     }
 
     /// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder,
@@ -1539,36 +2243,12 @@ impl Worker {
         if let Some(text) = craft_anything_engine::tools::reasm_tools::first_source(&split.folder, next.entry) {
             return Some(text);
         }
-        let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            return Some(text);
-        }
-        let original = split.original.as_ref()?;
-        if opened.as_ref() != Some(original) {
-            self.call("core_target_open", json!({"path": original.display().to_string()})).ok()?;
-            *opened = Some(original.clone());
-        }
-        let out = self
-            .call(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL, json!({"function": format!("{:#x}", next.entry), "limit": 5000}))
-            .ok()?
-            .to_json();
-        let code = out["result"]["pseudo_code"].as_str().filter(|c| !c.trim().is_empty())?.to_string();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = craft_anything_platform::fs::write_atomic(&path, code.as_bytes());
-        Some(code)
+        pseudo_c(&|tool, params| self.call(tool, params), split, next, opened)
     }
 
     /// Keep a session's conversation in the project's records, for the person to read.
-    fn keep_session_transcript(&self, ws: &Workspace, split: &Split, next: &sm::Next, messages: &[Msg]) {
-        let path = ws.records_dir().join(SESSIONS_DIR).join(format!("{}_{:x}.json", split.module.replace(['/', '\\', ' '], "_"), next.entry));
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(messages) {
-            let _ = craft_anything_platform::fs::write_atomic(&path, &bytes);
-        }
+    fn keep_session_transcript(&self, ws: &Workspace, split: &Split, next: &sm::Next, messages: &[Msg], about: Value) {
+        keep_transcript(&ws.records_dir(), split, next, messages, about);
     }
 }
 
@@ -1672,11 +2352,12 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
-        let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap();
+        let ended = session(&mut Silent { silent: 1 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
         assert!(ended.matched, "answered once asked again");
         assert!(said.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t.contains("asked again")));
         let mut build = |_: Which, _: &str| Built::Failed("x".into());
@@ -1687,11 +2368,12 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: wait(),
         };
-        let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), "Write f.", 2, &Stop::default(), hands).unwrap_err();
+        let err = session(&mut Silent { silent: 10 }, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap_err();
         assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
     }
 
@@ -1705,11 +2387,12 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", attempts, &Stop::default(), hands).unwrap();
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", attempts, &Stop::default(), hands).unwrap();
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         (ended, seen)
     }
@@ -1748,7 +2431,7 @@ mod tests {
         let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
         assert!(ended.matched && ended.answers == 1, "{ended:?}");
-        assert!(seen[1].last().unwrap().text().contains("ran out of room"));
+        assert!(seen[1].last().unwrap().text().contains("ran out of room") && ended.ran_out);
         let mut never = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
         let (ended, _) = run(vec![String::new(); 5], 2, &mut never);
         assert!(!ended.matched && ended.answers == 2, "cut-offs past the limit count: {ended:?}");
@@ -1778,11 +2461,12 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        session(&mut model, Effort::High, "Write f.", 3, &Stop::default(), hands).unwrap();
+        session(&mut model, Effort::High, None, "Write f.", 3, &Stop::default(), hands).unwrap();
         let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let lower = |e: Option<Effort>| e.is_some_and(|e| e < Effort::High);
         assert_eq!(asked.len(), 4);
@@ -1799,11 +2483,12 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        session(&mut model, Effort::Low, "Write f.", 3, &Stop::default(), hands).unwrap();
+        session(&mut model, Effort::Low, None, "Write f.", 3, &Stop::default(), hands).unwrap();
         assert_eq!(efforts.lock().unwrap_or_else(PoisonError::into_inner)[..2], [None, Some(Effort::None)]);
     }
 
@@ -1822,11 +2507,12 @@ mod tests {
             language: None,
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|s| said.lock().unwrap_or_else(PoisonError::into_inner).push(s) },
         };
-        session(&mut model, Effort::Low, "Write f.", 4, &Stop::default(), hands).unwrap();
+        session(&mut model, Effort::Low, None, "Write f.", 4, &Stop::default(), hands).unwrap();
         let asked = efforts.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert!(asked.len() == 6 && asked[0].is_none() && asked[1..].iter().all(|e| *e == Some(Effort::None)), "{asked:?}");
         let said = said.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1849,11 +2535,12 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            look: None,
             start: Some((7, 9)),
             start_over: &mut |_| String::new(),
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 3, &Stop::default(), hands).unwrap();
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 3, &Stop::default(), hands).unwrap();
         assert_eq!(ended.best, Some((8, 9)));
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
@@ -1885,6 +2572,225 @@ mod tests {
         assert_eq!((ended.answers, ended.best, ended.matched), (4, Some((6, 10)), false), "a broken answer isn't the best: {ended:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("int sub_10(void)") && told[2].contains("no ```c block") && told[3].contains("Other (0x10)"), "{told:?}");
+    }
+
+    /// A session with tools calls them between its answers, none of which a call uses up; past its
+    /// last look it is told to answer, and one that never does still ends.
+    #[test]
+    fn a_session_looks_in_the_compiler_between_answers() {
+        struct Looks {
+            calls: u32,
+            seen: Vec<Vec<Msg>>,
+        }
+        impl ChatModel for Looks {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.seen.push(req.messages.to_vec());
+                assert_eq!(req.tools.len(), 1);
+                let block = if self.calls > 0 {
+                    self.calls -= 1;
+                    Block::ToolUse { id: format!("c{}", self.seen.len()), name: "native_compiler_compare".into(), input: json!({"a": ["x"]}) }
+                } else {
+                    Block::Text { text: c("int f(void) { return 1; }") }
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "looks".into()
+            }
+        }
+        let go = |calls: u32| {
+            let mut model = Looks { calls, seen: Vec::new() };
+            let mut called = 0;
+            let mut call = |name: &str, input: Value| {
+                called += 1;
+                if called == 2 { Err("no such place".to_string()) } else { Ok(format!("{name} saw {input}")) }
+            };
+            let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+            let tools = vec![crate::model::ToolDef { name: "native_compiler_compare".into(), description: String::new(), schema: json!({"type": "object"}) }];
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: None,
+                look: Some(Look { tools, keeps: "native_match_note", follows: &["native_compiler_watch"], call: &mut call }),
+                start: None,
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
+            (ended, called, model.seen)
+        };
+        let (ended, called, seen) = go(2);
+        assert!(ended.matched && (ended.answers, ended.looks, called) == (1, 1, 2), "{ended:?}");
+        let results: Vec<(String, bool)> = seen[2]
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| if let Block::ToolResult { content, is_error, .. } = b { Some((content.clone(), *is_error)) } else { None })
+            .collect();
+        assert!(results[0].0.contains("compare saw") && !results[0].1 && results[1].0.starts_with("no such place\n") && results[1].1, "{results:?}");
+        let told = look_text(&json!({"deciding_function": "int f()\n{\n}".repeat(9), "summary": "They part at 0x10.", "none": null}));
+        assert!(told.starts_with("summary: They part at 0x10.\ndeciding_function: int f()\n{"), "{told}");
+        // Three before an answer, then it is told to give one; that costs none of its answers.
+        let results = |seen: &[Vec<Msg>]| {
+            seen.last()
+                .unwrap()
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.clone()) } else { None })
+                .collect::<Vec<_>>()
+        };
+        // The second look fails, so a fourth call is the third that counts.
+        let (ended, called, seen) = go(LOOKS_AT_ONCE + 1 + REFUSED);
+        assert!(ended.matched && ended.answers == 1 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+        let told = results(&seen);
+        assert!(told[0].contains("11 looks left, 2 before your next answer") && told[1].contains("used up no look"), "{told:?}");
+        assert!(
+            told[3].contains("9 looks left, for after your next answer") && told[4].contains("enough looking") && told[4].contains("2 answers left"),
+            "{told:?}"
+        );
+        // One that goes on asking instead still comes to the session's end.
+        let (ended, called, _) = go(500);
+        assert!(!ended.matched && ended.answers == 2 && called == LOOKS_AT_ONCE as usize + 1, "{ended:?}");
+    }
+
+    /// What was tried is told to a later conversation as changes to the C it's given, helpers of
+    /// the answer's own included, the closest first; one that broke another function isn't, nor
+    /// the C itself.
+    #[test]
+    fn a_later_conversation_is_told_what_was_tried() {
+        let d = tempfile::tempdir().unwrap();
+        let names = ["f".to_string(), "f".to_string(), "sub_10".to_string()];
+        let scored = |matched, broke: Vec<String>| Built::Scored { matched, out_of: 9, difference: None, broke };
+        let now = "void f(T *a, T *b)\n{\n    memcpy(a, b, 12);\n}";
+        let keep = |code: &str, built: &Built| keep_tried(d.path(), "a.exe", 0x10, &names, code, built);
+        keep(&format!("struct T {{ int a[3]; }};\n{now}"), &scored(7, Vec::new()));
+        assert!(tried_text(d.path(), "a.exe", 0x10, Some(now)).is_empty(), "the C itself is nothing tried");
+        keep(&now.replace("memcpy(a, b, 12)", "a[1] = b[1]"), &scored(2, Vec::new()));
+        keep(&now.replace("memcpy(a, b, 12)", "a[2] = b[2]"), &scored(6, vec!["g".into()]));
+        keep(&format!("static __inline void Copy(T *d, T *s) {{ *d = *s; }}\n{}", now.replace("memcpy(a, b, 12)", "Copy(a, b)")), &scored(5, Vec::new()));
+        let told = tried_text(d.path(), "a.exe", 0x10, Some(now));
+        let (helper, other) = (told.find("+ static __inline void Copy"), told.find("a[1] = b[1]"));
+        assert!(helper.is_some() && helper < other && told.contains("5 of 9") && !told.contains("a[2]"), "{told}");
+        assert!(tried_text(d.path(), "a.exe", 0x20, Some(now)).is_empty() && tried_text(d.path(), "a.exe", 0x10, None).is_empty());
+    }
+
+    /// A second comparison waits, once, for the first to be read on from; reading on lets it through.
+    #[test]
+    fn a_comparison_is_read_on_from_before_the_next() {
+        struct Script(Vec<&'static str>, Vec<Msg>);
+        impl ChatModel for Script {
+            fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+                self.1 = req.messages.to_vec();
+                let block = match self.0.pop() {
+                    Some(name) => Block::ToolUse { id: format!("c{}", req.messages.len()), name: name.into(), input: json!({}) },
+                    None => Block::Text { text: c("int f(void) { return 1; }") },
+                };
+                let message = Msg { role: Speaker::Assistant, blocks: vec![block] };
+                Ok(TurnResult { message, stop: StopReason::ToolUse, usage: Usage::default(), model: "m".into(), follow_up: None })
+            }
+            fn model(&self) -> String {
+                "script".into()
+            }
+        }
+        // Called last to first.
+        let go = |mut calls: Vec<&'static str>| {
+            calls.reverse();
+            let mut model = Script(calls, Vec::new());
+            let mut called = Vec::new();
+            let mut call = |name: &str, _: Value| {
+                called.push(name.to_string());
+                Ok(if name == "compare" { "summary: they part\nread_on: watch at 0x10.".to_string() } else { "eax 3".to_string() })
+            };
+            let mut build = |_: Which, _: &str| Built::Scored { matched: 9, out_of: 9, difference: None, broke: Vec::new() };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: None,
+                look: Some(Look { tools: Vec::new(), keeps: "note", follows: &["watch"], call: &mut call }),
+                start: None,
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 2, &Stop::default(), hands).unwrap();
+            assert!(ended.matched && ended.answers == 1, "{ended:?}");
+            (called, format!("{:?}", model.1))
+        };
+        let (called, told) = go(vec!["compare", "compare", "compare"]);
+        assert_eq!(called, ["compare", "compare"], "the second waited, and had its look when asked again");
+        assert!(told.contains("Not yet") && told.contains("watch at 0x10."), "{told}");
+        let (called, told) = go(vec!["compare", "watch", "compare"]);
+        assert!(called == ["compare", "watch", "compare"] && !told.contains("Not yet"), "{called:?}");
+        // One that waited is had with what it waited for.
+        let (called, told) = go(vec!["compare", "compare", "watch"]);
+        assert!(called == ["compare", "watch", "compare"] && told.contains("The comparison you asked for before this"), "{called:?}");
+    }
+
+    /// An answer whose class doesn't hold up beside another function's is kept with a copy of its
+    /// own, the shared one as it was; one that builds as written has none, and one that fails both
+    /// ways is told of its own errors in its own names.
+    #[test]
+    fn an_answer_that_breaks_another_is_kept_with_its_own_copies() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["src", "include"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        let source = d.path().join("src/a.cpp");
+        let asm = "asm/0_text/00000030_sub_30.s";
+        std::fs::write(&source, format!("INCLUDE_ASM(\"{asm}\");\n")).unwrap();
+        let header = d.path().join("include/matched.h");
+        std::fs::write(&header, "class Str { int n; };\n").unwrap();
+        std::fs::write(d.path().join("scores.json"), r#"{"0x10": {"matched": 4, "out_of": 4}}"#).unwrap();
+        let next = sm::Next {
+            entry: 0x30,
+            name: "sub_30".into(),
+            split_name: "sub_30".into(),
+            insns: 9,
+            asm_file: asm.into(),
+            source: Some(source.clone()),
+            in_c: false,
+            score: None,
+            persons_source: None,
+            earlier: Vec::new(),
+        };
+        let names = ["sub_30".to_string(), "sub_30".to_string(), "sub_30".to_string()];
+        // The other function matches only while the shared Str is as it was written for it.
+        let go = |code: &str, own_builds: bool| {
+            let builds = std::cell::Cell::new(0);
+            let call = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
+                builds.set(builds.get() + 1);
+                let h = std::fs::read_to_string(&header).unwrap();
+                if h.contains("Str_in_sub_30") && !own_builds {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(3) : error C2065: 'q' in 'Str_in_sub_30'"})));
+                }
+                if !h.contains("class Str { int n; };") && !own_builds {
+                    return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
+                }
+                let other = if h.contains("class Str { int n; };") { 4 } else { 1 };
+                Ok(ToolOutput::Value(
+                    json!({"built": true, "functions": [{"entry": "0x30", "matched": 5, "out_of": 9}, {"entry": "0x10", "matched": other, "out_of": 4}]}),
+                ))
+            };
+            let before = sm::Saved::take(d.path(), &source);
+            let out = build_answer(&call, d.path(), &mut next.clone(), &source, code, &names);
+            let now = std::fs::read_to_string(&header).unwrap();
+            before.put_back().unwrap();
+            (out.0, out.1, now, builds.get())
+        };
+        let code = "class Str { char *p; };\nint sub_30(Str *s) { return s != 0; }\n";
+        let (built, own, now, builds) = go(code, true);
+        assert!(matches!(&built, Built::Scored { matched: 5, broke, .. } if broke.is_empty()), "{built:?}");
+        assert!(own.is_some_and(|c| c.contains("int sub_30(Str_in_sub_30 *s)")) && builds == 2);
+        assert!(now.contains("class Str { int n; };") && now.contains("class Str_in_sub_30 { char *p; };"), "{now}");
+        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true);
+        assert!(matches!(built, Built::Scored { .. }) && own.is_none() && builds == 1);
+        let (built, own, _, _) = go(code, false);
+        assert!(matches!(&built, Built::Failed(why) if why.contains("C2065") && why.contains("'Str'")) && own.is_none(), "{built:?}");
     }
 
     /// An answer given again, whatever its comments and layout, isn't built again or counted: the
@@ -1935,11 +2841,12 @@ mod tests {
                 language: lookup::language("C"),
                 first: Some("int f(void) { return 1; }"),
                 found: None,
+                look: None,
                 start: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
             };
-            let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 1, &Stop::default(), hands).unwrap();
+            let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 1, &Stop::default(), hands).unwrap();
             let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
             (ended, seen)
         };
@@ -1980,11 +2887,12 @@ mod tests {
             language: lookup::language("C"),
             first: None,
             found: None,
+            look: None,
             start: None,
             start_over: &mut start_over,
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
-        let ended = session(&mut model, crate::model::Effort::default(), "Write f.", 8, &Stop::default(), hands).unwrap();
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 8, &Stop::default(), hands).unwrap();
         assert_eq!(started, [(Some((5, "int f(void) { return 3; }".to_string())), 1, 1)], "only after three in a row");
         assert_eq!((ended.stalls, ended.best), (1, Some((5, 9))));
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -2017,6 +2925,7 @@ mod tests {
                 language: lookup::language("C"),
                 first: None,
                 found: Some(found),
+                look: None,
                 start: None,
                 start_over: &mut |_| String::new(),
                 wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
@@ -2026,7 +2935,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(300));
                     put.put("int f(void) { int b; int a; }".into());
                 });
-                session(&mut model, crate::model::Effort::default(), "Write f.", 1, &Stop::default(), hands).unwrap()
+                session(&mut model, crate::model::Effort::default(), None, "Write f.", 1, &Stop::default(), hands).unwrap()
             });
             (ended, built)
         };
@@ -2058,8 +2967,18 @@ mod tests {
         ]});
         assert_eq!(
             built_from(&v, "0x30", &before),
-            Built::Scored { matched: 5, out_of: 9, difference: Some(json!({"index": 5})), broke: vec!["Other (0x10)".into(), "0x40".into()] }
+            Built::Scored {
+                matched: 5,
+                out_of: 9,
+                difference: Some(json!({"index": 5})),
+                broke: vec!["Other (0x10), 3 instructions matching where 4 did".into(), "0x40".into()]
+            }
         );
+        // One that no longer compiles is said with its error.
+        let mut worse = v.clone();
+        worse["set_aside"] = json!([{"entry": "0x40", "symbol": "Third", "why": "it failed:\nx.c(3) : error C2039: 'a' : is not a member of 'T'"}]);
+        let Built::Scored { broke, .. } = built_from(&worse, "0x30", &before) else { panic!("scored") };
+        assert!(broke[1].starts_with("Third (0x40), which no longer compiles") && broke[1].contains("C2039"), "{broke:?}");
         let aside = json!({"built": true, "functions": [], "set_aside": [{"entry": "0x30", "why": "C2143: syntax error"}]});
         assert_eq!(built_from(&aside, "0x30", &BTreeMap::new()), Built::Failed("C2143: syntax error".into()));
         let link = json!({"built": false, "summary": "The hybrid build failed", "why": "undefined symbol", "undefined": ["_Foo"]});
@@ -2101,6 +3020,13 @@ mod tests {
         assert!(!had_its_turns(&t("best kept", 1, 8), 8));
         assert!(had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 8));
         assert!(!had_its_turns(&t("best kept", SESSIONS_PER_FUNCTION, 8), 12), "more answers each now");
+        let near = |best| left_near(&Tried { best, ..t("best kept", SESSIONS_PER_FUNCTION, 8) });
+        let had = |best, permuted, permuter| permuter_had(&Tried { best, permuted, permuter, ..t("best kept", 2, 8) });
+        assert!(had(Some((46, 190)), Some((46, 190)), 0) && !had(Some((47, 190)), Some((46, 190)), PERMUTER) && !had(Some((46, 190)), None, 0));
+        assert!(!had(Some((61, 62)), Some((61, 62)), 0) && had(Some((61, 62)), Some((61, 62)), PERMUTER));
+        let straight = |sessions, ran_out| answers_straight(&Tried { ran_out, ..t("best kept", sessions, 8) });
+        assert!(straight(2, Some(true)) && straight(2, None) && !straight(2, Some(false)) && !straight(1, None));
+        assert!(near(Some((61, 62))) && !near(Some((62, 62))) && !near(Some((20, 62))) && !near(None));
     }
 }
 
@@ -2179,7 +3105,17 @@ mod round_tests {
             stall: None,
             tools: Default::default(),
         };
-        SmallModel { slot, prices: BTreeMap::new(), attempts }
+        SmallModel {
+            slot,
+            level: None,
+            prices: BTreeMap::new(),
+            attempts,
+            workers: Vec::new(),
+            workers_level: None,
+            permuter_passes: 0,
+            second: Vec::new(),
+            second_level: None,
+        }
     }
 
     /// Off (no model for it) or with no split ready, no round runs; and in small model mode a turn
@@ -2231,7 +3167,11 @@ mod round_tests {
         assert!(said.contains("none of 2 answers built") && !said.contains("matches"), "{said}");
         let record = read_record(&folder);
         assert_eq!(record.get("0x43d330").map(|t| (t.outcome.as_str(), t.sessions)), Some(("none compiled", SESSIONS_PER_FUNCTION)), "{record:?}");
-        assert!(ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().count() == 2, "each function's session is kept");
+        assert!(
+            ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().flatten().filter(|e| e.path().is_file()).count() == 2 * SESSIONS_PER_FUNCTION as usize,
+            "every session of each function is kept, none over another: {:?}",
+            ws.records_dir().join(SESSIONS_DIR).read_dir().unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>()
+        );
         // With every function given its sessions, the next round ends the run, saying where they stand.
         let over = w.small_model_round(&mut ws).unwrap_err();
         assert!(over.message.contains("2 left in assembly"), "{}", over.message);

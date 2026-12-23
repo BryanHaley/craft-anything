@@ -4704,6 +4704,9 @@ fn a_matching_rebuild_is_its_folder_with_deep_and_high_accuracy_locked() {
     h.state_mut().settings.accurate_mode = false;
     h.run_steps(2);
     assert!(h.state().settings.accurate_mode, "High accuracy is put back");
+    // The mode's options can push Start below the window; the page scrolls to it.
+    h.get_by_label("Start").scroll_to_me();
+    h.run_steps(3);
     h.get_by_label("Start").click();
     let made = |a: &CraftApp| a.workspace.as_ref().is_some_and(|w| w.manifest.matching.is_some());
     assert!(wait(&mut h, made), "{:?}", h.state().state.toasts);

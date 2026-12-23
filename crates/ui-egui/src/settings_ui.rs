@@ -2750,6 +2750,7 @@ fn long_build_options(ui: &mut Ui, name: &str, o: &craft_anything_ai::BackendOpt
             c.requests_per_minute = long_number(ui, "Requests a minute", ("rpm", name), small(o.requests_per_minute)).map(back);
             c.stall_secs = long_number(ui, "Seconds to wait for a reply", ("stall", name), o.stall_secs);
             c.max_turns = long_number(ui, "Most steps for a message", ("max_turns", name), small(o.max_turns)).map(back);
+            c.reply_tokens = long_number(ui, "Most tokens in a reply", ("reply_tokens", name), small(o.reply_tokens)).map(back);
         });
         ui.label(RichText::new(tr("Leave a number at 0 for the usual value.")).size(theme::CAPTION).color(t.text_faint));
     });

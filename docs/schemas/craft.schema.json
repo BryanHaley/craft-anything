@@ -589,6 +589,31 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "effort": {
+          "description": "How hard that model thinks (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or\n`max`); unset, the backend's own setting.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The AI backend (its name in Settings → AI) whose model answers; unset, the builder's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "swarm": {
+          "description": "Swarm mode: workers translate functions alongside the lead model, each on a copy of the\nsplit, and the lead then puts every answer into the build. Unset, one function at a time.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SwarmMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -614,6 +639,58 @@
           "type": "string",
           "const": "needs_you"
         }
+      ]
+    },
+    "SwarmMode": {
+      "description": "Small model mode's swarm: `workers` models translate functions in parallel with the lead, each\non its own copy of the split; the lead then merges their answers into the build in the\nprogram's order, as if it had answered each itself, and any that don't hold up there are done again in the next round.",
+      "type": "object",
+      "properties": {
+        "effort": {
+          "description": "How hard the workers' model thinks; unset, the backend's own setting.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The workers' AI backend (its name in Settings → AI); unset, the lead's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permuter_passes": {
+          "description": "The permuter's passes over a function's best C when its first session doesn't match: each\na mechanical rewrite, built and kept when it matches more. Unset,\n[`DEFAULT_PERMUTER_PASSES`]; 0, none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "second_effort": {
+          "description": "How hard the second session's model thinks; unset, the lane's level.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "second_model": {
+          "description": "The AI backend of each function's second session, after the permuter; unset, the lane's own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workers": {
+          "description": "Workers beside the lead (1 to [`MAX_SWARM_WORKERS`]).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "workers"
       ]
     },
     "TargetContext": {

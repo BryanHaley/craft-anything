@@ -116,6 +116,7 @@ impl CraftApp {
         });
         // Small model mode, as Make shows it, goes through its command once the project exists.
         let small_model = match_goal.is_some().then_some(draft.match_small_model);
+        let small_setup = draft.match_small_setup.clone();
         let commands = self.engine.clone();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
@@ -142,9 +143,11 @@ impl CraftApp {
                 ws.set_person(|m| m.matching = Some(craft_anything_engine::workspace::MatchGoal { goal: goal.goal, stall_rounds }))
                     .map_err(|e| e.for_people())?;
             }
-            if let Some(on) = small_model.filter(|on| *on != ws.manifest.match_small_model.is_some()) {
+            if let Some(on) = small_model.filter(|on| *on || ws.manifest.match_small_model.is_some()) {
                 let opts = craft_anything_engine::CallOptions::new(craft_anything_engine::Caller::Ui).with_consent(craft_anything_engine::Consent::Granted);
-                commands.call("project_match_set", serde_json::json!({"project": ws.root, "small_model": on}), opts).map_err(|e| e.for_people())?;
+                let mut params = if on { crate::make::small_model_params(&small_setup) } else { serde_json::json!({"small_model": false}) };
+                params["project"] = serde_json::json!(ws.root);
+                commands.call("project_match_set", params, opts).map_err(|e| e.for_people())?;
                 ws = Workspace::open(&ws.root).map_err(|e| e.for_people())?;
             }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
@@ -1043,6 +1046,14 @@ fn match_goal_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let mut small = ws.manifest.match_small_model.is_some();
     if crate::make::small_model_toggle(ui, &mut small).changed() {
         app.act("project_match_set", serde_json::json!({"project": ws.root, "small_model": small}), tr("Change small model mode"));
+    }
+    if let Some(mut mode) = ws.manifest.match_small_model.clone() {
+        let names: Vec<String> = app.backends.iter().map(|b| b.name.clone()).collect();
+        if crate::make::small_model_options(ui, &mut mode, &names) {
+            let mut params = crate::make::small_model_params(&mode);
+            params["project"] = serde_json::json!(ws.root);
+            app.act("project_match_set", params, tr("Change small model mode"));
+        }
     }
     ui.add_space(theme::space::MD);
 }

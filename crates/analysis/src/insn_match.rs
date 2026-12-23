@@ -63,7 +63,8 @@ pub struct Difference {
     pub rebuild: Vec<String>,
     /// The differences after this one, each where both sides agree again before it: shown only
     /// the first, FDNY's small model spent sixteen answers on a prologue while the rest went unseen.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// A result shows [`LATER_SHOWN`] of them.
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "shown")]
     pub later: Vec<Difference>,
     /// What kind of difference is left over the whole function ([`wall`]), on the first only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,8 +75,15 @@ pub struct Difference {
     pub rebuild_offset: Option<u64>,
 }
 
-/// The most differences listed after the first.
-const LATER: usize = 4;
+/// The most differences found after the first.
+const LATER: usize = 32;
+/// The most of them a result shows: a model working on a function is told these after each build.
+pub const LATER_SHOWN: usize = 4;
+
+fn shown<S: serde::Serializer>(later: &[Difference], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(later.iter().take(LATER_SHOWN))
+}
+
 /// Instructions the two sides must agree on to be back in step.
 const IN_STEP: usize = 3;
 /// How far ahead, on each side, a difference looks for them to be back in step.
@@ -749,7 +757,48 @@ fn kind_of_difference(a: &[String], b: &[String]) -> String {
     if differing.iter().all(|(x, y)| without_stack(&without_registers(x)) == without_stack(&without_registers(y))) {
         return "stack: the same instructions in the same order, differing in stack offsets. The locals: how many, their sizes and types, the order they are declared in, or an array's length.".to_string();
     }
-    "operands: the same instructions in the same order, differing in constants or what they address. A value, a structure member's offset, or which global or data it uses.".to_string()
+    let kind = "operands: the same instructions in the same order, differing in constants or what they address. A value, a structure member's offset, or which global or data it uses.";
+    match shifted_address(&differing) {
+        Some((original, by)) => format!(
+            "{kind} Yours is {by:#x} past the original's {original:#x}. When a loop walks an array of structures, the compiler can point at the field it reads instead of at the structure: if that field is {by:#x} into yours, the array starts at {:#x}, not at {original:#x}.",
+            original - by,
+        ),
+        None => kind.to_string(),
+    }
+}
+
+/// Where an array the source names at one of its fields is, and where it starts, by a difference's
+/// instructions (`original` and `rebuild`, beside each other) when that is all that differs there.
+pub fn array_start(original: &[String], rebuild: &[String]) -> Option<(u64, u64)> {
+    let differing: Vec<(&String, &String)> = original.iter().zip(rebuild).filter(|(x, y)| x != y).collect();
+    let (at, by) = shifted_address(&differing).filter(|_| original.len() == rebuild.len())?;
+    Some((u64::try_from(at).ok()?, u64::try_from(at - by).ok()?))
+}
+
+/// The first address of the original's, and how far past it the rebuild's is, when every one of
+/// `differing` differs only in one address, by the same small amount.
+fn shifted_address(differing: &[(&String, &String)]) -> Option<(i64, i64)> {
+    // Below this a number is a value or an offset; a field is no farther than this into a structure.
+    const ADDRESS: i64 = 0x1_0000;
+    const FIELD: i64 = 0x400;
+    let number = |w: &str| i64::from_str_radix(w.strip_prefix("0x")?, 16).ok();
+    let split = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect::<Vec<_>>();
+    let mut found: Option<(i64, i64)> = None;
+    for (x, y) in differing {
+        let (a, b) = (split(x), split(y));
+        if a.len() != b.len() {
+            return None;
+        }
+        let mut others = a.iter().zip(&b).filter(|(p, q)| p != q);
+        let (p, q) = others.next()?;
+        let (p, q) = (number(p)?, number(q)?);
+        let by = q - p;
+        if others.next().is_some() || p < ADDRESS || !(1..=FIELD).contains(&by) || found.is_some_and(|(_, d)| d != by) {
+            return None;
+        }
+        found = found.or(Some((p, by)));
+    }
+    found
 }
 
 /// Whether `w`, a word of an operand, is a register's name (x86's, ARM's, MIPS's, PowerPC's).
@@ -771,7 +820,7 @@ fn is_register(w: &str) -> bool {
 }
 
 /// A token with its register names as `R`.
-fn without_registers(t: &str) -> String {
+pub fn without_registers(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
@@ -1098,10 +1147,21 @@ pub fn score_programs_moved(
 
 #[cfg(test)]
 mod tests {
-    /// The differences after the first are found where the two sides are back in step, each with
-    /// the original's place.
     /// The kind of difference left is the first that applies: calls, branches, count, order, then
     /// registers, stack offsets or other operands.
+    #[test]
+    fn an_array_named_at_its_field_is_told_where_it_starts() {
+        let t = |s: &str| s.split(" | ").map(str::to_string).collect::<Vec<_>>();
+        let code = |at: &str| t(&format!("push edi | mov eax,{at} | mov dl,[eax+0x0]/1 | ret"));
+        let said = |a: &str, b: &str| wall(&code(a), &code(b), Some(Mode::X32)).unwrap();
+        assert!(said("0x10124330", "0x10124340").contains("starts at 0x10124320"));
+        assert_eq!(array_start(&code("0x10124330"), &code("0x10124340")), Some((0x1012_4330, 0x1012_4320)));
+        assert_eq!(array_start(&code("0x10124330"), &code("0x10124330")), None);
+        // Another global, or a value, isn't that.
+        assert!(!said("0x10124330", "0x10138000").contains("starts at"));
+        assert!(!said("0x20", "0x30").contains("starts at"));
+    }
+
     #[test]
     fn the_kind_of_difference_left_is_named() {
         let t = |s: &str| s.split(" | ").map(String::from).collect::<Vec<_>>();
@@ -1141,6 +1201,8 @@ mod tests {
         assert_eq!(wall(&t(&narrow), &t(base), None).map(|w| w.starts_with("width")), Some(false), "no processor, no widths");
     }
 
+    /// The differences after the first are found where the two sides are back in step, each with
+    /// the original's place.
     #[test]
     fn later_differences_are_found_past_the_first() {
         let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();

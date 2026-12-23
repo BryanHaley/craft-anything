@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 pub const SHUFFLE_TOOL: &str = "native_match_shuffle";
 /// The most orders built, and the most and default time for all of them.
 const MAX_TRIES: usize = 48;
-const DEFAULT_TRIES: usize = 24;
+pub const DEFAULT_TRIES: usize = 24;
 const MAX_SECONDS: u64 = 3600;
 /// All orders are tried for this many locals or fewer (24 orders); more get rotations and swaps.
 const ALL_ORDERS: usize = 4;
@@ -153,6 +153,71 @@ pub(super) fn orders(n: usize, max: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// A function's C with the plain locals at the top of its body ([`locals`]), to write again with
+/// them in another order.
+pub struct Locals {
+    before: String,
+    after: String,
+    decls: Vec<String>,
+    /// What is between the declarations (newlines and indents), kept as written.
+    separators: Vec<String>,
+}
+
+impl Locals {
+    /// The locals of the definition of one of `names` in `text`; None with fewer than two.
+    pub fn of(text: &str, names: &[String]) -> Option<Locals> {
+        let definition = super::small_model::definition_in(text, names)?;
+        let at = text.find(definition)?;
+        let (decls, span) = locals(definition)?;
+        let inner = &definition[span.clone()];
+        let mut separators = Vec::new();
+        let mut pos = 0;
+        for d in &decls {
+            let i = inner[pos..].find(d.as_str()).map_or(pos, |i| pos + i);
+            separators.push(inner[pos..i].to_string());
+            pos = i + d.len();
+        }
+        Some(Locals { before: text[..at + span.start].to_string(), after: text[at + span.end..].to_string(), decls, separators })
+    }
+
+    /// The other orders to try, at most `max`.
+    pub fn orders(&self, max: usize) -> Vec<Vec<usize>> {
+        orders(self.decls.len(), max)
+    }
+
+    /// The whole text with its locals declared in `order`.
+    pub fn with_order(&self, order: &[usize]) -> String {
+        let mut out = self.before.clone();
+        for (slot, i) in order.iter().enumerate() {
+            out.push_str(self.separators.get(slot).map_or("", String::as_str));
+            out.push_str(self.decls.get(*i).map_or("", String::as_str));
+        }
+        out.push_str(&self.after);
+        out
+    }
+
+    /// The declarations in `order`, on one line.
+    pub fn declared(&self, order: &[usize]) -> String {
+        order.iter().filter_map(|i| self.decls.get(*i)).map(|d| d.trim()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Whether a difference of this kind (a score's `wall`) is one the locals' order decides.
+pub fn order_decides(wall: &str) -> bool {
+    matches!(wall.split(':').next(), Some("registers" | "stack"))
+}
+
+/// Note beside the split at `folder` that `symbol` went from `from` to `to` of `out_of` matching
+/// with its locals declared as `declared`, for the work on the program's other functions.
+pub fn note_order(folder: &Path, symbol: &str, from: u64, to: u64, out_of: u64, declared: &str) {
+    let _ = super::roadmap::add_note(
+        folder,
+        &format!(
+            "The order locals are declared in changes this compiler's choice of registers and stack slots: {symbol} went from {from} to {to} of {out_of} matching with them declared as {declared}."
+        ),
+    );
+}
+
 /// A hybrid build's scores, by entry: matched and out of.
 fn scored(v: &Value) -> BTreeMap<String, (u64, u64)> {
     v["functions"]
@@ -196,36 +261,14 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     }
     let original = std::fs::read_to_string(&source).map_err(|e| ToolError::io(source.display(), e))?;
     let names = [f.symbol.clone(), f.name.clone()];
-    let Some(definition) = super::small_model::definition_in(&original, &names).map(str::to_string) else {
+    if super::small_model::definition_in(&original, &names).is_none() {
         return Err(ToolError::invalid(format!("{} has no definition of {}", source.display(), f.symbol)));
-    };
-    let Some(at) = original.find(&definition) else { return Err(ToolError::internal("the definition moved")) };
-    let Some((decls, span)) = locals(&definition) else {
+    }
+    let Some(written) = Locals::of(&original, &names) else {
         return Ok(ToolOutput::Value(json!({
             "summary": format!("{} declares fewer than two plain locals at the top of its body, so there's no order to change.", f.symbol),
             "kept": false,
         })));
-    };
-    let separators: Vec<String> = {
-        // What is between the declarations (newlines and indents), kept as written.
-        let inner = &definition[span.clone()];
-        let mut seps = Vec::new();
-        let mut pos = 0;
-        for d in &decls {
-            let i = inner[pos..].find(d.as_str()).map_or(pos, |i| pos + i);
-            seps.push(inner[pos..i].to_string());
-            pos = i + d.len();
-        }
-        seps
-    };
-    let with_order = |order: &[usize]| -> String {
-        let mut inner = String::new();
-        for (slot, i) in order.iter().enumerate() {
-            inner.push_str(separators.get(slot).map_or("", String::as_str));
-            inner.push_str(decls.get(*i).map_or("", String::as_str));
-        }
-        let def = format!("{}{}{}", &definition[..span.start], inner, &definition[span.end..]);
-        format!("{}{}{}", &original[..at], def, &original[at + definition.len()..])
     };
     let scores_before = read_scores(&folder);
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -246,26 +289,27 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mut best: (u64, Option<Vec<usize>>) = (start, None);
     let mut tried = Vec::new();
     let mut last_built: Option<Vec<usize>> = None;
-    for order in orders(decls.len(), tries) {
+    for order in written.orders(tries) {
         ctx.cancel.check()?;
         if Instant::now() >= deadline || best.0 >= out_of {
             break;
         }
-        super::write(&source, with_order(&order).as_bytes())?;
+        super::write(&source, written.with_order(&order).as_bytes())?;
         let v = build(ctx)?;
         last_built = Some(order.clone());
         let now = scored(&v);
         let matched = now.get(&key).map_or(0, |s| s.0);
         // An order that makes any other function match less isn't taken.
         let others_kept = base.iter().filter(|(k, _)| **k != key).all(|(k, (m, _))| now.get(k).is_some_and(|s| s.0 >= *m));
-        let names: Vec<&str> = order.iter().filter_map(|i| decls.get(*i)).map(|d| d.trim_end_matches(';').rsplit([' ', '*']).next().unwrap_or("")).collect();
+        let names: Vec<&str> =
+            order.iter().filter_map(|i| written.decls.get(*i)).map(|d| d.trim_end_matches(';').rsplit([' ', '*']).next().unwrap_or("")).collect();
         tried.push(json!({"order": names, "built": v["built"], "matched": matched, "others_kept": others_kept}));
         if v["built"] == true && others_kept && matched > best.0 {
             best = (matched, Some(order));
         }
     }
     let kept = best.1.is_some();
-    let final_text = best.1.as_ref().map_or_else(|| original.clone(), |o| with_order(o));
+    let final_text = best.1.as_ref().map_or_else(|| original.clone(), |o| written.with_order(o));
     super::write(&source, final_text.as_bytes())?;
     if last_built != best.1 {
         build(ctx)?;
@@ -279,17 +323,8 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         }
     }
     write_scores(&folder, &scores);
-    if let Some(order) = best.1.as_ref().filter(|_| kept) {
-        let names: Vec<String> = order.iter().filter_map(|i| decls.get(*i)).map(|d| d.trim().to_string()).collect();
-        let _ = super::roadmap::add_note(
-            &folder,
-            &format!(
-                "The order locals are declared in changes this compiler's choice of registers and stack slots: {} went from {start} to {} of {out_of} matching with them declared as {}.",
-                f.symbol,
-                best.0,
-                names.join(" ")
-            ),
-        );
+    if let Some(order) = &best.1 {
+        note_order(&folder, &f.symbol, start, best.0, out_of, &written.declared(order));
     }
     let summary = if kept {
         format!(
@@ -299,7 +334,7 @@ fn native_match_shuffle(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             source.display()
         )
     } else {
-        format!("No order of {}'s {} locals matched more than the {start} of {out_of} it has, so its C is as it was.", f.symbol, decls.len())
+        format!("No order of {}'s {} locals matched more than the {start} of {out_of} it has, so its C is as it was.", f.symbol, written.decls.len())
     };
     Ok(ToolOutput::Value(json!({
         "summary": summary,
@@ -343,6 +378,17 @@ mod tests {
         let out = crate::Engine::new(s).call(SHUFFLE_TOOL, json!({"folder": d.path().display().to_string(), "entry": "0x10"}), opts).unwrap().to_json();
         assert!(out["result"]["kept"] == false && out["result"]["summary"].as_str().unwrap().contains("Pascal"), "{out}");
         assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    }
+
+    /// Another order changes only where the locals are declared, in a text with more around them.
+    #[test]
+    fn another_order_moves_only_the_declarations() {
+        let text = "int g;\nint f(int a)\n{\n    int i;\n    char *p;\n    i = a;\n    return i;\n}\nint h;\n";
+        let l = Locals::of(text, &["f".to_string()]).unwrap();
+        assert_eq!(l.orders(9), [[1, 0]]);
+        assert_eq!(l.with_order(&[0, 1]), text);
+        assert_eq!(l.with_order(&[1, 0]), text.replace("int i;\n    char *p;", "char *p;\n    int i;"));
+        assert!(Locals::of(text, &["g".to_string()]).is_none());
     }
 
     /// Every other order for a few locals, and a bounded set of rotations and swaps for more,

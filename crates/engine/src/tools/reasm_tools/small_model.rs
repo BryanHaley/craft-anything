@@ -362,6 +362,30 @@ pub fn is_helper(definition: &str) -> bool {
     identifiers(head).iter().any(|w| ["inline", "__inline", "__inline__", "__forceinline", "static"].contains(w))
 }
 
+/// `code` with the inline helpers of matched.h (`header`) that it uses and doesn't define, theirs
+/// too, before it: what of the function's own C is kept there.
+pub fn with_helpers(header: &str, code: &str) -> String {
+    let own: BTreeSet<String> = items(code).iter().filter(|i| i.kind == Kind::Definition).map(|i| i.key.clone()).collect();
+    let helpers: Vec<(String, &str)> = items(header)
+        .into_iter()
+        .filter(|i| i.kind == Kind::Definition && !own.contains(&i.key) && is_helper(&header[i.start..i.end]))
+        .map(|i| (i.key, &header[i.start..i.end]))
+        .collect();
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    let mut look = vec![code];
+    while let Some(text) = look.pop() {
+        let words = identifiers(text);
+        for (name, body) in &helpers {
+            if words.contains(name.as_str()) && used.insert(name) {
+                look.push(body);
+            }
+        }
+    }
+    let mut out: String = helpers.iter().filter(|(n, _)| used.contains(n.as_str())).map(|(_, body)| format!("{body}\n\n")).collect();
+    out.push_str(code);
+    out
+}
+
 /// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
 /// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
 fn kept_as(i: &Item) -> String {
@@ -469,6 +493,352 @@ pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
         imports || !headers.table_calls(&asm).is_empty()
     };
     manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
+}
+
+/// The functions `asm` (x86, as the split writes it) calls with differing numbers of arguments, and
+/// the fewest: what is taken off the stack right after a call is the most it was given, and what is
+/// pushed since the call before it the least. One given at most one here and at least two there
+/// takes a variable number, whatever an earlier answer declared.
+pub fn variable_arguments(asm: &str) -> BTreeMap<u64, usize> {
+    let mut bounds: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    let mut pushed = 0usize;
+    let mut last: Option<u64> = None;
+    for line in asm.lines() {
+        let code = line.split_once("*/").map_or(line, |(_, c)| c).split("/*").next().unwrap_or_default().trim();
+        let (word, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+        let rest = rest.trim();
+        if code.is_empty() || code.ends_with(':') || code.starts_with(".globl") {
+            continue;
+        }
+        let called = last.take();
+        match word {
+            "push" | "pushl" => pushed += 1,
+            "call" | "calll" => {
+                if let Some(at) = rest.strip_prefix("L_").and_then(|h| u64::from_str_radix(h, 16).ok()) {
+                    let (_, least) = bounds.entry(at).or_insert((usize::MAX, 0));
+                    *least = (*least).max(pushed);
+                    last = Some(at);
+                }
+                pushed = 0;
+            }
+            "add" | "addl" => {
+                let off = rest.strip_suffix(",%esp").and_then(|n| n.strip_prefix('$'));
+                let off = off.and_then(|n| n.strip_prefix("0x").map_or_else(|| n.parse().ok(), |h| usize::from_str_radix(h, 16).ok()));
+                if let (Some(at), Some(off)) = (called, off)
+                    && let Some((most, _)) = bounds.get_mut(&at)
+                {
+                    *most = (*most).min(off / 4);
+                }
+            }
+            _ => {}
+        }
+    }
+    bounds.into_iter().filter(|(_, (most, least))| (1..*least).contains(most)).map(|(at, (most, _))| (at, most)).collect()
+}
+
+/// `prototype` with its first `fixed` parameters and `...` after them, when it says otherwise.
+fn with_variable_arguments(prototype: &str, fixed: usize) -> Option<String> {
+    let (head, rest) = prototype.split_once('(')?;
+    let (inside, after) = rest.rsplit_once(')')?;
+    // One that takes or gives a pointer to a function is left alone.
+    if inside.contains(['(', ')', '.']) || head.contains('(') {
+        return None;
+    }
+    let given: Vec<&str> = inside.split(',').map(str::trim).filter(|p| !p.is_empty() && *p != "void").collect();
+    (given.len() >= fixed).then(|| format!("{head}({}, ...){after}", given[..fixed].join(", ")))
+}
+
+/// Declare anew, in an answer that doesn't, each function the original calls with differing numbers
+/// of arguments that matched.h gives a fixed one: LogLastError, declared with two by an answer that
+/// didn't match, cost FDNY's builder an answer in each of four sessions.
+pub fn declare_variable(folder: &Path, asm_file: &str, answer: &mut Answer) {
+    let asm = std::fs::read_to_string(folder.join(asm_file)).unwrap_or_default();
+    let varied = variable_arguments(&asm);
+    if varied.is_empty() {
+        return;
+    }
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared = items(&header);
+    for (at, fixed) in varied {
+        let key = format!("decl {}", table.get(&at).map_or_else(|| format!("sub_{at:x}"), |n| n.name.clone()));
+        if answer.declarations.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        let now = declared.iter().find(|i| i.kind == Kind::Declaration && i.key == key).map(|i| header[i.start..i.end].trim());
+        if let Some(text) = now.and_then(|d| with_variable_arguments(d, fixed)) {
+            answer.declarations.push((key, text));
+        }
+    }
+}
+
+/// The address a name made of nothing else has: `_10002040`, or `__imp__10002040`.
+fn bare_address(name: &str) -> Option<u64> {
+    let hex = name.strip_prefix("__imp_").unwrap_or(name).strip_prefix('_')?.trim_start_matches('_');
+    (hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// Call the program's functions by their names where an answer calls them by address alone: FDNY's
+/// builder called LogLastError `_10002040`, then `__imp__10002040`, and neither linked. Its own
+/// declarations of those go, as they are of a pointer there and not of the function.
+pub fn call_by_name(folder: &Path, answer: &mut Answer) {
+    let bare: Vec<(String, u64)> = identifiers(&answer.definition).into_iter().filter_map(|w| Some((w.to_string(), bare_address(w)?))).collect();
+    if bare.is_empty() {
+        return;
+    }
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared: BTreeSet<String> = items(&header).into_iter().map(|i| i.key).collect();
+    for (word, at) in bare {
+        let Some(known) = table.get(&at).filter(|n| n.kind == NameKind::Function) else { continue };
+        answer.definition = with_word(&answer.definition, &word, &known.name);
+        let key = format!("decl {word}");
+        answer.declarations.retain(|(k, _)| *k != key);
+        answer.addresses.remove(&word);
+        answer.addresses.insert(known.name.clone(), at);
+        let key = format!("decl {}", known.name);
+        if !declared.contains(&key) && !answer.declarations.iter().any(|(k, _)| *k == key) {
+            let text = known.declaration.clone().unwrap_or_else(|| format!("int {}();", known.name));
+            answer.declarations.push((key, text));
+        }
+    }
+}
+
+/// `code` with a declaration of each object it calls methods on (`DAT_100307c4->lpVtbl`) and
+/// doesn't declare, whose type the original's calls settle: matched.h has an earlier answer's
+/// guess at it, which FDNY's answers were failed for twice in one session, having been told only
+/// that `lpVtbl` isn't a member of that. Part of the answer, so where another function needs the
+/// guess, this one has a copy of its own. None when there is nothing to add.
+pub fn with_settled(folder: &Path, next: &Next, code: &str) -> Option<String> {
+    if !code.contains("->lpVtbl") {
+        return None;
+    }
+    let asm = std::fs::read_to_string(folder.join(&next.asm_file)).ok()?;
+    let record = load_record(folder).ok().flatten();
+    let slots = super::hybrid::imports_of(folder);
+    let objects = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref())).objects(&asm);
+    let table = name_table(folder);
+    let mut settled = Vec::new();
+    for (at, interface) in objects {
+        settled.extend(table.get(&at).filter(|n| n.from != NameFrom::Split).map(|n| (n.name.clone(), interface.clone())));
+        settled.extend(["DAT_", "A_"].map(|p| (format!("{p}{at:08x}"), interface.clone())));
+    }
+    settle(code, &settled)
+}
+
+/// [`with_settled`], from the names of the settled objects and their interfaces.
+fn settle(code: &str, settled: &[(String, String)]) -> Option<String> {
+    let declared: BTreeSet<String> = items(code).into_iter().map(|i| i.key).collect();
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut added = BTreeMap::new();
+    for (name, interface) in settled {
+        let used = code.match_indices(&format!("{name}->lpVtbl")).any(|(at, _)| !code[..at].ends_with(part));
+        if used && !declared.contains(&format!("decl {name}")) {
+            added.insert(name, format!("extern {interface} *{name};\n"));
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    // After the answer's own #include lines, which can be what defines the interface.
+    let at = code.rfind("\n#include").map(|i| i + 1).or_else(|| code.starts_with("#include").then_some(0));
+    let at = at.map_or(0, |i| code[i..].find('\n').map_or(code.len(), |e| i + e + 1));
+    Some(format!("{}{}{}", &code[..at], added.into_values().collect::<String>(), &code[at..]))
+}
+
+/// `code` with the word `from` as `to`, except in comments and strings.
+fn with_word(code: &str, from: &str, to: &str) -> String {
+    const MARK: &str = "@renamed@";
+    renamed(code, &BTreeSet::from([from.to_string()]), MARK).replace(&format!("{from}{MARK}"), to)
+}
+
+/// Put an answer's declarations that come after a statement at the start of a block of their own,
+/// where its compiler takes them nowhere else (Microsoft's, of C): it means the same. FDNY's
+/// builder, told the rule in the brief and with each error, still lost three answers to it.
+pub fn declarations_first(folder: &Path, next: &Next, answer: &mut Answer) {
+    let source = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let msvc = load_record(folder).ok().flatten().is_some_and(|r| r.compiler.family == "msvc");
+    if msvc && !compiled_as_cpp(&source, split_is_cpp(folder)) {
+        answer.definition = in_blocks(&answer.definition);
+    }
+}
+
+/// Whether a statement's text, up to its `;`, declares something: a type's words, then a name.
+fn is_declaration(statement: &str) -> bool {
+    const NEVER: [&str; 13] = ["return", "goto", "else", "case", "default", "break", "continue", "if", "for", "while", "do", "switch", "sizeof"];
+    let first = statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+    static SHAPE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        // `T name`, `T *name`, `T (*name)(`, each with more words before; or a type defined there.
+        regex::Regex::new(
+            r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*?(?:\s+|\s*\*[\s*]*)[A-Za-z_]\w*\s*(?:\[|=[^=]|;|,)|^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*[\s*]*\(\s*(?:\w+\s+)?\*+\s*\w+\s*\)\s*\(|^(?:struct|union|enum)\b[\s\w]*\{",
+        )
+        .ok()
+    });
+    !NEVER.contains(&first) && SHAPE.as_ref().is_some_and(|r| r.is_match(statement))
+}
+
+/// [`declarations_first`], of one definition.
+fn in_blocks(code: &str) -> String {
+    // What the preprocessor takes out isn't known here, and assembly has no statements.
+    if code.lines().any(|l| l.trim_start().starts_with('#')) || code.contains("asm") {
+        return code.to_string();
+    }
+    let b = code.as_bytes();
+    // Past blanks and comments.
+    let skip = |mut at: usize| {
+        loop {
+            while at < b.len() && b[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            let rest = &code[at..];
+            at = if rest.starts_with("/*") {
+                rest.find("*/").map_or(b.len(), |e| at + e + 2)
+            } else if rest.starts_with("//") {
+                rest.find('\n').map_or(b.len(), |e| at + e)
+            } else {
+                return at;
+            };
+        }
+    };
+    // Each open block: whether a statement was seen in it, and the blocks opened in it here.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    let mut out = String::with_capacity(code.len() + 16);
+    let (mut from, mut at) = (0, code.find('{').unwrap_or(b.len()));
+    while at < b.len() {
+        match b[at] {
+            b'{' => {
+                if let Some(o) = open.last_mut() {
+                    o.0 = true;
+                }
+                open.push((false, 0));
+                at += 1;
+            }
+            b'}' => {
+                let Some((_, opened)) = open.pop() else { break };
+                out.push_str(&code[from..at]);
+                out.push_str(&"}".repeat(opened));
+                from = at;
+                at += 1;
+            }
+            _ => {
+                // To the statement's end, or the block it opens; a declaration's own braces are its.
+                let start = at;
+                let (mut parens, mut braces) = (0i32, 0i32);
+                let declares = is_declaration(&code[start..]);
+                while at < b.len() {
+                    match b[at] {
+                        b'"' | b'\'' => {
+                            at = skip_literal(b, at).clamp(at + 1, b.len());
+                            continue;
+                        }
+                        b'/' if code[at..].starts_with("/*") || code[at..].starts_with("//") => {
+                            at = skip(at);
+                            continue;
+                        }
+                        b'(' | b'[' => parens += 1,
+                        b')' | b']' => parens -= 1,
+                        b'{' if declares => braces += 1,
+                        b'}' if declares && braces > 0 => braces -= 1,
+                        b'{' | b'}' if parens == 0 => break,
+                        b';' if parens == 0 && braces == 0 => {
+                            at += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                if let Some(o) = open.last_mut() {
+                    if declares && o.0 {
+                        out.push_str(&code[from..start]);
+                        out.push_str("{ ");
+                        from = start;
+                        *o = (false, o.1 + 1);
+                    } else if !declares {
+                        o.0 = true;
+                    }
+                }
+            }
+        }
+        at = skip(at);
+    }
+    // Braces that don't pair up are the compiler's to say.
+    if !open.is_empty() {
+        return code.to_string();
+    }
+    out.push_str(&code[from..]);
+    out
+}
+
+/// `code` with an array named at one of its fields named at its start, when by `difference` (its
+/// build's first) that is all that is wrong: FDNY's THandle_CheckCache stood at 61 of 62 on
+/// `A_10124330`, with `A_10124320` declared as the array it is, and three more answers told where
+/// it starts kept the name.
+pub fn with_array_start(folder: &Path, difference: &Value, code: &str) -> Option<String> {
+    let lines = |k: &str| -> Vec<String> { difference[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+    let (field, start) = craft_anything_analysis::insn_match::array_start(&lines("original"), &lines("rebuild"))?;
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared: BTreeSet<String> = items(&header).into_iter().filter_map(|i| i.key.strip_prefix("decl ").map(str::to_string)).collect();
+    let names = |at: u64| table.get(&at).map(|n| n.name.clone()).into_iter().chain(["A_", "DAT_"].map(|p| format!("{p}{at:08x}")));
+    let used = identifiers(code);
+    let is = names(field).find(|n| used.contains(n.as_str()))?;
+    let to = names(start).find(|n| declared.contains(n)).unwrap_or_else(|| format!("DAT_{start:08x}"));
+    Some(with_word(code, &is, &to))
+}
+
+/// The type a declaration kept under `key` defines (`struct TCamera`), if it is one.
+pub(super) fn type_named(key: &str) -> Option<&str> {
+    let (kind, name) = key.split_once(' ')?;
+    ["struct", "union", "enum", "class", "typedef"].contains(&kind).then_some(name)
+}
+
+/// Take out of an answer the types the system's headers in place already define: given again, even
+/// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
+/// So with their functions, declared as pointers to one, as `lstrcpyA` was; one given an address
+/// is the program's own. Returns the keys they were kept under.
+pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
+    let function = |k: &str| k.strip_prefix("decl ").filter(|n| *n != answer.symbol && !answer.renames.contains_key(*n)).map(str::to_string);
+    let types: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
+    let functions: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| function(k)).collect();
+    if types.is_empty() && functions.is_empty() {
+        return types;
+    }
+    let record = load_record(folder).ok().flatten();
+    let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
+    let (types, functions) = (headers.types_defined(&types), headers.functions_declared(&functions));
+    let theirs: BTreeSet<String> = answer
+        .declarations
+        .iter()
+        .filter(|(k, _)| type_named(k).is_some_and(|n| types.contains(n)) || k.strip_prefix("decl ").is_some_and(|n| functions.contains(n)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    answer.declarations.retain(|(k, _)| !theirs.contains(k));
+    theirs
+}
+
+/// The members of each structure a build said has no such member, from matched.h or the system's
+/// headers. FDNY's builder was told only that `dwPitch`, then `u`, isn't one of _DDSURFACEDESC2's,
+/// and guessed again.
+pub fn members_said(folder: &Path, errors: &str) -> String {
+    /// The structures said, and how much of each one's members.
+    const SAID: usize = 2;
+    const MEMBERS_BYTES: usize = 1_600;
+    let Ok(re) = regex::Regex::new(r"C2039: '\w+' : is not a member of '(\w+)'") else { return String::new() };
+    let names: BTreeSet<&str> = re.captures_iter(errors).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let own = super::hybrid::strip_comments(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default());
+    let record = load_record(folder).ok().flatten();
+    let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
+    let mut out = String::new();
+    for name in names.into_iter().take(SAID) {
+        if let Some(members) = super::headers::members_in(&own, name).or_else(|| headers.members_of(name)) {
+            out.push_str(&format!("The members of {name}: {}\n", cut(&members, MEMBERS_BYTES)));
+        }
+    }
+    out
 }
 
 /// Declare the program's data an answer uses by its address and nothing declares, as a whole number
@@ -618,6 +988,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         if let Some(name) = i.key.strip_prefix("decl ")
             && let Some(at) = address_after(&c[i.end..])
             && super::hybrid::symbol_ok(name)
+            && bare_address(name).is_none()
         {
             renames.insert(name.to_string(), (at, text.clone()));
         }
@@ -682,11 +1053,23 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
         .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
         .map(|i| (kept_as(&i), old[i.start..i.end].trim().to_string()))
         .collect();
+    // C++ has one type of a name, whether it is written `class` or `struct`: kept as two, FDNY's
+    // CDebugStream was redefined and nothing that included matched.h compiled.
+    let named = |k: &str| k.strip_prefix("class ").or_else(|| k.strip_prefix("struct ")).map(str::to_string);
     let mut changed = Vec::new();
     for (key, text) in new {
-        match kept.iter_mut().find(|(k, _)| k == key) {
+        let was = kept.iter().find(|(k, _)| k == key || named(k).is_some_and(|n| named(key) == Some(n)));
+        let text = &match (named(key), was) {
+            (Some(class), Some((_, was))) => with_members_of(&class, was, text),
+            _ => text.clone(),
+        };
+        let same = |k: &str| k == key || named(k).is_some_and(|n| named(key) == Some(n));
+        match kept.iter_mut().find(|(k, _)| same(k)) {
             Some((_, was)) if was == text => {}
-            Some((_, was)) => {
+            // Naming the type again takes nothing from it.
+            Some((k, was)) if k != key && was.contains('{') && !text.contains('{') => {}
+            Some((k, was)) => {
+                k.clone_from(key);
                 *was = text.clone();
                 changed.push(key.clone());
             }
@@ -714,8 +1097,9 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
     // The names each one uses that others declare. A name counts as declared once any of its
     // declarations is in place: a forward `typedef struct X X;` is enough for a pointer to it, so
     // structs that point at each other through one (FDNY's geInterface and its vtable) don't hold
-    // back what only uses the name.
-    let uses: Vec<BTreeSet<&str>> = items
+    // back what only uses the name. One that holds a whole value of it (`true`) needs its
+    // definition: FDNY's Sub12C, which has a Vec3, came after `struct Vec3;` alone.
+    let uses: Vec<BTreeSet<(&str, bool)>> = items
         .iter()
         .enumerate()
         .map(|(i, (_, text))| {
@@ -724,10 +1108,13 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
                 .iter()
                 .enumerate()
                 .filter(|(j, n)| *j != i && !n.is_empty() && n != &&names[i] && words.contains(n.as_str()) && needs_declared(text, n))
-                .map(|(_, n)| n.as_str())
+                .map(|(_, n)| (n.as_str(), holds_whole(text, n)))
                 .collect()
         })
         .collect();
+    // The definitions with a body, which a whole value needs where there is one.
+    let whole: Vec<bool> =
+        items.iter().map(|(k, text)| ["class ", "struct ", "union ", "typedef "].iter().any(|w| k.starts_with(w)) && text.contains('{')).collect();
     let mut placed = vec![false; items.len()];
     let mut order = Vec::with_capacity(items.len());
     // Headers first: what they declare is used by name, which the uses above can't see
@@ -738,18 +1125,56 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
             order.push(i);
         }
     }
-    let declared = |placed: &[bool], name: &str| names.iter().zip(placed).any(|(n, p)| *p && n == name);
+    let declared = |placed: &[bool], (name, value): (&str, bool)| {
+        let of = || names.iter().zip(placed).zip(&whole).filter(|((n, _), _)| *n == name);
+        let whole_only = value && of().any(|(_, w)| *w);
+        of().any(|((_, p), w)| *p && (*w || !whole_only))
+    };
     while order.len() < items.len() {
-        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, n)));
+        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, *n)));
         // Names that use each other with nothing to break the circle: the one with the fewest
         // names still to come goes next (the first of those).
         let next =
-            ready.or_else(|| (0..items.len()).filter(|&i| !placed[i]).min_by_key(|&i| uses[i].iter().filter(|n| !declared(&placed, n)).count())).unwrap_or(0);
+            ready.or_else(|| (0..items.len()).filter(|&i| !placed[i]).min_by_key(|&i| uses[i].iter().filter(|n| !declared(&placed, **n)).count())).unwrap_or(0);
         placed[next] = true;
         order.push(next);
     }
     let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| items[i].take()).collect()
+}
+
+/// Whether the type `text` has a member or a base that is a whole `name` (`Vec3 at;`,
+/// `: public CString`), not a pointer or reference to one, a parameter or what a function returns.
+fn holds_whole(text: &str, name: &str) -> bool {
+    let text = strip_comments(text);
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let Some(open) = text.find('{') else { return false };
+    let (mut at, mut parens) = (0, 0i32);
+    while at < b.len() {
+        match b[at] {
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            c if word(c) => {
+                let from = at;
+                while at < b.len() && word(b[at]) {
+                    at += 1;
+                }
+                if &text[from..at] == name && parens == 0 {
+                    let rest = text[at..].trim_start();
+                    let member = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    let base = from < open && text[..from].contains(':');
+                    if base || (from > open && member.len() < rest.len() && member.trim_start().starts_with([';', '[', ',', '='])) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// Whether `text` uses `name` in a way C needs declared first: anything but a pointer to it by
@@ -832,7 +1257,7 @@ pub fn next_function(folder: &Path, done: &dyn Fn(u64) -> bool) -> Result<Option
 }
 
 /// The names a function's C may go by: its symbol in hybrid.json, its roadmap name and the split's.
-fn names_of(folder: &Path, next: &Next) -> Vec<String> {
+pub(super) fn names_of(folder: &Path, next: &Next) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(Some(rec)) = load_record(folder)
         && let Some(f) = rec.functions.iter().find(|f| f.entry == next.entry)
@@ -866,9 +1291,31 @@ pub struct DataRef {
     pub address: u64,
     /// The name to declare it by, one the hybrid build links.
     pub name: String,
-    /// Its declaration, when an earlier answer gave one.
+    /// Its declaration, when an earlier answer gave one, or the calls made on the object it holds
+    /// settle it (`settled`).
     pub declaration: Option<String>,
+    pub settled: bool,
+    /// The text there, when it is a string the function takes the address of.
+    pub text: Option<String>,
 }
+
+/// The strings `asm` takes the addresses of (`push $A_10017830`) in `data` (the original program).
+/// Without them FDNY's builder guessed at what its messages said, and at the arguments they take.
+pub fn strings_used(asm: &str, data: &[u8]) -> BTreeMap<u64, String> {
+    let (Ok(bin), Ok(re)) = (craft_anything_formats::parse_binary(data), regex::Regex::new(r"\$A_([0-9a-f]{4,16})\b")) else { return BTreeMap::new() };
+    let text = |address: u64| -> Option<String> {
+        let s = bin.sections.iter().find(|s| !s.exec && address >= s.addr && address - s.addr < s.file_size)?;
+        let at = usize::try_from(s.file_offset? + (address - s.addr)).ok()?;
+        let bytes = data.get(at..)?;
+        let bytes = bytes.get(..bytes.iter().take(STRING_BYTES).position(|b| *b == 0)?)?;
+        let said = bytes.iter().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | b' '..=b'~')) && bytes.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 2;
+        said.then(|| String::from_utf8_lossy(bytes).into_owned())
+    };
+    re.captures_iter(asm).filter_map(|c| u64::from_str_radix(&c[1], 16).ok()).filter_map(|a| Some((a, text(a)?))).collect()
+}
+
+/// The longest string given.
+const STRING_BYTES: usize = 1024;
 
 /// A function of another library's the brief's function calls, through the pointer the system puts
 /// at `address` for it.
@@ -1210,6 +1657,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         .map(|r| r.symbols.iter().filter(|(n, _)| !n.starts_with("sub_") && !n.starts_with('_')).map(|(n, a)| (*a, n.clone())).collect())
         .unwrap_or_default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let varied = variable_arguments(&asm);
     let mut calls = Vec::new();
     for c in calls_in_order(&asm, &rows) {
         let Some(address) = c["address"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { continue };
@@ -1242,6 +1690,9 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
             let text = files.entry(path.display().to_string()).or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
             prototype = definition_in(text, std::slice::from_ref(&f.symbol)).map(prototype_of);
         }
+        if let Some(text) = varied.get(&address).and_then(|fixed| with_variable_arguments(prototype.as_deref()?, *fixed)) {
+            prototype = Some(text);
+        }
         let convention = split_fn.and_then(|f| super::hybrid::calling_convention_of(&folder.join(&f.file)));
         calls.push(Callee { address, name, state, convention, prototype });
     }
@@ -1252,14 +1703,28 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let imports: Vec<ImportRef> =
         used.iter().filter_map(|a| slots.get(a).map(|(name, library)| ImportRef { address: *a, name: name.clone(), library: library.clone() })).collect();
     let headers = super::headers::headers_of(folder, record.as_ref(), slots.values().filter_map(|(_, l)| l.as_deref()));
-    let data: Vec<DataRef> = used
+    let strings = std::fs::read(folder.join("original.bin")).map(|d| strings_used(&asm, &d)).unwrap_or_default();
+    let objects = headers.objects(&asm);
+    let mut data: Vec<DataRef> = used
         .into_iter()
         .filter(|a| !slots.contains_key(a))
         .map(|a| match table.get(&a).filter(|n| n.from != NameFrom::Split) {
-            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone() },
-            None => DataRef { address: a, name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")), declaration: None },
+            Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone(), settled: false, text: strings.get(&a).cloned() },
+            None => DataRef {
+                address: a,
+                name: given.get(&a).cloned().unwrap_or_else(|| format!("DAT_{a:08x}")),
+                declaration: None,
+                settled: false,
+                text: strings.get(&a).cloned(),
+            },
         })
         .collect();
+    for d in &mut data {
+        if let Some(interface) = objects.get(&d.address) {
+            d.declaration = Some(format!("extern {interface} *{};", d.name));
+            d.settled = true;
+        }
+    }
     // What it uses, and the types the declarations given for those name.
     let mut wanted: BTreeSet<String> = calls.iter().map(|c| c.name.clone()).chain(data.iter().map(|d| d.name.clone())).collect();
     for d in calls.iter().filter_map(|c| c.prototype.as_deref()).chain(data.iter().filter_map(|d| d.declaration.as_deref())) {
@@ -1270,6 +1735,10 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     }
     let mut declarations = declarations_for(&matched_h, &wanted);
     declarations.extend(declarations_for(context, &wanted).into_iter().filter(|d| d.starts_with("struct") || d.starts_with("typedef")));
+    // An earlier answer's guess at data whose type is settled, or that is a string, isn't repeated.
+    let mut known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
+    known.extend(calls.iter().filter(|c| varied.contains_key(&c.address)).map(|c| format!("decl {}", c.name)));
+    declarations.retain(|d| !items(d).first().is_some_and(|i| known.contains(&i.key)));
     let program_cpp = split_is_cpp(folder);
     let source_name = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let language = if compiled_as_cpp(&source_name, program_cpp) { "C++" } else { "C" };
@@ -1279,18 +1748,14 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     };
     let symbol =
         record.as_ref().and_then(|r| r.functions.iter().find(|f| f.entry == next.entry).map(|f| f.symbol.clone())).unwrap_or_else(|| next.name.clone());
-    let first_difference = std::fs::read(folder.join(super::roadmap::SCORES))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|s| s[format!("{:#x}", next.entry)].get("first_difference").cloned())
-        .filter(|d| !d.is_null());
+    let first_difference = every_difference(folder, next.entry).map(super::roadmap::shown_difference);
     let declarations = cut(&declarations.join("\n\n"), DECLARATION_BYTES);
     let mut references = similar_matched(folder, next.entry, &next.asm_file, &declarations);
     let spare_references = references.split_off(references.len().min(REFERENCES));
     Ok(Brief {
         next: next.clone(),
         symbol,
-        asm: cut(&headers.annotated(&asm, &slots), ASM_BYTES),
+        asm: cut(&headers.annotated(&asm, &slots, &strings), ASM_BYTES),
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
@@ -1306,6 +1771,13 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         references,
         spare_references,
     })
+}
+
+/// The first difference of the function at `entry` in its latest score, with every one after it;
+/// a brief has only the first few of those.
+pub fn every_difference(folder: &Path, entry: u64) -> Option<Value> {
+    let scores: Value = serde_json::from_slice(&std::fs::read(folder.join(super::roadmap::SCORES)).ok()?).ok()?;
+    scores[format!("{entry:#x}")].get("first_difference").filter(|d| !d.is_null()).cloned()
 }
 
 /// The compiler hybrid.json builds with, its version and all its flags, in one line.
@@ -1613,21 +2085,29 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
         return Err(format!("Another of the program's functions is already called {}: give this one a name of its own.", answer.symbol));
     }
     names.push(answer.symbol.clone());
+    let header_path = folder.join(HEADER);
+    let old = std::fs::read_to_string(&header_path).unwrap_or_default();
+    let (out, header, changed) = splice_text(&text, &old, &names, &next.asm_file, answer)
+        .ok_or_else(|| format!("{} has neither {}'s INCLUDE_ASM line nor its C.", source.display(), next.name))?;
+    craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
+    craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
+    Ok(Spliced { source, changed })
+}
+
+/// `answer` put in place in a source file's `text` and matched.h's (`header`), as [`splice`] does:
+/// both, and the declarations that changed. `names`: the function's, the answer's own among them.
+/// None when the file has neither the function's stub nor its C.
+pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: &str, answer: &Answer) -> Option<(String, String, Vec<String>)> {
     let declared: BTreeSet<&str> = answer.declarations.iter().map(|(k, _)| k.as_str()).collect();
-    let found = items(&text);
+    let found = items(text);
     let ours = |i: &Item| match i.kind {
         Kind::Definition => names.iter().any(|n| i.key == *n || i.key.rsplit("::").next() == Some(n.as_str())),
-        Kind::AsmStub => i.key == next.asm_file,
+        Kind::AsmStub => i.key == asm_file,
         Kind::Declaration => declared.contains(i.key.as_str()) && i.key != "decl ",
         Kind::Directive => false,
     };
     let gone: Vec<&Item> = found.iter().filter(|i| ours(i)).collect();
-    let at = gone
-        .iter()
-        .find(|i| i.kind == Kind::Definition)
-        .or_else(|| gone.iter().find(|i| i.kind == Kind::AsmStub))
-        .map(|i| i.start)
-        .ok_or_else(|| format!("{} has neither {}'s INCLUDE_ASM line nor its C.", source.display(), next.name))?;
+    let at = gone.iter().find(|i| i.kind == Kind::Definition).or_else(|| gone.iter().find(|i| i.kind == Kind::AsmStub)).map(|i| i.start)?;
     let mut out = String::with_capacity(text.len() + answer.definition.len());
     let mut pos = 0;
     for i in &gone {
@@ -1653,12 +2133,8 @@ pub fn splice(folder: &Path, next: &Next, answer: &Answer) -> Result<Spliced, St
             None => format!("{INCLUDE_LINE}\n{out}"),
         };
     }
-    let header_path = folder.join(HEADER);
-    let old = std::fs::read_to_string(&header_path).unwrap_or_default();
-    let (header, changed) = merge_header(&old, &with_own_prototype(answer));
-    craft_anything_platform::fs::write_atomic(&header_path, header.as_bytes()).map_err(|e| e.message)?;
-    craft_anything_platform::fs::write_atomic(&source, out.as_bytes()).map_err(|e| e.message)?;
-    Ok(Spliced { source, changed })
+    let (header, changed) = merge_header(header, &with_own_prototype(answer));
+    Some((out, header, changed))
 }
 
 /// An answer's declarations with the function's own prototype, as its definition gives it, in
@@ -1700,7 +2176,10 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     // The function itself has one name.
     let mut its = names_of(folder, next);
     its.push(answer.symbol.clone());
-    let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| !its.contains(n)).collect();
+    // One declared for the answer isn't in its C, so a copy's name would have no declaration there
+    // (FDNY's answers were told LogLastError was undeclared, over what was wrong with them).
+    let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| named(k)).collect();
+    let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| given.contains(n) && !its.contains(n)).collect();
     loop {
         let more: Vec<String> = answer
             .declarations
@@ -1799,17 +2278,143 @@ fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
         .or_else(|| table.iter().find(|(_, n)| n.from == NameFrom::Library && bare_name(&n.name) == bare).map(|(a, _)| *a))
 }
 
+/// The addresses comments give the member functions declared in `header`'s classes
+/// (`~CString(); /* 0x4011c0 */`), by qualified name (`CString::~CString`), where the program has a
+/// function: a constructor or destructor can't carry its address in its name, and without this
+/// FDNY's models had no way to call one, so their C failed to link answer after answer. Overloads
+/// given different addresses keep them all.
+fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, BTreeSet<u64>> {
+    let mut found: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for i in items(header) {
+        let Some(class) = ["class ", "struct ", "union "].iter().find_map(|k| i.key.strip_prefix(k)) else { continue };
+        for m in member_functions(&header[i.start..i.end]) {
+            if let Some(a) = m.address.filter(|a| table.contains_key(a)) {
+                found.entry(format!("{class}::{}", m.name)).or_default().insert(a);
+            }
+        }
+    }
+    found
+}
+
+/// A member function a class declares without its body.
+struct Member {
+    name: String,
+    /// Its declaration, without comments.
+    text: String,
+    /// The address a comment after it gives.
+    address: Option<u64>,
+}
+
+/// The member functions the class `text` declares without their bodies.
+fn member_functions(text: &str) -> Vec<Member> {
+    let b = text.as_bytes();
+    let mut found = Vec::new();
+    // What a member's declaration has so far, without comments and bodies.
+    let (mut at, mut depth, mut member) = (0, 0usize, String::new());
+    while at < b.len() {
+        match b[at] {
+            b'/' if b.get(at + 1) == Some(&b'*') => {
+                at = text[at + 2..].find("*/").map_or(b.len(), |e| at + e + 4);
+                continue;
+            }
+            b'/' if b.get(at + 1) == Some(&b'/') => {
+                at = text[at..].find('\n').map_or(b.len(), |e| at + e);
+                continue;
+            }
+            b'"' | b'\'' => {
+                at = skip_literal(b, at).max(at + 1);
+                continue;
+            }
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    member.clear();
+                }
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    member.clear();
+                }
+            }
+            b';' if depth == 1 => {
+                // Past an access label, which isn't the declaration's.
+                let own = ["public:", "protected:", "private:"].iter().filter_map(|l| member.rfind(l).map(|p| p + l.len())).max().unwrap_or(0);
+                let own = member[own..].split_whitespace().collect::<Vec<_>>().join(" ");
+                let name =
+                    own.split_once('(').and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
+                if let Some(name) = name.filter(|n| !n.is_empty()).map(str::to_string) {
+                    found.push(Member { name, address: address_after(&text[at + 1..]), text: own });
+                }
+                member.clear();
+            }
+            c if depth == 1 => member.push(char::from(c)),
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// A member function's parameters' types, as far as their text says them: names and defaults left
+/// out, so the same function declared with other names is the same.
+fn parameter_types(declaration: &str) -> String {
+    let inside = declaration.split_once('(').map_or("", |(_, r)| r.rsplit_once(')').map_or(r, |(i, _)| i));
+    let one = |p: &str| {
+        let p = p.split('=').next().unwrap_or(p).trim();
+        let head = p.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').trim_end();
+        let kept = if head.is_empty() || matches!(head, "const" | "struct" | "class" | "union" | "enum" | "unsigned" | "signed") { p } else { head };
+        kept.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let types = inside.split(',').map(one).collect::<Vec<_>>().join(",");
+    if types == "void" { String::new() } else { types }
+}
+
+/// The class `new` with the member functions `old`, the same class before it, declared and it
+/// doesn't, which other functions' C calls or defines: FDNY's answers each wrote SArray and
+/// CStringRef again with only what they used themselves, and the C that used the rest stopped
+/// compiling. A declaration changes nothing of the class's layout or of what the compiler makes for
+/// it, so only plain ones are kept: a constructor, destructor, operator or virtual one would.
+fn with_members_of(class: &str, old: &str, new: &str) -> String {
+    if !(old.contains('{') && new.contains('{')) {
+        return new.to_string();
+    }
+    let has: BTreeSet<(String, String)> = member_functions(new).into_iter().map(|m| (m.name, parameter_types(&m.text))).collect();
+    // One it defines in the class is there too, whatever its parameters.
+    let defined = |name: &str| identifiers(new).contains(name) && !has.iter().any(|(n, _)| n == name);
+    let missing: Vec<Member> = member_functions(old)
+        .into_iter()
+        .filter(|m| m.name != class && !m.name.starts_with('~') && !m.text.contains("operator") && !m.text.contains('='))
+        .filter(|m| !["virtual ", "friend ", "typedef "].iter().any(|k| m.text.contains(k)) && !m.text.contains("(*"))
+        .filter(|m| !has.contains(&(m.name.clone(), parameter_types(&m.text))) && !defined(&m.name))
+        .collect();
+    let Some(close) = new.rfind('}').filter(|_| !missing.is_empty()) else { return new.to_string() };
+    let mut text = format!("{}\npublic:\n", new[..close].trim_end());
+    for m in &missing {
+        let address = m.address.map(|a| format!(" /* {a:#x} */")).unwrap_or_default();
+        text.push_str(&format!("    {};{address}\n", m.text));
+    }
+    text + &new[close..]
+}
+
+/// The addresses matched.h's classes give the member function `decorated` names, if any.
+fn member_address<'a>(members: &'a BTreeMap<String, BTreeSet<u64>>, decorated: &str) -> Option<&'a BTreeSet<u64>> {
+    members.get(&super::hybrid::msvc_qualified(decorated)?)
+}
+
 /// Linking by the names the C really uses, done by small model mode: each name a failed link
 /// left undefined, and each the function at `entry`'s compiled object uses without defining
 /// (however the compiler decorated or mangled it), that stands for one of the program's functions
 /// or data, with its address for hybrid.json's symbols.
 pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMap<String, u64> {
     let table = name_table(folder);
+    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
     let mut out = BTreeMap::new();
     let mut names: BTreeSet<String> = undefined.iter().cloned().collect();
     names.extend(object_undefined(folder, entry));
     for name in names {
-        if let Some(at) = address_of(&table, &bare_name(&name))
+        let member = member_address(&members, &name).filter(|a| a.len() == 1).and_then(|a| a.first().copied());
+        if let Some(at) = member.or_else(|| address_of(&table, &bare_name(&name)))
             && at != entry
             && super::hybrid::symbol_ok(&name)
         {
@@ -1824,11 +2429,26 @@ pub fn addresses_for(folder: &Path, entry: u64, undefined: &[String]) -> BTreeMa
 pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
     let table = name_table(folder);
     let known: Vec<&str> = table.values().map(|n| n.name.as_str()).collect();
+    let members = member_addresses(&std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default(), &table);
     undefined
         .iter()
-        .filter(|u| address_of(&table, &bare_name(u)).is_none())
+        .filter(|u| member_address(&members, u).map_or_else(|| address_of(&table, &bare_name(u)).is_none(), |a| a.len() != 1))
         .map(|u| {
             let bare = bare_name(u);
+            if u.starts_with('?') && (bare == "new" || bare == "delete") {
+                return format!(
+                    "`operator {bare}` has no address. Declare it with the address of the program's own, the function called where the original does this, in a comment after it (`{}; /* 0x43d300 */`).",
+                    if bare == "new" { "void *operator new(unsigned int n)" } else { "void operator delete(void *p)" }
+                );
+            }
+            // A class's own function: names near it are no help, and how to say where it is.
+            if let Some((class, name)) = super::hybrid::msvc_qualified(u).as_deref().and_then(|q| q.rsplit_once("::")) {
+                return if member_address(&members, u).is_some() {
+                    format!("`{class}::{name}` has more than one address in its class, and overloads aren't told apart: give only the one this function calls.")
+                } else {
+                    format!("`{class}::{name}` has no address. If it is one of the program's functions, give its address in a comment after its declaration in the class (`{name}(); /* 0x43d300 */`); if the program has none, it was inline: define it in the class, or don't declare it.")
+                };
+            }
             let mut near: Vec<(usize, &str)> = known.iter().map(|k| (distance(&bare.to_ascii_lowercase(), &k.to_ascii_lowercase()), *k)).collect();
             near.sort();
             let near: Vec<&str> = near.into_iter().take(5).map(|(_, k)| k).collect();
@@ -2017,8 +2637,6 @@ pub fn look_up(folder: &Path, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a
-    /// float), once, and only from read-only data.
     /// A function's references are the matched functions most like it, most alike first, and
     /// only those alike enough; the operations are read from the split's assembly lines.
     #[test]
@@ -2097,6 +2715,8 @@ mod tests {
         assert!(found("").is_empty());
     }
 
+    /// A constant is read at the width its instruction reads (FDNY's `fmull` a double, `fsubs` a
+    /// float), once, and only from read-only data.
     #[test]
     fn constants_are_read_at_their_instructions_width() {
         let asm = "/* 1 */\tfmull 0x4e3988\n/* 2 */\tfsubs 0x4dfc24\n/* 3 */\tfmull 0x4e3988\n/* 4 */\tflds 0x500000\n/* 5 */\tmovl 0x4dfc24,%eax\n";
@@ -2172,6 +2792,9 @@ mod tests {
         let (h, _) = merge_header("", &helped.declarations);
         let (again, changed) = merge_header(&h, &helped.declarations);
         assert!(again == h && changed.is_empty() && h.matches("return d;").count() == 1 && h.find("struct T {") < h.find("*Copy("), "{h}");
+        assert!(
+            with_helpers(&h, &helped.definition).starts_with("static __inline struct T *Copy(") && with_helpers(&h, "void g(void) { }") == "void g(void) { }"
+        );
         assert_eq!(merge_header(&h, &[(helped.declarations[1].0.clone(), "static __inline void Copy(void) { }".into())]).1, ["decl Copy"]);
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
@@ -2203,9 +2826,27 @@ mod tests {
         assert!(changed.is_empty());
         let (h2, changed) = merge_header(&h, &[("struct T".into(), "struct T { int a; int b; };".into()), ("decl f".into(), "int f(void);".into())]);
         assert_eq!(changed, ["struct T"]);
+        // The same type written `class` takes its place; only naming it leaves it as it is.
+        let (h3, _) = merge_header(&h2, &[("class T".into(), "class T { public: int c; };".into())]);
+        assert!(h3.contains("class T {") && !h3.contains("struct T {"), "{h3}");
+        assert!(merge_header(&h3, &[("struct T".into(), "struct T;".into())]).0.contains("class T {"));
         assert_eq!(h2.matches("struct T").count(), 1, "{h2}");
         assert!(h2.contains("int b;") && h2.contains("int f(void);") && h2.trim_end().ends_with("#endif"), "{h2}");
         assert_eq!(merge_header(&h2, &[]).0, h2, "read back as written");
+    }
+
+    /// A function given one argument here and two there takes a variable number; one whose fewer
+    /// pushes are only another call's argument in between doesn't.
+    #[test]
+    fn calls_with_differing_arguments_are_of_a_variable_number() {
+        let asm = "f:\n/* 1 */\tpush %eax\n/* 2 */\tcall L_1000\n/* 3 */\tpush %eax\n/* 4 */\tpush $A_2000 /* \"%s\" */\n/* 5 */\tcall L_3000\n/* 6 */\tadd $0xc,%esp\n.L_7:\n/* 7 */\tpush $A_2008\n/* 8 */\tcall L_3000\n/* 9 */\tadd $4,%esp\n";
+        assert_eq!(variable_arguments(asm), BTreeMap::from([(0x3000, 1)]));
+        // g(h(1), 2) and g(3, 4): one push, then two, but eight bytes and more come off for each.
+        let nested = "/* 1 */\tpush $2\n/* 2 */\tpush $1\n/* 3 */\tcall L_1000\n/* 4 */\tpush %eax\n/* 5 */\tcall L_3000\n/* 6 */\tadd $0xc,%esp\n/* 7 */\tpush $4\n/* 8 */\tpush $3\n/* 9 */\tcall L_3000\n/* a */\tadd $8,%esp\n";
+        assert!(variable_arguments(nested).is_empty());
+        assert_eq!(with_variable_arguments("void Log(const char *, char *);", 1).as_deref(), Some("void Log(const char *, ...);"));
+        assert_eq!(with_variable_arguments("void Log(const char *, ...);", 1), None);
+        assert_eq!(with_variable_arguments("void Log(void);", 1), None);
     }
 
     /// An answer's own copies are named after its function wherever it uses them, with what it
@@ -2229,11 +2870,124 @@ mod tests {
         splice(d.path(), &n, &a).unwrap();
         let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
         assert!(header.contains("class Str { int n; };") && header.contains("void sub_43d300(Str *s);"), "{header}");
-        let link = addresses_for(d.path(), 0x43d330, &["?sub_43d300_in_sub_43d330@@YAXPAVStr_in_sub_43d330@@@Z".into()]);
-        assert_eq!(link.values().copied().collect::<Vec<_>>(), [0x43d300]);
+        let link = addresses_for(d.path(), 0x43d330, &["?sub_43d300_in_sub_43d330@@YAXPAVStr_in_sub_43d330@@@Z".into(), "??1Str_in_sub_43d330@@QAE@XZ".into()]);
+        assert_eq!(link.values().copied().collect::<Vec<_>>(), [0x43d400, 0x43d300]);
         scrape(d.path(), &n, &a).unwrap();
         assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
         assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
+        let code = "class Str { char *p; };\nvoid *operator new(unsigned int n);\nint sub_43d330(void) { return new Str != 0; }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        let changed: Vec<String> = a.declarations.iter().map(|(k, _)| k.clone()).collect();
+        let own = own_copies(d.path(), &n, &a, &changed, code).unwrap();
+        assert!(own.contains("operator new(") && own.contains("return new Str_in_sub_43d330"), "{own}");
+        // One the harness declared for it has no copy: nothing in its C would declare that.
+        let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn a_declaration_after_a_statement_has_a_block_of_its_own() {
+        let same = [
+            "int f(int a)\n{\n\tint b = a * 2, c[2] = { 1, 2 };\n\tstruct T *t;\n\n\tif (a) { int d; d = 1; }\n\tfor (b = 0; b < 2; b++) c[b] = 0;\n\treturn b;\n}",
+            "void f(void) { int i; g(i); i *= 2; a.b = 1; if (x) return; else goto out; out: h(\"int x;\"); /* int y; */ }",
+            "int f(void) { x = 1;",
+            "void f(void) {\n#ifndef N\n\tg();\n#endif\n\tint a;\n}",
+        ];
+        for code in same {
+            assert_eq!(in_blocks(code), code);
+        }
+        let fixed = |code: &str, to: &str| assert_eq!(in_blocks(code), to);
+        fixed("void f(void) { g(); int a = 1; h(a); char *p; p = 0; }", "void f(void) { g(); { int a = 1; h(a); { char *p; p = 0; }}}");
+        fixed("void f(void) { while (x) { g(); struct T t = { 0 }; h(&t); } k(); }", "void f(void) { while (x) { g(); { struct T t = { 0 }; h(&t); }} k(); }");
+        fixed(
+            "void f(void) { g(); int (__stdcall *p)(int); unsigned int n; p(n); }",
+            "void f(void) { g(); { int (__stdcall *p)(int); unsigned int n; p(n); }}",
+        );
+    }
+
+    #[test]
+    fn an_array_named_at_a_field_is_named_at_its_start() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "extern struct T A_00480010[4];\n").unwrap();
+        let shifted = |a: &str, b: &str| serde_json::json!({"original": ["push edi", format!("mov eax,{a}")], "rebuild": ["push edi", format!("mov eax,{b}")]});
+        let code = "int f(void) { struct T *t = (struct T *)A_00480020; return t->n; /* A_00480020 */ }";
+        let out = with_array_start(d.path(), &shifted("0x480020", "0x480030"), code).unwrap();
+        assert!(out.contains("(struct T *)A_00480010;") && out.contains("/* A_00480020 */"), "{out}");
+        assert!(with_array_start(d.path(), &shifted("0x490020", "0x490030"), code).is_none(), "one it doesn't name");
+        assert!(with_array_start(d.path(), &shifted("0x480020", "0x480020"), code).is_none());
+    }
+
+    #[test]
+    fn an_object_whose_type_is_settled_is_declared_for_the_answer() {
+        let settled = [("DAT_10020000".to_string(), "ISurface7".to_string())];
+        let code = "#include <surface.h>\nint f(void) { return DAT_10020000->lpVtbl->Release(DAT_10020000); }\n";
+        let out = settle(code, &settled).unwrap();
+        assert!(out.starts_with("#include <surface.h>\nextern ISurface7 *DAT_10020000;\nint f("), "{out}");
+        assert_eq!(settle(&out, &settled), None, "the answer's own declaration stands");
+        assert_eq!(settle("int f(void) { return *(int *)DAT_10020000; }", &settled), None);
+    }
+
+    #[test]
+    fn a_function_called_by_its_address_alone_is_called_by_its_name() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "void sub_43d300(int);\n").unwrap();
+        for word in ["_0043d300", "__imp__0043d300"] {
+            let code = format!("extern void (*const {word})(int); /* 0x43d300 */\nint sub_43d330(void) {{ {word}(1); return \"{word}\"[0]; }}\n");
+            let mut a = parse_answer(&code, &["sub_43d330"]).unwrap();
+            assert!(a.renames.is_empty(), "no name for the functions after it");
+            call_by_name(d.path(), &mut a);
+            assert!(a.definition.contains("{ sub_43d300(1);") && a.definition.contains(&format!("\"{word}\"")), "{}", a.definition);
+            assert!(a.declarations.is_empty(), "matched.h has its own: {:?}", a.declarations);
+            assert!(a.addresses.get("sub_43d300") == Some(&0x43d300) && !a.addresses.contains_key(word));
+        }
+        // An address that is no function's is left as it is.
+        let mut a = parse_answer("int sub_43d330(void) { return _0043ffff(1); }\n", &["sub_43d330"]).unwrap();
+        call_by_name(d.path(), &mut a);
+        assert!(a.definition.contains("_0043ffff(1)"));
+    }
+
+    /// What holds a whole value of a type, or is based on it, comes after its definition, not only
+    /// after its name; what points to it or takes one needs the name alone.
+    #[test]
+    fn a_type_that_holds_another_comes_after_its_definition() {
+        let d = |k: &str, t: &str| (k.to_string(), t.to_string());
+        let items = vec![
+            d("struct Holder", "struct Holder { char pad[4]; Vec v; };"),
+            d("class Based", "class Based : public Vec { int n; };"),
+            d("struct Points", "struct Points { Vec *v; Vec Get(Vec a); };"),
+            d("fwd struct Vec", "struct Vec;"),
+            d("struct Vec", "struct Vec { Late l; float x; };"),
+            d("struct Late", "struct Late { int i; };"),
+        ];
+        let keys: Vec<String> = used_first(items).into_iter().map(|(k, _)| k).collect();
+        let place = |k: &str| keys.iter().position(|x| x == k).unwrap();
+        assert!(place("struct Vec") < place("struct Holder") && place("struct Vec") < place("class Based"), "{keys:?}");
+        assert!(place("struct Late") < place("struct Vec") && place("fwd struct Vec") < place("struct Points"), "{keys:?}");
+        assert!(place("struct Points") < place("struct Vec"), "the name is enough: {keys:?}");
+    }
+
+    /// A class written again keeps the member functions it had that others call: not one it has
+    /// under other parameter names, or with a body, nor one that would change what is made for it.
+    #[test]
+    fn a_class_written_again_keeps_its_other_functions() {
+        let one = |t: &str| vec![("class T".to_string(), t.to_string())];
+        let old = "class T {\npublic:\n\tT(int a);\n\t~T();\n\tvirtual int V();\n\tvoid Empty(); /* 0x43d300 */\n\tint Get(int i, const char *s);\n\tint Len();\n\tint Two(int a);\n\tint n;\n};";
+        let (h, _) = merge_header("", &one(old));
+        let (h, changed) = merge_header(&h, &one("class T {\n\tint n;\n\tint Get(int k, const char *);\n\tint Len() { return n; }\n\tint Two(char *p);\n};"));
+        assert_eq!(changed, ["class T"]);
+        assert!(h.contains("public:\n    void Empty(); /* 0x43d300 */\n") && h.contains("int Two(char *p)") && h.contains("int Two(int a);"), "{h}");
+        assert!(
+            h.matches("Get(").count() == 1 && h.matches("Len(").count() == 1 && !h.contains("~T") && !h.contains("virtual") && !h.contains("T(int a)"),
+            "{h}"
+        );
+        // The same answer again changes nothing.
+        let again = merge_header(&h, &one("class T {\n\tint n;\n\tint Get(int k, const char *);\n\tint Len() { return n; }\n\tint Two(char *p);\n};"));
+        assert_eq!(again.1, Vec::<String>::new(), "{}", again.0);
     }
 
     /// A declaration changed to use a type the same answer adds goes after that type, and what
@@ -2559,6 +3313,33 @@ mod tests {
         let told = unplaced(d.path(), &["?g_Missing@@3HA".into(), "?Camera_Rest@@YAXPAUTCamera@@@Z".into()]);
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[1].starts_with("`Camera_Rest` isn't a known function or data name; the ones near it are Camera_Reset"), "{told:?}");
+    }
+
+    /// A class's functions, constructors and destructors among them, are linked by the addresses
+    /// comments give them in the class; an offset or an inline one's comment isn't one, and one
+    /// with none is told how to give it.
+    #[test]
+    fn a_classs_functions_are_linked_by_the_addresses_in_it() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n};\n";
+        std::fs::write(d.path().join(HEADER), header).unwrap();
+        let (ctor, dtor, at, set) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Set@Text@@QAEXH@Z");
+        let undefined: Vec<String> = [ctor, dtor, at, set].iter().map(|s| s.to_string()).collect();
+        let got = addresses_for(d.path(), 0x43d330, &undefined);
+        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 2), "{got:?}");
+        let told = unplaced(d.path(), &undefined);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("`Text::At` has no address") && told[1].contains("more than one address"), "{told:?}");
+        // The program's own delete is called by an operator, so its declaration says where it is.
+        let delete = "??3@YAXPAX@Z".to_string();
+        assert!(unplaced(d.path(), std::slice::from_ref(&delete))[0].contains("void operator delete(void *p); /* 0x"));
+        let n = next(d.path());
+        let a = parse_answer("void operator delete(void *p); /* 0x43d300 */\nint sub_43d330(char *p) { delete p; return 0; }\n", &["sub_43d330"]).unwrap();
+        assert_eq!(a.addresses.get("delete"), Some(&0x43d300));
+        scrape(d.path(), &n, &a).unwrap();
+        assert_eq!(addresses_for(d.path(), 0x43d330, std::slice::from_ref(&delete)).get(&delete), Some(&0x43d300));
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries
