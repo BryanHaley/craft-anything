@@ -131,3 +131,14 @@ The last steps on FDNYFirefighter.exe, one pass:
 - `libsla` and the processor definitions in `sleigh/` (from Ghidra): `sleigh/PROVENANCE.md`.
 - Test functions: `tests/data/PROVENANCE.md`.
 - No code is copied from a GPL or LGPL decompiler.
+
+## One search with the permuter
+
+The permuter's rewrites of C and C++ text and the walk over them are in `crates/decompile/src/rewrite`,
+used by both the permuter and the decompiler's search. A quarter of each round's changes are rewrites
+of the text. On 40 functions for 5 minutes each way, on a loaded PC, it came out even: 20 exact and 27
+at 80% or more with and without them, four functions nearer and three further. The comparison on the
+400 is still to be made, and decides whether they stay.
+
+rev.ng did not finish on FDNYFirefighter.exe in 5,000 s, with its optimiser on or off; its baseline is
+D3DDrv.dll's only.

@@ -281,6 +281,9 @@ fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
         for m in &f.moves {
             *kinds.entry(format!("{:?}", m.kind)).or_default() += 1;
         }
+        for r in &f.rewrites {
+            *kinds.entry(format!("text: {}", r.split(':').next().unwrap_or_default())).or_default() += 1;
+        }
         res.insert(f.entry, f.score.ok_or(f.error));
     }
     report(s, &want, &res, &hand);

@@ -4,8 +4,8 @@
 //! original's compiler, and keeps the best. Nothing kept ever scores lower than the first draft.
 //!
 //! Changes come from two places: moves on the source tree ([`moves`]), and rewrites of the printed
-//! text ([`crate::rewrite`]), which are tried when the moves lead nowhere. The tree doesn't know
-//! what a rewrite did, so the best of each is kept, and the better of the two is what's found.
+//! text ([`crate::rewrite`]). The tree doesn't know what a rewrite did, so the best of each is kept,
+//! and the better of the two is what's found. The rewrites go on from that; the moves from the tree.
 
 use crate::compiler::Unit;
 use crate::moves::{self, Done, Move};
@@ -38,6 +38,9 @@ impl Default for Limits {
         Self { time: Duration::from_secs(3600), each: 48, patience: 10 }
     }
 }
+
+/// One in this many of the changes tried is a rewrite of the text.
+const REWRITES: usize = 4;
 
 /// What came of a function.
 #[derive(Debug, Clone)]
@@ -79,9 +82,8 @@ struct Job {
     stands: Option<Score>,
     /// The instructions of what's found.
     code: u64,
-    /// The rewriting of the text, once it began, and whether it's its turn.
+    /// The rewriting of the text, once it began.
     walk: Option<Walk>,
-    writing: bool,
     seen: HashSet<u64>,
     idle: u32,
     random: u64,
@@ -237,10 +239,8 @@ impl Job {
                 better = Some((v, m));
             }
         }
-        let Some((v, m)) = better else {
-            self.idle += 1;
-            return;
-        };
+        // The moves may have done better still in the same round.
+        let Some((v, m)) = better.filter(|b| worth(Some(&b.1.0)) > self.found.worth()) else { return };
         self.idle = 0;
         self.found.rewrites.extend(v.said.iter().map(|s| format!("{}: {s}", v.kind.name())));
         self.found.text.clone_from(&v.code);
@@ -250,10 +250,7 @@ impl Job {
 
     /// Changes to try, those near the first instruction that differs before others.
     fn tries(&mut self, p: &Program, types: &Types, job: usize, each: usize, known: &Known) -> Vec<Try> {
-        if self.writing {
-            return self.rewrites(job, each);
-        }
-        let mut out = Vec::new();
+        let mut out = self.rewrites(job, each / REWRITES);
         let after = self.stood.clone();
         if !self.callees.is_empty() {
             let text = print::print(p, types, &self.here);
@@ -345,11 +342,8 @@ impl Job {
     /// away from both, and not always to anything.
     fn again(&mut self, turn: usize) {
         self.idle = 0;
-        self.writing = turn.is_multiple_of(2);
-        if !self.writing {
-            self.stood = Vec::new();
-            self.here = if turn % 4 == 1 { self.best.clone() } else { self.draft.clone() };
-        }
+        self.stood = Vec::new();
+        self.here = if turn.is_multiple_of(2) { self.best.clone() } else { self.draft.clone() };
     }
 
     /// Take the best of what a round found.
@@ -440,7 +434,6 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             stands: None,
             code: 0,
             walk: None,
-            writing: false,
             stood: Vec::new(),
             made: Vec::new(),
             seen,
@@ -516,11 +509,8 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             }
         }
         jobs.par_iter_mut().zip(better).zip(rewritten).filter(|((j, _), _)| j.open(limits)).for_each(|((j, b), w)| {
-            if j.writing {
-                j.rewritten(w);
-            } else {
-                j.settle(b);
-            }
+            j.settle(b);
+            j.rewritten(w);
         });
     }
     jobs.into_iter().map(|j| j.found).collect()
