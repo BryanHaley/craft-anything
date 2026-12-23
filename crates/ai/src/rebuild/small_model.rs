@@ -1347,7 +1347,7 @@ pub(super) fn build_answer(
 /// the structure's own. FDNY's builder wrote `desc.u1.lPitch`, was told, and wrote `desc.u2` next.
 /// So with a member written in other capitals than the header's (`ddscaps`), which `why` lists.
 fn with_real_members(code: &str, why: &str) -> Option<String> {
-    let said = regex::Regex::new(r"C2039: '([us]\d)' : is not a member of '").ok()?;
+    let said = regex::Regex::new(r"C2039: '([us]\d?)' : is not a member of '").ok()?;
     let mut out = code.to_string();
     for name in said.captures_iter(why).map(|c| c[1].to_string()).collect::<BTreeSet<_>>() {
         let used = regex::Regex::new(&format!(r"(\.|->)\s*{name}\s*\.\s*")).ok()?;
@@ -3118,6 +3118,10 @@ mod tests {
         let said = "x.c(3) : error C2039: 'u1' : is not a member of '_DESC'\nx.c(4) : error C2039: 's2' : is not a member of '_DESC'";
         let code = "int f(void) { d.u1.lPitch = p->u1 . n; d.s2.a = d.u3.b; return u1.c; }";
         assert_eq!(with_real_members(code, said).as_deref(), Some("int f(void) { d.lPitch = p->n; d.a = d.u3.b; return u1.c; }"));
+        assert_eq!(
+            with_real_members("int f(void) { return d.u.lPitch; }", "x.c(3) : error C2039: 'u' : is not a member of '_DESC'").as_deref(),
+            Some("int f(void) { return d.lPitch; }")
+        );
         assert_eq!(with_real_members(code, "x.c(3) : error C2039: 'lPitch' : is not a member of '_DESC'"), None);
         let said = "The members of _DESC: DWORD dwSize; DDSCAPS2 ddsCaps;\n\nx.c(3) : error C2039: 'ddscaps' : is not a member of '_DESC'";
         assert_eq!(
