@@ -1258,6 +1258,7 @@ fn build_as_written(
         Err(why) => return (Built::Failed(why), Vec::new()),
     };
     sm::leave_to_headers(folder, &mut answer);
+    sm::call_by_name(folder, &mut answer);
     sm::declare_missing(folder, &mut answer);
     sm::declare_variable(folder, &next.asm_file, &mut answer);
     let before = sm::Saved::take(folder, source);

@@ -572,6 +572,44 @@ pub fn declare_variable(folder: &Path, asm_file: &str, answer: &mut Answer) {
     }
 }
 
+/// The address a name made of nothing else has: `_10002040`, or `__imp__10002040`.
+fn bare_address(name: &str) -> Option<u64> {
+    let hex = name.strip_prefix("__imp_").unwrap_or(name).strip_prefix('_')?.trim_start_matches('_');
+    (hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// Call the program's functions by their names where an answer calls them by address alone: FDNY's
+/// builder called LogLastError `_10002040`, then `__imp__10002040`, and neither linked. Its own
+/// declarations of those go, as they are of a pointer there and not of the function.
+pub fn call_by_name(folder: &Path, answer: &mut Answer) {
+    let bare: Vec<(String, u64)> = identifiers(&answer.definition).into_iter().filter_map(|w| Some((w.to_string(), bare_address(w)?))).collect();
+    if bare.is_empty() {
+        return;
+    }
+    let table = name_table(folder);
+    let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
+    let declared: BTreeSet<String> = items(&header).into_iter().map(|i| i.key).collect();
+    for (word, at) in bare {
+        let Some(known) = table.get(&at).filter(|n| n.kind == NameKind::Function) else { continue };
+        answer.definition = with_word(&answer.definition, &word, &known.name);
+        let key = format!("decl {word}");
+        answer.declarations.retain(|(k, _)| *k != key);
+        answer.addresses.remove(&word);
+        answer.addresses.insert(known.name.clone(), at);
+        let key = format!("decl {}", known.name);
+        if !declared.contains(&key) && !answer.declarations.iter().any(|(k, _)| *k == key) {
+            let text = known.declaration.clone().unwrap_or_else(|| format!("int {}();", known.name));
+            answer.declarations.push((key, text));
+        }
+    }
+}
+
+/// `code` with the word `from` as `to`, except in comments and strings.
+fn with_word(code: &str, from: &str, to: &str) -> String {
+    const MARK: &str = "@renamed@";
+    renamed(code, &BTreeSet::from([from.to_string()]), MARK).replace(&format!("{from}{MARK}"), to)
+}
+
 /// The type a declaration kept under `key` defines (`struct TCamera`), if it is one.
 pub(super) fn type_named(key: &str) -> Option<&str> {
     let (kind, name) = key.split_once(' ')?;
@@ -739,6 +777,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         if let Some(name) = i.key.strip_prefix("decl ")
             && let Some(at) = address_after(&c[i.end..])
             && super::hybrid::symbol_ok(name)
+            && bare_address(name).is_none()
         {
             renames.insert(name.to_string(), (at, text.clone()));
         }
@@ -1926,7 +1965,10 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     // The function itself has one name.
     let mut its = names_of(folder, next);
     its.push(answer.symbol.clone());
-    let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| !its.contains(n)).collect();
+    // One declared for the answer isn't in its C, so a copy's name would have no declaration there
+    // (FDNY's answers were told LogLastError was undeclared, over what was wrong with them).
+    let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| named(k)).collect();
+    let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| given.contains(n) && !its.contains(n)).collect();
     loop {
         let more: Vec<String> = answer
             .declarations
@@ -2627,6 +2669,31 @@ mod tests {
         let changed: Vec<String> = a.declarations.iter().map(|(k, _)| k.clone()).collect();
         let own = own_copies(d.path(), &n, &a, &changed, code).unwrap();
         assert!(own.contains("operator new(") && own.contains("return new Str_in_sub_43d330"), "{own}");
+        // One the harness declared for it has no copy: nothing in its C would declare that.
+        let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+    }
+
+    #[test]
+    fn a_function_called_by_its_address_alone_is_called_by_its_name() {
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), "void sub_43d300(int);\n").unwrap();
+        for word in ["_0043d300", "__imp__0043d300"] {
+            let code = format!("extern void (*const {word})(int); /* 0x43d300 */\nint sub_43d330(void) {{ {word}(1); return \"{word}\"[0]; }}\n");
+            let mut a = parse_answer(&code, &["sub_43d330"]).unwrap();
+            assert!(a.renames.is_empty(), "no name for the functions after it");
+            call_by_name(d.path(), &mut a);
+            assert!(a.definition.contains("{ sub_43d300(1);") && a.definition.contains(&format!("\"{word}\"")), "{}", a.definition);
+            assert!(a.declarations.is_empty(), "matched.h has its own: {:?}", a.declarations);
+            assert!(a.addresses.get("sub_43d300") == Some(&0x43d300) && !a.addresses.contains_key(word));
+        }
+        // An address that is no function's is left as it is.
+        let mut a = parse_answer("int sub_43d330(void) { return _0043ffff(1); }\n", &["sub_43d330"]).unwrap();
+        call_by_name(d.path(), &mut a);
+        assert!(a.definition.contains("_0043ffff(1)"));
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only
