@@ -1419,6 +1419,7 @@ dependencies = [
 name = "craft-anything-decompile"
 version = "0.6.1"
 dependencies = [
+ "craft-anything-platform",
  "iced-x86",
  "libsla",
  "rayon",

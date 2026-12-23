@@ -70,7 +70,16 @@ fn list(s: &Split) {
 }
 
 fn entries(s: &Split, file: &str) -> Vec<u32> {
-    if file.is_empty() { s.own() } else { std::fs::read_to_string(file).unwrap_or_default().split_whitespace().filter_map(|w| u32::from_str_radix(w, 16).ok()).filter(|e| s.program.functions.contains_key(e)).collect() }
+    if file.is_empty() {
+        s.own()
+    } else {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|w| u32::from_str_radix(w, 16).ok())
+            .filter(|e| s.program.functions.contains_key(e))
+            .collect()
+    }
 }
 
 fn score_folder(s: &Split, dir: &Path, file: &str) {
@@ -113,7 +122,19 @@ fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, Stri
                 n += if r.exact && !assembly { size } else { 0 };
                 near += usize::from(r.share() >= 0.8);
                 strict += usize::from(r.strict_share() >= 0.8);
-                println!("{e:08x} {size} {} {:.0} {:.0} {}", if assembly { "assembly" } else if r.exact { "exact" } else { "-" }, 100.0 * r.share(), 100.0 * r.strict_share(), r.first);
+                println!(
+                    "{e:08x} {size} {} {:.0} {:.0} {}",
+                    if assembly {
+                        "assembly"
+                    } else if r.exact {
+                        "exact"
+                    } else {
+                        "-"
+                    },
+                    100.0 * r.share(),
+                    100.0 * r.strict_share(),
+                    r.first
+                );
             }
             Some(Err(m)) => println!("{e:08x} {size} error {m}"),
             None => println!("{e:08x} {size} missing"),
@@ -183,7 +204,12 @@ fn pcode(s: &Split, entry: &str) {
         match l.lift(s.program.image.from(i.ip32()).unwrap_or(&[]), i.ip()) {
             Ok((ops, _)) => {
                 for o in ops {
-                    println!("      {} = {:?} {}", o.out.as_ref().map(&name).unwrap_or_default(), o.code, o.ins.iter().map(&name).collect::<Vec<_>>().join(", "));
+                    println!(
+                        "      {} = {:?} {}",
+                        o.out.as_ref().map(name).unwrap_or_default(),
+                        o.code,
+                        o.ins.iter().map(&name).collect::<Vec<_>>().join(", ")
+                    );
                 }
             }
             Err(e) => println!("      {e}"),
@@ -215,7 +241,11 @@ fn write(s: &Split, dir: &Path, file: &str) {
 /// `hybrid <folder> <split's absolute path> <file to write>`.
 fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
     let dir = std::fs::canonicalize(dir).unwrap_or_default().to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    let want: Vec<(u32, Unit)> = s.own().into_iter().filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(Path::new(&dir).join(format!("{e:08x}.cpp"))).ok()?, cpp: true }))).collect();
+    let want: Vec<(u32, Unit)> = s
+        .own()
+        .into_iter()
+        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(Path::new(&dir).join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
+        .collect();
     let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
     let (mut functions, mut symbols) = (Vec::new(), BTreeMap::new());
     for ((e, Unit { text, .. }), m) in want.iter().zip(s.compiler.compile(&texts)) {
@@ -223,7 +253,7 @@ fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
         if s.score(*e, &o).is_some_and(|n| n.exact) && !text.contains("__asm {") {
             let Some(name) = o.functions().find(|n| score::address_in(n) == Some(*e)).or_else(|| o.functions().next()) else { continue };
             functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": craft_anything_decompile::first::spelled(name) }));
-            symbols.extend(s.places(*e, &o).into_iter().map(|(n, a)| (n, format!("{a:#x}"))));
+            symbols.extend(s.places(*e, &o).into_iter().flatten().map(|(n, a)| (n, format!("{a:#x}"))));
         }
     }
     eprintln!("{} functions, {} names", functions.len(), symbols.len());
@@ -291,15 +321,21 @@ fn linked(s: &Split, entry: &str) {
 fn unwinding(s: &Split) {
     for e in s.own() {
         let code = s.program.instructions(&s.program.functions[&e]);
-        let Some(h) = code.iter().take(12).find(|i| i.mnemonic() == iced_x86::Mnemonic::Push && s.program.exceptions.contains_key(&i.immediate32())) else { continue };
+        let Some(h) = code.iter().take(12).find(|i| i.mnemonic() == iced_x86::Mnemonic::Push && s.program.exceptions.contains_key(&i.immediate32())) else {
+            continue;
+        };
         let t = &s.program.exceptions[&h.immediate32()];
         println!("{e:08x} {} tries {}", code.len(), t.tries.len());
         for (k, (to, at)) in t.unwind.iter().enumerate() {
             let mut text = Vec::new();
-            if *at != 0 && let Some(b) = s.program.image.from(*at) {
+            if *at != 0
+                && let Some(b) = s.program.image.from(*at)
+            {
                 for i in craft_anything_decompile::program::decode(&b[..b.len().min(80)], *at) {
                     text.push(i.to_string());
-                    if matches!(i.flow_control(), iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch) { break }
+                    if matches!(i.flow_control(), iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch) {
+                        break;
+                    }
                 }
             }
             println!("   {k} -> {to} {at:x}: {}", text.join("; "));

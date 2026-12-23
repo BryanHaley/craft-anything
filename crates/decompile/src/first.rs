@@ -31,7 +31,8 @@ pub struct Function {
     pub entry: u32,
     /// Its source file, in the folder written to.
     pub source: String,
-    /// The name it has in what's compiled.
+    /// The name it has in what's compiled; none for an exact one that can't be put in its place, as
+    /// where something it names is isn't known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub symbol: String,
     pub kind: Kind,
@@ -39,7 +40,10 @@ pub struct Function {
     pub matched: u32,
     /// The same, with addresses left out of the comparison.
     pub alike: u32,
+    /// The longer of the two: the original's instructions, or the source's.
     pub out_of: u32,
+    /// The original's.
+    pub instructions: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
@@ -73,12 +77,12 @@ impl Totals {
     pub fn of(list: &[Function]) -> Self {
         let mut t = Self { functions: list.len(), ..Self::default() };
         for f in list {
-            t.instructions += f.out_of as usize;
+            t.instructions += f.instructions as usize;
             t.mostly += usize::from(f.out_of > 0 && f.alike * 10 >= f.out_of * 8);
             match f.kind {
                 Kind::Exact => {
                     t.exact += 1;
-                    t.exact_instructions += f.out_of as usize;
+                    t.exact_instructions += f.instructions as usize;
                 }
                 Kind::Assembly => t.assembly += 1,
                 Kind::Failed => t.failed += 1,
@@ -144,21 +148,31 @@ pub fn first_pass(s: &mut Split, entries: &[u32], out: &Path, time: Duration, te
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let flags = probe(s);
     let want = if entries.is_empty() { s.own() } else { entries.to_vec() };
-    let limits = Limits { time: time.saturating_sub(start.elapsed()), ..Limits::default() };
+    let limits = Limits { time: if time.is_zero() { time } else { time.saturating_sub(start.elapsed()).max(Duration::from_secs(1)) }, ..Limits::default() };
     let found = search(s, &want, limits, tell);
     let mut functions = Vec::new();
     for f in &found {
         let source = format!("{:08x}.cpp", f.entry);
         std::fs::write(out.join(&source), &f.text).map_err(|e| format!("{source}: {e}"))?;
-        let out_of = s.target(f.entry).len() as u32;
+        let instructions = s.target(f.entry).len() as u32;
         let kind = match &f.score {
             None => Kind::Failed,
             Some(_) if f.text.contains("__asm {") => Kind::Assembly,
             Some(n) if n.exact => Kind::Exact,
             Some(_) => Kind::Near,
         };
-        let (matched, alike) = f.score.as_ref().map_or((0, 0), |n| (n.strict, n.matched));
-        functions.push(Function { entry: f.entry, source, symbol: String::new(), kind, matched, alike, out_of, error: if f.score.is_none() { f.error.clone() } else { String::new() } });
+        let (matched, alike, out_of) = f.score.as_ref().map_or((0, 0, instructions), |n| (n.strict, n.matched, n.out_of));
+        functions.push(Function {
+            entry: f.entry,
+            source,
+            symbol: String::new(),
+            kind,
+            matched,
+            alike,
+            out_of,
+            instructions,
+            error: if f.score.is_none() { f.error.clone() } else { String::new() },
+        });
     }
     // The exact ones' names, and where everything they name is.
     let exact: Vec<usize> = functions.iter().enumerate().filter(|(_, f)| f.kind == Kind::Exact).map(|(k, _)| k).collect();
@@ -167,7 +181,7 @@ pub fn first_pass(s: &mut Split, entries: &[u32], out: &Path, time: Duration, te
         let e = found[exact[k]].entry;
         let o = r.ok()?;
         let name = o.functions().find(|n| score::address_in(n) == Some(e)).or_else(|| o.functions().next())?;
-        Some((spelled(name).to_string(), s.places(e, &o)))
+        Some((spelled(name).to_string(), s.places(e, &o)?))
     });
     let mut symbols = BTreeMap::new();
     for (k, n) in exact.into_iter().zip(named) {

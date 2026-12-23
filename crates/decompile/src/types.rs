@@ -4,8 +4,8 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
-use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
 use crate::program::Program;
+use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Something that can hold a pointer.
@@ -83,7 +83,9 @@ impl Graph {
             let end = k + t.size() as i32;
             // As far as a field before it could reach.
             let near = y.uses.range((k - 7, Ty::Void)..(end, Ty::Void));
-            if near.clone().any(|((j, u), _)| j + u.size() as i32 > *k && (j != k || u.size() != t.size())) && !y.uses.keys().any(|(j, u)| j == k && u.size() == t.size()) {
+            if near.clone().any(|((j, u), _)| j + u.size() as i32 > *k && (j != k || u.size() != t.size()))
+                && !y.uses.keys().any(|(j, u)| j == k && u.size() == t.size())
+            {
                 return false;
             }
         }
@@ -279,7 +281,8 @@ impl Layout {
 
     fn of(name: String, uses: &BTreeMap<(i32, Ty), u32>, keep: bool) -> Self {
         // The most used reading of each place wins; what overlaps it is written with a cast.
-        let mut all: Vec<(u32, i32, Ty)> = uses.iter().map(|((k, t), n)| (*n, *k, *t)).filter(|x| x.1 >= 0 && x.1 < 0x10000 && x.2.size() > 0 && x.1 % x.2.size() as i32 == 0).collect();
+        let mut all: Vec<(u32, i32, Ty)> =
+            uses.iter().map(|((k, t), n)| (*n, *k, *t)).filter(|x| x.1 >= 0 && x.1 < 0x10000 && x.2.size() > 0 && x.1 % x.2.size() as i32 == 0).collect();
         all.sort_by_key(|x| (std::cmp::Reverse(x.0), x.1));
         let mut fields: BTreeMap<i32, Field> = BTreeMap::new();
         for (_, k, ty) in all {
@@ -587,7 +590,8 @@ struct Locals<'a> {
 impl Locals<'_> {
     /// Along assignments, both ways, and from what's passed on.
     fn spread(&mut self) {
-        let kept: Vec<bool> = self.s.vars.iter().map(|v| (v.role == Role::Local && v.ty.size() == 4 && !v.ty.is_float()) || matches!(v.role, Role::Object(_))).collect();
+        let kept: Vec<bool> =
+            self.s.vars.iter().map(|v| (v.role == Role::Local && v.ty.size() == 4 && !v.ty.is_float()) || matches!(v.role, Role::Object(_))).collect();
         for _ in 0..6 {
             let mut found: Vec<(Var, usize)> = Vec::new();
             {

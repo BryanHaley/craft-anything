@@ -64,7 +64,15 @@ impl Image {
             let o = table + 40 * i;
             let flags = u32_at(b, o + 36)?;
             let (vs, va, raw, offset) = (u32_at(b, o + 8)?, u32_at(b, o + 12)?, u32_at(b, o + 16)?, u32_at(b, o + 20)?);
-            sections.push(Section { name: text_at(b.get(o..o + 8)?, 0), va: base.wrapping_add(va), size: vs.max(raw), offset, raw, code: flags & 0x2000_0020 != 0, writable: flags & 0x8000_0000 != 0 });
+            sections.push(Section {
+                name: text_at(b.get(o..o + 8)?, 0),
+                va: base.wrapping_add(va),
+                size: vs.max(raw),
+                offset,
+                raw,
+                code: flags & 0x2000_0020 != 0,
+                writable: flags & 0x8000_0000 != 0,
+            });
         }
         let dir = |i: usize| Some((u32_at(b, opt + 96 + 8 * i)?, u32_at(b, opt + 100 + 8 * i)?)).filter(|d| d.0 != 0);
         let (exports, imports, relocs) = (dir(0), dir(1), dir(5));
@@ -91,7 +99,8 @@ impl Image {
             let from = if names == 0 { slots } else { names };
             for i in 0..10_000u32 {
                 let Some(v) = self.u32(self.base.wrapping_add(from).wrapping_add(4 * i)).filter(|v| *v != 0) else { break };
-                let name = if v & 0x8000_0000 != 0 { format!("#{}", v & 0xffff) } else { self.cstr(self.base.wrapping_add(v).wrapping_add(2)).unwrap_or_default() };
+                let name =
+                    if v & 0x8000_0000 != 0 { format!("#{}", v & 0xffff) } else { self.cstr(self.base.wrapping_add(v).wrapping_add(2)).unwrap_or_default() };
                 self.imports.insert(self.base.wrapping_add(slots).wrapping_add(4 * i), Import { library: library.clone(), name });
             }
             at += 20;

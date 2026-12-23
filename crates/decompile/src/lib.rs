@@ -74,7 +74,8 @@ impl Destructors {
         for e in s.own() {
             let (Some(f), Some(shape)) = (s.program.functions.get(&e), s.shapes.shapes.get(&e)) else { continue };
             let Some(g) = Guard::read(&s.program, f, shape) else { continue };
-            let calls: BTreeSet<u32> = s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
+            let calls: BTreeSet<u32> =
+                s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
             for (_, a) in &g.states {
                 if let Some(Act::Destroy(_, by)) = a {
                     all.insert(*by);
@@ -147,19 +148,40 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
     let gives = raise::returned(&mut linked, &proto, choices);
     let choices = Choices { gives: Some(gives.is_some()), ..choices };
     // Objects that turn out not to be understood are left as the plain code they are.
-    let mut skip: BTreeSet<usize> = guard.states.iter().enumerate().filter(|(_, (_, a))| match a {
-        Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
-        Some(Act::Destroy(..)) => false,
-        _ => true,
-    }).map(|k| k.0).collect();
+    let mut skip: BTreeSet<usize> = guard
+        .states
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, a))| match a {
+            Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
+            Some(Act::Destroy(..)) => false,
+            _ => true,
+        })
+        .map(|k| k.0)
+        .collect();
     // The compiler keeps states for what it then found can't be there.
-    let entered: BTreeSet<i32> = linked.blocks.iter().flat_map(|b| &b.effects).filter_map(|e| if let ssa::Kind::State(n) = linked.node(*e).kind { Some(n) } else { None }).flat_map(|n| guard.chain(n)).collect();
+    let entered: BTreeSet<i32> = linked
+        .blocks
+        .iter()
+        .flat_map(|b| &b.effects)
+        .filter_map(|e| if let ssa::Kind::State(n) = linked.node(*e).kind { Some(n) } else { None })
+        .flat_map(|n| guard.chain(n))
+        .collect();
     skip.extend((0..guard.states.len()).filter(|k| !entered.contains(&(*k as i32))));
-    let mut left: Vec<(usize, &'static str)> = skip.iter().filter(|k| guard.states[**k].1.is_some_and(|a| !matches!(a, Act::Flag(_))) && entered.contains(&(**k as i32))).map(|k| (*k, match guard.states[*k].1 {
-        Some(Act::Free(_)) => "memory given back when a constructor fails",
-        Some(Act::Destroy(..)) => "part of something else than this",
-        _ => "a clean-up of another kind",
-    })).collect();
+    let mut left: Vec<(usize, &'static str)> = skip
+        .iter()
+        .filter(|k| guard.states[**k].1.is_some_and(|a| !matches!(a, Act::Flag(_))) && entered.contains(&(**k as i32)))
+        .map(|k| {
+            (
+                *k,
+                match guard.states[*k].1 {
+                    Some(Act::Free(_)) => "memory given back when a constructor fails",
+                    Some(Act::Destroy(..)) => "part of something else than this",
+                    _ => "a clean-up of another kind",
+                },
+            )
+        })
+        .collect();
     while objects && skip.len() < guard.states.len() {
         let mut x = linked.clone();
         let mut kept = BTreeSet::new();
@@ -174,16 +196,12 @@ fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &De
         for (k, t) in &mut out.things {
             t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
         }
-        let before = out.clone();
         match scope::scopes(&mut out) {
             Ok(()) => {
                 out.left = left;
                 return Some(out);
             }
             Err((k, why)) => {
-                if std::env::var_os("DECOMP_TRACE").is_some() {
-                    eprintln!("== {k}: {why}\n{}", print::print(&s.program, &types::Types::default(), &before));
-                }
                 left.push((k, why));
                 if !skip.insert(k) {
                     break;

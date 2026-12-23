@@ -125,14 +125,21 @@ fn bit(r: Register) -> u32 {
 
 /// `xor r, r` and `sub r, r`: a zero, not a use of the register.
 pub fn clears(i: &Instruction) -> bool {
-    matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub) && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
+    matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Register
+        && i.op0_register() == i.op1_register()
 }
 
 pub fn call_target(p: &Program, i: &Instruction) -> Target {
     if i.is_call_near() || i.is_jmp_short_or_near() {
         return Target::Direct(i.near_branch32());
     }
-    if i.op0_kind() == OpKind::Memory && i.memory_base() == Register::None && i.memory_index() == Register::None && p.image.imports.contains_key(&i.memory_displacement32()) {
+    if i.op0_kind() == OpKind::Memory
+        && i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && p.image.imports.contains_key(&i.memory_displacement32())
+    {
         return Target::Import(i.memory_displacement32());
     }
     Target::Pointer
@@ -284,7 +291,9 @@ impl Shapes {
                         Register::EBP => st.ebp,
                         _ => None,
                     };
-                    if let Some(b) = base.filter(|_| m.index() == Register::None && matches!(m.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead)) {
+                    if let Some(b) =
+                        base.filter(|_| m.index() == Register::None && matches!(m.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead))
+                    {
                         let k = b + m.displacement() as i32;
                         if k >= 4 {
                             let n = m.memory_size().size() as u32;
@@ -321,17 +330,31 @@ impl Shapes {
                     Mnemonic::Sub if i.op0_register() == Register::ESP && i.op1_kind() != OpKind::Register => {
                         let n = i.immediate(1) as i32;
                         // Room for a floating-point argument is an argument.
-                        let args = n <= 16 && code[k + 1..].iter().take(8).any(|j| matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0) && k > 6;
+                        let args = n <= 16
+                            && code[k + 1..].iter().take(8).any(|j| {
+                                matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0
+                            })
+                            && k > 6;
                         for _ in 0..n / 4 {
                             st.words.push(if args { Word::Pushed } else { Word::Local });
                         }
                     }
                     Mnemonic::Add if i.op0_register() == Register::ESP && i.op1_kind() != OpKind::Register => st.pop(i.immediate(1) as i32),
-                    Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op0_register() == Register::EBP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ESP => {
+                    Mnemonic::Mov
+                        if i.op0_kind() == OpKind::Register
+                            && i.op0_register() == Register::EBP
+                            && i.op1_kind() == OpKind::Register
+                            && i.op1_register() == Register::ESP =>
+                    {
                         st.ebp = Some(st.depth());
                         written &= !32;
                     }
-                    Mnemonic::Mov if i.op0_kind() == OpKind::Register && i.op0_register() == Register::ESP && i.op1_kind() == OpKind::Register && i.op1_register() == Register::EBP => {
+                    Mnemonic::Mov
+                        if i.op0_kind() == OpKind::Register
+                            && i.op0_register() == Register::ESP
+                            && i.op1_kind() == OpKind::Register
+                            && i.op1_register() == Register::EBP =>
+                    {
                         if let Some(b) = st.ebp {
                             st.words.resize((-b / 4).max(0) as usize, Word::Local);
                         }
@@ -571,7 +594,9 @@ impl Shapes {
                     reads &= !2;
                 }
                 let flow = i.flow_control();
-                if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) || (flow == FlowControl::UnconditionalBranch && !index.contains_key(&i.near_branch32())) {
+                if matches!(flow, FlowControl::Call | FlowControl::IndirectCall)
+                    || (flow == FlowControl::UnconditionalBranch && !index.contains_key(&i.near_branch32()))
+                {
                     if let Target::Direct(t) | Target::Import(t) = call_target(p, i)
                         && let Some(c) = self.protos.get(&t)
                     {
@@ -625,7 +650,11 @@ impl Shapes {
                 _ => {}
             }
             // The word is written before anything reads it: it's room for a local.
-            if i.memory_base() == Register::ESP && i.op0_kind() == OpKind::Memory && i.mnemonic() == Mnemonic::Mov && i.memory_displacement32() == 4 * (waiting - 1) {
+            if i.memory_base() == Register::ESP
+                && i.op0_kind() == OpKind::Memory
+                && i.mnemonic() == Mnemonic::Mov
+                && i.memory_displacement32() == 4 * (waiting - 1)
+            {
                 return false;
             }
         }
@@ -732,7 +761,13 @@ pub fn float_taken(after: &[Instruction]) -> bool {
         if n < 0 {
             return true;
         }
-        if inc.increment() == 0 && matches!(i.mnemonic(), Mnemonic::Fmul | Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fdiv | Mnemonic::Fst | Mnemonic::Fchs | Mnemonic::Fcom | Mnemonic::Fabs) && n == 0 {
+        if inc.increment() == 0
+            && matches!(
+                i.mnemonic(),
+                Mnemonic::Fmul | Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fdiv | Mnemonic::Fst | Mnemonic::Fchs | Mnemonic::Fcom | Mnemonic::Fabs
+            )
+            && n == 0
+        {
             return true;
         }
         if i.flow_control() != FlowControl::Next {

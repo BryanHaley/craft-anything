@@ -3,7 +3,7 @@
 //! or destructor this is.
 
 use crate::raise::add;
-use crate::tree::{Bin, Call, Expr, INT, RETURNED, Role, Slot, Who, Source, Stmt, Ty, Var, Where, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Bin, Call, Expr, INT, RETURNED, Role, Slot, Source, Stmt, Ty, Var, Where, Who, Whole, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The state of an object that has no place in the source, and why.
@@ -75,7 +75,9 @@ pub fn scopes(s: &mut Source) -> Result<(), Bad> {
             // Before the function's body there are no locals yet to make a part with.
             for (k, m) in &made {
                 let mut local = false;
-                each_expr(m, &mut |e| local |= matches!(e, Expr::Local(v, _) if matches!(s.vars.get(*v).map(|v| &v.role), Some(Role::Object(_) | Role::Local))));
+                each_expr(m, &mut |e| {
+                    local |= matches!(e, Expr::Local(v, _) if matches!(s.vars.get(*v).map(|v| &v.role), Some(Role::Object(_) | Role::Local)))
+                });
                 if local {
                     return Err((*k, "a part made with something local"));
                 }
@@ -173,7 +175,7 @@ fn fall(list: &mut Vec<Stmt>) {
             {
                 drop_goto(b, *l);
                 let rest = std::mem::replace(a, std::mem::take(b));
-                *c = c.clone().not();
+                *c = c.clone().opposite();
                 list.splice(i + 1..i + 1, rest);
             }
         }
@@ -225,10 +227,12 @@ fn apart(list: &mut [Stmt], k: usize, old: Var, new: Var) {
     }
     let to = list.iter().rposition(|s| *s == Stmt::Mark(k, false)).filter(|t| *t > up).unwrap_or(list.len());
     let mut part = list[from..to].to_vec();
-    each_expr_mut(&mut part, &mut |e| if let Expr::Local(v, _) = e
-        && *v == old
-    {
-        *v = new;
+    each_expr_mut(&mut part, &mut |e| {
+        if let Expr::Local(v, _) = e
+            && *v == old
+        {
+            *v = new;
+        }
     });
     list[from..to].clone_from_slice(&part);
 }
@@ -316,7 +320,13 @@ impl Run {
             }
             // What comes after a return on the page is done before it leaves.
             Stmt::Give(_) | Stmt::Return(Some(Expr::Made(RETURNED, _))) => Ok(Some(alive)),
-            Stmt::Return(_) => if alive { Err((k, "a return without its end")) } else { Ok(None) },
+            Stmt::Return(_) => {
+                if alive {
+                    Err((k, "a return without its end"))
+                } else {
+                    Ok(None)
+                }
+            }
             Stmt::Goto(l) => {
                 self.jumps.push((*l, alive));
                 Ok(None)
@@ -333,9 +343,21 @@ impl Run {
                     *at = Some(alive);
                     Ok(None)
                 }
-                None => if alive { Err((k, "a break without its end")) } else { Ok(None) },
+                None => {
+                    if alive {
+                        Err((k, "a break without its end"))
+                    } else {
+                        Ok(None)
+                    }
+                }
             },
-            Stmt::Continue => if self.around.iter().any(|a| a.0) == alive { Ok(None) } else { Err((k, "a loop goes round without its end")) },
+            Stmt::Continue => {
+                if self.around.iter().any(|a| a.0) == alive {
+                    Ok(None)
+                } else {
+                    Err((k, "a loop goes round without its end"))
+                }
+            }
             Stmt::If(_, a, b) => {
                 let (x, y) = (self.list(a, alive, true)?, self.list(b, alive, true)?);
                 match (x, y) {
@@ -390,8 +412,7 @@ impl Run {
 /// Declare each local object where it begins, with the statements that made it as its
 /// constructor.
 fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: &BTreeSet<Var>) -> Result<(), Bad> {
-    loop {
-        let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)) } else { None }) else { break };
+    while let Some((at, k)) = list.iter().enumerate().find_map(|(i, x)| if let Stmt::Mark(k, true) = x { Some((i, *k)) } else { None }) {
         let Some(Where::Local(object)) = s.things.get(&k).map(|t| t.at) else { return Err((k, "not a local")) };
         let mut r = Run { k, ..Run::default() };
         let mut alive = Some(true);
@@ -414,12 +435,21 @@ fn local(list: &mut Vec<Stmt>, s: &Source, gotos: &BTreeMap<u32, usize>, fixed: 
         let last = list[from..at].iter().rposition(|x| touches(x, object)).map_or(from, |i| from + i + 1);
         let mut make: Vec<Stmt> = list.drain(from..at).collect();
         inner.splice(0..0, make.drain(last - from..));
-        let kept: Vec<Stmt> = make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
+        let kept: Vec<Stmt> =
+            make.iter().filter(|s| matches!(s, Stmt::Set(v, e) if settled(e, fixed) && (uses(&inner, *v) || uses(&list[from..], *v)))).cloned().collect();
         for s in kept {
             list.insert(from, s);
             from += 1;
         }
-        inside(&mut make, |e| if let Expr::Local(v, c) = e && *v == object { Some(add(Expr::This, i64::from(*c))) } else { None });
+        inside(&mut make, |e| {
+            if let Expr::Local(v, c) = e
+                && *v == object
+            {
+                Some(add(Expr::This, i64::from(*c)))
+            } else {
+                None
+            }
+        });
         local(&mut inner, s, gotos, fixed)?;
         list.insert(from, Stmt::Scope(k, make, inner));
     }
@@ -512,7 +542,10 @@ fn temporaries(list: &mut Vec<Stmt>, s: &Source) {
                 continue;
             }
             // Something else made it, and this only uses it.
-            let since = trial[..at].iter().rposition(|x| matches!(x, Stmt::Mark(j, false) if s.things.get(j).is_some_and(|t| t.at == Where::Local(o)))).map_or(0, |i| i + 1);
+            let since = trial[..at]
+                .iter()
+                .rposition(|x| matches!(x, Stmt::Mark(j, false) if s.things.get(j).is_some_and(|t| t.at == Where::Local(o))))
+                .map_or(0, |i| i + 1);
             if count(&trial[since..at], used) > 0 {
                 continue;
             }
@@ -609,7 +642,9 @@ fn give(body: &mut Vec<Stmt>, v: Var) {
         }
     });
     let mut left = 0;
-    each_stmt(&out, &mut |x| left += usize::from(matches!(x, Stmt::Return(Some(e)) if !matches!(e, Expr::Made(RETURNED, _))) || matches!(x, Stmt::Return(None))));
+    each_stmt(&out, &mut |x| {
+        left += usize::from(matches!(x, Stmt::Return(Some(e)) if !matches!(e, Expr::Made(RETURNED, _))) || matches!(x, Stmt::Return(None)))
+    });
     if left == 0 && count(&out, |e| *e == place) == 0 {
         *body = out;
     }
@@ -704,7 +739,10 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
     // What it works out must be for it alone.
     let at = list[from..at].iter().rposition(|x| touches(x, object)).map_or(from, |i| from + i + 1);
     while from < at {
-        let set: BTreeSet<Var> = assigned(&list[from..at]).into_iter().filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e, fixed)))).collect();
+        let set: BTreeSet<Var> = assigned(&list[from..at])
+            .into_iter()
+            .filter(|v| !list[from..at].iter().any(|s| matches!(s, Stmt::Set(x, e) if x == v && settled(e, fixed))))
+            .collect();
         let elsewhere = |v: &Var| uses(&list[..from], *v) || uses(&list[at..], *v) || uses(inner, *v) || uses(after, *v);
         if !set.iter().any(elsewhere) {
             break;
@@ -721,7 +759,7 @@ fn beginning(list: &[Stmt], at: usize, object: Var, inner: &[Stmt], after: &[Stm
 fn astray(list: &[Stmt], v: Var, s: &Source) -> bool {
     list.iter().any(|x| {
         if let Stmt::Scope(k, make, body) = x {
-            let own = s.things.get(k).is_some_and(|t| t.at == Where::Local(v)) || s.things.get(k).is_none();
+            let own = s.things.get(k).is_some_and(|t| t.at == Where::Local(v)) || !s.things.contains_key(k);
             return astray(make, v, s) || !own && astray(body, v, s);
         }
         x.exprs().iter().any(|e| {
@@ -735,13 +773,17 @@ fn astray(list: &[Stmt], v: Var, s: &Source) -> bool {
 /// Whether a value is the same whenever it's worked out: an address, not what's there.
 fn settled(e: &Expr, fixed: &BTreeSet<Var>) -> bool {
     let mut ok = true;
-    e.each(&mut |x| ok &= matches!(x, Expr::Var(v) if fixed.contains(v)) || matches!(x, Expr::This | Expr::Num(..) | Expr::Bin(..) | Expr::Local(..) | Expr::Global(_)));
+    e.each(&mut |x| {
+        ok &= matches!(x, Expr::Var(v) if fixed.contains(v)) || matches!(x, Expr::This | Expr::Num(..) | Expr::Bin(..) | Expr::Local(..) | Expr::Global(_))
+    });
     ok
 }
 
 fn leaves(s: &Stmt) -> bool {
     let mut any = false;
-    each_stmt(std::slice::from_ref(s), &mut |x| any |= matches!(x, Stmt::Return(_) | Stmt::Give(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_)));
+    each_stmt(std::slice::from_ref(s), &mut |x| {
+        any |= matches!(x, Stmt::Return(_) | Stmt::Give(_) | Stmt::Goto(_) | Stmt::Break | Stmt::Continue | Stmt::Mark(..) | Stmt::Label(_))
+    });
     any
 }
 

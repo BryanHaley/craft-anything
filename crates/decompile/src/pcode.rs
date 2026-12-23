@@ -4,8 +4,8 @@
 //! processors, turns each instruction into a short list of simple operations that keep its
 //! address, order, widths and flags; everything later is attached to these operations.
 
-pub use libsla::{AnalysisOp, BoolOp, FloatOp, IntOp, IntSign, OpCode, PseudoOp};
 use libsla::{Address, GhidraSleigh, InstructionLoader, Sleigh, VarnodeData};
+pub use libsla::{AnalysisOp, BoolOp, FloatOp, IntOp, IntSign, OpCode, PseudoOp};
 
 /// Where a value is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -96,7 +96,11 @@ impl std::fmt::Debug for Lifter {
 
 impl Lifter {
     pub fn new(processor: &'static Processor) -> Result<Self, String> {
-        let sleigh = GhidraSleigh::builder().processor_spec(processor.settings).map_err(|e| format!("{e:?}"))?.build(processor.definition).map_err(|e| format!("{e:?}"))?;
+        let sleigh = GhidraSleigh::builder()
+            .processor_spec(processor.settings)
+            .map_err(|e| format!("{e:?}"))?
+            .build(processor.definition)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(Self { processor, sleigh })
     }
 
@@ -107,7 +111,11 @@ impl Lifter {
     }
 
     pub fn registers(&self) -> Vec<(Varnode, String)> {
-        self.sleigh.register_name_map().into_iter().map(|(v, n)| (Varnode { space: Space::Register, offset: v.address.offset, size: v.size as u32 }, n)).collect()
+        self.sleigh
+            .register_name_map()
+            .into_iter()
+            .map(|(v, n)| (Varnode { space: Space::Register, offset: v.address.offset, size: v.size as u32 }, n))
+            .collect()
     }
 
     /// The P-code of the instruction at `addr` and its length in bytes, with that of the one done
@@ -152,14 +160,17 @@ fn wrap_rotates(ops: &mut [Op]) {
         }
         let [Some(a), Some(b)] = [0, 1].map(|i| ops[k].ins.get(i).and_then(|v| made(&ops[..k], *v))) else { continue };
         let (Some(by), Some(back)) = (ops[a].ins.get(1).copied(), ops[b].ins.get(1).copied()) else { continue };
-        let shifts = matches!(ops[a].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned))) && matches!(ops[b].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned)));
+        let shifts = matches!(ops[a].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned)))
+            && matches!(ops[b].code, OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(IntSign::Unsigned)));
         if !shifts || ops[a].ins[0] != ops[b].ins[0] {
             continue;
         }
         // One of the two counts is the width less the other.
         for (n, rest) in [(by, back), (back, by)] {
             let bits = 8 * u64::from(ops[a].ins[0].size);
-            let turns = made(&ops[..k], rest).is_some_and(|r| ops[r].code == OpCode::Int(IntOp::Subtract) && ops[r].ins[0].offset == bits && ops[r].ins[0].space == Space::Const && ops[r].ins[1] == n);
+            let turns = made(&ops[..k], rest).is_some_and(|r| {
+                ops[r].code == OpCode::Int(IntOp::Subtract) && ops[r].ins[0].offset == bits && ops[r].ins[0].space == Space::Const && ops[r].ins[1] == n
+            });
             if turns
                 && let Some(m) = made(&ops[..k], n)
                 && ops[m].code == OpCode::Int(IntOp::Bitwise(BoolOp::And))
@@ -224,10 +235,18 @@ pub fn evaluate(code: OpCode, ins: &[u64], sizes: &[u32], out: u32) -> Option<u6
             IntOp::Carry(Signed) => u64::from(signed(a.wrapping_add(b), s) != sa.wrapping_add(sb) || (s == 8 && sa.checked_add(sb).is_none())),
             IntOp::Borrow => u64::from(signed(a.wrapping_sub(b), s) != sa.wrapping_sub(sb) || (s == 8 && sa.checked_sub(sb).is_none())),
             IntOp::ShiftLeft => {
-                if b >= bits { 0 } else { a << b }
+                if b >= bits {
+                    0
+                } else {
+                    a << b
+                }
             }
             IntOp::ShiftRight(Unsigned) => {
-                if b >= bits { 0 } else { a >> b }
+                if b >= bits {
+                    0
+                } else {
+                    a >> b
+                }
             }
             IntOp::ShiftRight(Signed) => (sa >> b.min(bits - 1)) as u64,
             IntOp::Bitwise(BoolOp::Negate) => !a,

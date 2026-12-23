@@ -4,6 +4,7 @@
 
 use crate::pcode::{IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// The state of a program being run from its P-code.
 #[derive(Debug, Clone, Default)]
@@ -118,10 +119,10 @@ impl Machine {
             if pc == to {
                 return Stop::There;
             }
-            if !known.contains_key(&pc) {
+            if let Entry::Vacant(new) = known.entry(pc) {
                 let code: Vec<u8> = (0..32).map(|i| self.memory.get(&(pc + i)).copied().unwrap_or(0)).collect();
                 match lifter.lift(&code, pc) {
-                    Ok(x) => known.insert(pc, x),
+                    Ok(x) => new.insert(x),
                     Err(e) => return Stop::Unknown(e),
                 };
             }

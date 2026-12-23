@@ -73,12 +73,15 @@ pub enum Kind {
 }
 
 use Kind::{
-    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, LeaveEarly, Merge, Negate, OneReturn, OutOfElse, Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Swap,
-    Turn, TwoReturns, Widen,
+    Both, Choose, Commute, Declare, Edge, Fields, First, Flip, Gives, Inline, IntoElse, Invert, InvertTail, LeaveEarly, Merge, Negate, OneReturn, OutOfElse,
+    Pull, PullOut, Rebase, Regroup, Reload, Repeat, Reuse, Sign, Swap, Turn, TwoReturns, Widen,
 };
 
 /// Moves on a statement.
-const STATEMENT: &[Kind] = &[Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields, Reuse, Reload];
+const STATEMENT: &[Kind] = &[
+    Invert, IntoElse, OutOfElse, InvertTail, LeaveEarly, OneReturn, TwoReturns, Both, Choose, First, Swap, Inline, Repeat, Pull, PullOut, Rebase, Turn, Fields,
+    Reuse, Reload,
+];
 /// Moves on an expression.
 const EXPRESSION: &[Kind] = &[Commute, Regroup, Edge, Flip];
 /// Moves on a variable.
@@ -333,7 +336,14 @@ impl Effects {
         let vars = |a: &Self, b: &Self| a.writes.iter().all(|v| !b.reads.contains(v) && !b.writes.contains(v));
         let memory = |a: &Self, b: &Self| a.stores.iter().all(|x| b.loads.iter().chain(&b.stores).all(|y| apart(x, y)));
         let touches = |a: &Self| a.calls || !a.loads.is_empty() || !a.stores.is_empty();
-        !self.leaves && !o.leaves && vars(self, o) && vars(o, self) && memory(self, o) && memory(o, self) && !(self.calls && touches(o)) && !(o.calls && touches(self))
+        !self.leaves
+            && !o.leaves
+            && vars(self, o)
+            && vars(o, self)
+            && memory(self, o)
+            && memory(o, self)
+            && !(self.calls && touches(o))
+            && !(o.calls && touches(self))
     }
 
     /// Whether it only works something out from variables.
@@ -463,7 +473,7 @@ fn branch(k: Kind, b: &mut Vec<Stmt>, i: usize, last: bool, s: &mut Source) -> O
                 return None;
             }
             std::mem::swap(x, y);
-            *c = std::mem::replace(c, Expr::num(0)).not();
+            *c = std::mem::replace(c, Expr::num(0)).opposite();
         }
         IntoElse => {
             if !yes || !y.is_empty() || i + 1 >= b.len() || fixed(&b[i + 1..]) {
@@ -479,7 +489,7 @@ fn branch(k: Kind, b: &mut Vec<Stmt>, i: usize, last: bool, s: &mut Source) -> O
                 return None;
             }
             let Stmt::If(c, x, y) = b.remove(i) else { return None };
-            let (c, x, y) = if yes { (c, x, y) } else { (c.not(), y, x) };
+            let (c, x, y) = if yes { (c, x, y) } else { (c.opposite(), y, x) };
             b.insert(i, Stmt::If(c, x, Vec::new()));
             b.splice(i + 1..=i, y);
         }
@@ -492,7 +502,7 @@ fn branch(k: Kind, b: &mut Vec<Stmt>, i: usize, last: bool, s: &mut Source) -> O
                 rest.push(end(s, last)?);
             }
             let Some(Stmt::If(c, x, _)) = b.pop() else { return None };
-            b.push(Stmt::If(c.not(), rest, Vec::new()));
+            b.push(Stmt::If(c.opposite(), rest, Vec::new()));
             b.extend(x);
         }
         LeaveEarly => {
@@ -506,7 +516,7 @@ fn branch(k: Kind, b: &mut Vec<Stmt>, i: usize, last: bool, s: &mut Source) -> O
                 _ => return None,
             };
             let Stmt::If(c, x, _) = b.remove(i) else { return None };
-            b.insert(i, Stmt::If(c.not(), vec![out], Vec::new()));
+            b.insert(i, Stmt::If(c.opposite(), vec![out], Vec::new()));
             b.splice(i + 1..=i, x);
         }
         OneReturn => {
@@ -622,7 +632,11 @@ fn first(b: &mut Vec<Stmt>, i: usize) -> Option<bool> {
     }
     let Stmt::If(c, x, y) = &b[i] else { return None };
     let [Stmt::Set(v, e)] = &y[..] else { return None };
-    if !pure(e) || uses(c, *v) || !matches!(x.last(), Some(Stmt::Set(w, _)) if w == v) || x.iter().any(|s| !s.bodies().is_empty() || s.exprs().iter().any(|e| uses(e, *v))) {
+    if !pure(e)
+        || uses(c, *v)
+        || !matches!(x.last(), Some(Stmt::Set(w, _)) if w == v)
+        || x.iter().any(|s| !s.bodies().is_empty() || s.exprs().iter().any(|e| uses(e, *v)))
+    {
         return None;
     }
     let set = Stmt::Set(*v, e.clone());
@@ -807,18 +821,18 @@ fn turn(b: &mut Vec<Stmt>, i: usize, way: usize) -> Option<bool> {
         (2, Stmt::Loop(Loop::Forever, _, x)) if matches!(x.first(), Some(Stmt::If(_, y, z)) if z.is_empty() && matches!(&y[..], [Stmt::Break])) => {
             let Stmt::Loop(_, _, mut x) = b.remove(i) else { return None };
             let Stmt::If(c, ..) = x.remove(0) else { return None };
-            b.insert(i, Stmt::Loop(Loop::While, c.not(), x));
+            b.insert(i, Stmt::Loop(Loop::While, c.opposite(), x));
         }
         (3, Stmt::Loop(Loop::While, ..)) => {
             let Stmt::Loop(_, c, mut x) = b.remove(i) else { return None };
-            x.insert(0, Stmt::If(c.not(), vec![Stmt::Break], Vec::new()));
+            x.insert(0, Stmt::If(c.opposite(), vec![Stmt::Break], Vec::new()));
             b.insert(i, Stmt::Loop(Loop::Forever, Expr::num(1), x));
         }
         // The last test of a loop skips the rest of it.
         (4, Stmt::Loop(_, _, x)) if matches!(x.last(), Some(Stmt::If(_, _, z)) if z.is_empty()) => {
             let Stmt::Loop(_, _, x) = &mut b[i] else { return None };
             let Some(Stmt::If(c, y, _)) = x.pop() else { return None };
-            x.push(Stmt::If(c.not(), vec![Stmt::Continue], Vec::new()));
+            x.push(Stmt::If(c.opposite(), vec![Stmt::Continue], Vec::new()));
             x.extend(y);
         }
         // `if (0 < n) { i = 0; do … while (i < n) }`: a `for` whose first test was worked out.
@@ -896,7 +910,14 @@ fn reuse(b: &mut Vec<Stmt>, i: usize, way: usize, s: &Source, f: &Facts) -> Opti
         all += usize::from(*x == Expr::Var(v));
         inside += per * usize::from(*x == e);
     });
-    let before: usize = b[..i].iter().map(|s| { let mut n = 0; crate::tree::each_expr(std::slice::from_ref(s), &mut |x| n += usize::from(*x == Expr::Var(v))); n }).sum();
+    let before: usize = b[..i]
+        .iter()
+        .map(|s| {
+            let mut n = 0;
+            crate::tree::each_expr(std::slice::from_ref(s), &mut |x| n += usize::from(*x == Expr::Var(v)));
+            n
+        })
+        .sum();
     if all != inside || all + before != f.uses(v) as usize || (!pure(&e) && all > per) {
         return Some(false);
     }
@@ -981,7 +1002,7 @@ fn operate(e: &mut Expr, k: Kind, way: usize, vars: &[Slot]) -> Option<bool> {
             return Some(true);
         }
         std::mem::swap(a, b);
-        **c = std::mem::replace(&mut **c, Expr::num(0)).not();
+        **c = std::mem::replace(&mut **c, Expr::num(0)).opposite();
         return Some(true);
     }
     let float = e.parts().iter().any(|p| p.ty(vars).is_float());
@@ -1087,9 +1108,9 @@ fn variable(s: &mut Source, k: Kind, v: Var, way: usize) -> Option<bool> {
         (Negate, Ty::Bool) if way == 0 && slot.role == Role::Local => {
             crate::tree::each_expr_mut(&mut s.body, &mut |e| {
                 if *e == Expr::Var(v) {
-                    *e = Expr::Var(v).not();
+                    *e = Expr::Var(v).opposite();
                 } else if matches!(e, Expr::Un(crate::tree::Un::No, x) if matches!(&**x, Expr::Un(crate::tree::Un::No, _))) {
-                    *e = std::mem::replace(e, Expr::num(0)).not().not();
+                    *e = std::mem::replace(e, Expr::num(0)).opposite().opposite();
                 }
             });
             crate::tree::each_body_mut(&mut s.body, &mut |l| {
@@ -1097,7 +1118,7 @@ fn variable(s: &mut Source, k: Kind, v: Var, way: usize) -> Option<bool> {
                     if let Stmt::Set(w, e) = x
                         && *w == v
                     {
-                        *e = std::mem::replace(e, Expr::num(0)).not();
+                        *e = std::mem::replace(e, Expr::num(0)).opposite();
                     }
                 }
             });
@@ -1113,7 +1134,15 @@ fn variable(s: &mut Source, k: Kind, v: Var, way: usize) -> Option<bool> {
                 return Some(false);
             }
             s.vars.swap(v, w);
-            renamed(s, &|x| if x == v { w } else if x == w { v } else { x });
+            renamed(s, &|x| {
+                if x == v {
+                    w
+                } else if x == w {
+                    v
+                } else {
+                    x
+                }
+            });
         }
         (Merge, _) => {
             let w = way;

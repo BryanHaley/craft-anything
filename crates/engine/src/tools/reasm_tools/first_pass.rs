@@ -3,8 +3,8 @@
 //! that come out exact go into the hybrid build; the rest are where the builder starts from.
 
 use super::hybrid::{self, Record, symbol_ok};
-use super::roadmap::{self, Score};
 use super::hybrid::{RECORD, load_manifest};
+use super::roadmap::{self, Score};
 use super::write;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_decompile::first::{self, Kind, Report};
@@ -76,7 +76,9 @@ fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let have: BTreeSet<u64> = rec.functions.iter().map(|f| f.entry).collect();
     let entries: Vec<u32> = split.own().into_iter().filter(|e| !have.contains(&u64::from(*e))).collect();
     if entries.is_empty() {
-        return Ok(ToolOutput::Value(json!({"summary": "Every function of the program's own is from C already, so there was nothing to write.", "functions": 0})));
+        return Ok(ToolOutput::Value(
+            json!({"summary": "Every function of the program's own is from C already, so there was nothing to write.", "functions": 0}),
+        ));
     }
     ctx.report(None, format!("Writing source for {} functions", entries.len()));
     let (start, all) = (Instant::now(), entries.len());
@@ -168,14 +170,24 @@ mod tests {
     use super::*;
 
     fn function(entry: u32, kind: Kind, matched: u32) -> first::Function {
-        first::Function { entry, source: format!("{entry:08x}.cpp"), symbol: format!("sub_{entry:08x}"), kind, matched, alike: matched, out_of: 10, error: String::new() }
+        first::Function {
+            entry,
+            source: format!("{entry:08x}.cpp"),
+            symbol: format!("sub_{entry:08x}"),
+            kind,
+            matched,
+            alike: matched,
+            out_of: 10,
+            error: String::new(),
+        }
     }
 
     /// Only what matches exactly goes into the hybrid, and a builder's own C stays.
     #[test]
     fn exact_functions_join_the_hybrid_and_a_builders_own_stay() {
         let d = tempfile::tempdir().unwrap();
-        let functions = vec![function(0x1000, Kind::Exact, 10), function(0x2000, Kind::Near, 9), function(0x3000, Kind::Assembly, 10), function(0x4000, Kind::Exact, 10)];
+        let functions =
+            vec![function(0x1000, Kind::Exact, 10), function(0x2000, Kind::Near, 9), function(0x3000, Kind::Assembly, 10), function(0x4000, Kind::Exact, 10)];
         let r = Report { totals: first::Totals::of(&functions), functions, symbols: [("shared".to_string(), 7u32)].into(), ..Report::default() };
         let mut rec: Record = serde_json::from_value(json!({
             "version": 1, "compiler": {"family": "msvc", "program": "cl", "runs_in": "host"}, "flags": [], "flags_from": "",

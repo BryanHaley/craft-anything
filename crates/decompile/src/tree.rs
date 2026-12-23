@@ -147,11 +147,23 @@ impl Bin {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Who {
     /// A function of the program, by its address; `this` first when it's a member.
-    At { at: u32, member: bool, fast: bool, stdcall: bool },
-    Import { at: u32, fast: bool, stdcall: bool },
+    At {
+        at: u32,
+        member: bool,
+        fast: bool,
+        stdcall: bool,
+    },
+    Import {
+        at: u32,
+        fast: bool,
+        stdcall: bool,
+    },
     /// Through the object's table: the slot's offset.
     Virtual(u32),
-    Pointer { at: Box<Expr>, stdcall: bool },
+    Pointer {
+        at: Box<Expr>,
+        stdcall: bool,
+    },
     /// A C library function the compiler knows itself.
     Named(&'static str),
     /// Assembly the author wrote, a line each; `{}` is the place that's the one argument.
@@ -335,11 +347,11 @@ impl Expr {
     }
 
     /// The opposite of a condition, in its simplest form.
-    pub fn not(self) -> Self {
+    pub fn opposite(self) -> Self {
         match self {
             Self::Un(Un::No, e) => *e,
-            Self::Bin(Bin::Both, a, b) => Self::bin(Bin::Either, a.not(), b.not()),
-            Self::Bin(Bin::Either, a, b) => Self::bin(Bin::Both, a.not(), b.not()),
+            Self::Bin(Bin::Both, a, b) => Self::bin(Bin::Either, a.opposite(), b.opposite()),
+            Self::Bin(Bin::Either, a, b) => Self::bin(Bin::Both, a.opposite(), b.opposite()),
             Self::Bin(o @ (Bin::Eq | Bin::Ne), a, b) => Self::Bin(if o == Bin::Eq { Bin::Ne } else { Bin::Eq }, a, b),
             Self::Bin(o, a, b) if o.compares() && !a.has_float() && !b.has_float() => Self::Bin(o.opposite().unwrap_or(o), a, b),
             e => Self::Un(Un::No, Box::new(e)),
@@ -414,7 +426,16 @@ pub fn together(a: Ty, b: Ty) -> Ty {
     match (a, b) {
         (Ty::Float(x), Ty::Float(y)) => Ty::Float(x.max(y)),
         (Ty::Float(x), _) | (_, Ty::Float(x)) => Ty::Float(x),
-        (Ty::Int(x, p), Ty::Int(y, q)) => Ty::Int(x.max(y), if x == y { p && q } else if x > y { p } else { q }),
+        (Ty::Int(x, p), Ty::Int(y, q)) => Ty::Int(
+            x.max(y),
+            if x == y {
+                p && q
+            } else if x > y {
+                p
+            } else {
+                q
+            },
+        ),
         (a, _) => a,
     }
 }

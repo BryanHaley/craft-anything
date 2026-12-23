@@ -583,6 +583,16 @@ fn symbol_value(m: &Manifest, addr: u64) -> Result<String, String> {
     Ok(format!("{addr:#x}"))
 }
 
+/// The split's own label at an address inside a function, when it has one other files can use and
+/// the function is built from its assembly: a run of import stubs is one function to the split
+/// (FDNYFirefighter.exe's at 0x4a29c0), and calls go to each.
+fn label_inside(folder: &Path, m: &Manifest, addr: u64, replaced: &BTreeMap<String, u64>) -> Option<String> {
+    let f = m.functions.iter().find(|f| addr > f.entry && addr < f.end && !replaced.contains_key(&f.file))?;
+    let label = format!("L_{addr:x}");
+    let text = std::fs::read_to_string(folder.join(&f.file)).ok()?;
+    text.lines().any(|l| l.strip_prefix("\t.globl ").is_some_and(|n| n.trim() == label)).then_some(label)
+}
+
 /// The labels inside each function (not its entry's) that other files use: such a function can't
 /// be replaced, as its C has none of them.
 fn used_labels(folder: &Path, files: &BTreeMap<String, u64>) -> Result<BTreeMap<u64, BTreeSet<String>>, ToolError> {
@@ -1349,7 +1359,8 @@ fn kept_object(folder: &Path, m: &Manifest, rec: &Record, f: &Function, symbol: 
     let text = std::fs::read_to_string(&f.source).ok().filter(|t| !t.contains("#include"))?;
     // Other functions of the hybrid it defines too are kept weak, so which they are matters.
     let words: BTreeSet<&str> = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
-    let others: BTreeSet<&str> = rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
+    let others: BTreeSet<&str> =
+        rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
     let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, text]);
@@ -1422,10 +1433,7 @@ fn compile_all(
     };
     let mut all: Vec<(usize, Result<Compiled, ToolError>)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|_| vec![(0, Err(ToolError::invalid("compiling a function stopped unexpectedly")))]))
-            .collect()
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|_| vec![(0, Err(ToolError::invalid("compiling a function stopped unexpectedly")))])).collect()
     });
     // An error comes first, as a function after it may never have been started.
     all.sort_by_key(|(k, c)| (c.is_ok(), *k));
@@ -2073,7 +2081,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         if LINKER_MADE.contains(&name.as_str()) {
             continue;
         }
-        match symbol_value(m, a) {
+        match symbol_value(m, a).or_else(|why| label_inside(folder, m, a, &files).ok_or(why)) {
             Ok(v) => {
                 if msvc_x86 && !name.starts_with(['_', '@', '?']) {
                     provide.push((format!("_{name}"), v.clone()));

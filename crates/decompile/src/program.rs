@@ -119,7 +119,10 @@ impl Program {
                 }
                 if let Some(t) = table_of(&i) {
                     tables.insert(t);
-                } else if (i.memory_index() != Register::None || i.memory_base() != Register::None) && i.memory_displ_size() >= 4 && self.image.is_code(i.memory_displacement32()) {
+                } else if (i.memory_index() != Register::None || i.memory_base() != Register::None)
+                    && i.memory_displ_size() >= 4
+                    && self.image.is_code(i.memory_displacement32())
+                {
                     // An index table beside a jump table: bytes, not code.
                     tables.insert(i.memory_displacement32());
                 }
@@ -142,7 +145,12 @@ impl Program {
     /// Whether a table is here, or just past what fills the gap before it.
     fn starts_table(&self, tables: &BTreeSet<u32>, at: u32) -> bool {
         tables.range(at..at + 16).next().is_some_and(|t| {
-            *t == at || self.image.read(at, (*t - at) as usize).is_some_and(|b| decode(b, at).iter().all(|i| is_padding(i) || matches!(i.mnemonic(), Mnemonic::Lea | Mnemonic::Mov) && i.op0_register() == i.op1_register().max(i.memory_base())))
+            *t == at
+                || self.image.read(at, (*t - at) as usize).is_some_and(|b| {
+                    decode(b, at).iter().all(|i| {
+                        is_padding(i) || matches!(i.mnemonic(), Mnemonic::Lea | Mnemonic::Mov) && i.op0_register() == i.op1_register().max(i.memory_base())
+                    })
+                })
         })
     }
 
@@ -158,7 +166,8 @@ impl Program {
             if jump && i.near_branch32() >= limit && i.near_branch32() < limit + 0x2000 && !self.called.contains(&i.near_branch32()) {
                 best = best.max(Some(i.near_branch32()));
             }
-            let stops = matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Interrupt);
+            let stops =
+                matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Interrupt);
             if i.next_ip32() == limit && !stops && !is_padding(&i) {
                 best = best.max(Some(limit + 1));
             }

@@ -65,5 +65,6 @@ pub fn line(i: &Instruction, at: Option<i32>) -> String {
 
 /// How far from the stack pointer an instruction reads or writes the stack, when it does.
 pub fn stack(i: &Instruction) -> Option<i32> {
-    (i.memory_base() == Register::ESP && i.memory_index() == Register::None && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)).then(|| i.memory_displacement32() as i32)
+    (i.memory_base() == Register::ESP && i.memory_index() == Register::None && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory))
+        .then(|| i.memory_displacement32() as i32)
 }

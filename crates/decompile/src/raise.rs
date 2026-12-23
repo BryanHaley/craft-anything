@@ -2,11 +2,11 @@
 //! variables, and which values share a variable.
 
 use crate::facts::Helper;
+use crate::guard::{Act, Guard, Place, part_of_this};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
 use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Ssa, Text, is_float};
-use crate::guard::{Act, Guard, Place, part_of_this};
 use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole};
 use iced_x86::{Instruction, OpKind, Register};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,6 +50,9 @@ pub struct Piece {
     pub out: Out,
     pub preds: Vec<usize>,
 }
+
+/// What has to be set on the way from one block to another.
+type Edges = HashMap<(usize, usize), Vec<Stmt>>;
 
 /// A function as blocks of statements.
 #[derive(Debug, Clone)]
@@ -199,7 +202,13 @@ fn leaves(s: &Ssa) -> Option<Ty> {
     let mut size = 4;
     for b in &s.blocks {
         if let End::Return { .. } = b.end {
-            let last = s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev().find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
+            let last = s
+                .code
+                .get(b.code.clone())
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+                .find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
             if last.is_some_and(|i| i.op0_register() == Register::AL && i.mnemonic() == iced_x86::Mnemonic::Mov) {
                 size = 1;
             }
@@ -253,13 +262,22 @@ fn join_texts(body: &mut Vec<Stmt>) {
     let mut k = 0;
     while k + 1 < body.len() {
         let joined = match (&body[k], &body[k + 1]) {
-            (Stmt::Do(Expr::Call(a)), Stmt::Do(Expr::Call(b))) if a.who == b.who && matches!(a.who, Who::Named("memset" | "memcpy")) => match (&a.args[2], &b.args[2]) {
-                (Expr::Num(x, _), Expr::Num(y, _)) => Some((a.clone(), Expr::num(x + y))),
-                (x, Expr::Bin(Bin::And, n, three)) if **three == Expr::num(3) && in_words(x, n) => Some((a.clone(), (**n).clone())),
-                _ => None,
-            },
+            (Stmt::Do(Expr::Call(a)), Stmt::Do(Expr::Call(b))) if a.who == b.who && matches!(a.who, Who::Named("memset" | "memcpy")) => {
+                match (&a.args[2], &b.args[2]) {
+                    (Expr::Num(x, _), Expr::Num(y, _)) => Some((a.clone(), Expr::num(x + y))),
+                    (x, Expr::Bin(Bin::And, n, three)) if **three == Expr::num(3) && in_words(x, n) => Some((a.clone(), (**n).clone())),
+                    _ => None,
+                }
+            }
             (Stmt::CopyAll(x, a, b), Stmt::CopyAll(y, ..)) if x.is_multiple_of(4) && *y < 4 => {
-                let c = Call { who: Who::Named("memcpy"), args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))], gives: Ty::Void, varargs: false, returns: true, addr: 0 };
+                let c = Call {
+                    who: Who::Named("memcpy"),
+                    args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))],
+                    gives: Ty::Void,
+                    varargs: false,
+                    returns: true,
+                    addr: 0,
+                };
                 Some((Box::new(c), Expr::num(i64::from(x + y))))
             }
             _ => None,
@@ -423,7 +441,8 @@ fn reached(code: &[Instruction], at: u32) -> Option<Reached> {
     let store = code.get(k).filter(|i| i.ip32() == at && i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register)?;
     let place = |i: &Instruction| (i.memory_index() == Register::None).then(|| (i.memory_base(), i64::from(i.memory_displacement32() as i32)));
     let through = store.op1_register().full_register32();
-    let load = code[..k].iter().rev().take(24).find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == through)?;
+    let load =
+        code[..k].iter().rev().take(24).find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == through)?;
     (load.op1_kind() == OpKind::Memory).then_some(())?;
     Some(Reached { to: place(store)?, from: place(load)? })
 }
@@ -440,7 +459,13 @@ fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
     // A register that points at the first word itself was made for the copy; one that points
     // at the structure around it was not.
     let whole = |(r, d): (Register, i64), logical: i64| -> Option<bool> {
-        if matches!(r, Register::ESP | Register::EBP | Register::None) { None } else if d == 0 { (logical != 0).then_some(true) } else { Some(false) }
+        if matches!(r, Register::ESP | Register::EBP | Register::None) {
+            None
+        } else if d == 0 {
+            (logical != 0).then_some(true)
+        } else {
+            Some(false)
+        }
     };
     let mut k = 0;
     while k < body.len() {
@@ -480,7 +505,8 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
         use iced_x86::Mnemonic;
         for i in s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev() {
             if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
-                return i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
+                return i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register
+                    || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
             }
         }
         false
@@ -526,7 +552,12 @@ impl<'a> Raise<'a> {
                 End::Tail(c) => end(*c),
                 _ => {}
             }
-            self.clobbers[b] = block.effects.iter().filter(|e| !matches!(self.s.nodes[**e as usize].kind, Kind::Load | Kind::State(_) | Kind::Mark(_, true))).map(|e| self.s.nodes[*e as usize].at).collect();
+            self.clobbers[b] = block
+                .effects
+                .iter()
+                .filter(|e| !matches!(self.s.nodes[**e as usize].kind, Kind::Load | Kind::State(_) | Kind::Mark(_, true)))
+                .map(|e| self.s.nodes[*e as usize].at)
+                .collect();
         }
     }
 
@@ -554,7 +585,12 @@ impl<'a> Raise<'a> {
         // And the phis such values go into.
         for _ in 0..3 {
             for (id, n) in self.s.nodes.iter().enumerate() {
-                if self.live[id] && n.kind == Kind::Phi && !self.floats.contains(&(id as Id)) && n.ins.iter().any(|i| self.floats.contains(i)) && n.ins.iter().all(|i| self.floats.contains(i) || matches!(self.s.nodes[*i as usize].kind, Kind::Const(_) | Kind::Load | Kind::Entry(_))) {
+                if self.live[id]
+                    && n.kind == Kind::Phi
+                    && !self.floats.contains(&(id as Id))
+                    && n.ins.iter().any(|i| self.floats.contains(i))
+                    && n.ins.iter().all(|i| self.floats.contains(i) || matches!(self.s.nodes[*i as usize].kind, Kind::Const(_) | Kind::Load | Kind::Entry(_)))
+                {
                     self.floats.insert(id as Id);
                     self.floats.extend(n.ins.iter().copied());
                 }
@@ -600,10 +636,13 @@ impl<'a> Raise<'a> {
     /// A call is written where its result is used when only one thing uses it, once, with
     /// nothing in between.
     fn call_inline(&mut self, id: Id) -> bool {
-        let gave: Vec<Id> = self.users[id as usize].iter().filter_map(|u| match u {
-            User::Node(n) => Some(*n),
-            _ => None,
-        }).collect();
+        let gave: Vec<Id> = self.users[id as usize]
+            .iter()
+            .filter_map(|u| match u {
+                User::Node(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
         if gave.is_empty() {
             return self.users[id as usize].iter().any(|u| matches!(u, User::End(_)));
         }
@@ -622,7 +661,15 @@ impl<'a> Raise<'a> {
         let points = self.points(id);
         let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
         let keep = match &n.kind {
-            Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) | Kind::State(_) | Kind::Mark(..) | Kind::Assembly(..) => false,
+            Kind::Const(_)
+            | Kind::Stack(_)
+            | Kind::Undef
+            | Kind::Entry(_)
+            | Kind::Store
+            | Kind::Call(_)
+            | Kind::State(_)
+            | Kind::Mark(..)
+            | Kind::Assembly(..) => false,
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
@@ -660,7 +707,11 @@ impl<'a> Raise<'a> {
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
-                next.preds.len() == 1 && next.preds[0] as u32 == block && !self.clobbers[block as usize].iter().any(|c| *c > at) && !self.clobbers[*b as usize].iter().any(|c| *c < *to) && matches!(self.s.blocks[block as usize].end, End::To(_))
+                next.preds.len() == 1
+                    && next.preds[0] as u32 == block
+                    && !self.clobbers[block as usize].iter().any(|c| *c > at)
+                    && !self.clobbers[*b as usize].iter().any(|c| *c < *to)
+                    && matches!(self.s.blocks[block as usize].end, End::To(_))
             }
             _ => false,
         }
@@ -912,7 +963,14 @@ impl<'a> Raise<'a> {
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
                 if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
-                    return Expr::Call(Box::new(Call { who: Who::Named("atan"), args: args[..1].to_vec(), gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
+                    return Expr::Call(Box::new(Call {
+                        who: Who::Named("atan"),
+                        args: args[..1].to_vec(),
+                        gives: Ty::Float(8),
+                        varargs: false,
+                        returns: true,
+                        addr: n.addr,
+                    }));
                 }
                 Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
             }
@@ -990,7 +1048,12 @@ impl<'a> Raise<'a> {
         match op {
             OpCode::Copy => a(),
             // Two halves next to each other in memory are one number.
-            OpCode::Piece if n.size == 8 && let Some(whole) = halves(&a(), &b()) => whole,
+            OpCode::Piece
+                if n.size == 8
+                    && let Some(whole) = halves(&a(), &b()) =>
+            {
+                whole
+            }
             OpCode::Piece => {
                 let low = self.node(n.ins[1]).size;
                 let hi = Expr::cast(Ty::Int(n.size, true), a());
@@ -1008,7 +1071,7 @@ impl<'a> Raise<'a> {
                 if let Expr::Num(v, _) = x { Expr::Num(signed(v as u64, n.size), int) } else { Expr::cast(int, x) }
             }
             OpCode::Bool(o) => match o {
-                BoolOp::Negate => a().not(),
+                BoolOp::Negate => a().opposite(),
                 BoolOp::And => two(Bin::Both),
                 BoolOp::Or => two(Bin::Either),
                 BoolOp::Xor => two(Bin::Ne),
@@ -1016,7 +1079,11 @@ impl<'a> Raise<'a> {
             OpCode::Int(o) => match o {
                 IntOp::Add => self.sum(n),
                 IntOp::Subtract => {
-                    if let Expr::Num(c, _) = b() { add(a(), -c) } else { two(Bin::Sub) }
+                    if let Expr::Num(c, _) = b() {
+                        add(a(), -c)
+                    } else {
+                        two(Bin::Sub)
+                    }
                 }
                 IntOp::Negate => {
                     // `neg` of a condition, from `sbb`.
@@ -1058,7 +1125,9 @@ impl<'a> Raise<'a> {
                 }
             },
             OpCode::Float(o) => {
-                let call = |name: &'static str| Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
+                let call = |name: &'static str| {
+                    Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
+                };
                 match o {
                     FloatOp::Equal => two(Bin::Eq),
                     FloatOp::NotEqual => two(Bin::Ne),
@@ -1120,7 +1189,7 @@ impl<'a> Raise<'a> {
                 && x.ty(&self.vars) == Ty::Bool
                 && c == 1
             {
-                return x.clone().not();
+                return x.clone().opposite();
             }
             if let Expr::Choose(q, x, y) = &a
                 && let (Expr::Num(x, _), Expr::Num(y, _)) = (&**x, &**y)
@@ -1132,7 +1201,11 @@ impl<'a> Raise<'a> {
         if let (Expr::Choose(q, x, y), Expr::Global(g)) = (&a, &b)
             && let (Expr::Num(x, _), Expr::Num(y, _)) = (&**x, &**y)
         {
-            return Expr::Choose(q.clone(), Box::new(self.constant(u64::from((x + i64::from(*g)) as u32), 4)), Box::new(self.constant(u64::from((y + i64::from(*g)) as u32), 4)));
+            return Expr::Choose(
+                q.clone(),
+                Box::new(self.constant(u64::from((x + i64::from(*g)) as u32), 4)),
+                Box::new(self.constant(u64::from((y + i64::from(*g)) as u32), 4)),
+            );
         }
         if let Expr::Un(Un::Neg, y) = b {
             return Expr::bin(Bin::Sub, a, *y);
@@ -1243,12 +1316,13 @@ impl<'a> Raise<'a> {
     }
 
     fn uses_result(&self, n: &Node) -> bool {
-        self.s.nodes.iter().enumerate().any(|(k, g)| self.live[k] && matches!(g.kind, Kind::Gave(_)) && std::ptr::eq(self.node(g.ins[0]), n)) || self.s.blocks.iter().any(|b| matches!(b.end, End::Tail(c) if std::ptr::eq(self.node(c), n)))
+        self.s.nodes.iter().enumerate().any(|(k, g)| self.live[k] && matches!(g.kind, Kind::Gave(_)) && std::ptr::eq(self.node(g.ins[0]), n))
+            || self.s.blocks.iter().any(|b| matches!(b.end, End::Tail(c) if std::ptr::eq(self.node(c), n)))
     }
 
     // ---- statements ----
 
-    fn statements(&mut self, gives: Option<Ty>) -> (Vec<Piece>, HashMap<(usize, usize), Vec<Stmt>>) {
+    fn statements(&mut self, gives: Option<Ty>) -> (Vec<Piece>, Edges) {
         let mut inline_calls = HashSet::new();
         for id in 0..self.s.nodes.len() as Id {
             if self.live[id as usize] && matches!(self.s.nodes[id as usize].kind, Kind::Call(_)) && self.call_inline(id) {
@@ -1276,16 +1350,29 @@ impl<'a> Raise<'a> {
                     Kind::Assembly(lines) => {
                         let low = n.ins.first().and_then(|i| if let Kind::Stack(k) = self.s.node(*i).kind { Some(k) } else { None });
                         let args = low.map(|k| self.place(k)).into_iter().collect();
-                        list.push((n.at, Stmt::Do(Expr::Call(Box::new(Call { who: Who::Assembly(lines.clone()), args, gives: Ty::Void, varargs: false, returns: true, addr: n.addr })))));
+                        list.push((
+                            n.at,
+                            Stmt::Do(Expr::Call(Box::new(Call {
+                                who: Who::Assembly(lines.clone()),
+                                args,
+                                gives: Ty::Void,
+                                varargs: false,
+                                returns: true,
+                                addr: n.addr,
+                            }))),
+                        ));
                     }
                     Kind::Mark(k, up) => list.push((n.at, Stmt::Mark(*k, *up))),
                     Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
                     Kind::Text(Text::Copy) => {
                         let (to, from, size) = (self.arg(n, 0), self.arg(n, 1), self.arg(n, 2));
-                        list.push((n.at, match size {
-                            Expr::Num(c, _) => Stmt::CopyAll(c as u32, to, from),
-                            _ => Stmt::Do(self.expr(*e)),
-                        }));
+                        list.push((
+                            n.at,
+                            match size {
+                                Expr::Num(c, _) => Stmt::CopyAll(c as u32, to, from),
+                                _ => Stmt::Do(self.expr(*e)),
+                            },
+                        ));
                     }
                     Kind::Call(_) if self.live[*e as usize] && !inline_calls.contains(e) => {
                         // Set the variable its result is kept in, if there is one.
@@ -1294,10 +1381,13 @@ impl<'a> Raise<'a> {
                             _ => None,
                         });
                         let call = self.expr(*e);
-                        list.push((n.at, match gave.and_then(|g| self.named[g as usize]) {
-                            Some(v) => Stmt::Set(v, call),
-                            None => Stmt::Do(call),
-                        }));
+                        list.push((
+                            n.at,
+                            match gave.and_then(|g| self.named[g as usize]) {
+                                Some(v) => Stmt::Set(v, call),
+                                None => Stmt::Do(call),
+                            },
+                        ));
                     }
                     _ => {}
                 }
@@ -1391,7 +1481,8 @@ impl<'a> Raise<'a> {
         self.named.iter().enumerate().any(|(id, n)| {
             *n == Some(v) && self.live[id] && {
                 let l = self.life(id as Id);
-                self.points.get(&(id as Id)).is_some_and(|p| p.contains(&(b as u32, LAST))) || self.s.blocks[b].succs.iter().any(|s| *s != to && l.into.contains(&(*s as u32)))
+                self.points.get(&(id as Id)).is_some_and(|p| p.contains(&(b as u32, LAST)))
+                    || self.s.blocks[b].succs.iter().any(|s| *s != to && l.into.contains(&(*s as u32)))
             }
         })
     }

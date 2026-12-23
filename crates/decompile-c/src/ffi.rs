@@ -90,6 +90,9 @@ mod tests {
             assert!(unsafe { CStr::from_ptr(room.as_ptr()) }.to_str().is_ok(), "whole characters");
         }
         // SAFETY: null pointers are allowed.
-        assert_eq!(unsafe { craft_decompile_first_pass(std::ptr::null(), std::ptr::null(), 0, None, std::ptr::null_mut(), std::ptr::null_mut(), 0) }, BAD_ARGUMENT);
+        assert_eq!(
+            unsafe { craft_decompile_first_pass(std::ptr::null(), std::ptr::null(), 0, None, std::ptr::null_mut(), std::ptr::null_mut(), 0) },
+            BAD_ARGUMENT
+        );
     }
 }

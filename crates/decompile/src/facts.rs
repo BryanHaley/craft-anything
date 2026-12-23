@@ -23,10 +23,101 @@ pub fn by_hand(m: iced_x86::Mnemonic) -> bool {
 const BY_HAND: &[iced_x86::Mnemonic] = {
     use iced_x86::Mnemonic::*;
     &[
-        Pushad, Popad, Pushfd, Popfd, Rdtsc, Cpuid, Rdpmc, Emms, Femms, Movd, Movq, Packuswb, Packssdw, Packsswb, Punpcklbw, Punpckhbw, Punpcklwd, Punpckhwd, Punpckldq, Punpckhdq, Paddb,
-        Paddw, Paddd, Paddusb, Paddusw, Paddsb, Paddsw, Psubb, Psubw, Psubd, Psubusb, Psubusw, Pmullw, Pmulhw, Pmaddwd, Pand, Pandn, Por, Pxor, Psllw, Pslld, Psllq, Psrlw, Psrld, Psrlq, Psraw,
-        Psrad, Pcmpeqb, Pcmpeqw, Pcmpeqd, Pcmpgtb, Pcmpgtw, Pcmpgtd, Pfadd, Pfmul, Pfsub, Prefetchnta, Prefetcht0, Prefetchw, Movntq, Bsf, Bsr, Bswap, Xadd, Cmpxchg, Cmpxchg8b, Loop, Loope, Loopne, Jecxz, Rcl,
-        Rcr, Xlatb, Lodsb, Lodsw, Lodsd, Lahf, Cli, Sti, In, Out, Bt, Bts, Btr, Btc, Aaa, Aas, Aam, Aad, Daa, Das, Into, Bound, Fbstp, Fbld,
+        Pushad,
+        Popad,
+        Pushfd,
+        Popfd,
+        Rdtsc,
+        Cpuid,
+        Rdpmc,
+        Emms,
+        Femms,
+        Movd,
+        Movq,
+        Packuswb,
+        Packssdw,
+        Packsswb,
+        Punpcklbw,
+        Punpckhbw,
+        Punpcklwd,
+        Punpckhwd,
+        Punpckldq,
+        Punpckhdq,
+        Paddb,
+        Paddw,
+        Paddd,
+        Paddusb,
+        Paddusw,
+        Paddsb,
+        Paddsw,
+        Psubb,
+        Psubw,
+        Psubd,
+        Psubusb,
+        Psubusw,
+        Pmullw,
+        Pmulhw,
+        Pmaddwd,
+        Pand,
+        Pandn,
+        Por,
+        Pxor,
+        Psllw,
+        Pslld,
+        Psllq,
+        Psrlw,
+        Psrld,
+        Psrlq,
+        Psraw,
+        Psrad,
+        Pcmpeqb,
+        Pcmpeqw,
+        Pcmpeqd,
+        Pcmpgtb,
+        Pcmpgtw,
+        Pcmpgtd,
+        Pfadd,
+        Pfmul,
+        Pfsub,
+        Prefetchnta,
+        Prefetcht0,
+        Prefetchw,
+        Movntq,
+        Bsf,
+        Bsr,
+        Bswap,
+        Xadd,
+        Cmpxchg,
+        Cmpxchg8b,
+        Loop,
+        Loope,
+        Loopne,
+        Jecxz,
+        Rcl,
+        Rcr,
+        Xlatb,
+        Lodsb,
+        Lodsw,
+        Lodsd,
+        Lahf,
+        Cli,
+        Sti,
+        In,
+        Out,
+        Bt,
+        Bts,
+        Btr,
+        Btc,
+        Aaa,
+        Aas,
+        Aam,
+        Aad,
+        Daa,
+        Das,
+        Into,
+        Bound,
+        Fbstp,
+        Fbld,
     ]
 };
 
@@ -80,7 +171,8 @@ pub fn helper(name: &str) -> Option<Helper> {
 
 const VARARGS: &[&str] = &["_printf", "_fprintf", "_sprintf", "__snprintf", "_sscanf", "_fscanf", "_scanf", "_swprintf", "__open", "_wsprintfA", "_wsprintfW"];
 
-const NEVER_RETURNS: &[&str] = &["__CxxThrowException@8", "_exit", "__exit", "_abort", "__amsg_exit", "?terminate@@YAXXZ", "?_Xlen@std@@YAXXZ", "?_Xran@std@@YAXXZ"];
+const NEVER_RETURNS: &[&str] =
+    &["__CxxThrowException@8", "_exit", "__exit", "_abort", "__amsg_exit", "?terminate@@YAXXZ", "?_Xlen@std@@YAXXZ", "?_Xran@std@@YAXXZ"];
 
 /// What's known of a library function from its name alone, when its code doesn't say it.
 pub fn library(name: &str) -> Option<Proto> {
@@ -106,7 +198,8 @@ pub fn library(name: &str) -> Option<Proto> {
 
 /// An imported function, its argument bytes from the import libraries' decorated names.
 pub fn import(i: &Import, sizes: &HashMap<String, u32>) -> Proto {
-    let base = Proto { name: Some(i.name.clone()), returns: !matches!(i.name.as_str(), "ExitProcess" | "ExitThread"), gives: Gives::Int(4), ..Proto::default() };
+    let base =
+        Proto { name: Some(i.name.clone()), returns: !matches!(i.name.as_str(), "ExitProcess" | "ExitThread"), gives: Gives::Int(4), ..Proto::default() };
     // `@Name@n`: the first two arguments go in registers.
     if let Some((_, n)) = i.name.strip_prefix('@').and_then(|n| n.rsplit_once('@'))
         && let Ok(n) = n.parse::<u32>()

@@ -3,10 +3,10 @@
 
 use crate::compiler::Compiler;
 use crate::image::Image;
-use crate::object::{Compiled, Object};
+use crate::object::{Compiled, Object, Refers};
 use crate::program::Program;
-use crate::shape::Shapes;
 use crate::score::{Score, Target, address_in, compare};
+use crate::shape::Shapes;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -75,22 +75,63 @@ impl Split {
 
     /// The object's function that stands for `entry`: the one carrying its address, else the only one.
     pub fn compiled(&self, entry: u32, o: &Object) -> Option<Compiled> {
+        o.function(Self::own_name(entry, o)?)
+    }
+
+    fn own_name(entry: u32, o: &Object) -> Option<&str> {
         let named = o.functions().find(|n| address_in(n) == Some(entry));
         let mut all = o.functions();
         let only = all.next().filter(|_| all.next().is_none());
-        o.function(named.or(only)?)
+        named.or(only)
+    }
+
+    /// Where the original's code that destroys a function's objects starts.
+    fn cleanup(&self, entry: u32) -> Option<u32> {
+        let handler =
+            self.program.instructions(self.program.functions.get(&entry)?).iter().take(14).find_map(|i| self.program.exceptions.get(&i.immediate32()))?;
+        handler.unwind.iter().map(|u| u.1).filter(|a| *a != 0).min()
     }
 
     /// Where each name an exactly matching function uses is, going by the original's own bytes:
     /// what a linker needs to put the function back in its place. Not what the object holds itself.
-    pub fn places(&self, entry: u32, o: &Object) -> Vec<(String, u32)> {
-        let Some(c) = self.compiled(entry, o) else { return Vec::new() };
+    /// `None` when it can't be said for one of them.
+    pub fn places(&self, entry: u32, o: &Object) -> Option<Vec<(String, u32)>> {
+        let name = Self::own_name(entry, o)?;
+        let mut out = self.places_in(entry, &o.function(name)?);
+        if let Some(c) = o.cleanup(name) {
+            let start = self.cleanup(entry).filter(|s| self.same_but_places(*s, &c));
+            match start {
+                Some(s) => out.extend(self.places_in(s, &c)),
+                None => {
+                    for (r, _) in c.refs.values() {
+                        if let Refers::Symbol { name, content: None, .. } = r {
+                            // What the compiler gives every such piece itself is the library's.
+                            match address_in(name) {
+                                Some(a) => out.push((name.clone(), a)),
+                                None if name.contains("CxxFrameHandler") || name.starts_with(['$', '_']) && name.contains('$') => {}
+                                None => return None,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether the original has a piece's code at an address, but for what a linker fills in.
+    fn same_but_places(&self, at: u32, c: &Compiled) -> bool {
+        let filled = |k: u32| c.refs.range(k.saturating_sub(3)..=k).next().is_some();
+        self.program.image.read(at, c.code.len()).is_some_and(|b| b.iter().zip(&c.code).enumerate().all(|(k, (a, b))| a == b || filled(k as u32)))
+    }
+
+    fn places_in(&self, start: u32, c: &Compiled) -> Vec<(String, u32)> {
         let mut out = Vec::new();
         for (at, (r, relative)) in &c.refs {
-            if let crate::object::Refers::Symbol { name, add, content: None } = r
-                && let Some(word) = self.program.image.u32(entry.wrapping_add(*at))
+            if let Refers::Symbol { name, add, content: None } = r
+                && let Some(word) = self.program.image.u32(start.wrapping_add(*at))
             {
-                let to = if *relative { word.wrapping_add(entry).wrapping_add(at + 4) } else { word };
+                let to = if *relative { word.wrapping_add(start).wrapping_add(at + 4) } else { word };
                 out.push((name.clone(), to.wrapping_sub(*add)));
             }
         }
@@ -139,7 +180,8 @@ fn compiler(folder: &Path) -> Result<Compiler, String> {
     let root = program.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let mut flags = words(&h, "flags");
     flags.extend(words(&h, "extra_flags"));
-    let mut include: Vec<PathBuf> = ["include", "DirectX81/include", "PlatformSDK/include", "atlmfc/include"].iter().map(|d| root.join(d)).filter(|p| p.is_dir()).collect();
+    let mut include: Vec<PathBuf> =
+        ["include", "DirectX81/include", "PlatformSDK/include", "atlmfc/include"].iter().map(|d| root.join(d)).filter(|p| p.is_dir()).collect();
     include.push(folder.join("include"));
     Ok(Compiler { program, flags, include, work: std::env::temp_dir().join("craft-decompile") })
 }

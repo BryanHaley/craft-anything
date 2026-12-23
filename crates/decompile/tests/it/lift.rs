@@ -60,7 +60,16 @@ fn setups() -> Vec<Setup> {
     m68k.push((RegisterM68K::A7 as i32, "SP".to_string()));
     let names = "at v0 v1 a0 a1 a2 a3 t0 t1 t2 t3 t4 t5 t6 t7 s0 s1 s2 s3 s4 s5 s6 s7 t8 t9 k0 k1 gp sp s8 ra";
     let mips = names.split(' ').enumerate().map(|(k, n)| (RegisterMIPS::R0 as i32 + 1 + k as i32, n.to_string())).collect();
-    let setup = |name, arch, mode, registers, stack, arguments: &[usize], link| Setup { name, arch, mode, model: None, registers, stack, arguments: arguments.to_vec(), link };
+    let setup = |name, arch, mode, registers, stack, arguments: &[usize], link| Setup {
+        name,
+        arch,
+        mode,
+        model: None,
+        registers,
+        stack,
+        arguments: arguments.to_vec(),
+        link,
+    };
     vec![
         setup("x86", Arch::X86, Mode::MODE_32, small, 4, &[], None),
         setup("x64", Arch::X86, Mode::MODE_64, large, 4, &[7, 6, 2], None),
@@ -173,7 +182,11 @@ fn p_code_does_what_the_processor_does() {
                     Some(l) => registers[l] = if s.name == "thumb" { END | 1 } else { END },
                     None => words.push(END),
                 }
-                if s.arguments.is_empty() { words.extend(&args) } else { s.arguments.iter().zip(&args).for_each(|(r, a)| registers[*r] = *a) }
+                if s.arguments.is_empty() {
+                    words.extend(&args)
+                } else {
+                    s.arguments.iter().zip(&args).for_each(|(r, a)| registers[*r] = *a)
+                }
                 for (k, w) in words.iter().enumerate() {
                     let n = word as usize;
                     let b = if big { w.to_be_bytes()[8 - n..].to_vec() } else { w.to_le_bytes()[..n].to_vec() };

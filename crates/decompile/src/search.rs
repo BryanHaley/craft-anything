@@ -8,8 +8,8 @@ use crate::moves::{self, Done, Move};
 use crate::program::Program;
 use crate::raise::Choices;
 use crate::score::Score;
-use crate::split::Split;
 use crate::seen::with_callees;
+use crate::split::Split;
 use crate::tree::Source;
 use crate::types::Types;
 use crate::{CHOICES, Destructors, in_parallel, print};
@@ -115,7 +115,11 @@ pub fn fronted(s: &Split, entries: &[u32]) -> Vec<(u32, Result<Score, String>)> 
     }
     let results = s.compiler.compile_each(&units, &|k, r| match r {
         Ok(o) => s.score(of[k], &o).ok_or_else(|| "the function isn't in what was compiled".to_string()),
-        Err(f) => Err(f.errors.first().map(|(l, m)| format!("{l}: {m} | {}", units[k].text.lines().nth((*l as usize).saturating_sub(1)).unwrap_or(""))).unwrap_or_default()),
+        Err(f) => Err(f
+            .errors
+            .first()
+            .map(|(l, m)| format!("{l}: {m} | {}", units[k].text.lines().nth((*l as usize).saturating_sub(1)).unwrap_or("")))
+            .unwrap_or_default()),
     });
     out.extend(of.iter().copied().zip(results));
     out
@@ -216,7 +220,8 @@ impl Job {
         }
         let first = self.found.score.as_ref().map_or(0.0, |s| s.first as f32 / self.size.max(1) as f32);
         let spread = 0.3 + 0.3 * self.idle as f32;
-        let mut places: Vec<(f32, Move)> = moves::places(&here).into_iter().map(|(m, far)| ((far - first).abs() + (self.next() % 1000) as f32 / 1000.0 * spread, m)).collect();
+        let mut places: Vec<(f32, Move)> =
+            moves::places(&here).into_iter().map(|(m, far)| ((far - first).abs() + (self.next() % 1000) as f32 / 1000.0 * spread, m)).collect();
         places.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, m) in &places {
             let mut m = *m;
@@ -256,7 +261,12 @@ impl Job {
                     }
                 }
             }
-            let after = if !self.callees.is_empty() && spare % 4 == 0 { let n = self.next(); other(&after, &self.callees, n) } else { after.clone() };
+            let after = if !self.callees.is_empty() && spare.is_multiple_of(4) {
+                let n = self.next();
+                other(&after, &self.callees, n)
+            } else {
+                after.clone()
+            };
             if done.len() > 1
                 && let Some(text) = dressed(print::print(p, types, &now), &after, known)
                 && self.seen.insert(hash(&text))
@@ -272,7 +282,7 @@ impl Job {
     fn again(&mut self, turn: usize) {
         self.idle = 0;
         self.found.after = Vec::new();
-        self.here = if turn % 2 == 0 { self.best.clone() } else { self.draft.clone() };
+        self.here = if turn.is_multiple_of(2) { self.best.clone() } else { self.draft.clone() };
     }
 
     /// Take the best of what a round found.
@@ -329,7 +339,8 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
     let drafts = in_parallel(entries, |e, l| {
         let mut seen = HashSet::new();
         let mut all = Vec::new();
-        for (c, objects) in readings() {
+        // With no time, each function is written the likeliest way only.
+        for (c, objects) in readings().into_iter().take(if limits.time.is_zero() { 1 } else { usize::MAX }) {
             if let Some(x) = crate::source(s, e, l, &destructors, c, objects) {
                 let text = print::print(&s.program, &types, &x);
                 if seen.insert(hash(&text)) {
@@ -348,7 +359,18 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             tries.push(Try { job: jobs.len(), text, moves: Vec::new(), after: Vec::new() });
             sources.push(x);
         }
-        jobs.push(Job { found, best: here.clone(), draft: here.clone(), here, seen, idle: 0, random: 0x9e37_79b9_7f4a_7c15 ^ (u64::from(e) << 8), good: Vec::new(), size: s.target(e).len(), callees: inner.get(&e).cloned().unwrap_or_default() });
+        jobs.push(Job {
+            found,
+            best: here.clone(),
+            draft: here.clone(),
+            here,
+            seen,
+            idle: 0,
+            random: 0x9e37_79b9_7f4a_7c15 ^ (u64::from(e) << 8),
+            good: Vec::new(),
+            size: s.target(e).len(),
+            callees: inner.get(&e).cloned().unwrap_or_default(),
+        });
     }
     let mut compiled = tries.len();
     let results = measure(s, &jobs, &tries);
@@ -373,7 +395,10 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
     let (mut turns, mut stood, mut same) = (0, (0, 0), 0);
     loop {
         if limits.time > Duration::ZERO && start.elapsed() < limits.time && same < TURNS && !jobs.iter().any(|j| j.open(limits)) {
-            let now = (jobs.iter().filter(|j| j.found.exact()).count(), jobs.iter().filter_map(|j| j.found.score.as_ref()).map(|n| u64::from(n.matched)).sum::<u64>());
+            let now = (
+                jobs.iter().filter(|j| j.found.exact()).count(),
+                jobs.iter().filter_map(|j| j.found.score.as_ref()).map(|n| u64::from(n.matched)).sum::<u64>(),
+            );
             same = if now == stood { same + 1 } else { 0 };
             stood = now;
             jobs.iter_mut().filter(|j| !j.found.exact()).for_each(|j| j.again(turns));
@@ -384,7 +409,13 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         if !go || left == 0 || start.elapsed() > limits.time {
             break;
         }
-        let tries: Vec<Try> = jobs.par_iter_mut().enumerate().with_max_len(1).filter(|(_, j)| j.open(limits)).flat_map_iter(|(k, j)| j.tries(&s.program, &types, k, limits.each, &known)).collect();
+        let tries: Vec<Try> = jobs
+            .par_iter_mut()
+            .enumerate()
+            .with_max_len(1)
+            .filter(|(_, j)| j.open(limits))
+            .flat_map_iter(|(k, j)| j.tries(&s.program, &types, k, limits.each, &known))
+            .collect();
         let mut better: Vec<Better> = jobs.iter().map(|_| Vec::new()).collect();
         for part in tries.chunks(4800) {
             // Time may be up in the middle of a long round.
@@ -414,7 +445,14 @@ fn callees(s: &Split, entries: &[u32], destructors: &Destructors, types: &Types)
     let mut inner: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for e in entries {
         let Some(f) = s.program.functions.get(e) else { continue };
-        let called: BTreeSet<u32> = s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_short_or_near()).map(iced_x86::Instruction::near_branch32).filter(|t| t != e && own.contains(t) && s.program.functions.contains_key(t)).collect();
+        let called: BTreeSet<u32> = s
+            .program
+            .instructions(f)
+            .iter()
+            .filter(|i| i.is_call_near() || i.is_jmp_short_or_near())
+            .map(iced_x86::Instruction::near_branch32)
+            .filter(|t| t != e && own.contains(t) && s.program.functions.contains_key(t))
+            .collect();
         inner.insert(*e, called.into_iter().collect());
     }
     let all: Vec<u32> = inner.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().filter(|e| s.target(*e).len() <= 150).collect();

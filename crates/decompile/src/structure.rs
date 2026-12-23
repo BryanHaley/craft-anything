@@ -62,7 +62,17 @@ impl Around {
 }
 
 pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
-    let mut s = Shaper { p, b: r.blocks.clone(), edges: r.edges.clone(), joins: Vec::new(), dominators: Vec::new(), loops: BTreeMap::new(), done: HashSet::new(), wanted: BTreeSet::new(), budget: 4000 };
+    let mut s = Shaper {
+        p,
+        b: r.blocks.clone(),
+        edges: r.edges.clone(),
+        joins: Vec::new(),
+        dominators: Vec::new(),
+        loops: BTreeMap::new(),
+        done: HashSet::new(),
+        wanted: BTreeSet::new(),
+        budget: 4000,
+    };
     s.join_conditions();
     s.dominators = dominators(&s.b);
     s.joins = joins(&s.b);
@@ -208,9 +218,9 @@ impl Shaper<'_> {
                     continue;
                 }
                 // What takes `a` on to the second test.
-                let go = if falls { ca.clone().not() } else { ca.clone() };
+                let go = if falls { ca.clone().opposite() } else { ca.clone() };
                 if *y2 == other {
-                    return Some((a, next, Out::If(Expr::bin(Bin::Either, go.not(), cb.clone()), other, *n2)));
+                    return Some((a, next, Out::If(Expr::bin(Bin::Either, go.opposite(), cb.clone()), other, *n2)));
                 }
                 if *n2 == other {
                     return Some((a, next, Out::If(Expr::bin(Bin::Both, go, cb.clone()), *y2, other)));
@@ -354,7 +364,7 @@ impl Shaper<'_> {
         }
         if around.leaves(no) {
             self.walk(Some(no), around, &mut first);
-            out.push(Stmt::If(c.not(), first, Vec::new()));
+            out.push(Stmt::If(c.opposite(), first, Vec::new()));
             out.extend(second);
             return Some(yes);
         }
@@ -367,10 +377,10 @@ impl Shaper<'_> {
             } else if first.is_empty() {
                 out.push(Stmt::If(c, second, Vec::new()));
             } else if second.is_empty() || ends(&first) {
-                out.push(Stmt::If(c.not(), first, Vec::new()));
+                out.push(Stmt::If(c.opposite(), first, Vec::new()));
                 out.extend(second);
             } else {
-                out.push(Stmt::If(c.not(), first, second));
+                out.push(Stmt::If(c.opposite(), first, second));
             }
             return Some(yes);
         }
@@ -382,7 +392,7 @@ impl Shaper<'_> {
         if first.is_empty() {
             out.push(Stmt::If(c, second, Vec::new()));
         } else {
-            out.push(Stmt::If(c.not(), first, second));
+            out.push(Stmt::If(c.opposite(), first, second));
         }
         end
     }
@@ -397,7 +407,7 @@ impl Shaper<'_> {
             && (yes == h || no == h)
             && (Some(yes) == follow || Some(no) == follow)
         {
-            let c = if yes == h { c } else { c.not() };
+            let c = if yes == h { c } else { c.opposite() };
             let mut body = Vec::new();
             if latch != h {
                 let next = self.b[latch].body.is_empty().then_some(latch);
@@ -411,7 +421,9 @@ impl Shaper<'_> {
                 body.push(Stmt::Label(self.b[latch].start));
                 body.extend(self.b[latch].body.clone());
             }
-            while matches!(body.last(), Some(Stmt::Continue)) || matches!(body.last(), Some(Stmt::Label(_))) && matches!(body.iter().rev().nth(1), Some(Stmt::Continue)) {
+            while matches!(body.last(), Some(Stmt::Continue))
+                || matches!(body.last(), Some(Stmt::Label(_))) && matches!(body.iter().rev().nth(1), Some(Stmt::Continue))
+            {
                 body.pop();
             }
             let back = self.edge(latch, h);
@@ -422,7 +434,7 @@ impl Shaper<'_> {
             } else {
                 let mut stop = away;
                 stop.push(Stmt::Break);
-                body.push(Stmt::If(c.not(), stop, Vec::new()));
+                body.push(Stmt::If(c.opposite(), stop, Vec::new()));
                 body.extend(back);
                 out.push(Stmt::Loop(Loop::Forever, Expr::num(1), body));
             }
@@ -439,7 +451,7 @@ impl Shaper<'_> {
             && self.edge(h, yes).is_empty()
             && self.edge(h, no).is_empty()
         {
-            let (c, into) = if Some(yes) == follow { (c.not(), no) } else { (c, yes) };
+            let (c, into) = if Some(yes) == follow { (c.opposite(), no) } else { (c, yes) };
             self.walk(Some(into), &inner, &mut body);
             if matches!(body.last(), Some(Stmt::Continue)) {
                 body.pop();

@@ -46,8 +46,13 @@ impl Guard {
     pub fn read(p: &Program, f: &Function, shape: &Shape) -> Option<Self> {
         let code = p.instructions(f);
         let first = code.iter().take(14);
-        let handler = first.clone().find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32 && p.exceptions.contains_key(&i.immediate32()))?.immediate32();
-        let outside = first.clone().find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() != OpKind::Register && i.op_count() > 0 && i.immediate(0) as u32 == u32::MAX)?;
+        let handler = first
+            .clone()
+            .find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32 && p.exceptions.contains_key(&i.immediate32()))?
+            .immediate32();
+        let outside = first
+            .clone()
+            .find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() != OpKind::Register && i.op_count() > 0 && i.immediate(0) as u32 == u32::MAX)?;
         let state = shape.depth.get(&outside.ip32())? - 4;
         let table = p.exceptions.get(&handler)?;
         let states = table.unwind.iter().map(|(to, at)| (*to, if *at == 0 { None } else { Some(act(p, *at, state + 4)) })).collect();
@@ -81,7 +86,8 @@ fn act(p: &Program, at: u32, ebp: i32) -> Act {
             break;
         }
     }
-    let slot = |i: &iced_x86::Instruction| (i.memory_base() == Register::EBP && i.memory_index() == Register::None).then(|| ebp + i.memory_displacement32() as i32);
+    let slot =
+        |i: &iced_x86::Instruction| (i.memory_base() == Register::EBP && i.memory_index() == Register::None).then(|| ebp + i.memory_displacement32() as i32);
     let Some(first) = code.first() else { return Act::Other };
     let Some(place) = slot(first) else { return Act::Other };
     let jump = |k: usize| code.get(k).filter(|i| i.is_jmp_short_or_near()).map(|i| i.near_branch32());
@@ -91,7 +97,10 @@ fn act(p: &Program, at: u32, ebp: i32) -> Act {
             if let Some(d) = jump(1) {
                 return Act::Destroy(Place::Held(place, 0), d);
             }
-            let Some(i) = code.get(1).filter(|i| i.op0_register() == Register::ECX && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory) else { return Act::Other };
+            let Some(i) = code.get(1).filter(|i| i.op0_register() == Register::ECX && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory)
+            else {
+                return Act::Other;
+            };
             let n = i.immediate(1) as i32;
             match (i.mnemonic(), jump(2)) {
                 (Mnemonic::Add, Some(d)) => Act::Destroy(Place::Held(place, n), d),
@@ -195,7 +204,15 @@ impl Matcher<'_> {
                 x.size == y.size && at.iter().any(|a| self.same(f, x.ins[0], *a, depth + 1))
             }
             (Kind::Const(a), Kind::Const(b)) => a == b,
-            (Kind::Call(a), Kind::Call(b)) => a.target == b.target && a.slot == b.slot && (all(f) || a.target != Target::Pointer && x.ins.get(1..).is_some_and(|i| i.len() + 1 == y.ins.len() && i.iter().zip(&y.ins[1..]).all(|(a, b)| self.same(f, *a, *b, depth + 1)))),
+            (Kind::Call(a), Kind::Call(b)) => {
+                a.target == b.target
+                    && a.slot == b.slot
+                    && (all(f)
+                        || a.target != Target::Pointer
+                            && x.ins
+                                .get(1..)
+                                .is_some_and(|i| i.len() + 1 == y.ins.len() && i.iter().zip(&y.ins[1..]).all(|(a, b)| self.same(f, *a, *b, depth + 1))))
+            }
             (Kind::Op(a), Kind::Op(b)) if a == b && x.size == y.size => {
                 let before = f.same.clone();
                 all(f) || {
@@ -284,7 +301,11 @@ impl Matcher<'_> {
 
     fn opposite(&self, f: &mut Found, d: Id, c: Id) -> bool {
         let (x, y) = (self.d.node(d), self.s.node(c));
-        let turned = matches!((&x.kind, &y.kind), (Kind::Op(OpCode::Int(IntOp::Equal)), Kind::Op(OpCode::Int(IntOp::NotEqual))) | (Kind::Op(OpCode::Int(IntOp::NotEqual)), Kind::Op(OpCode::Int(IntOp::Equal))));
+        let turned = matches!(
+            (&x.kind, &y.kind),
+            (Kind::Op(OpCode::Int(IntOp::Equal)), Kind::Op(OpCode::Int(IntOp::NotEqual)))
+                | (Kind::Op(OpCode::Int(IntOp::NotEqual)), Kind::Op(OpCode::Int(IntOp::Equal)))
+        );
         if turned {
             return x.ins.iter().zip(&y.ins).all(|(a, b)| self.same(f, *a, *b, 0));
         }
@@ -459,13 +480,17 @@ fn collapse(s: &mut Ssa, first: usize, f: &Found) -> bool {
 /// Whether something that's left needs a value from what was taken out.
 fn used(s: &Ssa, region: &BTreeSet<usize>, gone: &[(usize, Id)]) -> bool {
     let live = s.live();
-    s.nodes.iter().enumerate().any(|(k, n)| live[k] && (region.contains(&(n.block as usize)) && !matches!(n.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Entry(_)) || gone.iter().any(|g| g.1 as usize == k)))
+    s.nodes.iter().enumerate().any(|(k, n)| {
+        live[k]
+            && (region.contains(&(n.block as usize)) && !matches!(n.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Entry(_))
+                || gone.iter().any(|g| g.1 as usize == k))
+    })
 }
 
 /// Replace each stored state by what it says ended and what it says began.
 fn marks(s: &mut Ssa, g: &Guard, skip: &BTreeSet<usize>, into: &[i32]) {
-    for b in 0..s.blocks.len() {
-        let mut now = into[b];
+    for (b, start) in into.iter().enumerate().take(s.blocks.len()) {
+        let mut now = *start;
         let mut effects = Vec::new();
         for e in s.blocks[b].effects.clone() {
             let Kind::State(to) = s.node(e).kind else {

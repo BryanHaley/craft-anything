@@ -1,10 +1,11 @@
 //! Running the original's compiler on what the decompiler wrote.
 
 use crate::object::Object;
+use craft_anything_platform::process::Process;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// How to run a compiler of the Visual C++ kind.
 #[derive(Debug, Clone)]
@@ -43,7 +44,13 @@ impl Compiler {
         // The compiler waits for the disk about half the time.
         let threads = 2 * std::thread::available_parallelism().map_or(4, usize::from);
         let per = units.len().div_ceil(threads).clamp(1, 48);
-        let go = || units.par_chunks(per).enumerate().flat_map_iter(|(k, c)| self.run(c).into_iter().enumerate().map(|(i, r)| f(k * per + i, r)).collect::<Vec<_>>()).collect();
+        let go = || {
+            units
+                .par_chunks(per)
+                .enumerate()
+                .flat_map_iter(|(k, c)| self.run(c).into_iter().enumerate().map(|(i, r)| f(k * per + i, r)).collect::<Vec<_>>())
+                .collect()
+        };
         match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
             Ok(p) => p.install(go),
             Err(_) => go(),
@@ -66,17 +73,20 @@ impl Compiler {
         let include: Vec<String> = self.include.iter().map(|p| p.display().to_string()).collect();
         let bin = self.program.parent().map(Path::to_path_buf).unwrap_or_default();
         let path = std::env::var("PATH").unwrap_or_default();
-        let out = Command::new(&self.program)
+        let out = Process::new(&self.program)
             .args(["/nologo", "/c", "/w"])
             .args(&self.flags)
             .args(&names)
-            .current_dir(&dir)
+            .cwd(&dir)
             .env("INCLUDE", include.join(";"))
             .env("PATH", format!("{};{path}", bin.display()))
-            .output();
+            // Some source sends an old compiler round and round.
+            .timeout(Duration::from_secs(300))
+            .stdout_cap(4 << 20)
+            .run();
         let text = match &out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Err(e) => format!("{}: {e}", self.program.display()),
+            Ok(o) => o.stdout_text(),
+            Err(e) => format!("{}: {}", self.program.display(), e.message),
         };
         let res = (0..units.len())
             .map(|i| {

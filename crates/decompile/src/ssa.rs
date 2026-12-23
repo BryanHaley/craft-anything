@@ -93,9 +93,20 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub enum End {
     To(usize),
-    If { cond: Id, yes: usize, no: usize },
-    Switch { value: Id, to: Vec<usize> },
-    Return { eax: Id, edx: Id, st0: Id },
+    If {
+        cond: Id,
+        yes: usize,
+        no: usize,
+    },
+    Switch {
+        value: Id,
+        to: Vec<usize>,
+    },
+    Return {
+        eax: Id,
+        edx: Id,
+        st0: Id,
+    },
     /// A jump to another function, which returns for this one.
     Tail(Id),
     Stop,
@@ -151,7 +162,16 @@ const ST_STEP: u32 = 0x10;
 impl Regs {
     pub fn new(l: &Lifter) -> Option<Self> {
         let g = |n: &str| l.register(n).map(|v| v.offset as u32);
-        Some(Self { eax: g("EAX")?, ecx: g("ECX")?, edx: g("EDX")?, esp: g("ESP")?, ebp: g("EBP")?, st0: g("ST0")?, fs: g("FS_OFFSET")?, status: g("FPUStatusWord")? })
+        Some(Self {
+            eax: g("EAX")?,
+            ecx: g("ECX")?,
+            edx: g("EDX")?,
+            esp: g("ESP")?,
+            ebp: g("EBP")?,
+            st0: g("ST0")?,
+            fs: g("FS_OFFSET")?,
+            status: g("FPUStatusWord")?,
+        })
     }
 
     /// The whole register a piece belongs to, and how far into it the piece is.
@@ -266,11 +286,23 @@ fn blocks(p: &Program, f: &Function, code: &[Instruction]) -> Vec<Block> {
         match i.flow_control() {
             FlowControl::ConditionalBranch => vec![i.near_branch32(), i.next_ip32()],
             FlowControl::UnconditionalBranch => vec![i.near_branch32()],
-            FlowControl::IndirectBranch => table_of(i).map(|t| (0..f.tables.get(&t).copied().unwrap_or(0)).filter_map(|n| p.image.u32(t + 4 * n)).collect()).unwrap_or_default(),
+            FlowControl::IndirectBranch => {
+                table_of(i).map(|t| (0..f.tables.get(&t).copied().unwrap_or(0)).filter_map(|n| p.image.u32(t + 4 * n)).collect()).unwrap_or_default()
+            }
             _ => Vec::new(),
         }
     };
-    let ends = |i: &Instruction| matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception);
+    let ends = |i: &Instruction| {
+        matches!(
+            i.flow_control(),
+            FlowControl::ConditionalBranch
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Return
+                | FlowControl::Interrupt
+                | FlowControl::Exception
+        )
+    };
     let mut leaders: BTreeSet<u32> = BTreeSet::from([f.entry]);
     for i in code {
         if ends(i) {
@@ -433,7 +465,9 @@ impl Ssa {
             OpCode::Copy if asize == size => Some(a),
             OpCode::Int(IntOp::Extension(_)) if asize == size => Some(a),
             OpCode::Int(IntOp::Extension(k)) => match akind {
-                Kind::Op(OpCode::Int(IntOp::Extension(j))) if j == k || j == Unsigned => Some(self.derived(OpCode::Int(IntOp::Extension(j)), vec![sub(self, 0)?], size, id)),
+                Kind::Op(OpCode::Int(IntOp::Extension(j))) if j == k || j == Unsigned => {
+                    Some(self.derived(OpCode::Int(IntOp::Extension(j)), vec![sub(self, 0)?], size, id))
+                }
                 _ => None,
             },
             OpCode::Float(FloatOp::FloatToFloat) => {
@@ -505,7 +539,9 @@ impl Ssa {
                         }
                         (sign == Unsigned && k >= xs).then(|| self.number(0, size, id))
                     }
-                    Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_)))) if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) => {
+                    Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_))))
+                        if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) =>
+                    {
                         let parts: Vec<Id> = ains.iter().map(|x| self.piece_of(self.resolve(*x), 0, size, id)).collect();
                         Some(self.derived(OpCode::Int(o), parts, size, id))
                     }
@@ -516,8 +552,14 @@ impl Ssa {
                             let x = self.resolve(*x);
                             let n = self.nodes[x as usize].clone();
                             let part = match n.kind {
-                                Kind::Op(OpCode::Int(IntOp::Extension(t))) if (t == s || t == Unsigned && s == Unsigned) && self.nodes[self.resolve(n.ins[0]) as usize].size == 4 => self.resolve(n.ins[0]),
-                                Kind::Const(c) if (s == Signed && signed(c, 8) == signed(c, 4)) || (s == Unsigned && c <= u64::from(u32::MAX)) => self.number(c, 4, id),
+                                Kind::Op(OpCode::Int(IntOp::Extension(t)))
+                                    if (t == s || t == Unsigned && s == Unsigned) && self.nodes[self.resolve(n.ins[0]) as usize].size == 4 =>
+                                {
+                                    self.resolve(n.ins[0])
+                                }
+                                Kind::Const(c) if (s == Signed && signed(c, 8) == signed(c, 4)) || (s == Unsigned && c <= u64::from(u32::MAX)) => {
+                                    self.number(c, 4, id)
+                                }
                                 _ => return None,
                             };
                             parts.push(part);
@@ -669,7 +711,12 @@ impl Ssa {
             return true;
         }
         let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-        x.kind == y.kind && x.size == y.size && depth < 4 && matches!(x.kind, Kind::Const(_) | Kind::Op(OpCode::Subpiece)) && x.ins.len() == y.ins.len() && x.ins.iter().zip(&y.ins).all(|(p, q)| self.alike(*p, *q, depth + 1))
+        x.kind == y.kind
+            && x.size == y.size
+            && depth < 4
+            && matches!(x.kind, Kind::Const(_) | Kind::Op(OpCode::Subpiece))
+            && x.ins.len() == y.ins.len()
+            && x.ins.iter().zip(&y.ins).all(|(p, q)| self.alike(*p, *q, depth + 1))
     }
 
     pub fn is_bool(&self, id: Id) -> bool {
@@ -735,7 +782,9 @@ impl Ssa {
                 _ => continue,
             };
             let Kind::Op(OpCode::Int(IntOp::LessThan(sign))) = l.kind else { continue };
-            let same = |s: &Self| (0..2).all(|k| s.resolve(e.ins[k]) == s.resolve(l.ins[k]) || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k])));
+            let same = |s: &Self| {
+                (0..2).all(|k| s.resolve(e.ins[k]) == s.resolve(l.ins[k]) || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k])))
+            };
             if !same(self) {
                 continue;
             }
@@ -756,7 +805,10 @@ impl Ssa {
         let not = |s: &mut Self, x: Id| if equal { s.derived(OpCode::Bool(BoolOp::Negate), vec![x], 1, id) } else { x };
         // Less than, from the sign and the overflow of a difference.
         for (o, s, os) in [(&na, &nb, b), (&nb, &na, a)] {
-            if o.kind == Kind::Op(OpCode::Int(IntOp::Borrow)) && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) && self.constant(s.ins[1]) == Some(0) {
+            if o.kind == Kind::Op(OpCode::Int(IntOp::Borrow))
+                && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed)))
+                && self.constant(s.ins[1]) == Some(0)
+            {
                 let _ = os;
                 let d = self.node(s.ins[0]).clone();
                 if d.kind == Kind::Op(OpCode::Int(IntOp::Subtract)) || d.addr == o.addr {
@@ -800,7 +852,9 @@ impl Ssa {
         // The parity of the bits kept.
         let mut parity = false;
         let mut from = n.clone();
-        if one == 1 && let Kind::Op(OpCode::Popcount) = self.node(n.ins[0]).kind {
+        if one == 1
+            && let Kind::Op(OpCode::Popcount) = self.node(n.ins[0]).kind
+        {
             parity = true;
             from = self.node(self.node(n.ins[0]).ins[0]).clone();
             if from.kind == and && self.constant(from.ins[1]) == Some(0xff) {
@@ -850,7 +904,9 @@ impl Ssa {
         let Kind::Op(op) = n.kind else { return None };
         match op {
             OpCode::Float(FloatOp::LessThan) => Some((id, id)),
-            OpCode::Subpiece | OpCode::Int(IntOp::Extension(_) | IntOp::ShiftLeft | IntOp::Bitwise(_)) | OpCode::Bool(_) | OpCode::Piece => n.ins.iter().rev().find_map(|i| self.comparison(*i, depth + 1)),
+            OpCode::Subpiece | OpCode::Int(IntOp::Extension(_) | IntOp::ShiftLeft | IntOp::Bitwise(_)) | OpCode::Bool(_) | OpCode::Piece => {
+                n.ins.iter().rev().find_map(|i| self.comparison(*i, depth + 1))
+            }
             _ => None,
         }
     }
@@ -1008,10 +1064,14 @@ impl Ssa {
                         let wide = self.raw(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![small], 4, n.addr, n.block);
                         self.nodes[wide as usize].at = n.at;
                         self.moved[k] = wide;
-                        let ins = n.ins.iter().map(|i| {
-                            let i = self.resolve(*i);
-                            self.piece_of(i, 0, need[k], i)
-                        }).collect();
+                        let ins = n
+                            .ins
+                            .iter()
+                            .map(|i| {
+                                let i = self.resolve(*i);
+                                self.piece_of(i, 0, need[k], i)
+                            })
+                            .collect();
                         self.nodes[small as usize].ins = ins;
                         let b = n.block as usize;
                         for p in &mut self.blocks[b].phis {
@@ -1512,7 +1572,11 @@ impl Build<'_> {
                         // `jbe` after `test` says the comparison was of unsigned numbers, though
                         // it comes to the same as `je`.
                         let n = self.s.node(cond).clone();
-                        if matches!(i.mnemonic(), Mnemonic::Jbe | Mnemonic::Ja) && n.ins.len() == 2 && self.s.constant(n.ins[1]) == Some(0) && matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual))) {
+                        if matches!(i.mnemonic(), Mnemonic::Jbe | Mnemonic::Ja)
+                            && n.ins.len() == 2
+                            && self.s.constant(n.ins[1]) == Some(0)
+                            && matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual)))
+                        {
                             let r = self.put(Kind::Op(OpCode::Int(IntOp::LessThanOrEqual(IntSign::Unsigned))), n.ins, 1, addr);
                             cond = if i.mnemonic() == Mnemonic::Ja { self.put(Kind::Op(OpCode::Bool(BoolOp::Negate)), vec![r], 1, addr) } else { r };
                         }
@@ -1547,7 +1611,11 @@ impl Build<'_> {
             let Some(out) = o.out else { continue };
             let v = match o.code {
                 OpCode::Load => {
-                    if i.memory_segment() == Register::FS { self.put(Kind::Undef, Vec::new(), out.size, addr) } else { self.load(ins[0], out.size, addr) }
+                    if i.memory_segment() == Register::FS {
+                        self.put(Kind::Undef, Vec::new(), out.size, addr)
+                    } else {
+                        self.load(ins[0], out.size, addr)
+                    }
                 }
                 // A push of ST0 by `fstp` narrows; copies between the registers are only that.
                 code => self.put(Kind::Op(code), ins, out.size, addr),
@@ -1583,7 +1651,10 @@ impl Build<'_> {
                     if self.s.nodes[t as usize].size > v.size { self.part(t, 0, v.size, addr) } else { t }
                 }
                 None => {
-                    let inside = temps.iter().find(|(o, t)| **o < v.offset && v.offset + u64::from(v.size) <= **o + u64::from(self.s.node(**t).size)).map(|(o, t)| (*o, *t));
+                    let inside = temps
+                        .iter()
+                        .find(|(o, t)| **o < v.offset && v.offset + u64::from(v.size) <= **o + u64::from(self.s.node(**t).size))
+                        .map(|(o, t)| (*o, *t));
                     match inside {
                         Some((o, t)) => {
                             let t = self.s.resolve(t);
@@ -1621,7 +1692,14 @@ impl Build<'_> {
                 };
                 ins.push(to);
                 let (n, own) = self.shape.indirect.get(&addr).copied().unwrap_or((0, true));
-                let mut p = Proto { stack: n, pops: if own { 4 * n } else { 0 }, convention: if own { Convention::Stdcall } else { Convention::Cdecl }, gives: Gives::Int(4), returns: true, ..Proto::default() };
+                let mut p = Proto {
+                    stack: n,
+                    pops: if own { 4 * n } else { 0 },
+                    convention: if own { Convention::Stdcall } else { Convention::Cdecl },
+                    gives: Gives::Int(4),
+                    returns: true,
+                    ..Proto::default()
+                };
                 if tail {
                     p.stack = self.shapes.protos.get(&self.f.entry).map_or(0, |p| p.stack);
                     p.pops = 4 * p.stack;
@@ -1739,7 +1817,10 @@ impl Build<'_> {
             return true;
         }
         let (x, y) = (&self.s.nodes[a as usize], &self.s.nodes[b as usize]);
-        x.kind == y.kind && matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add))) && x.ins.len() == y.ins.len() && x.ins.iter().zip(&y.ins).all(|(p, q)| self.same_value(*p, *q))
+        x.kind == y.kind
+            && matches!(x.kind, Kind::Const(_) | Kind::Stack(_) | Kind::Load | Kind::Op(OpCode::Int(IntOp::Add)))
+            && x.ins.len() == y.ins.len()
+            && x.ins.iter().zip(&y.ins).all(|(p, q)| self.same_value(*p, *q))
     }
 
     /// The stack addresses used for anything but loading and storing right there.
@@ -1802,7 +1883,9 @@ impl Build<'_> {
 /// Whether a value is a number of the floating-point kind.
 pub fn is_float(n: &Node, regs: &Regs) -> bool {
     match &n.kind {
-        Kind::Op(OpCode::Float(o)) => !matches!(o, FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN | FloatOp::Truncate),
+        Kind::Op(OpCode::Float(o)) => {
+            !matches!(o, FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::IsNaN | FloatOp::Truncate)
+        }
         Kind::Gave(l) => *l == regs.st(0),
         _ => n.size == 10,
     }

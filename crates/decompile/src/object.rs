@@ -44,6 +44,8 @@ pub struct Object {
     sections: Vec<Section>,
     symbols: HashMap<u32, Symbol>,
     functions: BTreeMap<String, (i16, u32)>,
+    /// By a function's section, the section kept with it that destroys its objects.
+    cleanups: BTreeMap<i16, i16>,
 }
 
 impl Object {
@@ -51,12 +53,20 @@ impl Object {
         let b = &bytes;
         let (n, symptr, nsym) = (u16_at(b, 2)?, u32_at(b, 8)? as usize, u32_at(b, 12)?);
         let strings = symptr + 18 * nsym as usize;
-        let name = |o: usize| -> Option<String> { if u32_at(b, o)? == 0 { Some(text_at(b, strings + u32_at(b, o + 4)? as usize)) } else { Some(text_at(b.get(o..o + 8)?, 0)) } };
+        let name = |o: usize| -> Option<String> {
+            if u32_at(b, o)? == 0 { Some(text_at(b, strings + u32_at(b, o + 4)? as usize)) } else { Some(text_at(b.get(o..o + 8)?, 0)) }
+        };
         let mut sections = Vec::new();
         for i in 0..n as usize {
             let o = 20 + 40 * i;
             let flags = u32_at(b, o + 36)?;
-            let mut s = Section { size: u32_at(b, o + 16)?, raw: u32_at(b, o + 20)?, rel: u32_at(b, o + 24)?, nrel: u32::from(u16_at(b, o + 32)?), code: flags & 0x20 != 0 };
+            let mut s = Section {
+                size: u32_at(b, o + 16)?,
+                raw: u32_at(b, o + 20)?,
+                rel: u32_at(b, o + 24)?,
+                nrel: u32::from(u16_at(b, o + 32)?),
+                code: flags & 0x20 != 0,
+            };
             // More relocations than the header's field holds.
             if flags & 0x0100_0000 != 0 && s.nrel == 0xffff {
                 s.nrel = u32_at(b, s.rel as usize)?;
@@ -64,26 +74,44 @@ impl Object {
             sections.push(s);
         }
         let (mut symbols, mut functions, mut i) = (HashMap::new(), BTreeMap::new(), 0u32);
+        let mut cleanups = BTreeMap::new();
         while i < nsym {
             let o = symptr + 18 * i as usize;
             let s = Symbol { name: name(o)?, value: u32_at(b, o + 8)?, section: u16_at(b, o + 12)? as i16, kind: u16_at(b, o + 14)? };
             if s.section > 0 && s.kind == 0x20 && sections.get(s.section as usize - 1).is_some_and(|x| x.code) {
                 functions.insert(s.name.clone(), (s.section, s.value));
             }
+            // A section's own record says which other it goes with.
+            if s.name == ".text$x" && b.get(o + 17) == Some(&1) {
+                cleanups.insert(u16_at(b, o + 18 + 12)? as i16, s.section);
+            }
             symbols.insert(i, s);
             i += 1 + u32::from(*b.get(o + 17)?);
         }
-        Some(Self { sections, symbols, functions, bytes })
+        Some(Self { sections, symbols, functions, cleanups, bytes })
     }
 
     pub fn functions(&self) -> impl Iterator<Item = &str> {
         self.functions.keys().map(String::as_str)
     }
 
+    /// The code that destroys a function's objects when something throws, as one piece: it's in a
+    /// section of its own.
+    pub fn cleanup(&self, name: &str) -> Option<Compiled> {
+        let sec = *self.cleanups.get(&self.functions.get(name)?.0)?;
+        let s = self.sections.get(sec as usize - 1)?;
+        self.piece(sec, 0, s.size)
+    }
+
     pub fn function(&self, name: &str) -> Option<Compiled> {
         let (sec, start) = *self.functions.get(name)?;
         let s = self.sections.get(sec as usize - 1)?;
         let end = self.functions.values().filter(|(q, v)| *q == sec && *v > start).map(|x| x.1).min().unwrap_or(s.size);
+        self.piece(sec, start, end)
+    }
+
+    fn piece(&self, sec: i16, start: u32, end: u32) -> Option<Compiled> {
+        let s = self.sections.get(sec as usize - 1)?;
         let code = self.bytes.get((s.raw + start) as usize..(s.raw + end) as usize)?.to_vec();
         let mut refs = BTreeMap::new();
         for i in 0..s.nrel {

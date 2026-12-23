@@ -61,12 +61,16 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
         let common = |n: &str| ["memset", "memcpy", "strlen", "strcpy", "strcmp", "strcat", "memcmp", "abs", "fabs"].contains(&n);
         let theirs: BTreeSet<&str> = lines.iter().filter_map(|l| declared(l)).filter(|n| !common(n)).collect();
         // Members of the program's structures go by the same name in every file.
-        let members: BTreeSet<&str> = lines.iter().filter(|l| shared(l)).flat_map(|l| words(l)).filter(|w| w.0 && w.1.starts_with("sub_")).map(|w| w.1).collect();
+        let members: BTreeSet<&str> =
+            lines.iter().filter(|l| shared(l)).flat_map(|l| words(l)).filter(|w| w.0 && w.1.starts_with("sub_")).map(|w| w.1).collect();
         let helper = |w: &str| w.strip_prefix(['T', 'V']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         let renamed = |t: &str| -> String {
             words(t)
                 .flat_map(|(is, w)| {
-                    let other = is && !own.iter().any(|o| o == w) && !members.contains(w) && (w.starts_with("sub_") || helper(w) || w.starts_with("C_") || theirs.contains(w));
+                    let other = is
+                        && !own.iter().any(|o| o == w)
+                        && !members.contains(w)
+                        && (w.starts_with("sub_") || helper(w) || w.starts_with("C_") || theirs.contains(w));
                     [if other { "of_" } else { "" }, w, if other { own[0].get(3..).unwrap_or("") } else { "" }]
                 })
                 .collect()
@@ -88,7 +92,11 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
     }
     let mut top = String::new();
     // The caller's own definition is the first line that isn't a declaration.
-    let defined = caller.lines().find(|l| !l.is_empty() && !l.starts_with([' ', '#', '/', '{']) && !l.ends_with(';')).and_then(|l| words(l).find(|w| w.0 && w.1.starts_with("sub_"))).map_or("", |w| w.1);
+    let defined = caller
+        .lines()
+        .find(|l| !l.is_empty() && !l.starts_with([' ', '#', '/', '{']) && !l.ends_with(';'))
+        .and_then(|l| words(l).find(|w| w.0 && w.1.starts_with("sub_")))
+        .map_or("", |w| w.1);
     let mut before = true;
     for l in caller.split_inclusive('\n') {
         let line = l.trim_end();
@@ -98,7 +106,11 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
             && line.ends_with(';')
             && !line.starts_with(' ')
             && (have.contains(line) || {
-                let first = if let Some(s) = line.strip_prefix("struct ") { words(s).next() } else { words(line.split('(').next().unwrap_or("")).filter(|w| w.0).last() };
+                let first = if let Some(s) = line.strip_prefix("struct ") {
+                    words(s).next()
+                } else {
+                    words(line.split('(').next().unwrap_or("")).filter(|w| w.0).last()
+                };
                 first.is_some_and(|w| given.contains(w.1))
             });
         if !again && !(before && gathered(line, &mut classes, &given, defined)) {

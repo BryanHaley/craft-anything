@@ -55,10 +55,10 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
+mod first_pass;
 pub mod headers;
 pub(crate) mod hybrid;
 pub mod inside;
-mod first_pass;
 mod library;
 pub mod lookup;
 pub mod roadmap;

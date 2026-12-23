@@ -16,7 +16,9 @@ fn main() {
             Ok((ops, n)) => {
                 println!("{at:x} {n}");
                 for o in ops {
-                    let name = |v: &craft_anything_decompile::pcode::Varnode| names.iter().find(|r| r.0 == *v).map_or_else(|| format!("{:?}:{:x}:{}", v.space, v.offset, v.size), |r| r.1.clone());
+                    let name = |v: &craft_anything_decompile::pcode::Varnode| {
+                        names.iter().find(|r| r.0 == *v).map_or_else(|| format!("{:?}:{:x}:{}", v.space, v.offset, v.size), |r| r.1.clone())
+                    };
                     println!("    {} = {:?} {}", o.out.as_ref().map(name).unwrap_or_default(), o.code, o.ins.iter().map(name).collect::<Vec<_>>().join(", "));
                 }
                 from += n as usize;
