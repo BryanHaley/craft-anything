@@ -1620,7 +1620,7 @@ pub(super) fn tried_text(records: &Path, module: &str, entry: u64, current: Opti
         return told;
     }
     format!(
-        "\nWhat earlier answers changed in the C above, and how many instructions each matched (- the C above, + the answer). Don't give one of these again. Where several ways of writing the same lines have been tried and none is right, the answer isn't among them: write those lines in a way that isn't here.\n{told}"
+        "\nWhat earlier answers changed in the C above, and how many instructions each matched (- the C above, + the answer). Don't give one of these again. Where several ways of writing the same lines have been tried and none is right, the answer isn't among them: write those lines in a way that isn't here.\n{told}\nThose are parts of it only. Answer with the whole function, from its declarations and its first line, with its variables, to its last brace, and no + or - before a line."
     )
 }
 
@@ -2780,6 +2780,7 @@ mod tests {
         keep(&now.replace("memcpy(a, b, 12)", "a[2] = b[2]"), &scored(6, vec!["g".into()]));
         keep(&format!("static __inline void Copy(T *d, T *s) {{ *d = *s; }}\n{}", now.replace("memcpy(a, b, 12)", "Copy(a, b)")), &scored(5, Vec::new()));
         let told = tried_text(d.path(), "a.exe", 0x10, Some(now));
+        assert!(told.trim_end().rsplit('\n').next().is_some_and(|l| l.contains("whole function")), "what is asked comes last: {told}");
         let (helper, other) = (told.find("+ static __inline void Copy"), told.find("a[1] = b[1]"));
         assert!(helper.is_some() && helper < other && told.contains("5 of 9") && !told.contains("a[2]"), "{told}");
         assert!(tried_text(d.path(), "a.exe", 0x20, Some(now)).is_empty() && tried_text(d.path(), "a.exe", 0x10, None).is_empty());

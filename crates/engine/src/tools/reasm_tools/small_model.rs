@@ -1025,6 +1025,14 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     };
     if let Some(i) = all.iter().find(statement) {
         let line = c[i.start..].lines().next().unwrap_or_default().trim();
+        // With no first line of the function's at all, it isn't a brace that is wrong.
+        if !defined().any(|i| wanted.iter().any(|w| bare(&i.key) == *w)) {
+            return Err(format!(
+                "It starts in the middle of the function, at `{}`: the first line of {} is missing, with its variables. Answer with the whole function: its declarations, its first line and `{{`, its variables, then all of its statements to the last `}}`.",
+                c.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(line),
+                wanted.first().copied().unwrap_or("this function")
+            ));
+        }
         return Err(format!(
             "Its braces don't pair up: a `}}` closes the function before its end, so what comes after it, from `{line}`, is outside every function. Answer with the whole function again, each block closed once."
         ));
@@ -3111,6 +3119,8 @@ mod tests {
         // One without braces of its own would go among the declarations.
         let why = parse_answer("int f(int a)\n{\n  if (a) { g(); } }\n  if (a > 2) h();\n  return 1;\n}\n", &["f"]).unwrap_err();
         assert!(why.contains("braces") && why.contains("if (a > 2)"), "{why}");
+        let why = parse_answer("    Log(\"on\");\n  a = 2;\n  if (a) { g(); }\n  return 1;\n}\n", &["f"]).unwrap_err();
+        assert!(why.contains("in the middle") && why.contains("Log(") && !why.contains("braces"), "{why}");
         assert!(parse_answer("int f(int a)\n{\n  if (a) { g(); }\n  return 1;\n}\n", &["f"]).is_ok());
     }
 
