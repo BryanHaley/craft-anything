@@ -5,12 +5,12 @@
 //! in a local, fields copied one by one or as a structure. A value kept in a local across a call
 //! isn't always the same program; the original's instructions say which it was.
 
-use super::permuter::{Class, KEYWORDS, Kind, Rng, SCALARS, Tok, close_of, join, lex, locals, operand_back, operand_forward, precedence, said_of};
+use super::{Class, KEYWORDS, Kind, Rng, SCALARS, Tok, close_of, join, lex, locals, operand_back, operand_forward, precedence, said_of};
 use std::collections::BTreeMap;
 
 /// What names the C uses are declared as, where every declaration of a name agrees.
 #[derive(Debug, Default)]
-pub(super) struct Types {
+pub struct Types {
     /// A structure's member, to its type.
     members: BTreeMap<String, String>,
     /// A function, to what it returns.
@@ -40,7 +40,7 @@ const NOT_TYPE: &[&str] = &[
 
 impl Types {
     /// Read from `declarations` (matched.h's text) and the answer's own.
-    pub(super) fn of(declarations: &str, code: &str) -> Types {
+    pub fn of(declarations: &str, code: &str) -> Types {
         let mut t = Types::default();
         for text in [declarations, code] {
             let (toks, _) = lex(text);
@@ -312,7 +312,7 @@ fn fresh(toks: &[Tok], stem: &str) -> String {
 
 /// Make one rewrite of `kind` in the body `(open, close)` of `toks`: what it did, or None when it
 /// found nothing to do.
-pub(super) fn rewrite(toks: &mut Vec<Tok>, (open, close): (usize, usize), kind: Kind, types: &Types, rng: &mut Rng) -> Option<String> {
+pub fn rewrite(toks: &mut Vec<Tok>, (open, close): (usize, usize), kind: Kind, types: &Types, rng: &mut Rng) -> Option<String> {
     match kind {
         Kind::Flow => {
             let n = rng.below(5);
@@ -413,7 +413,7 @@ fn one_exit(toks: &mut Vec<Tok>, open: usize) -> Option<String> {
         return None;
     }
     // The type before the function's name.
-    let params = (0..open).rev().find(|&k| toks[k].text == ")").and_then(|c| super::permuter::open_of(toks, c))?;
+    let params = (0..open).rev().find(|&k| toks[k].text == ")").and_then(|c| super::open_of(toks, c))?;
     let mut name = params.checked_sub(1)?;
     while name >= 2 && toks[name - 1].text == "::" {
         name -= 2;
@@ -931,7 +931,7 @@ fn product(toks: &[Tok], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rebuild::permuter::rewrite as one;
+    use crate::rewrite::rewrite as one;
 
     const HEAD: &str = "struct V { float x, y, z; };\nstruct N { struct N *next; int key; };\nstruct S { int a, b; struct V p; struct V q; struct N *list; int arr[4]; };\nint __cdecl g(int);\nvoid done(void);\ntypedef int (*Handler)(int);\n";
 

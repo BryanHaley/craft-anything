@@ -51,7 +51,6 @@ mod locate;
 pub mod notes;
 mod output;
 mod permuter;
-mod permuter_shapes;
 pub mod project;
 pub mod question;
 mod queued_request;

@@ -2,11 +2,16 @@
 //!
 //! Each round changes a few places in what's best so far, compiles every change with the
 //! original's compiler, and keeps the best. Nothing kept ever scores lower than the first draft.
+//!
+//! Changes come from two places: moves on the source tree ([`moves`]), and rewrites of the printed
+//! text ([`crate::rewrite`]), which are tried when the moves lead nowhere. The tree doesn't know
+//! what a rewrite did, so the best of each is kept, and the better of the two is what's found.
 
 use crate::compiler::Unit;
 use crate::moves::{self, Done, Move};
 use crate::program::Program;
 use crate::raise::Choices;
+use crate::rewrite::{Near, Rng, Step, Version, Walk};
 use crate::score::Score;
 use crate::seen::with_callees;
 use crate::split::Split;
@@ -47,6 +52,8 @@ pub struct Found {
     pub tries: usize,
     /// The moves that made it better.
     pub moves: Vec<Move>,
+    /// The rewrites of its text that made it better still, in words.
+    pub rewrites: Vec<String>,
     /// Callees whose source goes in front of it.
     pub after: Vec<u32>,
 }
@@ -68,9 +75,19 @@ struct Job {
     /// The source of the best, and of the first draft, to start again from.
     best: Source,
     draft: Source,
+    /// What the best source scores. A rewrite of the text may have done better.
+    stands: Option<Score>,
+    /// The instructions of what's found.
+    code: u64,
+    /// The rewriting of the text, once it began, and whether it's its turn.
+    walk: Option<Walk>,
+    writing: bool,
     seen: HashSet<u64>,
     idle: u32,
     random: u64,
+    /// The callees in front where the search stands, and the moves that led to the best source.
+    stood: Vec<u32>,
+    made: Vec<Move>,
     /// Changes that each did some good in the last round.
     good: Vec<Vec<Move>>,
     size: usize,
@@ -83,9 +100,14 @@ struct Try {
     text: String,
     moves: Vec<Move>,
     after: Vec<u32>,
+    /// The rewrite of the text it is, when it's one.
+    version: Option<Version>,
 }
 
-type Better = Vec<(Score, Vec<Move>, String, Vec<u32>)>;
+/// A score, and which instructions got it.
+type Measured = (Score, u64);
+
+type Better = Vec<(Measured, Vec<Move>, String, Vec<u32>)>;
 
 /// Sources good enough to stand in front of a caller.
 type Known = BTreeMap<u32, String>;
@@ -157,6 +179,11 @@ fn hash(t: &str) -> u64 {
     h.finish()
 }
 
+/// How near, as the search over rewrites reads it: all of it only when it's exact.
+fn nearness((s, code): &Measured) -> Near {
+    Near { share: if s.exact { 2.0 } else { s.share() }, alike: s.strict_share() + f64::from(s.first) * 1e-6, code: *code }
+}
+
 /// Higher is better.
 type Worth = (bool, f64, f64, u32);
 
@@ -187,10 +214,47 @@ impl Job {
         !self.found.exact() && self.idle < limits.patience
     }
 
+    /// Rewrites of the text to try.
+    fn rewrites(&mut self, job: usize, each: usize) -> Vec<Try> {
+        let seed = self.next() as u64;
+        let e = self.found.entry;
+        let Some(score) = self.found.score.clone() else { return Vec::new() };
+        if self.walk.as_ref().is_none_or(|w| w.best() != self.found.text) {
+            let near = nearness(&(score, self.code));
+            self.walk = Some(Walk::new(&self.found.text, Some(near), &[format!("sub_{e:08x}"), format!("C_{e:08x}")], "", Rng::new(seed)));
+        }
+        let Some(w) = &mut self.walk else { return Vec::new() };
+        let made = w.propose(each);
+        made.into_iter().map(|v| Try { job, text: v.code.clone(), moves: Vec::new(), after: self.found.after.clone(), version: Some(v) }).collect()
+    }
+
+    /// Hear what the rewrites came to.
+    fn rewritten(&mut self, all: Vec<(Version, Measured)>) {
+        let mut better: Option<(Version, Measured)> = None;
+        let Some(w) = &mut self.walk else { return };
+        for (v, m) in all {
+            if w.judge(&v, nearness(&m)) == Step::Better && better.as_ref().is_none_or(|b| worth(Some(&m.0)) > worth(Some(&b.1.0))) {
+                better = Some((v, m));
+            }
+        }
+        let Some((v, m)) = better else {
+            self.idle += 1;
+            return;
+        };
+        self.idle = 0;
+        self.found.rewrites.extend(v.said.iter().map(|s| format!("{}: {s}", v.kind.name())));
+        self.found.text.clone_from(&v.code);
+        w.keep(v, Some(nearness(&m)));
+        (self.found.score, self.code) = (Some(m.0), m.1);
+    }
+
     /// Changes to try, those near the first instruction that differs before others.
     fn tries(&mut self, p: &Program, types: &Types, job: usize, each: usize, known: &Known) -> Vec<Try> {
+        if self.writing {
+            return self.rewrites(job, each);
+        }
         let mut out = Vec::new();
-        let after = self.found.after.clone();
+        let after = self.stood.clone();
         if !self.callees.is_empty() {
             let text = print::print(p, types, &self.here);
             let mut sets = vec![Vec::new(), self.callees.clone()];
@@ -203,7 +267,7 @@ impl Job {
                 if let Some(text) = dressed(text.clone(), &after, known)
                     && self.seen.insert(hash(&text))
                 {
-                    out.push(Try { job, text, moves: Vec::new(), after });
+                    out.push(Try { job, text, moves: Vec::new(), after, version: None });
                 }
             }
         }
@@ -215,7 +279,7 @@ impl Job {
             if let Some(text) = dressed(print::print(p, types, &changed(&here, &moves)), &after, known)
                 && self.seen.insert(hash(&text))
             {
-                out.push(Try { job, text, moves, after: after.clone() });
+                out.push(Try { job, text, moves, after: after.clone(), version: None });
             }
         }
         let first = self.found.score.as_ref().map_or(0.0, |s| s.first as f32 / self.size.max(1) as f32);
@@ -231,7 +295,7 @@ impl Job {
                         if let Some(text) = dressed(print::print(p, types, &x), &after, known)
                             && self.seen.insert(hash(&text))
                         {
-                            out.push(Try { job, text, moves: vec![m], after: after.clone() });
+                            out.push(Try { job, text, moves: vec![m], after: after.clone(), version: None });
                         }
                     }
                     Done::Not => {}
@@ -271,7 +335,7 @@ impl Job {
                 && let Some(text) = dressed(print::print(p, types, &now), &after, known)
                 && self.seen.insert(hash(&text))
             {
-                out.push(Try { job, text, moves: done, after });
+                out.push(Try { job, text, moves: done, after, version: None });
             }
         }
         out
@@ -281,25 +345,33 @@ impl Job {
     /// away from both, and not always to anything.
     fn again(&mut self, turn: usize) {
         self.idle = 0;
-        self.found.after = Vec::new();
-        self.here = if turn.is_multiple_of(2) { self.best.clone() } else { self.draft.clone() };
+        self.writing = turn.is_multiple_of(2);
+        if !self.writing {
+            self.stood = Vec::new();
+            self.here = if turn % 4 == 1 { self.best.clone() } else { self.draft.clone() };
+        }
     }
 
     /// Take the best of what a round found.
     fn settle(&mut self, mut better: Better) {
-        let was = self.found.worth();
-        better.sort_by(|a, b| worth(Some(&b.0)).partial_cmp(&worth(Some(&a.0))).unwrap_or(std::cmp::Ordering::Equal).then(a.1.len().cmp(&b.1.len())));
-        let improved = better.first().is_some_and(|b| worth(Some(&b.0)) > was);
+        let was = worth(self.stands.as_ref());
+        better.sort_by(|a, b| worth(Some(&b.0.0)).partial_cmp(&worth(Some(&a.0.0))).unwrap_or(std::cmp::Ordering::Equal).then(a.1.len().cmp(&b.1.len())));
+        let improved = better.first().is_some_and(|b| worth(Some(&b.0.0)) > was);
         if improved {
             self.idle = 0;
-            let (n, m, text, after) = better.remove(0);
-            self.found.after = after;
+            let ((n, code), m, text, after) = better.remove(0);
+            self.stood.clone_from(&after);
             self.here = changed(&self.here, &m);
             self.best = self.here.clone();
             // They were made from where it stood before, so most still apply.
-            self.good = std::iter::once(Vec::new()).chain(better.into_iter().filter(|b| worth(Some(&b.0)) > was).take(3).map(|b| b.1)).collect();
-            (self.found.score, self.found.text) = (Some(n), text);
-            self.found.moves.extend(m);
+            self.good = std::iter::once(Vec::new()).chain(better.into_iter().filter(|b| worth(Some(&b.0.0)) > was).take(3).map(|b| b.1)).collect();
+            self.stands = Some(n.clone());
+            self.made.extend(m);
+            if worth(Some(&n)) > self.found.worth() {
+                (self.found.score, self.found.text, self.found.after, self.code) = (Some(n), text, after, code);
+                self.found.moves.clone_from(&self.made);
+                self.found.rewrites.clear();
+            }
             return;
         }
         self.idle += 1;
@@ -307,7 +379,7 @@ impl Job {
             // As good but written another way is somewhere new to look from.
             let k = self.next() % better.len();
             self.here = changed(&self.here, &better[k].1);
-            self.found.after.clone_from(&better[k].3);
+            self.stood.clone_from(&better[k].3);
         }
     }
 }
@@ -354,9 +426,10 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
     let (mut jobs, mut tries, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     for (e, all, seen) in drafts {
         let Some((text, here)) = all.first().cloned() else { continue };
-        let found = Found { entry: e, text, score: None, error: String::new(), first: None, tries: 0, moves: Vec::new(), after: Vec::new() };
+        let found =
+            Found { entry: e, text, score: None, error: String::new(), first: None, tries: 0, moves: Vec::new(), rewrites: Vec::new(), after: Vec::new() };
         for (text, x) in all {
-            tries.push(Try { job: jobs.len(), text, moves: Vec::new(), after: Vec::new() });
+            tries.push(Try { job: jobs.len(), text, moves: Vec::new(), after: Vec::new(), version: None });
             sources.push(x);
         }
         jobs.push(Job {
@@ -364,6 +437,12 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             best: here.clone(),
             draft: here.clone(),
             here,
+            stands: None,
+            code: 0,
+            walk: None,
+            writing: false,
+            stood: Vec::new(),
+            made: Vec::new(),
             seen,
             idle: 0,
             random: 0x9e37_79b9_7f4a_7c15 ^ (u64::from(e) << 8),
@@ -378,12 +457,13 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
         let j = &mut jobs[t.job];
         j.found.tries += 1;
         match r {
-            Ok(n) => {
+            Ok((n, code)) => {
                 if j.found.tries == 1 {
                     j.found.first = Some(n.clone());
                 }
                 if worth(Some(&n)) > j.found.worth() {
-                    (j.found.score, j.found.text) = (Some(n), t.text);
+                    j.stands = Some(n.clone());
+                    (j.found.score, j.found.text, j.code) = (Some(n), t.text, code);
                     (j.best, j.draft, j.here) = (x.clone(), x.clone(), x);
                 }
             }
@@ -417,6 +497,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             .flat_map_iter(|(k, j)| j.tries(&s.program, &types, k, limits.each, &known))
             .collect();
         let mut better: Vec<Better> = jobs.iter().map(|_| Vec::new()).collect();
+        let mut rewritten: Vec<Vec<(Version, Measured)>> = jobs.iter().map(|_| Vec::new()).collect();
         for part in tries.chunks(4800) {
             // Time may be up in the middle of a long round.
             if start.elapsed() > limits.time {
@@ -426,14 +507,21 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             for (t, r) in part.iter().zip(measure(s, &jobs, part)) {
                 let j = &mut jobs[t.job];
                 j.found.tries += 1;
-                if let Ok(n) = r
-                    && worth(Some(&n)) >= j.found.worth()
-                {
+                let Ok(n) = r else { continue };
+                if let Some(v) = &t.version {
+                    rewritten[t.job].push((v.clone(), n));
+                } else if worth(Some(&n.0)) >= worth(j.stands.as_ref()) {
                     better[t.job].push((n, t.moves.clone(), t.text.clone(), t.after.clone()));
                 }
             }
         }
-        jobs.par_iter_mut().zip(better).filter(|(j, _)| j.open(limits)).for_each(|(j, b)| j.settle(b));
+        jobs.par_iter_mut().zip(better).zip(rewritten).filter(|((j, _), _)| j.open(limits)).for_each(|((j, b), w)| {
+            if j.writing {
+                j.rewritten(w);
+            } else {
+                j.settle(b);
+            }
+        });
     }
     jobs.into_iter().map(|j| j.found).collect()
 }
@@ -468,10 +556,17 @@ fn callees(s: &Split, entries: &[u32], destructors: &Destructors, types: &Types)
     (inner, known)
 }
 
-fn measure(s: &Split, jobs: &[Job], tries: &[Try]) -> Vec<Result<Score, String>> {
+fn measure(s: &Split, jobs: &[Job], tries: &[Try]) -> Vec<Result<Measured, String>> {
     let units: Vec<Unit> = tries.iter().map(|t| Unit { text: t.text.clone(), cpp: true }).collect();
     s.compiler.compile_each(&units, &|i, r| match r {
-        Ok(o) => s.score(jobs[tries[i].job].found.entry, &o).ok_or_else(|| "no function for it".to_string()),
+        Ok(o) => {
+            let e = jobs[tries[i].job].found.entry;
+            let mut h = DefaultHasher::new();
+            if let Some(c) = s.compiled(e, &o) {
+                c.code.hash(&mut h);
+            }
+            s.score(e, &o).map(|n| (n, h.finish())).ok_or_else(|| "no function for it".to_string())
+        }
         Err(f) => Err(f.errors.first().map(|x| format!("{}: {}", x.0, x.1)).unwrap_or_default()),
     })
 }

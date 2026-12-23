@@ -13,6 +13,7 @@ pub mod pcode;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod rewrite;
 pub mod run;
 pub mod scope;
 pub mod score;

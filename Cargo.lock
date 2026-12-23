@@ -1359,6 +1359,7 @@ name = "craft-anything-ai"
 version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
+ "craft-anything-decompile",
  "craft-anything-engine",
  "craft-anything-engines",
  "craft-anything-evidence",
