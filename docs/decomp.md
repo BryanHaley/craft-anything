@@ -88,7 +88,8 @@ it notes, and a name for each variable):
 
 "Off" leaves out `gvn`, `early-cse`, `jump-threading`, `licm`, `instsimplify` and `instcombine`.
 `instcombine-noarrays` and its loop passes stay: without them its later passes stop with an error.
-It does worse without the optimiser, which is what cleans up its own lifting.
+It does worse without the optimiser, which is what cleans up its own lifting. On FDNYFirefighter.exe it
+did not finish in 5,000 s either way.
 
 Whole programs, one pass with no search:
 
@@ -97,6 +98,23 @@ Whole programs, one pass with no search:
 | FDNYFirefighter.exe | 2,864 | 1,407 (49.1%) | 12.2% | 61.8% | 59.3% | 99 s |
 | D3DDrv.dll | 165 | 69 (41.8%) | 12.0% | 57.0% | 55.8% | 2 s |
 | Genesis.dll | 1,309 | 519 (39.6%) | 10.3% | 53.7% | 50.5% | 5 s |
+
+Whole programs, one unattended first pass with the search and no model, on a PC busy with other
+builds:
+
+| | functions | exact functions | exact code | 80%+ | 80%+ strict | time | hybrid confirms |
+|---|---|---|---|---|---|---|---|
+| FDNYFirefighter.exe | 2,864 | 1,605 (56.0%) | 16.1% | 68.1% | 65.4% | 3 h 1 min | 1,593 |
+| D3DDrv.dll | 165 | 81 (49.1%) | 17.9% | 69.1% | 63.0% | 10 min | 77 |
+| Genesis.dll | 1,309 | 608 (46.4%) | 13.9% | 62.8% | 58.7% | 40 min | 592 |
+
+FDNYFirefighter.exe's run is from before the rewrites of the text joined the search. Its hybrid did not
+link as the run left it: four renamed names (below) were given their addresses, and five files' intrinsics
+their names, by hand. Both are fixed in the code since, but no run of the whole program has gone from
+start to finish without a hand yet. Of the 12 not confirmed, 3 have labels other code uses, so they stay
+assembly. The other 9 score below exact in the linked program: two (0x402930, 0x40c570) because the
+harness reads only the first part of a `switch`, and the rest call or point at another copy of a function.
+D3DDrv.dll has 2 set aside for such labels and 2 that differ, Genesis.dll 14 and 2.
 
 The last steps on FDNYFirefighter.exe, one pass:
 
@@ -149,6 +167,3 @@ further, which is what the AI starts from.
 A callee put in front of its caller has its names made its own (`of_sub_…`), and the hybrid of the
 first long run did not link until those names had their functions' addresses. Intrinsics keep their
 names now, too.
-
-rev.ng did not finish on FDNYFirefighter.exe in 5,000 s, with its optimiser on or off; its baseline is
-D3DDrv.dll's only.
