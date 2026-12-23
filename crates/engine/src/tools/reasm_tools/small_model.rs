@@ -546,6 +546,32 @@ pub fn call_other_libraries(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
     manifest.functions.iter().filter(|f| entries.contains(&f.entry) && calls(&f.file)).map(|f| f.entry).collect()
 }
 
+/// What puts /GS's check in a function, as Visual C++ .NET 2002 was seen to: `char a[4]`, `short
+/// a[2]`, `int a[8]` and `_alloca` got none, `char a[5]`, `short a[3]` and a structure with
+/// `char name[8]` did.
+const CHECKED_FOR: &str = "It does so only in a function with a local array of more than 4 bytes whose elements are 1 or 2 bytes wide (a buffer of char or of wide characters), by itself or in a structure (later versions than Visual C++ .NET 2003 do for some others too)";
+
+/// Whether `asm` names the place `at`, as a function or as data.
+fn names_place(asm: &str, at: u64) -> bool {
+    let (code, data) = (format!("L_{at:x}"), format!("A_{at:x}"));
+    asm.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == code || w == data)
+}
+
+/// What a function whose instructions check the stack `cookie` is told of that; none for others.
+fn stack_check(asm: &str, (cookie, check): (u64, u64)) -> Option<String> {
+    names_place(asm, check).then(|| format!(
+        "It checks its stack on the way out: under /GS the compiler itself puts in the read of A_{cookie:x} at the start and the call or jump to L_{check:x} before each return, so neither is in the source: don't declare or use them. {CHECKED_FOR}. So its source has such a local, and an answer without one comes out with neither."
+    ))
+}
+
+/// Of the functions at `entries`, those that check their stack.
+pub fn check_their_stack(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
+    let (Ok(manifest), false) = (load_manifest(folder), entries.is_empty()) else { return BTreeSet::new() };
+    let Some((_, check)) = super::hybrid::cookie_check(folder) else { return BTreeSet::new() };
+    let checks = |file: &str| std::fs::read_to_string(folder.join(file)).is_ok_and(|asm| names_place(&asm, check));
+    manifest.functions.iter().filter(|f| entries.contains(&f.entry) && checks(&f.file)).map(|f| f.entry).collect()
+}
+
 /// The functions `asm` (x86, as the split writes it) calls with differing numbers of arguments, and
 /// the fewest: what is taken off the stack right after a call is the most it was given, and what is
 /// pushed since the call before it the least. One given at most one here and at least two there
@@ -1046,13 +1072,40 @@ fn through_pointer(source: &str, name: &str) -> bool {
     })
 }
 
+/// `c` with the closing braces its end is short of, where it does end with some: told that it held
+/// no function, FDNY's Qwen4 had written all of sub_100025c0, seven blocks deep, and closed six.
+fn closed_at_its_end(mut c: String) -> String {
+    let whole = |i: &Item| i.kind == Kind::Definition && !is_helper(&c[i.start..i.end]);
+    if !c.trim_end().ends_with('}') || items(&c).iter().any(whole) {
+        return c;
+    }
+    let text = strip_comments(&c);
+    let (mut open, mut rest) = (0usize, text.as_str());
+    while let Some(first) = rest.chars().next() {
+        match first {
+            '{' => open += 1,
+            // One closed too often is told of as it is.
+            '}' if open == 0 => return c,
+            '}' => open -= 1,
+            _ => {}
+        }
+        rest = &rest[quoted(rest).unwrap_or(first.len_utf8())..];
+    }
+    if open > 0 {
+        c.truncate(c.trim_end().len());
+        c.push_str(&"\n}".repeat(open));
+        c.push('\n');
+    }
+    c
+}
+
 /// Take an answer's C apart. `wanted`: the function's names (its symbol, its split name); the
 /// definition of one of them is the function. Its inline helpers go with its declarations, and any
 /// other definition is refused, since the program's other functions stay as they are until their
 /// turn.
 pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
-    let unguarded = unguarded(c);
-    let c = unguarded.as_str();
+    let closed = closed_at_its_end(unguarded(c));
+    let c = closed.as_str();
     let all = items(c);
     let bare = |k: &str| k.rsplit("::").next().unwrap_or(k).to_string();
     // Left out without a word, FDNY's helpers came back as "undeclared identifier", and the models
@@ -1572,6 +1625,8 @@ pub struct Brief {
     pub layouts: Vec<super::layouts::Layout>,
     /// What its instructions reach in one of those in its frame, by the instruction's number.
     pub reached: BTreeMap<u64, String>,
+    /// Where it checks its stack, what puts that in.
+    pub stack_check: Option<String>,
     /// The floating-point constants it reads from read-only data.
     pub constants: Vec<Constant>,
     /// The declarations already in place that name what it uses.
@@ -1831,9 +1886,15 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         .unwrap_or_default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let varied = variable_arguments(&asm);
+    // /GS's cookie and check are the compiler's, not the source's.
+    let cookie = super::hybrid::cookie_check(folder).filter(|(_, check)| names_place(&asm, *check));
+    let compilers_own = |a: u64| cookie.is_some_and(|(at, check)| a == at || a == check);
     let mut calls = Vec::new();
     for c in calls_in_order(&asm, &rows) {
         let Some(address) = c["address"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { continue };
+        if compilers_own(address) {
+            continue;
+        }
         let row = rows.iter().find(|r| r.entry == address);
         let lib = library.iter().find(|l| l.entry == address && !l.library_name.is_empty());
         let split_fn = manifest.functions.iter().find(|f| f.entry == address);
@@ -1880,7 +1941,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let objects = headers.objects(&asm);
     let mut data: Vec<DataRef> = used
         .into_iter()
-        .filter(|a| !slots.contains_key(a))
+        .filter(|a| !slots.contains_key(a) && !compilers_own(*a))
         .map(|a| match table.get(&a).filter(|n| n.from != NameFrom::Split) {
             Some(n) => DataRef { address: a, name: n.name.clone(), declaration: n.declaration.clone(), settled: false, text: strings.get(&a).cloned() },
             None => DataRef {
@@ -1911,6 +1972,10 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     // An earlier answer's guess at data whose type is settled, or that is a string, isn't repeated.
     let mut known: BTreeSet<String> = data.iter().filter(|d| d.settled || d.text.is_some()).map(|d| format!("decl {}", d.name)).collect();
     known.extend(calls.iter().filter(|c| varied.contains_key(&c.address)).map(|c| format!("decl {}", c.name)));
+    if let Some((at, check)) = cookie {
+        known.extend([at, check].iter().filter_map(|a| table.get(a)).map(|n| format!("decl {}", n.name)));
+        known.extend([format!("decl DAT_{at:08x}"), format!("decl A_{at:x}"), format!("decl sub_{check:x}")]);
+    }
     declarations.retain(|d| !items(d).first().is_some_and(|i| known.contains(&i.key)));
     let program_cpp = split_is_cpp(folder);
     let source_name = next.source.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1950,6 +2015,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         layouts,
         reached,
         headers,
+        stack_check: cookie.and_then(|c| stack_check(&asm, c)),
         constants: std::fs::read(folder.join("original.bin")).map(|d| constants_read(&asm, &d)).unwrap_or_default(),
         declarations,
         compiler,
@@ -2870,6 +2936,18 @@ pub fn scrape(folder: &Path, next: &Next, answer: &Answer) -> Result<Vec<String>
 /// else what the split has of a function by that name.
 pub fn look_up(folder: &Path, name: &str) -> String {
     let name = name.trim().trim_matches(['`', '"', '\'', '(', ')', ';']);
+    // Ahead of what an answer declared it: told to declare FDNY's sub_1000957f with the types its
+    // callers pass, Qwen4 called the check by hand at each return.
+    if let Some((cookie, check)) = super::hybrid::cookie_check(folder) {
+        let table = name_table(folder);
+        let hex = name.trim_start_matches('_').rsplit('_').next().and_then(|h| u64::from_str_radix(h, 16).ok());
+        let at = address_of(&table, name).or(hex.filter(|_| name.contains('_')));
+        if at == Some(cookie) || at == Some(check) || name.contains("security_c") {
+            return format!(
+                "{name} is the compiler's own, for the check /GS puts in a function (the cookie at {cookie:#x}, its check at {check:#x}): it isn't in the source, so don't declare, read or call it. {CHECKED_FOR}."
+            );
+        }
+    }
     for file in [HEADER, "include/context.h"] {
         let text = std::fs::read_to_string(folder.join(file)).unwrap_or_default();
         let text = text.split("/* Guessed declarations").next().unwrap_or_default();
@@ -3245,6 +3323,24 @@ mod tests {
         let mut none = serde_json::json!({"index": 0, "original": ["a"]});
         say_reached(&mut none, &reached);
         assert!(none.get("reached").is_none(), "{none}");
+    }
+
+    /// An answer short of its last braces is closed; one cut off before its end isn't.
+    #[test]
+    fn an_answer_short_of_its_last_brace_is_closed() {
+        let c = "int f(int a)\n{\n    { int b = a;\n    if (b) { Log(\"}\"); }\n    return b;\n}\n";
+        let whole = parse_answer(c, &["f"]).unwrap();
+        assert!(whole.definition.trim_end().ends_with("return b;\n}\n}"), "{}", whole.definition);
+        assert!(parse_answer("int f(int a)\n{\n    return a", &["f"]).is_err());
+    }
+
+    /// A stack check is told of where the function's instructions make it, and nowhere else.
+    #[test]
+    fn a_stack_check_is_told_as_the_compilers_own() {
+        let asm = "/* 1000 */\tmov A_1001f10c,%eax\n/* 1005 */\t{disp32} jmp L_1000957f\n";
+        let told = stack_check(asm, (0x1001_f10c, 0x1000_957f)).unwrap();
+        assert!(told.contains("A_1001f10c") && told.contains("L_1000957f") && told.contains("local array"), "{told}");
+        assert_eq!(stack_check("/* 1000 */\tcall L_1000957f0\n", (0x1001_f10c, 0x1000_957f)), None);
     }
 
     #[test]

@@ -2291,6 +2291,13 @@ const RUNTIME_ALIASES: &[(&str, &str)] = &[
     ("??_U@YAPAXI@Z", "??2@YAPAXI@Z"),
 ];
 
+/// The original's stack cookie and the function that checks it, where it was built with /GS.
+pub(super) fn cookie_check(folder: &Path) -> Option<(u64, u64)> {
+    let data = std::fs::read(folder.join(super::ORIGINAL)).ok()?;
+    let b = craft_anything_formats::parse_binary(&data).ok()?;
+    craft_anything_formats::toolchain::flags::cookie_check(&b, &data)
+}
+
 /// The runtime's names a link asked for that the split names otherwise or not at all: another name
 /// of a library function it gives ([`RUNTIME_ALIASES`]), and /GS's cookie and check, which are
 /// data and a function too short to be found as library code. FDNY's D3DDrv C built with /GS
@@ -2302,9 +2309,7 @@ fn runtime_slots(folder: &Path, m: &Manifest, undefined: &[String], provide: &[(
     if !names.iter().any(|(n, _)| wanted(n)) {
         return out;
     }
-    let Ok(data) = std::fs::read(folder.join("original.bin")) else { return out };
-    let Ok(b) = craft_anything_formats::parse_binary(&data) else { return out };
-    let Some((cookie, check)) = craft_anything_formats::toolchain::flags::cookie_check(&b, &data) else { return out };
+    let Some((cookie, check)) = cookie_check(folder) else { return out };
     for (name, is_cookie) in names {
         if wanted(name)
             && let Ok(v) = symbol_value(m, if is_cookie { cookie } else { check })

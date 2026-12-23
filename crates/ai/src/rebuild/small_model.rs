@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const FUNCTIONS_PER_ROUND: usize = 4;
 /// Sessions a function gets (with the same number of answers each) before it's left as it is.
 pub(super) const SESSIONS_PER_FUNCTION: u32 = 2;
-/// `LOOKUP:` answers a session takes, apart from its answers with C.
+/// `LOOKUP:` answers a session takes between two of its answers with source.
 const LOOKUPS: u32 = 3;
 /// Each split's record of what small model mode did with each function.
 pub(super) const RECORD: &str = "small-model.json";
@@ -554,6 +554,9 @@ pub(super) fn session(
             continue;
         }
         let code = code_block(&text);
+        if code.is_some() {
+            lookups = 0;
+        }
         let cut_off = r.stop == crate::model::StopReason::MaxTokens && code.is_none();
         if cut_off && cut_offs < CUT_OFFS {
             cut_offs += 1;
@@ -635,6 +638,7 @@ pub(super) fn session(
             }
         } else {
             answers += 1;
+            let looked_for = lookup_of(&text);
             // Said: three such answers in a row on FDNY's sub_10004210 took 70 minutes with nothing
             // in the log but that the model started over.
             let ran_out = r.stop == crate::model::StopReason::MaxTokens;
@@ -642,10 +646,19 @@ pub(super) fn session(
             (wait.say)(format!(
                 "Small model mode: {}'s answer {answers} of {attempts} had no source in it{}.",
                 wait.name,
-                if ran_out { " (it ran out of room again), so it answers straight away for the rest of this session" } else { "" }
+                if looked_for.is_some() {
+                    " (another lookup, past the most it has between answers)"
+                } else if ran_out {
+                    " (it ran out of room again), so it answers straight away for the rest of this session"
+                } else {
+                    ""
+                }
             ));
             // Past its cut-offs an answer can still be cut short: say so, not that it left the source out.
-            let missing = if cut_off {
+            let missing = if let Some(name) = looked_for {
+                // Told there was no block in it, FDNY's Qwen4 wasn't told why its lookup went unanswered.
+                format!("{}\n\nThat was the last lookup before your next answer.", look_up(&name))
+            } else if cut_off {
                 "That answer ran out of room before it had any source again.".to_string()
             } else {
                 format!("There's no ```{fence} block in that answer.")
@@ -970,6 +983,9 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
             }
         }
     }
+    if let Some(told) = &b.stack_check {
+        p.push_str(&format!("\n{told}\n"));
+    }
     if !b.constants.is_empty() {
         p.push_str("\nThe floating-point constants it reads from the program's read-only data, by address. Its compiler put them there for literals in the source, so write each as its literal (a double, or a float with f, as listed), never as a load through its address:\n");
         for k in &b.constants {
@@ -1128,7 +1144,10 @@ pub(super) struct Tried {
 /// 10: that on each line of the assembly that reaches one in the frame.
 /// 11: and in the differences an answer is told.
 /// 12: a conversation that is getting nearer isn't started over; for those near a match.
-const BRIEF: u32 = 12;
+/// 13: that /GS's check of the stack is the compiler's, and what makes it; for those with one.
+const BRIEF: u32 = 13;
+/// The last of those that said more of the functions near a match.
+const NEAR_BRIEF: u32 = 12;
 /// The last of those that said more of the functions that call other libraries.
 const LIBRARY_BRIEF: u32 = 11;
 
@@ -1981,9 +2000,11 @@ impl Worker {
                     .filter_map(|(e, _)| u64::from_str_radix(e.trim_start_matches("0x"), 16).ok())
                     .collect();
                 let library: Vec<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < LIBRARY_BRIEF)).collect();
-                let again = sm::call_other_libraries(&split.folder, &library);
+                let mut again = sm::call_other_libraries(&split.folder, &library);
+                again.extend(sm::check_their_stack(&split.folder, &older));
                 // Those near a match go first: they are the likeliest to come to one.
-                let near: BTreeSet<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(left_near)).collect();
+                let near: BTreeSet<u64> =
+                    older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < NEAR_BRIEF && left_near(t))).collect();
                 if !near.is_empty()
                     && let Some(next) = sm::next_function(&split.folder, &|e| !near.contains(&e))?
                 {
@@ -2841,6 +2862,25 @@ mod tests {
         assert_eq!((ended.answers, ended.best, ended.matched), (4, Some((6, 10)), false), "a broken answer isn't the best: {ended:?}");
         let told: Vec<String> = seen.last().unwrap().iter().filter(|m| m.role == Speaker::User).map(Msg::text).collect();
         assert!(told[1].contains("int sub_10(void)") && told[2].contains("no ```c block") && told[3].contains("Other (0x10)"), "{told:?}");
+    }
+
+    /// The lookups between two answers have a limit, not the session's: one past it is still
+    /// answered but uses up an answer, and source opens them again.
+    #[test]
+    fn a_lookup_past_the_limit_is_still_answered() {
+        let mut build = |_: Which, _: &str| Built::Scored { matched: 4, out_of: 10, difference: None, broke: Vec::new() };
+        let look = || "LOOKUP: sub_10".to_string();
+        let mut answers: Vec<String> = (0..LOOKUPS).map(|_| look()).collect();
+        answers.extend([c("int f(void) { return 1; }"), look(), c("int f(void) { return 2; }")]);
+        let (ended, seen) = run(answers, 2, &mut build);
+        assert_eq!(ended.answers, 2, "none was an answer: {ended:?}");
+        assert!(seen.last().unwrap().iter().rev().find(|m| m.role == Speaker::User).unwrap().text().contains("int sub_10(void)"));
+
+        let mut answers: Vec<String> = (0..=LOOKUPS).map(|_| look()).collect();
+        answers.push(c("int f(void) { return 1; }"));
+        let (ended, seen) = run(answers, 2, &mut build);
+        let told = seen.last().unwrap().last().unwrap().text();
+        assert!(ended.answers == 2 && told.contains("int sub_10(void)") && !told.contains("no ```c block"), "{told}");
     }
 
     /// A session with tools calls them between its answers, none of which a call uses up; past its
