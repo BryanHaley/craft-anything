@@ -319,6 +319,12 @@ impl Headers {
         out
     }
 
+    /// How many bytes of arguments each call through an object's table takes off the stack, by its
+    /// line: all of them, as every method of these interfaces does.
+    pub fn cleaned(&self, asm: &str) -> BTreeMap<usize, i64> {
+        self.named_calls(asm).into_iter().map(|(line, c)| (line, i64::try_from(c.arguments * 4).unwrap_or(0))).collect()
+    }
+
     /// The interface of each object the function keeps a pointer to in the program's data, by the
     /// pointer's address: the newest that has every method called through it, when they are all of
     /// one interface and its versions. FDNY's builder kept to an earlier answer's made-up type for

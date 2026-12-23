@@ -1844,16 +1844,18 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let mut references = similar_matched(folder, next.entry, &next.asm_file, &declarations);
     let spare_references = references.split_off(references.len().min(REFERENCES));
     let table_calls = headers.table_calls(&asm);
+    let cleaned = calls_clean(folder, &asm, &headers, &manifest);
     // Its C's; before it has any, those the methods it calls are given.
     let laid_out = |named: Vec<String>| super::layouts::layouts(folder, record.as_ref(), &headers, &named);
     let mut layouts = laid_out(super::layouts::types_named(current.as_deref().into_iter()));
     if layouts.is_empty() {
         layouts = laid_out(super::layouts::types_named(table_calls.iter().flat_map(|c| c.methods.iter().map(String::as_str))));
     }
+    let frame = super::layouts::in_the_frame(&asm, &layouts, &|line| cleaned.get(&line).copied());
     Ok(Brief {
         next: next.clone(),
         symbol,
-        asm: cut(&headers.annotated(&asm, &slots, &strings), ASM_BYTES),
+        asm: cut(&with_frame(&headers.annotated(&asm, &slots, &strings), &frame), ASM_BYTES),
         convention: super::hybrid::calling_convention_of(&folder.join(&next.asm_file)),
         calls,
         data,
@@ -1870,6 +1872,40 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
         references,
         spare_references,
     })
+}
+
+/// How many bytes of arguments each call in `asm` takes off the stack itself, by its line: an
+/// object's method all of its own, one of the program's functions what its `ret` says.
+fn calls_clean(folder: &Path, asm: &str, headers: &super::headers::Headers, manifest: &super::Manifest) -> BTreeMap<usize, i64> {
+    let mut out = headers.cleaned(asm);
+    let mut known: BTreeMap<u64, Option<i64>> = BTreeMap::new();
+    for (line, text) in asm.lines().enumerate() {
+        let code = text.split_once("*/").map_or(text, |(_, c)| c).trim();
+        let Some(at) = code.strip_prefix("call").and_then(|r| r.trim().strip_prefix("L_")).and_then(|h| u64::from_str_radix(h, 16).ok()) else { continue };
+        let returns = known.entry(at).or_insert_with(|| {
+            let file = &manifest.functions.iter().find(|f| f.entry == at)?.file;
+            let text = std::fs::read_to_string(folder.join(file)).ok()?;
+            let off = text.lines().find_map(|l| l.split_once("ret").and_then(|(_, r)| r.trim().strip_prefix('$')))?;
+            off.strip_prefix("0x").map_or_else(|| off.parse().ok(), |h| i64::from_str_radix(h, 16).ok())
+        });
+        if let Some(n) = returns {
+            out.insert(line, *n);
+        }
+    }
+    out
+}
+
+/// `asm` with what lies in the frame where a line reaches written after it.
+fn with_frame(asm: &str, frame: &BTreeMap<usize, String>) -> String {
+    let mut out = String::with_capacity(asm.len() + 512);
+    for (i, line) in asm.lines().enumerate() {
+        out.push_str(line);
+        if let Some(said) = frame.get(&i) {
+            out.push_str(&format!(" /* {said} */"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The first difference of the function at `entry` in its latest score, with every one after it;

@@ -928,7 +928,7 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
         }
     }
     if !b.layouts.is_empty() {
-        p.push_str("\nHow this compiler lays out the system's structures it may use, each member after its offset (those of a union, at one, with / between). An address in the frame or past a pointer is that of the member there: with one of these at 0x20(%esp), 0x2c(%esp) is its member at 0xc (each push since moves what is said by %esp 4 further):\n");
+        p.push_str("\nHow this compiler lays out the system's structures it may use, each member after its offset (those of a union, at one, with / between). Where one is found in the function's frame, the assembly above says after a line which member it reaches. Elsewhere count from where the structure starts, not from the register: with one at 0x20(%esp), 0x2c(%esp) is its member at 0xc (each push since moves what is said by %esp 4 further):\n");
         for l in &b.layouts {
             p.push_str(&format!("- {}\n", l.said()));
         }
@@ -1105,9 +1105,10 @@ pub(super) struct Tried {
 /// the functions it gives to others declared for it.
 /// 8: a member's name put right for it; only those near a match have another for that.
 /// 9: which member of a system's structure is at each offset.
-const BRIEF: u32 = 9;
+/// 10: that on each line of the assembly that reaches one in the frame.
+const BRIEF: u32 = 10;
 /// The last of those that said more of the functions that call other libraries.
-const LIBRARY_BRIEF: u32 = 9;
+const LIBRARY_BRIEF: u32 = 10;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
