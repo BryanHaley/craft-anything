@@ -313,6 +313,8 @@ impl Shapes {
                         }
                         st.words.push(if saves { Word::Saved } else { Word::Pushed });
                     }
+                    Mnemonic::Pushad => st.words.extend([Word::Local; 8]),
+                    Mnemonic::Popad => st.pop(32),
                     Mnemonic::Pop => {
                         st.words.pop();
                     }
@@ -561,7 +563,7 @@ impl Shapes {
                         _ => {}
                     }
                 }
-                if clears(i) {
+                if clears(i) || facts::by_hand(i.mnemonic()) {
                     reads = 0;
                 }
                 // `push ecx` is the short way to make room for a local.
@@ -676,6 +678,28 @@ impl Shapes {
                 let e = used.entry(t).or_default();
                 e.0 = e.0.max(width);
                 e.1 |= high && width == 4;
+            }
+        }
+        // edx filled just before a return and read by nothing there is half of what's returned.
+        for (e, c) in code {
+            let long = c.iter().enumerate().filter(|(_, i)| i.flow_control() == FlowControl::Return).any(|(k, _)| {
+                for j in c[..k].iter().rev().take(10).take_while(|j| j.flow_control() == FlowControl::Next) {
+                    let (mut reads, mut writes) = (false, false);
+                    for r in factory.info(j).used_registers().iter().filter(|r| bit(r.register()) == 4) {
+                        reads |= matches!(r.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite);
+                        writes |= matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite);
+                    }
+                    if writes && matches!(j.mnemonic(), Mnemonic::Mov | Mnemonic::Cdq) {
+                        return true;
+                    }
+                    if reads || writes {
+                        return false;
+                    }
+                }
+                false
+            });
+            if long && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float) {
+                pr.gives = Gives::Long;
             }
         }
         for (e, (width, high)) in used {

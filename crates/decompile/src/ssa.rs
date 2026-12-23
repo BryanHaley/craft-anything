@@ -60,6 +60,9 @@ pub enum Kind {
     Call(Box<Callee>),
     /// The number of the newest object with a destructor is stored: so many as this are there.
     State(i32),
+    /// Instructions written by hand, as [`crate::asm::line`] gives them; the input is the lowest
+    /// place on the stack they use.
+    Assembly(Vec<String>),
     /// The object that a state looks after begins, or ends.
     Mark(usize, bool),
     /// What a call left in a register.
@@ -1295,10 +1298,35 @@ impl Build<'_> {
         self.effect(Kind::Store, vec![at, v], size, addr);
     }
 
+    /// A stretch of assembly: one step that writes to the stack, and to registers unless it puts
+    /// them all back.
+    fn by_hand(&mut self, from: usize, to: usize) {
+        let code: Vec<Instruction> = self.s.code[from..to].to_vec();
+        let addr = code[0].ip32();
+        let low = code.iter().filter_map(|i| Some(self.shape.depth.get(&i.ip32())? + crate::asm::stack(i)?)).min();
+        let ins = low.map(|k| self.put(Kind::Stack(k), Vec::new(), 4, addr)).into_iter().collect();
+        let lines = code.iter().map(|i| crate::asm::line(i, crate::asm::stack(i).and_then(|k| Some(self.shape.depth.get(&i.ip32())? + k - low?)))).collect();
+        self.effect(Kind::Assembly(lines), ins, 0, addr);
+        if !crate::asm::keeps(&code) {
+            let r = self.s.regs;
+            for l in [r.eax, r.ecx, r.edx] {
+                let v = self.put(Kind::Undef, Vec::new(), 4, addr);
+                self.write(self.here, Loc::Reg(l), v);
+            }
+        }
+    }
+
     fn block(&mut self, b: usize) {
         let range = self.s.blocks[b].code.clone();
+        let hand = crate::asm::stretches(&self.s.code[range.clone()]);
         for k in range.clone() {
             let i = self.s.code[k];
+            if let Some(h) = hand.iter().find(|h| h.contains(&(k - range.start))) {
+                if h.start == k - range.start {
+                    self.by_hand(range.start + h.start, range.start + h.end);
+                }
+                continue;
+            }
             let addr = i.ip32();
             // The stack pointer is known from the shape, whatever calls did to it.
             if let Some(d) = self.shape.depth.get(&addr) {

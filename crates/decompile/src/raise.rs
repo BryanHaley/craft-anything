@@ -622,7 +622,7 @@ impl<'a> Raise<'a> {
         let points = self.points(id);
         let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
         let keep = match &n.kind {
-            Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) | Kind::State(_) | Kind::Mark(..) => false,
+            Kind::Const(_) | Kind::Stack(_) | Kind::Undef | Kind::Entry(_) | Kind::Store | Kind::Call(_) | Kind::State(_) | Kind::Mark(..) | Kind::Assembly(..) => false,
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
@@ -916,7 +916,7 @@ impl<'a> Raise<'a> {
                 }
                 Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
             }
-            Kind::Store | Kind::State(_) | Kind::Mark(..) => Expr::num(0),
+            Kind::Store | Kind::State(_) | Kind::Mark(..) | Kind::Assembly(..) => Expr::num(0),
             Kind::Op(op) => self.op(n, *op),
         }
     }
@@ -989,6 +989,8 @@ impl<'a> Raise<'a> {
         let int = Ty::Int(n.size.min(8), true);
         match op {
             OpCode::Copy => a(),
+            // Two halves next to each other in memory are one number.
+            OpCode::Piece if n.size == 8 && let Some(whole) = halves(&a(), &b()) => whole,
             OpCode::Piece => {
                 let low = self.node(n.ins[1]).size;
                 let hi = Expr::cast(Ty::Int(n.size, true), a());
@@ -1271,6 +1273,11 @@ impl<'a> Raise<'a> {
                         };
                         list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e, n.addr)));
                     }
+                    Kind::Assembly(lines) => {
+                        let low = n.ins.first().and_then(|i| if let Kind::Stack(k) = self.s.node(*i).kind { Some(k) } else { None });
+                        let args = low.map(|k| self.place(k)).into_iter().collect();
+                        list.push((n.at, Stmt::Do(Expr::Call(Box::new(Call { who: Who::Assembly(lines.clone()), args, gives: Ty::Void, varargs: false, returns: true, addr: n.addr })))));
+                    }
                     Kind::Mark(k, up) => list.push((n.at, Stmt::Mark(*k, *up))),
                     Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
                     Kind::Text(Text::Copy) => {
@@ -1373,6 +1380,9 @@ impl<'a> Raise<'a> {
             return self.unsigned(self.value(eax));
         }
         let hi = Expr::cast(Ty::Int(8, true), self.value(edx));
+        if let Some(whole) = halves(&self.value(edx), &self.value(eax)) {
+            return whole;
+        }
         Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(32)), self.unsigned(self.value(eax)))
     }
 
@@ -1484,6 +1494,14 @@ fn one_at_a_time(mut sets: Vec<(Var, Expr)>) -> Vec<(Var, Expr)> {
 }
 
 /// An address with a number added, folded into what's there.
+/// Two halves next to each other in memory, as the one number they are.
+fn halves(high: &Expr, low: &Expr) -> Option<Expr> {
+    match (high, low) {
+        (Expr::At(Ty::Int(4, _), h), Expr::At(Ty::Int(4, _), l)) if **h == add((**l).clone(), 4) => Some(Expr::At(Ty::Int(8, true), l.clone())),
+        _ => None,
+    }
+}
+
 pub fn add(e: Expr, c: i64) -> Expr {
     if c == 0 {
         return e;

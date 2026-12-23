@@ -19,6 +19,10 @@
     { "about": "tail calls", "fact": "A last call becomes `jmp` only when the callee returns, its result has the caller's type, and its arguments fit the caller's.", "seen": "wrappers of one call" },
     { "about": "loads", "fact": "`mov eax,[eax]`, a load into its own address register, comes from a named variable changed in place. A load into another register comes from an expression.", "seen": "x = *a; f(x) against f(*a)" },
     { "about": "constants", "fact": "`or eax,-1` sets -1 and `and x,0` sets 0 when that is shorter.", "seen": "return -1" },
-    { "about": "constants", "fact": "`neg r; sbb r,r; and r,n` is `condition ? n : 0`; `setcc` with a lea or shift is a choice between two near numbers.", "seen": "conditional expressions" }
+    { "about": "constants", "fact": "`neg r; sbb r,r; and r,n` is `condition ? n : 0`; `setcc` with a lea or shift is a choice between two near numbers.", "seen": "conditional expressions" },
+    { "about": "callees in the same file", "fact": "`--*p; if (*p <= 0) drop();` with drop defined above gives `mov ecx,[p]; dec ecx; mov eax,ecx; test eax,eax; mov [p],ecx; jg`. With drop only declared it gives `dec [p]`, then a load of p and `cmp [p],0`. Keeping the count in a variable gives neither.", "seen": "the same source with drop defined, and only declared" },
+    { "about": "stack check", "fact": "A char array inside a structure gives a local of that structure a cookie too. Single char members do not.", "seen": "a local structure with its padding written both ways" },
+    { "about": "results", "fact": "edx loaded just before a return and read by nothing is the upper half of a 64-bit result.", "seen": "a function returning a time stamp, as int and as __int64" },
+    { "about": "loops", "fact": "A `for` whose counter starts at a constant tests the limit alone first: `mov eax,[n]; xor i,i; test eax,eax; jle`.", "seen": "for (i = 0; i < n; i++)" }
   ]
 }

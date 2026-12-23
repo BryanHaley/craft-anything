@@ -72,10 +72,12 @@ fn score_folder(s: &Split, dir: &Path, file: &str) {
         };
         res.insert(*e, r);
     }
-    report(s, &want, &res);
+    let hand: Vec<u32> = units.iter().filter(|u| u.1.text.contains("__asm {")).map(|u| u.0).collect();
+    report(s, &want, &res, &hand);
 }
 
-fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, String>>) {
+/// Functions with assembly in them, `hand`, count in the totals but never as exact.
+fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, String>>, hand: &[u32]) {
     let (mut all, mut exact, mut near, mut strict, mut made, mut n) = (0, 0, 0, 0, 0, 0);
     for e in want {
         let size = s.target(*e).len();
@@ -83,11 +85,12 @@ fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, Stri
         match res.get(e) {
             Some(Ok(r)) => {
                 made += 1;
-                exact += usize::from(r.exact);
-                n += if r.exact { size } else { 0 };
+                let assembly = hand.contains(e);
+                exact += usize::from(r.exact && !assembly);
+                n += if r.exact && !assembly { size } else { 0 };
                 near += usize::from(r.share() >= 0.8);
                 strict += usize::from(r.strict_share() >= 0.8);
-                println!("{e:08x} {size} {} {:.0} {:.0} {}", if r.exact { "exact" } else { "-" }, 100.0 * r.share(), 100.0 * r.strict_share(), r.first);
+                println!("{e:08x} {size} {} {:.0} {:.0} {}", if assembly { "assembly" } else if r.exact { "exact" } else { "-" }, 100.0 * r.share(), 100.0 * r.strict_share(), r.first);
             }
             Some(Err(m)) => println!("{e:08x} {size} error {m}"),
             None => println!("{e:08x} {size} missing"),
@@ -185,14 +188,14 @@ fn write(s: &Split, dir: &Path, file: &str) {
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
 }
 
-/// The name as the source gives it: `sub_x` of `?sub_x@…`, `X` of `??0X@…`, `~X` of `??1X@…`.
-fn spelled(name: &str) -> String {
-    let (end, rest) = match (name.strip_prefix("??1"), name.strip_prefix("??0")) {
-        (Some(r), _) => ("~", r),
-        (_, Some(r)) => ("", r),
-        _ => ("", name.trim_start_matches(['?', '_', '@'])),
-    };
-    format!("{end}{}", rest.split('@').next().unwrap_or(rest))
+/// The name as the source gives it: `sub_x` of `?sub_x@…`, `X` of `??0X@…`. A destructor's has a
+/// character no linker takes, so it goes by the compiler's name.
+fn spelled(name: &str) -> &str {
+    if name.starts_with("??1") {
+        return name;
+    }
+    let rest = name.strip_prefix("??0").unwrap_or_else(|| name.trim_start_matches(['?', '_', '@']));
+    rest.split('@').next().unwrap_or(rest)
 }
 
 /// What native_reasm_hybrid takes to build the exact ones of a folder of sources:
@@ -202,9 +205,9 @@ fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
     let want: Vec<(u32, Unit)> = s.own().into_iter().filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(Path::new(&dir).join(format!("{e:08x}.cpp"))).ok()?, cpp: true }))).collect();
     let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
     let (mut functions, mut symbols) = (Vec::new(), BTreeMap::new());
-    for ((e, _), m) in want.iter().zip(s.compiler.compile(&texts)) {
+    for ((e, Unit { text, .. }), m) in want.iter().zip(s.compiler.compile(&texts)) {
         let Ok(o) = m else { continue };
-        if s.score(*e, &o).is_some_and(|n| n.exact) {
+        if s.score(*e, &o).is_some_and(|n| n.exact) && !text.contains("__asm {") {
             let Some(name) = o.functions().find(|n| score::address_in(n) == Some(*e)).or_else(|| o.functions().next()) else { continue };
             functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": spelled(name) }));
             symbols.extend(s.places(*e, &o).into_iter().map(|(n, a)| (n, format!("{a:#x}"))));
@@ -226,6 +229,7 @@ fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
     let mut res = BTreeMap::new();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     eprintln!("after callees: {}", made.iter().filter(|f| !f.after.is_empty()).count());
+    let hand: Vec<u32> = made.iter().filter(|f| f.text.contains("__asm {")).map(|f| f.entry).collect();
     for f in made {
         let _ = std::fs::write(dir.join(format!("{:08x}.cpp", f.entry)), &f.text);
         for m in &f.moves {
@@ -233,7 +237,7 @@ fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
         }
         res.insert(f.entry, f.score.ok_or(f.error));
     }
-    report(s, &want, &res);
+    report(s, &want, &res, &hand);
     eprintln!("{kinds:?}");
 }
 

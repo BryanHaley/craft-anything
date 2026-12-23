@@ -11,6 +11,22 @@ pub fn is_kept(r: Register) -> bool {
     matches!(r, Register::EBX | Register::ESI | Register::EDI | Register::EBP)
 }
 
+/// Instructions the compiler never makes from C or C++: a program that has them was given them.
+/// (Its own library has some, so this is for a program's own code.)
+pub fn by_hand(m: iced_x86::Mnemonic) -> bool {
+    BY_HAND.contains(&m)
+}
+
+const BY_HAND: &[iced_x86::Mnemonic] = {
+    use iced_x86::Mnemonic::*;
+    &[
+        Pushad, Popad, Pushfd, Popfd, Rdtsc, Cpuid, Rdpmc, Emms, Femms, Movd, Movq, Packuswb, Packssdw, Packsswb, Punpcklbw, Punpckhbw, Punpcklwd, Punpckhwd, Punpckldq, Punpckhdq, Paddb,
+        Paddw, Paddd, Paddusb, Paddusw, Paddsb, Paddsw, Psubb, Psubw, Psubd, Psubusb, Psubusw, Pmullw, Pmulhw, Pmaddwd, Pand, Pandn, Por, Pxor, Psllw, Pslld, Psllq, Psrlw, Psrld, Psrlq, Psraw,
+        Psrad, Pcmpeqb, Pcmpeqw, Pcmpeqd, Pcmpgtb, Pcmpgtw, Pcmpgtd, Pfadd, Pfmul, Pfsub, Prefetchnta, Prefetcht0, Prefetchw, Movntq, Bsf, Bsr, Bswap, Xadd, Cmpxchg, Cmpxchg8b, Loop, Loope, Loopne, Jecxz, Rcl,
+        Rcr, Xlatb, Lodsb, Lodsw, Lodsd, Lahf, Cli, Sti, In, Out, Bt, Bts, Btr, Btc, Aaa, Aas, Aam, Aad, Daa, Das, Into, Bound, Fbstp, Fbld,
+    ]
+};
+
 /// Helpers the compiler calls by itself, with arguments in places of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Helper {

@@ -964,6 +964,13 @@ impl<'a> Printer<'a> {
                 format!("(({} ({}*)({})){})({})", c.gives.name(), how(false, *stdcall), types.join(", "), self.tight(at), args(0))
             }
             Who::Named(n) => format!("{n}({})", args(0)),
+            Who::Assembly(lines) => {
+                let place = match c.args.first() {
+                    Some(Expr::Local(v, _)) => self.var(*v),
+                    _ => String::new(),
+                };
+                format!("__asm {{\n{}    }}", lines.iter().map(|l| format!("        {}\n", l.replace("{}", &place))).collect::<String>())
+            }
         }
     }
 }

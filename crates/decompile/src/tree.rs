@@ -154,6 +154,8 @@ pub enum Who {
     Pointer { at: Box<Expr>, stdcall: bool },
     /// A C library function the compiler knows itself.
     Named(&'static str),
+    /// Assembly the author wrote, a line each; `{}` is the place that's the one argument.
+    Assembly(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
