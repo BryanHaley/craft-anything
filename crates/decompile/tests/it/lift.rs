@@ -172,6 +172,7 @@ fn p_code_does_what_the_processor_does() {
         }
         // Nothing the functions read is the same byte after byte.
         let data: Vec<u8> = (0..0x800u32).map(|k| if k == 0x431 { 0 } else { (k.wrapping_mul(167) ^ (k >> 3)) as u8 | 1 }).collect();
+        let mut runs = 0;
         for ((name, _), at) in functions.iter().zip(&starts) {
             for args in arguments(name) {
                 let mut registers: Vec<u64> = (0..s.registers.len() as u64).map(|k| 0x1111 * (k + 1)).collect();
@@ -200,7 +201,9 @@ fn p_code_does_what_the_processor_does() {
                     assert_eq!(a, b, "{} {name}({args:x?}): {n} is {a:x}, P-code has {b:x}", s.name);
                 }
                 assert!(real.1 == ours.1, "{} {name}({args:x?}): what's in memory differs", s.name);
+                runs += 1;
             }
         }
+        println!("{}: {} functions agree with the emulator in {runs} runs", s.name, functions.len());
     }
 }
