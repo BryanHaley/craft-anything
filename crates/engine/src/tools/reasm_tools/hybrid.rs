@@ -1312,6 +1312,46 @@ pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!code.is_empty()).then_some(code)
 }
 
+/// Compile each function, several at once: each has files of its own, and most of the time goes on
+/// starting programs. (1,375 functions of FDNYFirefighter.exe took over an hour one by one.)
+fn compile_all(
+    folder: &Path,
+    m: &Manifest,
+    rec: &Record,
+    from_c: &[&Function],
+    symbol_of: &(dyn Fn(&Function) -> String + Sync),
+    deadline: Instant,
+    cancel: &craft_anything_platform::process::Cancel,
+) -> Vec<Result<Compiled, ToolError>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).min(from_c.len());
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((k, f)) = {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            from_c.get(k).map(|f| (k, f))
+        } {
+            let c = compile(folder, m, rec, f, &symbol_of(f), deadline, cancel);
+            // Nothing is built after an error like this one, so the others needn't be compiled.
+            if c.is_err() {
+                next.store(from_c.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            done.push((k, c));
+        }
+        done
+    };
+    let mut all: Vec<(usize, Result<Compiled, ToolError>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|_| vec![(0, Err(ToolError::invalid("compiling a function stopped unexpectedly")))]))
+            .collect()
+    });
+    // An error comes first, as a function after it may never have been started.
+    all.sort_by_key(|(k, c)| (c.is_ok(), *k));
+    all.into_iter().map(|(_, c)| c).collect()
+}
+
 fn compile(
     folder: &Path,
     m: &Manifest,
@@ -1845,9 +1885,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let mut compiled: Vec<&Function> = Vec::new();
     let mut aside: Vec<&Function> = Vec::new();
     let mut set_aside: Vec<Value> = Vec::new();
-    for f in &from_c {
+    for (f, c) in from_c.iter().zip(compile_all(folder, m, rec, &from_c, &symbol_of, deadline, &cancel)) {
         ctx.cancel.check()?;
-        let c = compile(folder, m, rec, f, &symbol_of(f), deadline, &cancel)?;
+        let c = c?;
         first.extend(c.commands);
         compile_lines.extend(c.lines);
         match (c.object, c.failed) {

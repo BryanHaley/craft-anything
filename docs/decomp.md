@@ -71,6 +71,7 @@ the harness does.
 | Structures and classes | 398 | 206 (51.6%) | 13.1% | 61.7% |
 | Search, 10 minutes, first moves | 398 | 218 (54.6%) | 15.5% | 63.2% |
 | Search, callees in front, four more moves | 398 | 230 (57.6%) | 16.5% | 66.4% |
+| The same with structures, callees in front broken (below) | 398 | 230 (57.6%) | 16.5% | 67.2% |
 
 rev.ng with its optimiser off has not been run on this program.
 
@@ -86,6 +87,12 @@ Whole programs, one pass with no search:
 
 - **Callees in the same file.** The compiler knows what a function it has already compiled touches.
   About 950 places in FDNYFirefighter.exe look like the work of a callee in front of its caller.
+  In the search, 21 of the 399 answers kept have callees in front, and one of those is exact; the
+  other gains of that step came from the new moves.
+- **A search hides what never compiles.** Structures stopped 177 of 187 files with callees in front
+  from compiling. The search dropped them silently, and the exact count stayed at 230, so only a
+  count of who used callees showed it. `firstpass <split> fronted <list>` now counts them: 185 of
+  187 compile.
 - **One merged class.** Joining every pointer passed to a function with its argument made one class
   of nearly the whole program: base classes and helpers take many kinds. Two pointers now join only
   when the sizes of their fields agree and their virtual tables are not different ones.

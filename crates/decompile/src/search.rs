@@ -87,6 +87,37 @@ type Better = Vec<(Score, Vec<Move>, String, Vec<u32>)>;
 /// Sources good enough to stand in front of a caller.
 type Known = BTreeMap<u32, String>;
 
+/// Each function's first draft with every callee's source in front, compiled: what it scores, or
+/// why it can't be. A search only drops what doesn't compile, so this is how to see that the
+/// sources put together are good ones.
+pub fn fronted(s: &Split, entries: &[u32]) -> Vec<(u32, Result<Score, String>)> {
+    let destructors = Destructors::of(s);
+    let types = crate::types_of(s, &destructors);
+    let (inner, known) = callees(s, entries, &destructors, &types);
+    let callers: Vec<u32> = entries.iter().copied().filter(|e| inner.get(e).is_some_and(|l| !l.is_empty())).collect();
+    let made = in_parallel(&callers, |e, l| {
+        let x = crate::source(s, e, l, &destructors, CHOICES, true)?;
+        Some((e, dressed(print::print(&s.program, &types, &x), inner.get(&e)?, &known)))
+    });
+    let mut out = Vec::new();
+    let (mut of, mut units) = (Vec::new(), Vec::new());
+    for (e, text) in made {
+        match text {
+            Some(text) => {
+                of.push(e);
+                units.push(Unit { text, cpp: true });
+            }
+            None => out.push((e, Err("a callee's source can't go in front".to_string()))),
+        }
+    }
+    let results = s.compiler.compile_each(&units, &|k, r| match r {
+        Ok(o) => s.score(of[k], &o).ok_or_else(|| "the function isn't in what was compiled".to_string()),
+        Err(f) => Err(f.errors.first().map(|(l, m)| format!("{l}: {m} | {}", units[k].text.lines().nth((*l as usize).saturating_sub(1)).unwrap_or(""))).unwrap_or_default()),
+    });
+    out.extend(of.iter().copied().zip(results));
+    out
+}
+
 /// The source with those callees' in front.
 fn dressed(text: String, after: &[u32], known: &Known) -> Option<String> {
     if after.is_empty() {

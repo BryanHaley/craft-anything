@@ -24,6 +24,16 @@ fn main() {
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
+        "fronted" => {
+            let r = craft_anything_decompile::search::fronted(&split, &entries(&split, arg(2)));
+            for (e, r) in &r {
+                match r {
+                    Ok(n) => println!("{e:08x} ok {:.0}", 100.0 * n.share()),
+                    Err(m) => println!("{e:08x} {m}"),
+                }
+            }
+            println!("callers {} compiled {}", r.len(), r.iter().filter(|r| r.1.is_ok()).count());
+        }
         "hybrid" => hybrid(&split, arg(2), arg(3), arg(4)),
         "dump" => dump(&split),
         "ssa" => linked(&split, arg(2)),
