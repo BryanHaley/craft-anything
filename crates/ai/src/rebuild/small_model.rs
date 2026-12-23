@@ -74,6 +74,9 @@ const MAX_TOKENS: u32 = crate::openai::DEFAULT_REPLY_CAP;
 /// A self-hosted model's: Qwen4's long thinks end at the limit with nothing written, and at the
 /// speed it answers here this much is 24 minutes already.
 const LOCAL_TOKENS: u32 = 12_000;
+/// And one told not to think: of 435 of FDNY's answers all but a few were a sixth of this, and one
+/// that ran on for 16 minutes had no function in it.
+const STRAIGHT_TOKENS: u32 = 6_000;
 /// Answers cut off at a backend's limit before any C that don't count as one of the session's.
 const CUT_OFFS: u32 = 2;
 /// Versions the permuter compiles at once, beside the model's server.
@@ -441,13 +444,18 @@ pub(super) fn session(
     while answers < attempts {
         // The level chosen for small model mode is sent as this request's own, so an OpenAI-style
         // backend is asked for it too (it otherwise sends only the backend's setting).
+        let reasoning = once.take().or(spent.then_some(crate::model::Effort::None)).or(level);
         let req = TurnRequest {
             system: SYSTEM,
             messages: &messages,
             tools: &tools,
             effort: level.unwrap_or(effort),
-            max_tokens: if model.keeps_thinking_level() { LOCAL_TOKENS } else { MAX_TOKENS },
-            reasoning: once.take().or(spent.then_some(crate::model::Effort::None)).or(level),
+            max_tokens: match (model.keeps_thinking_level(), reasoning) {
+                (true, Some(crate::model::Effort::None)) => STRAIGHT_TOKENS,
+                (true, _) => LOCAL_TOKENS,
+                (false, _) => MAX_TOKENS,
+            },
+            reasoning,
         };
         let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
