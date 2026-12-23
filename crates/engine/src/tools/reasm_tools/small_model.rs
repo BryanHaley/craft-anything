@@ -386,6 +386,35 @@ pub fn with_helpers(header: &str, code: &str) -> String {
     out
 }
 
+/// `code` with what it uses of matched.h as its brief showed it (`shown`) and neither it nor the
+/// file it is put into (`given`) declares that way: a brief shows a function's best C in place, and
+/// says its declarations are too, but an answer is built from the files without that C. FDNY's
+/// model called the permuter's `CopyOver` and was told it was undeclared.
+pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
+    let pieces = |text: &str| -> Vec<(String, String)> {
+        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i), text[i.start..i.end].trim().to_string())).collect()
+    };
+    let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
+    let (was, own) = (pieces(given), pieces(code));
+    // A type by either of its words, and a name whatever it was declared as, is the answer's own.
+    let named: BTreeSet<String> = own.iter().map(|(k, _)| word(k)).collect();
+    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !named.contains(&word(&p.0))).collect();
+    let mut used = vec![false; new.len()];
+    let mut look = vec![code.to_string()];
+    while let Some(text) = look.pop() {
+        let words = identifiers(&text);
+        for (n, (key, piece)) in new.iter().enumerate() {
+            if !used[n] && words.contains(word(key).as_str()) {
+                used[n] = true;
+                look.push(piece.clone());
+            }
+        }
+    }
+    let mut out: String = new.iter().zip(&used).filter(|(_, u)| **u).map(|((_, piece), _)| format!("{piece}\n\n")).collect();
+    out.push_str(code);
+    out
+}
+
 /// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
 /// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
 fn kept_as(i: &Item) -> String {
@@ -2460,6 +2489,13 @@ mod tests {
         assert!(
             with_helpers(&h, &helped.definition).starts_with("static __inline struct T *Copy(") && with_helpers(&h, "void g(void) { }") == "void g(void) { }"
         );
+        // What a brief showed and the files lack goes with the answer that uses it, its types too;
+        // what the answer declares itself, or the files have, doesn't.
+        let shown = format!("{h}\nstruct Z {{ int z; }};\nint Same(void);\n");
+        let lent = with_shown(&shown, "int Same(void);\n", "void f(struct T *t) { Copy(t, t); Same(); }");
+        assert!(lent.contains("*Copy(") && lent.contains("struct T { int m; };") && !lent.contains("struct Z") && !lent.contains("int Same"), "{lent}");
+        let own = "struct T { char c; };\nvoid f(struct T *t) { Copy(t, t); }";
+        assert_eq!(with_shown(&shown, "", own).matches("struct T {").count(), 1);
         assert_eq!(merge_header(&h, &[(helped.declarations[1].0.clone(), "static __inline void Copy(void) { }".into())]).1, ["decl Copy"]);
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));

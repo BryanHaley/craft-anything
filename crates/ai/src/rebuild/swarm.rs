@@ -429,6 +429,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         // What's been learned about the compiler, for a function come back to.
         let learned = smm::compiler_notes(&split.folder);
         let usage = RefCell::new(&mut out.usage);
+        // matched.h as the second session's brief shows it, with the best C's own declarations.
+        let shown: RefCell<Option<String>> = RefCell::new(None);
+        let header = || std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
         let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
@@ -444,6 +447,11 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     smm::Which::Answer(n) => format!("{which}answer {n} of {attempts}"),
                     smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
+                let lent = shown.borrow().as_ref().map(|shown| {
+                    let _ = at_start.put_back();
+                    sm::with_shown(shown, &header(), code)
+                });
+                let code = lent.as_deref().unwrap_or(code);
                 let built = attempt(code);
                 smm::keep_tried(records, &split.module, next.entry, &job.names, code, &built);
                 say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
@@ -621,6 +629,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             } else {
                 let _ = at_start.put_back();
             }
+            *shown.borrow_mut() = Some(header());
             let told = match sm::brief(folder, &next) {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
