@@ -380,6 +380,8 @@ pub(super) fn session(
     let (mut answers, mut lookups, mut cut_offs, mut repeats, mut stalls) = (0u32, 0u32, 0u32, 0u32, 0u32);
     // Answers in a row that didn't raise the best.
     let mut flat = 0u32;
+    // The last answer's differences, and how many answers before it in a row had the same.
+    let (mut at_last, mut unmoved) = (Vec::new(), 0u32);
     let mut best: Option<Best> = None;
     let fence = language.and_then(|l| l.fences.first()).copied().unwrap_or_default();
     // The answer asked for again after one that thought through the whole output limit is asked
@@ -581,7 +583,15 @@ pub(super) fn session(
                     broke.join(", ")
                 ),
                 Built::Scored { matched, out_of, difference, .. } => {
-                    let told = difference.as_ref().map(difference_text).unwrap_or_default();
+                    let mut told = difference.as_ref().map(difference_text).unwrap_or_default();
+                    if let Some(d) = &difference {
+                        let places = places_of(d);
+                        unmoved = if places == at_last { unmoved + 1 } else { 0 };
+                        at_last = places;
+                        if unmoved > 0 {
+                            told.push_str(&unmoved_text(unmoved + 1));
+                        }
+                    }
                     // Against the C it was given too: told that 151 was its best, FDNY's session on a
                     // function that stood at 172 was sent back to the worse one.
                     let now = share(matched, out_of);
@@ -656,7 +666,12 @@ pub(super) fn session(
         ));
         messages.push(Msg::user_text(reply));
         past.append(&mut messages);
-        messages = vec![Msg::user_text(start_over(&StartOver { best: best.as_ref(), left: attempts - answers, time: stalls }))];
+        let mut brief = start_over(&StartOver { best: best.as_ref(), left: attempts - answers, time: stalls });
+        // Kept over the fresh start, which would circle the same way without it.
+        if unmoved > 0 && best.as_ref().and_then(|b| b.difference.as_ref()).is_some_and(|d| places_of(d) == at_last) {
+            brief.push_str(&unmoved_text(unmoved + 1));
+        }
+        messages = vec![Msg::user_text(brief)];
     }
     if let Some(code) = found.as_ref().and_then(Found::take) {
         shuffled!(code);
@@ -809,6 +824,21 @@ pub(super) fn cut(text: &str, max: usize) -> String {
 /// just before it), as the model is told it.
 fn list_of(d: &Value, k: &str) -> String {
     d[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// The instructions of a score's differences alone: the same twice when nothing an answer changed
+/// touched them.
+fn places_of(d: &Value) -> Vec<(String, String)> {
+    let pair = |v: &Value| (list_of(v, "original"), list_of(v, "rebuild"));
+    std::iter::once(pair(d)).chain(d["later"].as_array().into_iter().flatten().map(pair)).collect()
+}
+
+/// Said when `answers` in a row left every difference shown as it was: FDNY's sub_405f70 had its
+/// loop rewritten seven times while its differences were all in its class's inline constructors.
+fn unmoved_text(answers: u32) -> String {
+    format!(
+        "\nThe last {answers} answers all left these differences the same, instruction for instruction: what changed between them doesn't make these instructions. They come from code those answers left alone. That can be in the declarations as well as in the function: an inline function (a constructor or a destructor too), a macro, or the type of a field, a variable or a parameter. Find what makes them and change that; a declaration already in place is changed by repeating it changed in your answer."
+    )
 }
 
 fn difference_text(d: &Value) -> String {
@@ -2360,6 +2390,35 @@ mod tests {
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let told: Vec<String> = seen.iter().skip(1).map(|m| m.last().unwrap().text()).collect();
         assert!(told[0].contains("5 of 9 instructions match (the best so far: 7 of 9)") && !told[1].contains("best so far"), "{told:?}");
+    }
+
+    /// An answer that left every difference where it was is told so, and one that moved any isn't.
+    #[test]
+    fn an_answer_that_moves_no_difference_is_told_so() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = (1..6).map(|n| c(&format!("int f(void) {{ return {n}; }}"))).collect();
+        let mut model = Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false };
+        let mut later = vec!["ret", "ret", "nop", "nop"].into_iter();
+        let mut build = |_: Which, _: &str| {
+            let d = json!({"index": 1, "original": ["push esi"], "rebuild": ["push edi"], "later": [{"original": ["pop esi"], "rebuild": [later.next().unwrap_or("nop")]}]});
+            Built::Scored { matched: 5, out_of: 9, difference: Some(d), broke: Vec::new() }
+        };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: None,
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        session(&mut model, crate::model::Effort::default(), None, "Write f.", 4, &Stop::default(), hands).unwrap();
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told: Vec<bool> = seen.iter().skip(1).map(|m| m.last().unwrap().text().contains("instruction for instruction")).collect();
+        assert_eq!(told, [false, true, false]);
     }
 
     /// Without a match, a session stops at its answers' limit with its best score; an answer
