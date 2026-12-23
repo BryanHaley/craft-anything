@@ -370,6 +370,9 @@ pub(super) fn session(
     // Where the last look said to read on, until it was: told so in the brief and in the result,
     // FDNY's models compared another pair every time.
     let mut read_on: Option<String> = None;
+    // The look asked for meanwhile, had as soon as that is done: only turned away, FDNY's model
+    // twice left the one comparison its function's last instructions hung on.
+    let mut held: Option<(String, Value)> = None;
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
@@ -459,7 +462,17 @@ pub(super) fn session(
                 } else if follows.contains(&name.as_str()) && further < FOLLOWS_AT_ONCE {
                     further += 1;
                     read_on = None;
-                    (call(&name, input), String::new())
+                    let said = call(&name, input);
+                    match held.take().filter(|_| said.is_ok() && looks < most && since < LOOKS_AT_ONCE) {
+                        Some((name, input)) => {
+                            looks += 1;
+                            since += 1;
+                            let had = call(&name, input).unwrap_or_else(|e| e);
+                            read_on = had.lines().find_map(|l| l.strip_prefix("read_on: ")).map(str::to_string);
+                            (said, format!("\n\nThe comparison you asked for before this:\n{}", cut(&had, LOOK_BYTES)))
+                        }
+                        None => (said, String::new()),
+                    }
                 } else if looks >= most || since >= LOOKS_AT_ONCE || follows.contains(&name.as_str()) {
                     turned_away = true;
                     let why = if looks >= most {
@@ -470,13 +483,15 @@ pub(super) fn session(
                     (Err(format!("{why} ({} answers left).", attempts - answers)), String::new())
                 } else if let Some(next) = read_on.take() {
                     // Once: asked again, it has its look.
+                    held = Some((name, input));
                     (
                         Err(format!(
-                            "Not yet: read on from the last comparison first, as it only said where they part and not why. {next} Then compare again if you still need to. (This used up nothing.)"
+                            "Not yet: read on from the last comparison first, as it only said where they part and not why. {next} This comparison is then made with it, without asking again. (This used up nothing.)"
                         )),
                         String::new(),
                     )
                 } else {
+                    held = None;
                     let said = call(&name, input);
                     read_on = said.as_ref().ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_on: "))).map(str::to_string);
                     if said.is_err() && failed_looks < FAILED_LOOKS {
@@ -511,7 +526,7 @@ pub(super) fn session(
             continue;
         }
         let looked = since + further > 0;
-        (refused, since, further, read_on) = (0, 0, 0, None);
+        (refused, since, further, read_on, held) = (0, 0, 0, None, None);
         messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] });
         if let Some(name) = lookup_of(&text)
             && lookups < LOOKUPS
@@ -2526,6 +2541,9 @@ mod tests {
         assert!(told.contains("Not yet") && told.contains("watch at 0x10."), "{told}");
         let (called, told) = go(vec!["compare", "watch", "compare"]);
         assert!(called == ["compare", "watch", "compare"] && !told.contains("Not yet"), "{called:?}");
+        // One that waited is had with what it waited for.
+        let (called, told) = go(vec!["compare", "compare", "watch"]);
+        assert!(called == ["compare", "watch", "compare"] && told.contains("The comparison you asked for before this"), "{called:?}");
     }
 
     /// An answer whose class doesn't hold up beside another function's is kept with a copy of its

@@ -549,17 +549,11 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             *best.borrow_mut() = Some((score, code.clone()));
             *left.borrow_mut() = smm::left_over(folder, next.entry);
         }
-        // 3: the permuter, over the best C so far.
-        let mut permuted: Option<permuter::Run> = None;
-        let from_first = best.borrow().clone();
-        if failed.is_none()
-            && impossible.is_none()
-            && !exact(&best)
-            && passes > 0
-            && let Some((from, code)) = from_first.clone()
-        {
+        // The permuter over the best C so far, once there is some and it doesn't match.
+        let permute = |again: bool| -> Option<permuter::Run> {
+            let (from, code) = best.borrow().clone().filter(|_| !exact(&best) && passes > 0)?;
             say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
-            let mut rng = permuter::Rng::new(next.entry);
+            let mut rng = permuter::Rng::new(next.entry ^ u64::from(again));
             let names: Vec<String> = job.names.to_vec();
             let mut build = |c: &str| attempt(c);
             let stopping = || quiet.load(Ordering::SeqCst) || cancel.is_cancelled();
@@ -608,8 +602,12 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 run.to.1
             ));
             smm::keep_permuter(records, split, &job.next, &run, json!({"lane": who(lane), "passes_set": passes}));
-            permuted = Some(run);
-        }
+            Some(run)
+        };
+        // 3: the permuter, over the best C so far.
+        let from_first = best.borrow().clone();
+        let permuted = (failed.is_none() && impossible.is_none()).then(|| permute(false)).flatten();
+        let permuted_to = best.borrow().as_ref().map(|(s, _)| *s);
         // 4: the second session, from the best so far, told what changed and every difference.
         // A pause before it leaves the cycle unfinished: a later round starts from here.
         // A function done again has had its second session, unless a pause came before it.
@@ -662,6 +660,12 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     Err(e) => failed = Some(e),
                 }
             }
+        }
+        // 5: the permuter again, where the second session got further than the C it had: what a
+        // session leaves a few instructions short is what it finishes (FDNY's sub_49e790).
+        let further = best.borrow().as_ref().map(|(s, _)| *s) != permuted_to;
+        if failed.is_none() && impossible.is_none() && further && !quiet.load(Ordering::SeqCst) {
+            permute(true);
         }
         // The copy goes back as the round found it, for the lane's next function.
         let _ = at_start.put_back();
