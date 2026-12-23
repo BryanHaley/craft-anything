@@ -321,6 +321,11 @@ pub const COMPILERS: &[CompilerFacts] = &[
             ErrorNote { says: r"C2371", languages: &[], means: "the name was declared before, there or in a header it includes, with another type" },
             ErrorNote { says: r"C2037", languages: &[], means: "the structure is only named so far: its members aren't declared before this line" },
             ErrorNote { says: r"C2109", languages: &[], means: "the value before the [ is a number or a structure there, not a pointer or an array" },
+            ErrorNote {
+                says: r"C2105|C2106",
+                languages: &[],
+                means: "what is changed there isn't a variable: an array's name can't be changed (one declared `extern int X[];` is a number when the function counts with it: declare it again as `extern int X;`), nor a cast's result (`((int *)p)++` is written `p = (char *)((int *)p + 1)`)",
+            },
             ErrorNote { says: r"C2061", languages: &[], means: "a name isn't known as a type at that line: it is declared later, or not at all" },
         ],
     },
@@ -418,6 +423,7 @@ mod tests {
         assert!(notes("msvc", "C", "x.c(9) : error C2198: 'Log' : too few actual parameters").iter().any(|n| n.contains("variable number")));
         assert!(notes("msvc", "C", "x.c(9) : error C2039: 'Blt' : is not a member of 'ISurface7'").iter().any(|n| n.contains("lpVtbl->Method")));
         assert!(notes("msvc", "C", "x.c(9) : error C2039: 'x' : is not a member of 'Item'").is_empty());
+        assert!(notes("msvc", "C", "x.c(9) : error C2105: '++' needs l-value").iter().any(|n| n.contains("array's name")));
         assert!(!notes("agbcc", "C", "a.c:3: parse error before `int'").is_empty());
         assert!(notes("watcom", "C", out).is_empty());
         for e in COMPILERS.iter().flat_map(|c| c.errors) {
