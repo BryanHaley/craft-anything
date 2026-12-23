@@ -1431,7 +1431,7 @@ pub fn copy_split(from: &Path, to: &Path, toolchain: &Path, again: bool) -> Resu
 
 /// `text` (a path, or a flag holding one) with `from` in it named as `to`, however its slashes
 /// and, on Windows, its case are written.
-fn in_copy(text: &str, from: &Path, to: &Path) -> String {
+pub(super) fn in_copy(text: &str, from: &Path, to: &Path) -> String {
     let plain = |s: &str| {
         let s = s.replace('\\', "/");
         if cfg!(windows) { s.to_ascii_lowercase() } else { s }

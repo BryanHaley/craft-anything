@@ -40,7 +40,9 @@ pub(super) fn split_ready(app: &Path, folder: &Path) -> bool {
 
 /// Make every split small model mode needs that isn't there yet, through `call`, saying each step
 /// through `say`. Errs, saying what the person must do, at a step that needs their judgement.
-pub(super) fn prepare(ws: &Workspace, call: &mut Call<'_>, say: &mut dyn FnMut(String)) -> Result<(), ToolError> {
+///
+/// `first_pass`: minutes the matching decompiler has for each module before the first session.
+pub(super) fn prepare(ws: &Workspace, first_pass: u32, call: &mut Call<'_>, say: &mut dyn FnMut(String)) -> Result<(), ToolError> {
     let app = ws.app_dir();
     if nm::read_inventory(&app).is_none() {
         say("Small model mode: listing the target's programs and libraries…".into());
@@ -73,8 +75,10 @@ pub(super) fn prepare(ws: &Workspace, call: &mut Call<'_>, say: &mut dyn FnMut(S
         let folder = if many { app.join(kinds::matching::MATCH_DIR).join(&m.name) } else { app.join(kinds::matching::MATCH_DIR) };
         let program = Path::new(&inv.folder).join(&m.path);
         let module = many.then_some(m.name.as_str());
-        if let Some(why) = prepare_module(&app, module, &m.name, &program, &folder, call, say)? {
-            whole.push(why);
+        match prepare_module(&app, module, &m.name, &program, &folder, call, say)? {
+            Some(why) => whole.push(why),
+            None if first_pass > 0 => write_first(&folder, &m.name, first_pass, call, say),
+            None => {}
         }
         if !many {
             break;
@@ -92,6 +96,20 @@ pub(super) fn prepare(ws: &Workspace, call: &mut Call<'_>, say: &mut dyn FnMut(S
 
 /// One module's setup, each step only when its record is missing. `Some(why)` for a module whose
 /// toolchain rebuilds it whole, which has no functions to translate one at a time.
+/// Have the matching decompiler write its source once, before any C is there. It only helps, so a
+/// program it can't do (another processor or compiler) goes on without.
+fn write_first(folder: &Path, shown: &str, minutes: u32, call: &mut Call<'_>, say: &mut dyn FnMut(String)) {
+    use craft_anything_engine::tools::reasm_tools::{FIRST_PASS_FOLDER, FIRST_PASS_TOOL};
+    if folder.join(FIRST_PASS_FOLDER).is_dir() || folder.join("hybrid.json").is_file() {
+        return;
+    }
+    say(format!("Small model mode: writing a first version of {shown} without the AI, for up to {minutes} minutes…"));
+    match call(FIRST_PASS_TOOL, json!({"folder": folder.display().to_string(), "seconds": 60 * minutes})) {
+        Ok(r) => say(format!("Small model mode: {}", r["summary"].as_str().unwrap_or("the first version is written."))),
+        Err(e) => say(format!("Small model mode: no first version of {shown} was written ({}), so each function starts from its decompiled C.", e.message)),
+    }
+}
+
 fn prepare_module(
     app: &Path,
     module: Option<&str>,
@@ -245,11 +263,16 @@ fn prepare_module(
 }
 
 impl Worker {
+    /// How long the matching decompiler has before the AI starts, from Settings.
+    pub(super) fn first_pass_minutes(&self) -> u32 {
+        self.engine.session().settings.match_first_pass_minutes()
+    }
+
     /// [`prepare`], with the run's own tool calls, each said in the activity.
     pub(super) fn small_model_prepare(&self, ws: &Workspace) -> Result<(), ToolError> {
         let mut call = |tool: &str, params: Value| self.call(tool, params).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
         let mut say = |text: String| self.emit(RunEvent::Agent(AgentEvent::Status { text }));
-        prepare(ws, &mut call, &mut say)
+        prepare(ws, self.first_pass_minutes(), &mut call, &mut say)
     }
 }
 
@@ -305,6 +328,28 @@ mod tests {
         (ws, target)
     }
 
+    /// The first version is written once, after the split, and a program it can't be written for
+    /// goes on without it.
+    #[test]
+    fn a_first_version_is_written_once_after_the_split() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, target) = project(d.path());
+        let app = ws.app_dir();
+        let mut called = Vec::new();
+        let mut call = |tool: &str, p: Value| {
+            called.push(tool.to_string());
+            if tool == "native_match_first_pass" {
+                assert_eq!(p["seconds"], 300);
+                return Err(ToolError::invalid("not this processor"));
+            }
+            Ok(fake_tool(&app, &target, tool, "passed"))
+        };
+        prepare(&ws, 5, &mut call, &mut |_| {}).unwrap();
+        assert_eq!(called.last().map(String::as_str), Some("native_match_first_pass"));
+        std::fs::create_dir_all(app.join(kinds::matching::MATCH_DIR).join("first_pass")).unwrap();
+        prepare(&ws, 5, &mut |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") }, &mut |_| {}).unwrap();
+    }
+
     /// With nothing made yet, the setup makes the split itself, one phase after another, each
     /// tool called once, and leaves a split the function sessions can start on.
     #[test]
@@ -317,7 +362,7 @@ mod tests {
             called.push(tool.to_string());
             Ok(fake_tool(&app, &target, tool, "passed"))
         };
-        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut call, &mut |_| {}).unwrap();
         assert_eq!(
             called,
             [
@@ -332,7 +377,7 @@ mod tests {
         assert!(split_ready(&app, &app.join(kinds::matching::MATCH_DIR)));
         // Ready: a second start calls nothing.
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
-        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut again, &mut |_| {}).unwrap();
         // A library list of an older version is made again, from the same libraries.
         let lib = app.join(kinds::matching::MATCH_DIR).join(LIBRARY);
         let old = json!({"version": 1, "compiler": "given", "archives": [{"path": "C:/vc7/lib/LIBCMT.LIB", "members": 9, "functions": 9}], "functions": [], "at_ms": 0});
@@ -342,7 +387,7 @@ mod tests {
             asked.push((tool.to_string(), p["archives"].clone()));
             Ok(fake_tool(&app, &target, tool, "passed"))
         };
-        prepare(&ws, &mut redo, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut redo, &mut |_| {}).unwrap();
         assert_eq!(asked, [("native_reasm_library".to_string(), json!(["C:/vc7/lib/LIBCMT.LIB"]))]);
     }
 
@@ -365,7 +410,7 @@ mod tests {
             }
             Ok(v)
         };
-        let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
+        let e = prepare(&ws, 0, &mut call, &mut |_| {}).unwrap_err();
         assert!(e.remediation.as_deref().unwrap_or_default().contains("stated"), "{e:?}");
         assert_eq!(called.last().map(String::as_str), Some("native_toolchain_identify"), "nothing after it: {called:?}");
 
@@ -379,7 +424,7 @@ mod tests {
             called.push(tool.to_string());
             Ok(fake_tool(&app, &target, tool, "failed"))
         };
-        let e = prepare(&ws, &mut call, &mut |_| {}).unwrap_err();
+        let e = prepare(&ws, 0, &mut call, &mut |_| {}).unwrap_err();
         assert!(e.message.contains("probe"), "{e:?}");
         assert!(!called.iter().any(|t| t == "native_reasm_split"), "no split on a compiler that failed its probe: {called:?}");
     }
@@ -393,7 +438,7 @@ mod tests {
         let (ws, target) = project(d.path());
         let app = ws.app_dir();
         let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
-        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
         std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), "{}").unwrap();
         let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
         rec["setup"]["probe"]["flags_from"] = json!(craft_anything_engine::tools::compiler_probe::FROM_TELLS);
@@ -420,11 +465,11 @@ mod tests {
             std::fs::write(&tc, v.to_string()).unwrap();
             Ok(json!({}))
         };
-        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut call, &mut |_| {}).unwrap();
         assert_eq!(called, ["native_toolchain_identify", "native_compiler_probe"]);
         assert_eq!(probed, [(json!("C:/vc7/cl.exe"), json!(["/O2", "/GS"]))]);
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
-        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut again, &mut |_| {}).unwrap();
     }
 
     /// A split whose C was built with one compiler, whose last probe failed on another, has the
@@ -435,7 +480,7 @@ mod tests {
         let (ws, target) = project(d.path());
         let app = ws.app_dir();
         let tc = app.join(acc::DIR).join(acc::TOOLCHAIN);
-        prepare(&ws, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut |tool: &str, _: Value| Ok(fake_tool(&app, &target, tool, "passed")), &mut |_| {}).unwrap();
         let hybrid = json!({"compiler": {"family": "msvc", "program": "C:/vc7/cl.exe", "runs_in": "host"}});
         std::fs::write(app.join(kinds::matching::MATCH_DIR).join("hybrid.json"), hybrid.to_string()).unwrap();
         let mut rec: Value = serde_json::from_slice(&std::fs::read(&tc).unwrap()).unwrap();
@@ -453,9 +498,9 @@ mod tests {
             std::fs::write(&tc, v.to_string()).unwrap();
             Ok(json!({}))
         };
-        prepare(&ws, &mut call, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut call, &mut |_| {}).unwrap();
         assert_eq!(probed, [json!("C:/vc7/cl.exe")]);
         let mut again = |tool: &str, _: Value| -> Result<Value, ToolError> { panic!("{tool} called again") };
-        prepare(&ws, &mut again, &mut |_| {}).unwrap();
+        prepare(&ws, 0, &mut again, &mut |_| {}).unwrap();
     }
 }

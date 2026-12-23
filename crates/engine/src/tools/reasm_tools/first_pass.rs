@@ -1,0 +1,194 @@
+//! `native_match_first_pass`: source for every function of the program's own, written by the
+//! matching decompiler ([`craft_anything_decompile`]) with no AI, before a builder starts. Those
+//! that come out exact go into the hybrid build; the rest are where the builder starts from.
+
+use super::hybrid::{self, Record, symbol_ok};
+use super::roadmap::{self, Score};
+use super::hybrid::{RECORD, load_manifest};
+use super::write;
+use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_decompile::first::{self, Kind, Report};
+use craft_anything_decompile::split::Split;
+use craft_anything_evidence::ToolError;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The tool's id.
+pub const FIRST_PASS_TOOL: &str = "native_match_first_pass";
+/// Where its sources and scores go, in the split's folder.
+pub const FOLDER: &str = "first_pass";
+/// The longest it may look for better source: four hours.
+const MAX_SECONDS: u64 = 4 * 3600;
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        id: FIRST_PASS_TOOL,
+        title: "Write first source for every function",
+        summary: "In instruction matching, write C++ for every function of the program's own with no AI: a split (native_reasm_split, native_reasm_library) of a 32-bit x86 Windows program made by Visual C++, with its compiler set up and probed. Each function is decompiled, compiled with the original's own compiler and scored; then other ways of writing it are tried until its instructions are the original's or the time is up. Writes first_pass/ in the folder: a source file for each function and first_pass.json with each one's score. Those that match exactly are added to hybrid.json, so the next native_reasm_hybrid builds and scores them, and native_match_next gives the rest with their source to start from. Functions already from C are left as they are. Flags that make more functions match are added to extra_flags. seconds is how long to look (at most 14400, default 1800; 0 writes each function one way only). Runs the compiler (Deep mode).",
+        beginner: "Writes a first version of the whole program's code by itself, much of it already exact, for the AI to finish.",
+        toolset: Toolset::Native,
+        effects: Effects::NATIVE_EVIDENCE.union(Effects::WRITES_FILESYSTEM),
+        requires: Requires::Nothing,
+        input_schema: schema_of::<FirstPassParams>,
+        run: native_match_first_pass,
+    }]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FirstPassParams {
+    /// Absolute path of a split's folder.
+    pub folder: String,
+    /// How long to look for better source, in seconds (at most 14400, default 1800).
+    #[serde(default = "default_seconds")]
+    pub seconds: u64,
+}
+
+fn default_seconds() -> u64 {
+    1800
+}
+
+fn native_match_first_pass(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: FirstPassParams = parse_params(params)?;
+    if p.seconds > MAX_SECONDS {
+        return Err(ToolError::invalid(format!("seconds must be at most {MAX_SECONDS}")));
+    }
+    let folder = PathBuf::from(&p.folder);
+    if !folder.is_absolute() {
+        return Err(ToolError::invalid("folder must be an absolute path (a split's folder)"));
+    }
+    let m = load_manifest(&folder)?;
+    let mut rec = hybrid::record_or_new(ctx, &folder)?;
+    if rec.compiler.family != "msvc" || !m.processor.eq_ignore_ascii_case("x86") {
+        return Err(ToolError::invalid(format!(
+            "a first pass is only written for 32-bit x86 programs made by Visual C++; this one is {} code made by {}",
+            m.processor, rec.compiler.family
+        ))
+        .with_remediation("Start each function from its decompiled C (native_function_pseudocode)."));
+    }
+    // The decompiler reads the compiler and flags from it.
+    save(&folder, &rec)?;
+    let mut split = Split::open(&folder).map_err(ToolError::invalid)?;
+    let have: BTreeSet<u64> = rec.functions.iter().map(|f| f.entry).collect();
+    let entries: Vec<u32> = split.own().into_iter().filter(|e| !have.contains(&u64::from(*e))).collect();
+    if entries.is_empty() {
+        return Ok(ToolOutput::Value(json!({"summary": "Every function of the program's own is from C already, so there was nothing to write.", "functions": 0})));
+    }
+    ctx.report(None, format!("Writing source for {} functions", entries.len()));
+    let (start, all) = (Instant::now(), entries.len());
+    let tell = |exact: usize, open: usize, compiled: usize| {
+        let done = if p.seconds == 0 { 1.0 } else { (start.elapsed().as_secs_f32() / p.seconds as f32).min(1.0) };
+        ctx.report(Some(done), format!("{exact} of {all} functions match exactly; {open} still being tried ({compiled} files compiled)"));
+        ctx.cancel.check().is_ok()
+    };
+    let r = first::first_pass(&mut split, &entries, &folder.join(FOLDER), Duration::from_secs(p.seconds), &tell).map_err(ToolError::invalid)?;
+    ctx.cancel.check()?;
+    let added = add(&folder, &mut rec, &r);
+    save(&folder, &rec)?;
+    roadmap::write_roadmap(&folder)?;
+    Ok(ToolOutput::Value(told(&folder, &r, added)))
+}
+
+fn save(folder: &Path, rec: &Record) -> Result<(), ToolError> {
+    write(&folder.join(RECORD), &serde_json::to_vec_pretty(rec).map_err(|e| ToolError::invalid(e.to_string()))?)
+}
+
+/// Put the exact functions in the hybrid's record, with what they name; how many.
+fn add(folder: &Path, rec: &mut Record, r: &Report) -> usize {
+    rec.extra_flags.extend(r.flags.iter().cloned());
+    let mut scores = roadmap::read_scores(folder);
+    let mut added = 0;
+    for f in r.functions.iter().filter(|f| f.kind == Kind::Exact && symbol_ok(&f.symbol)) {
+        let entry = u64::from(f.entry);
+        if rec.functions.iter().any(|x| x.entry == entry) {
+            continue;
+        }
+        rec.functions.push(hybrid::Function {
+            entry,
+            name: format!("sub_{entry:x}"),
+            source: folder.join(FOLDER).join(&f.source).display().to_string(),
+            symbol: f.symbol.clone(),
+            from: "c".into(),
+        });
+        let out_of = u64::from(f.out_of);
+        scores.insert(format!("{entry:#x}"), Score { matched: out_of, out_of, first_difference: None, flat: 0, best: out_of });
+        added += 1;
+    }
+    for (name, at) in r.symbols.iter().filter(|(n, _)| symbol_ok(n)) {
+        rec.symbols.entry(name.clone()).or_insert(u64::from(*at));
+    }
+    roadmap::write_scores(folder, &scores);
+    added
+}
+
+fn told(folder: &Path, r: &Report, added: usize) -> Value {
+    let t = &r.totals;
+    let share = |a: usize, b: usize| if b == 0 { 0.0 } else { (1000.0 * a as f64 / b as f64).round() / 10.0 };
+    json!({
+        "summary": format!(
+            "{} of {} functions match exactly ({}% of the instructions); {} match 80% or more. {added} exact ones were added to the hybrid: build it (native_reasm_hybrid) to confirm them, then native_match_next gives the rest one at a time.",
+            t.exact, t.functions, share(t.exact_instructions, t.instructions), t.mostly
+        ),
+        "functions": t.functions,
+        "exact": t.exact,
+        "exact_instructions_percent": share(t.exact_instructions, t.instructions),
+        "mostly_matching": t.mostly,
+        "with_assembly": r.functions.iter().filter(|f| f.kind == Kind::Assembly).map(|f| format!("{:#x}", f.entry)).collect::<Vec<_>>(),
+        "not_compiling": t.failed,
+        "flags_added": r.flags,
+        "sources": folder.join(FOLDER).display().to_string(),
+        "seconds": r.seconds,
+    })
+}
+
+/// The source the first pass wrote for a function, when it compiles.
+pub fn first_source(folder: &Path, entry: u64) -> Option<String> {
+    std::fs::read_to_string(draft_of(folder, entry)?["source"].as_str()?).ok()
+}
+
+/// What the first pass wrote for a function, for a builder to start from.
+pub(super) fn draft_of(folder: &Path, entry: u64) -> Option<Value> {
+    let dir = folder.join(FOLDER);
+    let r: Report = serde_json::from_slice(&std::fs::read(dir.join(first::REPORT)).ok()?).ok()?;
+    let f = r.functions.iter().find(|f| u64::from(f.entry) == entry && f.kind != Kind::Failed)?;
+    Some(json!({
+        "source": dir.join(&f.source).display().to_string(),
+        "matched": f.matched,
+        "out_of": f.out_of,
+        "note": "C++ written by the matching decompiler, scored with the original's compiler. Start from it: its control flow and expressions are close to the original's. Give its functions, structures and variables real names, and change what still differs.",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn function(entry: u32, kind: Kind, matched: u32) -> first::Function {
+        first::Function { entry, source: format!("{entry:08x}.cpp"), symbol: format!("sub_{entry:08x}"), kind, matched, alike: matched, out_of: 10, error: String::new() }
+    }
+
+    /// Only what matches exactly goes into the hybrid, and a builder's own C stays.
+    #[test]
+    fn exact_functions_join_the_hybrid_and_a_builders_own_stay() {
+        let d = tempfile::tempdir().unwrap();
+        let functions = vec![function(0x1000, Kind::Exact, 10), function(0x2000, Kind::Near, 9), function(0x3000, Kind::Assembly, 10), function(0x4000, Kind::Exact, 10)];
+        let r = Report { totals: first::Totals::of(&functions), functions, symbols: [("shared".to_string(), 7u32)].into(), ..Report::default() };
+        let mut rec: Record = serde_json::from_value(json!({
+            "version": 1, "compiler": {"family": "msvc", "program": "cl", "runs_in": "host"}, "flags": [], "flags_from": "",
+            "symbols": {"shared": 9}, "functions": [{"entry": 0x4000, "name": "Mine", "source": "mine.cpp", "symbol": "Mine", "from": "c"}]
+        }))
+        .unwrap();
+        assert_eq!(add(d.path(), &mut rec, &r), 1);
+        assert_eq!(rec.functions.iter().map(|f| (f.entry, f.symbol.as_str())).collect::<Vec<_>>(), [(0x4000, "Mine"), (0x1000, "sub_00001000")]);
+        assert_eq!(rec.symbols["shared"], 9, "an address the builder gave stands");
+        assert_eq!((r.totals.exact, r.totals.mostly), (2, 4), "assembly isn't exact");
+        std::fs::create_dir_all(d.path().join(FOLDER)).unwrap();
+        std::fs::write(d.path().join(FOLDER).join(first::REPORT), serde_json::to_vec(&r).unwrap()).unwrap();
+        assert_eq!(draft_of(d.path(), 0x2000).unwrap()["matched"], 9);
+        assert!(draft_of(d.path(), 0x5000).is_none());
+    }
+}

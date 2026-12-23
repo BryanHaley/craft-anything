@@ -693,6 +693,8 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "out_of": next.score.as_ref().map(|s| s.out_of),
             "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()),
             "source_file": file_of,
+            // What the matching decompiler wrote for it, when it ran.
+            "first_pass": (next.state != State::Matched).then(|| super::first_pass::draft_of(&folder, next.entry)).flatten(),
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),

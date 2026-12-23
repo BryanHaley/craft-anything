@@ -65,6 +65,9 @@ struct Job {
     found: Found,
     /// Where the search stands: as good as the best, perhaps written another way.
     here: Source,
+    /// The source of the best, and of the first draft, to start again from.
+    best: Source,
+    draft: Source,
     seen: HashSet<u64>,
     idle: u32,
     random: u64,
@@ -264,6 +267,14 @@ impl Job {
         out
     }
 
+    /// Look again from the best there is, or from the first draft: ways as good as each other lead
+    /// away from both, and not always to anything.
+    fn again(&mut self, turn: usize) {
+        self.idle = 0;
+        self.found.after = Vec::new();
+        self.here = if turn % 2 == 0 { self.best.clone() } else { self.draft.clone() };
+    }
+
     /// Take the best of what a round found.
     fn settle(&mut self, mut better: Better) {
         let was = self.found.worth();
@@ -274,6 +285,7 @@ impl Job {
             let (n, m, text, after) = better.remove(0);
             self.found.after = after;
             self.here = changed(&self.here, &m);
+            self.best = self.here.clone();
             // They were made from where it stood before, so most still apply.
             self.good = std::iter::once(Vec::new()).chain(better.into_iter().filter(|b| worth(Some(&b.0)) > was).take(3).map(|b| b.1)).collect();
             (self.found.score, self.found.text) = (Some(n), text);
@@ -289,6 +301,9 @@ impl Job {
         }
     }
 }
+
+/// Turns with nothing better anywhere before a search ends early.
+const TURNS: u32 = 4;
 
 /// The ways of reading a whole function, the likeliest first.
 fn readings() -> Vec<(Choices, bool)> {
@@ -307,7 +322,7 @@ fn readings() -> Vec<(Choices, bool)> {
 
 /// Look for the best source of each function. `tell` hears how it's going: how many are exact,
 /// how many are still being worked on, and how many sources were compiled.
-pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, usize, usize)) -> Vec<Found> {
+pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, usize, usize) -> bool) -> Vec<Found> {
     let start = Instant::now();
     let destructors = Destructors::of(s);
     let types = crate::types_of(s, &destructors);
@@ -333,7 +348,7 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
             tries.push(Try { job: jobs.len(), text, moves: Vec::new(), after: Vec::new() });
             sources.push(x);
         }
-        jobs.push(Job { found, here, seen, idle: 0, random: 0x9e37_79b9_7f4a_7c15 ^ (u64::from(e) << 8), good: Vec::new(), size: s.target(e).len(), callees: inner.get(&e).cloned().unwrap_or_default() });
+        jobs.push(Job { found, best: here.clone(), draft: here.clone(), here, seen, idle: 0, random: 0x9e37_79b9_7f4a_7c15 ^ (u64::from(e) << 8), good: Vec::new(), size: s.target(e).len(), callees: inner.get(&e).cloned().unwrap_or_default() });
     }
     let mut compiled = tries.len();
     let results = measure(s, &jobs, &tries);
@@ -346,17 +361,27 @@ pub fn search(s: &Split, entries: &[u32], limits: Limits, tell: &dyn Fn(usize, u
                     j.found.first = Some(n.clone());
                 }
                 if worth(Some(&n)) > j.found.worth() {
-                    (j.found.score, j.found.text, j.here) = (Some(n), t.text, x);
+                    (j.found.score, j.found.text) = (Some(n), t.text);
+                    (j.best, j.draft, j.here) = (x.clone(), x.clone(), x);
                 }
             }
             Err(m) if j.found.tries == 1 => j.found.error = m,
             Err(_) => {}
         }
     }
+    // Turns of looking again from the start, and how things stood at the last one.
+    let (mut turns, mut stood, mut same) = (0, (0, 0), 0);
     loop {
+        if limits.time > Duration::ZERO && start.elapsed() < limits.time && same < TURNS && !jobs.iter().any(|j| j.open(limits)) {
+            let now = (jobs.iter().filter(|j| j.found.exact()).count(), jobs.iter().filter_map(|j| j.found.score.as_ref()).map(|n| u64::from(n.matched)).sum::<u64>());
+            same = if now == stood { same + 1 } else { 0 };
+            stood = now;
+            jobs.iter_mut().filter(|j| !j.found.exact()).for_each(|j| j.again(turns));
+            turns += 1;
+        }
         let left = jobs.iter().filter(|j| j.open(limits)).count();
-        tell(jobs.iter().filter(|j| j.found.exact()).count(), left, compiled);
-        if left == 0 || start.elapsed() > limits.time {
+        let go = tell(jobs.iter().filter(|j| j.found.exact()).count(), left, compiled);
+        if !go || left == 0 || start.elapsed() > limits.time {
             break;
         }
         let tries: Vec<Try> = jobs.par_iter_mut().enumerate().with_max_len(1).filter(|(_, j)| j.open(limits)).flat_map_iter(|(k, j)| j.tries(&s.program, &types, k, limits.each, &known)).collect();

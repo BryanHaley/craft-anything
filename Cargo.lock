@@ -1428,6 +1428,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-anything-decompile-c"
+version = "0.6.1"
+dependencies = [
+ "craft-anything-decompile",
+]
+
+[[package]]
 name = "craft-anything-disasm"
 version = "0.6.1"
 dependencies = [
@@ -1448,6 +1455,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
  "craft-anything-analysis",
+ "craft-anything-decompile",
  "craft-anything-disasm",
  "craft-anything-engines",
  "craft-anything-evidence",

@@ -24,6 +24,19 @@ fn main() {
         "show" => show(&split, arg(2), arg(3)),
         "write" => write(&split, Path::new(arg(2)), arg(3)),
         "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
+        "first" => {
+            let mut split = split;
+            let start = std::time::Instant::now();
+            let time = std::time::Duration::from_secs(arg(3).parse().unwrap_or(600));
+            let r = craft_anything_decompile::first::first_pass(&mut split, &[], Path::new(arg(2)), time, &|exact, left, n| {
+                eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32());
+                true
+            });
+            match r {
+                Ok(r) => println!("{:?} flags {:?} in {} s", r.totals, r.flags, r.seconds),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
         "fronted" => {
             let r = craft_anything_decompile::search::fronted(&split, &entries(&split, arg(2)));
             for (e, r) in &r {
@@ -198,16 +211,6 @@ fn write(s: &Split, dir: &Path, file: &str) {
     score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
 }
 
-/// The name as the source gives it: `sub_x` of `?sub_x@…`, `X` of `??0X@…`. A destructor's has a
-/// character no linker takes, so it goes by the compiler's name.
-fn spelled(name: &str) -> &str {
-    if name.starts_with("??1") {
-        return name;
-    }
-    let rest = name.strip_prefix("??0").unwrap_or_else(|| name.trim_start_matches(['?', '_', '@']));
-    rest.split('@').next().unwrap_or(rest)
-}
-
 /// What native_reasm_hybrid takes to build the exact ones of a folder of sources:
 /// `hybrid <folder> <split's absolute path> <file to write>`.
 fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
@@ -219,7 +222,7 @@ fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
         let Ok(o) = m else { continue };
         if s.score(*e, &o).is_some_and(|n| n.exact) && !text.contains("__asm {") {
             let Some(name) = o.functions().find(|n| score::address_in(n) == Some(*e)).or_else(|| o.functions().next()) else { continue };
-            functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": spelled(name) }));
+            functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": craft_anything_decompile::first::spelled(name) }));
             symbols.extend(s.places(*e, &o).into_iter().map(|(n, a)| (n, format!("{a:#x}"))));
         }
     }
@@ -235,10 +238,13 @@ fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
     let _ = std::fs::create_dir_all(dir);
     let start = std::time::Instant::now();
     let limits = Limits { time: std::time::Duration::from_secs(60 * minutes.parse().unwrap_or(10)), ..Limits::default() };
-    let made = search(s, &want, limits, &|exact, left, n| eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32()));
+    let made = search(s, &want, limits, &|exact, left, n| {
+        eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32());
+        true
+    });
     let mut res = BTreeMap::new();
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    eprintln!("after callees: {}", made.iter().filter(|f| !f.after.is_empty()).count());
+    eprintln!("after callees: {}", made.iter().filter(|f| f.text.contains("__declspec(noinline)")).count());
     let hand: Vec<u32> = made.iter().filter(|f| f.text.contains("__asm {")).map(|f| f.entry).collect();
     for f in made {
         let _ = std::fs::write(dir.join(format!("{:08x}.cpp", f.entry)), &f.text);

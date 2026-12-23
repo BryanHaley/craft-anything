@@ -133,6 +133,10 @@ pub struct Settings {
     /// Matching mode gives up when its best share hasn't risen in this many check rounds (a wrong
     /// compiler or flags is the usual cause), and says so.
     pub match_stall_rounds: u32,
+    /// Minutes the matching decompiler may spend on a program before the AI starts on it
+    /// (`native_match_first_pass`), 0 for none. The AI then works from what it wrote up to
+    /// `match_goal`.
+    pub match_first_pass_minutes: u32,
     /// `system` (follow the system's light or dark appearance, the default), `studio` (dark) or
     /// `studio-light`.
     pub theme: String,
@@ -363,6 +367,7 @@ impl Default for Settings {
             matching_mode: false,
             match_goal: DEFAULT_MATCH_GOAL,
             match_stall_rounds: DEFAULT_MATCH_STALL_ROUNDS,
+            match_first_pass_minutes: DEFAULT_MATCH_FIRST_PASS_MINUTES,
             theme: "system".into(),
             language: String::new(),
             first_run_done: false,
@@ -434,6 +439,9 @@ pub const SETTINGS_VERSION: u32 = 6;
 pub const DEFAULT_MATCH_GOAL: f64 = 99.0;
 /// Check rounds without a better share before matching mode gives up.
 pub const DEFAULT_MATCH_STALL_ROUNDS: u32 = 100;
+/// `match_first_pass_minutes` as it is until a person changes it, and the most it can be.
+pub const DEFAULT_MATCH_FIRST_PASS_MINUTES: u32 = 60;
+pub const MAX_MATCH_FIRST_PASS_MINUTES: u32 = 240;
 /// The most rounds a stall may be set to wait.
 pub const MAX_MATCH_STALL_ROUNDS: u32 = 100_000;
 
@@ -529,6 +537,10 @@ impl Settings {
     }
 
     /// Check rounds without a better share before matching mode gives up, at least 1.
+    pub fn match_first_pass_minutes(&self) -> u32 {
+        self.match_first_pass_minutes.min(MAX_MATCH_FIRST_PASS_MINUTES)
+    }
+
     pub fn match_stall_rounds(&self) -> u32 {
         self.match_stall_rounds.clamp(1, MAX_MATCH_STALL_ROUNDS)
     }

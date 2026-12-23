@@ -22,6 +22,7 @@ craft-anything-disasm = { path = "crates/disasm" }
 craft-anything-js = { path = "crates/js" }
 craft-anything-analysis = { path = "crates/analysis" }
 craft-anything-platform = { path = "crates/platform" }
+craft-anything-decompile = { path = "crates/decompile" }
 craft-anything-engines = { path = "crates/engines" }
 craft-anything-engine = { path = "crates/engine" }
 craft-anything-ai = { path = "crates/ai" }

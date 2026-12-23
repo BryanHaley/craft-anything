@@ -1535,6 +1535,10 @@ impl Worker {
     /// The decompiler's C for the function, as a guide: from `decompiled/` in the split's folder,
     /// or decompiled now and kept there. `None` when the decompiler gives none.
     fn small_model_pseudo(&self, split: &Split, next: &sm::Next, opened: &mut Option<PathBuf>) -> Option<String> {
+        // The matching decompiler's, scored with the original's own compiler, before a rougher one.
+        if let Some(text) = craft_anything_engine::tools::reasm_tools::first_source(&split.folder, next.entry) {
+            return Some(text);
+        }
         let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
         if let Ok(text) = std::fs::read_to_string(&path) {
             return Some(text);

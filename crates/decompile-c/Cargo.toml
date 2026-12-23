@@ -1,0 +1,17 @@
+[package]
+name = "craft-anything-decompile-c"
+description = "Craft Anything's matching decompiler as a library with a C interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "craft_anything_decompile_c"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-anything-decompile = { workspace = true }

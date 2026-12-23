@@ -4,6 +4,7 @@
 pub mod asm;
 pub mod compiler;
 pub mod facts;
+pub mod first;
 pub mod guard;
 pub mod image;
 pub mod moves;

@@ -27,7 +27,7 @@ pub const HYBRID_TOOL: &str = "native_reasm_hybrid";
 pub const SWAP_TOOL: &str = "native_reasm_swap";
 
 /// The hybrid build's record in the split's folder.
-const RECORD: &str = "hybrid.json";
+pub(super) const RECORD: &str = "hybrid.json";
 const RECORD_VERSION: u32 = 1;
 const MAX_FUNCTIONS: usize = 4096;
 const MAX_SYMBOLS: usize = 1 << 20;
@@ -244,6 +244,31 @@ pub(super) fn load_manifest(folder: &Path) -> Result<Manifest, ToolError> {
     Ok(m)
 }
 
+/// hybrid.json as it is, or a new one with the compiler and flags toolchain.json sets up.
+pub(super) fn record_or_new(ctx: &Ctx<'_>, folder: &Path) -> Result<Record, ToolError> {
+    if let Some(r) = load_record(folder)? {
+        return Ok(r);
+    }
+    let (compiler, flags, flags_from, best_effort) = set_up(ctx, folder)?;
+    Ok(Record { flags, flags_from, best_effort, ..Record::new(compiler) })
+}
+
+impl Record {
+    fn new(compiler: Compiler) -> Self {
+        Self {
+            version: RECORD_VERSION,
+            compiler,
+            flags: Vec::new(),
+            flags_from: String::new(),
+            best_effort: None,
+            extra_flags: Vec::new(),
+            env: BTreeMap::new(),
+            symbols: BTreeMap::new(),
+            functions: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn load_record(folder: &Path) -> Result<Option<Record>, ToolError> {
     let path = folder.join(RECORD);
     if !path.is_file() {
@@ -326,17 +351,7 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
     let mut m = load_manifest(&folder)?;
     let (compiler, flags, flags_from, best_effort) = set_up(ctx, &folder)?;
     context_for_hybrid(&folder)?;
-    let mut rec = load_record(&folder)?.unwrap_or(Record {
-        version: RECORD_VERSION,
-        compiler: compiler.clone(),
-        flags: Vec::new(),
-        flags_from: String::new(),
-        best_effort: None,
-        extra_flags: Vec::new(),
-        env: BTreeMap::new(),
-        symbols: BTreeMap::new(),
-        functions: Vec::new(),
-    });
+    let mut rec = load_record(&folder)?.unwrap_or_else(|| Record::new(compiler.clone()));
     rec.compiler = compiler;
     // Flags written into hybrid.json's "flags" by hand would be replaced by toolchain.json's
     // without a word (FDNY's builder put the game's /GS /G5 /MT /GX /Ob2 there): they're kept, as
@@ -1312,6 +1327,63 @@ pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!code.is_empty()).then_some(code)
 }
 
+/// Where a first pass's objects are kept between builds, and what [`Kept`] was made of.
+const FIRST_OBJECTS: &str = "build-first-pass";
+/// Raised when what's done to an object after compiling changes.
+const KEPT_VERSION: u32 = 1;
+
+/// Whether a function's source is as the first pass wrote it ([`super::first_pass`]).
+fn first_pass(folder: &Path, f: &Function) -> bool {
+    Path::new(&f.source).starts_with(folder.join(super::first_pass::FOLDER))
+}
+
+/// The object of a function the first pass wrote, kept from an earlier build of the same source: a
+/// builder's hybrid has over a thousand of them, and compiling each takes most of a second.
+struct Kept(String);
+
+/// `None` for any other source: what a builder writes can include files that change.
+fn kept_object(folder: &Path, m: &Manifest, rec: &Record, f: &Function, symbol: &str) -> Option<Kept> {
+    if !first_pass(folder, f) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&f.source).ok().filter(|t| !t.contains("#include"))?;
+    // Other functions of the hybrid it defines too are kept weak, so which they are matters.
+    let words: BTreeSet<&str> = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    let others: BTreeSet<&str> = rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
+    // A copy of the split (a small model's tries are built in one) has the same objects.
+    let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
+    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, text]);
+    Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
+}
+
+impl Kept {
+    fn take(&self, folder: &Path, f: &Function) -> Option<Compiled> {
+        let symbol = std::fs::read_to_string(folder.join(format!("{}.txt", self.0))).ok()?;
+        let stem = format!("{}/c_{:x}", Layout::Hybrid.dir(), f.entry);
+        let object = format!("{stem}.kept.o");
+        std::fs::copy(folder.join(format!("{}.kept.o", self.0)), folder.join(&object)).ok()?;
+        let reached = folder.join(format!("{}.reached.o", self.0));
+        if reached.is_file() {
+            std::fs::copy(reached, folder.join(format!("{stem}.reached.o"))).ok()?;
+        }
+        Some(Compiled { object: Some(object), symbol, commands: Vec::new(), lines: Vec::new(), failed: None })
+    }
+
+    /// Only to save time, so a copy that fails is let be; the name goes in last, and marks it whole.
+    fn keep(&self, folder: &Path, f: &Function, c: &Compiled) {
+        let (Some(object), None) = (&c.object, &c.failed) else { return };
+        if c.commands.is_empty() || std::fs::create_dir_all(folder.join(FIRST_OBJECTS)).is_err() {
+            return;
+        }
+        let copied = std::fs::copy(folder.join(object), folder.join(format!("{}.kept.o", self.0))).is_ok();
+        let reached = folder.join(format!("{}/c_{:x}.reached.o", Layout::Hybrid.dir(), f.entry));
+        let copied = copied && (!reached.is_file() || std::fs::copy(reached, folder.join(format!("{}.reached.o", self.0))).is_ok());
+        if copied {
+            let _ = std::fs::write(folder.join(format!("{}.txt", self.0)), &c.symbol);
+        }
+    }
+}
+
 /// Compile each function, several at once: each has files of its own, and most of the time goes on
 /// starting programs. (1,375 functions of FDNYFirefighter.exe took over an hour one by one.)
 fn compile_all(
@@ -1331,7 +1403,15 @@ fn compile_all(
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             from_c.get(k).map(|f| (k, f))
         } {
-            let c = compile(folder, m, rec, f, &symbol_of(f), deadline, cancel);
+            let symbol = symbol_of(f);
+            let kept = kept_object(folder, m, rec, f, &symbol);
+            let c = match kept.as_ref().and_then(|k| k.take(folder, f)) {
+                Some(c) => Ok(c),
+                None => compile(folder, m, rec, f, &symbol, deadline, cancel),
+            };
+            if let (Some(k), Ok(c)) = (&kept, &c) {
+                k.keep(folder, f, c);
+            }
             // Nothing is built after an error like this one, so the others needn't be compiled.
             if c.is_err() {
                 next.store(from_c.len(), std::sync::atomic::Ordering::Relaxed);
@@ -1853,14 +1933,27 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     let dir = folder.join(Layout::Hybrid.dir());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
-    let from_c: Vec<&Function> = rec.functions.iter().filter(|f| f.from == "c").collect();
+    let mut from_c: Vec<&Function> = rec.functions.iter().filter(|f| f.from == "c").collect();
     let by_entry: BTreeMap<u64, &super::ManifestFunction> = m.functions.iter().map(|f| (f.entry, f)).collect();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
     for f in &from_c {
         let mf = by_entry.get(&f.entry).ok_or_else(|| ToolError::invalid(not_a_function(m, f)))?;
         files.insert(mf.file.clone(), f.entry);
     }
-    let used = used_labels(folder, &files)?;
+    let mut used = used_labels(folder, &files)?;
+    // The first pass doesn't choose what it writes, so one of its functions is set aside, not a
+    // reason to build nothing.
+    let mut early: Vec<&Function> = Vec::new();
+    from_c.retain(|f| {
+        let aside = first_pass(folder, f) && used.contains_key(&f.entry);
+        if aside {
+            early.push(f);
+        }
+        !aside
+    });
+    files.retain(|_, e| !early.iter().any(|f| f.entry == *e));
+    let mut set_aside: Vec<Value> =
+        early.iter().map(|f| json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "other code uses labels inside it, which its C has none of", "labels_used_elsewhere": used.remove(&f.entry).unwrap_or_default().iter().take(10).collect::<Vec<_>>()})).collect();
     if !used.is_empty() {
         let cant: Vec<Value> =
             used.iter().map(|(e, labels)| json!({"entry": format!("{e:#x}"), "labels_used_elsewhere": labels.iter().take(10).collect::<Vec<_>>()})).collect();
@@ -1883,8 +1976,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // from its assembly this time and listed with why, so the others still link and are scored
     // (FDNY's builder went an hour without a score while one function at a time stopped the build).
     let mut compiled: Vec<&Function> = Vec::new();
-    let mut aside: Vec<&Function> = Vec::new();
-    let mut set_aside: Vec<Value> = Vec::new();
+    let mut aside: Vec<&Function> = early;
     for (f, c) in from_c.iter().zip(compile_all(folder, m, rec, &from_c, &symbol_of, deadline, &cancel)) {
         ctx.cancel.check()?;
         let c = c?;
@@ -1915,17 +2007,20 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             "commands": compile_lines,
         }));
     }
-    let from_c = compiled;
-    files.retain(|_, e| from_c.iter().any(|f| f.entry == *e));
+    let mut from_c = compiled;
     // A program that loads anywhere has load-time fixes only for its own pointers: a C object's
     // constant pointer (a table of functions or names) would keep its link-time value.
     let original = std::fs::read(folder.join(super::ORIGINAL)).map_err(|e| ToolError::io(folder.join(super::ORIGINAL).display(), e))?;
     if loads_anywhere(&original) {
         let mut cant = Vec::new();
+        let mut early = BTreeSet::new();
         for (f, o) in from_c.iter().zip(&objects) {
             let data = std::fs::read(folder.join(o)).map_err(|e| ToolError::io(folder.join(o).display(), e))?;
             match absolute_pointers(&data) {
                 Ok(0) => {}
+                Ok(_) if first_pass(folder, f) => {
+                    early.insert(f.entry);
+                }
                 Ok(n) => cant.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "absolute_pointers": n})),
                 Err(why) => cant.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "unreadable": why})),
             }
@@ -1938,7 +2033,21 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 "commands": compile_lines,
             }));
         }
+        if !early.is_empty() {
+            let keep: Vec<bool> = from_c.iter().map(|f| !early.contains(&f.entry)).collect();
+            for f in from_c.iter().filter(|f| early.contains(&f.entry)) {
+                aside.push(f);
+                set_aside.push(json!({"entry": format!("{:#x}", f.entry), "symbol": f.symbol, "source": f.source, "why": "the program loads at any address, and its C keeps constant pointers"}));
+            }
+            let mut k = keep.iter();
+            from_c.retain(|_| k.next().is_some_and(|k| *k));
+            let mut k = keep.iter();
+            objects.retain(|_| k.next().is_some_and(|k| *k));
+            let mut k = keep.iter();
+            symbols.retain(|_| k.next().is_some_and(|k| *k));
+        }
     }
+    files.retain(|_, e| from_c.iter().any(|f| f.entry == *e));
     // Assemble the rest, link once.
     let dropped: BTreeSet<&str> = files.keys().map(String::as_str).collect();
     m.hybrid_units = hybrid_units(folder, m, &dropped)?;
@@ -2142,7 +2251,9 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     if let Some(why) = super::roadmap::look_inside(folder) {
         v["look_inside_the_compiler"] = json!(why);
     }
-    let placeholders = placeholder_calls(&from_c);
+    // The first pass has only placeholder names to give; a builder's own C is told of its.
+    let own: Vec<&Function> = from_c.iter().copied().filter(|f| !first_pass(folder, f)).collect();
+    let placeholders = placeholder_calls(&own);
     if !placeholders.is_empty() {
         v["placeholder_names"] = json!(placeholders);
         v["placeholder_fix"] = json!(PLACEHOLDER_FIX);

@@ -11,6 +11,9 @@ pub fn is_kept(r: Register) -> bool {
     matches!(r, Register::EBX | Register::ESI | Register::EDI | Register::EBP)
 }
 
+/// Flags of Visual C++ that change the code it makes: one of each group at most.
+pub const FLAGS: &[&[&str]] = &[&["/GX"], &["/G5", "/G6", "/G7"], &["/Ob1", "/Ob2"], &["/GS"], &["/Oy-"], &["/Op"], &["/GR"], &["/arch:SSE", "/arch:SSE2"]];
+
 /// Instructions the compiler never makes from C or C++: a program that has them was given them.
 /// (Its own library has some, so this is for a program's own code.)
 pub fn by_hand(m: iced_x86::Mnemonic) -> bool {
