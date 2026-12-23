@@ -660,15 +660,25 @@ pub(super) fn type_named(key: &str) -> Option<&str> {
 
 /// Take out of an answer the types the system's headers in place already define: given again, even
 /// alike, they don't compile, and FDNY's builder wrote `struct IDirectDrawSurface7` out for itself.
-/// Returns their names.
+/// So with their functions, declared as pointers to one, as `lstrcpyA` was; one given an address
+/// is the program's own. Returns the keys they were kept under.
 pub fn leave_to_headers(folder: &Path, answer: &mut Answer) -> BTreeSet<String> {
-    let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
-    if given.is_empty() {
-        return given;
+    let function = |k: &str| k.strip_prefix("decl ").filter(|n| *n != answer.symbol && !answer.renames.contains_key(*n)).map(str::to_string);
+    let types: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| type_named(k).map(str::to_string)).collect();
+    let functions: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| function(k)).collect();
+    if types.is_empty() && functions.is_empty() {
+        return types;
     }
     let record = load_record(folder).ok().flatten();
-    let theirs = super::headers::headers_of(folder, record.as_ref(), std::iter::empty()).types_defined(&given);
-    answer.declarations.retain(|(k, _)| type_named(k).is_none_or(|n| !theirs.contains(n)));
+    let headers = super::headers::headers_of(folder, record.as_ref(), std::iter::empty());
+    let (types, functions) = (headers.types_defined(&types), headers.functions_declared(&functions));
+    let theirs: BTreeSet<String> = answer
+        .declarations
+        .iter()
+        .filter(|(k, _)| type_named(k).is_some_and(|n| types.contains(n)) || k.strip_prefix("decl ").is_some_and(|n| functions.contains(n)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    answer.declarations.retain(|(k, _)| !theirs.contains(k));
     theirs
 }
 

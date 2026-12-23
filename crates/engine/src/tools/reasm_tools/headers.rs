@@ -104,9 +104,45 @@ pub fn headers_of<'a>(folder: &Path, record: Option<&Record>, libraries: impl It
     out
 }
 
+/// Whether a header's `text` declares a function `name`: its type before it, and only a `;` after
+/// its parameters. A call of it, in a macro or an inline function, isn't that.
+fn declares_function(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&text[..at], text[at + name.len()..].trim_start());
+        let typed = before.trim_end();
+        let line = text[..at].rsplit('\n').next().unwrap_or_default().trim_start();
+        let is_type = typed.ends_with(|c: char| part(c) || c == '*') && !typed.ends_with("return") && typed.len() < before.len();
+        let after_type = is_type || (typed.ends_with('*') && !before.ends_with(part));
+        let closed = after.strip_prefix('(').and_then(|a| {
+            let mut depth = 1;
+            let end = a.char_indices().find(|(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })?;
+            Some(a[end.0 + 1..].trim_start().starts_with(';'))
+        });
+        after_type && !line.starts_with('#') && closed == Some(true)
+    })
+}
+
 impl Headers {
     /// Of `names`, the types those in place define, in themselves or in a header they include.
     pub fn types_defined(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        self.found(names, defines_type)
+    }
+
+    /// Of `names`, the functions those in place declare, in themselves or in a header they include.
+    pub fn functions_declared(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
+        self.found(names, declares_function)
+    }
+
+    /// Of `names`, those `is_in` finds in the text of a header in place or one it includes.
+    fn found(&self, names: &BTreeSet<String>, is_in: fn(&str, &str) -> bool) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         // Those in place are found first in `files`.
         let mut next: Vec<PathBuf> = self.files.iter().take(self.in_place.len()).rev().cloned().collect();
@@ -118,7 +154,7 @@ impl Headers {
             }
             let Ok(bytes) = std::fs::read(&file) else { continue };
             let text = super::hybrid::strip_comments(&String::from_utf8_lossy(&bytes));
-            out.extend(names.iter().filter(|n| !out.contains(*n) && defines_type(&text, n)).cloned().collect::<Vec<_>>());
+            out.extend(names.iter().filter(|n| !out.contains(*n) && is_in(&text, n)).cloned().collect::<Vec<_>>());
             for line in text.lines() {
                 let Some(rest) = line.trim_start().strip_prefix('#').and_then(|l| l.trim_start().strip_prefix("include")) else { continue };
                 let included = rest.trim().trim_start_matches(['<', '"']).split(['>', '"']).next().unwrap_or_default();
@@ -480,6 +516,16 @@ mod tests {
         let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
         let all = names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT", "Mine", "Other"]);
         assert_eq!(h.types_defined(&all), names(&["FX", "_FX", "LPFX", "ISurface7", "HRESULT", "tagRECT"]));
+    }
+
+    #[test]
+    fn the_functions_the_headers_declare_are_known() {
+        let d = tempfile::tempdir().unwrap();
+        let text = "WINBASEAPI\nLPSTR\nWINAPI\nlstrcpyA(\n    LPSTR to,\n    int (*f)(int)\n    );\n#define Twice(x) Called(x);\n__inline int In(int a) { Called(a); return Called(a); }\nchar *Gives(void);\ntypedef int (*Taken)(int);\n";
+        std::fs::write(d.path().join("Top.h"), text).unwrap();
+        let h = Headers { in_place: vec!["Top.h".into()], files: vec![d.path().join("Top.h")], folders: vec![d.path().to_path_buf()], ..Headers::default() };
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(h.functions_declared(&names(&["lstrcpyA", "Gives", "Called", "Taken", "strcpyA", "In"])), names(&["lstrcpyA", "Gives"]));
     }
 
     /// The headers in place are listed once however they are spelled, and one the imports call for

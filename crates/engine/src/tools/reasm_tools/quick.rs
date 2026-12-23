@@ -5,7 +5,7 @@
 //! counts only from the hybrid build, which also shows what it does to the others.
 
 use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, object_name};
-use super::small_model::{Next, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, parse_answer, splice_text, type_named};
+use super::small_model::{Next, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, parse_answer, splice_text};
 use super::{Layout, Runs, run_env};
 use crate::tools::native_common::disasm_err;
 use craft_anything_analysis::insn_match::{self, Callees, Which};
@@ -155,7 +155,7 @@ impl Quick {
         let wanted: Vec<&str> = self.names.iter().map(String::as_str).collect();
         let mut answer = parse_answer(code, &wanted).ok()?;
         let theirs = self.theirs.get_or_init(|| leave_to_headers(&self.folder, &mut answer.clone()));
-        answer.declarations.retain(|(k, _)| type_named(k).is_none_or(|n| !theirs.contains(n)));
+        answer.declarations.retain(|(k, _)| !theirs.contains(k));
         call_by_name(&self.folder, &mut answer);
         declare_missing(&self.folder, &mut answer);
         declare_variable(&self.folder, &self.asm_file, &mut answer);
