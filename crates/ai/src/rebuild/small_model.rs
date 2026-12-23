@@ -387,6 +387,8 @@ pub(super) fn session(
     let (mut answers, mut lookups, mut cut_offs, mut repeats, mut stalls) = (0u32, 0u32, 0u32, 0u32, 0u32);
     // Answers in a row that didn't raise the best.
     let mut flat = 0u32;
+    // The last score in this conversation, which one that goes on rising hasn't stopped at.
+    let mut last: Option<f64> = None;
     let mut best: Option<Best> = None;
     let fence = language.and_then(|l| l.fences.first()).copied().unwrap_or_default();
     // The answer asked for again after one that thought through the whole output limit is asked
@@ -564,6 +566,7 @@ pub(super) fn session(
         }
         let same = code.as_ref().map(|c| lookup::same_code(language, c)).unwrap_or_default();
         let mut better = false;
+        let mut rising = false;
         let reply = if let Some(earlier) = given.iter().find(|g| code.is_some() && g.code == same) {
             repeats += 1;
             (wait.say)(format!("Small model mode: {} gave {} again, so it was asked for a change.", wait.name, earlier.called()));
@@ -595,6 +598,7 @@ pub(super) fn session(
                     let given_better = start.filter(|(m, o)| best.as_ref().is_none_or(|b| share(*m, *o) >= share(b.matched, b.out_of)));
                     let highest = best.as_ref().is_none_or(|b| now > share(b.matched, b.out_of));
                     better = highest && given_better.is_none_or(|(m, o)| now > share(m, o));
+                    rising = last.replace(now).is_some_and(|l| now > l);
                     if highest {
                         best = Some(Best { matched, out_of, code, difference });
                     }
@@ -639,7 +643,10 @@ pub(super) fn session(
             };
             format!("{missing} Answer with the function's source in one ```{fence} block: the declarations it needs, then its definition.")
         };
-        flat = if better { 0 } else { flat + 1 };
+        // One nearer than the answer before it is getting somewhere, though its best is ahead yet:
+        // FDNY's sub_10003be0 had begun to use the structure's members, 103 and then 106, when it
+        // was sent back to the 117 that didn't.
+        flat = if better { 0 } else { flat + u32::from(!rising) };
         if answers >= attempts {
             break;
         }
@@ -650,7 +657,7 @@ pub(super) fn session(
         // A conversation that gets no further keeps circling what it has said: it starts over
         // with the brief and the best answer alone.
         stalls += 1;
-        flat = 0;
+        (flat, last) = (0, None);
         (wait.say)(format!(
             "Small model mode: {FLAT_ANSWERS} answers in a row no better, so {} starts over from {}.",
             wait.name,
@@ -1111,9 +1118,10 @@ pub(super) struct Tried {
 /// 9: which member of a system's structure is at each offset.
 /// 10: that on each line of the assembly that reaches one in the frame.
 /// 11: and in the differences an answer is told.
-const BRIEF: u32 = 11;
+/// 12: a conversation that is getting nearer isn't started over; for those near a match.
+const BRIEF: u32 = 12;
 /// The last of those that said more of the functions that call other libraries.
-const LIBRARY_BRIEF: u32 = 10;
+const LIBRARY_BRIEF: u32 = 11;
 
 /// What the permuter knows, counted up when it learns something that can finish a function near a
 /// match: those have it again. 1: to name an array at its start.
@@ -2964,6 +2972,40 @@ mod tests {
         assert!(own.contains("int sub_10(int a)") && own.contains("return sub_10(a) + FUN_100(a)"), "{own}");
         assert_eq!(decompiled_answer(pseudo, "sub_10", lookup::language("Pascal")), None);
         assert_eq!(decompiled_answer(pseudo, "sub_10", None), None);
+    }
+
+    /// Answers each nearer than the one before go on, though the function's C is ahead of them;
+    /// ones that come to the same don't.
+    #[test]
+    fn a_conversation_that_is_rising_goes_on() {
+        let stalls = |scores: [u64; 5]| {
+            let mut n = 0;
+            let mut build = |_: Which, _: &str| {
+                n += 1;
+                Built::Scored { matched: scores[n - 1], out_of: 125, difference: None, broke: Vec::new() }
+            };
+            let mut model = Scripted {
+                answers: (0..5).map(|i| c(&format!("int f(void) {{ return {i}; }}"))).collect(),
+                seen: Arc::default(),
+                efforts: Arc::default(),
+                keeps_level: false,
+            };
+            let hands = Hands {
+                build: &mut build,
+                look_up: &|n| n.to_string(),
+                heard: &mut |_, _| {},
+                language: lookup::language("C"),
+                first: None,
+                found: None,
+                look: None,
+                start: Some((117, 125)),
+                start_over: &mut |_| String::new(),
+                wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+            };
+            session(&mut model, crate::model::Effort::default(), None, "Write f.", 5, &Stop::default(), hands).unwrap().stalls
+        };
+        assert_eq!(stalls([102, 103, 106, 109, 112]), 0);
+        assert_eq!(stalls([112, 112, 112, 112, 112]), 1);
     }
 
     /// Answers that get no better start the conversation over with the best one; a better answer
