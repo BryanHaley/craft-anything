@@ -2,7 +2,7 @@
 //! rotates with a mask, and comparisons told from a carry. x86's flags have a register each, and
 //! the code it was measured on goes without this.
 
-use crate::pcode::{BoolOp, IntOp, IntSign, OpCode, signed};
+use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::ssa::{Id, Kind, Ssa};
 use IntSign::{Signed, Unsigned};
 
@@ -69,6 +69,9 @@ impl Ssa {
         let (an, size) = (self.node(a).clone(), n.size);
         let and = OpCode::Int(IntOp::Bitwise(BoolOp::And));
         let or = OpCode::Int(IntOp::Bitwise(BoolOp::Or));
+        if let (Kind::Math(name), 0) = (&an.kind, c) {
+            return self.ordered(name, op, &an.ins, id);
+        }
         match op {
             OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(Unsigned)) if c >= 8 * u64::from(size) => Some(self.number(0, size, id)),
             OpCode::Int(IntOp::ShiftRight(Unsigned)) => {
@@ -140,6 +143,33 @@ impl Ssa {
             }
             _ => None,
         }
+    }
+
+    /// A comparison with zero of what a helper says two fractions' order is: the comparison of the
+    /// fractions that the helper is for.
+    fn ordered(&mut self, name: &str, op: OpCode, ins: &[Id], id: Id) -> Option<Id> {
+        let OpCode::Int(op) = op else { return None };
+        let holds = match op {
+            IntOp::LessThan(Signed) => LESS,
+            IntOp::LessThanOrEqual(Signed) => LESS | SAME,
+            IntOp::Equal => SAME,
+            IntOp::NotEqual => LESS | MORE,
+            _ => return None,
+        };
+        let (o, turned, whole) = match name.strip_prefix("order ")? {
+            "eq" | "ne" => (FloatOp::Equal, false, SAME),
+            "lt" => (FloatOp::LessThan, false, LESS),
+            "le" => (FloatOp::LessThanOrEqual, false, LESS | SAME),
+            "gt" => (FloatOp::LessThan, true, MORE),
+            _ => (FloatOp::LessThanOrEqual, true, MORE | SAME),
+        };
+        let not = if holds == whole { false } else { (holds == ANY ^ whole).then_some(true)? };
+        let mut ins = ins.to_vec();
+        if turned {
+            ins.reverse();
+        }
+        let r = self.derived(OpCode::Float(o), ins, 1, id);
+        Some(if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![r], 1, id) } else { r })
     }
 
     /// Whether a value is one condition put at some bit.

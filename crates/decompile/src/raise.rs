@@ -585,6 +585,9 @@ impl<'a> Raise<'a> {
                 if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
                     todo.push(n.ins[0]);
                 }
+                if self.s.code.is_empty() && matches!(n.kind, Kind::Op(OpCode::Float(o)) if o != FloatOp::IntToFloat) {
+                    todo.extend(&n.ins);
+                }
             }
         }
         while let Some(id) = todo.pop() {
@@ -962,6 +965,7 @@ impl<'a> Raise<'a> {
     fn expr(&self, id: Id) -> Expr {
         let n = self.node(id);
         match &n.kind {
+            Kind::Const(c) if self.s.code.is_empty() && self.floats.contains(&id) && let Some(v) = fraction(*c, n.size) => Expr::Real(v, n.size),
             Kind::Const(c) => self.constant(*c, n.size),
             Kind::Undef => Expr::Num(0, Ty::Int(n.size.min(4), true)),
             Kind::Phi => Expr::num(0),
@@ -1176,6 +1180,17 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
+                    FloatOp::IntToFloat if self.s.code.is_empty() => {
+                        // One without a sign was widened on the way.
+                        let x = self.node(n.ins[0]);
+                        let to = Ty::Float(if n.size == 8 { 8 } else { 4 });
+                        match x.kind {
+                            Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) if x.size == 8 && self.node(x.ins[0]).size == 4 => {
+                                Expr::cast(to, self.unsigned(self.value(x.ins[0])))
+                            }
+                            _ => Expr::cast(to, a()),
+                        }
+                    }
                     FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
                     FloatOp::FloatToFloat => {
                         let x = a();
@@ -1184,7 +1199,7 @@ impl<'a> Raise<'a> {
                         }
                         if x.ty(&self.vars) == Ty::Float(n.size) { x } else { Expr::cast(Ty::Float(n.size), x) }
                     }
-                    FloatOp::Truncate | FloatOp::Round => Expr::cast(INT, a()),
+                    FloatOp::Truncate | FloatOp::Round => Expr::cast(if n.size == 8 { int } else { INT }, a()),
                     FloatOp::Ceiling => call("ceil"),
                     FloatOp::Floor => call("floor"),
                 }
@@ -1667,6 +1682,16 @@ pub fn add(e: Expr, c: i64) -> Expr {
         e if c < 0 => Expr::bin(Bin::Sub, e, Expr::num(-c)),
         e => Expr::bin(Bin::Add, e, Expr::num(c)),
     }
+}
+
+/// The fraction that bits are.
+fn fraction(bits: u64, size: u32) -> Option<f64> {
+    let v = match size {
+        4 => f64::from(f32::from_bits(bits as u32)),
+        8 => f64::from_bits(bits),
+        _ => return None,
+    };
+    v.is_finite().then_some(v)
 }
 
 /// Whether a kind is always a variable.

@@ -7,13 +7,13 @@ use std::collections::HashMap;
 
 /// An address as what it's counted from and how far past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum From {
+pub enum From {
     Value(Id),
     Stack,
     Nothing,
 }
 
-fn apart(s: &Ssa, id: Id) -> (From, i64) {
+pub fn apart(s: &Ssa, id: Id) -> (From, i64) {
     let id = s.resolve(id);
     let n = s.node(id);
     match &n.kind {

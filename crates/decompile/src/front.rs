@@ -7,12 +7,14 @@
 
 use crate::abi::Abi;
 use crate::field::Order;
+use crate::helpers::{Does, Help};
 use crate::flow::{Code, Go, Strings, blocks};
 use crate::image::Image;
-use crate::pcode::{BoolOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
+use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
 use crate::program::{Function, Program};
+use crate::pairs::{self, Halves};
 use crate::shape::{Gives, Param, Proto, Target};
-use crate::ssa::{Callee, End, Id, Kind, Loc, Regs, Ssa, Text};
+use crate::ssa::{Block, Callee, End, Id, Kind, Loc, Regs, Ssa, Text};
 use crate::weave::Weave;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -44,6 +46,10 @@ pub struct Front {
     variadic: Option<Reg>,
     /// Outside functions that only go on to where a register says.
     pub via: BTreeMap<u32, Varnode>,
+    /// Outside functions that do an operator's work.
+    pub helpers: BTreeMap<u32, Help>,
+    /// A fraction in two registers has its upper half in the first, whatever the order of bytes.
+    pub upper_first: bool,
     /// What the small-data register holds.
     gp: u32,
     big: bool,
@@ -85,6 +91,8 @@ impl Front {
             zero: abi.zero.and_then(get),
             variadic: abi.variadic.and_then(get),
             via: BTreeMap::new(),
+            helpers: BTreeMap::new(),
+            upper_first: false,
             gp,
             big: lifter.processor.big_endian,
         })
@@ -166,6 +174,10 @@ impl Front {
             }
             if !more {
                 self.name_arguments(&mut out.ssa);
+                if self.abi.word == 4 {
+                    let h = Halves { big: self.big, upper_first: self.upper_first, step: self.slot(1, false) - self.slot(0, false), registers: ARGUMENTS };
+                    pairs::join(&mut out.ssa, h);
+                }
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
@@ -392,6 +404,11 @@ impl Front {
             some.then_some(size)
         };
         if let Some(n) = look(whole, false) {
+            let two = |k: &Block| matches!(k.end, End::Return { eax, .. } if s.node(eax).size > self.abi.word);
+            let fraction = |k: &Block| matches!(k.end, End::Return { eax, st0, .. } if s.resolve(eax) == s.resolve(st0));
+            if n > self.abi.word && s.blocks.iter().any(two) {
+                return if s.blocks.iter().any(fraction) { Gives::Real(8) } else { Gives::Int(8) };
+            }
             return Gives::Int(n.min(self.abi.word));
         }
         if s.regs.st0 >= NOWHERE {
@@ -552,6 +569,7 @@ fn taken_by(s: &Ssa) -> Vec<(Id, Target, Gives)> {
         // One that's only handed on to this function's own caller may be left over.
         let Some(w) = size.get(&(k as Id)).copied() else { continue };
         let gives = match l {
+            l if l == s.regs.eax && w == 8 && pairs::is_fraction(s, k as Id) => Gives::Real(8),
             l if l == s.regs.eax => Gives::Int(w),
             l if l == s.regs.edx => Gives::Long,
             _ => Gives::Real(w.min(8)),
@@ -763,7 +781,10 @@ impl Build<'_> {
 
     /// Going on in another function is calling it and giving back what it gives.
     fn goes_on(&mut self, target: Target, to: Option<Id>, addr: u32) -> End {
-        self.call(target, to, addr, true);
+        match (target, self.front.helpers.get(&if let Target::Direct(t) = target { t } else { 0 })) {
+            (Target::Direct(_), Some(h)) => self.help(*h, addr, true),
+            _ => _ = self.call(target, to, addr, true),
+        }
         self.tails.insert(self.weave.here);
         self.gives()
     }
@@ -795,6 +816,10 @@ impl Build<'_> {
         let addr = o.addr as u32;
         match o.code {
             OpCode::Branch | OpCode::BranchConditional | OpCode::BranchIndirect | OpCode::Return => return,
+            OpCode::Call if let Some(h) = self.front.helpers.get(&(o.ins[0].offset as u32 & !self.front.abi.odd)) => {
+                self.help(*h, addr, false);
+                return;
+            }
             OpCode::Call => {
                 self.call(Target::Direct(o.ins[0].offset as u32 & !self.front.abi.odd), None, addr, false);
                 return;
@@ -1086,7 +1111,9 @@ impl Build<'_> {
                 && let Some(next) = list.get(n + 1)
             {
                 let (x, y) = (self.register(r.0, word, addr), self.register(next.0, word, addr));
-                return self.joined(x, y, addr);
+                let n = self.weave.s.node(x);
+                let upper = f.upper_first && n.kind == Kind::Op(OpCode::Subpiece) && self.weave.s.constant(n.ins[1]) == Some(4);
+                return if upper { self.two(x, y, true, addr) } else { self.joined(x, y, addr) };
             }
             let w = r.1.max(whole(self.widths, r).1).max(a.size);
             return self.register(if f.big { r.0 + w - a.size } else { r.0 }, a.size, addr);
@@ -1128,13 +1155,103 @@ impl Build<'_> {
             let v = if gave { self.weave.put(Kind::Gave(Loc::Reg(*a)), vec![id], *n, addr) } else { self.weave.put(Kind::Undef, Vec::new(), *n, addr) };
             self.weave.keep(Loc::Reg(*a), v);
         }
+        self.comes_back(depth, addr, tail);
+        id
+    }
+
+    /// The stack after a call.
+    fn comes_back(&mut self, depth: i32, addr: u32, tail: bool) {
+        let f = self.front;
         if f.abi.pushes > 0 && !tail {
             // The callee takes the way back off.
             let v = self.weave.put(Kind::Stack(depth + f.abi.pushes), Vec::new(), f.sp.1, addr);
             self.weave.keep(Loc::Reg(f.sp.0), v);
         }
         self.fresh.clear();
-        id
+    }
+
+    /// Two registers' values as one number of twice the size.
+    fn two(&mut self, first: Id, second: Id, upper_first: bool, addr: u32) -> Id {
+        let size = 2 * self.weave.s.node(first).size;
+        self.weave.put(Kind::Op(OpCode::Piece), if upper_first { vec![first, second] } else { vec![second, first] }, size, addr)
+    }
+
+    /// Do what a call of a compiler's helper does.
+    fn help(&mut self, h: Help, addr: u32, tail: bool) {
+        let f = self.front;
+        let word = f.abi.word;
+        let sp = self.register(f.sp.0, f.sp.1, addr);
+        let depth = if let Kind::Stack(k) = self.weave.s.node(sp).kind { k } else { 0 };
+        let part = |o: &OpCode| matches!(o, OpCode::Float(_));
+        let fraction = matches!(h.does, Does::One(o) | Does::Turned(o) if part(&o)) || matches!(h.does, Does::Order(_) | Does::Truth(..) | Does::FromUnsigned);
+        let upper_first = f.big || f.upper_first && fraction;
+        let (mut n, mut k, mut args) = (0, f.past(), Vec::new());
+        for size in h.takes {
+            let many = size.div_ceil(word) as usize;
+            let Some(l) = f.ints.get(n..n + many) else {
+                args.push(self.passed(&Param { slot: k, size: *size, float: false }, depth, addr));
+                k += (*size).max(word) as i32;
+                continue;
+            };
+            n += many;
+            let x = self.register(if f.big { l[0].0 + l[0].1 - (*size).min(word) } else { l[0].0 }, (*size).min(word), addr);
+            args.push(match l.get(1) {
+                Some(r) => {
+                    let y = self.register(r.0, word, addr);
+                    self.two(x, y, upper_first, addr)
+                }
+                None => x,
+            });
+        }
+        let mut second = None;
+        let v = match h.does {
+            Does::One(o) => self.weave.put(Kind::Op(o), args, h.gives, addr),
+            Does::Turned(o) => self.weave.put(Kind::Op(o), args.into_iter().rev().collect(), h.gives, addr),
+            Does::Both(s) => {
+                second = Some(self.weave.put(Kind::Op(OpCode::Int(IntOp::Remainder(s))), args.clone(), h.gives, addr));
+                self.weave.put(Kind::Op(OpCode::Int(IntOp::Divide(s))), args, h.gives, addr)
+            }
+            Does::Order(name) => self.weave.put(Kind::Math(name), args, h.gives, addr),
+            Does::Truth(o, turned) => {
+                if turned {
+                    args.reverse();
+                }
+                let b = self.weave.put(Kind::Op(OpCode::Float(o)), args, 1, addr);
+                self.weave.put(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![b], h.gives, addr)
+            }
+            Does::FromUnsigned => {
+                let w = self.weave.put(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), args, 8, addr);
+                self.weave.put(Kind::Op(OpCode::Float(FloatOp::IntToFloat)), vec![w], h.gives, addr)
+            }
+        };
+        for (a, n) in self.widths.iter().filter(|(a, _)| f.lost(**a)) {
+            let v = self.weave.put(Kind::Undef, Vec::new(), *n, addr);
+            self.weave.keep(Loc::Reg(*a), v);
+        }
+        // Where the results go: each in as many registers as it needs, one after another.
+        let mut places: Vec<Reg> = [Some(f.result), f.upper].into_iter().flatten().collect();
+        places.extend(f.ints.iter().skip(2));
+        let mut places = places.into_iter();
+        for v in std::iter::once(v).chain(second) {
+            let Some(r) = places.next() else { break };
+            if h.gives <= word {
+                self.put_register(if f.big { r.0 + r.1 - h.gives } else { r.0 }, v, addr);
+                continue;
+            }
+            let (low, high) = (self.weave.part(v, 0, word, addr), self.weave.part(v, word, word, addr));
+            let (x, y) = if upper_first { (high, low) } else { (low, high) };
+            self.put_register(r.0, x, addr);
+            if let Some(next) = places.next() {
+                self.put_register(next.0, y, addr);
+            }
+        }
+        self.comes_back(depth, addr, tail);
+    }
+
+    /// Put a value in a register, if the function looks at it at all.
+    fn put_register(&mut self, r: u32, v: Id, addr: u32) {
+        let (l, k) = self.piece(r, self.weave.s.node(v).size);
+        self.weave.set(l, k, v, addr);
     }
 
     /// The parts of the stack that must stay in memory, as something has their address: each goes

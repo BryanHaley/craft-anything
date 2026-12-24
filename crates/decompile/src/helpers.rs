@@ -97,7 +97,7 @@ pub fn known(name: &str) -> Option<Help> {
             _ => return None,
         }))
     };
-    let order = |o: &str| ORDERS.iter().find(|x| x.ends_with(&format!(" {o}"))).map(|x| Does::Order(x));
+    let order = |o: &str| ORDERS.iter().find(|x| x.ends_with(&format!(" {o}"))).copied().map(Does::Order);
     if let Some(o) = n.strip_suffix("df3") {
         return help(arithmetic(o)?, &[8, 8], 8);
     }

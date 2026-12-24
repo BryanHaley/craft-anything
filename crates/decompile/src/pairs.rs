@@ -1,7 +1,7 @@
 //! Numbers of eight bytes kept in two registers of four: the halves are loaded, stored, passed and
 //! given back each on its own, and the source has one number.
 
-use crate::copies::{From, apart};
+use crate::copies::apart;
 use crate::pcode::{FloatOp, OpCode};
 use crate::shape::{Param, Target};
 use crate::ssa::{End, Id, Kind, Loc, Ssa};
@@ -45,7 +45,7 @@ impl Join<'_> {
     fn loads(&self, hi: Id, lo: Id) -> Option<Id> {
         let (a, b) = (self.s.node(hi), self.s.node(lo));
         let ((f, j), (g, k)) = (apart(self.s, a.ins[0]), apart(self.s, b.ins[0]));
-        let upper = self.next(j, k, 4).filter(|_| f == g && f != From::Nothing || j != 0 && f == g)?;
+        let upper = self.next(j, k, 4).filter(|_| f == g)?;
         let (x, y) = (*self.place.get(&hi)?, *self.place.get(&lo)?);
         let between = &self.s.blocks[a.block as usize].effects[x.min(y)..x.max(y)];
         (a.block == b.block && between.iter().all(|e| self.s.node(*e).kind == Kind::Load)).then_some(if upper { hi } else { lo })
@@ -238,10 +238,14 @@ impl Join<'_> {
             return;
         }
         let mut known = Known::new();
-        for (k, hi, lo) in ends {
-            let Some(x) = self.join(hi, lo, &mut known) else { continue };
-            if let End::Return { eax, edx, .. } = &mut self.s.blocks[k].end {
+        let all: Vec<(usize, Id)> = ends.iter().filter_map(|(k, hi, lo)| Some((*k, self.join(*hi, *lo, &mut known)?))).collect();
+        let fraction = all.iter().any(|(_, x)| is_fraction(self.s, *x));
+        for (k, x) in all {
+            if let End::Return { eax, edx, st0 } = &mut self.s.blocks[k].end {
                 (*eax, *edx) = (x, x);
+                if fraction {
+                    *st0 = x;
+                }
             }
         }
         self.replace(&known);

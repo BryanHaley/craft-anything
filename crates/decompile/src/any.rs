@@ -13,7 +13,7 @@ use crate::score::address_in;
 use crate::shape::Shapes;
 use crate::tree::Source;
 use crate::types::Types;
-use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
+use crate::{CHOICES, as_whole, helpers, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -61,6 +61,8 @@ impl Any {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
         let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
         let via = |n: &str| n.rsplit_once("_via_").and_then(|(_, r)| lifter.register(r));
+        front.helpers = laid.missing.iter().filter_map(|(a, n)| Some((*a, helpers::known(n)?))).collect();
+        front.upper_first = helpers::upper_first(laid.processor, laid.missing.values());
         front.via = laid.missing.iter().filter_map(|(a, n)| Some((*a, via(n)?))).collect();
         let functions: BTreeMap<u32, Function> = laid
             .functions
