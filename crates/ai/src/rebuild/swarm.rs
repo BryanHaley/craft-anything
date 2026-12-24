@@ -388,6 +388,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         say(format!("Swarm mode: {} takes {} in {}.", who(lane), label(&next), split.module));
         let at_start = sm::Saved::take(folder, &source);
         let scores_at_start = std::fs::read(folder.join(SCORES)).ok();
+        let files = smm::keep_files(records, folder, &source);
         let best: RefCell<Option<((u64, u64), String)>> = RefCell::new(None);
         // The kind of difference the best has left.
         let left: RefCell<Option<String>> = RefCell::new(None);
@@ -441,6 +442,8 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let stall = model.stall.unwrap_or(crate::agent::STALL_LIMIT);
             let name = model.name.clone();
             let local = model.local;
+            let step = if which.is_empty() { "first session" } else { which.trim_end_matches(", ") };
+            let about_line = json!({"lane": who(lane), "step": step, "backend": name, "effort": level.unwrap_or(effort).as_str(), "files": files});
             let mut build = |of: smm::Which, code: &str| -> Built {
                 let which = match of {
                     smm::Which::Decompiled => "the decompiler's version".to_string(),
@@ -454,13 +457,15 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 let code = lent.as_deref().unwrap_or(code);
                 let built = attempt(code);
                 smm::keep_tried(records, &split.module, next.entry, &job.names, code, &built);
+                smm::keep_built(records, &split.module, next.entry, &which, code, &built, &about_line);
                 say(format!("Swarm mode: {}, {}, {which}: {}.", who(lane), label(&next), said_of(&built)));
                 built
             };
-            let mut heard = |u: &Usage, model: &str| {
+            let mut heard = |u: &Usage, h: &smm::Heard<'_>| {
                 pause();
-                spent(u, model, local);
-                usage.borrow_mut().push((*u, model.to_string()));
+                smm::keep_reply(records, &split.module, next.entry, u, h, &about_line);
+                spent(u, h.model, local);
+                usage.borrow_mut().push((*u, h.model.to_string()));
             };
             let wait = Wait { name: &name, stall, say };
             // From the second try on it can look inside the compiler. What it learns there is kept

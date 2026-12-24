@@ -252,7 +252,7 @@ pub(super) struct Ended {
 pub(super) struct Hands<'a> {
     pub build: &'a mut dyn FnMut(Which, &str) -> Built,
     pub look_up: &'a dyn Fn(&str) -> String,
-    pub heard: &'a mut dyn FnMut(&Usage, &str),
+    pub heard: &'a mut dyn FnMut(&Usage, &Heard<'_>),
     /// The language the answers are in, when the lookup has it.
     pub language: Option<&'static Language>,
     /// The decompiler's source for the function, when it is in the answers' language: built
@@ -270,6 +270,22 @@ pub(super) struct Hands<'a> {
     /// How a request is waited on: the model's name, how long it may say nothing before it's
     /// asked again, and where the waiting notes go.
     pub wait: Wait<'a>,
+}
+
+/// One reply as it came, for the record that is kept of it ([`keep_reply`]).
+pub(super) struct Heard<'a> {
+    /// The model that answered.
+    pub model: &'a str,
+    /// What it was told since its last reply (the brief, at the start of a conversation).
+    pub asked: &'a [Msg],
+    pub reply: &'a Msg,
+    /// What it thought before the reply, which the conversation itself leaves out.
+    pub thinking: &'a str,
+    pub stop: &'a crate::model::StopReason,
+    /// Which of the session's conversations this is, from 0 (it starts over: [`FLAT_ANSWERS`]).
+    pub conversation: u32,
+    /// What it was sent with: the instructions, the tools and the limits.
+    pub request: &'a TurnRequest<'a>,
 }
 
 /// Tools for a session: the ones that look inside the original's compiler.
@@ -388,6 +404,8 @@ pub(super) fn session(
     // The conversation in hand, and those before it that got no further.
     let mut messages = vec![Msg::user_text(brief)];
     let mut past: Vec<Msg> = Vec::new();
+    // How much of the conversation in hand came before the model's last reply, and that reply.
+    let mut told = 0usize;
     let mut given: Vec<Given> = Vec::new();
     let (mut answers, mut lookups, mut cut_offs, mut repeats, mut stalls) = (0u32, 0u32, 0u32, 0u32, 0u32);
     // Answers in a row that didn't raise the best.
@@ -460,7 +478,7 @@ pub(super) fn session(
             },
             reasoning,
         };
-        let Some(r) = ask(model, &req, stop, &wait, found.as_ref())? else {
+        let Some((r, thinking)) = ask(model, &req, stop, &wait, found.as_ref())? else {
             // The best answer matches with its locals in another order: built here like any
             // other, that is the session's end. If it doesn't match here, the model is asked again.
             if let Some(code) = found.as_ref().and_then(Found::take) {
@@ -468,7 +486,9 @@ pub(super) fn session(
             }
             continue;
         };
-        heard(&r.usage, &r.model);
+        let asked = messages.get(told..).unwrap_or_default();
+        heard(&r.usage, &Heard { model: &r.model, asked, reply: &r.message, thinking: &thinking, stop: &r.stop, conversation: stalls, request: &req });
+        told = messages.len() + 1;
         let text = r.message.text();
         let uses = r.message.tool_uses();
         if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
@@ -709,6 +729,7 @@ pub(super) fn session(
             brief.push_str(&unmoved_text(unmoved + 1));
         }
         messages = vec![Msg::user_text(brief)];
+        told = 0;
     }
     if let Some(code) = found.as_ref().and_then(Found::take) {
         shuffled!(code);
@@ -731,14 +752,15 @@ pub(super) fn share(matched: u64, out_of: u64) -> f64 {
 }
 
 /// One request, tried again after a wait when it fails for any reason but a stop. `None` when a
-/// match was found meanwhile: the request is given up, as its answer isn't needed.
+/// match was found meanwhile: the request is given up, as its answer isn't needed. With the
+/// answer comes what the model thought before it, where its server sends that.
 fn ask(
     model: &mut dyn ChatModel,
     req: &TurnRequest<'_>,
     stop: &Stop,
     wait: &Wait<'_>,
     found: Option<&Found>,
-) -> Result<Option<crate::model::TurnResult>, ToolError> {
+) -> Result<Option<(crate::model::TurnResult, String)>, ToolError> {
     let matched = || found.is_some_and(Found::ready);
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut waits = REQUEST_WAITS.iter();
@@ -757,6 +779,7 @@ fn ask(
         let heard = AtomicU64::new(0);
         let done = AtomicBool::new(false);
         let started = std::time::Instant::now();
+        let mut thinking = String::new();
         let r = std::thread::scope(|s| {
             s.spawn(|| {
                 let mut told = 0u64;
@@ -773,7 +796,13 @@ fn ask(
                     }
                 }
             });
-            let r = model.turn(req, &mut |_| heard.store(started.elapsed().as_secs(), Ordering::Relaxed), &request_stop);
+            let mut on_delta = |d: crate::model::Delta| {
+                heard.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                if let crate::model::Delta::Thinking(t) = d {
+                    thinking.push_str(&t);
+                }
+            };
+            let r = model.turn(req, &mut on_delta, &request_stop);
             done.store(true, Ordering::Relaxed);
             r
         });
@@ -792,7 +821,7 @@ fn ask(
             continue;
         }
         match r {
-            Ok(r) => return Ok(Some(r)),
+            Ok(r) => return Ok(Some((r, thinking))),
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => {
                 let Some(&wait) = waits.next() else { return Err(e) };
@@ -1672,6 +1701,89 @@ pub(super) fn keep_transcript(records: &Path, split: &Split, next: &sm::Next, me
     }
 }
 
+/// Where every reply and what each answer came to are kept, a line each as it comes.
+const REPLIES_DIR: &str = "replies";
+
+/// Add a line to the function's record of replies (`replies/<module>_<entry>.jsonl`). A session's
+/// transcript is written at its end and has no thinking: a pause or an error lost all of it.
+fn keep_line(records: &Path, module: &str, entry: u64, mut line: Value) {
+    use std::io::Write;
+    line["at_unix"] = json!(unix_now());
+    let dir = records.join(SESSIONS_DIR).join(REPLIES_DIR);
+    let path = dir.join(format!("{}_{entry:x}.jsonl", module.replace(['/', '\\', ' '], "_")));
+    let kept = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    if let Err(e) = kept {
+        log::warn!("a reply couldn't be kept in {}: {e}", path.display());
+    }
+}
+
+/// The files a session's answers are put into as it found them (the shared declarations and the
+/// function's source file) and what they are compiled with, each kept once under its content's
+/// hash (`replies/files/`). They change as other answers are merged, so what an answer was built
+/// with couldn't be had later.
+pub(super) fn keep_files(records: &Path, folder: &Path, source: &Path) -> Value {
+    let dir = records.join(SESSIONS_DIR).join(REPLIES_DIR).join("files");
+    let _ = std::fs::create_dir_all(&dir);
+    let kept = |path: &Path| {
+        let bytes = std::fs::read(path).ok()?;
+        let hash = craft_anything_evidence::sha256_hex(&bytes);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
+        let name = format!("{}.{ext}", hash.get(..20)?);
+        if !dir.join(&name).is_file() {
+            craft_anything_platform::fs::write_atomic(&dir.join(&name), &bytes).ok()?;
+        }
+        Some(name)
+    };
+    // The compiler and its flags, without the list of every function beside them.
+    let hybrid = std::fs::read(folder.join("hybrid.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+    json!({
+        "header": kept(&folder.join(sm::HEADER)),
+        "context": kept(&folder.join("include/context.h")),
+        "toolchain": kept(&folder.join("toolchain.json")),
+        "source": kept(source),
+        "source_file": source.file_name().map(|n| n.to_string_lossy()),
+        "compiler": hybrid["compiler"],
+        "extra_flags": hybrid["extra_flags"],
+        "app": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Keep one reply as it came: what the model was told, what it thought and what it said. `about`
+/// is the session's (its lane, step and effort).
+pub(super) fn keep_reply(records: &Path, module: &str, entry: u64, usage: &Usage, h: &Heard<'_>, about: &Value) {
+    let mut line = json!({
+        "kind": "reply", "model": h.model, "conversation": h.conversation, "asked": h.asked, "thinking": h.thinking,
+        "reply": h.reply, "stop": h.stop, "usage": usage, "max_tokens": h.request.max_tokens, "reasoning": h.request.reasoning,
+    });
+    // The same in every request of a conversation, so with its first alone.
+    if h.request.messages.len() == 1 {
+        line["system"] = json!(h.request.system);
+        line["tools"] = h.request.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema})).collect();
+    }
+    if let (Some(o), Some(a)) = (line.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    keep_line(records, module, entry, line);
+}
+
+/// Keep what an answer came to beside its reply, with its whole source as it was built.
+pub(super) fn keep_built(records: &Path, module: &str, entry: u64, which: &str, code: &str, built: &Built, about: &Value) {
+    let result = match built {
+        Built::Failed(why) => json!({"outcome": "didn't build", "why": why}),
+        Built::Impossible(why) => json!({"outcome": "can't be built", "why": why}),
+        Built::Scored { matched, out_of, difference, broke } => {
+            json!({"outcome": if broke.is_empty() { "scored" } else { "undone" }, "matched": matched, "out_of": out_of, "difference": difference, "broke": broke})
+        }
+    };
+    let mut line = json!({"kind": "built", "which": which, "code": code, "result": result});
+    if let (Some(o), Some(a)) = (line.as_object_mut(), about.as_object()) {
+        o.extend(a.clone());
+    }
+    keep_line(records, module, entry, line);
+}
+
 /// Keep a permuter run in the records beside the sessions (`permuter/<module>_<entry>.json`, then
 /// `_2`…): where it started, what it tried and what it kept, with `about` (its lane).
 pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run: &super::permuter::Run, about: Value) {
@@ -2338,6 +2450,8 @@ impl Worker {
         let prices = small.prices.clone();
         let attempts = small.attempts;
         let mut usage_seen: Vec<(Usage, String)> = Vec::new();
+        let about_line =
+            json!({"lane": "lead", "backend": backend, "effort": level.unwrap_or(effort).as_str(), "files": keep_files(&records, &folder, &source)});
         let ended = {
             let mut build = |which: Which, code: &str| -> Built {
                 pause();
@@ -2360,6 +2474,7 @@ impl Worker {
                     sm::say_reached(d, &brief.reached);
                 }
                 keep_tried(&records, &split.module, next.entry, &names, code, &built);
+                keep_built(&records, &split.module, next.entry, &which, code, &built, &about_line);
                 let code = own.as_deref().unwrap_or(code);
                 let said = match &built {
                     // The first line of why, so the activity says what went wrong, not only that it did.
@@ -2384,9 +2499,10 @@ impl Worker {
                 built
             };
             let look_up = |name: &str| sm::look_up(&folder, name);
-            let mut heard = |u: &Usage, model: &str| {
+            let mut heard = |u: &Usage, h: &Heard<'_>| {
                 pause();
-                usage_seen.push((*u, model.to_string()));
+                keep_reply(&records, &split.module, next.entry, u, h, &about_line);
+                usage_seen.push((*u, h.model.to_string()));
             };
             let (feed, tx, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
             let say = move |text: String| emit_event(&feed, &tx, &wake, RunEvent::Agent(AgentEvent::Status { text }));
@@ -2618,7 +2734,9 @@ mod tests {
     }
 
     impl ChatModel for Scripted {
-        fn turn(&mut self, req: &TurnRequest<'_>, _on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+        fn turn(&mut self, req: &TurnRequest<'_>, on: &mut dyn FnMut(crate::model::Delta), _stop: &Stop) -> Result<TurnResult, ToolError> {
+            on(crate::model::Delta::Thinking("Let me ".into()));
+            on(crate::model::Delta::Thinking("think.".into()));
             self.seen.lock().unwrap_or_else(PoisonError::into_inner).push(req.messages.to_vec());
             self.efforts.lock().unwrap_or_else(PoisonError::into_inner).push(req.reasoning);
             assert!(req.tools.is_empty(), "a session offers no tools");
@@ -3334,10 +3452,12 @@ mod tests {
             started.push((s.best.map(|b| (b.matched, b.code.trim().to_string())), s.left, s.time));
             "Write f, from the best.".to_string()
         };
+        let dir = tempfile::tempdir().unwrap();
+        let mut heard = |u: &Usage, h: &Heard<'_>| keep_reply(dir.path(), "a.exe", 0x10, u, h, &json!({"lane": "lead"}));
         let hands = Hands {
             build: &mut build,
             look_up: &|n| n.to_string(),
-            heard: &mut |_, _| {},
+            heard: &mut heard,
             language: lookup::language("C"),
             first: None,
             found: None,
@@ -3347,6 +3467,18 @@ mod tests {
             wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
         };
         let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 8, &Stop::default(), hands).unwrap();
+        // The replies kept as they came hold the whole session but its last result, each with its thinking.
+        let kept = std::fs::read_to_string(dir.path().join(SESSIONS_DIR).join(REPLIES_DIR).join("a.exe_10.jsonl")).unwrap();
+        let kept: Vec<Value> = kept.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(kept.iter().all(|l| l["thinking"] == "Let me think."), "{kept:?}");
+        assert!(kept[0]["conversation"] == 0 && kept[7]["conversation"] == 1, "{kept:?}");
+        let said: Vec<Value> = kept.iter().flat_map(|l| l["asked"].as_array().unwrap().iter().cloned().chain([l["reply"].clone()])).collect();
+        let whole = serde_json::to_value(&ended.messages).unwrap();
+        let texts = |v: &[Value]| v.iter().map(|m| m["blocks"][0]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        for t in texts(&said) {
+            assert!(texts(whole.as_array().unwrap()).contains(&t), "{t}");
+        }
+        assert_eq!(kept.len(), 8);
         assert_eq!(started, [(Some((5, "int f(void) { return 3; }".to_string())), 1, 1)], "only after three in a row");
         assert_eq!((ended.stalls, ended.best), (1, Some((5, 9))));
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
