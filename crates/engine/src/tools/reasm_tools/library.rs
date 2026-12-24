@@ -32,8 +32,9 @@ pub const LIBRARY: &str = "library.json";
 /// 2: near versions of library functions ([`near_versions`]) are found too, with `common`. A
 /// record of an older version is still read; small model mode's setup makes it again. 3: libraries
 /// given have the other kind of the same runtime beside them read too ([`with_both_runtimes`]), and
-/// what several have the same is the one's that has the most of the program.
-pub const LIBRARY_VERSION: u32 = 3;
+/// what several have the same is the one's that has the most of the program. 4: what one library
+/// has the same more than once is told apart by what is around it ([`told_apart`]).
+pub const LIBRARY_VERSION: u32 = 4;
 /// The most libraries read, and the largest.
 const MAX_ARCHIVES: usize = 32;
 const MAX_ARCHIVE: u64 = 512 << 20;
@@ -46,6 +47,10 @@ pub const MIN_INSNS: usize = 6;
 /// instructions, and at least [`NEAR_SHARE`] of them (in tenths) are the library one's, in order.
 const NEAR_MIN_INSNS: usize = 24;
 const NEAR_SHARE: usize = 9;
+/// Functions of one library with the same instructions that are told apart, at most, and how many
+/// of the program's on each side are looked at for it.
+const MAX_RIVALS: usize = 64;
+const AROUND: usize = 4;
 /// Time for one question to the compiler (where its libraries are).
 const ASK_SECONDS: u64 = 30;
 const MAX_SECONDS: u64 = 7200;
@@ -237,6 +242,8 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mixed = Callees { mixed: true, ..Callees::default() };
     // Each with the first of every library that has it.
     let mut all: HashMap<Vec<String>, Vec<Found>> = HashMap::new();
+    // Runs of instructions each object has, for telling apart what several have the same.
+    let mut runs: HashMap<(String, String), BTreeSet<u64>> = HashMap::new();
     // Each object's functions too short to tell apart alone, found beside one that isn't.
     let mut short: ShortOnes = HashMap::new();
     let mut read = Vec::new();
@@ -271,13 +278,14 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             ctx.cancel.check()?;
             members += 1;
             for (name, toks) in functions_of(bytes, &ctl, &mixed, 1) {
+                runs.entry((shown.clone(), member.clone())).or_default().extend(runs_in(&toks));
                 if toks.len() < MIN_INSNS {
                     short.entry((shown.clone(), member.clone())).or_default().push((toks, name));
                     continue;
                 }
                 functions += 1;
                 let same = all.entry(toks).or_default();
-                if same.iter().all(|f| f.archive != shown) {
+                if same.iter().filter(|f| f.archive == shown).count() < MAX_RIVALS {
                     same.push(Found { name, member: member.clone(), archive: shown.clone() });
                 }
             }
@@ -318,9 +326,18 @@ fn native_reasm_library(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                 unproven.insert(f.entry, toks);
             }
         }
+        exact.sort_by_key(|(f, _)| f.entry);
+        let rivals: HashMap<Vec<String>, Vec<Found>> = exact.iter().filter_map(|(_, t)| Some((t.clone(), all.get(t)?.clone()))).collect();
         let known = of_the_likeliest(all, exact.iter().map(|(_, t)| t));
+        let mut near: Vec<(u64, Vec<u64>)> = Vec::new();
+        for f in &m.functions {
+            let func = labels.get(&format!("L_{:x}", f.entry)).and_then(|a| prog.functions.get(&even(*a)));
+            near.push((f.entry, func.map(|x| runs_in(&insn_match::tokens(&img, &prog, x, &mixed, Which::Original))).unwrap_or_default()));
+        }
+        near.sort_by_key(|n| n.0);
+        let apart = told_apart(&exact.iter().map(|(f, t)| (f.entry, t)).collect::<Vec<_>>(), &rivals, &known, &runs, &near);
         for (f, toks) in exact {
-            if let Some(found) = known.get(&toks) {
+            if let Some(found) = apart.get(&f.entry).or_else(|| known.get(&toks)) {
                 proven.push(LibraryFunction {
                     entry: f.entry,
                     name: f.name.clone(),
@@ -424,12 +441,65 @@ fn with_both_runtimes(given: Vec<PathBuf>) -> Vec<PathBuf> {
 /// code there, and its fclose nothing, so C that called either didn't link.
 fn of_the_likeliest<'a>(all: HashMap<Vec<String>, Vec<Found>>, found: impl Iterator<Item = &'a Vec<String>>) -> HashMap<Vec<String>, Found> {
     let mut has: HashMap<String, usize> = HashMap::new();
-    for f in found.filter_map(|t| all.get(t)).flatten() {
-        *has.entry(f.archive.clone()).or_default() += 1;
+    for same in found.filter_map(|t| all.get(t)) {
+        for archive in same.iter().map(|f| &f.archive).collect::<BTreeSet<_>>() {
+            *has.entry(archive.clone()).or_default() += 1;
+        }
     }
     let many = |f: &Found| has.get(&f.archive).copied().unwrap_or(0);
     // The first of those with as many, so what was found before is found again.
     all.into_iter().filter_map(|(t, same)| same.into_iter().reduce(|a, b| if many(&b) > many(&a) { b } else { a }).map(|f| (t, f))).collect()
+}
+
+/// Every three instructions in a row of a function, as numbers.
+fn runs_in(toks: &[String]) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    let number = |w: &[String]| {
+        let mut h = std::hash::DefaultHasher::new();
+        w.hash(&mut h);
+        h.finish()
+    };
+    shape(toks).windows(3).map(number).collect()
+}
+
+/// Which library function each of `exact` (in address order, with its instructions) is, where the
+/// library chosen for it (`known`) has several the same (`rivals`): the one whose object has the most
+/// of what is around it in the program (`near`, every function's runs in address order), as a linker
+/// keeps an object together; and of several in one object, by their order, when the program has
+/// them all. Genesis.dll's acos was called `__CIasin` too, whose first six instructions are the
+/// same, and C that called asin was linked to it.
+fn told_apart(
+    exact: &[(u64, &Vec<String>)],
+    rivals: &HashMap<Vec<String>, Vec<Found>>,
+    known: &HashMap<Vec<String>, Found>,
+    runs: &HashMap<(String, String), BTreeSet<u64>>,
+    near: &[(u64, Vec<u64>)],
+) -> HashMap<u64, Found> {
+    let mut out = HashMap::new();
+    let mut together: BTreeMap<(&Vec<String>, String), Vec<u64>> = BTreeMap::new();
+    for (entry, toks) in exact {
+        let (Some(first), Some(all)) = (known.get(*toks), rivals.get(*toks)) else { continue };
+        let same: Vec<&Found> = all.iter().filter(|f| f.archive == first.archive).collect();
+        if same.len() < 2 {
+            continue;
+        }
+        let at = near.partition_point(|n| n.0 < *entry);
+        let around: Vec<u64> =
+            near.iter().take(at + 1 + AROUND).skip(at.saturating_sub(AROUND)).filter(|n| n.0 != *entry).flat_map(|n| n.1.iter().copied()).collect();
+        let has = |f: &Found| runs.get(&(f.archive.clone(), f.member.clone())).map_or(0, |r| around.iter().filter(|n| r.contains(n)).count());
+        // The first of those with as many.
+        let Some((_, best)) = same.iter().map(|f| (has(f), *f)).reduce(|a, b| if b.0 > a.0 { b } else { a }) else { continue };
+        out.insert(*entry, best.clone());
+        together.entry((*toks, best.member.clone())).or_default().push(*entry);
+    }
+    for ((toks, member), entries) in together {
+        let own: Vec<&Found> =
+            rivals.get(toks).into_iter().flatten().filter(|f| f.member == member && known.get(toks).is_some_and(|k| k.archive == f.archive)).collect();
+        if own.len() == entries.len() {
+            out.extend(entries.into_iter().zip(own.into_iter().cloned()));
+        }
+    }
+    out
 }
 
 fn now_ms() -> u64 {
@@ -792,6 +862,35 @@ mod tests {
         let p = |n: &str| d.path().join(n);
         assert_eq!(with_both_runtimes(vec![p("libcmt.lib"), p("MSVCRT.LIB")]), [p("libcmt.lib"), p("MSVCRT.LIB"), p("LIBC.LIB")]);
         assert_eq!(with_both_runtimes(vec![p("LIBC.LIB"), p("LIBCMT.LIB")]).len(), 2);
+    }
+
+    #[test]
+    fn functions_a_library_has_the_same_are_told_apart_by_what_is_around_them() {
+        let t = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let of = |name: &str, member: &str| Found { name: name.into(), member: member.into(), archive: "LIBC.LIB".into() };
+        let (wrapper, twin) = (t("sub fst call call add ret"), t("push call mov pop ret nop"));
+        let (sine, cosine) = (t("fld fabs fsub fpatan"), t("fld fchs fadd fsqrt"));
+        let rivals = HashMap::from([
+            (wrapper.clone(), vec![of("__CIasin", "asin.obj"), of("__CIacos", "acos.obj")]),
+            (twin.clone(), vec![of("__ld12tod", "x.obj"), of("__ld12tof", "x.obj")]),
+        ]);
+        let known: HashMap<_, _> = rivals.iter().map(|(k, v)| (k.clone(), v[0].clone())).collect();
+        let key = |m: &str| ("LIBC.LIB".to_string(), m.to_string());
+        let runs = HashMap::from([(key("asin.obj"), runs_in(&sine).into_iter().collect()), (key("acos.obj"), runs_in(&cosine).into_iter().collect())]);
+        let far = |from: u64| (0..6).map(move |k| (from + k, Vec::new()));
+        let near: Vec<(u64, Vec<u64>)> = [(0x10, Vec::new()), (0x11, runs_in(&sine))]
+            .into_iter()
+            .chain(far(0x12))
+            .chain([(0x20, Vec::new()), (0x21, runs_in(&cosine))])
+            .chain(far(0x22))
+            .collect();
+        let exact = [(0x10, &wrapper), (0x20, &wrapper), (0x24, &twin), (0x25, &twin)];
+        let out = told_apart(&exact, &rivals, &known, &runs, &near);
+        let names: Vec<&str> = exact.iter().map(|(e, _)| out[e].name.as_str()).collect();
+        assert_eq!(names, ["__CIasin", "__CIacos", "__ld12tod", "__ld12tof"]);
+        // With only one of two in one object, nothing says which.
+        let out = told_apart(&exact[..3], &rivals, &known, &runs, &near);
+        assert_eq!(out[&0x24].name, "__ld12tod");
     }
 
     #[test]
