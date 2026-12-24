@@ -117,6 +117,8 @@ fn add(folder: &Path, rec: &mut Record, r: &Report) -> usize {
             symbol: f.symbol.clone(),
             from: "c".into(),
             alone: false,
+            end: Some(u64::from(f.end)).filter(|e| *e > entry),
+            copies: f.copies.iter().map(|(n, a)| (n.clone(), u64::from(*a))).collect(),
         });
         let out_of = u64::from(f.out_of);
         scores.insert(format!("{entry:#x}"), Score { matched: out_of, out_of, first_difference: None, flat: 0, best: out_of });
@@ -157,11 +159,35 @@ pub fn first_pass_done(folder: &Path) -> bool {
 /// How a source from [`first_source`] starts.
 pub const FIRST_SOURCE: &str = "/* Written by Craft Anything's matching decompiler";
 
+/// A first pass's source without what has its function compiled static: whoever goes on from it
+/// writes an ordinary function, and a build has it static by itself. A callee put in front stays
+/// static, or its caller passes it arguments another way.
+fn as_written(text: &str) -> String {
+    const OWN: &str = "__declspec(noinline) ";
+    const STATIC: &str = "static ";
+    const CALLER: &str = "\nvoid craft_calls_";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(CALLER) {
+        out.push_str(&rest[..at]);
+        rest = rest[at..].find("\n}\n").map_or("", |end| &rest[at + end + 3..]);
+    }
+    out.push_str(rest);
+    // A callee in front has the first of these twice.
+    out.split_inclusive('\n')
+        .map(|l| match l.strip_prefix(OWN) {
+            Some(l) if l.starts_with(OWN) => l,
+            Some(l) => l.strip_prefix(STATIC).unwrap_or(l),
+            None => l,
+        })
+        .collect()
+}
+
 /// The source the first pass wrote for a function, when it compiles, under what it scored. It is
 /// C++; for a split in C, without what C hasn't got.
 pub fn first_source(folder: &Path, entry: u64) -> Option<String> {
     let draft = draft_of(folder, entry)?;
-    let mut text = std::fs::read_to_string(draft["source"].as_str()?).ok()?;
+    let mut text = as_written(&std::fs::read_to_string(draft["source"].as_str()?).ok()?);
     if !hybrid::split_is_cpp(folder) {
         text = text.replace("extern \"C\" ", "extern ");
         if text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == "bool") {
@@ -188,12 +214,26 @@ pub(super) fn draft_of(folder: &Path, entry: u64) -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_draft_is_an_ordinary_function() {
+        let text = "extern int g;\n\n__declspec(noinline) static int sub_10(int a1)\n{\n    return a1 + g;\n}\n\nvoid craft_calls_sub_10(int a1)\n{\n    sub_10(a1);\n}\n";
+        assert_eq!(as_written(text), "extern int g;\n\nint sub_10(int a1)\n{\n    return a1 + g;\n}\n");
+        // One with a callee in front keeps its own code after it, and the callee static.
+        let two = "__declspec(noinline) __declspec(noinline) static int sub_10(int a1)\n{\n    return a1;\n}\n\nvoid craft_calls_sub_10(int a1)\n{\n    sub_10(a1);\n}\n\nint sub_20(int a1)\n{\n    return sub_10(a1);\n}\n";
+        assert_eq!(
+            as_written(two),
+            "__declspec(noinline) static int sub_10(int a1)\n{\n    return a1;\n}\n\nint sub_20(int a1)\n{\n    return sub_10(a1);\n}\n"
+        );
+    }
+
     fn function(entry: u32, kind: Kind, matched: u32) -> first::Function {
         first::Function {
             entry,
             source: format!("{entry:08x}.cpp"),
             symbol: format!("sub_{entry:08x}"),
             kind,
+            end: entry + 1,
+            copies: std::collections::BTreeMap::new(),
             matched,
             alike: matched,
             out_of: 10,

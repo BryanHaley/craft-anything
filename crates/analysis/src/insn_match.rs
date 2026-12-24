@@ -1103,6 +1103,15 @@ pub struct Moved {
     pub rebuild: u64,
 }
 
+/// Whether a guessed pair says something else than where the moved functions are known to be. One
+/// a side left where it was is there, not at the old address of the other side.
+fn known_otherwise(moved: &[Moved]) -> impl Fn(u64, u64) -> bool {
+    let old = || moved.iter().map(|m| (m.was, m.was));
+    let original: HashMap<u64, u64> = old().chain(moved.iter().map(|m| (m.original, m.rebuild))).collect();
+    let rebuild: HashMap<u64, u64> = old().chain(moved.iter().map(|m| (m.rebuild, m.original))).collect();
+    move |o, r| original.get(&o).is_some_and(|x| *x != r) || rebuild.get(&r).is_some_and(|x| *x != o)
+}
+
 /// [`score_programs`] for two programs whose functions were moved from where they were.
 pub fn score_programs_moved(
     original: (&Image, &Program),
@@ -1155,9 +1164,10 @@ pub fn score_programs_moved(
             out.callees.add(*o, *r);
         }
     }
+    let known_otherwise = known_otherwise(moved);
     for by in [PairedBy::ExactName, PairedBy::Matcher, PairedBy::Order] {
         for (o, (r, b)) in &by_left {
-            if *b == by {
+            if *b == by && !known_otherwise(*o, *r) {
                 out.callees.add(*o, *r);
             }
         }
@@ -1429,6 +1439,20 @@ mod tests {
         c.moved(&[Moved { was: 0x1200, original: 0x5300, rebuild: 0x6300 }, Moved { was: 0x1300, original: 0x5400, rebuild: 0x6400 }]);
         assert_eq!(c.original[&0x1300], c.rebuild[&0x6400]);
         assert!(!c.original.contains_key(&0x1200), "what neither side paired stays a place");
+    }
+
+    /// Exception handlers are alike, and the matcher takes one for another.
+    #[test]
+    fn a_guess_against_where_a_function_is_known_to_be_is_dropped() {
+        let otherwise = known_otherwise(&[
+            Moved { was: 0x1000, original: 0x5000, rebuild: 0x6000 },
+            Moved { was: 0x1100, original: 0x5100, rebuild: 0x6100 },
+            Moved { was: 0x1200, original: 0x1200, rebuild: 0x6200 },
+        ]);
+        assert!(!otherwise(0x5000, 0x6000) && !otherwise(0x1000, 0x1000), "what is known");
+        assert!(otherwise(0x5000, 0x6100) && otherwise(0x1000, 0x1100) && otherwise(0x9000, 0x6000));
+        assert!(!otherwise(0x9000, 0x9100), "nothing is known of either");
+        assert!(!otherwise(0x1200, 0x6200), "one the original's side still has where it was");
     }
 
     #[test]

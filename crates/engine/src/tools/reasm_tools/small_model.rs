@@ -2739,6 +2739,8 @@ pub fn register(folder: &Path, next: &Next, source: &Path, symbol: &str, symbols
         source: source.display().to_string(),
         symbol: symbol.to_string(),
         from: "c".into(),
+        end: None,
+        copies: BTreeMap::new(),
     });
     for (name, at) in symbols {
         if super::hybrid::symbol_ok(name) {

@@ -906,6 +906,8 @@ mod tests {
             symbol: symbol.into(),
             from: from.into(),
             alone: false,
+            end: None,
+            copies: BTreeMap::new(),
         };
         let record = super::super::hybrid::Record {
             version: 1,

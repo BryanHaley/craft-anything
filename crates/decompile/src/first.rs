@@ -36,6 +36,13 @@ pub struct Function {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub symbol: String,
     pub kind: Kind,
+    /// Where its code ends in the original. The split can have more under its name.
+    #[serde(default)]
+    pub end: u32,
+    /// Functions its source has a copy of, by the name each has in what's compiled, and where the
+    /// original has them ([`Split::copies`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<String, u32>,
     /// Instructions that are the original's in order, registers and offsets included.
     pub matched: u32,
     /// The same, with addresses left out of the comparison.
@@ -175,6 +182,8 @@ pub fn first_pass(
             source,
             symbol: String::new(),
             kind,
+            end: s.program.functions.get(&f.entry).map_or(0, |x| x.end),
+            copies: BTreeMap::new(),
             matched,
             alike,
             out_of,
@@ -189,13 +198,14 @@ pub fn first_pass(
         let e = found[exact[k]].entry;
         let o = r.ok()?;
         let name = o.functions().find(|n| score::address_in(n) == Some(e)).or_else(|| o.functions().next())?;
-        Some((spelled(name).to_string(), s.places(e, &o)?))
+        Some((spelled(name).to_string(), s.places(e, &o)?, s.copies(e, &o)))
     });
     let mut symbols = BTreeMap::new();
     for (k, n) in exact.into_iter().zip(named) {
-        if let Some((name, places)) = n {
+        if let Some((name, places, copies)) = n {
             functions[k].symbol = name;
-            symbols.extend(places);
+            symbols.extend(places.into_iter().filter(|p| !copies.contains_key(&p.0)));
+            functions[k].copies = copies;
         }
     }
     let totals = Totals::of(&functions);

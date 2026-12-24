@@ -201,6 +201,22 @@ pub struct Function {
     /// comes nearer, as whether its author had them in its file is nowhere said.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    /// Where its code ends, when known: what the split has under its name after that is other code,
+    /// and stays assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    /// Functions its source has a copy of, by the name each has in the object, and where the
+    /// original has them. The first pass puts callees in front of a caller for the compiler to
+    /// look into; the program still has one of each, which is the one to call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<String, u64>,
+}
+
+impl Function {
+    /// What the link calls each copy, its name in the object and the original's address.
+    fn copied(&self) -> impl Iterator<Item = (String, &str, u64)> {
+        self.copies.iter().enumerate().map(|(k, (n, a))| (format!("copy_{k}_{a:x}"), n.as_str(), *a))
+    }
 }
 
 fn address(s: &str) -> Option<u64> {
@@ -407,7 +423,16 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
         let name = m.functions.iter().find(|x| x.entry == entry).map(|x| x.name.clone()).unwrap_or_default();
         let alone = rec.functions.iter().any(|x| x.entry == entry && x.alone);
         rec.functions.retain(|x| x.entry != entry);
-        rec.functions.push(Function { entry, name, source: f.source.clone(), symbol: f.symbol.clone(), from: "c".into(), alone });
+        rec.functions.push(Function {
+            entry,
+            name,
+            source: f.source.clone(),
+            symbol: f.symbol.clone(),
+            from: "c".into(),
+            alone,
+            end: None,
+            copies: BTreeMap::new(),
+        });
     }
     if rec.functions.len() > MAX_FUNCTIONS {
         return Err(ToolError::invalid(format!("at most {MAX_FUNCTIONS} functions")));
@@ -519,6 +544,8 @@ pub(super) struct Placed {
     pub object: String,
     /// Its name in the object.
     pub symbol: String,
+    /// Its assembly file still has code after it ([`rest_of`]).
+    pub rest: bool,
 }
 
 /// The sections an assembly file declares, in order.
@@ -560,6 +587,9 @@ pub(super) fn hybrid_script(moved: &str, placed: &[Placed], provide: &[(String, 
                     && *l == format!("    *({first})")
                 {
                     out.push(format!("    *{}({KEPT})", p.object));
+                    if p.rest {
+                        out.push((*l).to_string());
+                    }
                     found.insert(p.entry);
                     replaced = true;
                     break;
@@ -635,11 +665,37 @@ fn symbol_value(m: &Manifest, addr: u64) -> Result<String, String> {
 /// The split's own label at an address inside a function, when it has one other files can use and
 /// the function is built from its assembly: a run of import stubs is one function to the split
 /// (FDNYFirefighter.exe's at 0x4a29c0), and calls go to each.
-fn label_inside(folder: &Path, m: &Manifest, addr: u64, replaced: &BTreeMap<String, u64>) -> Option<String> {
-    let f = m.functions.iter().find(|f| addr > f.entry && addr < f.end && !replaced.contains_key(&f.file))?;
+fn label_inside(folder: &Path, m: &Manifest, addr: u64, replaced: &BTreeMap<String, u64>, rests: &BTreeMap<String, Rest>) -> Option<String> {
+    let kept = |file: &str| rests.get(file).map_or(!replaced.contains_key(file), |r| addr >= r.start);
+    let f = m.functions.iter().find(|f| addr > f.entry && addr < f.end && kept(&f.file))?;
     let label = format!("L_{addr:x}");
     let text = std::fs::read_to_string(folder.join(&f.file)).ok()?;
     text.lines().any(|l| l.strip_prefix("\t.globl ").is_some_and(|n| n.trim() == label)).then_some(label)
+}
+
+/// The assembly after a function's own code, where the split has more under its name: two routines
+/// with nothing calling the second, or a run of import stubs.
+struct Rest {
+    start: u64,
+    text: String,
+}
+
+/// What follows `end` in a function's assembly, from the first label there; `None` when it can't
+/// stand by itself.
+fn rest_of(assembly: &str, end: u64) -> Option<Rest> {
+    let label = |l: &str| l.strip_prefix("\t.globl L_").and_then(|a| u64::from_str_radix(a.trim(), 16).ok());
+    let at = assembly.lines().position(|l| label(l).is_some_and(|a| a >= end))?;
+    let start = assembly.lines().nth(at).and_then(label)?;
+    let own = |l: &&str| l.starts_with("\t.code") || l.starts_with("\t.section");
+    let head: Vec<&str> = assembly.lines().take(at).filter(own).collect();
+    let body: Vec<&str> = assembly.lines().skip(at).collect();
+    let defined: BTreeSet<&str> = body.iter().filter_map(|l| l.strip_suffix(':')).collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let near = |l: &&str| l.split(|c| !word(c)).any(|w| w.starts_with(".L_") && !defined.contains(w));
+    if head.iter().filter(|l| l.starts_with("\t.section")).count() != 1 || body.iter().any(|l| l.starts_with("\t.section") || near(l)) {
+        return None;
+    }
+    Some(Rest { start, text: head.into_iter().chain(body).collect::<Vec<_>>().join("\n") + "\n" })
 }
 
 /// The labels inside each function (not its entry's) that other files use: such a function can't
@@ -1470,7 +1526,7 @@ pub(super) fn code_of(object: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// Where a first pass's objects are kept between builds, and what [`Kept`] was made of.
 const FIRST_OBJECTS: &str = "build-first-pass";
 /// Raised when what's done to an object after compiling changes.
-const KEPT_VERSION: u32 = 1;
+const KEPT_VERSION: u32 = 3;
 
 /// Whether a function's source is as the first pass wrote it ([`super::first_pass`]).
 fn first_pass(folder: &Path, f: &Function) -> bool {
@@ -1493,7 +1549,7 @@ fn kept_object(folder: &Path, m: &Manifest, rec: &Record, f: &Function, symbol: 
         rec.functions.iter().filter(|g| g.entry != f.entry && g.from == "c" && words.contains(g.symbol.as_str())).map(|g| g.symbol.as_str()).collect();
     // A copy of the split (a small model's tries are built in one) has the same objects.
     let flags: Vec<String> = rec.flags.iter().chain(&rec.extra_flags).map(|s| super::small_model::in_copy(s, folder, Path::new("split"))).collect();
-    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, text]);
+    let made_of = json!([KEPT_VERSION, rec.compiler.program, flags, rec.env, m.objcopy, m.linker, symbol, others, f.copies, text]);
     Some(Kept(format!("{FIRST_OBJECTS}/{:x}_{}", f.entry, craft_anything_evidence::sha256_hex(made_of.to_string().as_bytes()))))
 }
 
@@ -1621,9 +1677,16 @@ fn compile(
             return Ok(out);
         }
     }
-    if !statics.is_empty()
+    // The first pass writes such a function static itself, and its copy in front of a caller too,
+    // which a call would stay with instead of going to the program's own.
+    let made: Vec<String> = if first_pass(folder, f) {
+        std::iter::once(f.symbol.clone()).chain(f.copies.keys().map(|n| super::small_model::bare_name(n))).collect()
+    } else {
+        statics.values().cloned().collect()
+    };
+    if !made.is_empty()
         && let Ok(mut data) = std::fs::read(folder.join(&object))
-        && make_external(&mut data, &statics.values().map(String::as_str).collect::<Vec<_>>()) > 0
+        && make_external(&mut data, &made.iter().map(String::as_str).collect::<Vec<_>>()) > 0
     {
         write(&folder.join(&object), &data)?;
     }
@@ -1700,12 +1763,16 @@ fn compile(
         .iter()
         .filter(|g| g.entry != f.entry && g.from == "c")
         .map(|g| object_name(&if msvc_x86 { format!("_{}", g.symbol) } else { g.symbol.clone() }, &g.symbol, &defined))
-        .filter(|n| n.as_str() != symbol && defined.contains(n))
+        .filter(|n| n.as_str() != symbol && defined.contains(n) && !f.copies.contains_key(n))
         .collect();
     let mut argv = vec![m.objcopy.clone(), format!("--keep-global-symbol={symbol}")];
     for n in &shared {
         argv.push(format!("--keep-global-symbol={n}"));
         argv.push(format!("--weaken-symbol={n}"));
+    }
+    // A copy goes by a name the link script gives the original's address, which stands over it.
+    for (name, own, _) in f.copied().filter(|c| c.1 != symbol) {
+        argv.extend([format!("--keep-global-symbol={own}"), format!("--weaken-symbol={own}"), format!("--redefine-sym={own}={name}")]);
     }
     argv.extend([object.clone(), kept.clone()]);
     let _ = std::fs::remove_file(folder.join(&kept));
@@ -2059,13 +2126,22 @@ fn absolute_pointers(object: &[u8]) -> Result<usize, String> {
 }
 
 /// The moved build's assembler runs less the files of the functions built from C.
-fn hybrid_units(folder: &Path, m: &Manifest, dropped: &BTreeSet<&str>) -> Result<Vec<String>, ToolError> {
+fn hybrid_units(folder: &Path, m: &Manifest, dropped: &BTreeSet<&str>, rests: &BTreeMap<String, Rest>) -> Result<Vec<String>, ToolError> {
     let mut units = Vec::new();
+    let rest_file = |r: &Rest| format!("{}/rest_{:x}.s", Layout::Hybrid.dir(), r.start);
+    for r in rests.values() {
+        write(&folder.join(rest_file(r)), r.text.as_bytes())?;
+    }
     for u in &m.moved_units {
         let src = folder.join(format!("{u}.s"));
         let text = std::fs::read_to_string(&src).map_err(|e| ToolError::io(src.display(), e))?;
-        let kept: Vec<&str> =
-            text.lines().filter(|l| !l.trim().strip_prefix(".include \"").and_then(|r| r.strip_suffix('"')).is_some_and(|f| dropped.contains(f))).collect();
+        let kept: Vec<String> = text
+            .lines()
+            .filter_map(|l| match l.trim().strip_prefix(".include \"").and_then(|r| r.strip_suffix('"')) {
+                Some(f) if dropped.contains(f) => rests.get(f).map(|r| format!(".include \"{}\"", rest_file(r))),
+                _ => Some(l.to_string()),
+            })
+            .collect();
         let name = format!("{}/{}", Layout::Hybrid.dir(), u.rsplit('/').next().unwrap_or(u));
         write(&folder.join(format!("{name}.s")), (kept.join("\n") + "\n").as_bytes())?;
         units.push(name);
@@ -2092,6 +2168,8 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
     // Other C can call an address inside one too: what the split has as one function can be a run
     // of import stubs (FDNYFirefighter.exe's at 0x4a29c0), each called.
     let given: BTreeSet<u64> = rec.symbols.values().copied().collect();
+    // Code of its own after the function's stays assembly, with its labels.
+    let mut rests: BTreeMap<String, Rest> = BTreeMap::new();
     from_c.retain(|f| {
         if first_pass(folder, f)
             && let Some(mf) = by_entry.get(&f.entry)
@@ -2100,6 +2178,13 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             if !inside.is_empty() {
                 used.entry(f.entry).or_default().extend(inside);
             }
+        }
+        if let (Some(labels), Some(end), Some(mf)) = (used.get(&f.entry), f.end, by_entry.get(&f.entry))
+            && labels.iter().all(|l| l.strip_prefix("L_").and_then(|a| u64::from_str_radix(a, 16).ok()).is_some_and(|a| a >= end))
+            && let Some(r) = std::fs::read_to_string(folder.join(&mf.file)).ok().and_then(|t| rest_of(&t, end))
+        {
+            rests.insert(mf.file.clone(), r);
+            used.remove(&f.entry);
         }
         let aside = first_pass(folder, f) && used.contains_key(&f.entry);
         if aside {
@@ -2204,9 +2289,10 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         }
     }
     files.retain(|_, e| from_c.iter().any(|f| f.entry == *e));
+    rests.retain(|f, _| files.contains_key(f));
     // Assemble the rest, link once.
     let dropped: BTreeSet<&str> = files.keys().map(String::as_str).collect();
-    m.hybrid_units = hybrid_units(folder, m, &dropped)?;
+    m.hybrid_units = hybrid_units(folder, m, &dropped, &rests)?;
     m.hybrid_objects = objects.clone();
     write(&folder.join(MANIFEST), &serde_json::to_vec_pretty(&*m).map_err(|e| ToolError::invalid(e.to_string()))?)?;
     let mut placed = Vec::new();
@@ -2214,7 +2300,13 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         let file = files.iter().find(|(_, e)| **e == f.entry).map(|(n, _)| n.clone()).unwrap_or_default();
         let text = std::fs::read_to_string(folder.join(&file)).map_err(|e| ToolError::io(folder.join(&file).display(), e))?;
         let name = object.rsplit('/').next().unwrap_or(object).to_string();
-        placed.push(Placed { entry: f.entry, sections: sections_of(&text), object: format!("*{name}"), symbol: symbol.clone() });
+        placed.push(Placed {
+            entry: f.entry,
+            sections: sections_of(&text),
+            object: format!("*{name}"),
+            symbol: symbol.clone(),
+            rest: rests.contains_key(&file),
+        });
     }
     let mut provide = Vec::new();
     let mut unnamed = Vec::new();
@@ -2229,7 +2321,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
         if LINKER_MADE.contains(&name.as_str()) {
             continue;
         }
-        match symbol_value(m, a).or_else(|why| label_inside(folder, m, a, &files).ok_or(why)) {
+        match symbol_value(m, a).or_else(|why| label_inside(folder, m, a, &files, &rests).ok_or(why)) {
             Ok(v) => {
                 if msvc_x86 && !name.starts_with(['_', '@', '?']) {
                     provide.push((format!("_{name}"), v.clone()));
@@ -2280,8 +2372,15 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             provide.push((name, v));
         }
     }
+    let mut copies: Vec<(String, String)> = Vec::new();
+    for (name, _, a) in from_c.iter().flat_map(|f| f.copied()) {
+        let at = symbol_value(m, a).map_err(ToolError::invalid)?;
+        if !copies.iter().any(|c| c.0 == name) {
+            copies.push((name, at));
+        }
+    }
     let moved = std::fs::read_to_string(folder.join(Layout::Moved.script())).map_err(|e| ToolError::io(folder.join(Layout::Moved.script()).display(), e))?;
-    let script = hybrid_script(&moved, &placed, &provide, &[]).map_err(ToolError::invalid)?;
+    let script = hybrid_script(&moved, &placed, &provide, &copies).map_err(ToolError::invalid)?;
     write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
     ctx.report(None, "Assembling and linking the hybrid build");
     let mut built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
@@ -2300,6 +2399,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             slots.push(("__except_list".into(), "0".into()));
         }
         if !slots.is_empty() {
+            slots.extend(copies.iter().cloned());
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
@@ -2317,7 +2417,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 p.object = reached;
             }
         }
-        let mut slots = Vec::new();
+        let mut slots = copies.clone();
         for attempt in 0..2 {
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
@@ -2335,6 +2435,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             if attempt == 1 || slots.is_empty() {
                 break;
             }
+            slots.extend(copies.iter().cloned());
         }
     }
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
@@ -2641,7 +2742,7 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
         Ok(bin.symbols.into_iter().filter(|s| s.name.starts_with("L_")).map(|s| (s.name, s.addr)).collect())
     };
     let (moved, hybrid) = (at(Layout::Moved)?, at(Layout::Hybrid)?);
-    let pairs: Vec<(&Function, u64, u64)> = from_c
+    let mut pairs: Vec<(&Function, u64, u64)> = from_c
         .iter()
         .filter_map(|f| {
             let label = format!("L_{:x}", f.entry);
@@ -2650,11 +2751,35 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
         .collect();
     let arm = is_arm(m);
     let even = |a: u64| if arm { a & !1 } else { a };
-    let seeds_m: Vec<u64> = pairs.iter().map(|p| p.1).collect();
-    let seeds_h: Vec<u64> = pairs.iter().map(|p| p.2).collect();
+    // One with data in it (a switch's table) is read where it was too, below. A table has four
+    // places or more; what's shorter is the padding up to the next function.
+    let tables: BTreeSet<u64> = m.functions.iter().filter(|f| f.data_bytes >= 16).map(|f| f.entry).collect();
+    // One that does little but jump to another function reads as going on into it, unless that is
+    // known to be a function on both sides (Genesis.dll's 0x1002c610, a jump to printf;
+    // FDNYFirefighter.exe's 0x464a90, which moves `this` first).
+    let led: Vec<u64> = pairs
+        .iter()
+        .filter_map(|p| m.functions.iter().find(|f| f.entry == p.0.entry && f.insns <= STUB_INSNS))
+        .filter_map(|f| last_jump(&std::fs::read_to_string(folder.join(&f.file)).ok()?))
+        .filter(|a| m.functions.iter().any(|f| f.entry == *a))
+        .collect();
+    let to = |at: &BTreeMap<String, u64>| led.iter().filter_map(|a| at.get(&format!("L_{a:x}")).copied()).collect::<Vec<u64>>();
+    // Where it was too: 0x464a90 has another function's bytes after it, so it's in `tables`.
+    let was = pairs.iter().map(|p| p.0.entry).filter(|e| tables.contains(e)).chain(led.iter().copied());
+    let seeds_m: Vec<u64> = pairs.iter().map(|p| p.1).chain(was).chain(to(&moved)).collect();
+    let seeds_h: Vec<u64> = pairs.iter().map(|p| p.2).chain(to(&hybrid)).collect();
     let path = |l: Layout| folder.join(l.dir()).join("out.elf").display().to_string();
     let (_, mi, mp, _) = analyse_side_with(ctx, &path(Layout::Moved), MAX_PROGRAM, "moved", &seeds_m, None, false)?;
     let (_, hi, hp, _) = analyse_side_with(ctx, &path(Layout::Hybrid), MAX_PROGRAM, "hybrid", &seeds_h, None, false)?;
+    // A switch's table stays where it was and leads back into the original's own code there, so the
+    // copy that was moved reads as ending at its first case (FDNYFirefighter.exe's sub_402930, 16
+    // of 120 instructions). The original's own code is the same function, whole.
+    for p in pairs.iter_mut().filter(|p| tables.contains(&p.0.entry)) {
+        let read = |a: u64| mp.functions.get(&a).map_or(0, |f| f.insn_count);
+        if read(p.0.entry) > read(p.1) {
+            p.1 = p.0.entry;
+        }
+    }
     let wanted: Vec<Wanted> = pairs.iter().map(|p| Wanted { original: format!("{:#x}", even(p.1)), rebuild: format!("{:#x}", even(p.2)) }).collect();
     // The assembly keeps the original's number for a function whose address it takes, and the C
     // has the function's name: FDNYFirefighter.exe's sub_43c630 pushes 0x470c40, which is
@@ -2699,6 +2824,16 @@ fn score(ctx: &mut Ctx<'_>, folder: &Path, m: &Manifest, from_c: &[&Function]) -
         }));
     }
     Ok(out)
+}
+
+/// Most instructions in a function that only passes a call on.
+const STUB_INSNS: u32 = 3;
+
+/// Where an x86 function's assembly goes when a jump is the last thing it does.
+fn last_jump(assembly: &str) -> Option<u64> {
+    let code = |l: &&str| l.starts_with("/* ") && l.split_once("*/\t").is_some_and(|(_, i)| !i.starts_with('.'));
+    let (what, to) = assembly.lines().rfind(code)?.split_once("*/\t")?.1.rsplit_once(' ')?;
+    what.ends_with("jmp").then(|| u64::from_str_radix(to.strip_prefix("L_")?, 16).ok())?
 }
 
 /// Why a hybrid.json function's entry isn't the split's, and where the split has a function of its
@@ -3214,7 +3349,7 @@ mod tests {
     /// that the original's own table already runs: the hybrid drops them from C objects.
     #[test]
     fn a_c_objects_runtime_check_table_entries_are_dropped() {
-        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "_f@4".into() };
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "_f@4".into(), rest: false };
         let s = hybrid_script(MOVED, &[p], &[], &[]).unwrap();
         let discard = s.lines().find(|l| l.contains("/DISCARD/")).unwrap();
         assert!(discard.contains("*c_*.o(") && discard.contains(".rtc$*"), "{discard}");
@@ -3225,7 +3360,8 @@ mod tests {
     /// sections go, its label becomes the C function, and nothing else moves.
     #[test]
     fn a_c_function_takes_its_assemblys_place_in_the_moved_code() {
-        let p = Placed { entry: 0x1040, sections: vec![".p_40".into(), ".p_48".into()], object: "*c_1040.o".into(), symbol: "inflate_fast".into() };
+        let p =
+            Placed { entry: 0x1040, sections: vec![".p_40".into(), ".p_48".into()], object: "*c_1040.o".into(), symbol: "inflate_fast".into(), rest: false };
         let s = match hybrid_script(MOVED, &[p], &[("crc32".into(), "L_1000".into())], &[("?F@@YIXH@Z".into(), "L_1000".into())]) {
             Ok(s) => s,
             Err(e) => panic!("{e}"),
@@ -3258,13 +3394,38 @@ mod tests {
         assert_eq!(alias_slots(&["__alloca_probe".to_string()], &given), [("__alloca_probe".to_string(), "0x1000e530".to_string())]);
         assert!(alias_slots(&["__chkstk".to_string()], &given).is_empty(), "a name given isn't given twice");
         // A decorated name is quoted, or the script doesn't parse.
-        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into() };
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into(), rest: false };
         let s = hybrid_script(MOVED, &[p], &[("@__security_check_cookie@4".into(), "L_1000".into())], &[]).unwrap_or_default();
         assert!(s.contains("PROVIDE(\"@__security_check_cookie@4\" = L_1000);"));
         assert!(s.contains("*c_*.o(.data"));
         // A function the moved code doesn't hold is refused.
-        let lost = Placed { entry: 0x2000, sections: vec![".p_1000".into()], object: "*c_2000.o".into(), symbol: "f".into() };
+        let lost = Placed { entry: 0x2000, sections: vec![".p_1000".into()], object: "*c_2000.o".into(), symbol: "f".into(), rest: false };
         assert!(hybrid_script(MOVED, &[lost], &[], &[]).is_err());
+    }
+
+    /// FDNYFirefighter.exe's sub_41f4f0 is two routines to the split, and other code calls the second.
+    #[test]
+    fn code_after_a_functions_own_stays_assembly() {
+        let two = "/* f */\n\t.code32\n\t.section .p_40,\"ax\"\n\t.globl sub_1040\nsub_1040:\n\t.globl L_1040\nL_1040:\n/* 1040 */\tret\n\t.globl L_1050\nL_1050:\n/* 1050 */\tjmp .L_1052\n.L_1052:\n/* 1052 */\tret\n";
+        let r = rest_of(two, 0x1041).expect("the second");
+        assert_eq!(r.start, 0x1050);
+        assert!(r.text.contains(".section .p_40") && r.text.contains("L_1050:") && !r.text.contains("1040"), "{}", r.text);
+        assert!(rest_of(two, 0x1051).is_none(), "nothing starts after that");
+        // One that goes back into the function can't stand without it.
+        assert!(rest_of(&two.replace("jmp .L_1052", "jmp .L_1040"), 0x1041).is_none());
+        let p = Placed { entry: 0x1040, sections: vec![".p_40".into()], object: "*c_1040.o".into(), symbol: "f".into(), rest: true };
+        let s = hybrid_script(MOVED, &[p], &[], &[]).unwrap_or_default();
+        assert!(s.find("*c_1040.o(").is_some_and(|c| s.find("    *(.p_40)").is_some_and(|r| c < r)), "{s}");
+    }
+
+    #[test]
+    fn a_function_that_ends_in_a_jump_says_where_to() {
+        let head = "/* f: 0x1000 to 0x1010 (file offset 0x0) */\n\t.code32\nL_1000:\n";
+        assert_eq!(last_jump(&format!("{head}/* 1000 */\t{{disp32}} jmp L_100453b2\n")), Some(0x1004_53b2));
+        let stub = format!("{head}/* 1000 */\tadd $0x28,%ecx\n/* 1003 */\tjmp L_481a50\n/* 1008 */\t.byte 0x90, 0x90\n");
+        assert_eq!(last_jump(&stub), Some(0x48_1a50), "padding isn't code");
+        assert_eq!(last_jump(&format!("{head}/* 1000 */\tjmp *L_100453b2\n")), None, "through a pointer");
+        assert_eq!(last_jump(&format!("{head}/* 1000 */\tcall L_100453b2\n")), None);
     }
 
     /// A minimal 32-bit x86 ELF object: a .text holding `call 0` and a .rel.text with one

@@ -160,6 +160,8 @@ impl Quick {
                 symbol: next.name.clone(),
                 from: "c".into(),
                 alone: false,
+                end: None,
+                copies: BTreeMap::new(),
             };
             let Steps { steps, object, env } = compile_steps(folder, &rec, &f, &format!("{DIR}/{n}/out"), &[])?;
             quick.copies.push(Bench { source: copy_source, header: own.join(super::small_model::HEADER), steps, object: folder.join(object), env });

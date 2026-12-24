@@ -139,6 +139,21 @@ impl Split {
         Some(out)
     }
 
+    /// The names of functions the object has a copy of beside `entry`'s and that `entry` uses (a
+    /// callee put in front, a helper class's destructor), and where the original has each: its own
+    /// is the one to call.
+    pub fn copies(&self, entry: u32, o: &Object) -> BTreeMap<String, u32> {
+        let Some((name, code)) = Self::own_name(entry, o).and_then(|n| Some((n, o.function(n)?))) else { return BTreeMap::new() };
+        let mut all = self.places_in(entry, &code);
+        if let Some(c) = o.cleanup(name)
+            && let Some(s) = self.cleanup(entry).filter(|s| self.same_but_places(*s, &c))
+        {
+            all.extend(self.places_in(s, &c));
+        }
+        let here: BTreeSet<&str> = o.functions().filter(|n| *n != name).collect();
+        all.into_iter().filter(|(n, a)| here.contains(n.as_str()) && self.program.functions.contains_key(a)).collect()
+    }
+
     /// Whether the original has a piece's code at an address, but for what a linker fills in.
     fn same_but_places(&self, at: u32, c: &Compiled) -> bool {
         let filled = |k: u32| c.refs.range(k.saturating_sub(3)..=k).next().is_some();
