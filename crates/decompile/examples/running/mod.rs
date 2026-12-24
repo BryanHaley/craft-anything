@@ -1,0 +1,279 @@
+//! Whether what was made for a function does what the original does: both are run in an emulator
+//! from the same registers and memory, and what they call, write and give back is compared. Other
+//! functions aren't run; each call gives a number back that depends only on how many there were.
+
+use craft_anything_decompile::any::Any;
+use craft_anything_decompile::laid::Laid;
+use craft_anything_decompile::shape::Gives;
+use unicorn_engine::{Arch, Mode, Prot, RegisterARM, RegisterARM64, RegisterM68K, RegisterMIPS, RegisterPPC, RegisterX86, Unicorn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Same,
+    /// The first thing that wasn't the same.
+    Different(&'static str),
+    /// No run got to the end, so there was nothing to compare.
+    Unknown,
+}
+
+const PAGE: u64 = 0x1000;
+/// Where the made object is put, past the original's addresses and near enough for any call.
+const BESIDE: u32 = 0x0100_0000;
+const SCRATCH: u64 = 0x2000_0000;
+const SCRATCH_SIZE: u64 = 0x2_0000;
+const STACK: u64 = 0x3000_0000;
+const STACK_SIZE: u64 = 0x10_0000;
+/// Where both go back to.
+const END: u64 = 0x1000_0000;
+const TRIALS: u64 = 6;
+
+struct Machine {
+    arch: Arch,
+    mode: Mode,
+    pc: i32,
+    sp: i32,
+    /// Where the way back is, when not on the stack.
+    link: Option<i32>,
+    arguments: Vec<i32>,
+    result: i32,
+    /// The small-data register.
+    small: Option<i32>,
+    word: u64,
+    big: bool,
+}
+
+fn machine(l: &Laid, thumb: bool) -> Option<Machine> {
+    use RegisterX86 as X;
+    let m = |arch, mode, pc, sp, link, arguments: Vec<i32>, result| Machine { arch, mode, pc, sp, link, arguments, result, small: None, word: 4, big: false };
+    let run = |a: i32, n: i32| (a..a + n).collect::<Vec<_>>();
+    Some(match l.processor {
+        "x86" => m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, Vec::new(), X::EAX as i32),
+        "x64" => {
+            let regs = if l.coff { vec![X::RCX, X::RDX, X::R8, X::R9] } else { vec![X::RDI, X::RSI, X::RDX, X::RCX, X::R8, X::R9] };
+            let regs = regs.into_iter().map(|r| r as i32).collect();
+            Machine { word: 8, ..m(Arch::X86, Mode::MODE_64, X::RIP as i32, X::RSP as i32, None, regs, X::RAX as i32) }
+        }
+        "arm" => {
+            use RegisterARM as R;
+            m(Arch::ARM, if thumb { Mode::THUMB } else { Mode::ARM }, R::PC as i32, R::SP as i32, Some(R::LR as i32), run(R::R0 as i32, 4), R::R0 as i32)
+        }
+        "arm64" => {
+            use RegisterARM64 as R;
+            Machine { word: 8, ..m(Arch::ARM64, Mode::ARM, R::PC as i32, R::SP as i32, Some(R::X30 as i32), run(R::X0 as i32, 8), R::X0 as i32) }
+        }
+        "powerpc" => {
+            use RegisterPPC as R;
+            let small = Some(R::R0 as i32 + 13);
+            Machine {
+                big: true,
+                small,
+                ..m(Arch::PPC, Mode::PPC32 | Mode::BIG_ENDIAN, R::PC as i32, R::R0 as i32 + 1, Some(R::LR as i32), run(R::R0 as i32 + 3, 8), R::R0 as i32 + 3)
+            }
+        }
+        "68k" => {
+            use RegisterM68K as R;
+            Machine { big: true, ..m(Arch::M68K, Mode::BIG_ENDIAN, R::PC as i32, R::A7 as i32, None, Vec::new(), R::D0 as i32) }
+        }
+        "mips" | "mipsel" => {
+            use RegisterMIPS as R;
+            let (r, big) = (R::R0 as i32, l.processor == "mips");
+            let mode = if big { Mode::MIPS32 | Mode::BIG_ENDIAN } else { Mode::MIPS32 };
+            Machine { big, small: Some(r + 28), ..m(Arch::MIPS, mode, R::PC as i32, r + 29, Some(r + 31), run(r + 4, 4), r + 2) }
+        }
+        _ => return None,
+    })
+}
+
+/// What the hook on each instruction keeps.
+#[derive(Default)]
+struct Seen {
+    calls: Vec<(u32, Vec<u64>)>,
+    steps: u64,
+    /// It called something that never comes back.
+    over: bool,
+}
+
+struct Outcome {
+    finished: bool,
+    calls: Vec<(u32, Vec<u64>)>,
+    result: u64,
+    memory: Vec<u8>,
+}
+
+/// Numbers that look random and are the same every time.
+fn next(x: &mut u64) -> u64 {
+    *x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *x >> 24
+}
+
+fn page(a: u64) -> u64 {
+    a & !(PAGE - 1)
+}
+
+/// Memory everything is found in: small numbers, and addresses in it.
+fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
+    let mut seed = 0x1234_5678 ^ trial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::new();
+    while (out.len() as u64) < SCRATCH_SIZE {
+        let r = next(&mut seed);
+        let v = match r % 4 {
+            0 | 1 => SCRATCH + SCRATCH_SIZE / 4 + (r >> 8) % (SCRATCH_SIZE / 2) / 16 * 16,
+            2 => (r >> 8) % 9,
+            _ => (r >> 8) & 0xffff,
+        };
+        let b = v.to_le_bytes();
+        let mut b = b[..m.word as usize].to_vec();
+        if m.big {
+            b.reverse();
+        }
+        out.extend(b);
+    }
+    out
+}
+
+fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
+    let mut uc = Unicorn::new_with_data(m.arch, m.mode, Seen::default()).ok()?;
+    let sections = &any.laid.image.sections;
+    let last = sections.iter().map(|s| s.va + s.size).max()?;
+    let base = page(u64::from(sections.iter().map(|s| s.va).min()?));
+    uc.mem_map(base, page(u64::from(last) + 2 * PAGE) - base, Prot::ALL).ok()?;
+    for s in sections {
+        let b = any.laid.image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?;
+        uc.mem_write(u64::from(s.va), b).ok()?;
+    }
+    if let (Some(a), Some(z)) = (made.iter().map(|s| s.0).min(), made.iter().map(|s| s.0 + s.1.len() as u32).max()) {
+        let a = page(u64::from(a));
+        uc.mem_map(a, page(u64::from(z) + 2 * PAGE) - a, Prot::ALL).ok()?;
+        for (at, b) in made {
+            uc.mem_write(u64::from(*at), b).ok()?;
+        }
+    }
+    for (a, n) in [(SCRATCH, SCRATCH_SIZE), (STACK, STACK_SIZE), (END, PAGE)] {
+        uc.mem_map(a, n, Prot::ALL).ok()?;
+    }
+    uc.mem_write(SCRATCH, &scratch(m, trial)).ok()?;
+    // Arguments: addresses first, as most functions take one, then small numbers too.
+    let mut seed = trial.wrapping_mul(77) + 5;
+    let mut argument = |k: u64| {
+        let r = next(&mut seed);
+        if k == 0 || !(r + trial).is_multiple_of(3) { SCRATCH + SCRATCH_SIZE / 4 + 0x400 * k } else { r % (4 << (3 * trial.min(4))) }
+    };
+    let sp = STACK + STACK_SIZE - 0x4000;
+    let number = |v: u64| {
+        let b = v.to_le_bytes();
+        let mut b = b[..m.word as usize].to_vec();
+        if m.big {
+            b.reverse();
+        }
+        b
+    };
+    for k in 0..16u64 {
+        let v = argument(k);
+        if let Some(r) = m.arguments.get(k as usize) {
+            uc.reg_write(*r, v).ok()?;
+        }
+        uc.mem_write(sp + m.word * (k + 1), &number(v)).ok()?;
+    }
+    uc.reg_write(m.sp, sp).ok()?;
+    uc.mem_write(sp, &number(END)).ok()?;
+    if let Some(l) = m.link {
+        uc.reg_write(l, END).ok()?;
+    }
+    if let Some(r) = m.small {
+        uc.reg_write(r, u64::from(any.laid.gp)).ok()?;
+    }
+    if m.arch == Arch::MIPS {
+        // Position-independent code is entered with its own address here.
+        uc.reg_write(RegisterMIPS::R0 as i32 + 25, u64::from(start)).ok()?;
+    }
+    let functions: std::collections::BTreeSet<u64> =
+        any.laid.functions.iter().map(|f| u64::from(f.at)).chain(any.laid.missing.keys().map(|a| u64::from(*a))).collect();
+    let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
+    let counts: std::collections::BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
+    let odd = u64::from(thumb);
+    let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a)).collect();
+    uc.add_code_hook(1, 0, move |uc, at, _| {
+        uc.get_data_mut().steps += 1;
+        let read = |uc: &Unicorn<'_, Seen>, a: u64| {
+            let mut b = uc.mem_read_as_vec(a, word as usize).unwrap_or_default();
+            if big {
+                b.reverse();
+            }
+            b.iter().rev().fold(0u64, |v, x| v << 8 | u64::from(*x))
+        };
+        if uc.get_data().steps == 1 || !functions.contains(&at) {
+            return;
+        }
+        let sp = uc.reg_read(sp_register).unwrap_or(0);
+        let back = link.map_or_else(|| read(uc, sp), |l| uc.reg_read(l).unwrap_or(0));
+        // A loop back to the first instruction isn't a call.
+        if at == u64::from(start) && back == END {
+            return;
+        }
+        let n = counts.get(&(at as u32)).copied().unwrap_or(0);
+        let given =
+            (0..n).map(|k| arguments.get(k).map_or_else(|| read(uc, sp + word * (k as u64 + 1)), |r| uc.reg_read(*r).unwrap_or(0)) & 0xffff_ffff).collect();
+        let d = uc.get_data_mut();
+        d.calls.push((at as u32, given));
+        if never.contains(&at) {
+            d.over = true;
+            let _ = uc.emu_stop();
+            return;
+        }
+        let gives = match (d.calls.len() as u64 + trial) % 4 {
+            0 => 0,
+            1 => 1,
+            2 => SCRATCH + SCRATCH_SIZE / 2,
+            _ => 7,
+        };
+        let _ = uc.reg_write(result, gives);
+        if link.is_none() {
+            let _ = uc.reg_write(sp_register, sp + word);
+        }
+        let _ = uc.reg_write(pc, back | if back == END { 0 } else { odd });
+    })
+    .ok()?;
+    let ran = uc.emu_start(u64::from(start) | odd, END, 0, 200_000);
+    let over = uc.get_data().over;
+    let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == END));
+    let mut memory = uc.mem_read_as_vec(SCRATCH, SCRATCH_SIZE as usize).ok()?;
+    for s in sections.iter().filter(|s| s.writable && s.name != "outside") {
+        memory.extend(uc.mem_read_as_vec(u64::from(s.va), s.size as usize).ok()?);
+    }
+    let result = if over { 0 } else { uc.reg_read(m.result).unwrap_or(0) };
+    Some(Outcome { finished, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
+}
+
+/// Run both, and compare.
+pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
+    let Some(sections) = any.beside(made, BESIDE) else { return Verdict::Unknown };
+    let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
+    let (Some(a), Some(b)) = (machine(&any.laid, old), machine(made, new)) else { return Verdict::Unknown };
+    let mask = match any.gives(entry) {
+        Gives::Nothing | Gives::Float | Gives::Real(_) => 0,
+        Gives::Int(1) => 0xff,
+        Gives::Int(2) => 0xffff,
+        Gives::Int(8) => u64::MAX,
+        _ => 0xffff_ffff,
+    };
+    let mut verdict = Verdict::Unknown;
+    for t in 0..TRIALS {
+        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + BESIDE, &b, new, t)) else { continue };
+        if !x.finished && !y.finished {
+            continue;
+        }
+        let calls = |o: &Outcome| o.calls.iter().map(|c| c.0).collect::<Vec<_>>();
+        let differs = [
+            (x.finished != y.finished, "only one gets to its end"),
+            (calls(&x) != calls(&y), "calls"),
+            (x.calls != y.calls, "arguments"),
+            (x.memory != y.memory, "memory"),
+            ((x.result ^ y.result) & mask != 0, "result"),
+        ];
+        if let Some(d) = differs.iter().find(|d| d.0) {
+            return Verdict::Different(d.1);
+        }
+        verdict = Verdict::Same;
+    }
+    verdict
+}

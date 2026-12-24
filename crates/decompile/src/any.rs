@@ -10,7 +10,9 @@ use crate::language::Language;
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
-use crate::shape::Shapes;
+use crate::shape::{Gives, Shapes};
+use crate::signs::{self, Signs};
+use crate::ssa::{Kind, Node};
 use crate::tree::Source;
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
@@ -106,6 +108,12 @@ impl Any {
         if let Some(why) = built.odd {
             return Err(why);
         }
+        // C has no number so wide: what's worked out in one can't be written.
+        let live = built.ssa.live();
+        let wide = |n: &Node| n.size > 8 && matches!(n.kind, Kind::Op(OpCode::Int(_)));
+        if built.ssa.nodes.iter().enumerate().any(|(k, n)| live[k] && wide(n)) {
+            return Err("a number of sixteen bytes".into());
+        }
         let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
@@ -113,6 +121,14 @@ impl Any {
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
+    }
+
+    /// Signs that no compiler made a function as it is.
+    pub fn signs(&self, entry: u32, lifter: &Lifter) -> Signs {
+        let Some(f) = self.program.functions.get(&entry) else { return Signs::default() };
+        let built = self.front.build(&self.program, f, &self.shapes.protos, lifter);
+        let Some(code) = Code::read(&self.program.image, f, &BTreeMap::new(), &self.program.never, lifter) else { return Signs::default() };
+        signs::of(&code, built.as_ref(), &self.program.image, self.laid.processor)
     }
 
     /// Every function's source.
@@ -175,6 +191,43 @@ impl Any {
         };
         let (skip, over) = if matches!(x.form, Form::Far(..)) { (ours, theirs) } else { (0, 0) };
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
+    }
+
+    /// Another object's sections as they'd be beside the original, so far after its own addresses:
+    /// what it shares with the original is the original's.
+    pub fn beside(&self, made: &Laid, after: u32) -> Option<Vec<(u32, Vec<u8>)>> {
+        let order = Order { big: made.image.big };
+        let mut data = made.image.data.clone();
+        for (a, x) in &made.fixes {
+            let s = made.image.section(*a)?;
+            let named = x.name.as_deref().and_then(address_in).map(|n| n.wrapping_add(x.add as u32));
+            let same = |b: &&String| x.name.as_ref().is_some_and(|n| b.trim_start_matches('_') == n.trim_start_matches('_'));
+            let outside = || self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
+            let to = named.or_else(outside).unwrap_or_else(|| x.to().wrapping_add(after));
+            if x.slot || made.missing.contains_key(&x.symbol) && to == x.to().wrapping_add(after) {
+                return None;
+            }
+            x.form.write(order, &mut data, (a - s.va + s.offset) as usize, a.wrapping_add(after), to, self.laid.gp)?;
+        }
+        let own = made.image.sections.iter().filter(|s| s.name != "outside" && s.name != "addresses");
+        Some(
+            own.map(|s| {
+                let mut b = data.get(s.offset as usize..(s.offset + s.raw) as usize).unwrap_or(&[]).to_vec();
+                b.resize(s.size as usize, 0);
+                (s.va.wrapping_add(after), b)
+            })
+            .collect(),
+        )
+    }
+
+    /// What a function gives back, as far as is known.
+    pub fn gives(&self, entry: u32) -> Gives {
+        self.shapes.protos.get(&entry).map_or(Gives::Nothing, |p| p.gives)
+    }
+
+    /// How many arguments it takes in order; none for one that isn't known.
+    pub fn takes(&self, entry: u32) -> usize {
+        self.shapes.protos.get(&entry).filter(|p| !p.open).map_or(0, |p| p.params.iter().filter(|a| !a.float).count())
     }
 
     fn alike(&self, made: &Laid, a: u32, b: u32) -> bool {
