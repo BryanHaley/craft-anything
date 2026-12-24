@@ -97,3 +97,13 @@ fn a_number_among_the_code_is_a_number() {
     let s = source("thumb", false, &[0x00, 0x48, 0x70, 0x47, 0x78, 0x56, 0x34, 0x12]);
     assert!(s.contains("0x12345678"), "{s}");
 }
+
+/// A call's result that is only left in a register isn't given to the next call too.
+#[test]
+fn a_call_is_written_once() {
+    // push rbx; mov rbx, rdi; call +0x100; mov rdi, rbx; call +0x100; pop rbx; ret
+    let code = [0x53, 0x48, 0x89, 0xfb, 0xe8, 0, 1, 0, 0, 0x48, 0x89, 0xdf, 0xe8, 0, 1, 0, 0, 0x5b, 0xc3];
+    let s = source("x64", false, &code);
+    let body = s.split_once('{').map_or("", |b| b.1);
+    assert_eq!(body.matches("sub_").count(), 2, "{s}");
+}
