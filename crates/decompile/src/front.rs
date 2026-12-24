@@ -26,6 +26,30 @@ const NOWHERE: u32 = u32::MAX - 0xff;
 /// The most entries a jump table is read for.
 const MOST: u32 = 1024;
 
+/// How many arguments, whole numbers all, the C library's functions take that don't take any number.
+const TAKES: &[(&str, usize)] = &[
+    ("memcpy", 3),
+    ("memmove", 3),
+    ("memset", 3),
+    ("memcmp", 3),
+    ("memchr", 3),
+    ("strncpy", 3),
+    ("strncmp", 3),
+    ("strncat", 3),
+    ("strcpy", 2),
+    ("strcat", 2),
+    ("strcmp", 2),
+    ("strchr", 2),
+    ("strrchr", 2),
+    ("strstr", 2),
+    ("realloc", 2),
+    ("calloc", 2),
+    ("strlen", 1),
+    ("malloc", 1),
+    ("free", 1),
+    ("atoi", 1),
+];
+
 /// A register's place and size.
 type Reg = (u32, u32);
 
@@ -474,8 +498,19 @@ impl Front {
         for e in p.names.keys() {
             out.entry(*e).or_insert_with(|| Proto { returns: !p.never.contains(e), open: true, ..Proto::default() });
         }
-        for _ in 0..3 {
+        for (e, name) in &p.names {
+            let count = |l: &&(&str, usize)| name.trim_start_matches('_') == l.0;
+            if let (Some((_, n)), Some(pr)) = (TAKES.iter().find(count), out.get_mut(e))
+                && *n <= self.ints.len()
+            {
+                pr.params = (0..*n).map(|k| Param { slot: self.slot(k, false), size: self.abi.pointer.unwrap_or(self.abi.word), float: false }).collect();
+                pr.agreed = true;
+            }
+        }
+        let mut agreed = false;
+        for _ in 0..4 {
             let before = out.clone();
+            let mut sites: BTreeMap<u32, Vec<Vec<Param>>> = BTreeMap::new();
             for (e, f) in &p.functions {
                 let Some(b) = self.build(p, f, &out, lifter) else {
                     // Only its callers say what it takes.
@@ -485,6 +520,11 @@ impl Front {
                     continue;
                 };
                 let params = self.takes(&b.ssa);
+                for c in b.ssa.blocks.iter().flat_map(|b| &b.effects).filter_map(|e| if let Kind::Call(c) = &b.ssa.node(*e).kind { Some(c) } else { None }) {
+                    if let (Target::Direct(t), true, false) = (c.target, c.proto.open, c.proto.agreed || c.proto.varargs) {
+                        sites.entry(t).or_default().push(c.proto.params.clone());
+                    }
+                }
                 for (t, g) in taken(&b.ssa) {
                     if let Some(pr) = out.get_mut(&t).filter(|p| p.name.is_none()) {
                         pr.gives = wider(pr.gives, g);
@@ -495,9 +535,19 @@ impl Front {
                     pr.gives = wider(pr.gives, b.gives);
                 }
             }
-            if out == before {
+            if out == before && agreed {
                 break;
             }
+            // What most calls pass is what it takes: another only has something left in one more
+            // register, or passes on what it was given.
+            for (t, lists) in sites.into_iter().filter(|_| !agreed) {
+                let Some(n) = most_have(&lists) else { continue };
+                if let (Some(l), Some(pr)) = (lists.into_iter().find(|l| l.len() == n), out.get_mut(&t)) {
+                    pr.params = l;
+                    pr.agreed = true;
+                }
+            }
+            agreed = true;
         }
         out
     }
@@ -540,6 +590,17 @@ fn pointed_give(s: &mut Ssa) {
             c.proto.gives = g;
         }
     }
+}
+
+/// How many arguments most of a function's calls have, when they don't all have as many; the
+/// fewer when as many have more.
+fn most_have(lists: &[Vec<Param>]) -> Option<usize> {
+    let mut count: BTreeMap<usize, usize> = BTreeMap::new();
+    for l in lists {
+        *count.entry(l.len()).or_default() += 1;
+    }
+    let most = *count.values().max().filter(|_| count.len() > 1)?;
+    count.into_iter().find(|c| c.1 == most).map(|c| c.0)
 }
 
 /// How much of each callee's result a function uses.
@@ -1133,7 +1194,7 @@ impl Build<'_> {
             Target::Pointer => None,
         };
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
-        if proto.open {
+        if proto.open && !proto.agreed {
             proto.params = self.guess(to, addr, depth);
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
                 let n = self.register(r.0, 4, addr);
