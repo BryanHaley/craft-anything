@@ -249,7 +249,9 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
-            let _ = writeln!(o, "extern char DAT_{g:08x}[]{};", if self.p.near.contains(g) { self.l.ours } else { "" });
+            let align = 1u32 << g.trailing_zeros().min(3);
+            let align = if self.l.aligns && align > 1 { format!(" __attribute__((aligned({align})))") } else { String::new() };
+            let _ = writeln!(o, "extern char DAT_{g:08x}[]{align}{};", if self.p.near.contains(g) { self.l.ours } else { "" });
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.

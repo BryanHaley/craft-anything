@@ -195,12 +195,7 @@ impl Front {
     fn see_through(&self, p: &Program, code: &mut Code, lifter: &Lifter) {
         for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
             let t = o.ins[0].offset as u32 & !self.abi.odd;
-            let jump = || {
-                let (ops, _) = lifter.lift(p.image.from(t).filter(|_| p.image.is_code(t) && !p.functions.contains_key(&t))?, u64::from(t)).ok()?;
-                let last = ops.last()?;
-                let from = ops.iter().flat_map(|o| &o.ins).find(|v| v.space == Space::Register && v.size == self.abi.word)?;
-                matches!(last.code, OpCode::BranchIndirect | OpCode::Return).then_some(*from)
-            };
+            let jump = || if p.functions.contains_key(&t) { None } else { jump_by(&p.image, t, self.abi.word, lifter) };
             if let Some(r) = self.via.get(&t).copied().or_else(jump) {
                 o.code = OpCode::CallIndirect;
                 o.ins = vec![r];
@@ -225,7 +220,8 @@ impl Front {
             status: NOWHERE + 8,
         };
         let (mut objects, mut wide): (Vec<(i32, i32)>, BTreeSet<i32>) = (Vec::new(), BTreeSet::new());
-        for round in 0..4 {
+        let mut fixed = BTreeMap::new();
+        for round in 0..6 {
             let s = Ssa {
                 entry: f.entry,
                 nodes: Vec::new(),
@@ -243,6 +239,7 @@ impl Front {
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            weave.fixed.clone_from(&fixed);
             let mut b = Build {
                 front: self,
                 image,
@@ -270,11 +267,13 @@ impl Front {
             b.weave.s.settle();
             let next = b.extents();
             let more: BTreeSet<i32> = b.touched.iter().filter(|(_, n)| **n == 8).map(|(k, _)| *k).collect();
-            if round == 3 || (next == objects && more == wide) {
+            let stack = b.weave.on_stack();
+            if round == 5 || (next == objects && more == wide && stack == fixed) {
                 return Some(Built { ssa: b.weave.s, odd: b.odd, gives: Gives::Nothing, tails: b.tails, copied: b.copied });
             }
             objects = next;
             wide = more;
+            fixed = stack;
         }
         None
     }
@@ -502,6 +501,13 @@ impl Front {
         }
         out
     }
+}
+
+/// The register that the one instruction at an address jumps to, if that's what it does.
+pub fn jump_by(image: &Image, at: u32, word: u32, lifter: &Lifter) -> Option<Varnode> {
+    let (ops, _) = lifter.lift(image.from(at).filter(|_| image.is_code(at))?, u64::from(at)).ok()?;
+    let from = ops.iter().flat_map(|o| &o.ins).find(|v| v.space == Space::Register && v.size == word)?;
+    ops.last().filter(|o| matches!(o.code, OpCode::BranchIndirect | OpCode::Return)).map(|_| *from)
 }
 
 /// The whole of a register as a function uses it.
@@ -737,7 +743,9 @@ impl Build<'_> {
             Go::Out(Some(a)) => self.goes_on(Target::Direct(*a & !self.front.abi.odd), None, addr),
             Go::Out(None) => {
                 let to = self.input(&last.ins[0], addr);
-                self.goes_on(Target::Pointer, Some(to), addr)
+                let to = self.place_of(to);
+                let back = matches!(self.weave.s.node(to).kind, Kind::Entry(Loc::Reg(r)) if self.front.link.is_some_and(|l| inside(&l, r)));
+                if back { self.gives() } else { self.goes_on(Target::Pointer, Some(to), addr) }
             }
             Go::Table(t) => {
                 let to = self.input(&last.ins[0], addr);
@@ -825,18 +833,8 @@ impl Build<'_> {
                 return;
             }
             OpCode::CallIndirect => {
-                let mut to = self.input(&o.ins[0], addr);
-                if self.front.abi.described && self.weave.s.node(to).kind == Kind::Load {
-                    to = self.weave.s.resolve(self.weave.s.node(to).ins[0]);
-                }
-                // Only the kind of code is in the lowest bit.
-                let n = self.weave.s.node(to);
-                if self.front.abi.odd > 0
-                    && n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)))
-                    && self.weave.s.constant(n.ins[1]) == Some(u64::from(!self.front.abi.odd))
-                {
-                    to = self.weave.s.resolve(n.ins[0]);
-                }
+                let to = self.input(&o.ins[0], addr);
+                let to = self.place_of(to);
                 let target = self.weave.s.constant(to).map_or(Target::Pointer, |a| Target::Direct(a as u32 & !self.front.abi.odd));
                 self.call(target, Some(to), addr, false);
                 return;
@@ -1171,6 +1169,19 @@ impl Build<'_> {
             self.weave.keep(Loc::Reg(f.sp.0), v);
         }
         self.fresh.clear();
+    }
+
+    /// What a jump to a value goes to, as the source would name it.
+    fn place_of(&self, to: Id) -> Id {
+        let s = &self.weave.s;
+        let n = s.node(to);
+        if self.front.abi.described && n.kind == Kind::Load {
+            return s.resolve(n.ins[0]);
+        }
+        // Only the kind of code is in the lowest bit.
+        let odd = self.front.abi.odd;
+        let bare = odd > 0 && n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) && s.constant(n.ins[1]) == Some(u64::from(!odd));
+        s.resolve(if bare { n.ins[0] } else { to })
     }
 
     /// Two registers' values as one number of twice the size.

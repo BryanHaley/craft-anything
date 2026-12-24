@@ -43,9 +43,9 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
     // Neither compiler had it from the start; one that hasn't only says so.
     let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
     let language = if maker.int64 {
-        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ours, ..PLAIN }
+        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ours, aligns: !never.1.is_empty(), ..PLAIN }
     } else {
-        Language { size, never, ours, ..PLAIN }
+        Language { size, never, ours, aligns: !never.1.is_empty(), ..PLAIN }
     };
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);

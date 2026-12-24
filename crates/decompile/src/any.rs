@@ -7,7 +7,7 @@ use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
 use crate::language::Language;
-use crate::pcode::{Lifter, OpCode, processor};
+use crate::pcode::{Lifter, Op, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
 use crate::shape::Shapes;
@@ -158,6 +158,17 @@ impl Any {
             goes.insert(k, to);
             if let Some(to) = to {
                 x.form.write(order, &mut code, k as usize, entry + k, to, self.laid.gp);
+            }
+        }
+        // A call of a jump to where a register says: the one for a whole file is where it happens to be.
+        for o in ours.ops.iter().filter(|o| o.code == OpCode::Call && !made.fixes.contains_key(&(o.addr as u32))) {
+            let jump = |l: &Laid, a: u32| crate::front::jump_by(&l.image, a & !self.front.abi.odd, self.front.abi.word, lifter);
+            let place = |c: &Op| c.ins.first().map_or(0, |v| v.offset as u32);
+            let (k, form) = (o.addr as u32 - at, if self.front.abi.odd > 0 { Form::ThumbCall } else { continue });
+            let to = theirs.ops.iter().filter(|t| t.code == OpCode::Call && !self.laid.fixes.contains_key(&(t.addr as u32))).map(place);
+            let Some(r) = jump(made, place(o)) else { continue };
+            if let Some(to) = to.into_iter().find(|t| jump(&self.laid, *t) == Some(r)) {
+                form.write(order, &mut code, k as usize, entry + k, to & !self.front.abi.odd, 0);
             }
         }
         let long = code.len().min(original.len());

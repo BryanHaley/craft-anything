@@ -3,7 +3,7 @@
 
 use crate::pcode::OpCode;
 use crate::ssa::{Id, Kind, Loc, Regs, Ssa};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Weave {
     pub s: Ssa,
@@ -18,6 +18,10 @@ pub struct Weave {
     width: Width,
     /// The stack pointer's value at the entry.
     pub base: i32,
+    /// Places known from an earlier reading to hold an address on the stack where ways meet.
+    pub fixed: BTreeMap<(usize, Loc), i32>,
+    /// The phis made, and what for.
+    made: Vec<(usize, Loc, Id)>,
 }
 
 type Width = Box<dyn Fn(&Regs, u32) -> u32>;
@@ -25,7 +29,7 @@ type Width = Box<dyn Fn(&Regs, u32) -> u32>;
 impl Weave {
     pub fn new(s: Ssa, wide: BTreeSet<i32>, width: Width) -> Self {
         let n = s.blocks.len();
-        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0 }
+        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0, fixed: BTreeMap::new(), made: Vec::new() }
     }
 
     /// The blocks in reverse postorder, so that most values are known before they're asked for.
@@ -88,9 +92,15 @@ impl Weave {
             return self.s.resolve(*v);
         }
         let (size, addr) = (self.size_of(l), self.s.blocks[b].start);
+        if let Some(k) = self.fixed.get(&(b, l)) {
+            let id = self.s.raw(Kind::Stack(*k), Vec::new(), size, addr, b as u32);
+            self.write(b, l, id);
+            return id;
+        }
         let v = if !self.sealed[b] {
             let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
             self.waiting[b].push((l, phi));
+            self.made.push((b, l, phi));
             self.s.blocks[b].phis.push(phi);
             phi
         } else if b == 0 && self.s.blocks[0].preds.is_empty() {
@@ -102,6 +112,7 @@ impl Weave {
             let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
             self.s.blocks[b].phis.push(phi);
             self.write(b, l, phi);
+            self.made.push((b, l, phi));
             self.finish(b, l, phi)
         };
         self.write(b, l, v);
@@ -133,6 +144,13 @@ impl Weave {
         }
         self.s.nodes[phi as usize].ins = ins;
         phi
+    }
+
+    /// Which places turned out to hold one address on the stack whichever way led to them. What was
+    /// loaded and stored there before that was known has to be read again.
+    pub fn on_stack(&self) -> BTreeMap<(usize, Loc), i32> {
+        let at = |(b, l, phi): &(usize, Loc, Id)| if let Kind::Stack(k) = self.s.node(*phi).kind { Some(((*b, *l), k)) } else { None };
+        self.fixed.iter().map(|(p, k)| (*p, *k)).chain(self.made.iter().filter_map(at)).collect()
     }
 
     pub fn put(&mut self, kind: Kind, ins: Vec<Id>, size: u32, addr: u32) -> Id {
