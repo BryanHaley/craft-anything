@@ -150,6 +150,9 @@ pub struct Regs {
     pub eax: u32,
     pub ecx: u32,
     pub edx: u32,
+    pub ebx: u32,
+    pub esi: u32,
+    pub edi: u32,
     pub esp: u32,
     pub ebp: u32,
     pub st0: u32,
@@ -166,11 +169,27 @@ impl Regs {
             eax: g("EAX")?,
             ecx: g("ECX")?,
             edx: g("EDX")?,
+            ebx: g("EBX")?,
+            esi: g("ESI")?,
+            edi: g("EDI")?,
             esp: g("ESP")?,
             ebp: g("EBP")?,
             st0: g("ST0")?,
             fs: g("FS_OFFSET")?,
             status: g("FPUStatusWord")?,
+        })
+    }
+
+    /// The registers of a [`crate::shape::Proto::chosen`], in its parameters' order.
+    pub fn chosen(self, set: u32) -> impl Iterator<Item = u32> {
+        use iced_x86::Register;
+        crate::shape::chosen_in(set).map(move |r| match r {
+            Register::EAX => self.eax,
+            Register::ECX => self.ecx,
+            Register::EDX => self.edx,
+            Register::EBX => self.ebx,
+            Register::ESI => self.esi,
+            _ => self.edi,
         })
     }
 
@@ -1739,6 +1758,9 @@ impl Build<'_> {
         }
         if proto.edx {
             ins.push(self.get(Loc::Reg(regs.edx), 0, 4, addr));
+        }
+        for r in regs.chosen(proto.chosen) {
+            ins.push(self.get(Loc::Reg(r), 0, 4, addr));
         }
         for n in 0..proto.floats {
             ins.push(self.get(regs.st(n), 0, 10, addr));

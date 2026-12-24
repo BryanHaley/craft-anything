@@ -43,6 +43,9 @@ pub struct Proto {
     pub gives: Gives,
     pub varargs: bool,
     pub returns: bool,
+    /// Registers its compiler passes it arguments in by its own choice ([`CHOSEN`], and ecx and edx
+    /// with one of those), as Visual C++ does for a `static` function.
+    pub chosen: u32,
     /// Numbers it takes off the floating-point stack.
     pub floats: u32,
     /// Set when it's known by name, not worked out from its code.
@@ -123,6 +126,32 @@ fn bit(r: Register) -> u32 {
     }
 }
 
+/// The registers no convention passes an argument in: eax, ebx, esi and edi.
+const CHOSEN: u32 = 1 | 8 | 64 | 128;
+
+/// The registers of a [`Proto::chosen`], in the order its parameters are written.
+pub fn chosen_in(set: u32) -> impl Iterator<Item = Register> {
+    [Register::EAX, Register::ECX, Register::EDX, Register::EBX, Register::ESI, Register::EDI].into_iter().filter(move |r| set & bit(*r) != 0)
+}
+
+/// `mov edi, edi` and `lea ebx, [ebx]`: they fill space.
+fn fills(i: &Instruction) -> bool {
+    match i.mnemonic() {
+        Mnemonic::Mov => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register(),
+        Mnemonic::Lea => i.memory_base() == i.op0_register() && i.memory_index() == Register::None && i.memory_displacement32() == 0,
+        _ => false,
+    }
+}
+
+/// A value put in a register by an instruction that reads it for nothing: `or eax, -1`, `sbb eax, eax`.
+fn makes(i: &Instruction) -> bool {
+    match i.mnemonic() {
+        Mnemonic::Or => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Immediate8to32 && i.immediate(1) == u64::MAX,
+        Mnemonic::Sbb => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register(),
+        _ => false,
+    }
+}
+
 /// `xor r, r` and `sub r, r`: a zero, not a use of the register.
 pub fn clears(i: &Instruction) -> bool {
     matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
@@ -189,12 +218,28 @@ impl Shapes {
             }
         }
         s.registers(p, &code);
+        // One an argument comes in isn't saved, so where it is pushed it is passed on.
+        if s.protos.values().any(|p| p.chosen != 0) {
+            for _ in 0..2 {
+                let shapes: BTreeMap<u32, Shape> = p.functions.values().map(|f| (f.entry, s.walk(p, f, &code[&f.entry]))).collect();
+                let changed = s.absorb(&shapes);
+                s.shapes = shapes;
+                if !changed {
+                    break;
+                }
+            }
+        }
         s.given_this(p, &code);
         s.registers(p, &code);
         s.results(p, &code);
         for (e, pr) in &mut s.protos {
             if pr.name.is_some() || !p.functions.contains_key(e) {
                 continue;
+            }
+            // Read from ecx or edx beside those, they are the compiler's choice too.
+            if pr.chosen != 0 {
+                pr.chosen |= if pr.ecx { 2 } else { 0 } | if pr.edx { 4 } else { 0 };
+                (pr.ecx, pr.edx) = (false, false);
             }
             pr.convention = match (pr.ecx, pr.edx, pr.pops) {
                 (true, false, _) => Convention::This,
@@ -268,6 +313,7 @@ impl Shapes {
 
     /// One walk; also how many words too few are left at a return, and the guessed calls.
     fn walk_with(&self, p: &Program, f: &Function, code: &[Instruction], guess: &HashMap<u32, (u32, bool)>) -> (Shape, i32, Vec<(u32, u32, bool)>) {
+        let chosen = self.protos.get(&f.entry).map_or(0, |p| p.chosen);
         let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
         let mut sh = Shape::default();
         let mut factory = InstructionInfoFactory::new();
@@ -316,7 +362,7 @@ impl Shapes {
                 }
                 match i.mnemonic() {
                     Mnemonic::Push => {
-                        let saves = i.op0_kind() == OpKind::Register && facts::is_kept(i.op0_register()) && st.written & bit(i.op0_register()) == 0;
+                        let saves = i.op0_kind() == OpKind::Register && facts::is_kept(i.op0_register()) && (st.written | chosen) & bit(i.op0_register()) == 0;
                         if saves {
                             sh.saves.insert(at);
                         }
@@ -488,8 +534,22 @@ impl Shapes {
         changed
     }
 
-    /// Which functions read ecx or edx before setting them, themselves or through what they call.
+    /// Which functions read ecx or edx before setting them, themselves or through what they call,
+    /// or a register no convention passes one in. Not one that is only jumped to: it is a part of
+    /// another function. One nothing calls was put in its callers' place, and left. Nor one whose
+    /// address is taken, which anything can call.
     fn registers(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let called: BTreeSet<u32> = code.values().flatten().filter(|i| i.is_call_near()).map(Instruction::near_branch32).collect();
+        let jumps = |i: &&Instruction| i.is_jmp_short_or_near() || i.is_jcc_short_or_near();
+        let parts: BTreeSet<u32> = code
+            .iter()
+            .flat_map(|(e, c)| c.iter().filter(jumps).map(Instruction::near_branch32).filter(move |t| t != e))
+            .filter(|t| code.contains_key(t) && !called.contains(t))
+            .chain(code.values().flatten().filter_map(|i| {
+                let k = (0..i.op_count()).find(|k| i.op_kind(*k) == OpKind::Immediate32)?;
+                Some(i.immediate(k) as u32).filter(|a| code.contains_key(a))
+            }))
+            .collect();
         for _ in 0..12 {
             let mut found = Vec::new();
             for (e, c) in code {
@@ -498,7 +558,8 @@ impl Shapes {
                 }
                 let live = self.live_in(p, &p.functions[e], c);
                 let pr = &self.protos[e];
-                if (live & 2 != 0) != pr.ecx || (live & 4 != 0) != pr.edx {
+                let live = if parts.contains(e) { live & !CHOSEN } else { live };
+                if (live & 2 != 0) != pr.ecx || (live & 4 != 0) != pr.edx || live & CHOSEN & !pr.chosen != 0 {
                     found.push((*e, live));
                 }
             }
@@ -509,6 +570,7 @@ impl Shapes {
                 if let Some(pr) = self.protos.get_mut(&e) {
                     pr.ecx |= live & 2 != 0;
                     pr.edx |= live & 4 != 0;
+                    pr.chosen |= live & CHOSEN;
                 }
             }
         }
@@ -546,7 +608,7 @@ impl Shapes {
             }
         }
         for (t, (given, all)) in calls {
-            if let Some(pr) = self.protos.get_mut(&t).filter(|p| p.name.is_none() && !p.ecx && !p.edx && !p.varargs)
+            if let Some(pr) = self.protos.get_mut(&t).filter(|p| p.name.is_none() && !p.ecx && !p.edx && p.chosen == 0 && !p.varargs)
                 && 2 * given > all
                 && code.get(&t).is_some_and(|c| !(c.len() == 1 && c[0].is_jmp_near_indirect()))
             {
@@ -558,6 +620,7 @@ impl Shapes {
     fn live_in(&self, p: &Program, f: &Function, code: &[Instruction]) -> u32 {
         let index: HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.ip32(), k)).collect();
         let mut factory = InstructionInfoFactory::new();
+        let saves = self.shapes.get(&f.entry).map(|s| &s.saves);
         let (mut live, mut seen) = (0, HashMap::<u32, u32>::new());
         let mut todo = vec![(f.entry, 0u32)];
         while let Some((mut at, mut set)) = todo.pop() {
@@ -586,8 +649,14 @@ impl Shapes {
                         _ => {}
                     }
                 }
-                if clears(i) || facts::by_hand(i.mnemonic()) {
+                if clears(i) || makes(i) || fills(i) || facts::by_hand(i.mnemonic()) {
                     reads = 0;
+                }
+                if fills(i) {
+                    writes = 0;
+                }
+                if saves.is_some_and(|s| s.contains(&at)) {
+                    reads &= !CHOSEN;
                 }
                 // `push ecx` is the short way to make room for a local.
                 if i.mnemonic() == Mnemonic::Push && matches!(i.op0_register(), Register::ECX) && k < 8 && !self.pushes_argument(p, code, k) {
@@ -600,7 +669,7 @@ impl Shapes {
                     if let Target::Direct(t) | Target::Import(t) = call_target(p, i)
                         && let Some(c) = self.protos.get(&t)
                     {
-                        reads |= if c.ecx { 2 } else { 0 } | if c.edx { 4 } else { 0 };
+                        reads |= if c.ecx { 2 } else { 0 } | if c.edx { 4 } else { 0 } | c.chosen;
                     }
                     writes |= 1 | 2 | 4;
                 }
@@ -626,7 +695,7 @@ impl Shapes {
                 at = i.next_ip32();
             }
         }
-        live & (2 | 4)
+        live & (2 | 4 | CHOSEN)
     }
 
     /// Whether the word pushed at `k` is an argument of the next call, going by what that takes.
@@ -798,5 +867,15 @@ mod tests {
         assert_eq!(by_number(&one(&[0x83, 0xc4, 0x08])), Some(8));
         assert_eq!(by_number(&one(&[0x03, 0x23])), None, "add esp, [ebx]");
         assert_eq!(by_number(&one(&[0x83, 0xc0, 0x08])), None, "add eax, 8");
+    }
+
+    /// What only fills space or makes a value of its own reads no register.
+    #[test]
+    fn padding_and_made_values_read_nothing() {
+        let one = |bytes: &[u8]| iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE).decode();
+        assert!(fills(&one(&[0x8b, 0xff])) && fills(&one(&[0x8d, 0x49, 0x00])), "mov edi, edi and lea ecx, [ecx]");
+        assert!(!fills(&one(&[0x8b, 0xc6])) && !fills(&one(&[0x8d, 0x49, 0x04])));
+        assert!(makes(&one(&[0x83, 0xc8, 0xff])) && !makes(&one(&[0x83, 0xc8, 0x01])), "or eax, -1");
+        assert_eq!(chosen_in(64 | 4 | 1).collect::<Vec<_>>(), [Register::EAX, Register::EDX, Register::ESI]);
     }
 }

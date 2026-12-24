@@ -77,6 +77,8 @@ struct Raise<'a> {
     clobbers: Vec<Vec<u32>>,
     vars: Vec<Slot>,
     params: BTreeMap<i32, Var>,
+    /// The registers its compiler chose to pass it arguments in.
+    chosen: Vec<u32>,
     objects: Vec<(i32, i32, Var)>,
     floats: HashSet<Id>,
     choices: Choices,
@@ -112,6 +114,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         clobbers: vec![Vec::new(); s.blocks.len()],
         vars: Vec::new(),
         params: BTreeMap::new(),
+        chosen: s.regs.chosen(proto.chosen).collect(),
         objects: Vec::new(),
         floats: HashSet::new(),
         choices,
@@ -131,6 +134,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         member: proto.convention == Convention::This,
         fast: proto.convention == Convention::Fast,
         stdcall: proto.convention == Convention::Stdcall,
+        chosen: proto.chosen != 0,
         params,
         body: Vec::new(),
         object: choices.object && s.zeroed.iter().any(|k| *k != -4 || !s.guarded) && hands_back(&s),
@@ -821,7 +825,7 @@ impl<'a> Raise<'a> {
     fn is_param(&self, id: Id) -> bool {
         match self.s.nodes[id as usize].kind {
             Kind::Entry(Loc::Slot(k)) => k >= 4,
-            Kind::Entry(Loc::Reg(r)) => (r == self.s.regs.ecx && !self.member) || r == self.s.regs.edx,
+            Kind::Entry(Loc::Reg(r)) => (r == self.s.regs.ecx && !self.member) || r == self.s.regs.edx || self.chosen.contains(&r),
             _ => false,
         }
     }
@@ -1511,6 +1515,10 @@ impl<'a> Raise<'a> {
                 let v = self.params.get(&-(r as i32)).copied();
                 out.push(self.argument(v, out.len()));
             }
+        }
+        for r in self.chosen.clone() {
+            let v = self.params.get(&-(r as i32)).copied();
+            out.push(self.argument(v, out.len()));
         }
         let mut n = 0;
         while n < proto.stack {

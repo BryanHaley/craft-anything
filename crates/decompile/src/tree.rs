@@ -309,6 +309,8 @@ pub struct Source {
     pub member: bool,
     pub fast: bool,
     pub stdcall: bool,
+    /// Its compiler chose the registers some arguments come in, as it does for a `static` function.
+    pub chosen: bool,
     /// Every argument in order: its type, and the variable that is it when it's used.
     pub params: Vec<(Ty, Option<Var>)>,
     pub body: Vec<Stmt>,

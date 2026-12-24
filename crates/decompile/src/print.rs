@@ -758,11 +758,17 @@ impl<'a> Printer<'a> {
             self.members.entry(class.clone()).or_default().push_str(&member);
             writeln!(self.out, "\n{gives} {class}::{name}({params})\n{{")
         } else {
-            writeln!(self.out, "\n{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
+            let own = if s.chosen { "__declspec(noinline) static " } else { "" };
+            writeln!(self.out, "\n{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
         self.body(&s.body, 1);
         self.out.push_str("}\n");
+        // One nobody calls has no code. The function alone decides its registers, whoever does.
+        if s.chosen && !s.member {
+            let passed: Vec<String> = (1..=s.params.len()).map(|k| format!("a{k}")).collect();
+            let _ = writeln!(self.out, "\nvoid craft_calls_{name}({params})\n{{\n    {name}({});\n}}", passed.join(", "));
+        }
     }
 
     /// A function that hands back an object: the object's constructor does the work.
