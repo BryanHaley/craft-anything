@@ -480,26 +480,103 @@ pub(super) fn as_compiled(text: &str, own: &[&str], alone: bool, is_static: bool
     Some(out)
 }
 
-/// `code` with the inline helpers of matched.h (`header`) that it uses and doesn't define, theirs
-/// too, before it: what of the function's own C is kept there.
-pub fn with_helpers(header: &str, code: &str) -> String {
-    let own: BTreeSet<String> = items(code).iter().filter(|i| i.kind == Kind::Definition).map(|i| i.key.clone()).collect();
-    let helpers: Vec<(String, &str)> = items(header)
+/// Whether a type's text has a function with its body in it, which the compiler may put inline.
+fn has_inline_bodies(text: &str) -> bool {
+    let text = strip_comments(text);
+    text.match_indices('{').skip(1).any(|(at, _)| {
+        let before = text[..at].trim_end();
+        before.strip_suffix("const").map_or(before, str::trim_end).ends_with(')')
+    })
+}
+
+/// The pieces of `header` that `code` uses, by its words and theirs in turn, and has none of its
+/// own of, in the header's order.
+fn reached<'a>(header: &'a str, code: &str) -> Vec<(Item, &'a str)> {
+    let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
+    let own: BTreeSet<String> = items(code).iter().map(|i| word(&i.key)).collect();
+    let mut all: Vec<(Item, &str, bool)> = items(header)
         .into_iter()
-        .filter(|i| i.kind == Kind::Definition && !own.contains(&i.key) && is_helper(&header[i.start..i.end]))
-        .map(|i| (i.key, &header[i.start..i.end]))
+        .filter(|i| i.kind != Kind::Directive && !own.contains(&word(&i.key)))
+        .map(|i| {
+            let text = &header[i.start..i.end];
+            (i, text, false)
+        })
         .collect();
-    let mut used: BTreeSet<&str> = BTreeSet::new();
-    let mut look = vec![code];
+    let mut seen: BTreeSet<String> = identifiers(code).into_iter().map(str::to_string).collect();
+    loop {
+        let mut more = BTreeSet::new();
+        for (i, text, used) in all.iter_mut().filter(|(_, _, used)| !used) {
+            // A class's function defined after it comes with the class.
+            let of = i.key.rsplit_once("::").map(|(c, _)| word(c));
+            if seen.contains(&word(&i.key)) || of.is_some_and(|c| seen.contains(&c)) {
+                *used = true;
+                more.extend(identifiers(text).into_iter().map(str::to_string));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        seen.extend(more);
+    }
+    all.into_iter().filter(|(_, _, used)| *used).map(|(i, text, _)| (i, text)).collect()
+}
+
+/// `code` with the inline code of matched.h (`header`) that it uses and doesn't define before it:
+/// the inline helpers, and the types with functions defined in them, theirs too. The compiler puts
+/// them into the function, so they are as much its C as its own lines: most of FDNY's sub_424dc0
+/// is its string class's.
+pub fn with_inline(header: &str, code: &str) -> String {
+    let mut out: String = reached(header, code)
+        .into_iter()
+        .filter(|(i, text)| if i.kind == Kind::Definition { is_helper(text) } else { type_named(&i.key).is_some() && has_inline_bodies(text) })
+        .map(|(_, text)| format!("{text}\n\n"))
+        .collect();
+    out.push_str(code);
+    out
+}
+
+/// `code` without the declarations that matched.h (`header`) has word for word: only what differs
+/// is an answer's own.
+pub fn without_given(header: &str, code: &str) -> String {
+    let given: BTreeSet<&str> = items(header).iter().filter(|i| i.kind != Kind::Directive).map(|i| header[i.start..i.end].trim()).collect();
+    let mut out = String::with_capacity(code.len());
+    let mut at = 0;
+    for i in items(code).iter().filter(|i| i.kind != Kind::Directive && given.contains(code[i.start..i.end].trim())) {
+        out.push_str(&code[at..i.start]);
+        at = i.end;
+        while code[at..].starts_with(['\n', '\r']) {
+            at += 1;
+        }
+    }
+    out.push_str(&code[at..]);
+    out
+}
+
+/// `code` with what it uses of matched.h as its brief showed it (`shown`) and neither it nor the
+/// file it is put into (`given`) declares that way: a brief shows a function's best C in place, and
+/// says its declarations are too, but an answer is built from the files without that C. FDNY's
+/// model called the permuter's `CopyOver` and was told it was undeclared.
+pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
+    let pieces = |text: &str| -> Vec<(String, String)> {
+        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i), text[i.start..i.end].trim().to_string())).collect()
+    };
+    let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
+    let (was, own) = (pieces(given), pieces(code));
+    // A type by either of its words, and a name whatever it was declared as, is the answer's own.
+    let named: BTreeSet<String> = own.iter().map(|(k, _)| word(k)).collect();
+    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !named.contains(&word(&p.0))).collect();
+    let mut used = vec![false; new.len()];
+    let mut look = vec![code.to_string()];
     while let Some(text) = look.pop() {
-        let words = identifiers(text);
-        for (name, body) in &helpers {
-            if words.contains(name.as_str()) && used.insert(name) {
-                look.push(body);
+        let words = identifiers(&text);
+        for (n, (key, piece)) in new.iter().enumerate() {
+            if !used[n] && words.contains(word(key).as_str()) {
+                used[n] = true;
+                look.push(piece.clone());
             }
         }
     }
-    let mut out: String = helpers.iter().filter(|(n, _)| used.contains(n.as_str())).map(|(_, body)| format!("{body}\n\n")).collect();
+    let mut out: String = new.iter().zip(&used).filter(|(_, u)| **u).map(|((_, piece), _)| format!("{piece}\n\n")).collect();
     out.push_str(code);
     out
 }
@@ -2586,12 +2663,18 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     // (FDNY's answers were told LogLastError was undeclared, over what was wrong with them).
     let given: BTreeSet<String> = answer.declarations.iter().filter_map(|(k, _)| named(k)).collect();
     let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| given.contains(n) && !its.contains(n)).collect();
+    // What it uses and doesn't repeat: a class based on a changed one, or a function that takes
+    // one, is no use to it unless it goes by the copy too.
+    let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i))?, text))).collect();
     loop {
+        let uses = |text: &str| identifiers(text).iter().any(|w| own.contains(*w));
         let more: Vec<String> = answer
             .declarations
             .iter()
-            .filter_map(|(k, text)| named(k).map(|n| (n, text)))
-            .filter(|(n, text)| shared.contains(n) && !own.contains(n) && !its.contains(n) && identifiers(text).iter().any(|w| own.contains(*w)))
+            .filter_map(|(k, text)| named(k).map(|n| (n, text.as_str())))
+            .filter(|(n, _)| shared.contains(n))
+            .chain(unsaid.iter().map(|(n, text)| (n.clone(), *text)))
+            .filter(|(n, text)| !own.contains(n) && !its.contains(n) && uses(text))
             .map(|(n, _)| n)
             .collect();
         if more.is_empty() {
@@ -2599,7 +2682,12 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         }
         own.extend(more);
     }
-    (!own.is_empty()).then(|| renamed(code, &own, &format!("{}{:x}", super::hybrid::OWN_COPY, next.entry)))
+    if own.is_empty() {
+        return None;
+    }
+    let mut whole: String = unsaid.iter().filter(|(n, _)| own.contains(n)).map(|(_, text)| format!("{text}\n\n")).collect();
+    whole.push_str(code);
+    Some(renamed(&whole, &own, &format!("{}{:x}", super::hybrid::OWN_COPY, next.entry)))
 }
 
 /// `code` with `suffix` after each of `names` in it, except in comments, strings and #includes.
@@ -3241,8 +3329,15 @@ mod tests {
         let (again, changed) = merge_header(&h, &helped.declarations);
         assert!(again == h && changed.is_empty() && h.matches("return d;").count() == 1 && h.find("struct T {") < h.find("*Copy("), "{h}");
         assert!(
-            with_helpers(&h, &helped.definition).starts_with("static __inline struct T *Copy(") && with_helpers(&h, "void g(void) { }") == "void g(void) { }"
+            with_inline(&h, &helped.definition).starts_with("static __inline struct T *Copy(") && with_inline(&h, "void g(void) { }") == "void g(void) { }"
         );
+        // What a brief showed and the files lack goes with the answer that uses it, its types too;
+        // what the answer declares itself, or the files have, doesn't.
+        let shown = format!("{h}\nstruct Z {{ int z; }};\nint Same(void);\n");
+        let lent = with_shown(&shown, "int Same(void);\n", "void f(struct T *t) { Copy(t, t); Same(); }");
+        assert!(lent.contains("*Copy(") && lent.contains("struct T { int m; };") && !lent.contains("struct Z") && !lent.contains("int Same"), "{lent}");
+        let own = "struct T { char c; };\nvoid f(struct T *t) { Copy(t, t); }";
+        assert_eq!(with_shown(&shown, "", own).matches("struct T {").count(), 1);
         assert_eq!(merge_header(&h, &[(helped.declarations[1].0.clone(), "static __inline void Copy(void) { }".into())]).1, ["decl Copy"]);
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
@@ -3517,6 +3612,30 @@ mod tests {
         let mut a = parse_answer("int sub_43d330(void) { return _0043ffff(1); }\n", &["sub_43d330"]).unwrap();
         call_by_name(d.path(), &mut a);
         assert!(a.definition.contains("_0043ffff(1)"));
+    }
+
+    /// The classes a function uses come with their inline code, those they are based on too, and go
+    /// again where nothing changed them; a changed one's own copy takes along what is based on it.
+    #[test]
+    fn inline_code_comes_with_a_function_and_its_copies_with_what_uses_them() {
+        let header = "class Base { public: int n; Base() { n = 1; } };\nstruct Plain { int o; };\nclass Str : public Base { public: Str() { } };\nclass Else { int e; Else() { e = 2; } };\nvoid sub_43d300(Str *s);\n";
+        let code = "int sub_43d330(Plain *p)\n{\n    Str s;\n    sub_43d300(&s);\n    return p->o;\n}\n";
+        let whole = with_inline(header, code);
+        assert!(
+            whole.contains("class Base {") && whole.contains("class Str :") && !whole.contains("struct Plain {") && !whole.contains("class Else"),
+            "{whole}"
+        );
+        assert_eq!(without_given(header, &whole), code);
+        let changed = without_given(header, &whole.replace("n = 1;", "this->n = 1;"));
+        assert!(changed.contains("class Base {") && !changed.contains("class Str :"), "{changed}");
+        let d = tempfile::tempdir().unwrap();
+        three_function_split(d.path());
+        std::fs::create_dir_all(d.path().join("include")).unwrap();
+        std::fs::write(d.path().join(HEADER), header).unwrap();
+        let a = parse_answer(&changed, &["sub_43d330"]).unwrap();
+        let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed).unwrap();
+        assert!(own.contains("class Str_in_sub_43d330 : public Base_in_sub_43d330") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
+        assert!(own.contains("sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && !own.contains("Plain_in"), "{own}");
     }
 
     /// What holds a whole value of a type, or is based on it, comes after its definition, not only
