@@ -28,6 +28,16 @@ pub enum Gives {
     Long,
     /// In ST0.
     Float,
+    /// In the register for fractions, this many bytes.
+    Real(u32),
+}
+
+/// One argument, where a convention has registers for them ([`crate::front`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Param {
+    pub slot: i32,
+    pub size: u32,
+    pub float: bool,
 }
 
 /// How to call a function.
@@ -48,6 +58,13 @@ pub struct Proto {
     pub chosen: u32,
     /// Numbers it takes off the floating-point stack.
     pub floats: u32,
+    /// Its arguments in order, where a convention has registers for them; the fields above are of
+    /// no use there.
+    pub params: Vec<Param>,
+    /// What it takes isn't known, only what each call seems to pass.
+    pub open: bool,
+    /// What it gives is what the code says, and there's nothing to guess.
+    pub sure: bool,
     /// Set when it's known by name, not worked out from its code.
     pub name: Option<String>,
 }

@@ -1,0 +1,259 @@
+//! A function's P-code in address order, cut into blocks, going only by the operations: jumps
+//! inside an instruction count as any other, as an instruction done under a condition has one.
+
+use crate::image::Image;
+use crate::pcode::{Lifter, Op, OpCode, Space, Varnode, signed};
+use crate::program::Function;
+use crate::ssa::{Block, End};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+/// Where control goes at the end of a block; the numbers are blocks'.
+#[derive(Debug, Clone)]
+pub enum Go {
+    To(usize),
+    /// When the condition holds, and when not.
+    If(usize, usize),
+    /// Out of the function: to an address, or one that's worked out.
+    Out(Option<u32>),
+    Table(Vec<usize>),
+    Return,
+    Stop,
+}
+
+#[derive(Debug, Default)]
+pub struct Code {
+    pub ops: Vec<Op>,
+    /// Each block's operations, and how it ends; the entry's is the first.
+    pub blocks: Vec<(Range<usize>, Go)>,
+    /// Each instruction's address and length.
+    pub instructions: BTreeMap<u32, u32>,
+    /// Instructions that fill or copy memory in one go.
+    pub strings: BTreeMap<u32, Strings>,
+}
+
+/// `rep stos` and `rep movs`, and the bytes each step does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Strings {
+    pub copy: bool,
+    pub unit: u32,
+    pub repeated: bool,
+}
+
+/// x86's string instructions, whose P-code is a loop over itself.
+fn strings(bytes: &[u8], long: bool) -> Option<Strings> {
+    let (mut k, mut repeated, mut unit) = (0, false, 4);
+    loop {
+        match *bytes.get(k)? {
+            0xf3 => repeated = true,
+            0x66 => unit = 2,
+            x if long && x & 0xf8 == 0x48 => unit = 8,
+            x if long && x & 0xf0 == 0x40 => {}
+            x @ (0xa4 | 0xaa) => return Some(Strings { copy: x == 0xa4, unit: 1, repeated }),
+            x @ (0xa5 | 0xab) => return Some(Strings { copy: x == 0xa5, unit, repeated }),
+            _ => return None,
+        }
+        k += 1;
+    }
+}
+
+/// Whether an operation jumps to another inside its own instruction.
+fn inner(o: &Op) -> bool {
+    o.ins.first().is_some_and(|v| v.space == Space::Const)
+}
+
+/// Whether a call never comes back.
+fn stops(o: &Op, never: &BTreeSet<u32>) -> bool {
+    o.ins.first().is_some_and(|v| never.contains(&(v.offset as u32)))
+}
+
+impl Code {
+    /// What has to never come back, as nothing is after a call of it; and whether this doesn't
+    /// itself.
+    pub fn never(&self) -> (Vec<u32>, bool) {
+        let mut last = Vec::new();
+        let mut comes = false;
+        for (r, g) in &self.blocks {
+            comes |= matches!(g, Go::Return | Go::Out(_));
+            if let (Go::Stop, Some(o)) = (g, self.ops.get(r.end - 1))
+                && let (OpCode::Call, Some(v)) = (o.code, o.ins.first())
+            {
+                last.push(v.offset as u32);
+            }
+        }
+        (last, !comes)
+    }
+
+    /// Follow a function's code from its entry; `tables` says where jumps through one go.
+    pub fn read(image: &Image, f: &Function, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>, lifter: &Lifter) -> Option<Self> {
+        let mut lifted: BTreeMap<u32, (Vec<Op>, u32)> = BTreeMap::new();
+        let mut todo = vec![f.entry];
+        let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
+        let mut text = BTreeMap::new();
+        while let Some(mut at) = todo.pop() {
+            while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
+                let bytes = image.from(at)?;
+                let (mut ops, n) = lifter.lift(bytes.get(..32).unwrap_or(bytes), u64::from(at)).ok()?;
+                if let Some(s) = strings(bytes, long).filter(|_| x86) {
+                    text.insert(at, s);
+                    ops.clear();
+                }
+                let n = n.max(1);
+                // What comes after a condition inside the instruction may not be done.
+                let mut maybe = false;
+                let mut on = true;
+                for o in &ops {
+                    match o.code {
+                        OpCode::Branch | OpCode::BranchConditional if inner(o) => maybe |= o.code == OpCode::BranchConditional,
+                        OpCode::BranchConditional => todo.extend(o.ins.first().map(|v| v.offset as u32)),
+                        OpCode::Branch => {
+                            todo.extend(o.ins.first().map(|v| v.offset as u32));
+                            on = maybe;
+                        }
+                        OpCode::BranchIndirect | OpCode::Return => on = maybe,
+                        OpCode::Call if stops(o, never) => on = maybe,
+                        _ => {}
+                    }
+                }
+                todo.extend(tables.get(&at).into_iter().flatten());
+                lifted.insert(at, (ops, n));
+                if !on {
+                    break;
+                }
+                at += n;
+            }
+        }
+        let mut c = Self::cut(f, lifted, tables, never)?;
+        c.strings = text;
+        Some(c)
+    }
+
+    fn cut(f: &Function, lifted: BTreeMap<u32, (Vec<Op>, u32)>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
+        let mut c = Self::default();
+        let mut first: BTreeMap<u32, usize> = BTreeMap::new();
+        // Where each instruction's operations start, and the address after it.
+        let mut each: Vec<(usize, u32)> = Vec::new();
+        for (at, (ops, n)) in lifted {
+            let start = c.ops.len();
+            first.insert(at, start);
+            each.push((start, at + n));
+            c.instructions.insert(at, n);
+            c.ops.extend(ops);
+            // One that does nothing still has to be somewhere to go to.
+            if c.ops.len() == start {
+                let nothing = Varnode { space: Space::Const, offset: 0, size: 4 };
+                c.ops.push(Op { addr: u64::from(at), code: OpCode::Copy, out: None, ins: vec![nothing] });
+            }
+        }
+        // The end of the instruction an operation is in, as a place in the list and an address.
+        let ends = |k: usize| -> (usize, u32) {
+            let i = each.partition_point(|a| a.0 <= k) - 1;
+            (each.get(i + 1).map_or(c.ops.len(), |a| a.0), each[i].1)
+        };
+        let next = |k: usize| -> Option<usize> {
+            let (end, after) = ends(k);
+            if k + 1 < end { Some(k + 1) } else { first.get(&after).copied() }
+        };
+        let to = |k: usize| -> Result<usize, u32> {
+            let Some(v) = c.ops[k].ins.first() else { return Err(0) };
+            if v.space == Space::Const {
+                let (end, after) = ends(k);
+                let t = (k as i64 + signed(v.offset, v.size)) as usize;
+                return if t < end { Ok(t) } else { first.get(&after).copied().ok_or(after) };
+            }
+            first.get(&(v.offset as u32)).copied().ok_or(v.offset as u32)
+        };
+        let entry = *first.get(&f.entry)?;
+        let mut leaders = BTreeSet::from([entry]);
+        let mut goes: BTreeMap<usize, Go> = BTreeMap::new();
+        for (k, o) in c.ops.iter().enumerate() {
+            let go = match o.code {
+                OpCode::Branch => to(k).map_or_else(|a| Go::Out(Some(a)), Go::To),
+                OpCode::BranchConditional => match (to(k), next(k)) {
+                    (Ok(a), Some(b)) => Go::If(a, b),
+                    _ => Go::Stop,
+                },
+                OpCode::BranchIndirect => match tables.get(&(o.addr as u32)) {
+                    Some(t) => Go::Table(t.iter().map(|a| first.get(a).copied()).collect::<Option<Vec<_>>>()?),
+                    None => Go::Out(None),
+                },
+                OpCode::Return => Go::Return,
+                OpCode::Call if stops(o, never) => Go::Stop,
+                _ => match next(k) {
+                    Some(n) if n == k + 1 => continue,
+                    Some(n) => Go::To(n),
+                    None => Go::Stop,
+                },
+            };
+            match &go {
+                Go::To(a) => _ = leaders.insert(*a),
+                Go::If(a, b) => leaders.extend([*a, *b]),
+                Go::Table(t) => leaders.extend(t),
+                _ => {}
+            }
+            leaders.insert(k + 1);
+            goes.insert(k, go);
+        }
+        let block = |l: usize| -> (Range<usize>, Go) {
+            let stop = leaders.range(l + 1..).next().copied().unwrap_or(c.ops.len());
+            match goes.range(l..stop).next() {
+                Some((k, g)) => (l..k + 1, g.clone()),
+                None => (l..stop, Go::To(stop)),
+            }
+        };
+        // Only what's reached.
+        let (mut seen, mut todo) = (BTreeSet::new(), vec![entry]);
+        while let Some(l) = todo.pop() {
+            if seen.insert(l) {
+                match block(l).1 {
+                    Go::To(a) => todo.push(a),
+                    Go::If(a, b) => todo.extend([a, b]),
+                    Go::Table(t) => todo.extend(t),
+                    _ => {}
+                }
+            }
+        }
+        let number: HashMap<usize, usize> = seen.iter().enumerate().map(|(k, l)| (*l, k)).collect();
+        let at = |a: usize| number.get(&a).copied().unwrap_or(0);
+        let made = seen.iter().map(|l| {
+            let (r, g) = block(*l);
+            let g = match g {
+                Go::To(a) => Go::To(at(a)),
+                Go::If(a, b) => Go::If(at(a), at(b)),
+                Go::Table(t) => Go::Table(t.into_iter().map(at).collect()),
+                g => g,
+            };
+            (r, g)
+        });
+        let blocks = made.collect();
+        c.blocks = blocks;
+        Some(c)
+    }
+}
+
+/// The blocks as the later stages take them, with nothing in them yet.
+pub fn blocks(code: &Code) -> Vec<Block> {
+    let mut out: Vec<Block> = code
+        .blocks
+        .iter()
+        .map(|(r, g)| {
+            let succs = match g {
+                Go::To(a) => vec![*a],
+                Go::If(a, b) => vec![*a, *b],
+                Go::Table(t) => t.clone(),
+                _ => Vec::new(),
+            };
+            let start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
+        })
+        .collect();
+    for k in 0..out.len() {
+        let mut once = HashSet::new();
+        for s in out[k].succs.clone() {
+            if once.insert(s) {
+                out[s].preds.push(k);
+            }
+        }
+    }
+    out
+}

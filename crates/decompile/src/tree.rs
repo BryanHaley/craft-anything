@@ -419,6 +419,11 @@ impl Expr {
         }
     }
 
+    /// Whether it's the address of something named.
+    pub fn is_address(&self) -> bool {
+        matches!(self, Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::Local(..))
+    }
+
     /// Every expression inside, the innermost first.
     pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
         for p in self.parts_mut() {

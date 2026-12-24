@@ -1,0 +1,199 @@
+//! Calling conventions as data: where arguments and results go, and what a call leaves alone.
+//! Registers go by SLEIGH's names.
+
+/// One convention of one processor.
+#[derive(Debug, Clone, Copy)]
+pub struct Abi {
+    pub name: &'static str,
+    pub processor: &'static str,
+    /// Registers whole-number arguments go in, in order.
+    pub ints: &'static [&'static str],
+    pub floats: &'static [&'static str],
+    /// The n-th argument has the n-th register of one kind or the other, not the next free one.
+    pub shared: bool,
+    /// Each register argument has a place of its own on the stack, before the others'.
+    pub homes: bool,
+    /// The bytes between the stack pointer at a function's first instruction and its first
+    /// argument on the stack, homes included.
+    pub first: i32,
+    /// Bytes a call instruction pushes.
+    pub pushes: i32,
+    pub result: &'static str,
+    /// The upper half of a result of two words.
+    pub upper: Option<&'static str>,
+    pub float: Option<&'static str>,
+    /// Registers a function leaves as they were.
+    pub kept: &'static [&'static str],
+    pub link: Option<&'static str>,
+    /// Always zero.
+    pub zero: Option<&'static str>,
+    /// Hold the address small data is found from.
+    pub small: &'static [&'static str],
+    /// Bytes of a whole-number register.
+    pub word: u32,
+    /// Says how many registers for fractions a call uses, to a function that takes any number.
+    pub variadic: Option<&'static str>,
+    /// Bits of a code address that say something else (Thumb code).
+    pub odd: u32,
+}
+
+const BASE: Abi = Abi {
+    name: "",
+    processor: "",
+    ints: &[],
+    floats: &[],
+    shared: false,
+    homes: false,
+    first: 0,
+    pushes: 0,
+    result: "",
+    upper: None,
+    float: None,
+    kept: &[],
+    link: None,
+    zero: None,
+    small: &[],
+    word: 4,
+    variadic: None,
+    odd: 0,
+};
+
+const MIPS: Abi = Abi {
+    name: "mips-o32",
+    processor: "mips",
+    ints: &["a0", "a1", "a2", "a3"],
+    floats: &["f12", "f14"],
+    shared: true,
+    homes: true,
+    result: "v0",
+    upper: Some("v1"),
+    float: Some("f0"),
+    kept: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"],
+    link: Some("ra"),
+    zero: Some("zero"),
+    small: &["gp"],
+    ..BASE
+};
+
+const ARM: Abi = Abi {
+    name: "arm",
+    processor: "arm",
+    ints: &["r0", "r1", "r2", "r3"],
+    result: "r0",
+    upper: Some("r1"),
+    kept: &["r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
+    link: Some("lr"),
+    odd: 1,
+    ..BASE
+};
+
+const SH: Abi = Abi {
+    name: "sh",
+    processor: "sh",
+    ints: &["r4", "r5", "r6", "r7"],
+    floats: &["fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11"],
+    result: "r0",
+    upper: Some("r1"),
+    float: Some("fr0"),
+    kept: &["r8", "r9", "r10", "r11", "r12", "r13", "r14", "fr12", "fr13", "fr14", "fr15"],
+    link: Some("pr"),
+    ..BASE
+};
+
+const POWERPC: Abi = Abi {
+    name: "powerpc-eabi",
+    processor: "powerpc",
+    ints: &["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"],
+    floats: &["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"],
+    first: 8,
+    result: "r3",
+    upper: Some("r4"),
+    float: Some("f1"),
+    kept: &[
+        "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31", "f14", "f15", "f16",
+        "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "cr2", "cr3", "cr4",
+    ],
+    link: Some("LR"),
+    small: &["r13", "r2"],
+    ..BASE
+};
+
+const X64: Abi = Abi {
+    name: "x64-sysv",
+    processor: "x64",
+    ints: &["RDI", "RSI", "RDX", "RCX", "R8", "R9"],
+    floats: &["XMM0", "XMM1", "XMM2", "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"],
+    first: 8,
+    pushes: 8,
+    result: "RAX",
+    upper: Some("RDX"),
+    float: Some("XMM0"),
+    kept: &["RBX", "RBP", "R12", "R13", "R14", "R15"],
+    variadic: Some("RAX"),
+    word: 8,
+    ..BASE
+};
+
+/// Every convention known; the first of a processor is its usual one.
+pub const ABIS: &[Abi] = &[
+    MIPS,
+    Abi { name: "mipsel-o32", processor: "mipsel", ..MIPS },
+    POWERPC,
+    ARM,
+    Abi { name: "thumb", processor: "thumb", ..ARM },
+    Abi { name: "arm-vfp", floats: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"], float: Some("s0"), ..ARM },
+    Abi {
+        name: "arm64",
+        processor: "arm64",
+        ints: &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        floats: &["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7"],
+        result: "x0",
+        upper: Some("x1"),
+        float: Some("q0"),
+        kept: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
+        link: Some("x30"),
+        word: 8,
+        ..BASE
+    },
+    X64,
+    Abi {
+        name: "x64-windows",
+        ints: &["RCX", "RDX", "R8", "R9"],
+        floats: &["XMM0", "XMM1", "XMM2", "XMM3"],
+        shared: true,
+        homes: true,
+        upper: None,
+        variadic: None,
+        kept: &["RBX", "RBP", "RSI", "RDI", "R12", "R13", "R14", "R15", "XMM6", "XMM7", "XMM8", "XMM9", "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"],
+        ..X64
+    },
+    Abi {
+        name: "68k",
+        processor: "68k",
+        first: 4,
+        pushes: 4,
+        result: "D0",
+        upper: Some("D1"),
+        float: Some("FP0"),
+        kept: &["D2", "D3", "D4", "D5", "D6", "D7", "A2", "A3", "A4", "A5", "A6"],
+        ..BASE
+    },
+    Abi {
+        name: "x86-cdecl",
+        processor: "x86",
+        first: 4,
+        pushes: 4,
+        result: "EAX",
+        upper: Some("EDX"),
+        float: Some("ST0"),
+        kept: &["EBX", "ESI", "EDI", "EBP"],
+        ..BASE
+    },
+    SH,
+    Abi { name: "sh-little", processor: "shel", ..SH },
+];
+
+/// The convention of that name, or a processor's usual one.
+pub fn abi(name: &str) -> Option<&'static Abi> {
+    ABIS.iter().find(|a| a.name == name).or_else(|| ABIS.iter().find(|a| a.processor == name))
+}

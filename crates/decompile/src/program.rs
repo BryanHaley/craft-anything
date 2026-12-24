@@ -20,6 +20,12 @@ pub struct Function {
 #[derive(Debug, Default)]
 pub struct Program {
     pub image: Image,
+    /// Addresses have eight bytes.
+    pub wide: bool,
+    /// Functions that never come back.
+    pub never: BTreeSet<u32>,
+    /// Functions outside whose arguments aren't known.
+    pub open: BTreeSet<u32>,
     pub functions: BTreeMap<u32, Function>,
     /// Places in code that something calls or keeps a pointer to.
     pub called: BTreeSet<u32>,

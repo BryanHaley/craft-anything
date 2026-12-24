@@ -4,6 +4,7 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
+use crate::language::Language;
 use crate::program::Program;
 use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -36,6 +37,7 @@ struct Node {
 
 #[derive(Debug, Default)]
 struct Graph {
+    word: u32,
     ids: HashMap<Term, usize>,
     up: Vec<usize>,
     nodes: Vec<Node>,
@@ -157,8 +159,8 @@ impl Graph {
                 (n, 0)
             }
             Expr::Local(v, k) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => (self.id(Term::Local(s.entry, *v)), *k),
-            Expr::Cast(t, x) if t.size() == 4 && !t.is_float() => return self.of(x, s, own),
-            Expr::At(t, a) if t.size() == 4 && !t.is_float() => {
+            Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => return self.of(x, s, own),
+            Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
                     return Some((self.id(Term::Var(s.entry, v)), 0));
                 }
@@ -236,8 +238,8 @@ pub struct Layout {
 
 impl Layout {
     /// How a pointer to it is declared.
-    pub fn pointer(&self) -> String {
-        self.plain.map_or_else(|| format!("{}*", self.name), |t| format!("{}*", t.name()))
+    pub fn pointer(&self, l: &Language) -> String {
+        self.plain.map_or_else(|| format!("{}*", self.name), |t| format!("{}*", l.name(t)))
     }
 
     pub fn size(&self) -> i32 {
@@ -245,7 +247,7 @@ impl Layout {
     }
 
     /// Its fields as members of a structure, `most` bytes of them when given.
-    pub fn members(&self, layouts: &dyn Fn(usize) -> String, most: Option<i32>) -> String {
+    pub fn members(&self, layouts: &dyn Fn(usize) -> String, most: Option<i32>, l: &Language) -> String {
         let mut out = String::new();
         let mut at = 0;
         let gap = |from: i32, to: i32| {
@@ -269,7 +271,7 @@ impl Layout {
                 break;
             }
             out.push_str(&gap(at, *k));
-            let ty = f.to.map_or_else(|| f.ty.name().to_string(), layouts);
+            let ty = f.to.map_or_else(|| l.name(f.ty).to_string(), layouts);
             out.push_str(&format!("{ty} field_{k:x}; "));
             at = end;
         }
@@ -307,6 +309,8 @@ pub struct Types {
     args: HashMap<(u32, u32), usize>,
     gives: HashMap<u32, usize>,
     globals: HashMap<u32, usize>,
+    /// How many bytes an address has.
+    word: u32,
     /// Members of a class, and the layout that is it.
     members: HashMap<u32, usize>,
 }
@@ -315,7 +319,7 @@ impl Types {
     pub fn of(p: &Program, sources: &[Source]) -> Self {
         let own: BTreeSet<u32> = sources.iter().map(|s| s.entry).collect();
         let through = followed(sources, &own);
-        let mut g = Graph::default();
+        let mut g = Graph { word: if p.wide { 8 } else { 4 }, ..Graph::default() };
         // Within functions first, then along calls, `this` before other arguments, and what's
         // called least often first: what many call is the likeliest to take several kinds.
         let (mut inside, mut calls) = (Vec::new(), Vec::new());
@@ -380,7 +384,7 @@ impl Types {
                     if let Some((i, k)) = g.of(a, s, &own) {
                         let i = g.find(i);
                         *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
-                        if t.size() == 4 && !t.is_float() {
+                        if t.size() == g.word && !t.is_float() {
                             let (to, from) = (g.held(i, k), g.of(e, s, &own));
                             same(&mut inside, Some((to, 0)), from);
                         }
@@ -425,7 +429,7 @@ impl Types {
     }
 
     fn frozen(g: &Graph, sources: &[Source]) -> Self {
-        let mut out = Self::default();
+        let mut out = Self { word: g.word, ..Self::default() };
         // Each class goes by its first member's address, a structure by the first that points to it.
         let mut names: BTreeMap<usize, (bool, u32)> = BTreeMap::new();
         for s in sources.iter().filter(|s| s.member) {
@@ -462,11 +466,11 @@ impl Types {
         for (i, l) in &index {
             for (k, x) in &g.nodes[*i].holds {
                 if let (Some(to), Some(f)) = (index.get(&g.find(*x)), out.layouts[*l].fields.get_mut(k))
-                    && f.ty.size() == 4
+                    && f.ty.size() == g.word
                     && !f.ty.is_float()
                 {
                     f.to = Some(*to);
-                    f.ty = crate::tree::INT;
+                    f.ty = Ty::Int(g.word, true);
                     out.layouts[*l].plain = None;
                 }
             }
@@ -556,9 +560,9 @@ impl Types {
             Expr::Local(v, 0) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => vars.get(v).copied(),
             Expr::This => self.class(s.entry),
             Expr::Global(a) => self.globals.get(a).copied(),
-            Expr::Cast(t, x) if t.size() == 4 && !t.is_float() => self.points(x, s, vars, more),
+            Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
             Expr::Call(c) => self.gives.get(&callee(c)?).copied(),
-            Expr::At(t, a) if t.size() == 4 && !t.is_float() => {
+            Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
                     return vars.get(&v).copied();
                 }
@@ -597,8 +601,12 @@ struct Locals<'a> {
 impl Locals<'_> {
     /// Along assignments, both ways, and from what's passed on.
     fn spread(&mut self) {
-        let kept: Vec<bool> =
-            self.s.vars.iter().map(|v| (v.role == Role::Local && v.ty.size() == 4 && !v.ty.is_float()) || matches!(v.role, Role::Object(_))).collect();
+        let kept: Vec<bool> = self
+            .s
+            .vars
+            .iter()
+            .map(|v| (v.role == Role::Local && v.ty.size() == self.t.word && !v.ty.is_float()) || matches!(v.role, Role::Object(_)))
+            .collect();
         for _ in 0..6 {
             let mut found: Vec<(Var, usize)> = Vec::new();
             {

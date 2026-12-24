@@ -1,0 +1,154 @@
+//! Compile samples, take their names away, decompile them, compile the result with the same compiler
+//! and flags, and compare: `samples <manifest.json> <out folder> "<flags>" <sample>...`.
+//! `-I` for the samples' own headers may be among the flags; the result is compiled without it.
+
+use craft_anything_decompile::any::{Any, Near, lifter, mode};
+use craft_anything_decompile::laid::{self, Laid};
+use craft_anything_decompile::language::{Language, PLAIN};
+use craft_anything_decompile::maker::{Maker, Unit};
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+
+struct Done {
+    name: String,
+    near: Option<Near>,
+    /// Why there's nothing to compare.
+    why: String,
+}
+
+fn first_line(s: &str) -> String {
+    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !l.trim().is_empty()));
+    l.unwrap_or("").chars().take(200).collect()
+}
+
+fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done> {
+    let names: Vec<(u32, String)> = original.functions.iter().map(|f| (f.at, f.name.clone())).collect();
+    let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
+    let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, why: why.to_string() }).collect::<Vec<_>>();
+    let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
+    // Every GCC and Clang since 3 has a name for it.
+    let size = match (maker.family.as_str(), original.processor) {
+        ("msvc", "x64" | "arm64") => "unsigned __int64",
+        (_, "x64" | "arm64") => "__SIZE_TYPE__",
+        _ => "unsigned int",
+    };
+    let never = if maker.family == "msvc" || maker.id.starts_with("msvc") {
+        // Known since Visual C++ 6.
+        if maker.id.starts_with("msvc4") || maker.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
+    } else if maker.id.contains("gcc") || maker.id.contains("clang") || maker.id.contains("agbcc") {
+        ("", " __attribute__((noreturn))")
+    } else {
+        ("", "")
+    };
+    let language = if maker.int64 {
+        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
+    } else {
+        Language { size, never, ..PLAIN }
+    };
+    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let written = any.decompile(&l);
+    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
+    let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
+    let mut done = Vec::new();
+    for w in written {
+        let mut d = Done { name: name(w.entry), near: None, why: String::new() };
+        let safe: String = d.name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' }).take(80).collect();
+        let file = out.join(format!("{safe}.c"));
+        match w.text {
+            Err(e) => d.why = format!("not written: {e}"),
+            Ok(text) => {
+                let mut text = text;
+                match made.next().unwrap_or(Err("not compiled".into())) {
+                    Err(e) => d.why = format!("doesn't compile: {}", first_line(&e)),
+                    Ok(b) => match laid::read(&b).ok().and_then(|l| l.into_iter().next()) {
+                        None => d.why = "its object can't be read".into(),
+                        Some(m) => {
+                            let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
+                            d.near = at.and_then(|a| any.compare(w.entry, &m, a, &l));
+                            if d.near.is_none() {
+                                d.why = "it isn't in its object".into();
+                            }
+                        }
+                    },
+                }
+                text.push_str(&format!("\n// {} {:?} {}\n", d.name, d.near, d.why));
+                let _ = std::fs::write(file, text);
+            }
+        }
+        done.push(d);
+    }
+    done
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [manifest, out, flags, samples @ ..] = &args[..] else {
+        eprintln!("samples <manifest.json> <out folder> \"<flags>\" <sample>...");
+        std::process::exit(2);
+    };
+    let maker = match Maker::read(Path::new(manifest)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let all: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+    let own: Vec<String> = all.iter().filter(|f| !f.starts_with("-I") && !f.starts_with("/I")).cloned().collect();
+    let out = std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out));
+    let units: Vec<Unit> =
+        samples.iter().filter_map(|s| Some(Unit { text: std::fs::read_to_string(s).ok()?, cpp: Path::new(s).extension().is_some_and(|e| e != "c") })).collect();
+    let objects = maker.compile(&units, &all, &out.join("work"));
+    let results: Vec<(String, Vec<Done>)> = samples
+        .par_iter()
+        .zip(objects)
+        .map(|(s, o)| {
+            let stem = Path::new(s).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            let folder = out.join(&stem);
+            let _ = std::fs::create_dir_all(&folder);
+            let done = match o {
+                Err(e) => vec![Done { name: format!("({stem})"), near: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
+                Ok(b) => match laid::read(&b) {
+                    Err(e) => vec![Done { name: format!("({stem})"), near: None, why: format!("sample's object can't be read: {e}") }],
+                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, &own, &folder)).collect(),
+                },
+            };
+            (stem, done)
+        })
+        .collect();
+    let mut total = (0, 0, 0, 0.0, 0);
+    let mut lines = String::new();
+    let mut whys: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (stem, done) in &results {
+        let (mut exact, mut built, mut share) = (0, 0, 0.0);
+        for d in done {
+            let n = d.near.clone().unwrap_or_default();
+            exact += usize::from(n.exact);
+            built += usize::from(d.near.is_some());
+            share += n.share;
+            total.4 += if n.exact { n.instructions } else { 0 };
+            if !d.why.is_empty() {
+                *whys.entry(d.why.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()).or_default() += 1;
+            }
+            lines.push_str(&format!("{stem}\t{}\t{}\t{:.3}\t{}\t{}\n", d.name, if n.exact { "exact" } else { "-" }, n.share, n.instructions, d.why));
+        }
+        println!("{stem}: {} functions, {built} built, {exact} exact, {:.1}% alike", done.len(), 100.0 * share / done.len().max(1) as f64);
+        total = (total.0 + done.len(), total.1 + built, total.2 + exact, total.3 + share, total.4);
+    }
+    let _ = std::fs::write(out.join("results.tsv"), lines);
+    println!(
+        "{} {flags}: {} functions, {} built, {} exact ({:.1}%, {} instructions), {:.1}% alike",
+        maker.id,
+        total.0,
+        total.1,
+        total.2,
+        100.0 * total.2 as f64 / total.0.max(1) as f64,
+        total.4,
+        100.0 * total.3 / total.0.max(1) as f64
+    );
+    let mut whys: Vec<_> = whys.into_iter().collect();
+    whys.sort_by_key(|w| std::cmp::Reverse(w.1));
+    for (w, n) in whys.iter().take(12) {
+        println!("  {n} x {w}");
+    }
+}

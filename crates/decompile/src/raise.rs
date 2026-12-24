@@ -153,13 +153,15 @@ pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
     let zero = s.raw(Kind::Undef, Vec::new(), 4, s.entry, 0);
     let mut gives = match proto.gives {
         Gives::Float => Some(Ty::Float(4)),
+        Gives::Real(n) => Some(Ty::Float(n)),
         Gives::Long => Some(Ty::Int(8, true)),
         Gives::Int(1) => Some(Ty::Int(1, true)),
         Gives::Int(2) => Some(Ty::Int(2, true)),
+        Gives::Int(8) => Some(Ty::Int(8, true)),
         Gives::Int(_) => Some(INT),
         Gives::Nothing => None,
     };
-    if gives.is_none() || gives == Some(Ty::Int(1, true)) {
+    if !proto.sure && (gives.is_none() || gives == Some(Ty::Int(1, true))) {
         let guess = leaves(s);
         if gives.is_some() && guess == Some(INT) {
             gives = guess;
@@ -924,13 +926,26 @@ impl<'a> Raise<'a> {
 
     fn constant(&self, c: u64, size: u32) -> Expr {
         let v = signed(c, size);
-        if size == 4 {
+        if size == 4 || size == 8 && c >> 32 == 0 && self.p.wide {
             let a = c as u32;
             if a >= self.p.image.base + 0x1000 && self.p.image.mapped(a) {
-                return self.address(a);
+                return self.wide(self.address(a), size);
             }
         }
         Expr::Num(v, Ty::Int(size.min(8), true))
+    }
+
+    /// An address as the number of eight bytes it is where addresses have so many.
+    fn wide(&self, e: Expr, size: u32) -> Expr {
+        if size == 8 && self.p.wide { Expr::Cast(Ty::Int(8, true), Box::new(e)) } else { e }
+    }
+
+    /// An address to look at: what it's a number of says nothing there.
+    fn spot(&self, id: Id) -> Expr {
+        match self.value(id) {
+            Expr::Cast(Ty::Int(8, true), e) if self.p.wide && e.is_address() => *e,
+            e => e,
+        }
     }
 
     /// What a number that's an address in the program is written as.
@@ -952,7 +967,7 @@ impl<'a> Raise<'a> {
             Kind::Phi => Expr::num(0),
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
             Kind::Entry(_) => Expr::num(0),
-            Kind::Stack(k) => self.place(*k),
+            Kind::Stack(k) => self.wide(self.place(*k), n.size),
             Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, true) }),
             Kind::Gave(l) => {
                 let c = self.node(n.ins[0]);
@@ -1005,7 +1020,7 @@ impl<'a> Raise<'a> {
         {
             return Expr::Real(v, size);
         }
-        Expr::At(ty, Box::new(self.value(n.ins[0])))
+        Expr::At(ty, Box::new(self.spot(n.ins[0])))
     }
 
     fn real(&self, a: u32, size: u32) -> Option<f64> {
@@ -1118,6 +1133,8 @@ impl<'a> Raise<'a> {
                 }
                 IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
                 IntOp::Borrow => two(Bin::Lt),
+                // With `or` around it, it moves bits and isn't a multiplication.
+                IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => two(Bin::Shl),
                 IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| two(Bin::Shl)),
                 IntOp::ShiftRight(s) => {
                     let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
@@ -1297,7 +1314,8 @@ impl<'a> Raise<'a> {
         let mut args: Vec<Expr> = ins.map(|i| self.value(i)).collect();
         let gives = match c.proto.gives {
             Gives::Float => Ty::Float(4),
-            Gives::Long => Ty::Int(8, true),
+            Gives::Real(n) => Ty::Float(n),
+            Gives::Long | Gives::Int(8) => Ty::Int(8, true),
             _ if !self.uses_result(n) => Ty::Void,
             Gives::Int(1) => Ty::Int(1, true),
             Gives::Int(2) => Ty::Int(2, true),
@@ -1472,6 +1490,9 @@ impl<'a> Raise<'a> {
 
     fn long(&self, eax: Id, edx: Id) -> Expr {
         let (lo, hi) = (self.node(eax), self.node(edx));
+        if lo.size == 8 {
+            return self.value(eax);
+        }
         if let (Kind::Gave(_), Kind::Gave(_)) = (&lo.kind, &hi.kind)
             && lo.ins == hi.ins
         {
@@ -1498,6 +1519,12 @@ impl<'a> Raise<'a> {
         })
     }
 
+    /// Whether something puts a value's bits together with others.
+    fn in_bits(&self, n: &Node) -> bool {
+        let bits = |x: &Node| matches!(x.kind, Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Or | BoolOp::Xor))));
+        self.s.nodes.iter().any(|x| bits(x) && x.ins.iter().any(|i| std::ptr::eq(self.node(*i), n)))
+    }
+
     fn fill(&self, n: &Node) -> Stmt {
         // `memset` takes the byte that's repeated.
         let v = match self.arg(n, 1) {
@@ -1510,6 +1537,20 @@ impl<'a> Raise<'a> {
 
     fn arguments(&mut self, proto: &Proto) -> Vec<(Ty, Option<Var>)> {
         let mut out = Vec::new();
+        for a in &proto.params {
+            let object = self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2);
+            if let Some(v) = object {
+                self.vars[v].role = Role::Param(out.len() as u32);
+            }
+            let v = object.or_else(|| self.params.get(&a.slot).copied());
+            let ty = if a.float { Ty::Float(a.size) } else { Ty::Int(a.size, true) };
+            let n = out.len();
+            out.push(match self.argument(v, n) {
+                (_, None) => (ty, None),
+                (_, v) if object.is_some() => (ty, v),
+                known => known,
+            });
+        }
         if proto.convention == Convention::Fast {
             for r in [self.s.regs.ecx, self.s.regs.edx] {
                 let v = self.params.get(&-(r as i32)).copied();

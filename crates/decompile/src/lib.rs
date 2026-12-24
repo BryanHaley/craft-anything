@@ -1,13 +1,23 @@
 //! Craft Anything's matching decompiler: machine code to P-code to source that the original's own
 //! compiler turns back into the same instructions, with no AI.
 
+pub mod abi;
+pub mod any;
 pub mod asm;
 pub mod compiler;
+pub mod copies;
 pub mod facts;
+pub mod field;
 pub mod first;
+pub mod flow;
+pub mod front;
 pub mod guard;
 pub mod image;
+pub mod laid;
+pub mod language;
+pub mod maker;
 pub mod moves;
+pub mod narrow;
 pub mod object;
 pub mod pcode;
 pub mod print;
@@ -25,6 +35,7 @@ pub mod ssa;
 pub mod structure;
 pub mod tree;
 pub mod types;
+pub mod weave;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;

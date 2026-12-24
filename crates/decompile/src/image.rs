@@ -21,7 +21,8 @@ pub struct Import {
     pub name: String,
 }
 
-/// A 32-bit Windows program.
+/// A program laid out in memory: a 32-bit Windows one, or an object file's sections at addresses
+/// made up for them ([`crate::laid`]).
 #[derive(Debug, Clone, Default)]
 pub struct Image {
     pub data: Vec<u8>,
@@ -33,6 +34,8 @@ pub struct Image {
     pub exports: BTreeMap<u32, String>,
     /// Places holding an address, where the file still says so.
     pub relocs: BTreeSet<u32>,
+    /// Numbers are kept highest byte first.
+    pub big: bool,
 }
 
 pub(crate) fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -159,7 +162,8 @@ impl Image {
     }
 
     pub fn u32(&self, va: u32) -> Option<u32> {
-        u32_at(self.read(va, 4)?, 0)
+        let v = u32_at(self.read(va, 4)?, 0)?;
+        Some(if self.big { v.swap_bytes() } else { v })
     }
 
     pub fn cstr(&self, va: u32) -> Option<String> {

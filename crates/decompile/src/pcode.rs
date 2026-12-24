@@ -61,6 +61,16 @@ pub const PROCESSORS: &[Processor] = &[
     Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1" },
     Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP" },
     Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp" },
+    Processor { name: "mipsel", definition: file!("mips32le.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: false, word: 4, stack: "sp" },
+    Processor { name: "sh", definition: file!("SuperH4_be.sla"), settings: include_str!("../sleigh/SuperH4.pspec"), big_endian: true, word: 4, stack: "r15" },
+    Processor {
+        name: "shel",
+        definition: file!("SuperH4_le.sla"),
+        settings: include_str!("../sleigh/SuperH4.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "r15",
+    },
 ];
 
 /// The processor of that name.

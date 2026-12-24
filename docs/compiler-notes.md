@@ -15,6 +15,10 @@ Sources, cited as **E** (Eilam, *Reversing*, 2005), **Y** (Yurichev, *Reverse En
 5. Count separately: exact, near, not decompiled, hand-written, protected, library. Hand-written and protected code are never failures to match and never successes.
 6. **The result always builds with the original compiler**: every file compiles with the detected or stated version and flags, in that version's dialect (no newer syntax for an old compiler), and the whole project links. A function that cannot be decompiled, or is hand-written, keeps its original assembly, in a form that toolchain can build or link, and is reported as such. Never leave out a function or put an empty one in its place.
 7. **The result should also behave like the original.** Only a full match proves that, and the AI pass finishes the match, so report behaviour as "checked" or "not checked" and never as proved. A candidate that computes something different is worse than a plain one that is right: when nothing matches, prefer the candidate that agrees with the original.
+8. **The target is a program, a shared library or a static library, and the result is the same kind.**
+   - Shared (DLL, `.so`, `.dylib`, a console or phone module): keep the export names, ordinals, forwarders and entry function, and link against the same imports. Position-independent code is read as plain globals and calls.
+   - Static (`.a`, `.lib`): one source file per member, rebuilt under the same member name and order, with the same public, weak and shared (COMDAT) symbols. Nothing is linked, so names, sizes and relocations come from the member itself.
+   - To check behaviour, call the original and the rebuilt library from the same small program.
 
 ## 2. Which compiler made this?
 
@@ -196,3 +200,9 @@ All flag combinations cannot be run. For each compiler version:
 ## 11. Pages not to trust
 
 The text of these listings is scrambled in the PDFs; look at the page itself first: Y listings 18.12, 19.9, 21.6, 21.11, 44, 53.3, 53.4; E tables A.1-A.4 and B.1, figures A.11, A.12, B.1, B.2, C.5, C.6, and the constructor listings around E 585.
+
+## Samples that were looked at
+
+`samples/index.json` marks some programs as held: they are measured, never tuned on. lz4 was marked
+so, but its misses were read while the first x64 rules were written (2026-12-24). Leave it out of
+held-out numbers.

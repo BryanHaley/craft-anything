@@ -12,6 +12,7 @@ use crate::guard::{Act, Guard, Place};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate, signed};
 use crate::program::{Function, Program, table_of};
 use crate::shape::{Convention, Gives, Proto, Shape, Shapes, Target, call_target};
+use crate::weave::Weave;
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -142,7 +143,7 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
-    moved: Vec<Id>,
+    pub moved: Vec<Id>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,19 +218,38 @@ struct Build<'a> {
     shapes: &'a Shapes,
     shape: &'a Shape,
     lifted: &'a [Vec<Op>],
-    s: Ssa,
-    here: usize,
-    sealed: Vec<bool>,
-    filled: Vec<bool>,
-    waiting: Vec<Vec<(Loc, Id)>>,
-    /// Slots that hold eight bytes.
-    wide: BTreeSet<i32>,
+    weave: Weave,
     /// The stack's addresses that are used for something besides a load or a store.
     escapes: BTreeSet<i32>,
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
     guard: Option<&'a Guard>,
+}
+
+impl std::ops::Deref for Build<'_> {
+    type Target = Weave;
+
+    fn deref(&self) -> &Weave {
+        &self.weave
+    }
+}
+
+impl std::ops::DerefMut for Build<'_> {
+    fn deref_mut(&mut self) -> &mut Weave {
+        &mut self.weave
+    }
+}
+
+/// How many bytes a register has, by its place in SLEIGH's register space.
+fn width(regs: &Regs, r: u32) -> u32 {
+    match r {
+        r if r < 0x20 => 4,
+        r if r.wrapping_sub(regs.st0) < 8 * ST_STEP => 10,
+        r if r == regs.fs => 4,
+        r if (regs.status & !0xf..regs.st0).contains(&r) => 2,
+        _ => 1,
+    }
 }
 
 /// Build a function's linked P-code.
@@ -263,19 +283,13 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             kept: BTreeMap::new(),
             moved: Vec::new(),
         };
-        let n = blocks.len();
         let mut b = Build {
             p,
             f,
             shapes,
             shape,
             lifted: &lifted,
-            s,
-            here: 0,
-            sealed: vec![false; n],
-            filled: vec![false; n],
-            waiting: vec![Vec::new(); n],
-            wide: wide.clone(),
+            weave: Weave::new(s, wide.clone(), Box::new(width)),
             escapes: BTreeSet::new(),
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
@@ -290,7 +304,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
         if round == 2 || (next == objects && more == wide) {
             let looked_at = std::mem::take(&mut b.looked_at);
             b.s.zeroed.retain(|k| !looked_at.contains(k));
-            return Some(b.s);
+            return Some(b.weave.s);
         }
         objects = next;
         wide = more;
@@ -415,6 +429,10 @@ impl Ssa {
     }
 
     fn compares(&self, addr: u32) -> bool {
+        // Without the instructions, a difference that's only looked at is taken for one.
+        if self.code.is_empty() {
+            return true;
+        }
         let k = self.code.partition_point(|i| i.ip32() < addr);
         self.code.get(k).is_some_and(|i| i.ip32() == addr && matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test))
     }
@@ -449,6 +467,13 @@ impl Ssa {
         id
     }
 
+    /// Whether both are the same address on the stack. Visual C++'s x86 code was measured without
+    /// this, and keeps some such addresses in variables of their own.
+    fn same_place(&self, a: Id, b: Id) -> bool {
+        let (a, b) = (self.node(a), self.node(b));
+        self.code.is_empty() && matches!(a.kind, Kind::Stack(_)) && a.kind == b.kind && a.size == b.size
+    }
+
     /// One step: another node to use instead, `id` itself when it was changed in place, `None`
     /// when there's nothing to do.
     fn simpler(&mut self, id: Id) -> Option<Id> {
@@ -459,7 +484,9 @@ impl Ssa {
             Kind::Phi => {
                 let mut other = ins.iter().copied().filter(|i| *i != id);
                 let first = other.next()?;
-                return other.all(|o| o == first || (self.constant(o).is_some() && self.constant(o) == self.constant(first))).then_some(first);
+                return other
+                    .all(|o| o == first || self.same_place(o, first) || (self.constant(o).is_some() && self.constant(o) == self.constant(first)))
+                    .then_some(first);
             }
             Kind::Op(op) => op,
             _ => return None,
@@ -758,9 +785,10 @@ impl Ssa {
         self.derived(OpCode::Subpiece, vec![x, k], size, like)
     }
 
-    fn stack(&mut self, k: i32, like: Id) -> Id {
+    pub fn stack(&mut self, k: i32, like: Id) -> Id {
         let (addr, block, at) = (self.nodes[like as usize].addr, self.nodes[like as usize].block, self.nodes[like as usize].at);
-        let id = self.raw(Kind::Stack(k), Vec::new(), 4, addr, block);
+        let size = if self.nodes[like as usize].size == 8 { 8 } else { 4 };
+        let id = self.raw(Kind::Stack(k), Vec::new(), size, addr, block);
         self.nodes[id as usize].at = at;
         id
     }
@@ -1121,176 +1149,13 @@ impl Ssa {
 
 impl Build<'_> {
     fn run(&mut self) {
-        // Reverse postorder, so most values are known before they're asked for.
-        let n = self.s.blocks.len();
-        let (mut order, mut seen) = (Vec::new(), vec![false; n]);
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some((b, k)) = stack.pop() {
-            match self.s.blocks[b].succs.get(k).copied() {
-                Some(t) => {
-                    stack.push((b, k + 1));
-                    if !seen[t] {
-                        seen[t] = true;
-                        stack.push((t, 0));
-                    }
-                }
-                None => order.push(b),
-            }
-        }
-        order.reverse();
-        for b in order {
+        for b in self.order() {
             self.try_seal();
             self.here = b;
             self.block(b);
             self.filled[b] = true;
         }
         self.try_seal();
-    }
-
-    fn try_seal(&mut self) {
-        for b in 0..self.sealed.len() {
-            if !self.sealed[b] && self.s.blocks[b].preds.iter().all(|p| self.filled[*p]) && (b == 0 || !self.s.blocks[b].preds.is_empty()) {
-                self.sealed[b] = true;
-                for (l, phi) in std::mem::take(&mut self.waiting[b]) {
-                    self.finish(b, l, phi);
-                }
-            }
-        }
-    }
-
-    fn size_of(&self, l: Loc) -> u32 {
-        match l {
-            Loc::Reg(r) if r < 0x20 => 4,
-            Loc::Reg(r) if r.wrapping_sub(self.s.regs.st0) < 8 * ST_STEP => 10,
-            Loc::Reg(r) if r == self.s.regs.fs => 4,
-            Loc::Reg(r) if (self.s.regs.status & !0xf..self.s.regs.st0).contains(&r) => 2,
-            Loc::Reg(_) => 1,
-            Loc::Slot(k) if self.wide.contains(&k) => 8,
-            Loc::Slot(_) => 4,
-        }
-    }
-
-    fn write(&mut self, b: usize, l: Loc, v: Id) {
-        self.s.at_end[b].insert(l, v);
-    }
-
-    fn read(&mut self, b: usize, l: Loc) -> Id {
-        if let Some(v) = self.s.at_end[b].get(&l) {
-            return self.s.resolve(*v);
-        }
-        let (size, addr) = (self.size_of(l), self.s.blocks[b].start);
-        let v = if !self.sealed[b] {
-            let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
-            self.waiting[b].push((l, phi));
-            self.s.blocks[b].phis.push(phi);
-            phi
-        } else if b == 0 && self.s.blocks[0].preds.is_empty() {
-            self.entry_value(l, size)
-        } else if b != 0 && self.s.blocks[b].preds.len() == 1 {
-            let p = self.s.blocks[b].preds[0];
-            self.read(p, l)
-        } else {
-            let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
-            self.s.blocks[b].phis.push(phi);
-            self.write(b, l, phi);
-            self.finish(b, l, phi)
-        };
-        self.write(b, l, v);
-        v
-    }
-
-    fn entry_value(&mut self, l: Loc, size: u32) -> Id {
-        let addr = self.f.entry;
-        let kind = match l {
-            Loc::Reg(r) if r == self.s.regs.esp => Kind::Stack(0),
-            Loc::Slot(k) if k < 0 => Kind::Undef,
-            _ => Kind::Entry(l),
-        };
-        let id = self.s.raw(kind, Vec::new(), size, addr, 0);
-        self.s.nodes[id as usize].at = 0;
-        id
-    }
-
-    fn finish(&mut self, b: usize, l: Loc, phi: Id) -> Id {
-        let preds = self.s.blocks[b].preds.clone();
-        let mut ins = Vec::new();
-        if b == 0 {
-            // The entry is also jumped back to.
-            let size = self.size_of(l);
-            ins.push(self.entry_value(l, size));
-        }
-        for p in preds {
-            ins.push(self.read(p, l));
-        }
-        self.s.nodes[phi as usize].ins = ins;
-        phi
-    }
-
-    fn put(&mut self, kind: Kind, ins: Vec<Id>, size: u32, addr: u32) -> Id {
-        let id = self.s.raw(kind, ins, size, addr, self.here as u32);
-        self.s.simplify(id)
-    }
-
-    fn effect(&mut self, kind: Kind, ins: Vec<Id>, size: u32, addr: u32) -> Id {
-        let id = self.s.raw(kind, ins, size, addr, self.here as u32);
-        self.s.blocks[self.here].effects.push(id);
-        id
-    }
-
-    fn object_at(&self, k: i32) -> bool {
-        self.s.objects.iter().any(|(a, b)| k >= *a && k < *b)
-    }
-
-    /// The slot a stack address is in, and how far into it.
-    fn slot(&self, k: i32) -> (Loc, u32) {
-        if self.wide.contains(&k) {
-            return (Loc::Slot(k), 0);
-        }
-        let w = k.div_euclid(4) * 4;
-        if self.wide.contains(&(w - 4)) && !self.wide.contains(&w) {
-            return (Loc::Slot(w - 4), (k - w + 4) as u32);
-        }
-        (Loc::Slot(w), (k - w) as u32)
-    }
-
-    fn part(&mut self, v: Id, k: u32, size: u32, addr: u32) -> Id {
-        if k == 0 && self.s.nodes[v as usize].size == size {
-            return v;
-        }
-        let c = self.put(Kind::Const(u64::from(k)), Vec::new(), 4, addr);
-        self.put(Kind::Op(OpCode::Subpiece), vec![v, c], size, addr)
-    }
-
-    fn get(&mut self, l: Loc, k: u32, size: u32, addr: u32) -> Id {
-        let whole = self.read(self.here, l);
-        let full = self.s.nodes[whole as usize].size;
-        if k + size > full {
-            return self.put(Kind::Undef, Vec::new(), size, addr);
-        }
-        self.part(whole, k, size, addr)
-    }
-
-    fn set(&mut self, l: Loc, k: u32, v: Id, addr: u32) {
-        let full = self.size_of(l);
-        let size = self.s.nodes[v as usize].size;
-        if k == 0 && size == full {
-            return self.write(self.here, l, v);
-        }
-        if k + size > full {
-            return;
-        }
-        let old = self.read(self.here, l);
-        let mut out = v;
-        if k > 0 {
-            let low = self.part(old, 0, k, addr);
-            out = self.put(Kind::Op(OpCode::Piece), vec![out, low], k + size, addr);
-        }
-        if k + size < full {
-            let high = self.part(old, k + size, full - k - size, addr);
-            out = self.put(Kind::Op(OpCode::Piece), vec![high, out], full, addr);
-        }
-        self.write(self.here, l, out);
     }
 
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
@@ -1390,13 +1255,14 @@ impl Build<'_> {
             let r = self.s.regs;
             for l in [r.eax, r.ecx, r.edx] {
                 let v = self.put(Kind::Undef, Vec::new(), 4, addr);
-                self.write(self.here, Loc::Reg(l), v);
+                self.keep(Loc::Reg(l), v);
             }
         }
     }
 
     fn block(&mut self, b: usize) {
         let range = self.s.blocks[b].code.clone();
+        let regs = self.s.regs;
         let hand = crate::asm::stretches(&self.s.code[range.clone()]);
         for k in range.clone() {
             let i = self.s.code[k];
@@ -1410,11 +1276,11 @@ impl Build<'_> {
             // The stack pointer is known from the shape, whatever calls did to it.
             if let Some(d) = self.shape.depth.get(&addr) {
                 let v = self.put(Kind::Stack(*d), Vec::new(), 4, addr);
-                self.write(b, Loc::Reg(self.s.regs.esp), v);
+                self.keep(Loc::Reg(regs.esp), v);
             }
             if let Some(d) = self.shape.frame.get(&addr) {
                 let v = self.put(Kind::Stack(*d), Vec::new(), 4, addr);
-                self.write(b, Loc::Reg(self.s.regs.ebp), v);
+                self.keep(Loc::Reg(regs.ebp), v);
             }
             match i.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
@@ -1440,7 +1306,6 @@ impl Build<'_> {
             self.instruction(k, &i, b);
         }
         let last = self.s.code[range.end - 1];
-        let regs = self.s.regs;
         match last.flow_control() {
             FlowControl::Return => {
                 let (eax, edx, st0) = (self.read(b, Loc::Reg(regs.eax)), self.read(b, Loc::Reg(regs.edx)), self.read(b, regs.st(0)));
@@ -1493,10 +1358,10 @@ impl Build<'_> {
                 let from = self.get(esi, 0, 4, addr);
                 let same = self.effect(Kind::Text(Text::Compare), vec![from, to, bytes], 1, addr);
                 let zf = self.flag(0x206);
-                self.write(self.here, zf, same);
+                self.keep(zf, same);
                 for l in [edi, esi] {
                     let u = self.put(Kind::Undef, Vec::new(), 4, addr);
-                    self.write(self.here, l, u);
+                    self.keep(l, u);
                 }
             }
             _ => {
@@ -1506,17 +1371,17 @@ impl Build<'_> {
                 let two = self.put(Kind::Const(2), Vec::new(), 4, addr);
                 let sum = self.put(Kind::Op(OpCode::Int(IntOp::Add)), vec![n, two], 4, addr);
                 let left = self.put(Kind::Op(OpCode::Int(IntOp::Negate)), vec![sum], 4, addr);
-                self.write(self.here, Loc::Reg(r.ecx), left);
+                self.keep(Loc::Reg(r.ecx), left);
                 let one = self.put(Kind::Const(1), Vec::new(), 4, addr);
                 let past = self.put(Kind::Op(OpCode::Int(IntOp::Add)), vec![n, one], 4, addr);
                 let end = self.put(Kind::Op(OpCode::Int(IntOp::Add)), vec![to, past], 4, addr);
-                self.write(self.here, edi, end);
+                self.keep(edi, end);
                 return true;
             }
         }
         if repeated {
             let zero = self.put(Kind::Const(0), Vec::new(), 4, addr);
-            self.write(self.here, Loc::Reg(r.ecx), zero);
+            self.keep(Loc::Reg(r.ecx), zero);
         }
         true
     }
@@ -1548,7 +1413,7 @@ impl Build<'_> {
             Mnemonic::Fptan => ("tan", 1),
             _ => return false,
         };
-        let mut st: Vec<Id> = (0..8).map(|n| self.read(self.here, regs.st(n))).collect();
+        let mut st: Vec<Id> = (0..8).map(|n| self.now(regs.st(n))).collect();
         let x = st.remove(0);
         let mut ins = vec![x];
         if takes == 2 {
@@ -1565,7 +1430,7 @@ impl Build<'_> {
             st.insert(0, one);
         }
         for (n, v) in st.into_iter().take(8).enumerate() {
-            self.write(self.here, regs.st(n as u32), v);
+            self.keep(regs.st(n as u32), v);
         }
         true
     }
@@ -1580,7 +1445,8 @@ impl Build<'_> {
         // Nothing needs the half of `eax` that the status word leaves as it was.
         if i.mnemonic() == Mnemonic::Fnstsw && i.op0_register() == Register::AX {
             let zero = self.put(Kind::Const(0), Vec::new(), 4, addr);
-            self.write(b, Loc::Reg(self.s.regs.eax), zero);
+            let l = Loc::Reg(self.s.regs.eax);
+            self.keep(l, zero);
         }
         let mut temps: HashMap<u64, Id> = HashMap::new();
         for o in &ops[k] {
@@ -1782,16 +1648,16 @@ impl Build<'_> {
         let id = self.effect(Kind::Call(Box::new(Callee { target, proto, slot, helper })), ins, 4, addr);
         for l in [regs.eax, regs.ecx, regs.edx] {
             let v = if l == regs.ecx { self.put(Kind::Undef, Vec::new(), 4, addr) } else { self.put(Kind::Gave(Loc::Reg(l)), vec![id], 4, addr) };
-            self.write(self.here, Loc::Reg(l), v);
+            self.keep(Loc::Reg(l), v);
         }
         // The floating-point stack: arguments taken off, the result put on.
-        let mut left: Vec<Id> = (floats..8).map(|n| self.read(self.here, regs.st(n))).collect();
+        let mut left: Vec<Id> = (floats..8).map(|n| self.now(regs.st(n))).collect();
         if gives == Gives::Float {
             let v = self.put(Kind::Gave(regs.st(0)), vec![id], 10, addr);
             left.insert(0, v);
         }
         for (n, v) in left.into_iter().take(8).enumerate() {
-            self.write(self.here, regs.st(n as u32), v);
+            self.keep(regs.st(n as u32), v);
         }
         id
     }
@@ -1855,7 +1721,7 @@ impl Build<'_> {
             }
         }
         let live = self.s.live();
-        for (id, n) in self.s.nodes.iter().enumerate() {
+        for (id, n) in self.weave.s.nodes.iter().enumerate() {
             if !live[id] {
                 continue;
             }
