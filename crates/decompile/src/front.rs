@@ -503,7 +503,10 @@ impl Front {
             if let (Some((_, n)), Some(pr)) = (TAKES.iter().find(count), out.get_mut(e))
                 && *n <= self.ints.len()
             {
-                pr.params = (0..*n).map(|k| Param { slot: self.slot(k, false), size: self.abi.pointer.unwrap_or(self.abi.word), float: false }).collect();
+                let address = self.abi.pointer.unwrap_or(self.abi.word);
+                // Those that look for a byte or fill with one take it as a number.
+                let size = |k: usize| if k == 1 && ["memset", "memchr", "strchr", "strrchr"].contains(&name.trim_start_matches('_')) { 4 } else { address };
+                pr.params = (0..*n).map(|k| Param { slot: self.slot(k, false), size: size(k), float: false }).collect();
                 pr.agreed = true;
             }
         }
