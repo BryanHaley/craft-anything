@@ -4,9 +4,9 @@
 //! on FDNY; this is a compile. It is a guide for the permuter's search: what a function comes to
 //! counts only from the hybrid build, which also shows what it does to the others.
 
-use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, object_name};
+use super::hybrid::{Function, Steps, compile_steps, defined_in, load_manifest, load_record, make_external, object_name, static_ones};
 use super::small_model::{
-    Next, by_itself, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, only_at_the_start, parse_answer, put_first, splice_text,
+    Next, as_compiled, call_by_name, declare_missing, declare_variable, leave_to_headers, names_of, only_at_the_start, parse_answer, put_first, splice_text,
 };
 use super::{Layout, Runs, run_env};
 use crate::tools::native_common::disasm_err;
@@ -68,6 +68,9 @@ pub struct Quick {
     declarations_first: bool,
     /// It is compiled without the split's other functions' bodies.
     alone: bool,
+    /// It is compiled static, and the others that are.
+    is_static: bool,
+    statics: Vec<String>,
     cancel: Cancel,
 }
 
@@ -86,6 +89,11 @@ impl Quick {
         let within_split =
             source.strip_prefix(folder).map(Path::to_path_buf).map_err(|_| ToolError::invalid("The function's file isn't in the split's folder."))?;
         let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| ToolError::io(p.display(), e));
+        let mut statics = static_ones(folder, &rec);
+        let own_asm = std::fs::read_to_string(folder.join(&next.asm_file)).unwrap_or_default();
+        // One without C yet isn't among those.
+        let is_static = rec.compiler.family == "msvc" && !super::inlined::chosen_registers(&own_asm).is_empty();
+        statics.remove(&next.entry);
         // The original's side: the function as assembled in the moved build.
         let moved = folder.join(Layout::Moved.dir()).join("out.elf");
         let bytes = std::fs::read(&moved).map_err(|e| ToolError::io(moved.display(), e))?;
@@ -131,6 +139,8 @@ impl Quick {
             theirs: OnceLock::new(),
             declarations_first: only_at_the_start(folder, next),
             alone: rec.functions.iter().any(|f| f.entry == next.entry && f.alone),
+            is_static,
+            statics: statics.into_values().collect(),
             cancel,
         };
         for n in 0..workers.max(1) {
@@ -194,7 +204,8 @@ impl Quick {
         let (source, header, _) = splice_text(&self.source, &self.header, &names, &self.asm_file, &answer)?;
         // As the build compiles it.
         let own: Vec<&str> = names.iter().map(String::as_str).collect();
-        std::fs::write(&c.source, by_itself(&source, &own).filter(|_| alone).unwrap_or(source)).ok()?;
+        let others: Vec<&str> = self.statics.iter().map(String::as_str).collect();
+        std::fs::write(&c.source, as_compiled(&source, &own, alone, self.is_static, &others).unwrap_or(source)).ok()?;
         std::fs::write(&c.header, header).ok()?;
         for (argv, runs, made) in &c.steps {
             let _ = std::fs::remove_file(self.folder.join(made));
@@ -203,7 +214,10 @@ impl Quick {
                 return None;
             }
         }
-        let bytes = std::fs::read(&c.object).ok()?;
+        let mut bytes = std::fs::read(&c.object).ok()?;
+        if self.is_static || !others.is_empty() {
+            make_external(&mut bytes, &own.iter().chain(&others).copied().collect::<Vec<_>>());
+        }
         let defined = defined_in(&bytes);
         let expected = if self.underscored { format!("_{}", answer.symbol) } else { answer.symbol.clone() };
         let symbol = object_name(&expected, &answer.symbol, &defined);

@@ -802,13 +802,22 @@ fn lookup_of(text: &str) -> Option<String> {
 }
 
 /// The source in an answer: its code block, marked as a language the lookup has or not marked;
-/// the longest when there are more.
+/// the longest when there are more. An answer that is C from its first line to its last brace
+/// needs no block round it: FDNY's Qwen4 left it out now and then.
 fn code_block(text: &str) -> Option<String> {
+    if !text.contains("```") {
+        let t = text.trim();
+        let first = t.lines().next().unwrap_or_default().trim_end();
+        let starts = first.starts_with(['#', '/']) || first.ends_with(['{', ';', ')', ',', '(', '/']);
+        let whole = starts && t.ends_with('}') && sm::items(t).iter().any(|i| i.kind == sm::Kind::Definition);
+        return whole.then(|| t.to_string());
+    }
     let mut best: Option<String> = None;
     let mut rest = text;
     while let Some(open) = rest.find("```") {
         let after = &rest[open + 3..];
-        let line_end = after.find('\n')?;
+        // A stray one at the very end opens nothing, and takes nothing from the block before it.
+        let Some(line_end) = after.find('\n') else { break };
         let lang = after[..line_end].trim().to_ascii_lowercase();
         let body = &after[line_end + 1..];
         let close = body.find("```").unwrap_or(body.len());
@@ -1145,7 +1154,11 @@ pub(super) struct Tried {
 /// 11: and in the differences an answer is told.
 /// 12: a conversation that is getting nearer isn't started over; for those near a match.
 /// 13: that /GS's check of the stack is the compiler's, and what makes it; for those with one.
-const BRIEF: u32 = 13;
+/// 14: which parameters come in registers the compiler chose, and the library functions it wrote
+/// out in place; for those with either.
+const BRIEF: u32 = 14;
+/// The last of those that said more of the functions that check their stack.
+const CHECK_BRIEF: u32 = 13;
 /// The last of those that said more of the functions near a match.
 const NEAR_BRIEF: u32 = 12;
 /// The last of those that said more of the functions that call other libraries.
@@ -2001,7 +2014,9 @@ impl Worker {
                     .collect();
                 let library: Vec<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < LIBRARY_BRIEF)).collect();
                 let mut again = sm::call_other_libraries(&split.folder, &library);
-                again.extend(sm::check_their_stack(&split.folder, &older));
+                let unchecked: Vec<u64> = older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < CHECK_BRIEF)).collect();
+                again.extend(sm::check_their_stack(&split.folder, &unchecked));
+                again.extend(sm::explained(&split.folder, &older));
                 // Those near a match go first: they are the likeliest to come to one.
                 let near: BTreeSet<u64> =
                     older.iter().copied().filter(|e| record.get(&format!("{e:#x}")).is_some_and(|t| t.brief < NEAR_BRIEF && left_near(t))).collect();
@@ -3388,6 +3403,11 @@ mod tests {
         assert_eq!(code_block("no code"), None);
         assert_eq!(lookup_of("LOOKUP: TCamera").as_deref(), Some("TCamera"));
         assert_eq!(lookup_of("```c\n// LOOKUP: x\n```"), None);
+        let stray = "```c\nint f(void) { return 1; }\n```\n\nIt returns 1.\n```";
+        assert_eq!(code_block(stray).as_deref(), Some("int f(void) { return 1; }\n"));
+        let bare = "typedef struct {\n    int a;\n} T;\n\nint f(T *t)\n{\n    return t->a;\n}";
+        assert_eq!(code_block(bare).as_deref(), Some(bare));
+        assert_eq!(code_block("I think f() is a loop {and a call}"), None);
     }
 
     /// A function has had its turns once matched, impossible, or given its sessions, unless the

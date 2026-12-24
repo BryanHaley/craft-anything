@@ -1289,16 +1289,70 @@ pub(super) fn compile_steps(folder: &Path, rec: &Record, f: &Function, stem: &st
     Ok(Steps { steps, object, env })
 }
 
-/// `f` with a source of its own under `stem` in which the split's other functions are only declared
-/// ([`super::small_model::by_itself`]), errors and lines told as its file's; `f` as it is where
-/// it isn't to be alone, or its file isn't the split's.
-fn by_itself(folder: &Path, f: &Function, symbol: &str, stem: &str) -> Result<Function, ToolError> {
-    if !f.alone {
+/// The functions of `rec` built from C whose compiler passed them arguments in registers it chose
+/// ([`super::inlined::chosen_registers`]), by entry, with their names in the C: each is compiled
+/// `static`. Only Visual C++ for x86 was seen to.
+pub(super) fn static_ones(folder: &Path, rec: &Record) -> BTreeMap<u64, String> {
+    if rec.compiler.family != "msvc" {
+        return BTreeMap::new();
+    }
+    let Ok(m) = load_manifest(folder) else { return BTreeMap::new() };
+    if !m.processor.eq_ignore_ascii_case("x86") {
+        return BTreeMap::new();
+    }
+    let chosen = |e: u64| {
+        let file = m.functions.iter().find(|x| x.entry == e).map(|x| folder.join(&x.file));
+        file.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|asm| !super::inlined::chosen_registers(&asm).is_empty())
+    };
+    rec.functions.iter().filter(|f| f.from == "c" && chosen(f.entry)).map(|f| (f.entry, f.symbol.clone())).collect()
+}
+
+/// Make the `static` functions a COFF object (`data`) defines under `names` external, as the
+/// linker and the score need them. How many were.
+pub(super) fn make_external(data: &mut [u8], names: &[&str]) -> usize {
+    const RECORD: usize = 18;
+    const STATIC: u8 = 3;
+    const EXTERNAL: u8 = 2;
+    let word = |d: &[u8], at: usize| d.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|v| usize::try_from(v).ok());
+    if data.get(..2) != Some(&[0x4c, 0x01]) {
+        return 0;
+    }
+    let (Some(table), Some(count)) = (word(data, 8), word(data, 12)) else { return 0 };
+    let Some(strings) = count.checked_mul(RECORD).and_then(|n| n.checked_add(table)) else { return 0 };
+    let (mut n, mut made) = (0, 0);
+    while n < count {
+        let at = table + n * RECORD;
+        let Some(symbol) = data.get(at..at + RECORD) else { break };
+        let long = symbol.starts_with(&[0; 4]).then(|| word(symbol, 4)).flatten();
+        let text = match long {
+            Some(off) => strings.checked_add(off).and_then(|s| data.get(s..)).unwrap_or_default(),
+            None => &symbol[..8],
+        };
+        let name = String::from_utf8_lossy(text.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+        let in_section = i16::from_le_bytes([symbol[12], symbol[13]]) > 0;
+        let auxiliary = usize::from(symbol[17]);
+        if symbol[16] == STATIC && in_section && names.contains(&super::small_model::bare_name(&name).as_str()) {
+            data[at + 16] = EXTERNAL;
+            made += 1;
+        }
+        n += 1 + auxiliary;
+    }
+    made
+}
+
+/// `f` with a source of its own under `stem`, as [`super::small_model::as_compiled`] makes it, with
+/// errors and lines told as its file's; `f` as it is where that changes nothing.
+fn by_itself(folder: &Path, rec: &Record, f: &Function, symbol: &str, stem: &str) -> Result<Function, ToolError> {
+    let statics = static_ones(folder, rec);
+    if !f.alone && statics.is_empty() {
         return Ok(f.clone());
     }
     let bare = symbol.trim_start_matches(['_', '@']).split('@').next().unwrap_or(symbol);
-    let alone = std::fs::read_to_string(&f.source).ok().and_then(|t| super::small_model::by_itself(&t, &[f.symbol.as_str(), symbol, bare]));
-    let Some(text) = alone else { return Ok(f.clone()) };
+    let others: Vec<&str> = statics.iter().filter(|(e, _)| **e != f.entry).map(|(_, n)| n.as_str()).collect();
+    let own = [f.symbol.as_str(), symbol, bare];
+    let made =
+        std::fs::read_to_string(&f.source).ok().and_then(|t| super::small_model::as_compiled(&t, &own, f.alone, statics.contains_key(&f.entry), &others));
+    let Some(text) = made else { return Ok(f.clone()) };
     let extension = Path::new(&f.source).extension().map_or_else(|| "c".into(), |e| e.to_string_lossy().into_owned());
     let own = folder.join(format!("{stem}.{extension}"));
     let named = f.source.replace('\\', "\\\\");
@@ -1346,7 +1400,7 @@ fn add_source_lines(
         let listing = format!("{stem}.cod");
         let (super::lookup::LineInfo::Listing(flags) | super::lookup::LineInfo::Dwarf(flags)) = info;
         let more: Vec<String> = flags.iter().map(|x| x.replace("{listing}", &listing)).collect();
-        let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, f, symbol, &stem)?, &stem, &more)?;
+        let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, rec, f, symbol, &stem)?, &stem, &more)?;
         let mut made = true;
         for (argv, r, _) in steps {
             made = made && run_env(&argv, &r, folder, &env, deadline, cancel)?.failed.is_none();
@@ -1413,7 +1467,7 @@ fn compile(
         ));
         return Ok(out);
     }
-    let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, f, symbol, &stem)?, &stem, &[])?;
+    let Steps { steps, object, env } = compile_steps(folder, rec, &by_itself(folder, rec, f, symbol, &stem)?, &stem, &[])?;
     let mut object = object;
     for (argv, r, made) in steps {
         let _ = std::fs::remove_file(folder.join(&made));
@@ -1436,6 +1490,13 @@ fn compile(
             out.failed = Some(why);
             return Ok(out);
         }
+    }
+    let statics = static_ones(folder, rec);
+    if !statics.is_empty()
+        && let Ok(mut data) = std::fs::read(folder.join(&object))
+        && make_external(&mut data, &statics.values().map(String::as_str).collect::<Vec<_>>()) > 0
+    {
+        write(&folder.join(&object), &data)?;
     }
     // Microsoft's objects are COFF: GNU objcopy turns them into ELF for the linker.
     let head = std::fs::read(folder.join(&object)).map(|b| b.get(..4).map(<[u8]>::to_vec).unwrap_or_default()).unwrap_or_default();
@@ -2549,9 +2610,16 @@ pub(super) fn calling_convention(asm: &str) -> Option<String> {
         .filter_map(|l| l.trim_start().strip_prefix("/*").and_then(|r| r.split_once("*/")).map(|(_, i)| i.trim().to_string()))
         .filter(|i| !i.is_empty())
         .map(|i| {
-            let (op, rest) = i.split_once(char::is_whitespace).unwrap_or((i.as_str(), ""));
+            let i = i.strip_prefix('{').and_then(|r| r.split_once('}')).map_or(i.as_str(), |(_, r)| r.trim());
+            let (op, rest) = i.split_once(char::is_whitespace).unwrap_or((i, ""));
             let op = op.trim_end_matches(".s").to_string();
             (op, operands(rest.trim()))
+        })
+        // What only fills space before a loop reads nothing: told by `lea (%ecx),%ecx` that it was
+        // __fastcall, FDNY's builder wrote sub_10005a40 so in seven of its eight answers.
+        .filter(|(op, a)| {
+            let same = a.len() == 2 && (a[0] == a[1] || a[0].trim_start_matches("0x0").trim_start_matches('0') == format!("({})", a[1]));
+            !(same && (op.starts_with("mov") || op.starts_with("lea")))
         })
         .collect();
     let pops = insns.iter().find(|(op, _)| op == "ret" || op == "retl").map(|(_, a)| {
@@ -2562,7 +2630,13 @@ pub(super) fn calling_convention(asm: &str) -> Option<String> {
     })?;
     // Whether ecx (c) and edx (d) are read before anything sets them, along the straight path.
     let mut input = [None::<bool>; 2];
+    let mut entering = true;
     for (op, args) in &insns {
+        // Pushed on the way in, before anything else is done, ecx only makes room for a local.
+        entering &= op.starts_with("push");
+        if entering && args.first().is_some_and(|a| a == "%ecx") {
+            continue;
+        }
         let mut reads = [false; 2];
         let mut writes = [false; 2];
         let pure_write =
@@ -2604,6 +2678,16 @@ pub(super) fn calling_convention(asm: &str) -> Option<String> {
         }
     }
     let (c, d) = (input[0] == Some(true), input[1] == Some(true));
+    let chosen = super::inlined::chosen_registers(asm);
+    if !chosen.is_empty() {
+        let mut regs: Vec<String> = [(c, "ecx"), (d, "edx")].iter().filter(|(r, _)| *r).map(|(_, n)| format!("%{n}")).collect();
+        regs.extend(chosen.iter().map(|r| format!("%{r}")));
+        return Some(format!(
+            "static in its author's file, where the compiler saw every call to it and passes arguments in registers it chose: it reads {} before anything sets {}, so each of those holds one of its parameters, besides any it reads from the stack. Write it as an ordinary function with a parameter for each, without a calling convention's keyword: Craft Anything has it compiled as static, and the compiler chooses the same way",
+            regs.join(" and "),
+            if regs.len() == 1 { "it" } else { "them" }
+        ));
+    }
     let stack =
         if pops > 0 { format!(", and pops {pops} bytes of stack arguments (`ret ${pops:#x}`)") } else { ", and has no stack arguments to pop".to_string() };
     let syntax = "In Microsoft's C the keyword goes after the return type and before the name, `int __fastcall f(int a, int b)`, in .c files as in .cpp.";
@@ -2629,7 +2713,7 @@ pub(super) fn calling_convention_of(path: &Path) -> Option<String> {
 }
 
 /// An instruction's operands, split at the commas outside parentheses.
-fn operands(text: &str) -> Vec<String> {
+pub(super) fn operands(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let (mut depth, mut cur) = (0i32, String::new());
     for ch in text.chars() {
@@ -2814,6 +2898,10 @@ mod tests {
         assert!(c.starts_with("__fastcall:") && c.contains("4 bytes"), "{c}");
         let cdecl = f("xor %ecx,%ecx\nmov 4(%esp),%edx\nmov (%edx),%eax\nadd %ecx,%eax\nret");
         assert!(calling_convention(&cdecl).unwrap_or_default().starts_with("__cdecl"));
+        let filled = f("push %ebp\nmov 8(%esp),%ebp\n{disp8} lea (%ecx),%ecx\nmov.s %edx,%edx\nmov 0x14(%ebp),%ecx\nmov %ecx,%edx\npop %ebp\nret");
+        assert!(calling_convention(&filled).unwrap_or_default().starts_with("__cdecl"), "padding reads nothing");
+        let room = f("push %ecx\nlea (%esp),%edx\npush %edx\ncall L_1\npop %ecx\nret");
+        assert!(calling_convention(&room).unwrap_or_default().starts_with("__cdecl"), "room for a local");
         let std = f("mov 4(%esp),%eax\nret $0x8");
         assert!(calling_convention(&std).unwrap_or_default().starts_with("__stdcall"));
         let this = f("mov (%ecx),%eax\nret");

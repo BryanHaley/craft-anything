@@ -394,6 +394,92 @@ pub(super) fn by_itself(text: &str, keep: &[&str]) -> Option<String> {
     Some(out)
 }
 
+/// The names of the parameters a function's `head` (its definition up to the body) gives, and the
+/// text between their parentheses; none where one has no name or they vary in number.
+fn parameters(head: &str) -> Option<(Vec<String>, String)> {
+    let head = strip_comments(head);
+    let close = head.rfind(')')?;
+    let mut depth = 0i32;
+    let open = head[..=close].char_indices().rev().find(|(_, c)| {
+        depth += match c {
+            ')' => 1,
+            '(' => -1,
+            _ => 0,
+        };
+        depth == 0
+    })?;
+    let text = head[open.0 + 1..close].split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text == "void" {
+        return Some((Vec::new(), "void".into()));
+    }
+    let (mut names, mut depth, mut from) = (Vec::new(), 0i32, 0usize);
+    for (i, c) in text.char_indices().chain([(text.len(), ',')]) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let one = &text[from..i];
+                from = (i + 1).min(text.len());
+                // `int (*done)(void *)` is named where it is pointed to.
+                let named = one.split_once("(*").and_then(|(_, r)| r.split_once(')')).map_or(one, |(n, _)| n);
+                let words = identifiers(named.split('[').next().unwrap_or(named));
+                if words.is_empty() || (named.len() == one.len() && words.len() < 2) {
+                    return None;
+                }
+                names.push((*identifiers_in_order(named.split('[').next().unwrap_or(named)).last()?).to_string());
+            }
+            _ => {}
+        }
+    }
+    Some((names, text))
+}
+
+/// The names in `text`, in order.
+fn identifiers_in_order(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')).collect()
+}
+
+/// One of the split's own files (`text`) as it is compiled for its function called one of `own`:
+/// without the others' bodies where it is `alone` ([`by_itself`]), and with those whose compiler
+/// passed them arguments in registers it chose (itself where `is_static`, and `others`) `static`
+/// and never put in their callers' place. A function alone decides which registers: one of ours
+/// compiled the same with a caller that only passes its own parameters on as with its program's,
+/// so where nothing else is sure to call it, it is given such a caller. None where that is the
+/// file as it is.
+pub(super) fn as_compiled(text: &str, own: &[&str], alone: bool, is_static: bool, others: &[&str]) -> Option<String> {
+    if !text.contains(INCLUDE_LINE) {
+        return None;
+    }
+    let keep: Vec<&str> = own.iter().chain(others).copied().collect();
+    let shorter = if alone { by_itself(text, &keep) } else { None };
+    let source = shorter.as_deref().unwrap_or(text);
+    let (mut out, mut from, mut caller) = (String::with_capacity(source.len() + 256), 0, None);
+    for i in items(source).into_iter().filter(|i| i.kind == Kind::Definition && !i.key.contains("::")) {
+        let mine = is_static && own.contains(&i.key.as_str());
+        if !mine && !others.contains(&i.key.as_str()) {
+            continue;
+        }
+        let head = source[i.start..i.end].split('{').next().unwrap_or_default();
+        // One without a caller has no code of its own.
+        let Some((names, listed)) = parameters(head) else { continue };
+        if mine {
+            caller = Some(format!("\nvoid craft_calls_{}({listed}) {{ {}({}); }}\n", i.key, i.key, names.join(", ")));
+        }
+        out.push_str(&source[from..i.start]);
+        out.push_str("__declspec(noinline) ");
+        if !identifiers(head.split('(').next().unwrap_or_default()).contains("static") {
+            out.push_str("static ");
+        }
+        from = i.start;
+    }
+    if from == 0 && caller.is_none() {
+        return shorter;
+    }
+    out.push_str(&source[from..]);
+    out.push_str(&caller.unwrap_or_default());
+    Some(out)
+}
+
 /// `code` with the inline helpers of matched.h (`header`) that it uses and doesn't define, theirs
 /// too, before it: what of the function's own C is kept there.
 pub fn with_helpers(header: &str, code: &str) -> String {
@@ -1998,7 +2084,12 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     if layouts.is_empty() {
         layouts = laid_out(super::layouts::types_named(table_calls.iter().flat_map(|c| c.methods.iter().map(String::as_str))));
     }
-    let frame = super::layouts::in_the_frame(&asm, &layouts, &|line| cleaned.get(&line).copied());
+    let mut frame = super::layouts::in_the_frame(&asm, &layouts, &|line| cleaned.get(&line).copied());
+    if record.as_ref().is_some_and(|r| r.compiler.family == "msvc") {
+        for (line, said) in super::inlined::library_calls(&asm) {
+            frame.entry(line).and_modify(|s| *s = format!("{s}; {said}")).or_insert(said);
+        }
+    }
     let reached = by_instruction(&asm, &frame);
     if let Some(d) = &mut first_difference {
         say_reached(d, &reached);
@@ -2581,6 +2672,16 @@ pub fn set_alone(folder: &Path, entries: &[u64], alone: bool) -> bool {
     }
     let bytes = serde_json::to_vec_pretty(&rec).ok();
     changed && bytes.is_some_and(|b| craft_anything_platform::fs::write_atomic(&folder.join("hybrid.json"), &b).is_ok())
+}
+
+/// Of the functions at `entries`, those whose instructions [`super::inlined`] says something of.
+pub fn explained(folder: &Path, entries: &[u64]) -> BTreeSet<u64> {
+    let (Ok(manifest), false) = (load_manifest(folder), entries.is_empty()) else { return BTreeSet::new() };
+    let says = |file: &str| {
+        std::fs::read_to_string(folder.join(file))
+            .is_ok_and(|asm| !super::inlined::chosen_registers(&asm).is_empty() || !super::inlined::library_calls(&asm).is_empty())
+    };
+    manifest.functions.iter().filter(|f| entries.contains(&f.entry) && says(&f.file)).map(|f| f.entry).collect()
 }
 
 /// Whether `code` for `next` comes nearer compiled the other way ([`super::quick::Quick::other_way`]).
@@ -3332,6 +3433,23 @@ mod tests {
         let whole = parse_answer(c, &["f"]).unwrap();
         assert!(whole.definition.trim_end().ends_with("return b;\n}\n}"), "{}", whole.definition);
         assert!(parse_answer("int f(int a)\n{\n    return a", &["f"]).is_err());
+    }
+
+    /// A function that gets arguments in registers its compiler chose is compiled static, with a
+    /// caller, on the same lines; one that it calls so is static too, and keeps its body.
+    #[test]
+    fn a_function_given_registers_is_compiled_static() {
+        let text = format!(
+            "{INCLUDE_LINE}\n\nint Log(int a) {{ return a; }}\n\nint Named(char *name)\n{{\n    return *name;\n}}\n\nint Make(char *name, int (*done)(void *), int sizes[4])\n{{\n    return Named(name);\n}}\n"
+        );
+        let out = as_compiled(&text, &["Make"], true, true, &["Named"]).unwrap();
+        assert!(out.contains("__declspec(noinline) static int Make(") && out.contains("__declspec(noinline) static int Named(char *name)\n{"), "{out}");
+        assert!(out.contains("{ Make(name, done, sizes); }") && !out.contains("return a;"), "{out}");
+        let line = |t: &str| t.lines().position(|l| l.contains("int Make(")).unwrap();
+        assert_eq!(line(&out), line(&text));
+        assert_eq!(as_compiled(&text, &["Make"], false, false, &[]), None, "as it is");
+        let unnamed = format!("{INCLUDE_LINE}\nint Make(char *)\n{{\n    return 1;\n}}\n");
+        assert_eq!(as_compiled(&unnamed, &["Make"], false, true, &[]), None, "no caller can be made");
     }
 
     /// A stack check is told of where the function's instructions make it, and nowhere else.

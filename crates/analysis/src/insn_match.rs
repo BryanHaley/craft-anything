@@ -574,8 +574,9 @@ fn placed_tokens(img: &Image, prog: &Program, f: &Function, pairs: &Callees, sid
 
 /// How functions are scored, counted up when the same two come to another score: those kept from
 /// before are then not to be held against new ones. 2: a jump by where it leads ([`jumps_as_in`]).
-/// 3: a split's functions are each compiled without the others' bodies.
-pub const SCORING: u32 = 3;
+/// 3: a split's functions are each compiled without the others' bodies. 4: those whose compiler
+/// passed them arguments in registers it chose are compiled static, as it only does for those.
+pub const SCORING: u32 = 4;
 
 /// The most work lining two functions up ([`jumps_as_in`]) takes, in instructions times
 /// instructions; bigger ones have their jumps compared by number.
