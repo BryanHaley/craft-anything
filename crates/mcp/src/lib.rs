@@ -724,7 +724,8 @@ impl Server {
         let dir = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>()?;
         let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
         let kind = format!("tool:{name}");
-        let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
+        let mut project =
+            dir.0.parent().and_then(|r| craft_anything_engine::workspace::Workspace::open(&craft_anything_engine::workspace::project_of_records(r)).ok());
         if project.as_ref().is_some_and(|p| always_allowed(self.engine.registry(), &p.manifest.allowed_actions, name)) {
             return Some(Some(true));
         }
