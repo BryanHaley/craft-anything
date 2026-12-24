@@ -454,7 +454,7 @@ impl Ssa {
     pub fn simplify(&mut self, id: Id) -> Id {
         let id = self.resolve(id);
         for _ in 0..40 {
-            let to = self.simpler(id).map(|t| self.resolve(t));
+            let to = self.simpler(id).or_else(|| if self.code.is_empty() { self.by_bits(id) } else { None }).map(|t| self.resolve(t));
             match to {
                 Some(t) if t != id => {
                     self.moved[id as usize] = t;
@@ -816,6 +816,9 @@ impl Ssa {
         if a == b {
             return Some(a);
         }
+        if self.code.is_empty() {
+            return self.both_compared(o, a, b, id);
+        }
         // Below or equal, and the opposites: with `and`, both sides turned round.
         let side = |s: &Self, x: Id| -> (Node, bool) {
             let (y, flipped) = s.peel(x);
@@ -862,6 +865,11 @@ impl Ssa {
                     let r = self.derived(OpCode::Int(IntOp::LessThan(IntSign::Signed)), o.ins.clone(), 1, id);
                     return Some(not(self, r));
                 }
+            }
+            if self.code.is_empty()
+                && let Some(r) = self.less_by_sum(if os == b { a } else { b }, os, id)
+            {
+                return Some(not(self, r));
             }
             if matches!(o.kind, Kind::Const(0)) && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) {
                 return Some(not(self, os));

@@ -10,6 +10,8 @@ pub struct Language {
     pub plus: bool,
     /// How a function that never comes back is declared: what goes before, and after.
     pub never: (&'static str, &'static str),
+    /// What says that no other file has a thing, after its declaration.
+    pub ours: &'static str,
     /// Visual C++'s own words: `__declspec`, `__asm`, `#pragma intrinsic`.
     pub visual: bool,
     /// A whole number of eight bytes, and what ends one written out.
@@ -28,6 +30,7 @@ pub struct Language {
 pub const VISUAL: Language = Language {
     plus: true,
     never: ("__declspec(noreturn) ", ""),
+    ours: "",
     visual: true,
     long: "__int64",
     unsigned_long: "unsigned __int64",
@@ -41,6 +44,7 @@ pub const VISUAL: Language = Language {
 pub const PLAIN: Language = Language {
     plus: false,
     never: ("", ""),
+    ours: "",
     visual: false,
     long: "long long",
     unsigned_long: "unsigned long long",

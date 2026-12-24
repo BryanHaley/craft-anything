@@ -2,7 +2,7 @@
 //! with what a linker would fill in filled in, so that they read as a program does.
 
 use crate::field::{Form, Order, coff, elf};
-use crate::image::{Image, Section};
+use crate::image::{Image, SLOTS, Section};
 use object::read::archive::ArchiveFile;
 use object::{
     Architecture, BinaryFormat, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
@@ -86,6 +86,9 @@ fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// What the code of a file that can be put anywhere counts its table of addresses from.
+const TABLE: &str = "_GLOBAL_OFFSET_TABLE_";
 
 /// The name relocations go by: they don't change with the order of bytes.
 fn family(processor: &str) -> &str {
@@ -208,6 +211,12 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
     if at > first {
         l.image.sections.push(Section { name: "outside".into(), va: first, size: at - first, offset: 0, raw: 0, code: false, writable: true });
     }
+    let table = at.next_multiple_of(0x1000);
+    if let Some(i) = f.symbols().find(|s| s.is_undefined() && s.name() == Ok(TABLE)).map(|s| s.index().0) {
+        // What's counted from it is counted from there on.
+        l.gp = table;
+        where_is.insert(i, table);
+    }
     l.functions.sort_by_key(|f| (f.at, f.local));
     l.functions.dedup_by_key(|n| n.at);
     for (r, s) in &list {
@@ -215,7 +224,7 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             find_fixes(&f, s, &placed, &where_is, order, &mut l)?;
         }
     }
-    fill(&mut l, order, at.next_multiple_of(0x1000))?;
+    fill(&mut l, order, table)?;
     Ok(l)
 }
 
@@ -314,7 +323,7 @@ fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
         for (to, at) in &slots {
             order.put(&mut l.image.data, (offset + at - table) as usize, if wide { 8 } else { 4 }, u64::from(*to));
         }
-        l.image.sections.push(Section { name: "addresses".into(), va: table, size, offset, raw: size, code: false, writable: false });
+        l.image.sections.push(Section { name: SLOTS.into(), va: table, size, offset, raw: size, code: false, writable: false });
     }
     Ok(())
 }

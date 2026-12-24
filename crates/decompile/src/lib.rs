@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod any;
 pub mod asm;
+pub mod bits;
 pub mod compiler;
 pub mod copies;
 pub mod facts;
@@ -36,6 +37,7 @@ pub mod structure;
 pub mod tree;
 pub mod types;
 pub mod weave;
+pub mod when;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;

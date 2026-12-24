@@ -59,7 +59,9 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
-        let front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let via = |n: &str| n.rsplit_once("_via_").and_then(|(_, r)| lifter.register(r));
+        front.via = laid.missing.iter().filter_map(|(a, n)| Some((*a, via(n)?))).collect();
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()
@@ -77,6 +79,10 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
+        if laid.fixes.values().any(|x| x.slot) {
+            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot;
+            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        }
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {

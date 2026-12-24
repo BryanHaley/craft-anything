@@ -249,7 +249,7 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
-            let _ = writeln!(o, "extern char DAT_{g:08x}[];");
+            let _ = writeln!(o, "extern char DAT_{g:08x}[]{};", if self.p.near.contains(g) { self.l.ours } else { "" });
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.

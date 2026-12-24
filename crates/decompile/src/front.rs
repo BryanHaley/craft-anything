@@ -42,6 +42,8 @@ pub struct Front {
     link: Option<Reg>,
     zero: Option<Reg>,
     variadic: Option<Reg>,
+    /// Outside functions that only go on to where a register says.
+    pub via: BTreeMap<u32, Varnode>,
     /// What the small-data register holds.
     gp: u32,
     big: bool,
@@ -82,6 +84,7 @@ impl Front {
             link: abi.link.and_then(get),
             zero: abi.zero.and_then(get),
             variadic: abi.variadic.and_then(get),
+            via: BTreeMap::new(),
             gp,
             big: lifter.processor.big_endian,
         })
@@ -148,8 +151,9 @@ impl Front {
         // A jump through a table says where it goes only once its address is worked out.
         let mut tables = BTreeMap::new();
         loop {
-            let code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
-            let mut out = self.link(f, protos, &code)?;
+            let mut code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
+            self.see_through(p, &mut code, lifter);
+            let mut out = self.link(&p.image, f, protos, &code)?;
             let mut more = false;
             for (b, (r, g)) in code.blocks.iter().enumerate() {
                 if matches!(g, Go::Out(None))
@@ -165,6 +169,8 @@ impl Front {
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
+                pointed_give(&mut out.ssa);
+                self.return_apart(&mut out);
                 crate::copies::join(&mut out.ssa);
                 crate::narrow::narrow(&mut out.ssa);
                 return Some(out);
@@ -172,7 +178,25 @@ impl Front {
         }
     }
 
-    fn link(&self, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code) -> Option<Built> {
+    /// A call of a jump to where a register says is a call of what's there: Thumb code has no
+    /// other way to call one.
+    fn see_through(&self, p: &Program, code: &mut Code, lifter: &Lifter) {
+        for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
+            let t = o.ins[0].offset as u32 & !self.abi.odd;
+            let jump = || {
+                let (ops, _) = lifter.lift(p.image.from(t).filter(|_| p.image.is_code(t) && !p.functions.contains_key(&t))?, u64::from(t)).ok()?;
+                let last = ops.last()?;
+                let from = ops.iter().flat_map(|o| &o.ins).find(|v| v.space == Space::Register && v.size == self.abi.word)?;
+                matches!(last.code, OpCode::BranchIndirect | OpCode::Return).then_some(*from)
+            };
+            if let Some(r) = self.via.get(&t).copied().or_else(jump) {
+                o.code = OpCode::CallIndirect;
+                o.ins = vec![r];
+            }
+        }
+    }
+
+    fn link(&self, image: &Image, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code) -> Option<Built> {
         let widths = Rc::new(self.registers(code));
         let blocks = blocks(code);
         let regs = Regs {
@@ -209,6 +233,7 @@ impl Front {
             weave.base = sp;
             let mut b = Build {
                 front: self,
+                image,
                 protos,
                 widths: &widths,
                 weave,
@@ -249,8 +274,43 @@ impl Front {
                 && let Some((k, float)) = self.argument(r)
             {
                 n.kind = Kind::Entry(Loc::Slot(self.slot(k, float)));
+            } else if let Kind::Entry(Loc::Reg(r)) = n.kind
+                && self.lost(r)
+                && !self.link.is_some_and(|l| inside(&l, r))
+            {
+                // Nobody puts anything there for a function to find.
+                n.kind = Kind::Undef;
             }
         }
+        s.settle();
+    }
+
+    /// A function that gives back what it put in the result's register on several ways says so at
+    /// each: one variable for all would be copied there at the end.
+    fn return_apart(&self, b: &mut Built) {
+        let s = &mut b.ssa;
+        for k in 0..s.blocks.len() {
+            let End::Return { eax, edx, st0 } = s.blocks[k].end else { continue };
+            let joins = [eax, st0].iter().any(|v| s.node(*v).kind == Kind::Phi && s.node(*v).block as usize == k);
+            if !joins || b.copied.contains(&k) || !s.blocks[k].effects.is_empty() || s.blocks[k].preds.contains(&k) {
+                continue;
+            }
+            while s.blocks[k].preds.len() > 1 {
+                let Some(j) = s.blocks[k].preds.iter().position(|p| matches!(s.blocks[*p].end, End::To(_))) else { break };
+                let p = s.blocks[k].preds.remove(j);
+                let phis = s.blocks[k].phis.clone();
+                let [eax, edx, st0] = [eax, edx, st0].map(|v| {
+                    let v = s.resolve(v);
+                    if phis.contains(&v) { s.resolve(s.node(v).ins[j]) } else { v }
+                });
+                for f in phis {
+                    s.nodes[f as usize].ins.remove(j);
+                }
+                s.blocks[p].end = End::Return { eax, edx, st0 };
+                s.blocks[p].succs.clear();
+            }
+        }
+        s.settle();
     }
 
     /// Leave at the ends only what's given back.
@@ -295,7 +355,7 @@ impl Front {
                 match &n.kind {
                     // A register that's as it was: nothing was given.
                     Kind::Undef => return None,
-                    Kind::Entry(_) if !b.copied.contains(&k) => return None,
+                    Kind::Entry(_) if float || !b.copied.contains(&k) => return None,
                     Kind::Phi => {
                         todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied()));
                         continue;
@@ -443,8 +503,29 @@ fn wider(a: Gives, b: Gives) -> Gives {
     }
 }
 
+/// Say of each function called through a pointer what it gives: only its call tells.
+fn pointed_give(s: &mut Ssa) {
+    let mut found: BTreeMap<Id, Gives> = BTreeMap::new();
+    for (c, target, g) in taken_by(s) {
+        if target == Target::Pointer {
+            let e = found.entry(c).or_insert(Gives::Nothing);
+            *e = wider(*e, g);
+        }
+    }
+    for (c, g) in found {
+        if let Kind::Call(c) = &mut s.nodes[c as usize].kind {
+            c.proto.gives = g;
+        }
+    }
+}
+
 /// How much of each callee's result a function uses.
 fn taken(s: &Ssa) -> Vec<(u32, Gives)> {
+    taken_by(s).into_iter().filter_map(|(_, t, g)| if let Target::Direct(t) = t { Some((t, g)) } else { None }).collect()
+}
+
+/// The same by call.
+fn taken_by(s: &Ssa) -> Vec<(Id, Target, Gives)> {
     let live = s.live();
     let mut size: HashMap<Id, u32> = HashMap::new();
     for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -468,7 +549,6 @@ fn taken(s: &Ssa) -> Vec<(u32, Gives)> {
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
         let Kind::Gave(Loc::Reg(l)) = n.kind else { continue };
         let Kind::Call(c) = &s.node(n.ins[0]).kind else { continue };
-        let Target::Direct(t) = c.target else { continue };
         // One that's only handed on to this function's own caller may be left over.
         let Some(w) = size.get(&(k as Id)).copied() else { continue };
         let gives = match l {
@@ -476,7 +556,7 @@ fn taken(s: &Ssa) -> Vec<(u32, Gives)> {
             l if l == s.regs.edx => Gives::Long,
             _ => Gives::Real(w.min(8)),
         };
-        out.push((t, gives));
+        out.push((s.resolve(n.ins[0]), c.target, gives));
     }
     out
 }
@@ -570,8 +650,19 @@ fn bare(s: &Ssa, id: Id) -> Id {
     if let Kind::Op(OpCode::Int(IntOp::Extension(_))) = n.kind { bare(s, n.ins[0]) } else { s.resolve(id) }
 }
 
+/// What a register holds before a call.
+enum Given {
+    /// What it did at the entry.
+    Untouched,
+    /// Nothing, after another call.
+    Lost,
+    /// A value put there, and how wide it is.
+    Set(Id, u32),
+}
+
 struct Build<'a> {
     front: &'a Front,
+    image: &'a Image,
     protos: &'a BTreeMap<u32, Proto>,
     widths: &'a BTreeMap<u32, u32>,
     weave: Weave,
@@ -681,7 +772,13 @@ impl Build<'_> {
     fn only_copies(&self, ops: &[Op]) -> bool {
         let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
         let Some(last) = ops.iter().rfind(sets) else { return false };
-        let plain = |o: &Op| matches!(o.code, OpCode::Copy | OpCode::Int(IntOp::Extension(_)) | OpCode::Return | OpCode::Branch);
+        // Some processors copy by adding nothing, and set their flags with it.
+        let zero = |o: &Op| o.code == OpCode::Int(IntOp::Add) && o.ins[1].space == Space::Const && o.ins[1].offset == 0;
+        let flag = |o: &Op| o.out.is_some_and(|v| v.size == 1 && v.space != Space::Ram) && o.code != OpCode::Load;
+        let plain = |o: &Op| zero(o) || flag(o) || matches!(o.code, OpCode::Copy | OpCode::Int(IntOp::Extension(_)) | OpCode::Return | OpCode::Branch);
+        if zero(last) {
+            return ops.iter().filter(|o| o.addr == last.addr).all(plain);
+        }
         ops.iter().filter(|o| o.addr == last.addr).all(plain) && last.ins.iter().all(|v| v.space != Space::Const)
     }
 
@@ -703,7 +800,15 @@ impl Build<'_> {
                 return;
             }
             OpCode::CallIndirect => {
-                let to = self.input(&o.ins[0], addr);
+                let mut to = self.input(&o.ins[0], addr);
+                // Only the kind of code is in the lowest bit.
+                let n = self.weave.s.node(to);
+                if self.front.abi.odd > 0
+                    && n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)))
+                    && self.weave.s.constant(n.ins[1]) == Some(u64::from(!self.front.abi.odd))
+                {
+                    to = self.weave.s.resolve(n.ins[0]);
+                }
                 let target = self.weave.s.constant(to).map_or(Target::Pointer, |a| Target::Direct(a as u32 & !self.front.abi.odd));
                 self.call(target, Some(to), addr, false);
                 return;
@@ -723,6 +828,11 @@ impl Build<'_> {
         let ins: Vec<Id> = o.ins.iter().map(|v| self.input(v, addr)).collect();
         let Some(out) = o.out else { return };
         let v = match o.code {
+            // The instruction compared them the other way round and kept that there was no borrow.
+            OpCode::Int(IntOp::LessThanOrEqual(s)) => {
+                let less = self.weave.put(Kind::Op(OpCode::Int(IntOp::LessThan(s))), vec![ins[1], ins[0]], out.size, addr);
+                self.weave.put(Kind::Op(OpCode::Bool(BoolOp::Negate)), vec![less], out.size, addr)
+            }
             OpCode::Load => self.load(ins[0], out.size, addr),
             code if known => self.weave.put(Kind::Op(code), ins, out.size, addr),
             _ => self.weave.put(Kind::Undef, Vec::new(), out.size, addr),
@@ -778,11 +888,24 @@ impl Build<'_> {
                 let s = &self.weave.s;
                 let has = |o: &u64, t: &Id| *o <= v.offset && v.offset + u64::from(v.size) <= *o + u64::from(s.node(*t).size);
                 let found = self.temps[self.weave.here].iter().find(|(o, t)| has(o, t)).map(|(o, t)| (*o, s.resolve(*t), s.node(*t).size));
-                let Some((o, t, n)) = found else { return self.weave.put(Kind::Undef, Vec::new(), v.size, addr) };
+                let Some((o, t, n)) = found else { return self.met(v, addr) };
                 let k = (v.offset - o) as u32;
                 self.weave.part(t, if self.front.big { n - k - v.size } else { k }, v.size, addr)
             }
         }
+    }
+
+    /// A temporary that was made in more than one way through an instruction.
+    fn met(&mut self, v: &Varnode, addr: u32) -> Id {
+        let b = self.weave.here;
+        let preds = self.weave.s.blocks[b].preds.clone();
+        let ins: Option<Vec<Id>> = preds.iter().map(|p| self.temps[*p].get(&v.offset).copied()).collect();
+        let whole = ins.filter(|l| l.len() > 1 && l.iter().all(|i| self.weave.s.node(*i).size == v.size));
+        let Some(ins) = whole else { return self.weave.put(Kind::Undef, Vec::new(), v.size, addr) };
+        let phi = self.weave.s.raw(Kind::Phi, ins, v.size, addr, b as u32);
+        self.weave.s.blocks[b].phis.push(phi);
+        self.temps[b].insert(v.offset, phi);
+        phi
     }
 
     /// A slot, and how far above its lowest byte a piece of it is.
@@ -801,6 +924,12 @@ impl Build<'_> {
 
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
         let at = self.weave.s.resolve(at);
+        // A number kept among the code never changes, nor an address in a table of them.
+        if let Some(a) = self.weave.s.constant(at).map(|a| a as u32).filter(|a| self.image.is_fixed(*a))
+            && let Some(v) = self.image.read(a, size as usize).and_then(|b| Order { big: self.front.big }.get(b, 0, size as u8)).filter(|_| size <= 8)
+        {
+            return self.weave.put(Kind::Const(v), Vec::new(), size, addr);
+        }
         if let Kind::Stack(k) = self.weave.s.node(at).kind {
             self.looked_at.insert(k);
             let t = self.touched.entry(k).or_default();
@@ -850,14 +979,14 @@ impl Build<'_> {
     }
 
     /// How wide the value put in an argument's register since the entry or the last call is.
-    fn given(&mut self, r: Reg, addr: u32) -> Option<u32> {
+    fn given(&mut self, r: Reg, addr: u32) -> Given {
         let (a, w) = whole(self.widths, r);
         if !self.widths.contains_key(&a) {
-            return None;
+            return Given::Untouched;
         }
         let v = self.weave.get(Loc::Reg(a), 0, w, addr);
         if self.left(v, a, &mut BTreeSet::new()) {
-            return None;
+            return if matches!(self.weave.s.node(v).kind, Kind::Entry(_)) { Given::Untouched } else { Given::Lost };
         }
         // A number of four bytes, whatever the register has room for.
         let n = self.weave.s.node(v);
@@ -866,7 +995,38 @@ impl Build<'_> {
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => self.weave.s.node(n.ins[0]).size <= 4,
             _ => false,
         };
-        Some(if low { w.min(4) } else { w })
+        Given::Set(v, if low { w.min(4) } else { w })
+    }
+
+    /// How wide each argument seems to be, in a list of registers that take them in turn: up to
+    /// one an earlier call left nothing in, and without what's there for something else.
+    fn seem(&mut self, list: &[Reg], to: Option<Id>, addr: u32) -> Vec<Option<u32>> {
+        let mut all: Vec<Given> = Vec::new();
+        for r in list {
+            match self.given(*r, addr) {
+                // Each kind of register is counted by itself, unless they share their places.
+                Given::Lost if !self.front.abi.shared => break,
+                g => all.push(g),
+            }
+        }
+        let known = self.protos.get(&self.weave.s.entry).map_or(0, |p| p.params.iter().filter(|a| !a.float).count());
+        while let Some(g) = all.last() {
+            let Given::Set(v, _) = g else {
+                all.pop();
+                continue;
+            };
+            let v = self.weave.s.resolve(*v);
+            // One that's passed on untouched before this should be looked at somewhere.
+            let gap = all.iter().enumerate().any(|(n, g)| matches!(g, Given::Untouched) && n >= known);
+            let s = &self.weave.s;
+            let busy = || s.nodes.iter().any(|n| n.kind != Kind::Phi && n.ins.iter().any(|i| s.resolve(*i) == v));
+            if to.is_some_and(|t| s.resolve(t) == v) || !self.front.abi.shared && gap && busy() {
+                all.pop();
+            } else {
+                break;
+            }
+        }
+        all.into_iter().map(|g| if let Given::Set(_, w) = g { Some(w) } else { None }).collect()
     }
 
     /// Whether a value is what a register held before the function put anything there.
@@ -885,10 +1045,10 @@ impl Build<'_> {
 
     /// The arguments a call seems to have: registers something was put in, and the stack's places
     /// after them.
-    fn guess(&mut self, addr: u32, depth: i32) -> Vec<Param> {
+    fn guess(&mut self, to: Option<Id>, addr: u32, depth: i32) -> Vec<Param> {
         let f = self.front;
-        let ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
-        let floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
+        let ints = self.seem(&f.ints, to, addr);
+        let floats = self.seem(&f.floats, to, addr);
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
         let mut out: Vec<Param> = Vec::new();
         for (n, w) in ints.iter().take(last(&ints)).enumerate() {
@@ -897,7 +1057,7 @@ impl Build<'_> {
         for (n, w) in floats.iter().take(last(&floats)).enumerate() {
             let a = Param { slot: f.slot(n, true), size: w.unwrap_or(4).min(8), float: true };
             match out.get_mut(n).filter(|_| f.abi.shared) {
-                Some(o) if ints[n].is_none() => *o = a,
+                Some(o) if ints.get(n).copied().flatten().is_none() => *o = a,
                 Some(_) => {}
                 None => out.push(a),
             }
@@ -946,7 +1106,7 @@ impl Build<'_> {
         };
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
         if proto.open {
-            proto.params = self.guess(addr, depth);
+            proto.params = self.guess(to, addr, depth);
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
                 let n = self.register(r.0, 4, addr);
                 proto.varargs = self.weave.s.constant(n).is_some_and(|n| n <= 8);
