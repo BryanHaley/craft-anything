@@ -489,8 +489,15 @@ pub(super) fn session(
         let asked = messages.get(told..).unwrap_or_default();
         heard(&r.usage, &Heard { model: &r.model, asked, reply: &r.message, thinking: &thinking, stop: &r.stop, conversation: stalls, request: &req });
         told = messages.len() + 1;
-        let text = r.message.text();
+        let mut text = r.message.text();
         let uses = r.message.tool_uses();
+        if text.trim().is_empty()
+            && uses.is_empty()
+            && r.stop == crate::model::StopReason::EndTurn
+            && let Some(answer) = answer_in_thinking(&thinking)
+        {
+            text = answer;
+        }
         if let Some(call) = call.as_mut().filter(|_| !uses.is_empty()) {
             // The message goes back whole, as servers want what they sent with a call.
             messages.push(r.message);
@@ -844,6 +851,17 @@ fn lookup_of(text: &str) -> Option<String> {
     let rest = t.lines().find_map(|l| l.trim().strip_prefix("LOOKUP:"))?;
     let name = rest.trim();
     (!name.is_empty() && name.len() < 200).then(|| name.to_string())
+}
+
+/// The fenced block a reply's thinking ends with, for a reply that is otherwise empty: DeepSeek
+/// sometimes ends its turn without leaving its thinking, so the server hands over the finished
+/// function as thinking and nothing as the answer (3 of the first 21 replies of an FDNY run).
+fn answer_in_thinking(thinking: &str) -> Option<String> {
+    const FENCE: &str = "```";
+    let inside = thinking.trim_end().strip_suffix(FENCE)?;
+    let block = &inside[inside.rfind(FENCE)?..];
+    let answer = format!("{block}{FENCE}");
+    code_block(&answer).map(|_| answer)
 }
 
 /// The source in an answer: its code block, marked as a language the lookup has or not marked;
@@ -2761,6 +2779,55 @@ mod tests {
 
     fn c(body: &str) -> String {
         format!("Here it is.\n```c\n{body}\n```\n")
+    }
+
+    /// Ends its turn while still thinking: the answer comes as thinking, after a draft.
+    struct AnswersInThinking(Scripted);
+
+    impl ChatModel for AnswersInThinking {
+        fn turn(&mut self, req: &TurnRequest<'_>, on: &mut dyn FnMut(crate::model::Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            let mut r = self.0.turn(req, on, stop)?;
+            on(crate::model::Delta::Thinking(format!("{}So:\n{}", c("int draft(void) { return 0; }"), r.message.text())));
+            r.message.blocks.clear();
+            Ok(r)
+        }
+        fn model(&self) -> String {
+            self.0.model()
+        }
+        fn keeps_thinking_level(&self) -> bool {
+            self.0.keeps_thinking_level()
+        }
+    }
+
+    /// A finished function in the thinking of an empty reply is the answer: it is built, and the
+    /// conversation goes on from it. Thinking that ends in words is no answer.
+    #[test]
+    fn a_function_left_in_the_thinking_is_the_answer() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answers = vec![c("int f(void) { return 1; }"), "No source yet.".to_string(), c("int f(void) { return 2; }")];
+        let mut model = AnswersInThinking(Scripted { answers, seen: seen.clone(), efforts: Arc::default(), keeps_level: false });
+        let mut built = Vec::new();
+        let mut build = |_: Which, code: &str| {
+            built.push(code.trim().to_string());
+            Built::Scored { matched: 3 * built.len() as u64, out_of: 6, difference: None, broke: Vec::new() }
+        };
+        let hands = Hands {
+            build: &mut build,
+            look_up: &|n| n.to_string(),
+            heard: &mut |_, _| {},
+            language: lookup::language("C"),
+            first: None,
+            found: None,
+            look: None,
+            start: None,
+            start_over: &mut |_| String::new(),
+            wait: Wait { name: "m", stall: Duration::from_secs(3600), say: &|_| {} },
+        };
+        let ended = session(&mut model, crate::model::Effort::default(), None, "Write f.", 4, &Stop::default(), hands).unwrap();
+        assert!(ended.matched && ended.answers == 3, "{} answers", ended.answers);
+        assert_eq!(built, ["int f(void) { return 1; }", "int f(void) { return 2; }"]);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(seen[1].iter().any(|m| m.role == Speaker::Assistant && m.text().contains("return 1;")), "{:?}", seen[1]);
     }
 
     /// Says nothing (until stopped) for its first `silent` requests, then answers.
