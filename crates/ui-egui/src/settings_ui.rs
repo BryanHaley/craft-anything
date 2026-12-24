@@ -398,7 +398,7 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     row(
         ui,
         "Instruction matching",
-        "High accuracy, and a rebuild that compiles with the original's own compiler and flags to the same instructions, function by function. The goal is the share of the original's instructions it must match; it gives up, and says why, when its best share hasn't risen in the given number of rounds.",
+        "High accuracy, and a rebuild that compiles with the original's own compiler and flags to the same instructions, function by function. The goal is the share of the original's instructions it must match; it gives up, and says why, when its best share hasn't risen in the given number of rounds. Before the AI starts, a decompiler writes a first version of the code by itself in the given number of minutes (0 for none).",
         |ui| {
             let mut on = app.settings.matching_mode;
             if widgets::named(widgets::toggle(ui, &mut on, ""), "Instruction matching").changed() {
@@ -416,6 +416,13 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
                 widgets::named(ui.add(egui::DragValue::new(&mut rounds).range(1..=max).suffix(" rounds")), "Rounds without a better share before giving up");
             if resp.changed() {
                 app.settings.match_stall_rounds = rounds;
+                app.settings_changed();
+            }
+            let max = craft_anything_engine::settings::MAX_MATCH_FIRST_PASS_MINUTES;
+            let mut minutes = app.settings.match_first_pass_minutes();
+            let resp = widgets::named(ui.add(egui::DragValue::new(&mut minutes).range(0..=max).suffix(" min")), "Minutes for the first version, before the AI");
+            if resp.changed() {
+                app.settings.match_first_pass_minutes = minutes;
                 app.settings_changed();
             }
         },

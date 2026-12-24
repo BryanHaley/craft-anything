@@ -1,0 +1,1626 @@
+//! From linked P-code to statements: which values are written where they're used and which are
+//! variables, and which values share a variable.
+
+use crate::facts::Helper;
+use crate::guard::{Act, Guard, Place, part_of_this};
+use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
+use crate::program::Program;
+use crate::shape::{Convention, Gives, Proto, Shapes, Target};
+use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Ssa, Text, is_float};
+use crate::tree::{Bin, Call, Expr, INT, Role, Slot, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole};
+use iced_x86::{Instruction, OpKind, Register};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Where something happens: a block, and the place in it.
+type Point = (u32, u32);
+
+/// Past everything in a block, where its last jump looks at its condition.
+const LAST: u32 = u32::MAX;
+/// Where the variables the next block expects are set.
+const COPIES: u32 = u32::MAX - 1;
+
+/// How the raising can go either way; the search tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Choices {
+    /// Whether it gives something back, when nothing in the program says: `None` guesses.
+    pub gives: Option<bool>,
+    /// Repeat a computed value where it's used instead of keeping it in a variable.
+    pub repeat: bool,
+    /// Keep an address the original worked out once and used more than once.
+    pub pointers: bool,
+    /// Copies of whole structures, where words next to each other are copied.
+    pub structures: bool,
+    /// Hands back an object with a destructor, when it looks like it.
+    pub object: bool,
+    /// Its class has virtual functions, when it looks like a constructor or destructor of one.
+    pub table: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Out {
+    To(usize),
+    If(Expr, usize, usize),
+    Switch(Expr, Vec<usize>),
+    Return(Option<Expr>),
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub start: u32,
+    pub body: Vec<Stmt>,
+    pub out: Out,
+    pub preds: Vec<usize>,
+}
+
+/// What has to be set on the way from one block to another.
+type Edges = HashMap<(usize, usize), Vec<Stmt>>;
+
+/// A function as blocks of statements.
+#[derive(Debug, Clone)]
+pub struct Raised {
+    pub source: Source,
+    pub blocks: Vec<Piece>,
+    /// What to do on the way from one block to another, when it can't be done in either.
+    pub edges: HashMap<(usize, usize), Vec<Stmt>>,
+}
+
+struct Raise<'a> {
+    s: &'a Ssa,
+    p: &'a Program,
+    live: Vec<bool>,
+    users: Vec<Vec<User>>,
+    /// The variable a value is kept in; `None` when it's written where it's used.
+    named: Vec<Option<Var>>,
+    keep: Vec<bool>,
+    points: HashMap<Id, Vec<Point>>,
+    clobbers: Vec<Vec<u32>>,
+    vars: Vec<Slot>,
+    params: BTreeMap<i32, Var>,
+    objects: Vec<(i32, i32, Var)>,
+    floats: HashSet<Id>,
+    choices: Choices,
+    member: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum User {
+    Node(Id),
+    /// A phi, by way of a block before it.
+    Phi(u32),
+    End(u32),
+}
+
+fn is_named(kind: &Kind) -> bool {
+    matches!(kind, Kind::Phi)
+}
+
+pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Option<&Guard>) -> Raised {
+    let proto = shapes.protos.get(&s.entry).cloned().unwrap_or_default();
+    let mut s = s.clone();
+    let gives = returned(&mut s, &proto, choices);
+    let live = s.live();
+    let n = s.nodes.len();
+    let mut r = Raise {
+        s: &s,
+        p,
+        live,
+        users: vec![Vec::new(); n],
+        named: vec![None; n],
+        keep: vec![false; n],
+        points: HashMap::new(),
+        clobbers: vec![Vec::new(); s.blocks.len()],
+        vars: Vec::new(),
+        params: BTreeMap::new(),
+        objects: Vec::new(),
+        floats: HashSet::new(),
+        choices,
+        member: proto.convention == Convention::This,
+    };
+    r.find_users();
+    r.find_floats();
+    r.decide();
+    r.name(&proto);
+    let (blocks, edges) = r.statements(gives);
+    let params = r.arguments(&proto);
+    let things = r.things(guard);
+    let source = Source {
+        entry: s.entry,
+        vars: r.vars,
+        gives,
+        member: proto.convention == Convention::This,
+        fast: proto.convention == Convention::Fast,
+        stdcall: proto.convention == Convention::Stdcall,
+        params,
+        body: Vec::new(),
+        object: choices.object && s.zeroed.iter().any(|k| *k != -4 || !s.guarded) && hands_back(&s),
+        things,
+        whole: Whole::Plain,
+        table: None,
+        base: None,
+        left: Vec::new(),
+        notes: BTreeMap::new(),
+    };
+    Raised { source, blocks, edges }
+}
+
+/// Decide what the function gives back, and drop what it doesn't.
+pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
+    let zero = s.raw(Kind::Undef, Vec::new(), 4, s.entry, 0);
+    let mut gives = match proto.gives {
+        Gives::Float => Some(Ty::Float(4)),
+        Gives::Long => Some(Ty::Int(8, true)),
+        Gives::Int(1) => Some(Ty::Int(1, true)),
+        Gives::Int(2) => Some(Ty::Int(2, true)),
+        Gives::Int(_) => Some(INT),
+        Gives::Nothing => None,
+    };
+    if gives.is_none() || gives == Some(Ty::Int(1, true)) {
+        let guess = leaves(s);
+        if gives.is_some() && guess == Some(INT) {
+            gives = guess;
+        }
+        // Something is left on the floating-point stack.
+        let mut st = s.blocks.iter().filter_map(|b| if let End::Return { st0, .. } = b.end { Some(s.resolve(st0)) } else { None }).peekable();
+        if gives.is_none() && st.peek().is_some() && st.all(|v| !matches!(s.node(v).kind, Kind::Entry(_) | Kind::Undef)) {
+            gives = Some(Ty::Float(4));
+        }
+        gives = match (choices.gives, gives) {
+            (Some(false), _) => None,
+            (Some(true), None) => guess.or(Some(INT)),
+            (_, None) => guess,
+            (_, g) => g,
+        };
+    }
+    for k in 0..s.blocks.len() {
+        if let End::Return { eax, edx, st0 } = s.blocks[k].end.clone() {
+            let keep = match gives {
+                None => (zero, zero, zero),
+                Some(Ty::Float(_)) => (zero, zero, st0),
+                Some(Ty::Int(8, _)) => (eax, edx, zero),
+                Some(t) => {
+                    let v = if t.size() < 4 { s.piece_of(eax, 0, t.size(), eax) } else { eax };
+                    (v, zero, zero)
+                }
+            };
+            s.blocks[k].end = End::Return { eax: keep.0, edx: keep.1, st0: keep.2 };
+        }
+    }
+    gives
+}
+
+/// Whether eax is set for the caller: something puts a value there that nothing else uses.
+fn leaves(s: &Ssa) -> Option<Ty> {
+    let mut bare = s.clone();
+    let zero = bare.number(0, 4, 0);
+    let mut found: Vec<Id> = Vec::new();
+    for b in &mut bare.blocks {
+        if let End::Return { eax, .. } = b.end {
+            found.push(eax);
+            b.end = End::Return { eax: zero, edx: zero, st0: zero };
+        }
+    }
+    let live = bare.live();
+    let mut some = false;
+    // The last thing put in eax before a return is only a byte.
+    let mut size = 4;
+    for b in &s.blocks {
+        if let End::Return { .. } = b.end {
+            let last = s
+                .code
+                .get(b.code.clone())
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+                .find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX);
+            if last.is_some_and(|i| i.op0_register() == Register::AL && i.mnemonic() == iced_x86::Mnemonic::Mov) {
+                size = 1;
+            }
+        }
+    }
+    // Look through what joins at the return.
+    let mut todo = found;
+    let mut seen = HashSet::new();
+    while let Some(id) = todo.pop() {
+        let id = s.resolve(id);
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = s.node(id);
+        // The floating-point status word is only looked at, never handed back.
+        let k = s.code.partition_point(|i| i.ip32() < n.addr);
+        if s.code.get(k).is_some_and(|i| i.ip32() == n.addr && i.mnemonic() == iced_x86::Mnemonic::Fnstsw) {
+            return None;
+        }
+        match &n.kind {
+            Kind::Entry(l) if *l == Loc::Reg(s.regs.ecx) => some = true,
+            Kind::Undef | Kind::Entry(Loc::Reg(_)) => return None,
+            Kind::Phi => {
+                some |= copied_for_return(s, id);
+                todo.extend(&n.ins);
+            }
+            Kind::Gave(_) => some |= copied_for_return(s, id),
+            // Only its low byte was set.
+            Kind::Op(OpCode::Piece) if s.node(n.ins[1]).size == 1 => {
+                some |= !live[s.resolve(n.ins[1]) as usize];
+                size = 1;
+            }
+            _ => some |= !live[id as usize] || copied_for_return(s, id),
+        }
+    }
+    some.then_some(Ty::Int(size, true))
+}
+
+/// Whether every return gives back the first stack argument: room the caller made.
+fn hands_back(s: &Ssa) -> bool {
+    let mut any = false;
+    s.blocks.iter().all(|b| match b.end {
+        End::Return { eax, .. } => {
+            any = true;
+            s.node(eax).kind == Kind::Entry(Loc::Slot(4))
+        }
+        End::Tail(_) => false,
+        _ => true,
+    }) && any
+}
+
+/// `memset` and `memcpy` of a number of bytes are done in words and then what's left over.
+fn join_texts(body: &mut Vec<Stmt>) {
+    let mut k = 0;
+    while k + 1 < body.len() {
+        let joined = match (&body[k], &body[k + 1]) {
+            (Stmt::Do(Expr::Call(a)), Stmt::Do(Expr::Call(b))) if a.who == b.who && matches!(a.who, Who::Named("memset" | "memcpy")) => {
+                match (&a.args[2], &b.args[2]) {
+                    (Expr::Num(x, _), Expr::Num(y, _)) => Some((a.clone(), Expr::num(x + y))),
+                    (x, Expr::Bin(Bin::And, n, three)) if **three == Expr::num(3) && in_words(x, n) => Some((a.clone(), (**n).clone())),
+                    _ => None,
+                }
+            }
+            (Stmt::CopyAll(x, a, b), Stmt::CopyAll(y, ..)) if x.is_multiple_of(4) && *y < 4 => {
+                let c = Call {
+                    who: Who::Named("memcpy"),
+                    args: vec![a.clone(), b.clone(), Expr::num(i64::from(x + y))],
+                    gives: Ty::Void,
+                    varargs: false,
+                    returns: true,
+                    addr: 0,
+                };
+                Some((Box::new(c), Expr::num(i64::from(x + y))))
+            }
+            _ => None,
+        };
+        match joined {
+            Some((mut c, n)) => {
+                if c.who == Who::Named("memset") {
+                    c.args[1] = one_byte(&c.args[1]);
+                }
+                c.args[2] = n;
+                body[k] = Stmt::Do(Expr::Call(c));
+                body.remove(k + 1);
+            }
+            None => k += 1,
+        }
+    }
+    for s in body {
+        if let Stmt::Do(Expr::Call(c)) = s
+            && c.who == Who::Named("memset")
+        {
+            c.args[1] = one_byte(&c.args[1]);
+        }
+    }
+}
+
+/// Whether `x` is `n` with its last two bits cleared: `(n >> 2) * 4`.
+fn in_words(x: &Expr, n: &Expr) -> bool {
+    let Expr::Bin(Bin::Mul, s, four) = x else { return false };
+    let Expr::Bin(Bin::Shr, m, two) = &**s else { return false };
+    let m = match &**m {
+        Expr::Cast(_, m) => m,
+        m => m,
+    };
+    **four == Expr::num(4) && **two == Expr::num(2) && *m == *n
+}
+
+/// The byte a word is made of when it's one byte four times.
+fn one_byte(e: &Expr) -> Expr {
+    if let Expr::Num(v, _) = e {
+        return Expr::num(v & 0xff);
+    }
+    let mut low = None;
+    let mut at = e;
+    while let Expr::Bin(Bin::Or, _, b) = at {
+        low = Some(&**b);
+        at = b;
+    }
+    match low {
+        Some(b) => b.clone(),
+        None => e.clone(),
+    }
+}
+
+/// A place in memory as what it's counted from and how far.
+fn apart(e: &Expr) -> (Expr, i64) {
+    match e {
+        Expr::Bin(Bin::Add, a, b) => match &**b {
+            Expr::Num(n, _) => ((**a).clone(), *n),
+            _ => (e.clone(), 0),
+        },
+        Expr::Bin(Bin::Sub, a, b) => match &**b {
+            Expr::Num(n, _) => ((**a).clone(), -*n),
+            _ => (e.clone(), 0),
+        },
+        Expr::Local(v, k) => (Expr::Local(*v, 0), i64::from(*k)),
+        e => (e.clone(), 0),
+    }
+}
+
+/// Words copied one after another from one place to another are a structure copied whole, when
+/// both sides start at the place itself: that's how the compiler does it.
+///
+/// `uses` counts where each variable is read: a word may go through one of its own.
+pub fn join_copies(body: &mut Vec<Stmt>, uses: &HashMap<Var, u32>, code: &[Instruction]) {
+    // Bring each word's load to its store first, on a copy that's kept only if it helps.
+    let mut trial = body.clone();
+    let mut k = 0;
+    while k < trial.len() {
+        if let Stmt::Store(_, _, Expr::Var(v), _) = &trial[k]
+            && uses.get(v) == Some(&1)
+            && let Some(j) = trial[..k].iter().rposition(|s| matches!(s, Stmt::Set(x, _) if x == v))
+            && let Stmt::Set(_, e @ Expr::At(Ty::Int(..), _)) = &trial[j]
+            && let Stmt::Store(_, to, _, _) = &trial[k]
+            && trial[j + 1..k].iter().all(|s| match s {
+                Stmt::Set(_, Expr::Call(_)) => false,
+                Stmt::Set(..) => true,
+                Stmt::Store(_, other, _, _) => apart(other).0 == apart(to).0,
+                _ => false,
+            })
+        {
+            let e = e.clone();
+            if let Stmt::Store(_, _, v, _) = &mut trial[k] {
+                *v = e;
+            }
+            trial.remove(j);
+        } else {
+            k += 1;
+        }
+    }
+    let count = |b: &[Stmt]| b.iter().filter(|s| matches!(s, Stmt::CopyAll(..))).count();
+    let before = count(body);
+    join_runs(&mut trial, code);
+    if count(&trial) > before {
+        *body = trial;
+    }
+    // An address worked out only for this is written where it's used.
+    let mut k = 0;
+    while k < body.len() {
+        if let Stmt::Set(v, e) = &body[k]
+            && !matches!(e, Expr::At(..) | Expr::Call(_))
+        {
+            let (v, e) = (*v, e.clone());
+            let mut inside = 0;
+            let mut hit = false;
+            for s in &mut body[k + 1..] {
+                if matches!(s, Stmt::Set(x, _) if *x == v) {
+                    break;
+                }
+                if let Stmt::CopyAll(_, a, b) = s {
+                    for x in [a, b] {
+                        x.each_mut(&mut |y| {
+                            if *y == Expr::Var(v) {
+                                *y = e.clone();
+                                hit = true;
+                            }
+                        });
+                    }
+                }
+            }
+            for s in &body[k + 1..] {
+                for x in s.exprs() {
+                    x.each(&mut |y| inside += u32::from(*y == Expr::Var(v)));
+                }
+            }
+            // Reads left in other blocks keep it.
+            let gone = hit && inside == 0 && uses.get(&v).is_some_and(|n| *n <= 8) && !body.iter().any(|s| s.bodies().iter().any(|b| reads(b, v)));
+            if gone {
+                body.remove(k);
+                continue;
+            }
+        }
+        k += 1;
+    }
+}
+
+fn reads(b: &[Stmt], v: Var) -> bool {
+    let mut found = false;
+    crate::tree::each_expr(b, &mut |e| found |= *e == Expr::Var(v) || matches!(e, Expr::Local(x, _) if *x == v));
+    found
+}
+
+/// How the program reached a copied word's two places: a register and how far from it.
+#[derive(Clone, Copy)]
+struct Reached {
+    to: (iced_x86::Register, i64),
+    from: (iced_x86::Register, i64),
+}
+
+fn reached(code: &[Instruction], at: u32) -> Option<Reached> {
+    let k = code.partition_point(|i| i.ip32() < at);
+    let store = code.get(k).filter(|i| i.ip32() == at && i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register)?;
+    let place = |i: &Instruction| (i.memory_index() == Register::None).then(|| (i.memory_base(), i64::from(i.memory_displacement32() as i32)));
+    let through = store.op1_register().full_register32();
+    let load =
+        code[..k].iter().rev().take(24).find(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == through)?;
+    (load.op1_kind() == OpKind::Memory).then_some(())?;
+    Some(Reached { to: place(store)?, from: place(load)? })
+}
+
+fn join_runs(body: &mut Vec<Stmt>, code: &[Instruction]) {
+    let parts = |s: &Stmt| -> Option<(Expr, i64, Expr, i64, u32, Reached)> {
+        let Stmt::Store(t, to, Expr::At(u, from), at) = s else { return None };
+        if t.size() != u.size() || t.is_float() || u.is_float() {
+            return None;
+        }
+        let ((a, j), (b, k)) = (apart(to), apart(from));
+        Some((a, j, b, k, t.size(), reached(code, *at)?))
+    };
+    // A register that points at the first word itself was made for the copy; one that points
+    // at the structure around it was not.
+    let whole = |(r, d): (Register, i64), logical: i64| -> Option<bool> {
+        if matches!(r, Register::ESP | Register::EBP | Register::None) {
+            None
+        } else if d == 0 {
+            (logical != 0).then_some(true)
+        } else {
+            Some(false)
+        }
+    };
+    let mut k = 0;
+    while k < body.len() {
+        let Some((a, j, b, m, _, first)) = parts(&body[k]) else {
+            k += 1;
+            continue;
+        };
+        let (mut size, mut n) = (0, 0);
+        while let Some((c, x, d, y, s, r)) = body.get(k + n).and_then(parts) {
+            let to = r.to.1 == first.to.1 + size && (r.to.0 == first.to.0 || matches!(first.to.0, Register::ESP | Register::EBP));
+            let from = r.from.1 == first.from.1 + size && (r.from.0 == first.from.0 || matches!(first.from.0, Register::ESP | Register::EBP));
+            if c != a || d != b || x != j + size || y != m + size || !to || !from {
+                break;
+            }
+            size += i64::from(s);
+            n += 1;
+            if s < 4 && body.get(k + n).and_then(parts).is_some_and(|p| p.4 >= s) {
+                break;
+            }
+        }
+        let told = [whole(first.to, j), whole(first.from, m)];
+        if n >= 2 && size >= 4 && !told.contains(&Some(false)) {
+            let s = Stmt::CopyAll(size as u32, add(a, j), add(b, m));
+            body.splice(k..k + n, [s]);
+        }
+        k += 1;
+    }
+}
+
+/// `mov eax, r` right before the return.
+fn copied_for_return(s: &Ssa, id: Id) -> bool {
+    s.blocks.iter().any(|b| {
+        let End::Return { eax, .. } = b.end else { return false };
+        if s.resolve(eax) != id {
+            return false;
+        }
+        use iced_x86::Mnemonic;
+        for i in s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev() {
+            if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
+                return i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register
+                    || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
+            }
+        }
+        false
+    })
+}
+
+impl<'a> Raise<'a> {
+    fn node(&self, id: Id) -> &'a Node {
+        let s: &'a Ssa = self.s;
+        s.node(id)
+    }
+
+    fn find_users(&mut self) {
+        for id in 0..self.s.nodes.len() {
+            if !self.live[id] {
+                continue;
+            }
+            let n = &self.s.nodes[id];
+            if n.kind == Kind::Phi {
+                let preds = &self.s.blocks[n.block as usize].preds;
+                let extra = n.ins.len() - preds.len().min(n.ins.len());
+                for (k, i) in n.ins.iter().enumerate() {
+                    if k >= extra {
+                        self.users[*i as usize].push(User::Phi(preds[k - extra] as u32));
+                    }
+                }
+            } else {
+                for i in &n.ins {
+                    self.users[*i as usize].push(User::Node(id as Id));
+                }
+            }
+        }
+        for (b, block) in self.s.blocks.iter().enumerate() {
+            let mut end = |i: Id| self.users[i as usize].push(User::End(b as u32));
+            match &block.end {
+                End::If { cond, .. } => end(*cond),
+                End::Switch { value, .. } => end(*value),
+                End::Return { eax, edx, st0 } => {
+                    for x in [eax, edx, st0] {
+                        end(*x);
+                    }
+                }
+                End::Tail(c) => end(*c),
+                _ => {}
+            }
+            self.clobbers[b] = block
+                .effects
+                .iter()
+                .filter(|e| !matches!(self.s.nodes[**e as usize].kind, Kind::Load | Kind::State(_) | Kind::Mark(_, true)))
+                .map(|e| self.s.nodes[*e as usize].at)
+                .collect();
+        }
+    }
+
+    /// Whether a value is a number of the floating-point kind, going by what's done with it.
+    fn find_floats(&mut self) {
+        let mut todo: Vec<Id> = Vec::new();
+        for (id, n) in self.s.nodes.iter().enumerate() {
+            if self.live[id] {
+                if is_float(n, &self.s.regs) {
+                    self.floats.insert(id as Id);
+                }
+                if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
+                    todo.push(n.ins[0]);
+                }
+            }
+        }
+        while let Some(id) = todo.pop() {
+            if self.floats.insert(id) || matches!(self.s.nodes[id as usize].kind, Kind::Phi) && self.s.nodes[id as usize].size != 10 {
+                let n = &self.s.nodes[id as usize];
+                if n.kind == Kind::Phi {
+                    todo.extend(n.ins.iter().filter(|i| !self.floats.contains(i)));
+                }
+            }
+        }
+        // And the phis such values go into.
+        for _ in 0..3 {
+            for (id, n) in self.s.nodes.iter().enumerate() {
+                if self.live[id]
+                    && n.kind == Kind::Phi
+                    && !self.floats.contains(&(id as Id))
+                    && n.ins.iter().any(|i| self.floats.contains(i))
+                    && n.ins.iter().all(|i| self.floats.contains(i) || matches!(self.s.nodes[*i as usize].kind, Kind::Const(_) | Kind::Load | Kind::Entry(_)))
+                {
+                    self.floats.insert(id as Id);
+                    self.floats.extend(n.ins.iter().copied());
+                }
+            }
+        }
+    }
+
+    fn points(&mut self, id: Id) -> Vec<Point> {
+        if let Some(p) = self.points.get(&id) {
+            return p.clone();
+        }
+        // While it's worked out, a value that needs itself has none.
+        self.points.insert(id, Vec::new());
+        let mut out = Vec::new();
+        for u in self.users[id as usize].clone() {
+            match u {
+                User::Phi(b) => out.push((b, COPIES)),
+                User::End(b) => out.push((b, LAST)),
+                User::Node(n) => {
+                    let node = &self.s.nodes[n as usize];
+                    if self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
+                }
+            }
+        }
+        self.points.insert(id, out.clone());
+        out
+    }
+
+    /// Whether a node is a statement, or the start of one, by itself.
+    fn stands(&mut self, id: Id) -> bool {
+        let n = &self.s.nodes[id as usize];
+        match n.kind {
+            Kind::Store | Kind::Phi => true,
+            Kind::Text(Text::Fill | Text::Copy) => true,
+            Kind::Call(_) => !self.call_inline(id),
+            _ => {
+                self.settle(id);
+                self.keep[id as usize]
+            }
+        }
+    }
+
+    /// A call is written where its result is used when only one thing uses it, once, with
+    /// nothing in between.
+    fn call_inline(&mut self, id: Id) -> bool {
+        let gave: Vec<Id> = self.users[id as usize]
+            .iter()
+            .filter_map(|u| match u {
+                User::Node(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        if gave.is_empty() {
+            return self.users[id as usize].iter().any(|u| matches!(u, User::End(_)));
+        }
+        if gave.len() != 1 {
+            return false;
+        }
+        self.settle(gave[0]);
+        !self.keep[gave[0] as usize]
+    }
+
+    fn settle(&mut self, id: Id) {
+        if self.points.contains_key(&id) {
+            return;
+        }
+        let n = &self.s.nodes[id as usize];
+        let points = self.points(id);
+        let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
+        let keep = match &n.kind {
+            Kind::Const(_)
+            | Kind::Stack(_)
+            | Kind::Undef
+            | Kind::Entry(_)
+            | Kind::Store
+            | Kind::Call(_)
+            | Kind::State(_)
+            | Kind::Mark(..)
+            | Kind::Assembly(..) => false,
+            Kind::Phi => true,
+            Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
+            Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
+            Kind::Gave(_) => {
+                let c = &self.s.nodes[n.ins[0] as usize];
+                phi || !self.reaches(id, c.at, c.block, &points)
+            }
+            Kind::Op(_) if phi => true,
+            Kind::Op(_) if points.len() <= 1 => false,
+            Kind::Op(op) => !self.cheap(id, *op),
+            Kind::Text(_) => false,
+            Kind::Math(_) => phi || points.len() > 1,
+        };
+        self.keep[id as usize] = keep;
+    }
+
+    /// Worth writing again rather than keeping.
+    fn cheap(&self, id: Id, op: OpCode) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
+        match op {
+            OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
+            OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
+            _ if self.choices.repeat => true,
+            OpCode::Bool(BoolOp::Negate) => true,
+            _ => self.s.is_bool(id) && self.users[id as usize].iter().all(|u| matches!(u, User::End(_))),
+        }
+    }
+
+    /// Whether a value read at one point can be written at its only use instead.
+    fn reaches(&self, id: Id, at: u32, block: u32, points: &[Point]) -> bool {
+        let _ = id;
+        match points {
+            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to),
+            [(b, to)] => {
+                // The next block, when it's the only way on and nothing's done before the use.
+                let next = &self.s.blocks[*b as usize];
+                next.preds.len() == 1
+                    && next.preds[0] as u32 == block
+                    && !self.clobbers[block as usize].iter().any(|c| *c > at)
+                    && !self.clobbers[*b as usize].iter().any(|c| *c < *to)
+                    && matches!(self.s.blocks[block as usize].end, End::To(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn decide(&mut self) {
+        for id in 0..self.s.nodes.len() as Id {
+            if self.live[id as usize] {
+                self.points(id);
+            }
+        }
+        // Whether each is kept is known once all the places it's used are.
+        let known: HashMap<Id, Vec<Point>> = self.points.clone();
+        for id in 0..self.s.nodes.len() as Id {
+            if self.live[id as usize] {
+                self.points.remove(&id);
+                self.settle(id);
+                self.points.insert(id, known.get(&id).cloned().unwrap_or_default());
+            }
+        }
+        self.points.clear();
+        for id in 0..self.s.nodes.len() as Id {
+            if self.live[id as usize] {
+                self.points(id);
+            }
+        }
+    }
+
+    /// Give the kept values variables, sharing one between a phi and what goes into it where
+    /// their lives don't cross.
+    fn name(&mut self, proto: &Proto) {
+        let n = self.s.nodes.len();
+        for (a, b) in &self.s.objects {
+            self.vars.push(Slot { role: Role::Object((*b - *a) as u32), ty: INT });
+            self.objects.push((*a, *b, self.vars.len() - 1));
+        }
+        let mut group: Vec<Id> = (0..n as Id).collect();
+        fn root(g: &mut [Id], mut a: Id) -> Id {
+            while g[a as usize] != a {
+                g[a as usize] = g[g[a as usize] as usize];
+                a = g[a as usize];
+            }
+            a
+        }
+        let kept: Vec<Id> = (0..n as Id).filter(|i| self.live[*i as usize] && (self.keep[*i as usize] || self.is_param(*i))).collect();
+        let lives: HashMap<Id, Life> = kept.iter().map(|i| (*i, self.life(*i))).collect();
+        let mut members: HashMap<Id, Vec<Id>> = kept.iter().map(|i| (*i, vec![*i])).collect();
+        for phi in &kept {
+            let node = &self.s.nodes[*phi as usize];
+            if node.kind != Kind::Phi {
+                continue;
+            }
+            for i in &node.ins {
+                if !lives.contains_key(i) {
+                    continue;
+                }
+                let (a, b) = (root(&mut group, *phi), root(&mut group, *i));
+                if a == b || self.s.nodes[*i as usize].size != node.size || self.floats.contains(phi) != self.floats.contains(i) {
+                    continue;
+                }
+                let (ma, mb) = (members[&a].clone(), members[&b].clone());
+                let two_params = ma.iter().chain(&mb).filter(|m| self.is_param(**m)).count() > 1;
+                let cross = ma.iter().any(|x| mb.iter().any(|y| self.cross(&lives[x], &lives[y])));
+                if cross || two_params {
+                    continue;
+                }
+                group[b as usize] = a;
+                let all: Vec<Id> = ma.into_iter().chain(mb).collect();
+                members.insert(a, all);
+                members.remove(&b);
+            }
+        }
+        let mut done: HashMap<Id, Var> = HashMap::new();
+        for i in &kept {
+            let g = root(&mut group, *i);
+            let v = match done.get(&g) {
+                Some(v) => *v,
+                None => {
+                    let all = members.get(&g).cloned().unwrap_or_default();
+                    let v = self.vars.len();
+                    let param = all.iter().find_map(|m| match self.s.nodes[*m as usize].kind {
+                        Kind::Entry(Loc::Slot(k)) => Some(k),
+                        Kind::Entry(Loc::Reg(r)) => Some(-(r as i32)),
+                        _ => None,
+                    });
+                    let ty = self.var_type(&all);
+                    self.vars.push(Slot { role: Role::Local, ty });
+                    if let Some(k) = param {
+                        self.params.insert(k, v);
+                    }
+                    done.insert(g, v);
+                    v
+                }
+            };
+            self.named[*i as usize] = Some(v);
+        }
+        let _ = proto;
+    }
+
+    fn is_param(&self, id: Id) -> bool {
+        match self.s.nodes[id as usize].kind {
+            Kind::Entry(Loc::Slot(k)) => k >= 4,
+            Kind::Entry(Loc::Reg(r)) => (r == self.s.regs.ecx && !self.member) || r == self.s.regs.edx,
+            _ => false,
+        }
+    }
+
+    fn var_type(&self, all: &[Id]) -> Ty {
+        let size = all.first().map_or(4, |m| self.s.nodes[*m as usize].size);
+        if all.iter().any(|m| self.floats.contains(m)) {
+            if size == 8 {
+                return Ty::Float(8);
+            }
+            if size == 10 {
+                // As wide as the widest number that goes in.
+                return Ty::Float(if all.iter().any(|m| self.width(*m, 0) == 8) { 8 } else { 4 });
+            }
+            return Ty::Float(4);
+        }
+        // Whole when every use widens it one way.
+        if size < 4 {
+            let mut unsigned = 0;
+            let mut sign = 0;
+            for m in all {
+                for u in &self.users[*m as usize] {
+                    if let User::Node(n) = u {
+                        match self.s.nodes[*n as usize].kind {
+                            Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => unsigned += 1,
+                            Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) => sign += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return Ty::Int(size, unsigned <= sign);
+        }
+        Ty::Int(size, true)
+    }
+
+    /// The precision a floating-point value was made with.
+    fn width(&self, id: Id, depth: u32) -> u32 {
+        let n = self.node(id);
+        if n.size != 10 || depth > 6 {
+            return n.size;
+        }
+        match &n.kind {
+            Kind::Op(OpCode::Float(FloatOp::IntToFloat)) | Kind::Phi | Kind::Gave(_) => 4,
+            Kind::Op(_) => n.ins.iter().map(|i| self.width(*i, depth + 1)).max().unwrap_or(4),
+            _ => 4,
+        }
+    }
+
+    fn life(&self, id: Id) -> Life {
+        let n = &self.s.nodes[id as usize];
+        let def = match n.kind {
+            Kind::Phi | Kind::Entry(_) => (n.block, 0),
+            Kind::Gave(_) => (n.block, self.s.nodes[n.ins[0] as usize].at),
+            _ => (n.block, n.at),
+        };
+        let mut life = Life { def, last: HashMap::new(), into: HashSet::new() };
+        let mut todo = Vec::new();
+        for (b, at) in self.points.get(&id).cloned().unwrap_or_default() {
+            let l = life.last.entry(b).or_insert(0);
+            *l = (*l).max(at);
+            if b != def.0 || at < def.1 {
+                todo.push(b);
+            }
+        }
+        while let Some(b) = todo.pop() {
+            if life.into.insert(b) {
+                for p in &self.s.blocks[b as usize].preds {
+                    let p = *p as u32;
+                    life.last.insert(p, LAST);
+                    if p != def.0 {
+                        todo.push(p);
+                    }
+                }
+            }
+        }
+        life
+    }
+
+    fn cross(&self, a: &Life, b: &Life) -> bool {
+        a.holds(b.def) || b.holds(a.def) || a.def == b.def
+    }
+
+    // ---- writing expressions ----
+
+    fn value(&self, id: Id) -> Expr {
+        if let Some(v) = self.named[id as usize] {
+            return Expr::Var(v);
+        }
+        self.expr(id)
+    }
+
+    fn arg(&self, n: &Node, k: usize) -> Expr {
+        n.ins.get(k).map_or(Expr::num(0), |i| self.value(*i))
+    }
+
+    fn constant(&self, c: u64, size: u32) -> Expr {
+        let v = signed(c, size);
+        if size == 4 {
+            let a = c as u32;
+            if a >= self.p.image.base + 0x1000 && self.p.image.mapped(a) {
+                return self.address(a);
+            }
+        }
+        Expr::Num(v, Ty::Int(size.min(8), true))
+    }
+
+    /// What a number that's an address in the program is written as.
+    fn address(&self, a: u32) -> Expr {
+        if self.p.functions.contains_key(&a) || self.p.names.contains_key(&a) {
+            return Expr::Func(a);
+        }
+        if let Some(s) = self.p.image.cstr(a).filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r'))) {
+            return Expr::Text(s.into_bytes(), a);
+        }
+        Expr::Global(a)
+    }
+
+    fn expr(&self, id: Id) -> Expr {
+        let n = self.node(id);
+        match &n.kind {
+            Kind::Const(c) => self.constant(*c, n.size),
+            Kind::Undef => Expr::Num(0, Ty::Int(n.size.min(4), true)),
+            Kind::Phi => Expr::num(0),
+            Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
+            Kind::Entry(_) => Expr::num(0),
+            Kind::Stack(k) => self.place(*k),
+            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, true) }),
+            Kind::Gave(l) => {
+                let c = self.node(n.ins[0]);
+                let e = self.call(c);
+                if *l == Loc::Reg(self.s.regs.edx) { Expr::bin(Bin::Shr, e, Expr::num(32)) } else { e }
+            }
+            Kind::Call(_) => self.call(n),
+            Kind::Text(t) => {
+                let args = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
+                let (name, gives) = match t {
+                    Text::Fill => ("memset", Ty::Void),
+                    Text::Copy => ("memcpy", Ty::Void),
+                    Text::Length => ("strlen", INT),
+                    Text::Compare => ("memcmp", INT),
+                };
+                let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
+                if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
+            }
+            Kind::Math(name) => {
+                let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
+                if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
+                    return Expr::Call(Box::new(Call {
+                        who: Who::Named("atan"),
+                        args: args[..1].to_vec(),
+                        gives: Ty::Float(8),
+                        varargs: false,
+                        returns: true,
+                        addr: n.addr,
+                    }));
+                }
+                Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
+            }
+            Kind::Store | Kind::State(_) | Kind::Mark(..) | Kind::Assembly(..) => Expr::num(0),
+            Kind::Op(op) => self.op(n, *op),
+        }
+    }
+
+    /// The address of a place on the stack.
+    fn place(&self, k: i32) -> Expr {
+        match self.objects.iter().find(|(a, b, _)| k >= *a && k < *b) {
+            Some((a, _, v)) => Expr::Local(*v, k - a),
+            None => Expr::num(0),
+        }
+    }
+
+    fn memory(&self, n: &Node, ty: Ty) -> Expr {
+        // A number the compiler keeps with the program's constants.
+        if let (Ty::Float(size), Some(a)) = (ty, self.s.constant(n.ins[0]))
+            && let Some(v) = self.real(a as u32, size)
+        {
+            return Expr::Real(v, size);
+        }
+        Expr::At(ty, Box::new(self.value(n.ins[0])))
+    }
+
+    fn real(&self, a: u32, size: u32) -> Option<f64> {
+        if !self.p.image.section(a).is_some_and(|s| !s.writable && !s.code) {
+            return None;
+        }
+        let b = self.p.image.read(a, size as usize)?;
+        let v = if size == 4 { f64::from(f32::from_le_bytes(b.try_into().ok()?)) } else { f64::from_le_bytes(b.try_into().ok()?) };
+        v.is_finite().then_some(v)
+    }
+
+    /// A floating-point number that's worked on as the whole number its bits are.
+    fn bits(&self, e: Expr) -> Expr {
+        if e.ty(&self.vars) != Ty::Float(4) {
+            return e;
+        }
+        match e {
+            Expr::Real(v, _) => Expr::num(i64::from((v as f32).to_bits() as i32)),
+            Expr::At(_, p) => Expr::At(INT, p),
+            Expr::Var(v) => Expr::At(INT, Box::new(Expr::Local(v, 0))),
+            e => e,
+        }
+    }
+
+    fn unsigned(&self, e: Expr) -> Expr {
+        let size = e.ty(&self.vars).size().max(1);
+        match e {
+            Expr::Num(v, t) => {
+                let keep = if size >= 8 { v } else { v & ((1i64 << (8 * size)) - 1) };
+                Expr::Num(keep, Ty::Int(t.size(), false))
+            }
+            Expr::At(Ty::Int(n, _), a) => Expr::At(Ty::Int(n, false), a),
+            e if matches!(e.ty(&self.vars), Ty::Int(_, false) | Ty::Bool) => e,
+            e => Expr::cast(Ty::Int(size, false), e),
+        }
+    }
+
+    fn signed(&self, e: Expr) -> Expr {
+        match e.ty(&self.vars) {
+            Ty::Int(n @ 1..=4, false) => Expr::cast(Ty::Int(n, true), e),
+            _ => e,
+        }
+    }
+
+    fn op(&self, n: &Node, op: OpCode) -> Expr {
+        let one = |k: usize| if matches!(op, OpCode::Int(_)) { self.bits(self.arg(n, k)) } else { self.arg(n, k) };
+        let a = || one(0);
+        let b = || one(1);
+        let two = |o: Bin| Expr::bin(o, a(), b());
+        let int = Ty::Int(n.size.min(8), true);
+        match op {
+            OpCode::Copy => a(),
+            // Two halves next to each other in memory are one number.
+            OpCode::Piece
+                if n.size == 8
+                    && let Some(whole) = halves(&a(), &b()) =>
+            {
+                whole
+            }
+            OpCode::Piece => {
+                let low = self.node(n.ins[1]).size;
+                let hi = Expr::cast(Ty::Int(n.size, true), a());
+                Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), self.unsigned(b()))
+            }
+            OpCode::Subpiece => {
+                let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
+                let x = a();
+                if let Expr::At(Ty::Int(..) | Ty::Float(_), p) = x {
+                    // Part of what's in memory is memory too.
+                    let at = if k == 0 { *p } else { add(*p, k) };
+                    return Expr::At(int, Box::new(at));
+                }
+                let x = if k == 0 { x } else { Expr::bin(Bin::Shr, x, Expr::num(8 * k)) };
+                if let Expr::Num(v, _) = x { Expr::Num(signed(v as u64, n.size), int) } else { Expr::cast(int, x) }
+            }
+            OpCode::Bool(o) => match o {
+                BoolOp::Negate => a().opposite(),
+                BoolOp::And => two(Bin::Both),
+                BoolOp::Or => two(Bin::Either),
+                BoolOp::Xor => two(Bin::Ne),
+            },
+            OpCode::Int(o) => match o {
+                IntOp::Add => self.sum(n),
+                IntOp::Subtract => {
+                    if let Expr::Num(c, _) = b() {
+                        add(a(), -c)
+                    } else {
+                        two(Bin::Sub)
+                    }
+                }
+                IntOp::Negate => {
+                    // `neg` of a condition, from `sbb`.
+                    Expr::Un(Un::Neg, Box::new(a()))
+                }
+                IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
+                IntOp::Divide(s) => self.sided(Bin::Div, s, a(), b()),
+                IntOp::Remainder(s) => self.sided(Bin::Rem, s, a(), b()),
+                IntOp::Equal => two(Bin::Eq),
+                IntOp::NotEqual => two(Bin::Ne),
+                IntOp::LessThan(s) => self.sided(Bin::Lt, s, a(), b()),
+                IntOp::LessThanOrEqual(s) => self.sided(Bin::Le, s, a(), b()),
+                IntOp::Extension(s) => {
+                    let x = a();
+                    let t = x.ty(&self.vars);
+                    if t == Ty::Bool {
+                        return if n.size == 4 { x } else { Expr::cast(int, x) };
+                    }
+                    let x = if s == IntSign::Unsigned { self.unsigned(x) } else { self.signed(x) };
+                    if n.size <= 4 { x } else { Expr::cast(Ty::Int(n.size, s == IntSign::Signed), x) }
+                }
+                IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
+                IntOp::Borrow => two(Bin::Lt),
+                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| two(Bin::Shl)),
+                IntOp::ShiftRight(s) => {
+                    let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
+                    Expr::bin(Bin::Shr, x, b())
+                }
+                IntOp::Bitwise(o) => {
+                    if o == BoolOp::Negate {
+                        return Expr::Un(Un::Not, Box::new(a()));
+                    }
+                    let o = match o {
+                        BoolOp::And => Bin::And,
+                        BoolOp::Or => Bin::Or,
+                        _ => Bin::Xor,
+                    };
+                    self.chosen(o, a(), b()).unwrap_or_else(|| two(o))
+                }
+            },
+            OpCode::Float(o) => {
+                let call = |name: &'static str| {
+                    Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
+                };
+                match o {
+                    FloatOp::Equal => two(Bin::Eq),
+                    FloatOp::NotEqual => two(Bin::Ne),
+                    FloatOp::LessThan | FloatOp::LessThanOrEqual => {
+                        let less = o == FloatOp::LessThan;
+                        // Loaded first is written first.
+                        if self.node(n.ins[0]).at > self.node(n.ins[1]).at || matches!(b(), Expr::Real(..)) && false {
+                            Expr::bin(if less { Bin::Gt } else { Bin::Ge }, b(), a())
+                        } else {
+                            Expr::bin(if less { Bin::Lt } else { Bin::Le }, a(), b())
+                        }
+                    }
+                    FloatOp::IsNaN => two(Bin::Ne),
+                    FloatOp::Add => two(Bin::Add),
+                    FloatOp::Subtract => two(Bin::Sub),
+                    FloatOp::Multiply => two(Bin::Mul),
+                    FloatOp::Divide => two(Bin::Div),
+                    FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
+                    FloatOp::AbsoluteValue => call("fabs"),
+                    FloatOp::SquareRoot => call("sqrt"),
+                    FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
+                    FloatOp::FloatToFloat => {
+                        let x = a();
+                        if n.size >= 10 {
+                            return if x.ty(&self.vars).is_float() { x } else { self.as_float(x, self.node(n.ins[0]).size) };
+                        }
+                        if x.ty(&self.vars) == Ty::Float(n.size) { x } else { Expr::cast(Ty::Float(n.size), x) }
+                    }
+                    FloatOp::Truncate | FloatOp::Round => Expr::cast(INT, a()),
+                    FloatOp::Ceiling => call("ceil"),
+                    FloatOp::Floor => call("floor"),
+                }
+            }
+            _ => Expr::num(0),
+        }
+    }
+
+    /// Bits that are a floating-point number.
+    fn as_float(&self, e: Expr, size: u32) -> Expr {
+        match e {
+            Expr::Num(v, _) if size == 4 => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
+            Expr::At(_, p) => Expr::At(Ty::Float(size), p),
+            e => Expr::cast(Ty::Float(size), e),
+        }
+    }
+
+    fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
+        if s == IntSign::Unsigned { Expr::bin(o, self.unsigned(a), self.unsigned(b)) } else { Expr::bin(o, self.signed(a), self.signed(b)) }
+    }
+
+    fn sum(&self, n: &Node) -> Expr {
+        if let Some(e) = self.linear(n) {
+            return e;
+        }
+        let (a, b) = (self.bits(self.arg(n, 0)), self.bits(self.arg(n, 1)));
+        if let Expr::Num(c, _) = b {
+            // `sbb` and `inc`: the opposite of a condition.
+            if let Expr::Un(Un::Neg, x) = &a
+                && x.ty(&self.vars) == Ty::Bool
+                && c == 1
+            {
+                return x.clone().opposite();
+            }
+            if let Expr::Choose(q, x, y) = &a
+                && let (Expr::Num(x, _), Expr::Num(y, _)) = (&**x, &**y)
+            {
+                return Expr::Choose(q.clone(), Box::new(self.constant((x + c) as u32 as u64, 4)), Box::new(self.constant((y + c) as u32 as u64, 4)));
+            }
+            return add(a, c);
+        }
+        if let (Expr::Choose(q, x, y), Expr::Global(g)) = (&a, &b)
+            && let (Expr::Num(x, _), Expr::Num(y, _)) = (&**x, &**y)
+        {
+            return Expr::Choose(
+                q.clone(),
+                Box::new(self.constant(u64::from((x + i64::from(*g)) as u32), 4)),
+                Box::new(self.constant(u64::from((y + i64::from(*g)) as u32), 4)),
+            );
+        }
+        if let Expr::Un(Un::Neg, y) = b {
+            return Expr::bin(Bin::Sub, a, *y);
+        }
+        Expr::bin(Bin::Add, a, b)
+    }
+
+    /// `-condition & n`: one number or none.
+    fn chosen(&self, o: Bin, a: Expr, b: Expr) -> Option<Expr> {
+        if o != Bin::And {
+            return None;
+        }
+        let zero = Box::new(Expr::num(0));
+        let Expr::Num(n, _) = b else {
+            return match a {
+                Expr::Un(Un::Neg, x) if x.ty(&self.vars) == Ty::Bool => Some(Expr::Choose(x, Box::new(b), zero)),
+                Expr::Bin(Bin::Sub, x, y) if x.ty(&self.vars) == Ty::Bool && matches!(*y, Expr::Num(1, _)) => Some(Expr::Choose(x, zero, Box::new(b))),
+                _ => None,
+            };
+        };
+        match a {
+            Expr::Un(Un::Neg, x) if x.ty(&self.vars) == Ty::Bool => Some(Expr::Choose(x, Box::new(Expr::num(n)), zero)),
+            Expr::Bin(Bin::Sub, x, y) if x.ty(&self.vars) == Ty::Bool && matches!(*y, Expr::Num(1, _)) => Some(Expr::Choose(x, zero, Box::new(Expr::num(n)))),
+            Expr::Bin(Bin::Add, x, y) if x.ty(&self.vars) == Ty::Bool && matches!(*y, Expr::Num(-1, _)) => Some(Expr::Choose(x, zero, Box::new(Expr::num(n)))),
+            _ => None,
+        }
+    }
+
+    /// Shifts and additions of one value that are one multiplication of it.
+    fn linear(&self, n: &Node) -> Option<Expr> {
+        let (x, k, steps) = self.times(n, 0)?;
+        if steps == 0 || k == 0 {
+            return None;
+        }
+        let e = self.value(x);
+        Some(if k == 1 { e } else { Expr::bin(Bin::Mul, e, Expr::num(k)) })
+    }
+
+    fn times(&self, n: &Node, depth: u32) -> Option<(Id, i64, u32)> {
+        if depth > 8 || n.size != 4 {
+            return None;
+        }
+        let of = |i: Id| -> (Id, i64, u32) {
+            let i = self.s.resolve(i);
+            if self.named[i as usize].is_some() {
+                return (i, 1, 0);
+            }
+            self.times(&self.s.nodes[i as usize], depth + 1).unwrap_or((i, 1, 0))
+        };
+        match n.kind {
+            Kind::Op(OpCode::Int(IntOp::Multiply)) => {
+                let c = signed(self.s.constant(n.ins[1])?, 4);
+                let (x, k, s) = of(n.ins[0]);
+                Some((x, i64::from((k * c) as i32), s + 1))
+            }
+            Kind::Op(OpCode::Int(IntOp::ShiftLeft)) => {
+                let c = self.s.constant(n.ins[1])?;
+                let (x, k, s) = of(n.ins[0]);
+                (c < 32).then(|| (x, i64::from((k << c) as i32), s + 1))
+            }
+            Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract))) => {
+                let ((x, j, s), (y, k, t)) = (of(n.ins[0]), of(n.ins[1]));
+                if x != y || matches!(self.s.nodes[x as usize].kind, Kind::Const(_)) {
+                    return None;
+                }
+                let k = if o == IntOp::Add { j + k } else { j - k };
+                Some((x, i64::from(k as i32), s + t + 1))
+            }
+            _ => None,
+        }
+    }
+
+    fn call(&self, n: &Node) -> Expr {
+        let Kind::Call(c) = &n.kind else { return Expr::num(0) };
+        let c: &Callee = c;
+        let mut ins = n.ins.iter().copied();
+        let to = ins.next().unwrap_or(0);
+        let mut args: Vec<Expr> = ins.map(|i| self.value(i)).collect();
+        let gives = match c.proto.gives {
+            Gives::Float => Ty::Float(4),
+            Gives::Long => Ty::Int(8, true),
+            _ if !self.uses_result(n) => Ty::Void,
+            Gives::Int(1) => Ty::Int(1, true),
+            Gives::Int(2) => Ty::Int(2, true),
+            _ => INT,
+        };
+        match c.helper {
+            Some(Helper::FloatToInt) => return Expr::cast(INT, args.pop().unwrap_or(Expr::num(0))),
+            Some(Helper::Math(name, _)) => {
+                args.reverse();
+                return Expr::Call(Box::new(Call { who: Who::Named(name), args, gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }));
+            }
+            _ => {}
+        }
+        let stdcall = c.proto.convention == Convention::Stdcall;
+        let who = match c.target {
+            Target::Direct(at) => Who::At { at, member: c.proto.convention == Convention::This, fast: c.proto.convention == Convention::Fast, stdcall },
+            Target::Import(at) => Who::Import { at, fast: c.proto.convention == Convention::Fast, stdcall },
+            Target::Pointer => match c.slot {
+                Some(k) => Who::Virtual(k),
+                None => Who::Pointer { at: Box::new(self.value(to)), stdcall },
+            },
+        };
+        if c.proto.convention == Convention::Fast && !c.proto.ecx {
+            args.insert(0, Expr::num(0));
+        }
+        Expr::Call(Box::new(Call { who, args, gives, varargs: c.proto.varargs, returns: c.proto.returns, addr: n.addr }))
+    }
+
+    fn uses_result(&self, n: &Node) -> bool {
+        self.s.nodes.iter().enumerate().any(|(k, g)| self.live[k] && matches!(g.kind, Kind::Gave(_)) && std::ptr::eq(self.node(g.ins[0]), n))
+            || self.s.blocks.iter().any(|b| matches!(b.end, End::Tail(c) if std::ptr::eq(self.node(c), n)))
+    }
+
+    // ---- statements ----
+
+    fn statements(&mut self, gives: Option<Ty>) -> (Vec<Piece>, Edges) {
+        let mut inline_calls = HashSet::new();
+        for id in 0..self.s.nodes.len() as Id {
+            if self.live[id as usize] && matches!(self.s.nodes[id as usize].kind, Kind::Call(_)) && self.call_inline(id) {
+                inline_calls.insert(id);
+            }
+        }
+        let mut edges: HashMap<(usize, usize), Vec<Stmt>> = HashMap::new();
+        let mut out = Vec::new();
+        for (b, block) in self.s.blocks.iter().enumerate() {
+            let mut list: Vec<(u32, Stmt)> = Vec::new();
+            for e in &block.effects {
+                let n = &self.s.nodes[*e as usize];
+                match &n.kind {
+                    Kind::Store => {
+                        let v = n.ins[1];
+                        let e = self.value(v);
+                        let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, true) };
+                        let e = match e {
+                            Expr::Cast(c, x) if c == t && x.ty(&self.vars).is_float() == t.is_float() => *x,
+                            Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
+                            e => e,
+                        };
+                        list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e, n.addr)));
+                    }
+                    Kind::Assembly(lines) => {
+                        let low = n.ins.first().and_then(|i| if let Kind::Stack(k) = self.s.node(*i).kind { Some(k) } else { None });
+                        let args = low.map(|k| self.place(k)).into_iter().collect();
+                        list.push((
+                            n.at,
+                            Stmt::Do(Expr::Call(Box::new(Call {
+                                who: Who::Assembly(lines.clone()),
+                                args,
+                                gives: Ty::Void,
+                                varargs: false,
+                                returns: true,
+                                addr: n.addr,
+                            }))),
+                        ));
+                    }
+                    Kind::Mark(k, up) => list.push((n.at, Stmt::Mark(*k, *up))),
+                    Kind::Text(Text::Fill) => list.push((n.at, self.fill(n))),
+                    Kind::Text(Text::Copy) => {
+                        let (to, from, size) = (self.arg(n, 0), self.arg(n, 1), self.arg(n, 2));
+                        list.push((
+                            n.at,
+                            match size {
+                                Expr::Num(c, _) => Stmt::CopyAll(c as u32, to, from),
+                                _ => Stmt::Do(self.expr(*e)),
+                            },
+                        ));
+                    }
+                    Kind::Call(_) if self.live[*e as usize] && !inline_calls.contains(e) => {
+                        // Set the variable its result is kept in, if there is one.
+                        let gave = self.users[*e as usize].iter().find_map(|u| match u {
+                            User::Node(g) if self.named[*g as usize].is_some() => Some(*g),
+                            _ => None,
+                        });
+                        let call = self.expr(*e);
+                        list.push((
+                            n.at,
+                            match gave.and_then(|g| self.named[g as usize]) {
+                                Some(v) => Stmt::Set(v, call),
+                                None => Stmt::Do(call),
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            for (id, n) in self.s.nodes.iter().enumerate() {
+                if n.block as usize != b || !self.live[id] || matches!(n.kind, Kind::Phi | Kind::Entry(_) | Kind::Gave(_) | Kind::Store | Kind::Call(_)) {
+                    continue;
+                }
+                if let Some(v) = self.named[id] {
+                    let e = self.expr(id as Id);
+                    list.push((n.at, Stmt::Set(v, e)));
+                }
+            }
+            list.sort_by_key(|l| l.0);
+            let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
+            join_texts(&mut body);
+            // What the blocks after this one expect in their variables.
+            for t in &block.succs {
+                let next = &self.s.blocks[*t];
+                let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
+                let mut sets = Vec::new();
+                for phi in &next.phis {
+                    let node = &self.s.nodes[*phi as usize];
+                    let (Some(v), true) = (self.named[*phi as usize], self.live[*phi as usize]) else { continue };
+                    let extra = node.ins.len() - next.preds.len().min(node.ins.len());
+                    let Some(i) = node.ins.get(k + extra) else { continue };
+                    if matches!(self.s.nodes[*i as usize].kind, Kind::Undef) {
+                        continue;
+                    }
+                    let e = self.value(*i);
+                    if e != Expr::Var(v) {
+                        let e = match (&e, self.vars[v].ty) {
+                            (Expr::Num(x, Ty::Int(4, _)), Ty::Float(4)) => Expr::Real(f64::from(f32::from_bits(*x as u32)), 4),
+                            _ => e,
+                        };
+                        sets.push((v, e));
+                    }
+                }
+                if sets.is_empty() {
+                    continue;
+                }
+                let sets = one_at_a_time(sets);
+                let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t));
+                let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
+                if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
+            }
+            let end = match &block.end {
+                End::To(t) => Out::To(*t),
+                End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),
+                End::Switch { value, to } => Out::Switch(self.value(*value), to.clone()),
+                End::Return { eax, edx, st0 } => Out::Return(gives.map(|t| match t {
+                    Ty::Float(_) => self.value(*st0),
+                    Ty::Int(8, _) => self.long(*eax, *edx),
+                    _ => self.value(*eax),
+                })),
+                End::Tail(c) => {
+                    let e = self.expr(*c);
+                    if gives.is_some() {
+                        Out::Return(Some(e))
+                    } else {
+                        body.push(Stmt::Do(e));
+                        Out::Return(None)
+                    }
+                }
+                End::Stop => Out::Stop,
+            };
+            out.push(Piece { start: block.start, body, out: end, preds: block.preds.clone() });
+        }
+        (out, edges)
+    }
+
+    fn long(&self, eax: Id, edx: Id) -> Expr {
+        let (lo, hi) = (self.node(eax), self.node(edx));
+        if let (Kind::Gave(_), Kind::Gave(_)) = (&lo.kind, &hi.kind)
+            && lo.ins == hi.ins
+        {
+            return self.value(eax);
+        }
+        if hi.kind == Kind::Const(0) {
+            return self.unsigned(self.value(eax));
+        }
+        let hi = Expr::cast(Ty::Int(8, true), self.value(edx));
+        if let Some(whole) = halves(&self.value(edx), &self.value(eax)) {
+            return whole;
+        }
+        Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(32)), self.unsigned(self.value(eax)))
+    }
+
+    /// Whether a variable set on the way from `b` to `to` still matters another way.
+    fn needed(&self, v: Var, b: usize, to: usize) -> bool {
+        self.named.iter().enumerate().any(|(id, n)| {
+            *n == Some(v) && self.live[id] && {
+                let l = self.life(id as Id);
+                self.points.get(&(id as Id)).is_some_and(|p| p.contains(&(b as u32, LAST)))
+                    || self.s.blocks[b].succs.iter().any(|s| *s != to && l.into.contains(&(*s as u32)))
+            }
+        })
+    }
+
+    fn fill(&self, n: &Node) -> Stmt {
+        // `memset` takes the byte that's repeated.
+        let v = match self.arg(n, 1) {
+            Expr::Num(v, _) => Expr::num(v & 0xff),
+            e => e,
+        };
+        let args = vec![self.arg(n, 0), v, self.arg(n, 2)];
+        Stmt::Do(Expr::Call(Box::new(Call { who: Who::Named("memset"), args, gives: Ty::Void, varargs: false, returns: true, addr: n.addr })))
+    }
+
+    fn arguments(&mut self, proto: &Proto) -> Vec<(Ty, Option<Var>)> {
+        let mut out = Vec::new();
+        if proto.convention == Convention::Fast {
+            for r in [self.s.regs.ecx, self.s.regs.edx] {
+                let v = self.params.get(&-(r as i32)).copied();
+                out.push(self.argument(v, out.len()));
+            }
+        }
+        let mut n = 0;
+        while n < proto.stack {
+            let k = 4 + 4 * n as i32;
+            if let Some((_, _, v)) = self.objects.iter().find(|(a, _, _)| *a == k) {
+                let v = *v;
+                self.vars[v].role = Role::Param(out.len() as u32);
+                out.push((INT, Some(v)));
+                n += 1;
+                continue;
+            }
+            let v = self.params.get(&k).copied();
+            let a = self.argument(v, out.len());
+            n += if a.0.size() == 8 { 2 } else { 1 };
+            out.push(a);
+        }
+        out
+    }
+
+    /// The objects a function's states look after that have a place in the source.
+    fn things(&self, guard: Option<&Guard>) -> BTreeMap<usize, Thing> {
+        let mut out = BTreeMap::new();
+        for (k, (_, a)) in guard.map_or(&[][..], |g| &g.states).iter().enumerate() {
+            let Some(Act::Destroy(place, by)) = a else { continue };
+            let at = match place {
+                Place::Stack(j) => self.objects.iter().find(|o| o.0 == *j).map(|o| if *j >= 4 { Where::Param(o.2) } else { Where::Local(o.2) }),
+                place => part_of_this(self.s, *place).map(Where::Member),
+            };
+            if let Some(at) = at {
+                out.insert(k, Thing { at, by: *by, code: None });
+            }
+        }
+        out
+    }
+
+    fn argument(&mut self, v: Option<Var>, k: usize) -> (Ty, Option<Var>) {
+        match v {
+            Some(v) => {
+                self.vars[v].role = Role::Param(k as u32);
+                (self.vars[v].ty, Some(v))
+            }
+            None => (INT, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Life {
+    def: Point,
+    /// The last place it matters in each block.
+    last: HashMap<u32, u32>,
+    into: HashSet<u32>,
+}
+
+impl Life {
+    /// Whether the value still matters after `at`.
+    fn holds(&self, at: Point) -> bool {
+        let Some(last) = self.last.get(&at.0) else { return false };
+        if self.into.contains(&at.0) {
+            return *last > at.1;
+        }
+        at.0 == self.def.0 && self.def.1 <= at.1 && *last > at.1
+    }
+}
+
+/// Put sets that happen together into an order in which none spoils another.
+fn one_at_a_time(mut sets: Vec<(Var, Expr)>) -> Vec<(Var, Expr)> {
+    let mut out = Vec::new();
+    while !sets.is_empty() {
+        let uses = |v: Var, e: &Expr| {
+            let mut found = false;
+            e.each(&mut |x| found |= *x == Expr::Var(v));
+            found
+        };
+        let k = (0..sets.len()).find(|k| sets.iter().enumerate().all(|(j, (_, e))| j == *k || !uses(sets[*k].0, e))).unwrap_or(0);
+        out.push(sets.remove(k));
+    }
+    out
+}
+
+/// An address with a number added, folded into what's there.
+/// Two halves next to each other in memory, as the one number they are.
+fn halves(high: &Expr, low: &Expr) -> Option<Expr> {
+    match (high, low) {
+        (Expr::At(Ty::Int(4, _), h), Expr::At(Ty::Int(4, _), l)) if **h == add((**l).clone(), 4) => Some(Expr::At(Ty::Int(8, true), l.clone())),
+        _ => None,
+    }
+}
+
+pub fn add(e: Expr, c: i64) -> Expr {
+    if c == 0 {
+        return e;
+    }
+    match e {
+        Expr::Num(v, t) => Expr::Num(i64::from((v + c) as i32), t),
+        Expr::Local(v, k) => Expr::Local(v, k + c as i32),
+        Expr::Bin(Bin::Add, a, b) if matches!(*b, Expr::Num(..)) => {
+            let Expr::Num(v, _) = *b else { return *a };
+            add(*a, i64::from((v + c) as i32))
+        }
+        Expr::Bin(Bin::Sub, a, b) if matches!(*b, Expr::Num(..)) => {
+            let Expr::Num(v, _) = *b else { return *a };
+            add(*a, i64::from((c - v) as i32))
+        }
+        e if c < 0 => Expr::bin(Bin::Sub, e, Expr::num(-c)),
+        e => Expr::bin(Bin::Add, e, Expr::num(c)),
+    }
+}
+
+/// Whether a kind is always a variable.
+pub fn always_kept(kind: &Kind) -> bool {
+    is_named(kind)
+}

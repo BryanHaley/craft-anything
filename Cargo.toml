@@ -22,6 +22,7 @@ craft-anything-disasm = { path = "crates/disasm" }
 craft-anything-js = { path = "crates/js" }
 craft-anything-analysis = { path = "crates/analysis" }
 craft-anything-platform = { path = "crates/platform" }
+craft-anything-decompile = { path = "crates/decompile" }
 craft-anything-engines = { path = "crates/engines" }
 craft-anything-engine = { path = "crates/engine" }
 craft-anything-ai = { path = "crates/ai" }
@@ -134,3 +135,5 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # winit with upstream's Windows 11 DPI-change fix (Craft Anything #1814; upstream winit #4041, #4341).
 # Remove once eframe uses a winit with it. See vendor/winit/CRAFT_ANYTHING.md.
 winit = { path = "vendor/winit" }
+# Ghidra's SLEIGH library, made to build with MSVC. See vendor/libsla-sys/CRAFT_ANYTHING.md.
+libsla-sys = { path = "vendor/libsla-sys" }

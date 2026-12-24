@@ -19,6 +19,7 @@ base64 = "0.22"
 # Pictures some servers refuse (WebP, GIF) or that are too large are sent as PNG or JPEG.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 craft-anything-evidence = { workspace = true }
+craft-anything-decompile = { workspace = true }
 craft-anything-engine = { workspace = true }
 craft-anything-engines = { workspace = true }
 craft-anything-formats = { workspace = true }

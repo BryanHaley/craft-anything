@@ -19,6 +19,7 @@ use crate::model::{Block, ChatModel, Msg, Speaker, Stop, TurnRequest, Usage};
 use craft_anything_engine::tools::reasm_tools::lookup::{self, Language};
 use craft_anything_engine::tools::reasm_tools::roadmap::SCORING;
 use craft_anything_engine::tools::reasm_tools::small_model as sm;
+use craft_anything_engine::tools::reasm_tools::{FIRST_SOURCE, first_source};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1049,7 +1050,12 @@ pub(super) fn brief_text(b: &sm::Brief, module: &str, more: &More<'_>, attempts:
         p.push_str(&format!("\nThe program's author's own source for it: start from this and adapt it, keeping its names:\n```c\n{}\n```\n", src.trim_end()));
     }
     if let Some(c) = pseudo {
-        p.push_str(&format!("\nThe decompiler's C for it, a rough guide (its types and names are guesses):\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
+        let what = if c.starts_with(FIRST_SOURCE) {
+            "The matching decompiler's source for it, scored with the original's compiler. Start from its control flow and expressions, which are close to the original's, and give it real names and types"
+        } else {
+            "The decompiler's C for it, a rough guide (its types and names are guesses)"
+        };
+        p.push_str(&format!("\n{what}:\n```c\n{}\n```\n", cut(c.trim_end(), PSEUDO_BYTES)));
     }
     let fence = lookup::language(b.language).and_then(|l| l.fences.first()).copied().unwrap_or_default();
     for r in &b.references {
@@ -1619,6 +1625,10 @@ pub(super) fn pseudo_c(
     next: &sm::Next,
     opened: &mut Option<PathBuf>,
 ) -> Option<String> {
+    // The matching decompiler's, scored with the original's own compiler, before a rougher one.
+    if let Some(text) = first_source(&split.folder, next.entry) {
+        return Some(text);
+    }
     let path = split.folder.join("decompiled").join(format!("{:x}_{}.c", next.entry, next.split_name));
     if let Ok(text) = std::fs::read_to_string(&path) {
         return Some(text);

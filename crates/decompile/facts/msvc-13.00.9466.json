@@ -1,0 +1,31 @@
+{
+  "compiler": "Microsoft C/C++ 13.00.9466 (Visual Studio .NET 2002), x86",
+  "how": "Each was found by compiling small sources with this compiler and comparing with an original it built. They are what was seen, not promises: check one before leaning on it.",
+  "facts": [
+    { "about": "flags", "fact": "/G6 and no /G switch give the same code. /G5 gives different instruction order and shows as `mov`/`and` in place of `movzx`.", "seen": "the original's functions compiled with each" },
+    { "about": "callees in the same file", "fact": "The compiler remembers what a function it has already compiled in the same file writes. A caller keeps a local in a register across a call that gets the local's address, if that callee only reads it. An unknown callee makes it load the local again. Order of functions in a file matters.", "seen": "f(&a) with f above the caller, reading or writing its argument, or only declared" },
+    { "about": "callees in the same file", "fact": "It also remembers which cannot throw. Exception state stores before calls to those are left out.", "seen": "state stores missing in front of calls inside inlined destructors" },
+    { "about": "exceptions", "fact": "Functions declared extern \"C\" are taken never to throw: calling one from a function with a destructor drops the frame or its states.", "seen": "the same source with and without extern \"C\"" },
+    { "about": "exceptions", "fact": "Each clean-up routine has one of a few forms: `lea ecx,[ebp-x]; jmp D` for a local, `lea ecx,[ebp+x]; jmp D` for an argument passed by value, `mov ecx,[ebp-x]; add ecx,n; jmp D` for a member or base, `mov eax,[ebp-x]; push eax; call delete` for memory whose constructor failed, and a test of a flag bit for an object being returned.", "seen": "every clean-up routine of the original" },
+    { "about": "exceptions", "fact": "A state store sits after the load and compare that start an inlined destructor, not before them.", "seen": "inlined destructors of locals" },
+    { "about": "returning objects", "fact": "A function that returns an object with a destructor takes the place for it as a first argument, clears a flag on entry, sets it once the object is made, and returns the address.", "seen": "functions that return a string class" },
+    { "about": "temporaries", "fact": "An object a call returns, used in the same expression, is used through eax. A named variable or a reference to it is used through `lea`.", "seen": "g(f()) against T t = f(); g(t)" },
+    { "about": "temporaries", "fact": "A local object can take the stack slot of an argument that is no longer needed.", "seen": "a string made after the last use of an argument" },
+    { "about": "early returns", "fact": "Each return statement has its own copy of the clean-up of the objects there.", "seen": "functions with several returns and a local with a destructor" },
+    { "about": "stack space", "fact": "`push ecx` in place of `sub esp,4` makes room for one local. What it stores is not a value of the program.", "seen": "functions with four bytes of locals" },
+    { "about": "stack check", "fact": "With /GS, a local array of char gives the function a cookie. An array of int does not.", "seen": "the same function with both" },
+    { "about": "copying structures", "fact": "Assigning a 12-byte structure takes the source's address into a register and copies through [r], [r+4], [r+8]. Copying field by field uses the original base with displacements.", "seen": "*a = *b against three assignments" },
+    { "about": "results", "fact": "A member function returning `this` ends with `mov eax,ecx` or `mov eax,esi`. The caller of a chain uses eax.", "seen": "operator= and constructors" },
+    { "about": "tail calls", "fact": "A last call becomes `jmp` only when the callee returns, its result has the caller's type, and its arguments fit the caller's.", "seen": "wrappers of one call" },
+    { "about": "loads", "fact": "`mov eax,[eax]`, a load into its own address register, comes from a named variable changed in place. A load into another register comes from an expression.", "seen": "x = *a; f(x) against f(*a)" },
+    { "about": "constants", "fact": "`or eax,-1` sets -1 and `and x,0` sets 0 when that is shorter.", "seen": "return -1" },
+    { "about": "constants", "fact": "`neg r; sbb r,r; and r,n` is `condition ? n : 0`; `setcc` with a lea or shift is a choice between two near numbers.", "seen": "conditional expressions" },
+    { "about": "callees in the same file", "fact": "`--*p; if (*p <= 0) drop();` with drop defined above gives `mov ecx,[p]; dec ecx; mov eax,ecx; test eax,eax; mov [p],ecx; jg`. With drop only declared it gives `dec [p]`, then a load of p and `cmp [p],0`. Keeping the count in a variable gives neither.", "seen": "the same source with drop defined, and only declared" },
+    { "about": "stack check", "fact": "A char array inside a structure gives a local of that structure a cookie too. Single char members do not.", "seen": "a local structure with its padding written both ways" },
+    { "about": "results", "fact": "edx loaded just before a return and read by nothing is the upper half of a 64-bit result.", "seen": "a function returning a time stamp, as int and as __int64" },
+    { "about": "loops", "fact": "A `for` whose counter starts at a constant tests the limit alone first: `mov eax,[n]; xor i,i; test eax,eax; jle`.", "seen": "for (i = 0; i < n; i++)" },
+    { "about": "virtual tables", "fact": "A constructor stores its table after its base's constructor and before its members'. When what follows is plain stores to fields, the store of the table moves behind them; when it is an inline constructor of a member, it stays in front.", "seen": "the same constructor with its fields set in the body, and by a member's constructor" },
+    { "about": "virtual tables", "fact": "In a constructor or destructor written as one, the compiler's own store of the table comes before the first exception state. Written as an assignment it comes after.", "seen": "a destructor with a member that has one" },
+    { "about": "order of stores", "fact": "A store through a pointer that has just been put in a variable stays behind the stores before it. The same store written as a field of `this` can move in front of them.", "seen": "int *p = &x->b; *p = 0; against x->b = 0;" }
+  ]
+}

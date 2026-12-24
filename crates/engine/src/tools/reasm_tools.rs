@@ -55,6 +55,7 @@ const MAX_PROGRAM: u64 = 1 << 30;
 /// The most of a program's output kept in an answer.
 const EXCERPT: usize = 1_500;
 
+mod first_pass;
 pub mod headers;
 pub(crate) mod hybrid;
 mod inlined;
@@ -67,6 +68,7 @@ pub mod roadmap;
 pub mod shuffle;
 pub mod small_model;
 pub mod whole;
+pub use first_pass::{FIRST_PASS_TOOL, FIRST_SOURCE, FOLDER as FIRST_PASS_FOLDER, first_pass_done, first_source};
 pub use library::{LIBRARY, LIBRARY_TOOL, LIBRARY_VERSION, LibraryRecord, library_entries, read_library};
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -96,6 +98,7 @@ pub fn specs() -> Vec<ToolSpec> {
     ];
     v.extend(hybrid::specs());
     v.extend(library::specs());
+    v.extend(first_pass::specs());
     v.extend(roadmap::specs());
     v.extend(shuffle::specs());
     v.extend(inside::specs());
@@ -578,6 +581,24 @@ fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
     v
 }
 
+/// The most a link's command line is given: Windows takes 32,767 characters, and one with 1,375
+/// objects of FDNYFirefighter.exe's functions couldn't be started.
+const LONGEST_COMMAND: usize = 24_000;
+
+/// The link's command, with its objects in a file the linker reads (`@file`) when they'd make it
+/// too long. Their names are ours: no spaces or quotes.
+fn link_argv_that_fits(folder: &Path, m: &Manifest, layout: Layout, lenient: bool) -> Result<Vec<String>, ToolError> {
+    let argv = link_argv(m, layout, lenient);
+    if argv.iter().map(|a| a.len() + 3).sum::<usize>() <= LONGEST_COMMAND {
+        return Ok(argv);
+    }
+    let (objects, mut rest): (Vec<String>, Vec<String>) = argv.into_iter().partition(|a| a.ends_with(".o") && a.starts_with(layout.dir()));
+    let list = format!("{}/objects.txt", layout.dir());
+    write(&folder.join(&list), objects.join("\n").as_bytes())?;
+    rest.push(format!("@{list}"));
+    Ok(rest)
+}
+
 fn objcopy_argv(m: &Manifest, layout: Layout) -> Vec<String> {
     let mut v = vec![m.objcopy.clone(), "-O".into(), "binary".into()];
     for s in m.sections.iter().map(String::as_str).chain(matches!(layout, Layout::Moved | Layout::Hybrid).then_some(".moved")) {
@@ -713,7 +734,7 @@ fn build(folder: &Path, m: &Manifest, layout: Layout, lenient: bool, deadline: I
     if !out.errors.is_empty() || out.failed.is_some() {
         return Ok(out);
     }
-    for argv in [link_argv(m, layout, lenient), objcopy_argv(m, layout)] {
+    for argv in [link_argv_that_fits(folder, m, layout, lenient)?, objcopy_argv(m, layout)] {
         let r = run(&argv, &Runs::Host, folder, deadline, cancel)?;
         out.commands.push(r.line.clone());
         if let Some(f) = r.failed {

@@ -1,0 +1,347 @@
+//! The decompiler on a split folder, for working on it:
+//!
+//! ```text
+//! firstpass <split> list
+//! firstpass <split> score <folder of <entry>.c or .cpp> [entries file]
+//! firstpass <split> show <entry> [file]
+//! ```
+
+use craft_anything_decompile::split::Split;
+use craft_anything_decompile::{compiler::Unit, score};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
+    let split = Split::open(Path::new(arg(0))).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    match arg(1) {
+        "list" => list(&split),
+        "score" => score_folder(&split, Path::new(arg(2)), arg(3)),
+        "show" => show(&split, arg(2), arg(3)),
+        "write" => write(&split, Path::new(arg(2)), arg(3)),
+        "search" => look(&split, Path::new(arg(2)), arg(3), arg(4)),
+        "first" => {
+            let mut split = split;
+            let start = std::time::Instant::now();
+            let time = std::time::Duration::from_secs(arg(3).parse().unwrap_or(600));
+            let r = craft_anything_decompile::first::first_pass(&mut split, &[], Path::new(arg(2)), time, false, &|exact, left, n| {
+                eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32());
+                true
+            });
+            match r {
+                Ok(r) => println!("{:?} flags {:?} in {} s", r.totals, r.flags, r.seconds),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        "fronted" => {
+            let r = craft_anything_decompile::search::fronted(&split, &entries(&split, arg(2)));
+            for (e, r) in &r {
+                match r {
+                    Ok(n) => println!("{e:08x} ok {:.0}", 100.0 * n.share()),
+                    Err(m) => println!("{e:08x} {m}"),
+                }
+            }
+            println!("callers {} compiled {}", r.len(), r.iter().filter(|r| r.1.is_ok()).count());
+        }
+        "hybrid" => hybrid(&split, arg(2), arg(3), arg(4)),
+        "dump" => dump(&split),
+        "ssa" => linked(&split, arg(2)),
+        "eh" => unwinding(&split),
+        "shapes" => shapes(&split),
+        "pcode" => pcode(&split, arg(2)),
+        _ => eprintln!("list | score | show | pcode"),
+    }
+}
+
+fn list(s: &Split) {
+    let own = s.own();
+    let mut n = 0;
+    for e in &own {
+        let f = &s.program.functions[e];
+        let c = s.program.instructions(f).len();
+        n += c;
+        println!("{e:08x} {:08x} {c}", f.end);
+    }
+    eprintln!("functions {} instructions {n} all {}", own.len(), s.program.functions.len());
+}
+
+fn entries(s: &Split, file: &str) -> Vec<u32> {
+    if file.is_empty() {
+        s.own()
+    } else {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|w| u32::from_str_radix(w, 16).ok())
+            .filter(|e| s.program.functions.contains_key(e))
+            .collect()
+    }
+}
+
+fn score_folder(s: &Split, dir: &Path, file: &str) {
+    let mut want = entries(s, file);
+    want.retain(|e| !file.is_empty() || dir.join(format!("{e:08x}.cpp")).exists() || dir.join(format!("{e:08x}.c")).exists());
+    let mut units = Vec::new();
+    for e in &want {
+        for (ext, cpp) in [("cpp", true), ("c", false)] {
+            if let Ok(b) = std::fs::read(dir.join(format!("{e:08x}.{ext}"))) {
+                units.push((*e, Unit { text: String::from_utf8_lossy(&b).into_owned(), cpp }));
+                break;
+            }
+        }
+    }
+    let texts: Vec<Unit> = units.iter().map(|u| u.1.clone()).collect();
+    let made = s.compiler.compile(&texts);
+    let mut res = BTreeMap::new();
+    for ((e, _), m) in units.iter().zip(made) {
+        let r = match m {
+            Ok(o) => s.score(*e, &o).ok_or_else(|| format!("no function for it: {:?}", o.functions().collect::<Vec<_>>())),
+            Err(f) => Err(f.errors.first().map(|x| format!("{}: {}", x.0, x.1)).unwrap_or_default()),
+        };
+        res.insert(*e, r);
+    }
+    let hand: Vec<u32> = units.iter().filter(|u| u.1.text.contains("__asm {")).map(|u| u.0).collect();
+    report(s, &want, &res, &hand);
+}
+
+/// Functions with assembly in them, `hand`, count in the totals but never as exact.
+fn report(s: &Split, want: &[u32], res: &BTreeMap<u32, Result<score::Score, String>>, hand: &[u32]) {
+    let (mut all, mut exact, mut near, mut strict, mut made, mut n) = (0, 0, 0, 0, 0, 0);
+    for e in want {
+        let size = s.target(*e).len();
+        all += size;
+        match res.get(e) {
+            Some(Ok(r)) => {
+                made += 1;
+                let assembly = hand.contains(e);
+                exact += usize::from(r.exact && !assembly);
+                n += if r.exact && !assembly { size } else { 0 };
+                near += usize::from(r.share() >= 0.8);
+                strict += usize::from(r.strict_share() >= 0.8);
+                println!(
+                    "{e:08x} {size} {} {:.0} {:.0} {}",
+                    if assembly {
+                        "assembly"
+                    } else if r.exact {
+                        "exact"
+                    } else {
+                        "-"
+                    },
+                    100.0 * r.share(),
+                    100.0 * r.strict_share(),
+                    r.first
+                );
+            }
+            Some(Err(m)) => println!("{e:08x} {size} error {m}"),
+            None => println!("{e:08x} {size} missing"),
+        }
+    }
+    let pc = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
+    eprintln!(
+        "functions {} compiled {made} exact {exact} ({:.1}%) | exact code {n}/{all} ({:.1}%) | 80%+ {near} ({:.1}%) | 80%+ strict {strict} ({:.1}%)",
+        want.len(),
+        pc(exact, want.len()),
+        pc(n, all),
+        pc(near, want.len()),
+        pc(strict, want.len())
+    );
+}
+
+fn show(s: &Split, entry: &str, file: &str) {
+    use iced_x86::{Formatter, IntelFormatter};
+    let Ok(e) = u32::from_str_radix(entry, 16) else { return };
+    let text = |i: &iced_x86::Instruction| {
+        let mut f = IntelFormatter::new();
+        f.options_mut().set_hex_prefix("0x");
+        f.options_mut().set_hex_suffix("");
+        f.options_mut().set_branch_leading_zeros(false);
+        let mut o = String::new();
+        f.format(i, &mut o);
+        o
+    };
+    let a: Vec<(u32, String)> = s.target(e).tokens.iter().map(|t| (t.at, text(&t.text))).collect();
+    let mut b = Vec::new();
+    if !file.is_empty() {
+        let unit = Unit { text: std::fs::read_to_string(file).unwrap_or_default(), cpp: !file.ends_with(".c") };
+        match s.compiler.compile(&[unit]).pop() {
+            Some(Ok(o)) => {
+                if let Some(c) = s.compiled(e, &o) {
+                    b = score::compiled_tokens(&c).iter().map(|t| (t.at, text(&t.text))).collect();
+                }
+                println!("{:?}", s.score(e, &o));
+            }
+            Some(Err(f)) => println!("{:?}", f.errors),
+            None => {}
+        }
+    }
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i), b.get(i));
+        let line = |x: Option<&(u32, String)>| x.map(|x| format!("{:4x} {}", x.0, x.1)).unwrap_or_default();
+        println!("{:<58}{}", line(x), line(y));
+    }
+}
+
+fn pcode(s: &Split, entry: &str) {
+    use craft_anything_decompile::pcode::{Lifter, Space, processor};
+    let Some(f) = u32::from_str_radix(entry, 16).ok().and_then(|e| s.program.functions.get(&e)) else { return };
+    let l = match processor("x86").map(Lifter::new) {
+        Some(Ok(l)) => l,
+        e => return eprintln!("{e:?}"),
+    };
+    let names: std::collections::HashMap<_, _> = l.registers().into_iter().collect();
+    let name = |v: &craft_anything_decompile::pcode::Varnode| match v.space {
+        Space::Register => names.get(v).cloned().unwrap_or_else(|| format!("r{:x}:{}", v.offset, v.size)),
+        Space::Const => format!("{:x}:{}", v.offset, v.size),
+        Space::Unique => format!("u{:x}:{}", v.offset, v.size),
+        Space::Ram => format!("[{:x}]:{}", v.offset, v.size),
+    };
+    for i in s.program.instructions(f) {
+        println!("{:x} {i}", i.ip32());
+        match l.lift(s.program.image.from(i.ip32()).unwrap_or(&[]), i.ip()) {
+            Ok((ops, _)) => {
+                for o in ops {
+                    println!(
+                        "      {} = {:?} {}",
+                        o.out.as_ref().map(name).unwrap_or_default(),
+                        o.code,
+                        o.ins.iter().map(&name).collect::<Vec<_>>().join(", ")
+                    );
+                }
+            }
+            Err(e) => println!("      {e}"),
+        }
+    }
+}
+
+fn shapes(s: &Split) {
+    let sh = &s.shapes;
+    for e in s.own() {
+        println!("{e:08x} {:?} unbalanced={}", sh.protos.get(&e), sh.shapes.get(&e).is_some_and(|s| s.unbalanced));
+    }
+}
+
+/// Decompile and score, leaving each function's source in a folder.
+fn write(s: &Split, dir: &Path, file: &str) {
+    let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
+    let _ = std::fs::create_dir_all(dir);
+    let start = std::time::Instant::now();
+    let made = craft_anything_decompile::decompile(s, &want);
+    eprintln!("written in {:.1}s", start.elapsed().as_secs_f32());
+    for (e, t) in &made {
+        let _ = std::fs::write(dir.join(format!("{e:08x}.cpp")), t);
+    }
+    score_folder(s, dir, file.strip_prefix('=').map_or(file, |_| ""));
+}
+
+/// What native_reasm_hybrid takes to build the exact ones of a folder of sources:
+/// `hybrid <folder> <split's absolute path> <file to write>`.
+fn hybrid(s: &Split, dir: &str, folder: &str, out: &str) {
+    let dir = std::fs::canonicalize(dir).unwrap_or_default().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let want: Vec<(u32, Unit)> = s
+        .own()
+        .into_iter()
+        .filter_map(|e| Some((e, Unit { text: std::fs::read_to_string(Path::new(&dir).join(format!("{e:08x}.cpp"))).ok()?, cpp: true })))
+        .collect();
+    let texts: Vec<Unit> = want.iter().map(|u| u.1.clone()).collect();
+    let (mut functions, mut symbols) = (Vec::new(), BTreeMap::new());
+    for ((e, Unit { text, .. }), m) in want.iter().zip(s.compiler.compile(&texts)) {
+        let Ok(o) = m else { continue };
+        if s.score(*e, &o).is_some_and(|n| n.exact) && !text.contains("__asm {") {
+            let Some(name) = o.functions().find(|n| score::address_in(n) == Some(*e)).or_else(|| o.functions().next()) else { continue };
+            functions.push(serde_json::json!({ "entry": format!("{e:#x}"), "source": format!(r"{dir}\{e:08x}.cpp"), "symbol": craft_anything_decompile::first::spelled(name) }));
+            symbols.extend(s.places(*e, &o).into_iter().flatten().map(|(n, a)| (n, format!("{a:#x}"))));
+        }
+    }
+    eprintln!("{} functions, {} names", functions.len(), symbols.len());
+    let v = serde_json::json!({ "folder": folder, "functions": functions, "symbols": symbols, "seconds": 7200 });
+    let _ = std::fs::write(out, v.to_string());
+}
+
+/// Search for the best source of each function: `search <folder> [entries] [minutes]`.
+fn look(s: &Split, dir: &Path, file: &str, minutes: &str) {
+    use craft_anything_decompile::search::{Limits, search};
+    let want = if let Some(one) = file.strip_prefix('=') { vec![u32::from_str_radix(one, 16).unwrap_or(0)] } else { entries(s, file) };
+    let _ = std::fs::create_dir_all(dir);
+    let start = std::time::Instant::now();
+    let limits = Limits { time: std::time::Duration::from_secs(60 * minutes.parse().unwrap_or(10)), ..Limits::default() };
+    let made = search(s, &want, limits, &|exact, left, n| {
+        eprintln!("{:5.0}s exact {exact} open {left} compiled {n}", start.elapsed().as_secs_f32());
+        true
+    });
+    let mut res = BTreeMap::new();
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    eprintln!("after callees: {}", made.iter().filter(|f| f.text.contains("__declspec(noinline)")).count());
+    let hand: Vec<u32> = made.iter().filter(|f| f.text.contains("__asm {")).map(|f| f.entry).collect();
+    for f in made {
+        let _ = std::fs::write(dir.join(format!("{:08x}.cpp", f.entry)), &f.text);
+        for m in &f.moves {
+            *kinds.entry(format!("{:?}", m.kind)).or_default() += 1;
+        }
+        for r in &f.rewrites {
+            *kinds.entry(format!("text: {}", r.split(':').next().unwrap_or_default())).or_default() += 1;
+        }
+        res.insert(f.entry, f.score.ok_or(f.error));
+    }
+    report(s, &want, &res, &hand);
+    eprintln!("{kinds:?}");
+}
+
+/// Every function's instructions, one function a line.
+fn dump(s: &Split) {
+    for e in s.own() {
+        let list: Vec<String> = s.program.instructions(&s.program.functions[&e]).iter().map(ToString::to_string).collect();
+        println!("{e:08x} {}", list.join("; "));
+    }
+}
+
+/// A function's linked P-code: what's live, block by block.
+fn linked(s: &Split, entry: &str) {
+    use craft_anything_decompile::{pcode, ssa};
+    let Some(f) = u32::from_str_radix(entry, 16).ok().and_then(|e| s.program.functions.get(&e)) else { return };
+    let Some(Ok(l)) = pcode::processor("x86").map(pcode::Lifter::new) else { return };
+    println!("{:?}", ssa::Regs::new(&l));
+    let guard = s.shapes.shapes.get(&f.entry).and_then(|h| craft_anything_decompile::guard::Guard::read(&s.program, f, h));
+    println!("{guard:x?}");
+    let Some(x) = ssa::build(&s.program, f, &s.shapes, &l, guard.as_ref()) else { return };
+    println!("objects {:?} guarded {} zeroed {:?} {:?}", x.objects, x.guarded, x.zeroed, s.shapes.protos.get(&f.entry));
+    let live = x.live();
+    for (b, k) in x.blocks.iter().enumerate() {
+        println!("block {b} {:x} from {:?}", k.start, k.preds);
+        for (i, n) in x.nodes.iter().enumerate() {
+            if n.block as usize == b && live[i] {
+                println!("  {i}:{} = {:?} {:?}   @{:x}", n.size, n.kind, n.ins, n.addr);
+            }
+        }
+        println!("  {:?}", k.end);
+    }
+}
+
+/// Every function with an exception frame, and what each of its states cleans up.
+fn unwinding(s: &Split) {
+    for e in s.own() {
+        let code = s.program.instructions(&s.program.functions[&e]);
+        let Some(h) = code.iter().take(12).find(|i| i.mnemonic() == iced_x86::Mnemonic::Push && s.program.exceptions.contains_key(&i.immediate32())) else {
+            continue;
+        };
+        let t = &s.program.exceptions[&h.immediate32()];
+        println!("{e:08x} {} tries {}", code.len(), t.tries.len());
+        for (k, (to, at)) in t.unwind.iter().enumerate() {
+            let mut text = Vec::new();
+            if *at != 0
+                && let Some(b) = s.program.image.from(*at)
+            {
+                for i in craft_anything_decompile::program::decode(&b[..b.len().min(80)], *at) {
+                    text.push(i.to_string());
+                    if matches!(i.flow_control(), iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch) {
+                        break;
+                    }
+                }
+            }
+            println!("   {k} -> {to} {at:x}: {}", text.join("; "));
+        }
+    }
+}

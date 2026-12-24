@@ -51,7 +51,6 @@ mod locate;
 pub mod notes;
 mod output;
 mod permuter;
-mod permuter_shapes;
 pub mod project;
 pub mod question;
 mod queued_request;
@@ -1323,7 +1322,7 @@ impl Worker {
         if api_loop && has_history && !first {
             let mut now_brief = format!("{API_BUILDER}{}\n\n{}", if sees_pictures { SIGHTED_BUILDER } else { BLIND_BUILDER }, brief(kind, &cx, None));
             if matching {
-                now_brief.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal));
+                now_brief.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal, self.first_pass_minutes()));
             }
             if accurate && matches!(ws.manifest.target, TargetRef::Local { .. }) {
                 now_brief.push_str(if matching { kinds::accuracy::accuracy_phases() } else { kinds::accuracy::ACCURACY_BRIEF });
@@ -1339,7 +1338,7 @@ impl Worker {
         }
         // Instruction matching on a program: its own phases come first, then High accuracy's.
         if matching && first {
-            prompt.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal));
+            prompt.push_str(&kinds::matching::matching_brief(&ws.app_dir().join(kinds::matching::MATCH_DIR), match_goal, self.first_pass_minutes()));
         }
         // High accuracy mode on a program: the three analysis phases come before the build.
         if accurate && first && matches!(ws.manifest.target, TargetRef::Local { .. }) {

@@ -1,0 +1,292 @@
+//! Craft Anything's matching decompiler: machine code to P-code to source that the original's own
+//! compiler turns back into the same instructions, with no AI.
+
+pub mod asm;
+pub mod compiler;
+pub mod facts;
+pub mod first;
+pub mod guard;
+pub mod image;
+pub mod moves;
+pub mod object;
+pub mod pcode;
+pub mod print;
+pub mod program;
+pub mod raise;
+pub mod rewrite;
+pub mod run;
+pub mod scope;
+pub mod score;
+pub mod search;
+pub mod seen;
+pub mod shape;
+pub mod split;
+pub mod ssa;
+pub mod structure;
+pub mod tree;
+pub mod types;
+
+use guard::{Act, Guard, Place};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// Write each function's source, in one pass with no search.
+pub fn decompile(s: &split::Split, entries: &[u32]) -> Vec<(u32, String)> {
+    let destructors = Destructors::of(s);
+    let types = types_of(s, &destructors);
+    in_parallel(entries, |e, l| Some((e, print::print(&s.program, &types, &source(s, e, l, &destructors, CHOICES, true)?))))
+}
+
+/// The program's structures, from the first draft of every function.
+pub fn types_of(s: &split::Split, destructors: &Destructors) -> types::Types {
+    let mut all = in_parallel(&s.own(), |e, l| source(s, e, l, destructors, Choices { table: false, ..CHOICES }, false));
+    all.sort_by_key(|s| s.entry);
+    types::Types::of(&s.program, &all)
+}
+
+/// SLEIGH is set up once for each stretch of work: it can't be shared.
+fn in_parallel<T: Send>(entries: &[u32], f: impl Fn(u32, &pcode::Lifter) -> Option<T> + Sync) -> Vec<T> {
+    let Some(x86) = pcode::processor("x86") else { return Vec::new() };
+    let f = &f;
+    entries
+        .par_chunks(entries.len().div_ceil(64).max(1))
+        .flat_map_iter(|c| {
+            let lifter = pcode::Lifter::new(x86).ok();
+            c.iter().filter_map(move |e| f(*e, lifter.as_ref()?)).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The program's destructors that are small enough for its compiler to have put them inline.
+#[derive(Debug, Default)]
+pub struct Destructors {
+    linked: BTreeMap<u32, ssa::Ssa>,
+    source: BTreeMap<u32, Arc<tree::Source>>,
+    /// The same, when what they stored and loaded is remembered.
+    kept: BTreeMap<u32, Arc<tree::Source>>,
+}
+
+impl Destructors {
+    pub fn of(s: &split::Split) -> Self {
+        let mut all = BTreeSet::new();
+        // Those some function has without calling them were where it could see them.
+        let mut inline = BTreeSet::new();
+        for e in s.own() {
+            let (Some(f), Some(shape)) = (s.program.functions.get(&e), s.shapes.shapes.get(&e)) else { continue };
+            let Some(g) = Guard::read(&s.program, f, shape) else { continue };
+            let calls: BTreeSet<u32> =
+                s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
+            for (_, a) in &g.states {
+                if let Some(Act::Destroy(_, by)) = a {
+                    all.insert(*by);
+                    if !calls.contains(by) {
+                        inline.insert(*by);
+                    }
+                }
+            }
+        }
+        let list: Vec<u32> = all.into_iter().collect();
+        let made = in_parallel(&list, |e, l| {
+            let f = s.program.functions.get(&e)?;
+            let shape = s.shapes.shapes.get(&e)?;
+            if Guard::read(&s.program, f, shape).is_some() || s.program.instructions(f).len() > 60 {
+                return None;
+            }
+            let mut linked = ssa::build(&s.program, f, &s.shapes, l, None)?;
+            let source = written(s, &linked, Choices { gives: Some(false), ..CHOICES }, None);
+            // What it leaves in registers is nobody's.
+            linked.forget_results();
+            Some((e, linked, Arc::new(source)))
+        });
+        let mut out = Self::default();
+        for (e, linked, source) in made {
+            if inline.contains(&e) && source.params.is_empty() {
+                out.kept.insert(e, Arc::new(scope::kept(&source)));
+                out.source.insert(e, source);
+            }
+            out.linked.insert(e, linked);
+        }
+        out
+    }
+}
+
+use raise::Choices;
+
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true };
+
+const LEAKS: &str = "memory given back when a constructor fails";
+
+/// Write each `new` as one, where a state gives its memory back.
+fn news(out: &mut tree::Source, guard: &Guard, entered: &BTreeSet<i32>, left: &mut Vec<(usize, &'static str)>) {
+    let frees: Vec<usize> =
+        guard.states.iter().enumerate().filter(|(k, s)| matches!(s.1, Some(Act::Free(_))) && entered.contains(&(*k as i32))).map(|k| k.0).collect();
+    if frees.is_empty() {
+        return;
+    }
+    let tested = |e: &tree::Expr| match e {
+        tree::Expr::Var(v) => Some(*v),
+        tree::Expr::Cast(_, x) => {
+            if let tree::Expr::Var(v) = &**x {
+                Some(*v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if scope::allocations(&mut out.body, &tested) >= frees.len() {
+        left.retain(|l| l.1 != LEAKS);
+    }
+}
+
+fn written(s: &split::Split, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guard>) -> tree::Source {
+    let raised = raise::raise(linked, &s.program, &s.shapes, choices, guard);
+    let mut source = raised.source.clone();
+    source.body = structure::structure(&s.program, &raised);
+    shape_up(&mut source, &linked.code);
+    source
+}
+
+/// What works on whole numbers has whole numbers: a place that holds a fraction elsewhere is read
+/// as its bits here, and a constant that would be a fraction next to nothing is a whole number.
+fn as_whole(e: &mut tree::Expr, vars: &[tree::Slot]) {
+    use tree::{Bin, Expr, INT, Ty};
+    let Expr::Bin(o, a, b) = e else { return };
+    let sums = matches!(o, Bin::Add | Bin::Sub | Bin::Mul);
+    let odd = |x: &Expr| match x {
+        Expr::Real(v, 4) => *v != 0.0 && v.abs() < f64::from(f32::MIN_POSITIVE),
+        Expr::Num(v, Ty::Int(4, _)) => sums && *v != 0,
+        _ => false,
+    };
+    if !matches!(o, Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::Shr | Bin::Rem) && !odd(a) && !odd(b) {
+        return;
+    }
+    for x in [a, b] {
+        if x.ty(vars) != Ty::Float(4) {
+            continue;
+        }
+        match &mut **x {
+            Expr::Real(v, _) => **x = Expr::num(i64::from((*v as f32).to_bits() as i32)),
+            Expr::Var(v) => **x = Expr::At(INT, Box::new(Expr::Local(*v, 0))),
+            Expr::At(t, _) => *t = INT,
+            Expr::Call(c) => c.gives = INT,
+            _ => {}
+        }
+    }
+}
+
+/// Changes to the tree that every function gets.
+fn shape_up(source: &mut tree::Source, code: &[iced_x86::Instruction]) {
+    let mut uses: HashMap<tree::Var, u32> = HashMap::new();
+    tree::each_expr(&source.body, &mut |e| {
+        if let tree::Expr::Var(v) = e {
+            *uses.entry(*v).or_default() += 1;
+        }
+    });
+    let mut body = std::mem::take(&mut source.body);
+    tree::each_body_mut(&mut body, &mut |b| raise::join_copies(b, &uses, code));
+    // One that never says what it gives back gives nothing: what's in the register is left over.
+    let mut says = false;
+    tree::each_stmt(&body, &mut |s| says |= matches!(s, tree::Stmt::Return(Some(_)) | tree::Stmt::Give(_)));
+    if !says && !source.object {
+        source.gives = None;
+    }
+    source.body = body;
+}
+
+/// A function's source, read one way; `objects` when its objects with destructors are to be
+/// written as such.
+fn source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
+    let mut out = plain_source(s, entry, lifter, destructors, choices, objects)?;
+    if choices.table {
+        scope::table(&mut out, |t| !types::slots(&s.program, t).is_empty());
+    }
+    let vars = out.vars.clone();
+    tree::each_expr_mut(&mut out.body, &mut |e| as_whole(e, &vars));
+    Some(out)
+}
+
+fn plain_source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructors: &Destructors, choices: Choices, objects: bool) -> Option<tree::Source> {
+    let f = s.program.functions.get(&entry)?;
+    let guard = s.shapes.shapes.get(&entry).and_then(|h| Guard::read(&s.program, f, h));
+    let linked = ssa::build(&s.program, f, &s.shapes, lifter, guard.as_ref())?;
+    let Some(guard) = guard else { return Some(written(s, &linked, choices, None)) };
+    // What it leaves in registers for nobody would keep a destructor's values alive.
+    let mut linked = linked;
+    let proto = s.shapes.protos.get(&entry).cloned().unwrap_or_default();
+    let gives = raise::returned(&mut linked, &proto, choices);
+    let choices = Choices { gives: Some(gives.is_some()), ..choices };
+    // Objects that turn out not to be understood are left as the plain code they are.
+    let mut skip: BTreeSet<usize> = guard
+        .states
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, a))| match a {
+            Some(Act::Destroy(place @ Place::Held(..), _)) => guard::part_of_this(&linked, *place).is_none(),
+            Some(Act::Destroy(..)) => false,
+            _ => true,
+        })
+        .map(|k| k.0)
+        .collect();
+    // The compiler keeps states for what it then found can't be there.
+    let entered: BTreeSet<i32> = linked
+        .blocks
+        .iter()
+        .flat_map(|b| &b.effects)
+        .filter_map(|e| if let ssa::Kind::State(n) = linked.node(*e).kind { Some(n) } else { None })
+        .flat_map(|n| guard.chain(n))
+        .collect();
+    skip.extend((0..guard.states.len()).filter(|k| !entered.contains(&(*k as i32))));
+    let mut left: Vec<(usize, &'static str)> = skip
+        .iter()
+        .filter(|k| guard.states[**k].1.is_some_and(|a| !matches!(a, Act::Flag(_))) && entered.contains(&(**k as i32)))
+        .map(|k| {
+            (
+                *k,
+                match guard.states[*k].1 {
+                    Some(Act::Free(_)) => LEAKS,
+                    Some(Act::Destroy(..)) => "part of something else than this",
+                    _ => "a clean-up of another kind",
+                },
+            )
+        })
+        .collect();
+    while objects && skip.len() < guard.states.len() {
+        let mut x = linked.clone();
+        let mut kept = BTreeSet::new();
+        let bad = guard::resolve(&mut x, &guard, &destructors.linked, &skip, &mut kept);
+        if !bad.is_empty() {
+            skip.extend(bad.keys());
+            left.extend(bad);
+            continue;
+        }
+        let mut out = written(s, &x, choices, Some(&guard));
+        news(&mut out, &guard, &entered, &mut left);
+        out.things.retain(|k, _| !skip.contains(k));
+        for (k, t) in &mut out.things {
+            t.code = if kept.contains(k) { &destructors.kept } else { &destructors.source }.get(&t.by).cloned();
+        }
+        match scope::scopes(&mut out) {
+            Ok(()) => {
+                out.left = left;
+                return Some(out);
+            }
+            Err((k, why)) => {
+                left.push((k, why));
+                if !skip.insert(k) {
+                    break;
+                }
+            }
+        }
+    }
+    let mut x = linked;
+    guard::resolve(&mut x, &guard, &destructors.linked, &(0..guard.states.len()).collect(), &mut BTreeSet::new());
+    let mut out = written(s, &x, choices, Some(&guard));
+    if objects {
+        news(&mut out, &guard, &entered, &mut left);
+    }
+    out.things.clear();
+    out.left = left;
+    Some(out)
+}

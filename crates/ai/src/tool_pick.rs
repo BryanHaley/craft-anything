@@ -76,6 +76,7 @@ pub const MATCHING_KIT: &[&str] = &[
     "native_flags_trial",
     "native_reasm_split",
     "native_reasm_library",
+    "native_match_first_pass",
     "native_reasm_hybrid",
     "native_reasm_swap",
     "native_instructions_compare",

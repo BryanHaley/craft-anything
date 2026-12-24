@@ -1,0 +1,702 @@
+//! Structures and classes, worked out over the whole program.
+//!
+//! Pointers that flow into each other (a variable set from another, an argument passed on, a field
+//! read back) point to the same kind of thing. What's read and written through all of them are that
+//! thing's fields, and the member functions called on them are its members.
+
+use crate::program::Program;
+use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Something that can hold a pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Term {
+    /// A function's argument, `this` being a member's first.
+    Arg(u32, u32),
+    Gives(u32),
+    /// The program's data at an address, as a thing pointed to.
+    Global(u32),
+    Var(u32, Var),
+    /// A local object, as a thing pointed to.
+    Local(u32, Var),
+    /// The object whose virtual functions are listed there.
+    Table(u32),
+}
+
+#[derive(Debug, Default)]
+struct Node {
+    uses: BTreeMap<(i32, Ty), u32>,
+    /// What the pointers kept in it point to.
+    holds: BTreeMap<i32, usize>,
+    /// Not a pointer: small numbers are put there.
+    number: bool,
+    /// Its table of virtual functions.
+    table: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct Graph {
+    ids: HashMap<Term, usize>,
+    up: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+impl Graph {
+    fn new_node(&mut self) -> usize {
+        self.up.push(self.up.len());
+        self.nodes.push(Node::default());
+        self.up.len() - 1
+    }
+
+    fn id(&mut self, t: Term) -> usize {
+        if let Some(i) = self.ids.get(&t) {
+            return *i;
+        }
+        let i = self.new_node();
+        self.ids.insert(t, i);
+        i
+    }
+
+    fn find(&self, mut i: usize) -> usize {
+        while self.up[i] != i {
+            i = self.up[i];
+        }
+        i
+    }
+
+    /// Whether two could be the same: one table, and the same sizes at the same places.
+    fn agree(&self, a: usize, b: usize, depth: u32) -> bool {
+        let (a, b) = (self.find(a), self.find(b));
+        if a == b {
+            return true;
+        }
+        let (x, y) = (&self.nodes[a], &self.nodes[b]);
+        if matches!((x.table, y.table), (Some(s), Some(t)) if s != t) {
+            return false;
+        }
+        let bare = |n: &Node| n.uses.is_empty() && n.holds.is_empty();
+        if x.number && !bare(y) || y.number && !bare(x) {
+            return false;
+        }
+        let (x, y) = if x.uses.len() > y.uses.len() { (y, x) } else { (x, y) };
+        for (k, t) in x.uses.keys() {
+            let end = k + t.size() as i32;
+            // As far as a field before it could reach.
+            let near = y.uses.range((k - 7, Ty::Void)..(end, Ty::Void));
+            if near.clone().any(|((j, u), _)| j + u.size() as i32 > *k && (j != k || u.size() != t.size()))
+                && !y.uses.keys().any(|(j, u)| j == k && u.size() == t.size())
+            {
+                return false;
+            }
+        }
+        depth == 0 || self.nodes[a].holds.iter().all(|(k, p)| self.nodes[b].holds.get(k).is_none_or(|q| self.agree(*p, *q, depth - 1)))
+    }
+
+    /// The same if they can be.
+    fn join(&mut self, a: usize, b: usize) {
+        if self.agree(a, b, 2) {
+            self.unify(a, b);
+        }
+    }
+
+    fn unify(&mut self, a: usize, b: usize) {
+        let mut todo = vec![(a, b)];
+        while let Some((a, b)) = todo.pop() {
+            let (a, b) = (self.find(a), self.find(b));
+            if a == b {
+                continue;
+            }
+            // The smaller into the larger, so chains stay short.
+            let weight = |n: &Node| n.uses.len() + n.holds.len();
+            let (a, b) = if weight(&self.nodes[a]) < weight(&self.nodes[b]) { (b, a) } else { (a, b) };
+            if !self.agree(a, b, 0) {
+                continue;
+            }
+            self.up[b] = a;
+            let old = std::mem::take(&mut self.nodes[b]);
+            self.nodes[a].table = self.nodes[a].table.or(old.table);
+            self.nodes[a].number |= old.number;
+            for (k, n) in old.uses {
+                *self.nodes[a].uses.entry(k).or_default() += n;
+            }
+            for (k, x) in old.holds {
+                match self.nodes[a].holds.get(&k) {
+                    Some(y) => todo.push((*y, x)),
+                    None => {
+                        self.nodes[a].holds.insert(k, x);
+                    }
+                }
+            }
+        }
+    }
+
+    fn held(&mut self, i: usize, at: i32) -> usize {
+        let i = self.find(i);
+        if let Some(x) = self.nodes[i].holds.get(&at) {
+            return *x;
+        }
+        let x = self.new_node();
+        self.nodes[i].holds.insert(at, x);
+        x
+    }
+
+    /// What an expression points to, and how far into it.
+    fn of(&mut self, e: &Expr, s: &Source, own: &BTreeSet<u32>) -> Option<(usize, i32)> {
+        Some(match e {
+            Expr::Var(v) => (self.id(Term::Var(s.entry, *v)), 0),
+            Expr::This => (self.id(Term::Arg(s.entry, 0)), 0),
+            Expr::Global(a) => (self.id(Term::Global(*a)), 0),
+            Expr::Text(..) => {
+                let n = self.new_node();
+                self.nodes[n].uses.insert((0, Ty::Int(1, true)), 1);
+                (n, 0)
+            }
+            Expr::Num(n, _) if *n != 0 && n.unsigned_abs() < 0x10000 => {
+                let n = self.new_node();
+                self.nodes[n].number = true;
+                (n, 0)
+            }
+            Expr::Local(v, k) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => (self.id(Term::Local(s.entry, *v)), *k),
+            Expr::Cast(t, x) if t.size() == 4 && !t.is_float() => return self.of(x, s, own),
+            Expr::At(t, a) if t.size() == 4 && !t.is_float() => {
+                if let Some(v) = parameter(a, s) {
+                    return Some((self.id(Term::Var(s.entry, v)), 0));
+                }
+                let (i, k) = self.of(a, s, own)?;
+                (self.held(i, k), 0)
+            }
+            Expr::Call(c) => match &c.who {
+                Who::At { at, .. } if own.contains(at) => (self.id(Term::Gives(*at)), 0),
+                _ => return None,
+            },
+            Expr::Bin(..) => {
+                let (x, k) = apart(e);
+                if k == 0 {
+                    return None;
+                }
+                let (i, j) = self.of(x, s, own)?;
+                (i, j + k)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// A parameter read from where it was passed.
+fn parameter(a: &Expr, s: &Source) -> Option<Var> {
+    if let Expr::Local(v, 0) = a { s.vars.get(*v).filter(|x| matches!(x.role, Role::Param(_))).map(|_| *v) } else { None }
+}
+
+fn same(out: &mut Vec<(usize, usize)>, a: Option<(usize, i32)>, b: Option<(usize, i32)>) {
+    if let (Some((a, 0)), Some((b, 0))) = (a, b) {
+        out.push((a, b));
+    }
+}
+
+/// The functions of a table of virtual functions at an address.
+pub fn slots(p: &Program, at: u32) -> Vec<u32> {
+    (0..512).map_while(|k| p.image.u32(at.wrapping_add(4 * k)).filter(|f| p.functions.contains_key(f))).collect()
+}
+
+/// An address as a place and a distance from it.
+fn apart(e: &Expr) -> (&Expr, i32) {
+    if let Expr::Bin(o @ (Bin::Add | Bin::Sub), a, b) = e
+        && let Expr::Num(k, _) = &**b
+    {
+        let (x, j) = apart(a);
+        let k = *k as i32;
+        return (x, if *o == Bin::Add { j.wrapping_add(k) } else { j.wrapping_sub(k) });
+    }
+    (e, 0)
+}
+
+/// The arguments of a function's own that a call's go to, numbered as [`Term::Arg`] does.
+fn callee(c: &Call) -> Option<u32> {
+    if let Who::At { at, .. } = c.who { Some(at) } else { None }
+}
+
+fn first(s: &Source) -> u32 {
+    u32::from(s.member)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub ty: Ty,
+    /// The layout it points to.
+    pub to: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Layout {
+    pub name: String,
+    pub fields: BTreeMap<i32, Field>,
+    /// Pointers to it are pointers to its one plain value.
+    pub plain: Option<Ty>,
+}
+
+impl Layout {
+    /// How a pointer to it is declared.
+    pub fn pointer(&self) -> String {
+        self.plain.map_or_else(|| format!("{}*", self.name), |t| format!("{}*", t.name()))
+    }
+
+    pub fn size(&self) -> i32 {
+        self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.size() as i32)
+    }
+
+    /// Its fields as members of a structure, `most` bytes of them when given.
+    pub fn members(&self, layouts: &dyn Fn(usize) -> String, most: Option<i32>) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        let gap = |from: i32, to: i32| {
+            // No arrays of characters: one on the stack gets a check of the return address.
+            let mut out = String::new();
+            let mut at = from;
+            while at < to {
+                if at % 4 == 0 && to - at >= 4 {
+                    out.push_str(&format!("int unknown_{at:x}[{}]; ", (to - at) / 4));
+                    at += (to - at) / 4 * 4;
+                } else {
+                    out.push_str(&format!("char unknown_{at:x}; "));
+                    at += 1;
+                }
+            }
+            out
+        };
+        for (k, f) in &self.fields {
+            let end = k + f.ty.size() as i32;
+            if most.is_some_and(|m| end > m) {
+                break;
+            }
+            out.push_str(&gap(at, *k));
+            let ty = f.to.map_or_else(|| f.ty.name().to_string(), layouts);
+            out.push_str(&format!("{ty} field_{k:x}; "));
+            at = end;
+        }
+        if let Some(m) = most {
+            out.push_str(&gap(at, m));
+        }
+        out
+    }
+
+    fn of(name: String, uses: &BTreeMap<(i32, Ty), u32>, keep: bool) -> Self {
+        // The most used reading of each place wins; what overlaps it is written with a cast.
+        let mut all: Vec<(u32, i32, Ty)> =
+            uses.iter().map(|((k, t), n)| (*n, *k, *t)).filter(|x| x.1 >= 0 && x.1 < 0x10000 && x.2.size() > 0 && x.1 % x.2.size() as i32 == 0).collect();
+        all.sort_by_key(|x| (std::cmp::Reverse(x.0), x.1));
+        let mut fields: BTreeMap<i32, Field> = BTreeMap::new();
+        for (_, k, ty) in all {
+            let end = k + ty.size() as i32;
+            let free = fields.range(..end).next_back().is_none_or(|(j, f)| j + f.ty.size() as i32 <= k);
+            if free {
+                fields.insert(k, Field { ty, to: None });
+            }
+        }
+        let plain = match fields.first_key_value() {
+            Some((0, f)) if fields.len() == 1 && !keep => Some(f.ty),
+            _ => None,
+        };
+        Self { name, fields, plain }
+    }
+}
+
+/// The program's structures and what points to them.
+#[derive(Debug, Default)]
+pub struct Types {
+    pub layouts: Vec<Layout>,
+    args: HashMap<(u32, u32), usize>,
+    gives: HashMap<u32, usize>,
+    globals: HashMap<u32, usize>,
+    /// Members of a class, and the layout that is it.
+    members: HashMap<u32, usize>,
+}
+
+impl Types {
+    pub fn of(p: &Program, sources: &[Source]) -> Self {
+        let own: BTreeSet<u32> = sources.iter().map(|s| s.entry).collect();
+        let through = followed(sources, &own);
+        let mut g = Graph::default();
+        // Within functions first, then along calls, `this` before other arguments, and what's
+        // called least often first: what many call is the likeliest to take several kinds.
+        let (mut inside, mut calls) = (Vec::new(), Vec::new());
+        let mut callers: HashMap<u32, u32> = HashMap::new();
+        let mut tables: BTreeSet<u32> = BTreeSet::new();
+        for s in sources {
+            let mut stores: Vec<(usize, u32)> = Vec::new();
+            if let Some(t) = s.table
+                && let Some((i, 0)) = g.of(&Expr::This, s, &own)
+            {
+                stores.push((i, t));
+            }
+            each_stmt(&s.body, &mut |x| {
+                if let Stmt::Store(_, a, Expr::Global(t), _) = x
+                    && !slots(p, *t).is_empty()
+                    && let Some((i, 0)) = g.of(a, s, &own)
+                {
+                    stores.push((i, *t));
+                }
+            });
+            // A constructor sets its bases' tables before its own, a destructor after.
+            let mut made = false;
+            each_stmt(&s.body, &mut |x| made |= matches!(x, Stmt::Return(Some(Expr::This))));
+            let ends = !made && s.params.is_empty();
+            let mut seen = BTreeSet::new();
+            let order: Vec<(usize, u32)> = if ends { stores } else { stores.into_iter().rev().collect() };
+            for (i, t) in order {
+                if seen.insert(i) {
+                    tables.insert(t);
+                    let n = g.id(Term::Table(t));
+                    g.nodes[n].table = Some(t);
+                    inside.push((n, i));
+                }
+            }
+        }
+        // A function in one table alone belongs to its class; one in more, to a base of them.
+        let mut listed: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for t in &tables {
+            for f in slots(p, *t) {
+                listed.entry(f).or_default().insert(*t);
+            }
+        }
+        for (f, t) in &listed {
+            if let (Some(t), 1, true) = (t.first(), t.len(), own.contains(f)) {
+                inside.push((g.id(Term::Table(*t)), g.id(Term::Arg(*f, 0))));
+            }
+        }
+        for s in sources {
+            for (k, (_, v)) in s.params.iter().enumerate() {
+                if let Some(v) = v {
+                    let (a, b) = (g.id(Term::Arg(s.entry, k as u32 + first(s))), g.id(Term::Var(s.entry, *v)));
+                    inside.push((a, b));
+                }
+            }
+            each_stmt(&s.body, &mut |x| match x {
+                Stmt::Set(v, e) => {
+                    let b = g.of(e, s, &own);
+                    let a = g.of(&Expr::Var(*v), s, &own);
+                    same(&mut inside, a, b);
+                }
+                Stmt::Store(t, a, e, _) => {
+                    if let Some((i, k)) = g.of(a, s, &own) {
+                        let i = g.find(i);
+                        *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
+                        if t.size() == 4 && !t.is_float() {
+                            let (to, from) = (g.held(i, k), g.of(e, s, &own));
+                            same(&mut inside, Some((to, 0)), from);
+                        }
+                    }
+                }
+                Stmt::Return(Some(e)) => {
+                    let (a, b) = (g.id(Term::Gives(s.entry)), g.of(e, s, &own));
+                    same(&mut inside, Some((a, 0)), b);
+                }
+                _ => {}
+            });
+            each_expr(&s.body, &mut |e| match e {
+                Expr::At(t, a) => {
+                    if let Some((i, k)) = g.of(a, s, &own) {
+                        let i = g.find(i);
+                        *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
+                    }
+                }
+                Expr::Call(c) => {
+                    let Some(at) = callee(c) else { return };
+                    *callers.entry(at).or_default() += 1;
+                    for (k, a) in c.args.iter().enumerate() {
+                        if through.contains(&(at, k as u32)) {
+                            let (x, y) = (g.id(Term::Arg(at, k as u32)), g.of(a, s, &own));
+                            if let Some((y, 0)) = y {
+                                calls.push((at, k, x, y));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
+        for (a, b) in inside {
+            g.join(a, b);
+        }
+        calls.sort_by_key(|(at, k, ..)| (*k > 0, callers.get(at).copied().unwrap_or_default(), *at));
+        for (.., a, b) in calls {
+            g.join(a, b);
+        }
+        Self::frozen(&g, sources)
+    }
+
+    fn frozen(g: &Graph, sources: &[Source]) -> Self {
+        let mut out = Self::default();
+        // Each class goes by its first member's address, a structure by the first that points to it.
+        let mut names: BTreeMap<usize, (bool, u32)> = BTreeMap::new();
+        for s in sources.iter().filter(|s| s.member) {
+            if let Some(i) = g.ids.get(&Term::Arg(s.entry, 0)) {
+                let n = names.entry(g.find(*i)).or_insert((true, s.entry));
+                n.1 = n.1.min(s.entry);
+            }
+        }
+        let mut order: Vec<(&Term, usize)> = g.ids.iter().map(|(t, i)| (t, g.find(*i))).collect();
+        order.sort_unstable();
+        for (t, i) in &order {
+            let (Term::Arg(a, _) | Term::Gives(a) | Term::Global(a) | Term::Var(a, _) | Term::Local(a, _) | Term::Table(a)) = t;
+            names.entry(*i).or_insert((false, *a));
+        }
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        let mut taken: BTreeMap<String, u32> = BTreeMap::new();
+        for i in 0..g.up.len() {
+            if g.find(i) != i || g.nodes[i].uses.is_empty() {
+                continue;
+            }
+            let (class, a) = names.get(&i).copied().unwrap_or((false, 0));
+            let mut name = format!("{}_{a:08x}", if class { "Class" } else { "Data" });
+            let n = taken.entry(name.clone()).or_default();
+            *n += 1;
+            if *n > 1 {
+                name.push_str(&format!("_{n}"));
+            }
+            let l = Layout::of(name, &g.nodes[i].uses, class);
+            if !l.fields.is_empty() {
+                index.insert(i, out.layouts.len());
+                out.layouts.push(l);
+            }
+        }
+        for (i, l) in &index {
+            for (k, x) in &g.nodes[*i].holds {
+                if let (Some(to), Some(f)) = (index.get(&g.find(*x)), out.layouts[*l].fields.get_mut(k))
+                    && f.ty.size() == 4
+                    && !f.ty.is_float()
+                {
+                    f.to = Some(*to);
+                    f.ty = crate::tree::INT;
+                    out.layouts[*l].plain = None;
+                }
+            }
+        }
+        for (t, i) in order {
+            let Some(l) = index.get(&i).copied() else { continue };
+            match t {
+                Term::Arg(a, k) => {
+                    out.args.insert((*a, *k), l);
+                }
+                Term::Gives(a) => {
+                    out.gives.insert(*a, l);
+                }
+                Term::Global(a) => {
+                    out.globals.insert(*a, l);
+                }
+                _ => {}
+            }
+        }
+        for s in sources.iter().filter(|s| s.member) {
+            if let Some(l) = out.args.get(&(s.entry, 0)) {
+                out.members.insert(s.entry, *l);
+            }
+        }
+        out
+    }
+
+    pub fn arg(&self, at: u32, k: usize) -> Option<usize> {
+        self.args.get(&(at, k as u32)).copied()
+    }
+
+    /// The class a function is a member of.
+    pub fn class(&self, at: u32) -> Option<usize> {
+        self.members.get(&at).copied()
+    }
+
+    /// What each variable of a function points to, with layouts of the function's own for those
+    /// nothing outside it says anything about: numbered on from the program's.
+    pub fn locals(&self, s: &Source) -> (BTreeMap<Var, usize>, Vec<Layout>) {
+        let mut l = Locals { t: self, s, vars: BTreeMap::new() };
+        for (k, (_, v)) in s.params.iter().enumerate() {
+            if let (Some(v), Some(x)) = (v, self.arg(s.entry, k + first(s) as usize)) {
+                l.vars.insert(*v, x);
+            }
+        }
+        l.spread();
+        // Those left are known only by what's done through them here.
+        let mut uses: BTreeMap<Var, BTreeMap<(i32, Ty), u32>> = BTreeMap::new();
+        let mut note = |t: Ty, a: &Expr| {
+            let (v, k) = match apart(a) {
+                (Expr::Var(v), k) => (*v, k),
+                (Expr::Local(v, j), k) => (*v, j + k),
+                _ => return,
+            };
+            *uses.entry(v).or_default().entry((k, t)).or_default() += 1;
+        };
+        each_expr(&s.body, &mut |e| {
+            if let Expr::At(t, a) = e {
+                note(*t, a);
+            }
+        });
+        each_stmt(&s.body, &mut |x| {
+            if let Stmt::Store(t, a, ..) = x {
+                note(*t, a);
+            }
+        });
+        let mut more = Vec::new();
+        for (v, u) in uses {
+            let object = s.vars.get(v).is_some_and(|s| matches!(s.role, Role::Object(_)));
+            let pointer = s.vars.get(v).is_some_and(|s| s.role == Role::Local);
+            if (object || pointer) && !l.vars.contains_key(&v) {
+                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object);
+                if !made.fields.is_empty() {
+                    l.vars.insert(v, self.layouts.len() + more.len());
+                    more.push(made);
+                }
+            }
+        }
+        l.spread();
+        (l.vars, more)
+    }
+
+    /// What an expression points to the start of, given what a function's variables do.
+    pub fn points(&self, e: &Expr, s: &Source, vars: &BTreeMap<Var, usize>, more: &[Layout]) -> Option<usize> {
+        match e {
+            Expr::Var(v) => vars.get(v).copied(),
+            Expr::Local(v, 0) if matches!(s.vars.get(*v)?.role, Role::Object(_)) => vars.get(v).copied(),
+            Expr::This => self.class(s.entry),
+            Expr::Global(a) => self.globals.get(a).copied(),
+            Expr::Cast(t, x) if t.size() == 4 && !t.is_float() => self.points(x, s, vars, more),
+            Expr::Call(c) => self.gives.get(&callee(c)?).copied(),
+            Expr::At(t, a) if t.size() == 4 && !t.is_float() => {
+                if let Some(v) = parameter(a, s) {
+                    return vars.get(&v).copied();
+                }
+                let (l, k) = self.within(a, s, vars, more)?;
+                self.layout(l, more)?.fields.get(&k)?.to
+            }
+            _ => None,
+        }
+    }
+
+    /// The structure an address is in, and where in it.
+    pub fn within(&self, a: &Expr, s: &Source, vars: &BTreeMap<Var, usize>, more: &[Layout]) -> Option<(usize, i32)> {
+        let (x, k) = apart(a);
+        if let Expr::Local(v, j) = x {
+            return Some((self.points(&Expr::Local(*v, 0), s, vars, more)?, j + k));
+        }
+        Some((self.points(x, s, vars, more)?, k))
+    }
+
+    pub fn layout<'a>(&'a self, l: usize, more: &'a [Layout]) -> Option<&'a Layout> {
+        self.layouts.get(l).or_else(|| more.get(l.checked_sub(self.layouts.len())?))
+    }
+}
+
+/// The place an address starts from.
+pub fn base(a: &Expr) -> &Expr {
+    apart(a).0
+}
+
+struct Locals<'a> {
+    t: &'a Types,
+    s: &'a Source,
+    vars: BTreeMap<Var, usize>,
+}
+
+impl Locals<'_> {
+    /// Along assignments, both ways, and from what's passed on.
+    fn spread(&mut self) {
+        let kept: Vec<bool> =
+            self.s.vars.iter().map(|v| (v.role == Role::Local && v.ty.size() == 4 && !v.ty.is_float()) || matches!(v.role, Role::Object(_))).collect();
+        for _ in 0..6 {
+            let mut found: Vec<(Var, usize)> = Vec::new();
+            {
+                let points = |e: &Expr| self.t.points(e, self.s, &self.vars, &[]);
+                let mut learn = |e: &Expr, l: Option<usize>| {
+                    if let (Expr::Var(v) | Expr::Local(v, 0), Some(l)) = (e, l)
+                        && kept.get(*v) == Some(&true)
+                        && !self.vars.contains_key(v)
+                    {
+                        found.push((*v, l));
+                    }
+                };
+                each_stmt(&self.s.body, &mut |x| match x {
+                    Stmt::Set(v, e) => {
+                        learn(&Expr::Var(*v), points(e));
+                        if matches!(e, Expr::Var(_)) {
+                            learn(e, points(&Expr::Var(*v)));
+                        }
+                    }
+                    Stmt::Store(t, a, e, _) if matches!(e, Expr::Var(_)) => learn(e, points(&Expr::At(*t, Box::new(a.clone())))),
+                    _ => {}
+                });
+                each_expr(&self.s.body, &mut |e| {
+                    if let Expr::Call(c) = e
+                        && let Some(at) = callee(c)
+                    {
+                        for (k, a) in c.args.iter().enumerate() {
+                            learn(a, self.t.arg(at, k));
+                        }
+                    }
+                });
+            }
+            let before = self.vars.len();
+            for (v, l) in found {
+                self.vars.entry(v).or_insert(l);
+            }
+            if self.vars.len() == before {
+                break;
+            }
+        }
+    }
+}
+
+/// Arguments something is done through, in the function or in one it passes them on to. One that
+/// takes any pointer at all, to free it or keep it, says nothing about what it points to.
+fn followed(sources: &[Source], own: &BTreeSet<u32>) -> HashSet<(u32, u32)> {
+    let mut out: HashSet<(u32, u32)> = HashSet::new();
+    let mut passed: Vec<((u32, u32), (u32, u32))> = Vec::new();
+    for s in sources {
+        let which = |e: &Expr| match base(e) {
+            Expr::This => Some(0),
+            Expr::Var(v) => s.params.iter().position(|p| p.1 == Some(*v)).map(|k| k as u32 + first(s)),
+            _ => None,
+        };
+        // Copies of an argument stand for it.
+        let mut copies: HashMap<Var, u32> = HashMap::new();
+        each_stmt(&s.body, &mut |x| {
+            if let Stmt::Set(v, e) = x
+                && let Some(k) = which(e)
+            {
+                copies.insert(*v, k);
+            }
+        });
+        let which = |e: &Expr| which(e).or_else(|| if let Expr::Var(v) = base(e) { copies.get(v).copied() } else { None });
+        each_stmt(&s.body, &mut |x| {
+            if let Stmt::Store(_, a, ..) = x
+                && let Some(k) = which(a)
+            {
+                out.insert((s.entry, k));
+            }
+        });
+        each_expr(&s.body, &mut |e| match e {
+            Expr::At(_, a) => {
+                if let Some(k) = which(a) {
+                    out.insert((s.entry, k));
+                }
+            }
+            Expr::Call(c) => {
+                if let Some(at) = callee(c).filter(|a| own.contains(a)) {
+                    for (j, a) in c.args.iter().enumerate() {
+                        if let Some(k) = which(a) {
+                            passed.push(((s.entry, k), (at, j as u32)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+    loop {
+        let before = out.len();
+        for (from, to) in &passed {
+            if out.contains(to) {
+                out.insert(*from);
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}

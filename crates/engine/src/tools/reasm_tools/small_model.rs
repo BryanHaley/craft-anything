@@ -2045,7 +2045,7 @@ pub fn brief(folder: &Path, next: &Next) -> Result<Brief, ToolError> {
     let context = context.split("/* Guessed declarations").next().unwrap_or_default();
     let given: BTreeMap<u64, String> = record
         .as_ref()
-        .map(|r| r.symbols.iter().filter(|(n, _)| !n.starts_with("sub_") && !n.starts_with('_')).map(|(n, a)| (*a, n.clone())).collect())
+        .map(|r| r.symbols.iter().filter(|(n, _)| !n.starts_with("sub_") && !n.starts_with(['_', '?', '@'])).map(|(n, a)| (*a, n.clone())).collect())
         .unwrap_or_default();
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let varied = variable_arguments(&asm);
@@ -2386,7 +2386,7 @@ pub fn copy_split(from: &Path, to: &Path, toolchain: &Path, again: bool) -> Resu
 
 /// `text` (a path, or a flag holding one) with `from` in it named as `to`, however its slashes
 /// and, on Windows, its case are written.
-fn in_copy(text: &str, from: &Path, to: &Path) -> String {
+pub(super) fn in_copy(text: &str, from: &Path, to: &Path) -> String {
     let plain = |s: &str| {
         let s = s.replace('\\', "/");
         if cfg!(windows) { s.to_ascii_lowercase() } else { s }

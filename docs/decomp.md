@@ -1,0 +1,169 @@
+# The matching decompiler
+
+`crates/decompile` turns a 32-bit Windows program's machine code into C++ that the original's own
+compiler turns back into the same instructions, with no AI. It is the first pass of an instruction
+matching build; the AI then works on what is left.
+
+## How it works
+
+1. **P-code.** SLEIGH, with Ghidra's processor definitions, lifts each instruction. P-code is the
+   only intermediate form. Each operation keeps its instruction's address.
+2. **SSA** (`ssa.rs`) links each operation to what it uses. Flags fold into comparisons, and the x87
+   stack into values. Every function's calling convention and stack come from `shape.rs`, for the
+   whole program at once.
+3. **Exceptions** (`guard.rs`, `scope.rs`). The exception tables say which objects with destructors
+   are there at each moment. They become declarations, arguments and class members.
+4. **The source tree** (`raise.rs`, `structure.rs`, `tree.rs`): variables, expressions, then `if`,
+   loops and `switch` in the original's block order.
+5. **Types** (`types.rs`). Pointers that flow into each other point to the same structure. Its fields
+   are every place read or written through them, anywhere in the program. A virtual table says which
+   functions are one class's.
+6. **C++ text** (`print.rs`), one self-contained file for each function.
+7. **Search** (`search.rs`, `moves.rs`, `seen.rs`). Compile with the original's compiler, look at the
+   first difference, try other ways of writing what is near it, keep the best.
+
+Facts about the processor, compiler and language are in tables (`facts.rs`, `facts/`). No rule names
+a function, address or string of a program.
+
+## Changes to P-code
+
+| Change | Why |
+|---|---|
+| String instructions (`rep movs`, `rep stos`, `repne scas`, `repe cmps`) are one operation | They come from `memcpy`, `memset`, `strlen` and `memcmp`, not from loops |
+| Mathematical x87 instructions (`fsin`, `fsqrt` and others) are one named operation | They come from calls the compiler does itself |
+| Calls carry their arguments and results | P-code's call has neither |
+| Stack slots are places, as registers are | So SSA covers them |
+| Exception state stores, and where objects begin and end, are operations | They order the objects' lifetimes |
+| Instructions written by hand are one operation, kept as text | They have no C |
+| On the 68k, a rotate by a register wraps its count to the operand's width | An error in the definition, found by comparing with the emulator |
+
+## Hand-written assembly
+
+An instruction counts as evidence only when this compiler never emits it (`facts::by_hand`). A
+function that is only hard to match does not. Functions with assembly count in the totals and never
+as exact.
+
+| Program | Function | Evidence | Written as |
+|---|---|---|---|
+| FDNYFirefighter.exe | 0042bef0 | `pushad`, `rdtsc`, `popad` | an `__asm` block in a C++ function; all 16 instructions match |
+
+D3DDrv.dll and Genesis.dll have none in their own code.
+
+## Processors
+
+P-code and our unicorn emulator agree on registers and memory after ten small functions for each of
+x86, x64, ARM, Thumb, ARM64, PowerPC, 68k and MIPS (`tests/it/lift.rs`). Matching source is for x86.
+
+## Results
+
+"Exact code" is the share of instructions in functions that match completely. "80%+" is the share of
+functions where 80% of the instructions match, in order. "Strict" compares registers and offsets as
+the harness does.
+
+FDNYFirefighter.exe's own code has 2,864 functions. The split's 2,966 included 102 switch tables
+taken for functions.
+
+400 random functions of FDNYFirefighter.exe's own code, chosen once:
+
+| | compiled | exact functions | exact code | 80%+ |
+|---|---|---|---|---|
+| Ghidra | 295 | 30 (7.5%) | 0.8% | 12% |
+| angr | 226 | 8 (2.0%) | 0.1% | 4% |
+| Ours, one pass, first full version | 397 | 197 (49.4%) | 12.6% | 59.4% |
+| Import stubs, unused `this`, signed division | 397 | 206 (51.6%) | 13.1% | 61.7% |
+| Structures and classes | 398 | 206 (51.6%) | 13.1% | 61.7% |
+| Search, 10 minutes, first moves | 398 | 218 (54.6%) | 15.5% | 63.2% |
+| Search, callees in front, four more moves | 398 | 230 (57.6%) | 16.5% | 66.4% |
+| The same with structures, callees in front broken (below) | 398 | 230 (57.6%) | 16.5% | 67.2% |
+| Search, 29 minutes, restarts, callees in front mended | 398 | 232 (58.1%) | 16.7% | 67.4% |
+
+rev.ng on D3DDrv.dll, whose C is converted for this compiler (its headers, the calling conventions
+it notes, and a name for each variable):
+
+| | functions | compiled | exact functions | exact code | 80%+ |
+|---|---|---|---|---|---|
+| rev.ng as it comes | 114 | 108 | 8 (7.0%) | 0.4% | 10.5% |
+| rev.ng, optimiser off | 114 | 110 | 1 (0.9%) | 0.0% | 1.8% |
+| Ours, one pass, the same functions | 114 | 114 | 38 (33.3%) | 10.4% | 51.8% |
+
+"Off" leaves out `gvn`, `early-cse`, `jump-threading`, `licm`, `instsimplify` and `instcombine`.
+`instcombine-noarrays` and its loop passes stay: without them its later passes stop with an error.
+It does worse without the optimiser, which is what cleans up its own lifting. On FDNYFirefighter.exe it
+did not finish in 5,000 s either way.
+
+Whole programs, one pass with no search:
+
+| | functions | exact functions | exact code | 80%+ | 80%+ strict | time |
+|---|---|---|---|---|---|---|
+| FDNYFirefighter.exe | 2,864 | 1,407 (49.1%) | 12.2% | 61.8% | 59.3% | 99 s |
+| D3DDrv.dll | 165 | 69 (41.8%) | 12.0% | 57.0% | 55.8% | 2 s |
+| Genesis.dll | 1,309 | 519 (39.6%) | 10.3% | 53.7% | 50.5% | 5 s |
+
+Whole programs, one unattended first pass with the search and no model, on a PC busy with other
+builds:
+
+| | functions | exact functions | exact code | 80%+ | 80%+ strict | time | hybrid confirms |
+|---|---|---|---|---|---|---|---|
+| FDNYFirefighter.exe | 2,864 | 1,605 (56.0%) | 16.1% | 68.1% | 65.4% | 3 h 1 min | 1,593 |
+| The same, code as committed, no hand in it | 2,864 | 1,585 (55.3%) | 15.5% | 67.6% | 64.8% | 25 min | 1,573 |
+| D3DDrv.dll | 165 | 81 (49.1%) | 17.9% | 69.1% | 63.0% | 10 min | 77 |
+| Genesis.dll | 1,309 | 608 (46.4%) | 13.9% | 62.8% | 58.7% | 40 min | 592 |
+
+FDNYFirefighter.exe's 3-hour run is from before the rewrites of the text joined the search, and its
+hybrid needed names corrected by hand before it linked. The 25-minute one went from the split to the
+confirmed hybrid by itself in 43 minutes, 17 of them the hybrid's. Of the 12 not confirmed in each, 3 have labels other code uses, so they stay
+assembly. The other 9 score below exact in the linked program: two (0x402930, 0x40c570) because the
+harness reads only the first part of a `switch`, and the rest call or point at another copy of a function.
+D3DDrv.dll has 2 set aside for such labels and 2 that differ, Genesis.dll 14 and 2.
+
+The last steps on FDNYFirefighter.exe, one pass:
+
+| Step | exact won | lost |
+|---|---|---|
+| Constructors and destructors with their virtual functions and base classes | 13 | 0 |
+| `new`, and a value kept for the return though a call gave it | 18 | 0 |
+
+## What it cost to learn
+
+- **Callees in the same file.** The compiler knows what a function it has already compiled touches.
+  About 950 places in FDNYFirefighter.exe look like the work of a callee in front of its caller.
+  In the search, 21 of the 399 answers kept have callees in front, and one of those is exact; the
+  other gains of that step came from the new moves.
+- **A search hides what never compiles.** Structures stopped 177 of 187 files with callees in front
+  from compiling. The search dropped them silently, and the exact count stayed at 230, so only a
+  count of who used callees showed it. `firstpass <split> fronted <list>` now counts them: 185 of
+  187 compile.
+- **One merged class.** Joining every pointer passed to a function with its argument made one class
+  of nearly the whole program: base classes and helpers take many kinds. Two pointers now join only
+  when the sizes of their fields agree and their virtual tables are not different ones.
+- **Where the first store goes.** A constructor stores its table of virtual functions first. The
+  compiler moves that store later past plain stores to fields, but not past a member's inline
+  constructor or a store through a pointer just put in a variable (`facts/`).
+- **What a linker sees.** Comparing one object at a time says nothing about names. The first linked
+  builds failed on clean-up code, on helper classes that shared a name, and on tables of virtual
+  functions one place off.
+- **Padding as `char` arrays** in a structure on the stack turned on the stack check (`/GS`).
+
+## Where code and facts came from
+
+- `libsla` and the processor definitions in `sleigh/` (from Ghidra): `sleigh/PROVENANCE.md`.
+- Test functions: `tests/data/PROVENANCE.md`.
+- No code is copied from a GPL or LGPL decompiler.
+
+## One search with the permuter
+
+The permuter's rewrites of C and C++ text and the walk over them are in `crates/decompile/src/rewrite`,
+used by both the permuter and the decompiler's search. On the 400, 20 minutes each, on a loaded PC:
+
+| Rewrites of the text | Exact | Exact code | 80%+ | 80%+ strict |
+|---|---|---|---|---|
+| none | 234 | 17.1% | 272 | 263 |
+| a quarter of the changes tried | 233 | 17.0% | 272 | 264 |
+| 1 in 16, half once stuck | 232 | 17.0% | 270 | 263 |
+
+The quarter stays: one exact function either way is chance, but 46 functions came out nearer and 18
+further, which is what the AI starts from.
+
+A callee put in front of its caller has its names made its own (`of_sub_…`), and the hybrid of the
+first long run did not link until those names had their functions' addresses. Intrinsics keep their
+names now, too.

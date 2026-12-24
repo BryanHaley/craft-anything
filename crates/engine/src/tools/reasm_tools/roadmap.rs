@@ -438,11 +438,13 @@ fn persons_definitions(project: &Path, trees: &[PathBuf], names: &BTreeSet<Strin
 /// own name, and names given to addresses in its `symbols`. FDNY's roadmap listed THandle_GetInfo
 /// as `sub_10008380`, so the person's THandle.cpp, which defines it, was never found or shown.
 fn given_names(record: &super::hybrid::Record) -> BTreeMap<u64, String> {
-    let made_up = |n: &str| n.is_empty() || n.starts_with("sub_") || super::hybrid::shared_name(n) != n;
+    // One as an object has it (`?sub_10002040@@YAXH@Z`, `@f@8`) is a compiler's.
+    let made_up =
+        |n: &str| n.is_empty() || n.starts_with("sub_") || super::hybrid::shared_name(n) != n || n.contains(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     let mut names: BTreeMap<u64, String> = BTreeMap::new();
     for (name, at) in &record.symbols {
         let name = name.trim_start_matches('_');
-        if !made_up(name) {
+        if !made_up(name) && !name.ends_with(&format!("_{at:08x}")) {
             names.entry(*at).or_insert_with(|| name.to_string());
         }
     }
@@ -702,6 +704,8 @@ fn native_match_next(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "out_of": next.score.as_ref().map(|s| s.out_of),
             "first_difference": next.score.as_ref().and_then(|s| s.first_difference.clone()).map(shown_difference),
             "source_file": file_of,
+            // What the matching decompiler wrote for it, when it ran.
+            "first_pass": (next.state != State::Matched).then(|| super::first_pass::draft_of(&folder, next.entry)).flatten(),
             "calling_convention": super::hybrid::calling_convention_of(&folder.join(&next.file)),
             "calls": std::fs::read_to_string(folder.join(&next.file)).map(|t| calls_in_order(&t, &rows)).unwrap_or_default(),
             "data": std::fs::read_to_string(folder.join(&next.file)).map(|t| data_used(&t)).unwrap_or_default(),
@@ -911,13 +915,20 @@ mod tests {
             best_effort: None,
             extra_flags: Vec::new(),
             env: BTreeMap::new(),
-            symbols: [("D3DCache_TypeCreate".to_string(), 0x5b70u64), ("sub_5480".to_string(), 0x5480u64)].into(),
+            symbols: [
+                ("D3DCache_TypeCreate".to_string(), 0x5b70u64),
+                ("sub_5480".to_string(), 0x5480u64),
+                // The matching decompiler's, as its objects have them.
+                ("?sub_2040@@YAXH@Z".to_string(), 0x2040u64),
+                ("DAT_00002050".to_string(), 0x2050u64),
+            ]
+            .into(),
             functions: vec![f(0x8380, "THandle_GetInfo", "c"), f(0x8990, "sub_8990", "c"), f(0x9000, "Kept", "assembly")],
         };
         let names = given_names(&record);
         assert_eq!(names.get(&0x8380).map(String::as_str), Some("THandle_GetInfo"));
         assert_eq!(names.get(&0x5b70).map(String::as_str), Some("D3DCache_TypeCreate"));
-        assert!(!names.contains_key(&0x8990) && !names.contains_key(&0x5480), "made-up names: {names:?}");
+        assert!([0x8990, 0x5480, 0x2040, 0x2050].iter().all(|e| !names.contains_key(e)), "made-up names: {names:?}");
         assert!(!names.contains_key(&0x9000), "only C functions' own names");
     }
 

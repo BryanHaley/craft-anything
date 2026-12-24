@@ -23,6 +23,8 @@ const LAYERS: &[(&str, u8)] = &[
     ("craft-anything-analysis", 2),
     ("craft-anything-platform", 2),
     ("craft-anything-engines", 3),
+    ("craft-anything-decompile", 3),
+    ("craft-anything-decompile-c", 4),
     ("craft-anything-engine", 4),
     ("craft-anything-ai", 5),
     ("craft-anything-mcp", 5),

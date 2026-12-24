@@ -1359,6 +1359,7 @@ name = "craft-anything-ai"
 version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
+ "craft-anything-decompile",
  "craft-anything-engine",
  "craft-anything-engines",
  "craft-anything-evidence",
@@ -1416,6 +1417,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-anything-decompile"
+version = "0.6.1"
+dependencies = [
+ "craft-anything-platform",
+ "iced-x86",
+ "libsla",
+ "log",
+ "rayon",
+ "serde",
+ "serde_json",
+ "unicorn-engine",
+]
+
+[[package]]
+name = "craft-anything-decompile-c"
+version = "0.6.1"
+dependencies = [
+ "craft-anything-decompile",
+]
+
+[[package]]
 name = "craft-anything-disasm"
 version = "0.6.1"
 dependencies = [
@@ -1436,6 +1458,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
  "craft-anything-analysis",
+ "craft-anything-decompile",
  "craft-anything-disasm",
  "craft-anything-engines",
  "craft-anything-evidence",
@@ -2239,6 +2262,68 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "cxx"
+version = "1.0.206"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e19ec635c6449d7e7eb7cd21c5ffe4d500a5197e7c3458914313375e298712e7"
+dependencies = [
+ "cc",
+ "cxx-build",
+ "cxxbridge-cmd",
+ "cxxbridge-flags",
+ "cxxbridge-macro",
+ "foldhash 0.2.0",
+ "link-cplusplus",
+]
+
+[[package]]
+name = "cxx-build"
+version = "1.0.206"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5529851d3b5cbc6490674021b297194860a4333fcb3a46210887495aeaee5ddc"
+dependencies = [
+ "cc",
+ "codespan-reporting",
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "scratch",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "cxxbridge-cmd"
+version = "1.0.206"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "878b55344f1a9882f9d28f0bf1fb063a2b9269d8ed4789f1891d560099f9a2b4"
+dependencies = [
+ "clap",
+ "codespan-reporting",
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "cxxbridge-flags"
+version = "1.0.206"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b17ec548326d34cff2108f04691d385e3c4b9c2ac5ed07b6dd965e2acf470c3c"
+
+[[package]]
+name = "cxxbridge-macro"
+version = "1.0.206"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c62f81fe0e8a827b807e0381d3ce65fcf4f624971af4eb0cdb964cfb92468faa"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4178,6 +4263,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsla"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478334afca2c29ba021109a115610eb8555bb388f32140d298dcb12585e5b147"
+dependencies = [
+ "libsla-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "libsla-sys"
+version = "0.1.5"
+dependencies = [
+ "cxx",
+ "cxx-build",
+]
+
+[[package]]
 name = "libspa"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4230,6 +4333,15 @@ name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
+
+[[package]]
+name = "link-cplusplus"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f78c730aaa7d0b9336a299029ea49f9ee53b0ed06e9202e8cb7db9bae7b8c82"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -6778,6 +6890,12 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "scratch"
+version = "1.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 
 [[package]]
 name = "scroll"
