@@ -244,6 +244,7 @@ impl Code {
 
 /// The blocks as the later stages take them, with nothing in them yet.
 pub fn blocks(code: &Code) -> Vec<Block> {
+    let mut named = BTreeSet::new();
     let mut out: Vec<Block> = code
         .blocks
         .iter()
@@ -254,7 +255,11 @@ pub fn blocks(code: &Code) -> Vec<Block> {
                 Go::Table(t) => t.clone(),
                 _ => Vec::new(),
             };
-            let start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            // Several may start in one instruction, and a label has to say which.
+            let mut start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            while !named.insert(start) {
+                start += 1;
+            }
             Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
         })
         .collect();
