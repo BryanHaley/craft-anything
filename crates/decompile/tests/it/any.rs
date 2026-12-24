@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Language, PLAIN, TO_SIX, VISUAL};
 
 const AT: u32 = 0x0040_1000;
 
@@ -58,4 +58,44 @@ fn a_wide_copy_is_one_assignment() {
     let s = source("x64", false, &[0xf3, 0x0f, 0x6f, 0x06, 0x0f, 0x11, 0x07, 0xc3]);
     assert_eq!(s.matches(" = ").count(), 1, "{s}");
     assert!(s.contains("struct S16"), "{s}");
+}
+
+/// A function of 32-bit Visual C++'s, through the front end that knows it.
+fn visual(code: &[u8]) -> String {
+    let l = lifter("x86").expect("a processor");
+    let language = Language { plus: false, names: TO_SIX, ..VISUAL };
+    let any = Any::new(laid("x86", false, code), Some("x86-visual"), language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+/// Taking each case's number off what's left says `switch`, and which cases.
+#[test]
+fn numbers_taken_off_one_after_another_are_cases() {
+    // mov eax, [esp+4]; sub eax, 5; je 1; sub eax, 2; je 2; xor eax, eax; ret; 1: mov eax, 1; ret; 2: mov eax, 2; ret
+    let s = visual(&[
+        0x8b, 0x44, 0x24, 0x04, 0x83, 0xe8, 0x05, 0x74, 0x08, 0x83, 0xe8, 0x02, 0x74, 0x09, 0x33, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+    ]);
+    assert!(s.contains("switch (a1)") && s.contains("case 5:") && s.contains("case 7:"), "{s}");
+}
+
+/// A change of a register's second byte is one of the number in it.
+#[test]
+fn a_byte_of_a_register_changed_changes_the_whole() {
+    // mov eax, [esp+4]; or ah, 128; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0x80, 0xcc, 0x80, 0xc3]);
+    assert!(s.contains("return a1 | 32768;"), "{s}");
+}
+
+/// Where nothing was optimised, each store to a variable is a statement, and the variable has a
+/// name that gets it its place.
+#[test]
+fn a_variable_kept_in_the_frame_is_one() {
+    // push ebp; mov ebp, esp; push ecx; mov eax, [ebp+8]; mov [ebp-4], eax; mov ecx, [ebp-4];
+    // add ecx, 1; mov [ebp-4], ecx; mov eax, [ebp-4]; mov esp, ebp; pop ebp; ret
+    let s = visual(&[
+        0x55, 0x8b, 0xec, 0x51, 0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc, 0x8b, 0x4d, 0xfc, 0x83, 0xc1, 0x01, 0x89, 0x4d, 0xfc, 0x8b, 0x45, 0xfc, 0x8b, 0xe5, 0x5d,
+        0xc3,
+    ]);
+    let name = format!("v{}", TO_SIX[0]);
+    assert!(s.contains(&format!("{name} = a1;")) && s.contains(&format!("{name} = {name} + 1;")) && s.contains(&format!("return {name};")), "{s}");
 }

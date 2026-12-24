@@ -6,6 +6,7 @@ use crate::image::Image;
 use crate::object::{Compiled, Object, Refers};
 use crate::program::Program;
 use crate::score::{Score, Target, address_in, compare};
+use crate::Studied;
 use crate::shape::Shapes;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,14 +14,21 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct Split {
-    pub program: Program,
+    pub studied: Studied,
     /// Functions a library brought, by entry.
     pub library: BTreeSet<u32>,
     /// Stretches of code that are all library.
     pub library_blocks: Vec<(u32, u32)>,
     pub compiler: Compiler,
-    pub shapes: Shapes,
     targets: BTreeMap<u32, Target>,
+}
+
+impl std::ops::Deref for Split {
+    type Target = Studied;
+
+    fn deref(&self) -> &Studied {
+        &self.studied
+    }
 }
 
 fn json(path: &Path) -> Result<Value, String> {
@@ -56,7 +64,8 @@ impl Split {
         let compiler = compiler(folder)?;
         let libraries: Vec<PathBuf> = compiler.include.iter().filter_map(|i| Some(i.parent()?.join("lib"))).collect();
         let shapes = Shapes::new(&program, &crate::facts::import_sizes(&libraries));
-        let mut s = Self { shapes, program, library, library_blocks, compiler, targets: BTreeMap::new() };
+        let mut s = Self { studied: Studied { program, shapes, list: Vec::new() }, library, library_blocks, compiler, targets: BTreeMap::new() };
+        s.studied.list = s.own();
         s.targets = s.own().into_iter().filter_map(|e| Some((e, Target::new(&s.program, s.program.functions.get(&e)?)))).collect();
         Ok(s)
     }

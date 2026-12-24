@@ -35,6 +35,8 @@ pub struct Abi {
     pub variadic: Option<&'static str>,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
+    /// 32-bit Visual C++'s, whose functions tell theirs apart by their code ([`crate::shape`]).
+    pub visual: bool,
 }
 
 const BASE: Abi = Abi {
@@ -56,6 +58,7 @@ const BASE: Abi = Abi {
     word: 4,
     variadic: None,
     odd: 0,
+    visual: false,
 };
 
 const MIPS: Abi = Abi {
@@ -134,6 +137,18 @@ const X64: Abi = Abi {
     ..BASE
 };
 
+const X86: Abi = Abi {
+    name: "x86-cdecl",
+    processor: "x86",
+    first: 4,
+    pushes: 4,
+    result: "EAX",
+    upper: Some("EDX"),
+    float: Some("ST0"),
+    kept: &["EBX", "ESI", "EDI", "EBP"],
+    ..BASE
+};
+
 /// Every convention known; the first of a processor is its usual one.
 pub const ABIS: &[Abi] = &[
     MIPS,
@@ -178,17 +193,8 @@ pub const ABIS: &[Abi] = &[
         kept: &["D2", "D3", "D4", "D5", "D6", "D7", "A2", "A3", "A4", "A5", "A6"],
         ..BASE
     },
-    Abi {
-        name: "x86-cdecl",
-        processor: "x86",
-        first: 4,
-        pushes: 4,
-        result: "EAX",
-        upper: Some("EDX"),
-        float: Some("ST0"),
-        kept: &["EBX", "ESI", "EDI", "EBP"],
-        ..BASE
-    },
+    X86,
+    Abi { name: "x86-visual", visual: true, ..X86 },
     SH,
     Abi { name: "sh-little", processor: "shel", ..SH },
 ];

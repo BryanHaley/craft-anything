@@ -89,6 +89,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("memcpy", "void *memcpy(void *, const void *, unsigned int)"),
     ("memcmp", "int memcmp(const void *, const void *, unsigned int)"),
     ("strlen", "unsigned int strlen(const char *)"),
+    ("strcmp", "int strcmp(const char *, const char *)"),
 ];
 
 /// Every list of statements of a function's own.
@@ -286,7 +287,8 @@ impl<'a> Printer<'a> {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{} {}({});", self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
+                    let gives = decls.iter().filter(|d| d.0.0 == *k).map(|d| d.1.gives).find(|t| *t != Ty::Void).unwrap_or(Ty::Void);
+                    let _ = writeln!(o, "{} {}({});", self.l.name(gives), function_name(*k), if any { &first } else { "" });
                 }
                 continue;
             }
@@ -307,7 +309,8 @@ impl<'a> Printer<'a> {
                 Who::Import { fast, stdcall, .. } => {
                     let _ = writeln!(
                         o,
-                        "extern \"C\" __declspec(dllimport) {gives} {}{}({});",
+                        "{}__declspec(dllimport) {gives} {}{}({});",
+                        self.l.linkage(),
                         how(*fast, *stdcall),
                         self.import(*k),
                         self.l.list(&types, c.varargs)
@@ -680,8 +683,16 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// A variable's number among those in the frame, the lowest first.
+    fn place(&self, v: usize) -> Option<usize> {
+        self.s.places.iter().filter(|p| p.1 < 0).position(|p| p.0 == v)
+    }
+
     fn var(&self, v: usize) -> String {
         let Some(s) = self.s.vars.get(v) else { return format!("v{v}") };
+        if let Some(n) = self.place(v).and_then(|k| self.l.names.get(k)) {
+            return format!("v{n}");
+        }
         match s.role {
             Role::Param(k) => format!("a{}", k + 1),
             Role::Object(_) => format!("o{v}"),
@@ -807,8 +818,8 @@ impl<'a> Printer<'a> {
             self.members.entry(class.clone()).or_default().push_str(&member);
             writeln!(self.out, "\n{gives} {class}::{name}({params})\n{{")
         } else {
-            let own = if s.chosen && self.l.visual { "__declspec(noinline) static " } else { "" };
-            writeln!(self.out, "\n{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
+            let (apart, own) = if s.chosen && self.l.visual { (self.l.apart, "static ") } else { ("", "") };
+            writeln!(self.out, "\n{apart}{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
         self.body(&s.body, 1);
@@ -860,8 +871,9 @@ impl<'a> Printer<'a> {
 
     fn variables(&mut self, used: &BTreeSet<Var>) {
         let s = self.s;
+        let mut used: Vec<Var> = used.iter().copied().collect();
+        used.sort_by_key(|v| self.place(*v));
         for v in used {
-            let v = *v;
             if matches!(self.thing(v), Some(k) if matches!(s.things[&k].at, Where::Local(_))) {
                 continue;
             }
@@ -929,6 +941,15 @@ impl<'a> Printer<'a> {
                 self.body(inner, depth + 1);
                 let t = format!("}} while ({});", self.e(c, 0));
                 self.line(depth, &t);
+            }
+            Stmt::Loop(Loop::For(n), c, inner) => {
+                let (body, after) = inner.split_at(inner.len().saturating_sub(*n));
+                let from = self.out.len();
+                self.body(after, 0);
+                let steps: Vec<String> = self.out.split_off(from).lines().map(|l| l.trim_end_matches(';').to_string()).collect();
+                self.line(depth, &format!("for (; {}; {}) {{", self.e(c, 0), steps.join(", ")));
+                self.body(body, depth + 1);
+                self.line(depth, "}");
             }
             Stmt::Loop(kind, c, inner) => {
                 let t = if *kind == Loop::Forever { "for (;;) {".to_string() } else { format!("while ({}) {{", self.e(c, 0)) };
@@ -1117,7 +1138,7 @@ impl<'a> Printer<'a> {
             }
             match &c.who {
                 Who::Virtual(_) | Who::Pointer { .. } => self.as_type(a, self.arg_type(a)),
-                Who::Named("strlen") => format!("(char *){}", self.tight(a)),
+                Who::Named("strlen" | "strcmp") => format!("(char *){}", self.tight(a)),
                 Who::Named("memcpy" | "memcmp") if k < 2 => format!("(void *){}", self.tight(a)),
                 Who::Named("memset") if k == 0 => format!("(void *){}", self.tight(a)),
                 _ => self.e(a, 0),

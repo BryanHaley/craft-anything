@@ -202,6 +202,7 @@ impl Front {
                 zeroed: BTreeSet::new(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
+                object: false,
             };
             let (w, word, sp) = (Rc::clone(&widths), self.abi.word, self.base());
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);

@@ -2,6 +2,7 @@
 //! and how its arguments go, so a new compiler needs no code here.
 
 use craft_anything_platform::process::Process;
+use crate::language::{TO_SIX, TO_TEN};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,26 @@ impl Maker {
     pub fn read(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The calling convention its code goes by, when not its processor's usual one.
+    pub fn convention(&self) -> Option<&str> {
+        self.abi.as_deref().or_else(|| (self.family == "msvc" && self.processor == "x86").then_some("x86-visual"))
+    }
+
+    /// Which Visual C++ it is, by the number before the point.
+    pub fn visual(&self) -> Option<u32> {
+        let rest = self.id.strip_prefix("msvc")?.trim_start_matches('-');
+        rest.split('.').next()?.parse().ok()
+    }
+
+    /// The names its compiler keeps in one list ([`crate::language::Language::names`]).
+    pub fn names(&self) -> &'static [u16] {
+        match self.visual() {
+            Some(..=6) => TO_SIX,
+            Some(7..=10) => TO_TEN,
+            _ => &[],
+        }
     }
 
     fn is_linux(&self) -> bool {

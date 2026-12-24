@@ -13,18 +13,24 @@ pub fn stretches(code: &[Instruction]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut k = 0;
     while k < code.len() {
-        if !facts::by_hand(code[k].mnemonic()) {
+        if !by_hand(&code[k]) {
             k += 1;
             continue;
         }
         let run = code[k..].iter().take_while(|i| i.flow_control() == FlowControl::Next).count();
         let block = &code[k..k + run];
         let closes = if code[k].mnemonic() == Mnemonic::Pushad { block.iter().position(|i| i.mnemonic() == Mnemonic::Popad) } else { None };
-        let last = closes.unwrap_or_else(|| block.iter().rposition(|i| facts::by_hand(i.mnemonic())).unwrap_or(0));
+        let last = closes.unwrap_or_else(|| block.iter().rposition(|i| by_hand(i)).unwrap_or(0));
         out.push(k..k + last + 1);
         k += last + 1;
     }
     out
+}
+
+/// Whether an instruction is one the compiler never makes. Those with names MMX has too are, on the
+/// registers fractions are in.
+pub fn by_hand(i: &Instruction) -> bool {
+    facts::by_hand(i.mnemonic()) && !(0..i.op_count()).any(|k| i.op_register(k).is_xmm())
 }
 
 /// Whether a stretch leaves every register as it was.

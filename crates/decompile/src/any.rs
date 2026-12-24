@@ -10,9 +10,11 @@ use crate::language::Language;
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
+use crate::seen::with_callees;
 use crate::shape::Shapes;
 use crate::tree::Source;
 use crate::types::Types;
+use crate::visual::Visual;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +25,7 @@ pub struct Any {
     pub language: Language,
     front: Front,
     shapes: Shapes,
+    visual: Option<Visual>,
 }
 
 /// The C library's functions that never come back, without the underscores before them.
@@ -97,10 +100,14 @@ impl Any {
         }
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
         let shapes = Shapes { protos, ..Shapes::default() };
-        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
+        let visual = front.abi.visual.then(|| Visual::new(&laid, language.plus, &program.never));
+        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes, visual })
     }
 
     fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
+        if let Some(Ok(s)) = self.visual.as_ref().map(|v| v.source(entry, lifter)) {
+            return Ok(s);
+        }
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
         let built = self.front.build(&self.program, f, &self.shapes.protos, lifter).ok_or("its code can't be followed")?;
         if let Some(why) = built.odd {
@@ -119,14 +126,40 @@ impl Any {
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
         let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
-        let types = Types::of(&self.program, &sources);
-        all.into_iter().map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)) }).collect()
+        let program = self.visual.as_ref().map_or(&self.program, |v| &v.studied.program);
+        let types = Types::of(program, &sources);
+        let mut out: Vec<Written> =
+            all.into_iter().map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(program, &types, &s, &self.language)) }).collect();
+        let Some(v) = &self.visual else { return out };
+        let texts: BTreeMap<u32, String> = out.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
+        for w in &mut out {
+            let callees: Vec<(u32, &str)> = v.chosen(w.entry).iter().filter_map(|e| Some((*e, texts.get(e)?.as_str()))).collect();
+            if let (Ok(text), false) = (&w.text, callees.is_empty())
+                && let Some(both) = with_callees(text, &callees)
+            {
+                w.text = Ok(both);
+            }
+        }
+        out
     }
 
     /// Each instruction's address and length.
     fn instructions(l: &Laid, at: u32, lifter: &Lifter) -> Option<Code> {
         let f = Function { entry: at, end: at + l.extent(at), ..Function::default() };
-        Code::read(&l.image, &f, &BTreeMap::new(), &BTreeSet::new(), lifter)
+        // A jump that's worked out goes to any place in the function that a table there names.
+        let to: Vec<u32> = l.fixes.range(f.entry..f.end).filter(|x| matches!(x.1.form, Form::Whole(_))).map(|x| x.1.to()).collect();
+        let to: Vec<u32> = to.into_iter().filter(|a| *a > f.entry && *a < f.end && !l.fixes.contains_key(a)).collect();
+        let mut tables = BTreeMap::new();
+        let mut last = None;
+        loop {
+            let Some(c) = Code::read(&l.image, &f, &tables, &BTreeSet::new(), lifter) else { return last };
+            let more: Vec<u32> = c.ops.iter().filter(|o| o.code == OpCode::BranchIndirect).map(|o| o.addr as u32).filter(|a| !tables.contains_key(a)).collect();
+            if to.is_empty() || more.is_empty() {
+                return Some(c);
+            }
+            tables.extend(more.into_iter().map(|a| (a, to.clone())));
+            last = Some(c);
+        }
     }
 
     /// Compare what was made for a function with the original.
@@ -141,7 +174,9 @@ impl Any {
         let mut known = true;
         for (a, x) in made.fixes.range(at..at + n) {
             let k = a - at;
-            let to = self.place(made, x, entry + k, past(&ours, *a), past(&theirs, entry + k));
+            // A place in the function itself, as a table's cases are, is as far into the original.
+            let own = (at..at + n).contains(&x.to()) && x.name.as_deref().and_then(address_in).is_none();
+            let to = if own { Some(entry + (x.to() - at)) } else { self.place(made, x, entry + k, past(&ours, *a), past(&theirs, entry + k)) };
             known &= to.is_some();
             goes.insert(k, to);
             if let Some(to) = to {
@@ -165,6 +200,7 @@ impl Any {
             let same = |b: &&String| b.trim_start_matches('_') == n.trim_start_matches('_');
             return self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
         }
+        let table = x.name.as_deref().is_some_and(|n| n.starts_with("??_7"));
         // One with no name is known by what's there.
         let to = match self.laid.fixes.get(&here) {
             Some(f) => f.to(),
@@ -174,14 +210,34 @@ impl Any {
             },
         };
         let (skip, over) = if matches!(x.form, Form::Far(..)) { (ours, theirs) } else { (0, 0) };
+        if table {
+            return self.same_table(made, x.to(), to).then_some(to);
+        }
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
+    }
+
+    /// Whether two tables of virtual functions have the same ones, as far as names say.
+    fn same_table(&self, made: &Laid, a: u32, b: u32) -> bool {
+        let end = made.image.section(a).map_or(a, |s| s.va + s.size);
+        let mut some = false;
+        for (at, x) in made.fixes.range(a..end) {
+            let Some(own) = x.name.as_deref().and_then(address_in) else { continue };
+            if self.laid.fixes.get(&(b + (at - a))).map(Fix::to) != Some(own) {
+                return false;
+            }
+            some = true;
+        }
+        some
     }
 
     fn alike(&self, made: &Laid, a: u32, b: u32) -> bool {
         let (Some(x), Some(y)) = (made.image.from(a), self.laid.image.from(b)) else { return false };
         // Text is compared to its end, anything else for as long as a number of eight bytes is.
         let text = x.iter().position(|c| *c == 0).filter(|n| *n > 0 && x[..*n].iter().all(|c| (0x09..0x7f).contains(c)));
-        let n = text.map_or_else(|| x.len().min(4), |n| n + 1);
+        // Windows' compilers put each number in a section or under a name of its own.
+        let next = made.data.range(a + 1..).next().map_or(usize::MAX, |d| (d.0 - a) as usize);
+        let most = if made.coff { next.min(8) } else { 4 };
+        let n = text.map_or_else(|| x.len().min(most), |n| n + 1);
         y.get(..n) == x.get(..n)
     }
 }

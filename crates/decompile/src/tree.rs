@@ -219,6 +219,8 @@ pub struct Call {
 pub enum Loop {
     /// Tested before each time round.
     While,
+    /// The same, with so many of its last statements done after each time, before the test.
+    For(usize),
     /// Tested after.
     Do,
     Forever,
@@ -327,6 +329,8 @@ pub struct Source {
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.
     pub notes: BTreeMap<u32, String>,
+    /// Where each variable is in the frame, when nothing was optimised.
+    pub places: Vec<(Var, i32)>,
 }
 
 impl Expr {

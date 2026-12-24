@@ -33,6 +33,13 @@ pub struct Program {
     pub names: BTreeMap<u32, String>,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
+    /// It's made from C, which has no `this`.
+    pub c: bool,
+    /// It's an object file, not a linked program. What is done only for these came after the
+    /// sources written for linked programs were fixed, and changes some of them.
+    pub object: bool,
+    /// Nothing was optimised: each variable is always in its place in the frame.
+    pub kept: bool,
 }
 
 /// Visual C++'s table of what to destroy, and what to catch, in one function.
@@ -78,7 +85,12 @@ pub fn table_of(i: &Instruction) -> Option<u32> {
 impl Program {
     /// Work out the functions from where a split says code starts.
     pub fn new(image: Image, starts: &BTreeSet<u32>, names: BTreeMap<u32, String>) -> Self {
-        let mut p = Self { image, names, ..Self::default() };
+        Self::among(image, starts, names, BTreeSet::new(), false)
+    }
+
+    /// The same, where `open` are functions outside and `c` says it's made from C.
+    pub fn among(image: Image, starts: &BTreeSet<u32>, names: BTreeMap<u32, String>, open: BTreeSet<u32>, c: bool) -> Self {
+        let mut p = Self { image, names, open, c, ..Self::default() };
         p.read_exceptions();
         let handlers: BTreeSet<u32> = p.exceptions.values().flat_map(|t| t.tries.iter().flat_map(|t| t.catches.iter().map(|c| c.code))).collect();
         let list: Vec<u32> = starts.iter().copied().collect();

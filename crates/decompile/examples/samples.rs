@@ -4,7 +4,7 @@
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Language, PLAIN};
+use craft_anything_decompile::language::{Language, PLAIN, VISUAL};
 use craft_anything_decompile::maker::{Maker, Unit};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ fn first_line(s: &str) -> String {
     l.unwrap_or("").chars().take(200).collect()
 }
 
-fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done> {
+fn one(maker: &Maker, original: &Laid, cpp: bool, flags: &[String], out: &Path) -> Vec<Done> {
     let names: Vec<(u32, String)> = original.functions.iter().map(|f| (f.at, f.name.clone())).collect();
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, why: why.to_string() }).collect::<Vec<_>>();
@@ -40,14 +40,19 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
     } else {
         ("", "")
     };
-    let language = if maker.int64 {
+    // Only this front end reads what C++ adds.
+    let visual = maker.convention() == Some("x86-visual");
+    let plus = cpp && visual;
+    let language = if visual {
+        Language { never, plus, names: maker.names(), apart: if maker.visual() < Some(7) { "" } else { VISUAL.apart }, ..VISUAL }
+    } else if maker.int64 {
         Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
     } else {
         Language { size, never, ..PLAIN }
     };
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
-    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
+    let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
     let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
     let mut done = Vec::new();
     for w in written {
@@ -102,7 +107,8 @@ fn main() {
     let results: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
-        .map(|(s, o)| {
+        .zip(&units)
+        .map(|((s, o), u)| {
             let stem = Path::new(s).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let folder = out.join(&stem);
             let _ = std::fs::create_dir_all(&folder);
@@ -110,7 +116,7 @@ fn main() {
                 Err(e) => vec![Done { name: format!("({stem})"), near: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
                 Ok(b) => match laid::read(&b) {
                     Err(e) => vec![Done { name: format!("({stem})"), near: None, why: format!("sample's object can't be read: {e}") }],
-                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, &own, &folder)).collect(),
+                    Ok(list) => list.iter().flat_map(|l| one(&maker, l, u.cpp, &own, &folder)).collect(),
                 },
             };
             (stem, done)
