@@ -80,6 +80,7 @@ fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
         (Architecture::Arm, true) => "arm",
         (Architecture::Aarch64, true) => "arm64",
         (Architecture::PowerPc, false) => "powerpc",
+        (Architecture::PowerPc64, false) => "powerpc64",
         (Architecture::M68k, _) => "68k",
         (Architecture::Mips, false) => "mips",
         (Architecture::Mips, true) => "mipsel",
@@ -97,7 +98,7 @@ fn family(processor: &str) -> &str {
 
 /// Read an object file, or each of a static library's.
 pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
-    if FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
+    if bytes.starts_with(&XBOX360) || FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
         return one(bytes).map(|l| vec![l]);
     }
     let a = ArchiveFile::parse(bytes).map_err(|e| e.to_string())?;
@@ -117,7 +118,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
 /// Which stretch of memory a section goes in, lowest first.
 fn rank(s: &object::Section<'_, '_>) -> Option<u8> {
     let name = s.name().unwrap_or("");
-    let small = [".sdata", ".sbss", ".lit4", ".lit8"].iter().any(|p| name.starts_with(p));
+    let small = [".sdata", ".sbss", ".lit4", ".lit8", ".toc"].iter().any(|p| name.starts_with(p));
     Some(match s.kind() {
         SectionKind::Text => 0,
         k if small => 3 + u8::from(k == SectionKind::UninitializedData),
@@ -156,10 +157,17 @@ fn sections<'d, 'f>(f: &'f object::File<'d>, l: &mut Laid) -> Result<Placed<'d, 
     Ok((list, placed))
 }
 
+/// How a COFF file for the Xbox 360 starts. The library that reads the file has no name for it.
+const XBOX360: [u8; 2] = [0xf2, 0x01];
+
 fn one(bytes: &[u8]) -> Result<Laid, String> {
-    let f = object::File::parse(bytes).map_err(|e| e.to_string())?;
-    let processor = processor(&f, bytes).ok_or_else(|| format!("a processor that isn't known: {:?}", f.architecture()))?;
-    let order = Order { big: !f.is_little_endian() };
+    let xbox = bytes.starts_with(&XBOX360);
+    // Everything around the code is as in any other COFF file.
+    let named = if xbox { [&object::pe::IMAGE_FILE_MACHINE_I386.to_le_bytes(), &bytes[2..]].concat() } else { Vec::new() };
+    let f = object::File::parse(if xbox { &named[..] } else { bytes }).map_err(|e| e.to_string())?;
+    let processor =
+        if xbox { Some("powerpc64") } else { processor(&f, bytes) }.ok_or_else(|| format!("a processor that isn't known: {:?}", f.architecture()))?;
+    let order = Order { big: xbox || !f.is_little_endian() };
     let mut l = Laid { processor, coff: f.format() == BinaryFormat::Coff, ..Laid::default() };
     l.image.big = order.big;
     let (list, placed) = sections(&f, &mut l)?;
@@ -167,6 +175,7 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
     if l.gp == 0 {
         l.gp = first.wrapping_add(0x7ff0);
     }
+    let described = descriptors(&f, &placed);
     // Names it hasn't got, common ones too, one after another.
     let (mut at, mut where_is) = (first, HashMap::new());
     for s in f.symbols() {
@@ -180,6 +189,10 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
                     l.thumb.insert(a, name.starts_with("$t"));
                 }
                 continue;
+            }
+            // A function's name is its description's: the function itself is where that says.
+            if s.kind() != SymbolKind::Section {
+                a = described.get(&a).copied().unwrap_or(a);
             }
             let code = l.image.is_code(a);
             if processor == "arm" && code && s.kind() == SymbolKind::Text && a & 1 == 1 {
@@ -228,6 +241,22 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
     Ok(l)
 }
 
+/// Where the code of each function that has a description is, by where that is.
+fn descriptors(f: &object::File<'_>, placed: &HashMap<usize, u32>) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    let Some(s) = f.section_by_name(".opd") else { return out };
+    let Some(base) = placed.get(&s.index().0) else { return out };
+    for (offset, r) in s.relocations() {
+        let RelocationTarget::Symbol(i) = r.target() else { continue };
+        let Ok(y) = f.symbol_by_index(i) else { continue };
+        let Some(code) = y.section_index().and_then(|k| placed.get(&k.0)) else { continue };
+        if matches!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_PPC64_ADDR64 }) {
+            out.insert(base.wrapping_add(offset as u32), code.wrapping_add(y.address() as u32).wrapping_add(r.addend() as u32));
+        }
+    }
+    out
+}
+
 /// The places of one section a linker fills in, each with its whole number to add.
 fn find_fixes(
     f: &object::File<'_>,
@@ -242,8 +271,16 @@ fn find_fixes(
     let Some(start) = l.image.section(base).map(|x| x.offset) else { return Ok(()) };
     // Upper halves whose lower one comes later: the place, the symbol, the number so far.
     let mut waiting: Vec<(u32, u32, i64)> = Vec::new();
+    // A COFF file for PowerPC says the lower half of an upper one's number after it.
+    let mut upper: Option<u32> = None;
     for (offset, r) in s.relocations() {
         let offset = offset as u32;
+        if let (true, RelocationFlags::Coff { typ: object::pe::IMAGE_REL_PPC_PAIR }) = (family == "powerpc64", r.flags()) {
+            if let (Some(x), RelocationTarget::Symbol(low)) = (upper.take().and_then(|u| l.fixes.get_mut(&u)), r.target()) {
+                x.add += i64::from(low.0 as i16);
+            }
+            continue;
+        }
         let (kind, form) = match r.flags() {
             RelocationFlags::Elf { r_type } => (r_type, elf(family, r_type)),
             RelocationFlags::Coff { typ } => (u32::from(typ), coff(family, u32::from(typ)).map(|f| (f, false))),
@@ -291,6 +328,7 @@ fn find_fixes(
                 }
             }
         }
+        upper = Some(at).filter(|_| matches!(form, Form::High { .. }));
         l.fixes.insert(at, Fix { at, form, name, symbol, add, slot });
     }
     Ok(())
@@ -298,7 +336,7 @@ fn find_fixes(
 
 /// Write every place, now that each half of an address knows the other; the slots go at `table`.
 fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
-    let wide = matches!(l.processor, "x64" | "arm64");
+    let wide = matches!(l.processor, "x64" | "arm64" | "powerpc64");
     let mut slots: BTreeMap<u32, u32> = BTreeMap::new();
     for x in l.fixes.values() {
         let mut to = x.to();

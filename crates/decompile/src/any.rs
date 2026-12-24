@@ -58,7 +58,11 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
-        let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
+        let usual = match laid.processor {
+            "x64" if laid.coff => "x64-windows",
+            "powerpc64" if laid.coff => "xbox360",
+            _ => mode(&laid),
+        };
         let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
         let via = |n: &str| n.rsplit_once("_via_").and_then(|(_, r)| lifter.register(r));
         front.helpers = laid.missing.iter().filter_map(|(a, n)| Some((*a, helpers::known(n)?))).collect();
@@ -70,7 +74,7 @@ impl Any {
             .filter(|f| laid.extent(f.at) > 0)
             .map(|f| (f.at, Function { entry: f.at, end: f.at + laid.extent(f.at), ..Function::default() }))
             .collect();
-        let wide = front.abi.word == 8;
+        let wide = front.abi.pointer.unwrap_or(front.abi.word) == 8;
         let mut program = Program { image: laid.image.clone(), wide, functions, ..Program::default() };
         // What's outside is a function when something calls it.
         let mut called = BTreeSet::new();

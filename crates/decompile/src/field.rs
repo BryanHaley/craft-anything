@@ -25,6 +25,9 @@ pub enum Form {
     Small(u8),
     /// All of the distance from where the table of addresses starts, which that register's value stands for.
     Based,
+    /// As these two, for a number of whole words: the two lowest bits are the instruction's.
+    LowWords,
+    SmallWords,
     /// PowerPC: as `Small`, and the register beside it.
     SmallBase,
     /// A `bl` of two Thumb halves.
@@ -74,6 +77,7 @@ impl Form {
             Self::Whole(n) | Self::Far(n, _) | Self::Low(n) | Self::Small(n) => n,
             Self::Branch { word, .. } | Self::High { word, .. } => word,
             Self::Nothing => 0,
+            Self::LowWords | Self::SmallWords => 2,
             _ => 4,
         }
     }
@@ -86,6 +90,7 @@ impl Form {
             Self::Branch { mask, .. } => u64::from(mask),
             Self::High { .. } | Self::Low(_) | Self::Small(_) => 0xffff,
             Self::Based => 0xffff_ffff,
+            Self::LowWords | Self::SmallWords => 0xfffc,
             Self::SmallBase => 0x1f_ffff,
             Self::ThumbCall => 0x07ff_2fff,
             Self::Move(true, _) => THUMB_MOVE,
@@ -119,8 +124,8 @@ impl Form {
                 (v as u64) << mask.trailing_zeros()
             }
             Self::High { round, .. } => u64::from(to.wrapping_add(if round { 0x8000 } else { 0 }) >> 16),
-            Self::Low(_) => u64::from(to),
-            Self::Small(_) | Self::Based => u64::from(to.wrapping_sub(gp)),
+            Self::Low(_) | Self::LowWords => u64::from(to),
+            Self::Small(_) | Self::SmallWords | Self::Based => u64::from(to.wrapping_sub(gp)),
             Self::SmallBase => u64::from(to.wrapping_sub(gp) & 0xffff) | 13 << 16,
             Self::ThumbCall => {
                 let v = far(4) as u64;
@@ -172,6 +177,8 @@ impl Form {
             }
             Self::High { round, .. } => Part::High(w as u16, round),
             Self::Low(_) => Part::Low(w as u16),
+            Self::LowWords => Part::Low(w as u16 & !3),
+            Self::SmallWords => Part::Whole(gp.wrapping_add(sign(w & 0xfffc, 16) as u32)),
             Self::Based => Part::Whole(gp.wrapping_add(w as u32)),
             Self::Small(_) | Self::SmallBase => Part::Whole(gp.wrapping_add(sign(w & 0xffff, 16) as u32)),
             Self::ThumbCall => {
@@ -246,7 +253,7 @@ const fn branch(word: u8, mask: u32, shift: u8, from: i8) -> Form {
 /// The form of an ELF file's relocation; the flag says whether it's to the symbol's slot in the
 /// table of addresses.
 pub fn elf(machine: &str, kind: u32) -> Option<(Form, bool)> {
-    use Form::{Based, Far, High, InPage, Low, Move, Nothing, Page, Small, SmallBase, ThumbCall, Whole};
+    use Form::{Based, Far, High, InPage, Low, LowWords, Move, Nothing, Page, Small, SmallBase, SmallWords, ThumbCall, Whole};
     let here = |f: Form| Some((f, false));
     let slot = |f: Form| Some((f, true));
     match (machine, kind) {
@@ -276,6 +283,18 @@ pub fn elf(machine: &str, kind: u32) -> Option<(Form, bool)> {
         ("powerpc", 26) => here(Far(4, 0)),
         ("powerpc", 32) => here(Small(2)),
         ("powerpc", 108 | 109) => here(SmallBase),
+        ("powerpc64", 38) => here(Whole(8)),
+        ("powerpc64", 1) => here(Whole(4)),
+        ("powerpc64", 26) => here(Far(4, 0)),
+        ("powerpc64", 44) => here(Far(8, 0)),
+        ("powerpc64", 4) => here(Low(2)),
+        ("powerpc64", 5) => here(High { word: 2, round: false }),
+        ("powerpc64", 6) => here(High { word: 2, round: true }),
+        ("powerpc64", 57) => here(LowWords),
+        ("powerpc64", 10) => here(branch(4, 0x3ff_fffc, 2, 0)),
+        ("powerpc64", 11) => here(branch(4, 0xfffc, 2, 0)),
+        ("powerpc64", 47 | 48) => here(Small(2)),
+        ("powerpc64", 63 | 64) => here(SmallWords),
         ("arm", 1 | 28 | 29) => here(branch(4, 0xff_ffff, 2, 0)),
         ("arm", 3) => here(Far(4, 0)),
         ("arm", 10 | 30) => here(ThumbCall),
@@ -283,7 +302,7 @@ pub fn elf(machine: &str, kind: u32) -> Option<(Form, bool)> {
         ("arm", 25) | ("x86", 10) => here(Far(4, 0)),
         ("arm", 26) | ("x86", 3 | 43) => slot(Based),
         ("arm", 27) => here(branch(4, 0xff_ffff, 2, 0)),
-        ("arm", 40) | ("arm" | "x86" | "x64" | "powerpc" | "mips" | "68k" | "sh" | "arm64", 0) => here(Nothing),
+        ("arm", 40) | ("arm" | "x86" | "x64" | "powerpc" | "mips" | "68k" | "powerpc64" | "sh" | "arm64", 0) => here(Nothing),
         ("arm", 43) => here(Move(false, false)),
         ("arm", 44) => here(Move(false, true)),
         ("arm", 47) => here(Move(true, false)),
@@ -315,6 +334,10 @@ pub fn coff(machine: &str, kind: u32) -> Option<Form> {
         ("x86", 6) | ("x64", 2) => Form::Whole(4),
         ("x86", 0x14) => Form::Far(4, 4),
         ("x64", 1) => Form::Whole(8),
+        ("powerpc64", 2) => Form::Whole(4),
+        ("powerpc64", 6) => branch(4, 0x3ff_fffc, 2, 0),
+        ("powerpc64", 16) => Form::High { word: 4, round: true },
+        ("powerpc64", 17) => Form::Low(4),
         ("x64", 4..=9) => Form::Far(4, kind as i8),
         _ => return None,
     })

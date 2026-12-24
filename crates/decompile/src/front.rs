@@ -826,6 +826,9 @@ impl Build<'_> {
             }
             OpCode::CallIndirect => {
                 let mut to = self.input(&o.ins[0], addr);
+                if self.front.abi.described && self.weave.s.node(to).kind == Kind::Load {
+                    to = self.weave.s.resolve(self.weave.s.node(to).ins[0]);
+                }
                 // Only the kind of code is in the lowest bit.
                 let n = self.weave.s.node(to);
                 if self.front.abi.odd > 0

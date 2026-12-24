@@ -31,6 +31,10 @@ pub struct Abi {
     pub small: &'static [&'static str],
     /// Bytes of a whole-number register.
     pub word: u32,
+    /// Bytes of an address, where a register has more.
+    pub pointer: Option<u32>,
+    /// A pointer to a function points to its address and what its registers must hold.
+    pub described: bool,
     /// Says how many registers for fractions a call uses, to a function that takes any number.
     pub variadic: Option<&'static str>,
     /// Bits of a code address that say something else (Thumb code).
@@ -54,6 +58,8 @@ const BASE: Abi = Abi {
     zero: None,
     small: &[],
     word: 4,
+    pointer: None,
+    described: false,
     variadic: None,
     odd: 0,
 };
@@ -118,6 +124,18 @@ const POWERPC: Abi = Abi {
     ..BASE
 };
 
+const POWERPC64: Abi = Abi {
+    name: "powerpc64-elf",
+    processor: "powerpc64",
+    floats: &["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13"],
+    homes: true,
+    first: 48,
+    upper: None,
+    word: 8,
+    described: true,
+    ..POWERPC
+};
+
 const X64: Abi = Abi {
     name: "x64-sysv",
     processor: "x64",
@@ -139,6 +157,9 @@ pub const ABIS: &[Abi] = &[
     MIPS,
     Abi { name: "mipsel-o32", processor: "mipsel", ..MIPS },
     POWERPC,
+    POWERPC64,
+    // Registers of eight bytes and addresses of four.
+    Abi { name: "xbox360", first: 16, small: &[], pointer: Some(4), described: false, ..POWERPC64 },
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },
     Abi { name: "arm-vfp", floats: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"], float: Some("s0"), ..ARM },

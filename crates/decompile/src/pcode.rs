@@ -59,6 +59,7 @@ pub const PROCESSORS: &[Processor] = &[
     Processor { name: "thumb", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMtTHUMB.pspec"), big_endian: false, word: 4, stack: "sp" },
     Processor { name: "arm64", definition: file!("AARCH64.sla"), settings: include_str!("../sleigh/AARCH64.pspec"), big_endian: false, word: 8, stack: "sp" },
     Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1" },
+    Processor { name: "powerpc64", definition: file!("ppc_64_be.sla"), settings: include_str!("../sleigh/ppc_64.pspec"), big_endian: true, word: 8, stack: "r1" },
     Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP" },
     Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp" },
     Processor { name: "mipsel", definition: file!("mips32le.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: false, word: 4, stack: "sp" },

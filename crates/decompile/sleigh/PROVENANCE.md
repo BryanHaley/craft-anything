@@ -8,4 +8,4 @@ They describe instructions only. None of Ghidra's decompiler is here.
 
 `ARMtTHUMB.pspec` is `ARMt.pspec` with `TMode` set to 1, for code that starts in Thumb state.
 
-The `SuperH4` files are the same from the Ghidra 12.2 release.
+The `SuperH4` and `ppc_64` files are the same from the Ghidra 12.2 release.
