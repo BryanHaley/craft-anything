@@ -50,7 +50,9 @@ pub fn part(s: &mut Ssa) {
         }
     }
     let looks: Vec<(Id, Id)> = users.into_iter().filter(|(v, u)| loose[*v as usize] && !loose[*u as usize]).collect();
-    if !looks.iter().any(|(v, _)| s.nodes[*v as usize].kind == Kind::Phi) {
+    // Only the second byte has a name of its own: without it, it's one variable that's looked at in part.
+    let second = |u: Id| s.nodes[u as usize].size == 1 && s.nodes[u as usize].ins.get(1).and_then(|k| s.constant(*k)) == Some(1);
+    if !looks.iter().any(|(v, u)| s.nodes[*v as usize].kind == Kind::Phi && second(*u)) {
         return;
     }
     let mut b = Bytes { s, loose, made: HashMap::new() };

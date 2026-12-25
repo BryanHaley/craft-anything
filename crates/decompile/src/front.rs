@@ -1599,7 +1599,10 @@ impl Build<'_> {
             // An old value kept, the way back among them: nothing in the source says so.
             if let Kind::Entry(Loc::Reg(r)) = self.weave.s.node(v).kind
                 && self.front.control.is_none_or(|c| !inside(&c, r))
-                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r) || self.pushes.as_ref().is_some_and(|p| p.saves.contains(&addr)))
+                && (!self.front.lost(r)
+                    || self.front.link.is_some_and(|l| inside(&l, r))
+                    || self.front.abi.pushes > 0 && !self.front.takes_in(r)
+                    || self.pushes.as_ref().is_some_and(|p| p.saves.contains(&addr)))
             {
                 self.saves.insert(k);
                 self.weave.keep(Loc::Slot(k), v);
