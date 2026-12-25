@@ -223,6 +223,7 @@ impl Front {
             if !more {
                 out.odd_ends = self.odd_ends(&out);
                 out.undone = undone;
+                crate::narrow::unasked(&mut out.ssa);
                 self.name_arguments(&mut out.ssa);
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
@@ -395,7 +396,12 @@ impl Front {
             End::Switch { value, .. } => Some((value, b.start)),
             _ => None,
         });
-        used.chain(ends).find_map(|(i, at)| Some(format!("it uses {} at {at:x}", unknown(i)?)))
+        let bits = s.nodes.iter().enumerate().filter(|(k, _)| live[*k]).find_map(|(_, n)| {
+            let Kind::Op(OpCode::Float(o)) = n.kind else { return None };
+            let whole = |i: &Id| matches!(s.node(*i).kind, Kind::Op(OpCode::Int(_) | OpCode::Piece | OpCode::Subpiece | OpCode::Popcount));
+            (o != FloatOp::IntToFloat && n.ins.iter().any(whole)).then(|| format!("a fraction made of a number's bits at {:x}", n.addr))
+        });
+        used.chain(ends).find_map(|(i, at)| Some(format!("it uses {} at {at:x}", unknown(i)?))).or(bits)
     }
 
     /// Read every register argument as its slot.
@@ -1340,6 +1346,28 @@ impl Build<'_> {
                 }
             }
         }
+        // A pointer that goes down starts at the last of what it's for.
+        let down = |o: i32| {
+            s.nodes.iter().enumerate().any(|(id, n)| {
+                let less = |i: Id| {
+                    let x = s.node(i);
+                    let c = x.ins.get(1).and_then(|c| s.constant(*c));
+                    match x.kind {
+                        Kind::Op(OpCode::Int(IntOp::Add)) => c.is_some_and(|c| (c as i32) < 0) && s.resolve(x.ins[0]) == id as Id,
+                        Kind::Op(OpCode::Int(IntOp::Subtract)) => c.is_some_and(|c| c as i32 > 0) && s.resolve(x.ins[0]) == id as Id,
+                        _ => false,
+                    }
+                };
+                live[id] && n.kind == Kind::Phi && n.ins.iter().any(|i| s.node(*i).kind == Kind::Stack(o)) && n.ins.iter().any(|i| less(*i))
+            })
+        };
+        let last: Vec<i32> = list.iter().copied().filter(|o| down(*o)).collect();
+        for o in last {
+            let one = |n: &crate::ssa::Node| n.kind != Kind::Phi && n.ins.iter().any(|i| s.node(*i).kind == Kind::Stack(o));
+            if list.range(..o).next_back().is_some() && !s.nodes.iter().enumerate().any(|(id, n)| live[id] && one(n)) {
+                list.remove(&o);
+            }
+        }
         let top = self.front.base();
         let own = |k: &i32| if *k < top { !self.saves.contains(k) && !self.given.contains(k) } else { *k >= self.front.past() };
         let flat: BTreeMap<i32, u32> = self.touched.iter().filter(|(k, _)| self.front.flat && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
@@ -1358,7 +1386,11 @@ impl Build<'_> {
                 let mut end = if *k < top { top } else { k + self.front.abi.word as i32 };
                 end = self.saves.range(k + 1..).next().map_or(end, |s| end.min(*s));
                 end = list.get(n + 1).map_or(end, |next| end.min(*next));
-                end = self.stored.range(k + 1..end.max(k + 1)).find(|k| self.looked_at.contains(k)).map_or(end, |own| *own);
+                // Where optimized code pushes, a place above one that's looked at by its address is
+                // part of it: registers that didn't fit are kept below.
+                if self.front.flat || self.front.abi.pushes == 0 {
+                    end = self.stored.range(k + 1..end.max(k + 1)).find(|k| self.looked_at.contains(k)).map_or(end, |own| *own);
+                }
                 // As far as the last thing wider than a number in it goes.
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
                 end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);

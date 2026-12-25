@@ -694,12 +694,18 @@ impl<'a> Raise<'a> {
                 phi || !self.reaches(id, c.at, c.block, &points)
             }
             Kind::Op(_) if phi => true,
+            // Its bits are looked at one by one: it has to be somewhere.
+            Kind::Op(OpCode::Float(_)) if self.s.code.is_empty() && self.in_pieces(id) => true,
             Kind::Op(_) if points.len() <= 1 => false,
             Kind::Op(op) => !self.cheap(id, *op),
             Kind::Text(_) => false,
             Kind::Math(_) => phi || points.len() > 1,
         };
         self.keep[id as usize] = keep;
+    }
+
+    fn in_pieces(&self, id: Id) -> bool {
+        self.users[id as usize].iter().any(|u| matches!(u, User::Node(n) if self.s.nodes[*n as usize].kind == Kind::Op(OpCode::Subpiece)))
     }
 
     /// Worth writing again rather than keeping.
@@ -1126,6 +1132,9 @@ impl<'a> Raise<'a> {
             OpCode::Subpiece => {
                 let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
                 let x = a();
+                if let (Expr::Var(v), true) = (&x, self.s.code.is_empty() && x.ty(&self.vars).is_float()) {
+                    return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
+                }
                 if let Expr::At(Ty::Int(..) | Ty::Float(_), p) = x {
                     // Part of what's in memory is memory too.
                     let at = if k == 0 { *p } else { add(*p, k) };
@@ -1154,12 +1163,12 @@ impl<'a> Raise<'a> {
                     Expr::Un(Un::Neg, Box::new(a()))
                 }
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
-                IntOp::Divide(s) => self.sided(Bin::Div, s, a(), b()),
-                IntOp::Remainder(s) => self.sided(Bin::Rem, s, a(), b()),
+                IntOp::Divide(s) => self.sided(n, Bin::Div, s, a(), b()),
+                IntOp::Remainder(s) => self.sided(n, Bin::Rem, s, a(), b()),
                 IntOp::Equal => two(Bin::Eq),
                 IntOp::NotEqual => two(Bin::Ne),
-                IntOp::LessThan(s) => self.sided(Bin::Lt, s, a(), b()),
-                IntOp::LessThanOrEqual(s) => self.sided(Bin::Le, s, a(), b()),
+                IntOp::LessThan(s) => self.sided(n, Bin::Lt, s, a(), b()),
+                IntOp::LessThanOrEqual(s) => self.sided(n, Bin::Le, s, a(), b()),
                 IntOp::Extension(s) => {
                     let x = a();
                     let t = x.ty(&self.vars);
@@ -1175,7 +1184,7 @@ impl<'a> Raise<'a> {
                 IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => Expr::bin(Bin::Shl, a(), self.count(n)),
                 IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| Expr::bin(Bin::Shl, a(), self.count(n))),
                 IntOp::ShiftRight(s) => {
-                    let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
+                    let x = self.side(n, 0, s, a());
                     Expr::bin(Bin::Shr, x, self.count(n))
                 }
                 IntOp::Bitwise(o) => {
@@ -1255,8 +1264,22 @@ impl<'a> Raise<'a> {
         }
     }
 
-    fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
-        if s == IntSign::Unsigned { Expr::bin(o, self.unsigned(a), self.unsigned(b)) } else { Expr::bin(o, self.signed(a), self.signed(b)) }
+    fn sided(&self, n: &Node, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
+        Expr::bin(o, self.side(n, 0, s, a), self.side(n, 1, s, b))
+    }
+
+    /// One side of an operation that goes by the sign. A smaller number that was widened is an
+    /// `int` by then, whatever its own type says.
+    fn side(&self, n: &Node, k: usize, s: IntSign, e: Expr) -> Expr {
+        let size = self.node(n.ins[k]).size;
+        if self.s.code.is_empty()
+            && let Ty::Int(own, sign) = e.ty(&self.vars)
+            && own < size.min(4)
+            && !matches!(e, Expr::Num(..))
+        {
+            return if s == IntSign::Unsigned && sign { Expr::cast(Ty::Int(size, false), e) } else { e };
+        }
+        if s == IntSign::Unsigned { self.unsigned(e) } else { self.signed(e) }
     }
 
     fn sum(&self, n: &Node) -> Expr {

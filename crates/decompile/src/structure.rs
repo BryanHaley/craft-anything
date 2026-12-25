@@ -538,7 +538,8 @@ fn selector(v: &Expr) -> (Expr, i64, Option<u32>) {
             if let Expr::Bin(Bin::Add, x, t) = &**a {
                 let t = match &**t {
                     Expr::Global(t) => Some(*t),
-                    Expr::Num(t, _) => Some(*t as u32),
+                    // A small one is a field's place.
+                    Expr::Num(t, _) if *t >= 0x10000 => Some(*t as u32),
                     _ => None,
                 };
                 if t.is_some() {
