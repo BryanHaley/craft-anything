@@ -29,7 +29,7 @@ pub fn wide(s: &Ssa) -> Vec<bool> {
         let eight = |i: Id| s.node(i).size == 8;
         if n.size == 8 {
             let own = match &n.kind {
-                Kind::Load => true,
+                Kind::Load | Kind::Store => true,
                 Kind::Const(c) => !is_low(*c),
                 Kind::Op(OpCode::Int(IntOp::Extension(sign))) => *sign == IntSign::Unsigned && s.node(n.ins[0]).size == 4,
                 Kind::Op(op) => !matches!(op, OpCode::Copy | OpCode::Int(IntOp::Bitwise(_))),
