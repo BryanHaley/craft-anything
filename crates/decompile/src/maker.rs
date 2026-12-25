@@ -88,7 +88,7 @@ impl Maker {
         let ido = self.family == "ido" || self.id.starts_with("ido");
         let visual = self.is_visual();
         let clang = is("clang");
-        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || clang;
+        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || self.id.starts_with("agbcc") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
         let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
@@ -122,7 +122,7 @@ impl Maker {
             spelled: ido && has("-O1"),
             leaves: !processor.starts_with("mips"),
             last: !gcc || clang || since([3, 0]),
-            echoes: visual,
+            echoes: visual || clang,
             counts: ido,
             places,
             scales: gcc && !is("clang") && places == Places::Up && !has("-O0"),
@@ -156,8 +156,8 @@ impl Maker {
 
     /// How it takes C, for a processor's code.
     pub fn language(&self, processor: &str, flags: &[String]) -> Language {
-        let wide = matches!(processor, "x64" | "arm64");
         let visual = self.is_visual();
+        let wide = matches!(processor, "x64" | "arm64") || processor == "powerpc64" && !visual;
         // Every GCC and Clang since 3 has a name for it.
         let size = match (visual, wide) {
             (true, true) => "unsigned __int64",
@@ -172,7 +172,11 @@ impl Maker {
         } else {
             ("", "")
         };
-        let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
+        // Others read whole words at any address.
+        let aligns = !never.1.is_empty() && matches!(processor, "arm" | "thumb");
+        // Not every one has it: those only say so.
+        let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
+        let plain = Language { size, never, aligns, ours, habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
@@ -321,7 +325,7 @@ impl Maker {
         if let Err(e) = std::fs::write(dir.join("run.sh"), script) {
             return vec![e.to_string(); commands.len()];
         }
-        let line = format!("cd {back} && nice sh run.sh");
+        let line = format!("cd {back} && {{ taskset -cp 0-2 $$ >/dev/null 2>&1; nice sh run.sh; }}");
         let ran = Process::new("wsl.exe").args(["-d", "Ubuntu-24.04", "--", "sh", "-c", &line]).cwd(dir).timeout(Duration::from_secs(600)).run();
         let trouble = ran.err().map(|e| e.message).unwrap_or_default();
         (0..commands.len())

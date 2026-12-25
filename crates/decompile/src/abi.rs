@@ -52,6 +52,20 @@ pub struct Abi {
     pub variadic: Option<&'static str>,
     /// A comparison is an instruction of its own, and nothing remembers how a subtraction came out.
     pub apart: bool,
+    /// Comparisons leave flags, or bits of a register, that are looked at in many ways, and bits are
+    /// moved and masked in one instruction ([`crate::bits`]).
+    pub flags: bool,
+    /// Numbers that don't fit an instruction are kept among the code.
+    pub pools: bool,
+    /// A number in two registers starts in the first, the third, and so on.
+    pub aligned: bool,
+    /// A pointer to a function points to its address and what its registers must hold.
+    pub described: bool,
+    /// A number of eight bytes is put in a register by another instruction than one of four, told
+    /// apart by the top bit.
+    pub halves: bool,
+    /// Arithmetic is done on whole registers, whatever the number in them.
+    pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
 }
@@ -82,6 +96,12 @@ const BASE: Abi = Abi {
     address: 4,
     variadic: None,
     odd: 0,
+    flags: false,
+    pools: false,
+    aligned: false,
+    described: false,
+    whole: false,
+    halves: false,
     apart: false,
 };
 
@@ -126,6 +146,9 @@ const ARM: Abi = Abi {
     kept: &["r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
     link: Some("lr"),
     odd: 1,
+    flags: true,
+    pools: true,
+    aligned: true,
     ..BASE
 };
 
@@ -157,7 +180,22 @@ const POWERPC: Abi = Abi {
     ],
     link: Some("LR"),
     small: &["r13", "r2"],
+    flags: true,
+    aligned: true,
     ..BASE
+};
+
+const POWERPC64: Abi = Abi {
+    name: "powerpc64-elf",
+    processor: "powerpc64",
+    floats: &["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13"],
+    homes: true,
+    first: 48,
+    upper: None,
+    word: 8,
+    address: 8,
+    described: true,
+    ..POWERPC
 };
 
 const X64: Abi = Abi {
@@ -198,6 +236,9 @@ pub const ABIS: &[Abi] = &[
     MIPS_EABI,
     Abi { name: "mipsee-eabi", processor: "mipsee", word: 8, upper: None, ..MIPS_EABI },
     POWERPC,
+    POWERPC64,
+    // Registers of eight bytes and addresses of four.
+    Abi { name: "xbox360", first: 16, small: &[], address: 4, described: false, whole: true, ..POWERPC64 },
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },
     Abi { name: "arm-vfp", floats: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"], float: Some("s0"), ..ARM },
@@ -211,6 +252,8 @@ pub const ABIS: &[Abi] = &[
         float: Some("q0"),
         kept: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
         link: Some("x30"),
+        halves: true,
+        flags: true,
         word: 8,
         address: 8,
         ..BASE

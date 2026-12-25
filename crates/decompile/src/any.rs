@@ -90,7 +90,12 @@ impl Any {
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
-        front.name(&program.names);
+        front.name(&program.names, lifter);
+        program.upper_first = front.upper_first;
+        if front.abi.flags {
+            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
+            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        }
         front.plain = language.habits.plain;
         front.spares = language.habits.spares;
         front.last_store = language.habits.last_store;
@@ -300,6 +305,18 @@ impl Any {
                 Form::Far(4, 0).write(order, &mut code, k as usize, place, to.wrapping_sub(4), 0);
             } else {
                 known = false;
+            }
+        }
+        // One of a jump to where a register says: the one for a whole file is where it happens to be.
+        for o in ours.ops.iter().filter(|o| self.front.abi.pools && o.code == OpCode::Call && !made.fixes.contains_key(&(o.addr as u32))) {
+            let odd = self.front.abi.odd;
+            let jump = |l: &Laid, a: u32| crate::front::jump_by(&l.image, a & !odd, self.front.abi.word, lifter);
+            let place = |c: &crate::pcode::Op| c.ins.first().map_or(0, |v| v.offset as u32);
+            let to = theirs.ops.iter().filter(|t| t.code == OpCode::Call && !self.laid.fixes.contains_key(&(t.addr as u32))).map(place);
+            let Some(r) = jump(made, place(o)) else { continue };
+            if let Some(to) = to.into_iter().find(|t| jump(&self.laid, *t) == Some(r)) {
+                let k = o.addr as u32 - at;
+                Form::ThumbCall.write(order, &mut code, k as usize, entry + k, to & !odd, 0);
             }
         }
         let long = code.len().min(original.len());

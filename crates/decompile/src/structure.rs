@@ -3,7 +3,7 @@
 
 use crate::program::Program;
 use crate::raise::{Out, Piece, Raised};
-use crate::tree::{Bin, Case, Expr, Loop, Stmt, Ty, each_body_mut, each_stmt};
+use crate::tree::{Bin, Case, Expr, Loop, Stmt, Ty, each_body_mut, each_expr, each_stmt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 struct Shaper<'a> {
@@ -25,6 +25,8 @@ struct Shaper<'a> {
     done: HashSet<usize>,
     wanted: BTreeSet<u32>,
     budget: u32,
+    outward: bool,
+    short: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +88,8 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         done: HashSet::new(),
         wanted: BTreeSet::new(),
         budget: 4000,
+        outward: r.outward,
+        short: r.short,
     };
     if r.picks {
         crate::picks::find(&mut s.b, &mut s.edges, &r.early);
@@ -462,6 +466,12 @@ impl Shaper<'_> {
             out.extend(second);
             return Some(yes);
         }
+        if self.outward && self.turns_out(b, (yes, no), around) {
+            self.walk(Some(yes), &Around::default(), &mut second);
+            out.push(Stmt::If(c, second, Vec::new()));
+            out.extend(first);
+            return Some(no);
+        }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
         // Where one way goes on with the other's code from inside too, the rest of it `return`s.
@@ -508,6 +518,34 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
+    }
+
+    /// Whether a branch goes to a way out of its own, and the other way ends in one too that says more
+    /// than which value it is.
+    fn turns_out(&self, b: usize, (yes, no): (usize, usize), around: &Around) -> bool {
+        let bare = matches!(self.b[no].out, Out::Return(None | Some(Expr::Var(_) | Expr::Num(..)))) && self.b[no].body.is_empty();
+        let own = matches!(self.b[yes].out, Out::Return(_)) && self.b[yes].preds == [b] && !around.stops.contains(&yes) && !self.done.contains(&yes);
+        let short = matches!(self.b[yes].out, Out::Return(Some(Expr::Var(_) | Expr::Num(..)))) && self.b[yes].body.is_empty();
+        // Compilers that guess which way is taken put calls out of the way.
+        let mut calls = false;
+        each_expr(&self.b[yes].body, &mut |e| calls |= matches!(e, Expr::Call(_)));
+        if let Out::Return(Some(e)) = &self.b[yes].out {
+            e.each(&mut |e| calls |= matches!(e, Expr::Call(_)));
+        }
+        let long = !self.b[no].body.is_empty() || !matches!(self.b[no].out, Out::Return(_));
+        !bare && own && !(self.short && (short && long || calls)) && self.returns(no)
+    }
+
+    /// Whether a block goes straight to a way out.
+    fn returns(&self, mut b: usize) -> bool {
+        for _ in 0..self.b.len() {
+            match self.b[b].out {
+                Out::To(t) => b = t,
+                Out::Return(_) => return true,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn a_loop(&mut self, h: usize, around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {

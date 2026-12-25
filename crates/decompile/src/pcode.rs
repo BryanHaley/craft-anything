@@ -112,6 +112,15 @@ pub const PROCESSORS: &[Processor] = &[
         delay: None,
     },
     Processor {
+        name: "powerpc64",
+        definition: file!("ppc_64_be.sla"),
+        settings: include_str!("../sleigh/ppc_64.pspec"),
+        big_endian: true,
+        word: 8,
+        stack: "r1",
+        delay: None,
+    },
+    Processor {
         name: "68k",
         definition: file!("68020.sla"),
         settings: include_str!("../sleigh/68000.pspec"),
@@ -297,6 +306,9 @@ impl Lifter {
         if self.processor.name == "68k" {
             wrap_rotates(&mut ops);
         }
+        if self.processor.name == "arm64" {
+            compare_at_once(&mut ops);
+        }
         Ok((ops, p.origin.size as u32))
     }
 }
@@ -331,6 +343,22 @@ fn wrap_rotates(ops: &mut [Op]) {
             }
         }
     }
+}
+
+/// ARM64's comparison of two fractions sets its flags one way when either isn't a number, and goes
+/// round the rest: give each flag its value for both, so that there's no way round. Less and equal
+/// are false there already.
+fn compare_at_once(ops: &mut Vec<Op>) {
+    let float = |o: &Op, f: FloatOp| o.code == OpCode::Float(f);
+    let Some(jump) = ops.iter().position(|o| o.code == OpCode::BranchConditional) else { return };
+    let Some(odd) = ops[jump].ins.get(1).copied() else { return };
+    if ops.len() - jump != 5 || !ops[..jump].iter().any(|o| float(o, FloatOp::IsNaN)) || !float(&ops[jump + 1], FloatOp::LessThan) {
+        return;
+    }
+    let Some(less) = ops[jump + 1].out else { return };
+    (ops[jump + 3].code, ops[jump + 3].ins) = (OpCode::Bool(BoolOp::Negate), vec![less]);
+    (ops[jump + 4].code, ops[jump + 4].ins) = (OpCode::Copy, vec![odd]);
+    ops.remove(jump);
 }
 
 fn mask(size: u32) -> u64 {

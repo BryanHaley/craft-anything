@@ -23,6 +23,10 @@ pub struct Program {
     pub image: Image,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// Data found without the table of addresses, as only a file's own is where there may be one.
+    pub near: BTreeSet<u32>,
+    /// A fraction's upper half is first in memory, whatever the order of bytes.
+    pub upper_first: bool,
     /// Functions that never come back.
     pub never: BTreeSet<u32>,
     /// Functions outside whose arguments aren't known.

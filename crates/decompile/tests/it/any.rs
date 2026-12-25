@@ -188,7 +188,7 @@ fn a_counter_cut_to_a_byte_is_one() {
 #[test]
 fn a_conversion_is_no_comparison() {
     use craft_anything_decompile::helpers::helper;
-    let does = |n: &str| helper(n).map(|d| (d.order.is_some(), d.gives));
+    let does = |n: &str| helper(n).map(|d| (d.order, d.gives));
     assert_eq!(does("__extendsfdf2"), Some((false, 8)));
     assert_eq!(does("__truncdfsf2"), Some((false, 4)));
     assert!(does("__ltdf2").is_some_and(|d| d.0));
@@ -224,4 +224,51 @@ fn a_plain_function_has_no_signs() {
     // mov eax, [esp+4]; imul eax, eax, 7; test eax, eax; jne +2; dec eax; nop; ret
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
+}
+
+/// ARM's instructions done under a condition and its opposite are the two sides of one `if`.
+#[test]
+fn one_comparison_is_one_if() {
+    // cmp r0, #0; movne r0, r1; addne r0, r0, #7; moveq r0, #5; bx lr
+    let s = source("arm", false, &words(&[0xe350_0000, 0x11a0_0001, 0x1280_0007, 0x03a0_0005, 0xe12f_ff1e], false));
+    assert_eq!(s.matches("if (").count(), 1, "{s}");
+}
+
+/// PowerPC keeps a comparison's results in bits of a register, and a branch looks at one of them.
+#[test]
+fn a_bit_of_a_condition_register_is_the_comparison() {
+    // cmpwi r3, 0; beq 1f; mr r3, r4; 1: blr
+    let s = source("powerpc", true, &words(&[0x2c03_0000, 0x4182_0008, 0x7c83_2378, 0x4e80_0020], true));
+    assert!(s.contains("a1 != 0") || s.contains("a1 == 0"), "{s}");
+    assert!(!s.contains("<<") && !s.contains('&'), "{s}");
+}
+
+/// So does one that's looked at after the ways that made it meet again.
+#[test]
+fn a_kept_comparison_is_made_where_it_is_looked_at() {
+    // cmpwi cr6, r3, 0; bge cr6, 1f; add r3, r3, r4; cmpwi cr6, r3, 0; 1: stw r3, 0(r5); blt cr6, 2f; li r3, 7; blr; 2: li r3, 9; blr
+    let code = [0x2f03_0000, 0x4098_000c, 0x7c63_2214, 0x2f03_0000, 0x9065_0000, 0x4198_000c, 0x3860_0007, 0x4e80_0020, 0x3860_0009, 0x4e80_0020];
+    let s = source("powerpc", true, &words(&code, true));
+    assert!(!s.contains("<<") && !s.contains(">>"), "{s}");
+}
+
+/// A carry and a zero looked at together are one unsigned comparison.
+#[test]
+fn two_flags_are_one_comparison() {
+    // cmp r0, r1; bls 1f; movs r0, r1; 1: bx lr
+    let s = source("thumb", false, &[0x88, 0x42, 0x00, 0xd9, 0x08, 0x00, 0x70, 0x47]);
+    assert!(!s.contains("&&") && !s.contains("||"), "{s}");
+    assert!(s.contains("unsigned int") && (s.contains("a1 > ") || s.contains("a1 <= ")), "{s}");
+}
+
+/// A number kept after a function's code is written as the number.
+#[test]
+fn a_number_among_the_code_is_a_number() {
+    // ldr r0, [pc, #0]; bx lr; .word 0x12345678
+    let s = source("thumb", false, &[0x00, 0x48, 0x70, 0x47, 0x78, 0x56, 0x34, 0x12]);
+    assert!(s.contains("0x12345678"), "{s}");
+}
+
+fn words(all: &[u32], big: bool) -> Vec<u8> {
+    all.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
 }

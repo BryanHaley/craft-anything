@@ -5,6 +5,8 @@ pub mod abi;
 pub mod any;
 pub mod arrays;
 pub mod asm;
+pub mod bits;
+pub mod bytes;
 pub mod compiler;
 pub mod copies;
 pub mod divide;
@@ -55,6 +57,7 @@ pub mod tree;
 pub mod types;
 pub mod untangle;
 pub mod weave;
+pub mod when;
 pub mod which;
 pub mod words;
 
