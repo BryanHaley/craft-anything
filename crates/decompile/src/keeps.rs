@@ -2,7 +2,7 @@
 //! anything in as they were, one that's looked at afterwards wasn't given to it.
 
 use crate::flow::{Code, Go};
-use crate::pcode::{BoolOp, IntOp, OpCode, Space, Varnode};
+use crate::pcode::{BoolOp, IntOp, Op, OpCode, Space, Varnode};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most rounds until nothing changes; there can't be more than blocks times registers.
@@ -126,4 +126,47 @@ pub fn put_before_calls(code: &Code, registers: &[(u32, u32)]) -> BTreeMap<(u32,
         }
     }
     found
+}
+
+/// What a function does with the stack around its calls.
+#[derive(Debug, Clone, Default)]
+pub struct Pushes {
+    /// Instructions that put something on top of the stack.
+    pub all: BTreeSet<u32>,
+    /// Those of them that keep a register's old value while the function runs.
+    pub saves: BTreeSet<u32>,
+    /// Calls after which the caller takes arguments off again, and how many bytes.
+    pub cleans: BTreeMap<u32, u32>,
+}
+
+impl Pushes {
+    /// `registers` are those a function may keep though arguments go in them.
+    pub fn of(code: &Code, stack: u32, registers: &[(u32, u32)]) -> Self {
+        let moves = |o: &Op| o.out.is_some_and(|v| v.space == Space::Register && v.offset as u32 == stack);
+        let one = |l: &[Op]| -> Vec<Vec<Op>> { l.chunk_by(|a, b| a.addr == b.addr).map(<[Op]>::to_vec).collect() };
+        let all: Vec<Vec<Vec<Op>>> = code.blocks.iter().map(|b| one(&code.ops[b.0.clone()])).collect();
+        let is = |i: &[Op], what: OpCode| i.iter().any(moves) && i.iter().any(|o| o.code == what);
+        let of = |v: &Varnode| registers.iter().position(|r| v.space == Space::Register && v.offset as u32 == r.0 && v.size == r.1);
+        let popped: BTreeSet<usize> = all.iter().flatten().filter(|i| is(i, OpCode::Load)).flat_map(|i| i.iter().filter_map(|o| of(&o.out?))).collect();
+        let mut out = Self { all: all.iter().flatten().filter(|i| is(i, OpCode::Store)).map(|i| i[0].addr as u32).collect(), ..Self::default() };
+        // They're the first thing a function does.
+        for i in all.first().into_iter().flatten().take_while(|i| is(i, OpCode::Store)) {
+            if i.iter().flat_map(|o| &o.ins).filter_map(of).any(|r| popped.contains(&r)) {
+                out.saves.insert(i[0].addr as u32);
+            }
+        }
+        for w in all.iter().flat_map(|b| b.windows(2)) {
+            let adds = |o: &Op| {
+                let by = o.ins.get(1).filter(|v| v.space == Space::Const);
+                if o.code == OpCode::Int(IntOp::Add) && moves(o) { by.map(|v| v.offset as u32) } else { None }
+            };
+            if w[0].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect))
+                && !is(&w[1], OpCode::Load)
+                && let Some(n) = w[1].iter().find_map(adds)
+            {
+                out.cleans.insert(w[0][0].addr as u32, n);
+            }
+        }
+        out
+    }
 }

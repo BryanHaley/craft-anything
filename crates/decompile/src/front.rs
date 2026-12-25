@@ -426,6 +426,7 @@ impl Front {
                 loose: &code.loose,
                 handed: how.handed,
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
+                pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
                 just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
@@ -1209,6 +1210,8 @@ struct Build<'a> {
     kept_past: BTreeSet<(u32, u32)>,
     /// Calls, each with a register something was put in since the last one, and how many bytes.
     just_put: BTreeMap<(u32, u32), u32>,
+    /// What's put on the stack for a call, where that says which arguments it has.
+    pushes: Option<crate::keeps::Pushes>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
     /// Slots of arguments for calls.
@@ -1596,7 +1599,7 @@ impl Build<'_> {
             // An old value kept, the way back among them: nothing in the source says so.
             if let Kind::Entry(Loc::Reg(r)) = self.weave.s.node(v).kind
                 && self.front.control.is_none_or(|c| !inside(&c, r))
-                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r))
+                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r) || self.pushes.as_ref().is_some_and(|p| p.saves.contains(&addr)))
             {
                 self.saves.insert(k);
                 self.weave.keep(Loc::Slot(k), v);
@@ -1616,7 +1619,9 @@ impl Build<'_> {
                 self.loosely.insert(k);
             }
             self.stored.insert(k);
-            self.fresh.insert(k, size);
+            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) {
+                self.fresh.insert(k, size);
+            }
             let t = self.touched.entry(k).or_default();
             *t = (*t).max(size);
             if !self.weave.object_at(k) {
@@ -1718,6 +1723,12 @@ impl Build<'_> {
                 Some(_) => {}
                 None => out.push(a),
             }
+        }
+        // Where the caller takes them off again, all of them are on the stack.
+        let cleaned = self.pushes.as_ref().and_then(|p| p.cleans.get(&addr)).copied();
+        if let Some(n) = cleaned {
+            let k = f.past();
+            return (0..n / f.abi.word).map(|n| Param { slot: k + (n * f.abi.word) as i32, size: f.abi.word, float: false }).collect();
         }
         let first = out.len();
         if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
@@ -1879,6 +1890,7 @@ impl Build<'_> {
                 let n = self.register(r.0, 4, addr);
                 proto.varargs |= self.weave.s.constant(n).is_some_and(|n| n <= 8);
             }
+            proto.varargs |= self.pushes.as_ref().is_some_and(|p| p.cleans.contains_key(&addr));
         }
         if matches!(target, Target::Direct(t) if self.stops.contains(&t)) {
             proto.returns = false;
