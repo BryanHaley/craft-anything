@@ -157,7 +157,7 @@ impl Any {
             crate::loops::rotate(&mut source, true);
         }
         shape_up(&mut source, &[]);
-        if habits.places != Places::Unknown {
+        if habits.places != Places::Unknown && crate::off("frames") {
             scalars(&mut source);
         }
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));

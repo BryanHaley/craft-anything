@@ -208,11 +208,13 @@ fn upper(s: &mut Ssa, id: Id) -> Option<(Id, Id, bool)> {
     Some((eight(x), eight(y), g == IntSign::Signed))
 }
 
-/// Turn each back into what it stands for.
-pub fn read(s: &mut Ssa) {
-    divisions(s);
+/// Turn each back into what it stands for; `wide` where the compiler has words for the bytes turned
+/// round and for the upper half of a multiplication.
+pub fn read(s: &mut Ssa, wide: bool) {
+    divisions(s, wide);
     for id in 0..s.nodes.len() as Id {
-        if s.resolve(id) == id
+        if wide
+            && s.resolve(id) == id
             && let Some((x, y, signed)) = upper(s, id)
         {
             let n = &mut s.nodes[id as usize];
@@ -222,12 +224,13 @@ pub fn read(s: &mut Ssa) {
     s.settle();
 }
 
-fn divisions(s: &mut Ssa) {
+fn divisions(s: &mut Ssa, wide: bool) {
     let live = s.live();
     for id in (0..live.len() as Id).rev() {
         let n = s.node(id);
         let or = matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Or)) | OpCode::Piece));
-        if live[id as usize]
+        if wide
+            && live[id as usize]
             && s.resolve(id) == id
             && or
             && matches!(n.size, 4 | 8)

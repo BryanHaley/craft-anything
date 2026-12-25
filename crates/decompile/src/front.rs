@@ -397,21 +397,14 @@ impl Front {
                 out.undone = undone;
                 crate::narrow::unasked(&mut out.ssa);
                 out.code = code.clone();
-                if self.abi.apart {
-                    if crate::off("divide") {
-                        crate::idioms::read(&mut out.ssa);
-                    } else {
-                        crate::divide::undo(&mut out.ssa);
-                    }
-                }
                 self.name_arguments(&mut out.ssa);
                 if self.abi.agrees {
                     crate::reals::signs(&mut out.ssa, &p.image);
                     crate::reals::unordered(&mut out.ssa);
                     crate::copies::split(&mut out.ssa, &p.image);
-                    if !crate::off("idioms") {
-                        crate::idioms::read(&mut out.ssa);
-                    }
+                }
+                if self.abi.apart || self.abi.agrees {
+                    crate::idioms::read(&mut out.ssa, p.wide);
                 }
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
@@ -987,7 +980,11 @@ impl Front {
     /// What a function takes, from what it reads itself and what its callers put there for it.
     fn settled(&self, sites: &[Site], read: Vec<Param>, outside: bool) -> Vec<Param> {
         let all: Vec<&Site> = sites.iter().collect();
-        let (ints, floats) = agreed(&all, self.abi.shared, outside);
+        let (ints, mut floats) = agreed(&all, self.abi.shared, outside);
+        if !outside {
+            // A fraction it doesn't look at was only left there.
+            floats.clear();
+        }
         let own = |p: &Param| read.iter().find(|r| r.slot == p.slot).copied();
         let mut out = Vec::new();
         for (list, float) in [(&ints, false), (&floats, true)] {
@@ -1382,7 +1379,7 @@ fn used(s: &Ssa) -> Vec<(Id, Gives, bool)> {
             l if l == s.regs.eax && s.apart && n.size == 8 && s.node(n.ins[0]).size == 4 => Gives::Long,
             l if l == s.regs.eax => Gives::Int(w),
             // Two halves used as one number are together by now; anything else there is left over.
-            l if l == s.regs.edx && s.apart => continue,
+            l if l == s.regs.edx && (s.apart || n.size == 8) => continue,
             l if l == s.regs.edx => Gives::Long,
             _ => Gives::Real(w.min(8)),
         };
