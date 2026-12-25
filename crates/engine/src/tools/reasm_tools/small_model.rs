@@ -721,6 +721,17 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
             }
             None => out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str())),
         }
+        // The decompiler holds a pointer as a number, which C++ gives no `free`: three of FDNY's
+        // first versions stopped on it. A call, not its declaration, which has a type before it.
+        if language.name == "C++"
+            && let Some(before) = out.strip_suffix("free")
+            && before.trim_end().ends_with([';', '{', '}', ')', ':'])
+            && rest.starts_with('(')
+            && !rest.starts_with("((void")
+        {
+            out.push_str("((void *)");
+            rest = &rest[1..];
+        }
         let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
         let data = (unnamed || known.is_some_and(|n| n.kind == NameKind::Data)) && address_in_name(name).is_some();
         let ty = || if name.starts_with("PTR_") || through_pointer(source, name) { "int *" } else { "int " };
@@ -4440,6 +4451,14 @@ mod tests {
         let cpp = super::super::lookup::language("C++").unwrap();
         let named = in_split_names(d.path(), "void FUN_0043d300(int);\nvoid f(char *p)\n{\n    FUN_0043d300(p);\n}\n", cpp);
         assert!(named.contains("    operator delete(p);") && named.matches("delete").count() == 1, "{named}");
+        let freed = in_split_names(d.path(), "void free(int);\nvoid f(int p)\n{\n    if (p) free(p);\n    free((void *)p);\n    my_free(p);\n}\n", cpp);
+        assert!(
+            freed.contains("void free(int);")
+                && freed.contains("if (p) free((void *)p);")
+                && freed.contains("    free((void *)p);")
+                && freed.contains("my_free(p)"),
+            "{freed}"
+        );
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries
