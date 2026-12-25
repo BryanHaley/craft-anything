@@ -1384,6 +1384,9 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
                     }
                     Some(Pack::Set(n)) => pack = n,
                     Some(Pack::Pop) => pack = packs.pop().flatten(),
+                    // Whether `memset` is written in place is the fixed flags' to say, so the line is
+                    // left out: refused, it cost FDNY's models four answers.
+                    None if text.trim_start_matches("#pragma").trim_start().starts_with("intrinsic") => {}
                     None => {
                         return Err(format!(
                             "It has `{}`: of the #pragma lines only #pragma pack is taken (a struct's layout); the compiler's flags are fixed.",
@@ -3598,6 +3601,8 @@ mod tests {
         assert!(parse_answer(&with.replace("*d = *s;", "__asm { nop }"), &["f"]).unwrap_err().contains("__asm"));
         assert!(parse_answer("int x;", &["f"]).unwrap_err().contains("no function definition"));
         assert!(parse_answer("#pragma optimize(\"\", off)\nint f(void) { return 0; }", &["f"]).unwrap_err().contains("#pragma"));
+        let plain = parse_answer("int g;\n#pragma intrinsic(memset)\nint f(void) { return g; }", &["f"]).unwrap();
+        assert_eq!(plain.declarations.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["int g;"]);
         // A struct declared under #pragma pack keeps its packing, wrapped round its own
         // declaration; one after the pop doesn't, and the pragma lines aren't declarations.
         let packed = parse_answer(
