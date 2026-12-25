@@ -248,8 +248,7 @@ fn strip_comments(s: &str) -> String {
 /// The identifier (with any `::` qualification) that ends just before byte `at` of `s`.
 fn name_before(s: &str, at: usize) -> String {
     let t = s[..at].trim_end();
-    let start = t.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~')).map_or(0, |i| i + 1);
-    t[start..].to_string()
+    t.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~')).next().unwrap_or_default().to_string()
 }
 
 /// The last identifier in `s`, after brackets and bodies are taken out.
@@ -622,7 +621,7 @@ fn taken_types(definition: &str) -> String {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         // The last word is its name, unless it is the type itself.
         let end = p.rfind(word).map_or(0, |e| e + 1);
-        let start = p[..end].rfind(|c| !word(c)).map_or(0, |s| s + 1);
+        let start = end - p[..end].rsplit(|c| !word(c)).next().map_or(0, str::len);
         let named = !TYPE_WORDS.contains(&&p[start..end]) && p[..start].contains(word);
         let kept = if named { format!("{}{}", &p[..start], &p[end..]) } else { p.clone() };
         kept.split_whitespace().collect::<String>()
@@ -3346,6 +3345,17 @@ mod tests {
                 (Kind::AsmStub, "asm/f.s".into(), false),
             ]
         );
+    }
+
+    /// A list of declarations cut short ends in words that aren't C, and with a character of more
+    /// than one byte before a bracket: reading a brief's stopped an FDNY run.
+    #[test]
+    fn a_list_cut_short_is_read_without_a_panic() {
+        for tail in ["… (483 more bytes not shown)", "…(", "é::é(…é) { }", "S::S(…) { }"] {
+            let text = format!("struct T {{ int a; }};\n{tail}\n");
+            assert!(items(&text).iter().any(|i| i.key == "struct T"), "{tail}");
+            let _ = merge_header(&text, &[]);
+        }
     }
 
     /// A class's constructors written after it are each kept, and one written again, whatever its
