@@ -72,6 +72,10 @@ pub struct Habits {
     /// A `switch` takes each case's number off what's left after the one before: tests that don't
     /// were written as conditions.
     pub takes: bool,
+    /// Makes other code of two of the same `return`, one in a branch, than of the last alone.
+    pub twice: bool,
+    /// Of two variables compared, the second goes first in the instruction.
+    pub mirrors: bool,
     /// Keeps a `static` function from being put in its callers, where the compiler knows how.
     pub apart: &'static str,
     pub late: Late,
@@ -103,6 +107,8 @@ impl Habits {
         plain: false,
         names: &[],
         takes: false,
+        twice: false,
+        mirrors: false,
         apart: "",
         late: Late::Never,
         strict: false,

@@ -8,7 +8,7 @@ use crate::language::{Habits, Language};
 use crate::pcode::Lifter;
 use crate::program::{Function, Program};
 use crate::shape::Shapes;
-use crate::tree::Source;
+use crate::tree::{Expr, Source, Stmt, Ty, Who, Whole, each_stmt};
 use crate::{CHOICES, Destructors, Studied, raise::Choices, source};
 use iced_x86::{FlowControl, Instruction, Mnemonic, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,6 +99,36 @@ impl Visual {
         let list: BTreeSet<u32> =
             calls.filter(|t| *t != entry && p.functions.contains_key(t) && self.studied.shapes.protos.get(t).is_some_and(|p| p.chosen != 0)).collect();
         list.into_iter().collect()
+    }
+
+    /// One that jumps to another at its end gives what that one gives: a call whose result nobody
+    /// wanted would have come back first.
+    pub fn give_on(&self, all: &mut [(u32, Result<Source, String>)]) {
+        let p = &self.studied.program;
+        let mut gives: BTreeMap<u32, Ty> = all.iter().filter_map(|s| Some((s.0, s.1.as_ref().ok()?.gives?))).collect();
+        for _ in 0..8 {
+            let before = gives.len();
+            for s in all.iter_mut().filter_map(|s| s.1.as_mut().ok()).filter(|s| s.gives.is_none() && s.whole == Whole::Plain && !s.object) {
+                let Some(Stmt::Do(Expr::Call(c))) = s.body.last() else { continue };
+                let Who::At { at, .. } = c.who else { continue };
+                let Some(t) = gives.get(&at).copied() else { continue };
+                let jumps = p.functions.get(&s.entry).is_some_and(|f| p.instructions(f).iter().any(|i| i.ip32() == c.addr && i.is_jmp_short_or_near()));
+                let mut leaves = false;
+                each_stmt(&s.body, &mut |x| leaves |= matches!(x, Stmt::Return(_)));
+                if !jumps || leaves {
+                    continue;
+                }
+                if let Some(Stmt::Do(Expr::Call(mut c))) = s.body.pop() {
+                    c.gives = t;
+                    s.body.push(Stmt::Return(Some(Expr::Call(c))));
+                }
+                s.gives = Some(t);
+                gives.insert(s.entry, t);
+            }
+            if gives.len() == before {
+                return;
+            }
+        }
     }
 
     /// A function's source, or why this can't read it.

@@ -126,7 +126,7 @@ impl Maker {
         Habits {
             rereads: ido || !visual && !processor.starts_with("mips"),
             spares: ido,
-            leaves: !processor.starts_with("mips"),
+            leaves: !processor.starts_with("mips") && self.convention() != Some("x86-visual"),
             last: !gcc || clang || since([3, 0]),
             echoes: visual || clang,
             turns: ido,
@@ -134,6 +134,9 @@ impl Maker {
             places,
             plain: !flags.iter().any(|f| optimises(f)),
             names: self.names(),
+            // Seen in what each version makes of one `a == b`.
+            mirrors: visual && x86 && self.visual() == Some(4),
+            twice: self.convention() == Some("x86-visual"),
             takes: self.convention() == Some("x86-visual"),
             apart: if visual && self.visual() >= Some(7) { VISUAL.habits.apart } else { "" },
             tails: gcc && !has("-O0"),

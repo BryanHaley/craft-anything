@@ -75,27 +75,29 @@ impl Divide<'_> {
 
     fn by_product(&self, id: Id) -> Option<(Id, u64, IntSign)> {
         let (o, i, _) = self.op(id)?;
-        // The quotient is rounded toward zero by adding one below it.
+        // The quotient is rounded toward zero by adding one below it: by the sign of what's divided,
+        // or its own.
         let below = |y: Id, sign: IntSign| match self.op(y) {
             Some((IntOp::ShiftRight(t), j, Some(31))) if t == sign => Some(j[0]),
             _ => None,
         };
         let halves = match o {
-            IntOp::Subtract => below(i[1], IntSign::Signed).map(|x| (i[0], x)),
-            IntOp::Add => below(i[1], IntSign::Unsigned).map(|x| (i[0], x)).or_else(|| below(i[0], IntSign::Unsigned).map(|x| (i[1], x))),
+            IntOp::Subtract => below(i[1], IntSign::Signed).map(|g| (i[0], g)),
+            IntOp::Add => below(i[1], IntSign::Unsigned).map(|g| (i[0], g)).or_else(|| below(i[0], IntSign::Unsigned).map(|g| (i[1], g))),
             _ => None,
         };
-        if let Some((q, x)) = halves {
+        if let Some((q, g)) = halves {
             let (h, k) = self.shifted(q, IntSign::Signed);
             // A number too big for its sign bit has what's multiplied added on.
-            let (h, more) = match self.op(h) {
-                Some((IntOp::Add, j, None)) if j[0] == x => (j[1], true),
-                Some((IntOp::Add, j, None)) if j[1] == x => (j[0], true),
-                _ => (h, false),
+            let more = |a: Id, b: Id| self.high(b).filter(|r| r.0 == a).map(|r| (r, true));
+            let ((y, m, sign), more) = match self.op(h) {
+                Some((IntOp::Add, j, None)) => more(j[0], j[1]).or_else(|| more(j[1], j[0]))?,
+                _ => (self.high(h)?, false),
             };
-            let (y, m, IntSign::Signed) = self.high(h)? else { return None };
+            let own = o == IntOp::Add && (g == q || g == h);
             let m = i128::from(signed(m, 8)) + if more { 1 << 32 } else { 0 };
-            return (x == y && m > 0).then(|| Self::divisor(m as u128, 32 + k, k + 1)).flatten().map(|d| (x, d, IntSign::Signed));
+            let is = sign == IntSign::Signed && m > 0 && (g == y || own);
+            return is.then(|| Self::divisor(m as u128, 32 + k, k + 1)).flatten().map(|d| (y, d, IntSign::Signed));
         }
         // `hi >> k`, or `((x - hi) >> 1) + hi >> k` for a number of 33 bits.
         let (h, k) = self.shifted(id, IntSign::Unsigned);

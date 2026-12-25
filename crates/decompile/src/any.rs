@@ -130,10 +130,17 @@ impl Any {
     }
 
     fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
-        if let Some(Ok(s)) = self.visual.as_ref().map(|v| v.source(entry, lifter))
-            && plain::unfit(&s.body, &s.vars).is_none()
+        if let Some(v) = &self.visual
+            && let Ok(mut s) = v.source(entry, lifter)
         {
-            return Ok(s);
+            if !v.studied.program.kept {
+                self.polish(&mut s);
+            }
+            let mut unset = false;
+            tree::each_expr(&s.body, &mut |e| unset |= matches!(e, Expr::Call(c) if c.who == Who::Named(raise::UNSET)));
+            if !unset && plain::unfit(&s.body, &s.vars).is_none() {
+                return Ok(s);
+            }
         }
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
         if self.front.thunk(&self.program.image, entry).is_some() {
@@ -161,11 +168,20 @@ impl Any {
         if habits.places != Places::Unknown {
             scalars(&mut source);
         }
+        self.polish(&mut source);
+        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+    }
+
+    /// Statements as they're written by people, where the compiler changed them.
+    fn polish(&self, source: &mut Source) {
+        let habits = self.language.habits;
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
         plain::repeats(&mut source.body);
         plain::answers(&mut source.body, &source.vars);
         plain::empties(&mut source.body);
-        plain::once(&mut source.body);
+        if !habits.twice {
+            plain::once(&mut source.body);
+        }
         if habits.strict {
             plain::in_order(&mut source.body);
         }
@@ -188,7 +204,9 @@ impl Any {
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         plain::used_results(&mut source.body);
-        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+        if habits.mirrors && !habits.plain {
+            tree::each_expr_mut(&mut source.body, &mut mirrored);
+        }
     }
 
     /// Signs that no compiler made a function as it is.
@@ -241,6 +259,19 @@ impl Any {
 
     /// The same for 32-bit Visual C++'s.
     fn visual_texts(&self, v: &Visual, mut all: Vec<(u32, Result<Source, String>)>, sources: &[Source]) -> Vec<Written> {
+        v.give_on(&mut all);
+        // What's after one in the same file that never comes back was left out by the compiler, which
+        // saw that for itself.
+        for (entry, s) in all.iter_mut().filter_map(|(e, s)| Some((*e, s.as_mut().ok()?))).filter(|s| s.1.gives.is_some()) {
+            let gone: BTreeSet<u32> = v.chosen(entry).into_iter().filter(|c| self.program.never.contains(c)).collect();
+            tree::each_body_mut(&mut s.body, &mut |b| {
+                if let [.., Stmt::Do(Expr::Call(c)), Stmt::Return(None)] = &b[..]
+                    && matches!(c.who, Who::At { at, .. } if gone.contains(&at))
+                {
+                    b.pop();
+                }
+            });
+        }
         // One whose result something works with gives one, whatever its own code says; where it's
         // only given on, it may be what was left over.
         let mut wanted = BTreeSet::new();
@@ -261,7 +292,8 @@ impl Any {
                 }
             });
         }
-        let nothing: BTreeSet<u32> = sources.iter().filter(|s| s.gives.is_none() && !wanted.contains(&s.entry)).map(|s| s.entry).collect();
+        let nothing: BTreeSet<u32> =
+            all.iter().filter_map(|s| s.1.as_ref().ok()).filter(|s| s.gives.is_none() && !wanted.contains(&s.entry)).map(|s| s.entry).collect();
         for s in all.iter_mut().filter_map(|s| s.1.as_mut().ok()) {
             if s.gives.is_none() && wanted.contains(&s.entry) && s.whole == Whole::Plain && !s.object {
                 s.gives = Some(INT);
@@ -837,6 +869,27 @@ fn picked_at_once(body: &mut Vec<Stmt>) {
             }
         }
     });
+}
+
+/// `a < b` as `b > a`, for two variables.
+fn mirrored(e: &mut Expr) {
+    fn leaf(e: &Expr) -> bool {
+        matches!(e, Expr::Var(_)) || matches!(e, Expr::Cast(Ty::Int(4, _), x) if leaf(x))
+    }
+    if let Expr::Bin(o, a, b) = e
+        && leaf(a)
+        && leaf(b)
+    {
+        *o = match o {
+            Bin::Lt => Bin::Gt,
+            Bin::Le => Bin::Ge,
+            Bin::Gt => Bin::Lt,
+            Bin::Ge => Bin::Le,
+            Bin::Eq | Bin::Ne => *o,
+            _ => return,
+        };
+        std::mem::swap(a, b);
+    }
 }
 
 /// `v = w; if (c) v = -w;` changes the variable itself.

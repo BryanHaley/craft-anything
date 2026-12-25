@@ -262,6 +262,8 @@ struct Build<'a> {
     weave: Weave,
     /// The stack's addresses that are used for something besides a load or a store.
     escapes: BTreeSet<i32>,
+    /// Places only compared with, as pointers into an object are with where it ends.
+    ends: BTreeSet<i32>,
     touched: BTreeMap<i32, u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
@@ -345,6 +347,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             }),
             sse: Wide::clone(&sse),
             escapes: BTreeSet::new(),
+            ends: BTreeSet::new(),
             touched: BTreeMap::new(),
             looked_at: BTreeSet::new(),
             stored: BTreeSet::new(),
@@ -1761,9 +1764,15 @@ impl Build<'_> {
                 let same = self.effect(Kind::Text(Text::Compare), vec![from, to, bytes], 1, addr);
                 let zf = self.flag(0x206);
                 self.keep(zf, same);
-                for l in [edi, esi] {
-                    let u = self.put(Kind::Undef, Vec::new(), 4, addr);
-                    self.keep(l, u);
+                if self.p.object {
+                    // Where they weren't the same, nothing looks at how far it came.
+                    ahead(self, edi, to);
+                    ahead(self, esi, from);
+                } else {
+                    for l in [edi, esi] {
+                        let u = self.put(Kind::Undef, Vec::new(), 4, addr);
+                        self.keep(l, u);
+                    }
                 }
             }
             _ => {
@@ -2202,12 +2211,21 @@ impl Build<'_> {
             for (k, i) in n.ins.iter().enumerate() {
                 if let Kind::Stack(o) = self.s.node(*i).kind {
                     let direct = k == 0 && matches!(n.kind, Kind::Load | Kind::Store);
-                    if !direct {
+                    let compared = self.p.object
+                        && !self.p.kept
+                        && matches!(n.kind, Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Unsigned) | IntOp::LessThanOrEqual(IntSign::Unsigned))));
+                    if compared {
+                        self.ends.insert(o);
+                    } else if !direct {
                         self.escapes.insert(o);
                     }
                 }
             }
         }
+        let first = self.escapes.first().copied();
+        let (ends, starts) = self.ends.iter().partition(|e| first.is_some_and(|f| f < **e));
+        self.ends = ends;
+        self.escapes.extend::<BTreeSet<i32>>(starts);
     }
 
     /// How far each object with its address taken goes: up to the next one, or to where the
@@ -2231,6 +2249,10 @@ impl Build<'_> {
             end = saves.iter().copied().filter(|s| *s > *k).fold(end, i32::min);
             if let Some(next) = list.get(n + 1) {
                 end = end.min(*next);
+            }
+            if let Some(e) = self.ends.range(k + 1..=end).next() {
+                out.push((*k, *e));
+                continue;
             }
             // What's both put there and read back right there is a variable of its own.
             if let Some(own) = self.stored.range(k + 1..end).find(|k| self.looked_at.contains(k)) {

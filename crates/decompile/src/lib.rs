@@ -197,7 +197,9 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
         frame::settle(&mut source);
     } else if s.program.object {
         frame::own_rooms(&mut source);
-        plain::loops(&mut source.body);
+        frame::changes(&mut source.body);
+        frame::one_compare(&mut source.body);
+        frame::one_end(&mut source.body);
     }
     source
 }

@@ -83,6 +83,24 @@ fn numbers_taken_off_one_after_another_are_cases() {
     assert!(s.contains("switch (a1)") && s.contains("case 5:") && s.contains("case 7:"), "{s}");
 }
 
+/// Where each number is looked for as it is, they were conditions.
+#[test]
+fn numbers_looked_for_as_they_are_are_conditions() {
+    // mov eax, [esp+4]; cmp eax, 5; je 1; cmp eax, 7; je 2; xor eax, eax; ret; 1: mov eax, 1; ret; 2: mov eax, 2; ret
+    let s = visual(&[
+        0x8b, 0x44, 0x24, 0x04, 0x83, 0xf8, 0x05, 0x74, 0x08, 0x83, 0xf8, 0x07, 0x74, 0x09, 0x33, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+    ]);
+    assert!(!s.contains("switch"), "{s}");
+}
+
+/// A register changed only where something holds is one variable, changed under a condition.
+#[test]
+fn a_conditional_move_changes_a_variable() {
+    // mov eax, [esp+4]; mov ecx, 32; cmp eax, ecx; cmovb eax, ecx; mov edx, [esp+8]; mov [edx], eax; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0xb9, 32, 0, 0, 0, 0x3b, 0xc1, 0x0f, 0x42, 0xc1, 0x8b, 0x54, 0x24, 0x08, 0x89, 0x02, 0x89, 0x42, 0x04, 0xc3]);
+    assert!(s.contains("a1 = 32;") && !s.contains('?'), "{s}");
+}
+
 /// A change of a register's second byte is one of the number in it.
 #[test]
 fn a_byte_of_a_register_changed_changes_the_whole() {
@@ -226,6 +244,18 @@ fn a_multiplication_that_divides_is_a_division() {
     // mov ecx, [esp+4]; mov eax, 0x66666667; imul ecx; sar edx, 2; mov eax, edx; shr eax, 31; add eax, edx; ret
     let s = visual(&[0x8b, 0x4c, 0x24, 0x04, 0xb8, 0x67, 0x66, 0x66, 0x66, 0xf7, 0xe9, 0xc1, 0xfa, 0x02, 0x8b, 0xc2, 0xc1, 0xe8, 0x1f, 0x03, 0xc2, 0xc3]);
     assert!(s.contains("return a1 / 10;"), "{s}");
+}
+
+/// Memory compared in words and then the bytes left is one `memcmp` of the whole length.
+#[test]
+fn words_and_the_bytes_left_are_one_comparison() {
+    // push esi; push edi; mov ecx, [esp+20]; mov esi, [esp+12]; mov edi, [esp+16]; mov edx, ecx; shr ecx, 2;
+    // repe cmpsd; jne 1; mov ecx, edx; and ecx, 3; repe cmpsb; jne 1; mov eax, 1; pop edi; pop esi; ret; 1: xor eax, eax; pop edi; pop esi; ret
+    let s = visual(&[
+        0x56, 0x57, 0x8b, 0x4c, 0x24, 0x14, 0x8b, 0x74, 0x24, 0x0c, 0x8b, 0x7c, 0x24, 0x10, 0x8b, 0xd1, 0xc1, 0xe9, 0x02, 0xf3, 0xa7, 0x75, 0x11, 0x8b, 0xca,
+        0x83, 0xe1, 0x03, 0xf3, 0xa6, 0x75, 0x08, 0xb8, 1, 0, 0, 0, 0x5f, 0x5e, 0xc3, 0x33, 0xc0, 0x5f, 0x5e, 0xc3,
+    ]);
+    assert!(s.matches("memcmp((").count() == 1 && s.contains(", a3)"), "{s}");
 }
 
 /// The loop later versions write for `strlen` is the call.

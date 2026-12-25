@@ -89,9 +89,13 @@ fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
 }
 
 /// What the hook on each instruction keeps.
+/// A function called, and what it was given: each as it is, and as what's there when it leads to a
+/// constant.
+type Called = (u32, Vec<(u64, u64)>);
+
 #[derive(Default)]
 struct Seen {
-    calls: Vec<(u32, Vec<u64>)>,
+    calls: Vec<Called>,
     steps: u64,
     /// It called something that never comes back.
     over: bool,
@@ -99,7 +103,7 @@ struct Seen {
 
 struct Outcome {
     finished: bool,
-    calls: Vec<(u32, Vec<u64>)>,
+    calls: Vec<Called>,
     result: u64,
     memory: Vec<u8>,
 }
@@ -261,7 +265,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         }
         // A constant of the made object's own is somewhere else than the original's: what's there
         // is what counts.
-        let given = given.into_iter().map(|v| if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v }).collect();
+        let given = given.into_iter().map(|v| (v, if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v })).collect();
         let d = uc.get_data_mut();
         d.calls.push((at as u32, given));
         if never.contains(&at) {
@@ -320,7 +324,7 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
             (calls(&x) != calls(&y), "calls"),
-            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| !like(*a, *b))), "arguments"),
+            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| a.1 != b.1 && !like(a.0, b.0))), "arguments"),
             (x.memory != y.memory && x.memory.chunks(4).zip(y.memory.chunks(4)).any(|(a, b)| a != b && !like(word(a), word(b))), "memory"),
             ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
         ];

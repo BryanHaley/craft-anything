@@ -91,7 +91,9 @@ pub fn with_callees(caller: &str, callees: &[(u32, &str)]) -> Option<String> {
                 out.push('\n');
             }
         }
-        out.push_str("__declspec(noinline) ");
+        if !body.trim_start().starts_with("__declspec(noinline)") {
+            out.push_str("__declspec(noinline) ");
+        }
         out.push_str(&renamed(body));
         out.push('\n');
         given.extend(own);

@@ -197,6 +197,9 @@ fn singles(s: &Ssa) -> bool {
     all.peek().is_some() && all.all(|n| n.kind == widened && s.node(n.ins[0]).size == 4 && s.node(n.ins[0]).kind != Kind::Load)
 }
 
+/// What stands for a value nothing has set, until the function is refused for it.
+pub const UNSET: &str = "nothing has set this";
+
 /// Decide what the function gives back, and drop what it doesn't.
 pub fn returned(s: &mut Ssa, proto: &Proto, choices: Choices) -> Option<Ty> {
     let zero = s.raw(Kind::Undef, Vec::new(), 4, s.entry, 0);
@@ -371,7 +374,7 @@ fn join_texts(body: &mut Vec<Stmt>) {
 }
 
 /// Whether `x` is `n` with its last two bits cleared: `(n >> 2) * 4`.
-fn in_words(x: &Expr, n: &Expr) -> bool {
+pub fn in_words(x: &Expr, n: &Expr) -> bool {
     let Expr::Bin(Bin::Mul, s, four) = x else { return false };
     let Expr::Bin(Bin::Shr, m, two) = &**s else { return false };
     let m = match &**m {
@@ -1162,10 +1165,15 @@ impl<'a> Raise<'a> {
             }
         }
         for i in &kept {
-            if !matches!(self.s.nodes[*i as usize].kind, Kind::Op(_)) || !self.p.object || !self.on_the_way(*i) {
-                continue;
-            }
-            let Some(from) = self.in_place(*i).filter(|f| lives.contains_key(f)) else { continue };
+            let n = &self.s.nodes[*i as usize];
+            // One that's only changed where something holds is the same variable after, also when the
+            // number it's changed to had a register first.
+            let from = match n.kind {
+                Kind::Pick => n.ins[1..].iter().copied().find(|i| !matches!(self.s.nodes[*i as usize].kind, Kind::Const(_))),
+                Kind::Op(_) if self.p.object && self.on_the_way(*i) => self.in_place(*i),
+                _ => None,
+            };
+            let Some(from) = from.filter(|f| lives.contains_key(f)) else { continue };
             let (a, b) = (root(&mut group, from), root(&mut group, *i));
             if a == b || self.floats.contains(i) != self.floats.contains(&from) {
                 continue;
@@ -1397,6 +1405,10 @@ impl<'a> Raise<'a> {
             Kind::Undef => Expr::Num(0, Ty::Int(n.size.min(4), true)),
             Kind::Phi => Expr::num(0),
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
+            // A register whose value is only kept for the caller: an argument nobody saw it was.
+            Kind::Entry(Loc::Reg(0x0c | 0x14 | 0x18 | 0x1c)) if self.p.object => {
+                Expr::Call(Box::new(Call { who: Who::Named(UNSET), args: Vec::new(), gives: INT, varargs: false, returns: true, addr: n.addr }))
+            }
             Kind::Entry(_) => Expr::num(0),
             Kind::Stack(k) => self.wide(self.place(*k), n.size),
             Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, !self.above_is_zero(n)) }),
@@ -1688,7 +1700,7 @@ impl<'a> Raise<'a> {
         if self.p.object {
             // The instruction looks only at a byte of the number.
             let whole = c.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(c.ins[1]) == Some(0) && self.node(c.ins[0]).size == 4;
-            let x = if whole && (self.p.kept || self.node(c.ins[0]).kind == Kind::Load) { self.arg(c, 0) } else { self.arg(n, 1) };
+            let x = if whole { self.arg(c, 0) } else { self.arg(n, 1) };
             return self.bits(x);
         }
         if !self.s.code.is_empty() || c.size != 1 {
