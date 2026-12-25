@@ -5,6 +5,7 @@ pub mod abi;
 pub mod any;
 pub mod arrays;
 pub mod asm;
+pub mod bytes;
 pub mod compiler;
 pub mod copies;
 pub mod facts;
