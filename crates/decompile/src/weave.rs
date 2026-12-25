@@ -109,10 +109,23 @@ impl Weave {
             let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
             self.s.blocks[b].phis.push(phi);
             self.write(b, l, phi);
-            self.finish(b, l, phi)
+            self.finish(b, l, phi);
+            self.one_place(phi)
         };
         self.write(b, l, v);
         v
+    }
+
+    /// Where every way in has one stack address, that address.
+    fn one_place(&mut self, phi: Id) -> Id {
+        let ins: Vec<Id> = self.s.nodes[phi as usize].ins.iter().map(|i| self.s.resolve(*i)).filter(|i| *i != phi).collect();
+        let Some(first) = ins.first().copied().filter(|_| self.moving.is_some()) else { return phi };
+        let Kind::Stack(k) = self.s.node(first).kind else { return phi };
+        if ins.iter().any(|i| self.s.node(*i).kind != Kind::Stack(k)) {
+            return phi;
+        }
+        self.s.moved[phi as usize] = first;
+        first
     }
 
     /// A stack address at a loop's start, as the way in has it.
