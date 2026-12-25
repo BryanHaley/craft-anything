@@ -33,6 +33,9 @@ pub struct Maker {
     pub link: Option<Vec<String>>,
     /// Commands one after another, where one doesn't do it all.
     pub steps: Option<Vec<Vec<String>>>,
+    /// One command that compiles every source in `{dir}` at once, where starting it takes longer
+    /// than that (a whole computer of the time, emulated). It writes `uN.o` and `uN.log`.
+    pub all: Option<Vec<String>>,
     /// One command for many files, where starting it takes longer than compiling: their names go
     /// after it, and it makes each one's `.o` and `.log` itself. Linux only.
     pub batch: Option<Vec<String>>,
@@ -57,6 +60,9 @@ pub struct Unit {
     pub text: String,
     pub cpp: bool,
 }
+
+/// The most time a command for every source takes.
+const AT_ONCE: Duration = Duration::from_secs(45 * 60);
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -255,10 +261,14 @@ impl Maker {
         };
         let flags: Vec<String> = flags.iter().map(flag).collect();
         let mut commands = Vec::new();
+        let at_once = self.all.as_ref();
         for (k, u) in units.iter().enumerate() {
             let name = format!("u{k}.{}", if u.cpp { "cpp" } else { "c" });
             if let Err(e) = std::fs::write(dir.join(&name), &u.text) {
                 return fail(format!("{name}: {e}"));
+            }
+            if at_once.is_some() {
+                continue;
             }
             let Some(c) = self.commands(u, &flags, &dir, &format!("u{k}")) else { return fail(format!("{} says no command", self.id)) };
             commands.push(c);
@@ -319,7 +329,9 @@ impl Maker {
         }
         args.extend(more.iter().cloned());
         let commands = [vec![args]];
-        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = if let Some(line) = at_once {
+            self.together(&dir, line, &flags, units.len())
+        } else if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
         out
@@ -347,6 +359,27 @@ impl Maker {
             said
         };
         commands.par_iter().map(run).collect()
+    }
+
+    /// Every source by one command.
+    fn together(&self, dir: &Path, line: &[String], flags: &[String], count: usize) -> Vec<String> {
+        let here = dir.display().to_string().replace('\\', "/");
+        let mut all = Vec::new();
+        for a in line {
+            if a == "{flags}" {
+                all.extend(flags.iter().cloned());
+            } else {
+                all.push(self.fill(a, &here));
+            }
+        }
+        let Some((program, args)) = all.split_first() else { return vec!["an empty command".into(); count] };
+        let ran = Process::new(PathBuf::from(program)).args(args).cwd(dir).timeout(AT_ONCE).stdout_cap(1 << 20).run();
+        let trouble = match ran {
+            Ok(o) => o.stdout_text() + &o.stderr_text(),
+            Err(e) => e.message,
+        };
+        let said = |k: usize| std::fs::read(dir.join(format!("u{k}.log"))).map(|b| String::from_utf8_lossy(&b).into_owned()).ok().filter(|t| !t.trim().is_empty());
+        (0..count).map(|k| said(k).unwrap_or_else(|| trouble.clone())).collect()
     }
 
     /// All in one go: starting Linux takes longer than compiling. It's done in a folder of Linux's

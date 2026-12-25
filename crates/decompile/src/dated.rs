@@ -65,7 +65,9 @@ fn linked(b: &[u8], now: SystemTime) -> Option<Result<Made, &'static str>> {
     let repeatable = || -> Option<bool> {
         let (at, size) = (get(entries + 48, 4)?, get(entries + 52, 4)?);
         let first = options + get(head + 16, 2)? as usize;
-        let section = (0..get(head + 2, 2)? as usize).map(|k| first + 40 * k).find(|s| get(s + 12, 4).is_some_and(|v| (v..v.saturating_add(get(s + 16, 4).unwrap_or(0))).contains(&at)))?;
+        let section = (0..get(head + 2, 2)? as usize)
+            .map(|k| first + 40 * k)
+            .find(|s| get(s + 12, 4).is_some_and(|v| (v..v.saturating_add(get(s + 16, 4).unwrap_or(0))).contains(&at)))?;
         let from = (get(section + 20, 4)? + at - get(section + 12, 4)?) as usize;
         Some((0..size as usize / 28).any(|k| get(from + 28 * k + 12, 4) == Some(REPEATABLE)))
     };

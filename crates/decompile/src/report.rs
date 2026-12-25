@@ -177,7 +177,11 @@ pub fn report(bytes: &[u8], compilers: &Compilers, when: &When, trying: Option<&
             "linker" => "says its linker",
             _ => "say the times of the file",
         };
-        out.evidence.push(format!("made by {} at the latest, {by}: that rules out {} of {all} compilers and flags, which came out later", m.date, all - near.len()));
+        out.evidence.push(format!(
+            "made by {} at the latest, {by}: that rules out {} of {all} compilers and flags, which came out later",
+            m.date,
+            all - near.len()
+        ));
         if let (Some((c, d)), Some(n)) = (best.filter(|b| !fits(&b.0)), near.first()) {
             out.evidence.push(format!("without that date {c} would be the nearest, by {:.3}: if that is much, the date may be wrong", n.1 - d));
         }
