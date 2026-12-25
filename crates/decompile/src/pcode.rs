@@ -157,6 +157,9 @@ impl Lifter {
         if self.processor.name == "68k" {
             wrap_rotates(&mut ops);
         }
+        if self.processor.name == "arm64" {
+            compare_at_once(&mut ops);
+        }
         Ok((ops, p.origin.size as u32))
     }
 }
@@ -191,6 +194,25 @@ fn wrap_rotates(ops: &mut [Op]) {
             }
         }
     }
+}
+
+/// ARM64's comparison of two fractions sets its flags one way when either isn't a number, and goes
+/// round the rest: give each flag its value for both, so that there's no way round. Less and equal
+/// are false there already.
+fn compare_at_once(ops: &mut Vec<Op>) {
+    let float = |o: &Op, f: FloatOp| o.code == OpCode::Float(f);
+    let Some(jump) = ops.iter().position(|o| o.code == OpCode::BranchConditional) else { return };
+    let Some(odd) = ops[jump].ins.get(1).copied() else { return };
+    let rest = ops.len() - jump - 1;
+    if rest != 4 || !ops[..jump].iter().any(|o| float(o, FloatOp::IsNaN)) || !float(&ops[jump + 1], FloatOp::LessThan) {
+        return;
+    }
+    let Some(less) = ops[jump + 1].out else { return };
+    ops[jump + 3].code = OpCode::Bool(BoolOp::Negate);
+    ops[jump + 3].ins = vec![less];
+    ops[jump + 4].code = OpCode::Copy;
+    ops[jump + 4].ins = vec![odd];
+    ops.remove(jump);
 }
 
 fn mask(size: u32) -> u64 {

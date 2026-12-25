@@ -31,6 +31,8 @@ pub struct Program {
     pub called: BTreeSet<u32>,
     /// What a library's function at an address is called, as its symbol table spells it.
     pub names: BTreeMap<u32, String>,
+    /// A fraction's upper half is first in memory, whatever the order of bytes.
+    pub upper_first: bool,
     /// Data found without the table of addresses, where the rest is found with it.
     pub near: BTreeSet<u32>,
     /// Exception tables, by the address of the handler that names them.

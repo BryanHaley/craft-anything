@@ -380,6 +380,14 @@ impl Shaper<'_> {
             out.extend(second);
             return Some(yes);
         }
+        // A way out of its own that the branch jumps to comes first in the source: it's put last
+        // because it's done under the condition.
+        if self.past && matches!(self.b[yes].out, Out::Return(_)) && self.b[yes].preds == [b] && !around.stops.contains(&yes) && !self.done.contains(&yes) && self.returns(no) {
+            self.walk(Some(yes), &Around::default(), &mut second);
+            out.push(Stmt::If(c, second, Vec::new()));
+            out.extend(first);
+            return Some(no);
+        }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
         let join = self.meet((yes, no), inside.as_ref(), around.header).filter(|_| self.past).or(join);
@@ -408,6 +416,18 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
+    }
+
+    /// Whether a block goes straight to a way out.
+    fn returns(&self, mut b: usize) -> bool {
+        for _ in 0..self.b.len() {
+            match self.b[b].out {
+                Out::To(t) => b = t,
+                Out::Return(_) => return true,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The first block that both ways from a branch can get to without leaving the function.

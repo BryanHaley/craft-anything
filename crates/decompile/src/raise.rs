@@ -585,6 +585,10 @@ impl<'a> Raise<'a> {
                 if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
                     todo.push(n.ins[0]);
                 }
+                let gives = |c: &Node| matches!(&c.kind, Kind::Call(c) if matches!(c.proto.gives, Gives::Real(_)));
+                if self.s.code.is_empty() && matches!(n.kind, Kind::Gave(_)) && gives(self.s.node(n.ins[0])) {
+                    todo.push(id as Id);
+                }
                 if self.s.code.is_empty() && matches!(n.kind, Kind::Op(OpCode::Float(o)) if o != FloatOp::IntToFloat) {
                     todo.extend(&n.ins);
                 }
@@ -694,6 +698,8 @@ impl<'a> Raise<'a> {
                 phi || !self.reaches(id, c.at, c.block, &points)
             }
             Kind::Op(_) if phi => true,
+            // Half of a fraction is only to be had from where it's kept.
+            Kind::Op(OpCode::Float(_)) if n.size == 8 && self.s.code.is_empty() && self.halved(id) => true,
             Kind::Op(_) if points.len() <= 1 => false,
             Kind::Op(op) => !self.cheap(id, *op),
             Kind::Text(_) => false,
@@ -702,12 +708,30 @@ impl<'a> Raise<'a> {
         self.keep[id as usize] = keep;
     }
 
+    /// Whether a value is worked out from a loop's variable and looked at where that changes.
+    fn outrun(&self, id: Id) -> bool {
+        let phi = self.node(self.node(id).ins[0]);
+        let ends = |b: u32| phi.kind == Kind::Phi && self.s.blocks[phi.block as usize].preds.contains(&(b as usize));
+        let looks = |u: &User| match u {
+            User::End(b) => ends(*b),
+            User::Node(n) => self.users[*n as usize].iter().any(|u| matches!(u, User::End(b) if ends(*b))),
+            User::Phi(_) => false,
+        };
+        self.users[id as usize].iter().any(looks)
+    }
+
+    fn halved(&self, id: Id) -> bool {
+        self.users[id as usize].iter().any(|u| matches!(u, User::Node(n) if self.s.nodes[*n as usize].kind == Kind::Op(OpCode::Subpiece)))
+    }
+
     /// Worth writing again rather than keeping.
     fn cheap(&self, id: Id, op: OpCode) -> bool {
         let n = &self.s.nodes[id as usize];
         let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
         match op {
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
+            // One that a loop's test looks at after the variable it's worked out from moved on.
+            OpCode::Int(IntOp::Add) if plain(1) && self.s.code.is_empty() && self.outrun(id) => false,
             OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
             _ if self.choices.repeat => true,
             OpCode::Bool(BoolOp::Negate) => true,
@@ -717,9 +741,8 @@ impl<'a> Raise<'a> {
 
     /// Whether a value read at one point can be written at its only use instead.
     fn reaches(&self, id: Id, at: u32, block: u32, points: &[Point]) -> bool {
-        let _ = id;
         match points {
-            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to),
+            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart(id, block, *c)),
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
@@ -731,6 +754,19 @@ impl<'a> Raise<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether what's done at a point can't change what a load looks at: a store to another place
+    /// counted from the same one. Visual C++'s x86 code was measured without this.
+    fn apart(&self, load: Id, block: u32, at: u32) -> bool {
+        let n = self.node(load);
+        if !self.s.code.is_empty() || n.kind != Kind::Load {
+            return false;
+        }
+        let effect = self.s.blocks[block as usize].effects.iter().map(|e| self.node(*e)).find(|e| e.at == at);
+        let Some(store) = effect.filter(|e| e.kind == Kind::Store) else { return false };
+        let ((f, j), (g, k)) = (crate::copies::apart(self.s, n.ins[0]), crate::copies::apart(self.s, store.ins[0]));
+        f == g && (j + i64::from(n.size) <= k || k + i64::from(store.size) <= j)
     }
 
     fn decide(&mut self) {
@@ -863,6 +899,25 @@ impl<'a> Raise<'a> {
                 }
             }
             return Ty::Int(size, unsigned <= sign);
+        }
+        // Without a sign when that's how it's looked at, and never the other way. Visual C++'s x86
+        // code was measured without this.
+        if self.s.code.is_empty() {
+            use IntSign::Signed;
+            let mut found = [false, false];
+            for m in all {
+                for u in &self.users[*m as usize] {
+                    let User::Node(k) = u else { continue };
+                    let n = &self.s.nodes[*k as usize];
+                    let sign = match n.kind {
+                        Kind::Op(OpCode::Int(IntOp::ShiftRight(s))) if n.ins[0] == *m => s,
+                        Kind::Op(OpCode::Int(IntOp::LessThan(s) | IntOp::LessThanOrEqual(s) | IntOp::Divide(s) | IntOp::Remainder(s) | IntOp::Extension(s))) => s,
+                        _ => continue,
+                    };
+                    found[usize::from(sign == Signed)] = true;
+                }
+            }
+            return Ty::Int(size, found != [true, false]);
         }
         Ty::Int(size, true)
     }
@@ -1078,7 +1133,10 @@ impl<'a> Raise<'a> {
         let one = |k: usize| if matches!(op, OpCode::Int(_)) { self.bits(self.arg(n, k)) } else { self.arg(n, k) };
         let a = || one(0);
         let b = || one(1);
-        let two = |o: Bin| Expr::bin(o, a(), b());
+        let two = |o: Bin| {
+            let either = matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor);
+            if either && self.turned(n) { Expr::bin(o, b(), a()) } else { Expr::bin(o, a(), b()) }
+        };
         let int = Ty::Int(n.size.min(8), true);
         match op {
             OpCode::Copy => a(),
@@ -1097,6 +1155,10 @@ impl<'a> Raise<'a> {
             OpCode::Subpiece => {
                 let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
                 let x = a();
+                if let (Expr::Var(v), Ty::Float(8)) = (&x, x.ty(&self.vars)) {
+                    let k = if self.p.image.big || self.p.upper_first { 8 - k - i64::from(n.size) } else { k };
+                    return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
+                }
                 if let Expr::At(Ty::Int(..) | Ty::Float(_), p) = x {
                     // Part of what's in memory is memory too.
                     let at = if k == 0 { *p } else { add(*p, k) };
@@ -1177,7 +1239,7 @@ impl<'a> Raise<'a> {
                             Expr::bin(if less { Bin::Lt } else { Bin::Le }, a(), b())
                         }
                     }
-                    FloatOp::IsNaN => two(Bin::Ne),
+                    FloatOp::IsNaN => Expr::bin(Bin::Ne, a(), a()),
                     FloatOp::Add => two(Bin::Add),
                     FloatOp::Subtract => two(Bin::Sub),
                     FloatOp::Multiply => two(Bin::Mul),
@@ -1216,10 +1278,31 @@ impl<'a> Raise<'a> {
     /// Bits that are a floating-point number.
     fn as_float(&self, e: Expr, size: u32) -> Expr {
         match e {
-            Expr::Num(v, _) if size == 4 => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
+            Expr::Num(v, _) if size == 4 && f32::from_bits(v as u32).is_finite() => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
             Expr::At(_, p) => Expr::At(Ty::Float(size), p),
             e => Expr::cast(Ty::Float(size), e),
         }
+    }
+
+    /// When the first of what a value is worked out from, here, was done; none for one that's only
+    /// looked up.
+    fn begins(&self, id: Id, depth: u32) -> Option<u32> {
+        let n = self.node(id);
+        if self.named[id as usize].is_some() || depth > 12 {
+            return None;
+        }
+        match n.kind {
+            Kind::Op(_) | Kind::Math(_) => Some(n.ins.iter().filter_map(|i| self.begins(*i, depth + 1)).min().unwrap_or(n.at).min(n.at)),
+            Kind::Load | Kind::Gave(_) => Some(n.at),
+            _ => None,
+        }
+    }
+
+    /// Whether the second of two sides, where either may come first, was worked out before the
+    /// first: the source has them in the order they're done, whatever the instruction takes.
+    /// Visual C++'s x86 code was measured without this.
+    fn turned(&self, n: &Node) -> bool {
+        self.s.code.is_empty() && matches!((self.begins(n.ins[0], 0), self.begins(n.ins[1], 0)), (Some(a), Some(b)) if b < a)
     }
 
     fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
@@ -1257,6 +1340,10 @@ impl<'a> Raise<'a> {
         }
         if let Expr::Un(Un::Neg, y) = b {
             return Expr::bin(Bin::Sub, a, *y);
+        }
+        // A place in the program is what's counted from.
+        if self.s.code.is_empty() && !a.is_address() && (b.is_address() || self.turned(n)) {
+            return Expr::bin(Bin::Add, b, a);
         }
         Expr::bin(Bin::Add, a, b)
     }
@@ -1391,7 +1478,9 @@ impl<'a> Raise<'a> {
                         let t = if self.floats.contains(&v) || e.ty(&self.vars).is_float() { Ty::Float(n.size) } else { Ty::Int(n.size, true) };
                         let e = match e {
                             Expr::Cast(c, x) if c == t && x.ty(&self.vars).is_float() == t.is_float() => *x,
-                            Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
+                            Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) && f32::from_bits(v as u32).is_finite() => {
+                                Expr::Real(f64::from(f32::from_bits(v as u32)), 4)
+                            }
                             e => e,
                         };
                         list.push((n.at, Stmt::Store(t, self.value(n.ins[0]), e, n.addr)));
@@ -1453,6 +1542,8 @@ impl<'a> Raise<'a> {
             list.sort_by_key(|l| l.0);
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
+            // Two that share a variable may both be given the same number.
+            body.dedup_by(|b, a| a == b && matches!(a, Stmt::Set(_, Expr::Num(..))));
             // What the blocks after this one expect in their variables.
             for t in &block.succs {
                 let next = &self.s.blocks[*t];
@@ -1469,7 +1560,7 @@ impl<'a> Raise<'a> {
                     let e = self.value(*i);
                     if e != Expr::Var(v) {
                         let e = match (&e, self.vars[v].ty) {
-                            (Expr::Num(x, Ty::Int(4, _)), Ty::Float(4)) => Expr::Real(f64::from(f32::from_bits(*x as u32)), 4),
+                            (Expr::Num(x, Ty::Int(4, _)), Ty::Float(4)) if f32::from_bits(*x as u32).is_finite() => Expr::Real(f64::from(f32::from_bits(*x as u32)), 4),
                             _ => e,
                         };
                         sets.push((v, e));
@@ -1481,7 +1572,16 @@ impl<'a> Raise<'a> {
                 let sets = one_at_a_time(sets);
                 let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t));
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
-                if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
+                if busy {
+                    edges.entry((b, *t)).or_default().extend(stmts);
+                } else {
+                    let said = |s: &Stmt, body: &[Stmt]| self.s.code.is_empty() && matches!(s, Stmt::Set(_, Expr::Num(..))) && body.contains(s) && !body.iter().any(|x| matches!((x, s), (Stmt::Set(v, e), Stmt::Set(w, f)) if v == w && e != f));
+                    for s in stmts {
+                        if !said(&s, &body) {
+                            body.push(s);
+                        }
+                    }
+                }
             }
             let end = match &block.end {
                 End::To(t) => Out::To(*t),

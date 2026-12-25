@@ -28,6 +28,7 @@ pub mod program;
 pub mod raise;
 pub mod rest;
 pub mod rewrite;
+pub mod rounds;
 pub mod run;
 pub mod scope;
 pub mod score;

@@ -15,7 +15,7 @@ use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
 use crate::tree::Source;
 use crate::types::Types;
-use crate::{CHOICES, as_whole, helpers, raise, shape_up, structure, tree};
+use crate::{CHOICES, as_whole, helpers, raise, rounds, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -87,10 +87,9 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
-        if laid.fixes.values().any(|x| x.slot) {
-            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot;
-            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
-        }
+        let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
+        program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        program.upper_first = front.upper_first;
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {
@@ -129,6 +128,7 @@ impl Any {
         let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
         let mut source = raised.source.clone();
         source.body = structure::past_returns(&self.program, &raised);
+        tree::each_body_mut(&mut source.body, &mut rounds::own_tests);
         shape_up(&mut source, &[]);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));

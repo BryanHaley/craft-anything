@@ -31,6 +31,9 @@ pub struct Abi {
     pub small: &'static [&'static str],
     /// Bytes of a whole-number register.
     pub word: u32,
+    /// A number of eight bytes is put in a register by another instruction than one of four,
+    /// whatever number it is.
+    pub halves: bool,
     /// Bytes of an address, where a register has more.
     pub pointer: Option<u32>,
     /// A pointer to a function points to its address and what its registers must hold.
@@ -58,6 +61,7 @@ const BASE: Abi = Abi {
     zero: None,
     small: &[],
     word: 4,
+    halves: false,
     pointer: None,
     described: false,
     variadic: None,
@@ -173,6 +177,7 @@ pub const ABIS: &[Abi] = &[
         float: Some("q0"),
         kept: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
         link: Some("x30"),
+        halves: true,
         word: 8,
         ..BASE
     },
