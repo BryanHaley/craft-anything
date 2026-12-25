@@ -594,7 +594,11 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     // one, 18 of 80 answers for FDNY's member functions were refused for defining it twice.
     let of_class = |key: &str| key.rsplit(' ').next().filter(|n| n.contains("::")).map(str::to_string);
     let written: BTreeSet<String> = own.iter().filter_map(|(k, _)| of_class(k)).collect();
-    let is_own = |key: &str| named.contains(&word(key)) || of_class(key).is_some_and(|n| written.contains(&n));
+    // By the address its name carries too: the class it was guessed to be of may have another name.
+    let at: BTreeSet<u64> = written.iter().filter_map(|n| address_in_name(&word(n))).collect();
+    let is_own = |key: &str| {
+        named.contains(&word(key)) || of_class(key).is_some_and(|n| written.contains(&n) || address_in_name(&word(&n)).is_some_and(|a| at.contains(&a)))
+    };
     let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0)).collect();
     let mut used = vec![false; new.len()];
     let mut look = vec![code.to_string()];
@@ -3730,6 +3734,8 @@ mod tests {
         let lent = with_shown(shown, "", "int Box::sub_1000(char a)\n{\n    return n + a;\n}\n");
         assert!(lent.contains("class Box {") && lent.matches("Box::sub_1000").count() == 1 && lent.contains("n + a"), "{lent}");
         assert!(parse_answer(&lent, &["sub_1000"]).is_ok(), "{lent}");
+        let lent = with_shown(shown, "", "class Crate { public: int n; int sub_00001000(int a); };\nint Crate::sub_00001000(int a) { return a; }\n");
+        assert!(!lent.contains("Box::sub_1000"), "{lent}");
     }
 
     /// A function declared `static` without its body is declared plainly; one with a body in the
