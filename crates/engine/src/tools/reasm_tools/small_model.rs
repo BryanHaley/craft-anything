@@ -1549,6 +1549,22 @@ fn in_order_of_use(items: &[(String, String)]) -> Result<Vec<usize>, (String, St
                 .collect()
         })
         .collect();
+    // What one with a function's body uses it may look inside, and inside what a variable it uses
+    // is: whole types, where the order allows. FDNY's `GetEmptyStr`, which sets `g_EmptyStr.ref`,
+    // came after `struct CStrData;` and before what is in it, and no answer of sub_437890 built.
+    let wants: Vec<BTreeSet<(&str, bool)>> = items
+        .iter()
+        .zip(&uses)
+        .map(|((key, text), used)| {
+            let body = text.contains('{') && (["decl ", "inline "].iter().any(|k| key.starts_with(k)) || has_inline_bodies(text));
+            if !body {
+                return used.clone();
+            }
+            let variable = |j: usize, n: &str| names[j] == n && items[j].0.starts_with("decl ") && !items[j].1.contains('(');
+            let theirs = used.iter().flat_map(|(n, _)| (0..items.len()).filter(|&j| variable(j, n)).flat_map(|j| &uses[j]));
+            used.iter().chain(theirs).map(|(n, _)| (*n, true)).collect()
+        })
+        .collect();
     // The definitions with a body, which a whole value needs where there is one.
     let whole: Vec<bool> =
         items.iter().map(|(k, text)| ["class ", "struct ", "union ", "typedef "].iter().any(|w| k.starts_with(w)) && text.contains('{')).collect();
@@ -1568,7 +1584,8 @@ fn in_order_of_use(items: &[(String, String)]) -> Result<Vec<usize>, (String, St
         of().any(|((_, p), w)| *p && (*w || !whole_only))
     };
     while order.len() < items.len() {
-        let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, *n)));
+        let first = |need: &[BTreeSet<(&str, bool)>]| (0..items.len()).find(|&i| !placed[i] && need[i].iter().all(|n| declared(&placed, *n)));
+        let ready = first(&wants).or_else(|| first(&uses));
         if ready.is_none()
             && let Some(i) = (0..items.len()).find(|&i| {
                 let by_name = |j: usize| j != i && !placed[j] && uses[j].contains(&(names[i].as_str(), false));
@@ -3519,6 +3536,16 @@ mod tests {
                 (Kind::AsmStub, "asm/f.s".into(), false),
             ]
         );
+    }
+
+    /// A function that sets what is inside a variable comes after what the variable is, not only
+    /// after its type is named.
+    #[test]
+    fn a_function_comes_after_the_types_it_looks_inside() {
+        let old = "struct S;\nextern S g; /* 0x3000 */\nstatic __inline S *Get() { g.ref = 2; return &g; }\nstruct S { int ref; };\n";
+        let (h, _) = merge_header(old, &[]);
+        assert!(h.find("struct S {") < h.find("*Get()"), "{h}");
+        assert_eq!(merge_header(&h, &[]).0, h);
     }
 
     /// A class whose destructor calls a function that takes the class: it is named before both.
