@@ -287,6 +287,7 @@ impl Maker {
                     .map(|n| std::fs::read(dir.join(format!("{n}.log"))).map_or_else(|_| String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
                     .collect()
             }
+            _ if at_once.is_some() => at_once.map(|line| self.together(&dir, line, &flags, units.len())).unwrap_or_default(),
             _ if self.is_linux() => self.in_linux(&dir, &commands),
             _ => self.here(&dir, &commands),
         };
@@ -329,9 +330,7 @@ impl Maker {
         }
         args.extend(more.iter().cloned());
         let commands = [vec![args]];
-        let said = if let Some(line) = at_once {
-            self.together(&dir, line, &flags, units.len())
-        } else if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
         out
