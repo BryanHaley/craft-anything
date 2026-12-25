@@ -6,7 +6,7 @@ use crate::pcode::{IntOp, OpCode};
 use crate::ssa::{End, Id, Kind, Ssa};
 
 /// How many of its low bytes matter to anyone, for each value.
-fn wanted(s: &Ssa) -> Vec<u32> {
+fn wanted(s: &Ssa, pointer: u32) -> Vec<u32> {
     let live = s.live();
     let mut want = vec![0u32; s.nodes.len()];
     let mut todo: Vec<Id> = Vec::new();
@@ -22,8 +22,9 @@ fn wanted(s: &Ssa) -> Vec<u32> {
         for e in &b.effects {
             let n = s.node(*e);
             ask(&mut want, &mut todo, *e, n.size);
-            for i in &n.ins {
-                ask(&mut want, &mut todo, *i, u32::MAX);
+            for (k, i) in n.ins.iter().enumerate() {
+                let address = k == 0 && matches!(n.kind, Kind::Load | Kind::Store | Kind::Call(_));
+                ask(&mut want, &mut todo, *i, if address { pointer } else { u32::MAX });
             }
         }
         match b.end {
@@ -63,9 +64,9 @@ fn wanted(s: &Ssa) -> Vec<u32> {
     want
 }
 
-/// Make values that hold more than anyone looks at narrower.
-pub fn narrow(s: &mut Ssa) {
-    let want = wanted(s);
+/// Make values that hold more than anyone looks at narrower; an address has `pointer` bytes.
+pub fn narrow(s: &mut Ssa, pointer: u32) {
+    let want = wanted(s, pointer);
     let mut done: Vec<(Id, u32)> = Vec::new();
     for (id, w) in want.iter().enumerate() {
         let id = id as Id;

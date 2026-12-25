@@ -985,7 +985,8 @@ impl<'a> Raise<'a> {
 
     fn constant(&self, c: u64, size: u32) -> Expr {
         let v = signed(c, size);
-        if size == 4 || size == 8 && c >> 32 == 0 && self.p.wide {
+        // Registers may be wider than addresses are.
+        if size == 4 || size == 8 && c >> 32 == 0 && (self.p.wide || self.s.code.is_empty()) {
             let a = c as u32;
             if a >= self.p.image.base + 0x1000 && self.p.image.mapped(a) {
                 return self.wide(self.address(a), size);

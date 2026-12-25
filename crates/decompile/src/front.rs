@@ -249,7 +249,7 @@ impl Front {
                 pointed_give(&mut out.ssa);
                 self.return_apart(&mut out);
                 crate::copies::join(&mut out.ssa);
-                crate::narrow::narrow(&mut out.ssa);
+                crate::narrow::narrow(&mut out.ssa, self.abi.pointer.unwrap_or(8));
                 as_worked_out(&mut out.ssa);
                 return Some(out);
             }
@@ -259,6 +259,23 @@ impl Front {
     /// A call of a jump to where a register says is a call of what's there: Thumb code has no
     /// other way to call one.
     fn see_through(&self, p: &Program, code: &mut Code, lifter: &Lifter) {
+        // PowerPC compilers keep registers by calling a piece of code for it, and go back by another.
+        let named = |o: &Op, what: &str| {
+            let name = o.ins.first().and_then(|v| p.names.get(&(v.offset as u32)));
+            name.is_some_and(|n| ["gpr", "fpr", "32gpr", "64gpr", "vmx"].iter().any(|r| n.trim_start_matches('_').strip_prefix(what).is_some_and(|n| n.starts_with(r))))
+        };
+        for (r, go) in &mut code.blocks {
+            let o = &mut code.ops[r.end - 1];
+            if matches!(go, Go::Out(Some(_))) && named(o, "rest") {
+                *go = Go::Return;
+                (o.code, o.ins) = (OpCode::Return, Vec::new());
+            }
+        }
+        for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
+            if named(o, "save") || named(o, "rest") {
+                (o.code, o.ins) = (OpCode::Copy, vec![Varnode { space: Space::Const, offset: 0, size: 4 }]);
+            }
+        }
         for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
             let t = o.ins[0].offset as u32 & !self.abi.odd;
             let jump = || if p.functions.contains_key(&t) { None } else { jump_by(&p.image, t, self.abi.word, lifter) };
@@ -524,6 +541,10 @@ impl Front {
             }
             if self.float.is_none() && ends_in_fraction(s) {
                 return Gives::Real(n.min(self.abi.word));
+            }
+            let long = |b: &Block| matches!(b.end, End::Return { eax, .. } if s.node(eax).kind == Kind::Load && s.node(eax).size == 8);
+            if self.abi.pointer == Some(4) && !s.blocks.iter().any(long) {
+                return Gives::Int(4);
             }
             return Gives::Int(n.min(self.abi.word));
         }
@@ -1333,6 +1354,8 @@ impl Build<'_> {
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => self.weave.s.node(n.ins[0]).size <= 4,
             _ => false,
         };
+        // Where addresses have four, so has nearly everything.
+        let low = low || self.front.abi.pointer == Some(4) && !matches!((&n.kind, n.size), (Kind::Load, 8));
         Given::Set(v, if low { w.min(4) } else { w })
     }
 
@@ -1369,7 +1392,7 @@ impl Build<'_> {
             // Setting flags by it is no use of it.
             let flags = |n: &Node| n.size == 1 && n.ins.get(1).is_none_or(|b| s.constant(*b) == Some(0));
             let uses = |n: &Node| n.kind != Kind::Phi && !flags(n) && n.ins.iter().any(|i| s.resolve(*i) == v);
-            let busy = || s.constant(v).is_none() && s.nodes.iter().any(uses);
+            let busy = || s.nodes.iter().enumerate().any(|(k, n)| s.moved[k] == k as Id && uses(n));
             if to.is_some_and(|t| s.resolve(t) == v) || !self.front.abi.shared && gap && busy() {
                 all.pop();
             } else {
