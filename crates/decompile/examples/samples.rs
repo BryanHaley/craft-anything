@@ -4,7 +4,7 @@
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Language, PLAIN};
+use craft_anything_decompile::language::{Language, Own, PLAIN};
 use craft_anything_decompile::maker::{Maker, Unit};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -45,7 +45,13 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
     } else {
         Language { size, never, ..PLAIN }
     };
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let own = match maker.convention() {
+        Some("x86-gcc") => Own::Regparm,
+        Some("x86-clang") => Own::Fastcall,
+        _ => Own::Nothing,
+    };
+    let language = Language { own, ..language };
+    let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();

@@ -22,6 +22,17 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// How a function is given the convention a compiler chose for one no other file calls.
+    pub own: Own,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Own {
+    Nothing,
+    /// GCC's `regparm` with their number.
+    Regparm,
+    /// `fastcall`, which is the same while there's nothing on the stack.
+    Fastcall,
 }
 
 /// What Visual C++ takes as C++.
@@ -35,6 +46,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    own: Own::Nothing,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -48,6 +60,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    own: Own::Nothing,
 };
 
 impl Language {
@@ -58,6 +71,15 @@ impl Language {
             Ty::Int(8, true) => self.long,
             Ty::Int(8, false) => self.unsigned_long,
             t => t.name(),
+        }
+    }
+
+    /// What goes before a function that takes so many arguments in registers of its compiler's choice.
+    pub fn owned(&self, registers: u32) -> String {
+        match self.own {
+            Own::Nothing => String::new(),
+            Own::Regparm => format!("__attribute__((regparm({registers}))) "),
+            Own::Fastcall => "__attribute__((fastcall)) ".into(),
         }
     }
 

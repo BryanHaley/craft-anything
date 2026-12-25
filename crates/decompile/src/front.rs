@@ -12,6 +12,7 @@ use crate::image::Image;
 use crate::pcode::{BoolOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
 use crate::program::{Function, Program};
 use crate::shape::{Gives, Param, Proto, Target};
+use crate::tree::Ty;
 use crate::ssa::{Callee, End, Id, Kind, Loc, Regs, Ssa, Text};
 use crate::weave::Weave;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -421,6 +422,36 @@ impl Front {
         out
     }
 
+    /// Where a function finds arguments of these types, where that's plain.
+    fn known_arguments(&self, types: &[Ty]) -> Option<Vec<Param>> {
+        let (mut ints, mut floats, mut at) = (0, 0, self.past());
+        let word = self.abi.word;
+        let mut out = Vec::new();
+        for t in types {
+            let size = t.size().max(4);
+            let (n, list, float) = if t.is_float() && !self.floats.is_empty() { (&mut floats, &self.floats, true) } else { (&mut ints, &self.ints, false) };
+            if t.is_float() && self.abi.shared || size > word && !self.ints.is_empty() && !float {
+                return None;
+            }
+            if *n < list.len() {
+                out.push(Param { slot: self.slot(*n, float), size, float });
+                *n += 1;
+            } else {
+                out.push(Param { slot: at, size, float: false });
+                at += size.max(word) as i32;
+            }
+        }
+        Some(out)
+    }
+
+    /// How many registers of its compiler's choice a function takes arguments in, if any, and
+    /// whether there are more on the stack.
+    pub fn own_arguments(&self, p: &Proto) -> Option<(u32, bool)> {
+        let mine = |a: &&Param| (0..self.own.len()).any(|n| self.own_slot(n) == a.slot);
+        let n = p.params.iter().filter(mine).count();
+        (n > 0).then_some((n as u32, p.params.len() > n))
+    }
+
     /// What every function takes and gives, worked out from what each reads before it writes and
     /// what its callers use.
     pub fn protos(&self, p: &Program, known: &BTreeMap<u32, Proto>, lifter: &Lifter) -> BTreeMap<u32, Proto> {
@@ -430,6 +461,12 @@ impl Front {
         }
         for e in p.names.keys() {
             out.entry(*e).or_insert_with(|| Proto { returns: !p.never.contains(e), open: true, ..Proto::default() });
+        }
+        for (e, k) in &p.known {
+            let params = self.known_arguments(&k.takes(self.abi.word)).unwrap_or_default();
+            let open = k.varargs() || params.is_empty() && !k.takes(self.abi.word).is_empty();
+            let gives = k.gives(self.abi.word);
+            out.insert(*e, Proto { returns: !p.never.contains(e), open, varargs: k.varargs(), gives, params, name: Some(k.name.into()), ..Proto::default() });
         }
         for _ in 0..3 {
             let before = out.clone();
@@ -1000,10 +1037,11 @@ impl Build<'_> {
         };
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
         if proto.open {
-            proto.params = self.guess(addr, depth);
+            let named = std::mem::replace(&mut proto.params, self.guess(addr, depth));
+            proto.params.extend(named.into_iter().skip(proto.params.len()));
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
                 let n = self.register(r.0, 4, addr);
-                proto.varargs = self.weave.s.constant(n).is_some_and(|n| n <= 8);
+                proto.varargs |= self.weave.s.constant(n).is_some_and(|n| n <= 8);
             }
         }
         let word = f.abi.word;

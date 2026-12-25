@@ -72,6 +72,15 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Its calling convention's name, when not its processor's usual one.
+    pub fn convention(&self) -> Option<&str> {
+        self.abi.as_deref().or(match (self.family.as_str(), self.processor.as_str()) {
+            ("gcc" | "egcs", "x86") => Some("x86-gcc"),
+            ("clang", "x86") => Some("x86-clang"),
+            _ => None,
+        })
+    }
+
     fn is_linux(&self) -> bool {
         self.host == "wsl"
     }

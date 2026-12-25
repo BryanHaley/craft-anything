@@ -77,6 +77,7 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
+        program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {
@@ -96,6 +97,7 @@ impl Any {
             program.never.extend(more);
         }
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
+        program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
         let shapes = Shapes { protos, ..Shapes::default() };
         Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
     }

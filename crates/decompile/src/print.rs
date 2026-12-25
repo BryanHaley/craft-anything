@@ -277,8 +277,13 @@ impl<'a> Printer<'a> {
         for a in &apart {
             let _ = writeln!(o, "{a}");
         }
+        for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>().iter().filter_map(|a| self.p.known.get(a)) {
+            if !KNOWN.iter().any(|n| n.0 == k.name && named.contains(n.0)) {
+                let _ = writeln!(o, "{};", k.declared(self.l.size, self.l.long, !self.l.visual));
+            }
+        }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
-        for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry) {
+        for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry && !self.p.known.contains_key(&d.0.0)) {
             let k = &key.0;
             // Without C++'s overloading, one that's called several ways says nothing of what it takes.
             if !self.l.plus && several(*k) {
@@ -286,7 +291,7 @@ impl<'a> Printer<'a> {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{} {}({});", self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
+                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
                 }
                 continue;
             }
@@ -302,7 +307,7 @@ impl<'a> Printer<'a> {
                     let (never, after) = if c.returns { ("", "") } else { self.l.never };
                     let takes = self.takes(*k, &types, 0, c.varargs);
                     let takes = if takes.is_empty() && !self.l.plus { "void".to_string() } else { takes };
-                    let _ = writeln!(o, "{}{never}{gives} {}{name}({takes}){after};", self.linkage(*k), how(*fast, *stdcall));
+                    let _ = writeln!(o, "{}{}{never}{gives} {}{name}({takes}){after};", self.linkage(*k), self.owned(*k), how(*fast, *stdcall));
                 }
                 Who::Import { fast, stdcall, .. } => {
                     let _ = writeln!(
@@ -330,8 +335,8 @@ impl<'a> Printer<'a> {
             members.push_str(making.get(own).filter(|_| !self.made.values().any(|m| m.2 == *own)).map_or("", |m| m));
         }
         let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
-        for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry) {
-            let _ = writeln!(o, "{}void {}({});", self.linkage(*f), function_name(*f), if self.l.plus { "..." } else { "" });
+        for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry && !self.p.known.contains_key(f)) {
+            let _ = writeln!(o, "{}{}void {}({});", self.linkage(*f), self.owned(*f), function_name(*f), if self.l.plus { "..." } else { "" });
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");
@@ -370,6 +375,16 @@ impl<'a> Printer<'a> {
     fn points(&self, e: &Expr) -> Option<usize> {
         let (vars, more) = self.vars.get(&self.s.entry)?;
         self.t.points(e, self.s, vars, more)
+    }
+
+    /// What a function is called in the source.
+    fn name_of(&self, a: u32) -> String {
+        self.p.known.get(&a).map_or_else(|| function_name(a), |k| k.name.to_string())
+    }
+
+    /// What's written before a function for the registers it takes arguments in.
+    fn owned(&self, a: u32) -> String {
+        self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0))
     }
 
     /// How a pointer to a structure is declared.
@@ -808,6 +823,7 @@ impl<'a> Printer<'a> {
             writeln!(self.out, "\n{gives} {class}::{name}({params})\n{{")
         } else {
             let own = if s.chosen && self.l.visual { "__declspec(noinline) static " } else { "" };
+            let own = format!("{own}{}", self.owned(s.entry));
             writeln!(self.out, "\n{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
@@ -1034,7 +1050,7 @@ impl<'a> Printer<'a> {
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
-            Expr::Func(a) => wrap(format!("({word}){}", function_name(*a)), 11),
+            Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
@@ -1095,7 +1111,10 @@ impl<'a> Printer<'a> {
                 wrap(s, own)
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => match &c.who {
+                Who::At { at, .. } if self.p.known.get(at).is_some_and(|k| k.gives_pointer()) => wrap(format!("({word}){}", self.call(c)), 11),
+                _ => self.call(c),
+            },
         }
     }
 
@@ -1111,6 +1130,15 @@ impl<'a> Printer<'a> {
                 && let Some(l) = self.arg(*at, k, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
             {
                 return self.ptr(a, l, 0);
+            }
+            if let Who::At { at, .. } = &c.who
+                && let Some(known) = self.p.known.get(at)
+            {
+                return match (known.pointer(k), a) {
+                    (Some(_), Expr::Text(s, _)) => quoted(s),
+                    (Some(p), a) => format!("({p}){}", self.tight(a)),
+                    (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
+                };
             }
             if let Some(t) = types.and_then(|t| t.get(k)) {
                 return self.as_type(a, *t);
@@ -1146,7 +1174,7 @@ impl<'a> Printer<'a> {
                 };
                 format!("{}{}({})", if object == "this" { String::new() } else { format!("{object}->") }, function_name(*at), args(1))
             }
-            Who::At { at, .. } => format!("{}({})", function_name(*at), args(0)),
+            Who::At { at, .. } => format!("{}({})", self.name_of(*at), args(0)),
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
             Who::Virtual(k) => {
                 let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
