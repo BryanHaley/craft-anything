@@ -11,6 +11,7 @@ use crate::signs;
 use crate::style::{self, Known};
 use crate::which::{Setting, Trial, Tried};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// How many compilers go on from how the code looks to being tried.
@@ -68,9 +69,50 @@ pub fn read(bytes: &[u8]) -> Result<(Vec<Laid>, &'static str), String> {
     Ok((list, kind))
 }
 
-/// Say what's known of a file. `known` is how compilers write, and `makers` those there are to
-/// try, each with its settings; with none of them, no compiler is started.
-pub fn report(bytes: &[u8], known: &[Known], makers: &[(Maker, Vec<Setting>)], work: &Path) -> Result<Report, String> {
+/// The compilers a report can name, and those it can try.
+#[derive(Debug, Clone, Default)]
+pub struct Compilers {
+    /// How each writes.
+    pub known: Vec<Known>,
+    /// Those that are here, each with the settings its family has.
+    pub makers: Vec<(Maker, Vec<Setting>)>,
+}
+
+impl Compilers {
+    /// Read a folder with `styles` (what [`Known`] was written to), `manifest` (the compilers) and
+    /// `settings.json` (for each start of a compiler's name, its settings: lists of choices, each
+    /// a list of flags). One that must not be started is left out.
+    pub fn read(folder: &Path) -> Result<Self, String> {
+        let texts = |sub: &str| -> Vec<String> {
+            let list = std::fs::read_dir(folder.join(sub)).into_iter().flatten().flatten().map(|f| f.path());
+            let mut list: Vec<_> = list.filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+            list.sort();
+            list.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
+        };
+        let settings: BTreeMap<String, Vec<Setting>> = match std::fs::read_to_string(folder.join("settings.json")) {
+            Ok(t) => serde_json::from_str(&t).map_err(|e| format!("settings.json: {e}"))?,
+            Err(_) => BTreeMap::new(),
+        };
+        let known: Vec<Known> = texts("styles").iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
+        if known.is_empty() {
+            return Err(format!("{} has no compiler's style in its styles folder", folder.display()));
+        }
+        // The settings for a compiler are those of the longest name its own starts with.
+        let own = |m: &Maker| settings.iter().filter(|s| m.id.starts_with(s.0.as_str())).max_by_key(|s| s.0.len()).map(|s| s.1.clone()).unwrap_or_default();
+        let makers = texts("manifest").into_iter().filter_map(|t| serde_json::from_str::<Maker>(&t).ok()).filter(|m| m.held.is_none());
+        Ok(Self { known, makers: makers.map(|m| (own(&m), m)).map(|(s, m)| (m, s)).collect() })
+    }
+}
+
+/// Where compilers are tried, and whether to stop.
+pub struct Trying<'a> {
+    pub work: &'a Path,
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+/// Say what's known of a file; without `trying`, no compiler is started.
+pub fn report(bytes: &[u8], compilers: &Compilers, trying: Option<&Trying<'_>>) -> Result<Report, String> {
+    let (known, makers) = (&compilers.known, &compilers.makers);
     let (list, kind) = read(bytes)?;
     // The file with the most code says the most.
     let Some(main) = list.iter().max_by_key(|l| l.functions.len()).cloned() else { return Err("no code in it".into()) };
@@ -116,11 +158,9 @@ pub fn report(bytes: &[u8], known: &[Known], makers: &[(Maker, Vec<Setting>)], w
             _ => {}
         }
     }
-    if starts.is_empty() || !out.packed.is_empty() {
-        return Ok(out);
-    }
+    let Some(t) = trying.filter(|_| !starts.is_empty() && out.packed.is_empty()) else { return Ok(out) };
     let language = |m: &Maker, f: &[String]| -> Language { m.language(main.processor, f) };
-    let found = Trial { laid: &main, lifter: &x, work, language: &language }.find_from(makers, &starts);
+    let found = Trial { laid: &main, lifter: &x, work: t.work, language: &language, stop: t.stop }.find_from(makers, &starts);
     if let Some(b) = found.best.first() {
         out.evidence.push(format!(
             "{} runs of {} compilers: {} {} gives back {} of {} functions to the byte, and {:.0}% of the instructions",

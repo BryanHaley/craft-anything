@@ -49,6 +49,8 @@ pub struct Trial<'a> {
     pub work: &'a Path,
     /// How a compiler takes its source.
     pub language: &'a dyn Fn(&Maker, &[String]) -> Language,
+    /// Whether to try no more: what's known by then is the answer.
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 impl Trial<'_> {
@@ -84,6 +86,9 @@ impl Trial<'_> {
     /// The same, with what's written for a compiler with these flags: once for all that speak and
     /// do alike.
     fn with(&self, m: &Maker, flags: &[String], read: &mut Vec<Read>, count: usize) -> Option<Tried> {
+        if (self.stop)() {
+            return None;
+        }
         let k = (m.abi.clone(), (self.language)(m, flags));
         let at = match read.iter().position(|r| r.0 == k) {
             Some(i) => i,
