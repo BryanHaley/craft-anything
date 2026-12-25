@@ -1932,7 +1932,7 @@ impl Build<'_> {
         let Some(k) = ops.iter().rposition(|o| sets(&o)) else { return false };
         let last = &ops[k];
         // What's put there for a call isn't given back.
-        if self.front.abi.flags && ops[k..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect)) {
+        if ops[k..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect)) {
             return false;
         }
         // An argument read from the stack, with nothing looking at the register after.
