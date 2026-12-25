@@ -1823,7 +1823,11 @@ impl<'a> Raise<'a> {
                     continue;
                 }
                 if let Some(v) = self.named[id] {
-                    let e = self.expr(id as Id);
+                    let e = match (self.expr(id as Id), self.vars[v].ty) {
+                        // Read as what it's kept as.
+                        (Expr::At(Ty::Int(k, true), p), Ty::Int(j, false)) if self.s.apart && j == k && k < 4 => Expr::At(Ty::Int(k, false), p),
+                        (e, _) => e,
+                    };
                     list.push((n.at, Stmt::Set(v, e)));
                 }
             }
@@ -1966,7 +1970,7 @@ impl<'a> Raise<'a> {
                 self.live[p] && self.named[p] == Some(v) && n.ins.get(k + extra).is_some_and(|i| self.named[*i as usize] == Some(v))
             })
         };
-        if self.s.blocks[b].succs.iter().any(|s| *s != to && stays(s)) {
+        if self.s.apart && self.s.blocks[b].succs.iter().any(|s| *s != to && stays(s)) {
             return true;
         }
         self.named.iter().enumerate().any(|(id, n)| {

@@ -314,16 +314,14 @@ impl Front {
                     crate::pairs::join(&mut out.ssa, self.big, &next);
                 }
                 if lifter.processor.delay.is_some() {
-                    into_one_way(&mut out.ssa, &code, self.result);
+                    into_one_way(&mut out.ssa, &code, (!self.numbers).then_some(self.result));
                 }
                 out.odd_ends = self.odd_ends(&out);
                 out.undone = undone;
                 crate::narrow::unasked(&mut out.ssa);
                 out.code = code.clone();
-                if self.last_store > 0 {
-                    if !crate::numbered::together(&mut out.ssa) {
-                        crate::numbered::last_store(&mut out.ssa, usize::from(self.last_store) - 1);
-                    }
+                if self.last_store > 0 && !crate::numbered::together(&mut out.ssa) {
+                    crate::numbered::last_store(&mut out.ssa, usize::from(self.last_store) - 1);
                 }
                 if self.numbers {
                     let ring: Vec<u32> = self.ring.iter().map(|r| r.0).collect();
@@ -699,7 +697,11 @@ impl Front {
         for _ in 0..all.len().min(8) {
             let more: Vec<usize> = (0..all.len())
                 .filter(|b| !copied.contains(b) && !all[*b].preds.is_empty() && all[*b].preds.iter().all(|p| copied.contains(p)))
-                .filter(|b| !code.ops[code.blocks[*b].0.clone()].iter().any(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect)))
+                .filter(|b| {
+                    !code.ops[code.blocks[*b].0.clone()]
+                        .iter()
+                        .any(|o| o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect))
+                })
                 .collect();
             if !self.abi.apart || more.is_empty() {
                 break;
@@ -709,11 +711,14 @@ impl Front {
         // One that's looked at again on the way on was put there for that.
         let first = |b: usize| {
             let ops = &code.ops[code.blocks[b].0.clone()];
-            ops.iter().find(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect)).map(|o| o.ins.iter().any(mine))
+            ops.iter()
+                .find(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect))
+                .map(|o| o.ins.iter().any(mine))
         };
         let mut read: BTreeSet<usize> = (0..all.len()).filter(|b| first(*b) == Some(true)).collect();
         for _ in 0..all.len().min(16) {
-            let more: Vec<usize> = (0..all.len()).filter(|b| !read.contains(b) && first(*b).is_none() && all[*b].succs.iter().any(|t| read.contains(t))).collect();
+            let more: Vec<usize> =
+                (0..all.len()).filter(|b| !read.contains(b) && first(*b).is_none() && all[*b].succs.iter().any(|t| read.contains(t))).collect();
             if more.is_empty() {
                 break;
             }
@@ -743,7 +748,9 @@ impl Front {
             .iter()
             .map(|(r, _)| {
                 let ops = &code.ops[r.clone()];
-                let first = ops.iter().position(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
+                let first = ops
+                    .iter()
+                    .position(|o| o.ins.iter().any(mine) || o.out.as_ref().is_some_and(mine) || matches!(o.code, OpCode::Call | OpCode::CallIndirect));
                 first.is_some_and(|k| ops[k].ins.iter().any(mine))
             })
             .collect();
@@ -820,12 +827,15 @@ impl Front {
                     Kind::Entry(_) if !copied(&k) => return None,
                     Kind::Phi => {
                         // Whatever it is of what it may be, it was put there to be given back.
-                        some |= copied(&k);
+                        some |= copied(&k) && !b.read.contains(&k);
                         todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied()));
                         continue;
                     }
                     // Another way out says whether this one's is given back too.
-                    Kind::Gave(_) if !copied(&k) && matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) => {
+                    Kind::Gave(_)
+                        if !copied(&k)
+                            && matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.target, Target::Direct(t) if protos.get(&t).is_some_and(|p| p.gives == Gives::Nothing))) =>
+                    {
                         continue;
                     }
                     Kind::Gave(_) => {
@@ -842,7 +852,8 @@ impl Front {
                             Some(Gives::Nothing) => self.abi.address,
                             Some(_) => return None,
                         });
-                        some |= b.tails.contains(&k) || copied(&k);
+                        // On MIPS going on in a function is the same whether what it gives is given back or not.
+                        some |= b.tails.contains(&k) && !self.abi.processor.starts_with("mips") || copied(&k);
                         continue;
                     }
                     Kind::Const(c) => {
@@ -942,6 +953,12 @@ impl Front {
         let mut n = 0;
         while n < last(&ints) {
             let size = sizes.get(&ints[n]).copied().unwrap_or(self.abi.address);
+            // One that takes two registers starts at an even one: what's left out isn't an argument.
+            let whole = |k: usize| ints.get(k).and_then(|s| sizes.get(s)).is_some_and(|w| *w == 2 * word);
+            if self.abi.pushes == 0 && word == 4 && n % 2 == 1 && !sizes.contains_key(&ints[n]) && whole(n + 1) {
+                n += 1;
+                continue;
+            }
             out.push(Param { slot: ints[n], size, float: false });
             n += if size > word { 2 } else { 1 };
         }
@@ -957,7 +974,7 @@ impl Front {
         let mut at = self.past();
         for (k, size) in sizes.range(at..ARGUMENTS) {
             // Ones it never looks at still take their room.
-            while at < *k {
+            while at < *k && !(self.abi.pushes == 0 && word == 4 && *size == 8 && at + 4 == *k && (k - self.past()) % 8 == 0) {
                 out.push(Param { slot: at, size: self.abi.address, float: false });
                 at += word as i32;
             }
@@ -1119,7 +1136,7 @@ fn counted(s: &mut Ssa) {
 
 /// What's worked out along with a jump that may not be taken, and needed only one way, belongs to
 /// that way: the assembler or the compiler's last pass moved it up.
-fn into_one_way(s: &mut Ssa, code: &Code, result: Reg) {
+fn into_one_way(s: &mut Ssa, code: &Code, result: Option<Reg>) {
     let live = s.live();
     let mut used: Vec<Vec<usize>> = vec![Vec::new(); s.nodes.len()];
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -1157,7 +1174,10 @@ fn into_one_way(s: &mut Ssa, code: &Code, result: Reg) {
         // A jump to a bare `return` that goes with what's given back was in front of what follows:
         // the compiler turned it round when nothing was left between.
         let gives = |r: &std::ops::Range<usize>, at: Option<u32>| {
-            code.ops[r.clone()].iter().any(|o| at.is_none_or(|a| o.addr as u32 == a) && o.out.is_some_and(|v| v.space == Space::Register && inside(&result, v.offset as u32)))
+            code.ops[r.clone()].iter().any(|o| {
+                at.is_none_or(|a| o.addr as u32 == a)
+                    && o.out.is_some_and(|v| v.space == Space::Register && result.is_some_and(|r| inside(&r, v.offset as u32)))
+            })
         };
         let (from, to, past) = (&code.blocks[b].0, &code.blocks[yes].0, &code.blocks[no].0);
         let bare = |k: usize| matches!(s.blocks[k].end, End::Return { .. }) && s.blocks[k].effects.is_empty();
@@ -1165,7 +1185,11 @@ fn into_one_way(s: &mut Ssa, code: &Code, result: Reg) {
         let given = |k: usize, by: usize| {
             let End::Return { eax, .. } = s.blocks[k].end else { return None };
             let n = s.node(eax);
-            let v = if n.kind == Kind::Phi && n.block as usize == k { s.blocks[k].preds.iter().position(|p| *p == by).and_then(|p| n.ins.get(p).copied()) } else { Some(eax) };
+            let v = if n.kind == Kind::Phi && n.block as usize == k {
+                s.blocks[k].preds.iter().position(|p| *p == by).and_then(|p| n.ins.get(p).copied())
+            } else {
+                Some(eax)
+            };
             v.and_then(|v| s.constant(v))
         };
         let after = match s.blocks[no].end {
@@ -1174,7 +1198,13 @@ fn into_one_way(s: &mut Ssa, code: &Code, result: Reg) {
             _ => None,
         };
         let same = after.is_some() && given(yes, b) == after || matches!(s.blocks[no].end, End::To(t) if t == yes) && s.blocks[no].preds.len() > 1;
-        if yes > no && !same && bare(yes) && !gives(to, None) && gives(from, Some(jump)) && (matches!(s.blocks[no].end, End::Return { .. }) && gives(past, None) || given(yes, b).is_some()) {
+        if yes > no
+            && !same
+            && bare(yes)
+            && !gives(to, None)
+            && gives(from, Some(jump))
+            && (matches!(s.blocks[no].end, End::Return { .. }) && gives(past, None) || given(yes, b).is_some())
+        {
             let not = s.derived(OpCode::Bool(BoolOp::Negate), vec![cond], 1, cond);
             s.blocks[b].end = End::If { cond: not, yes: no, no: yes };
         }
@@ -1493,7 +1523,9 @@ impl Build<'_> {
         let brought = |ops: &[Op]| {
             let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
             let mine = |v: &Varnode| v.space == Space::Register && inside(&self.front.result, v.offset as u32);
-            let Some(k) = ops.iter().rposition(|o| sets(&o)).filter(|_| self.front.spares || self.front.abi.apart) else { return false };
+            let Some(k) = ops.iter().rposition(|o| sets(&o)).filter(|_| self.front.spares || self.front.abi.apart && self.front.abi.pushes == 0) else {
+                return false;
+            };
             let Some(from) = crate::numbered::reloads(code, ops[k].addr as u32, self.front.sp.0) else { return false };
             // One that's used here too is only brought to the result's register when it was made in
             // one of the two variables have first.
