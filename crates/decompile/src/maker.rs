@@ -1,7 +1,7 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
-use crate::language::{Language, PLAIN};
+use crate::language::{Habits, Language, PLAIN, Places};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -73,8 +73,31 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// What it does with these flags that tells what its code came from.
+    pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
+        let is = |n: &str| self.id.contains(n);
+        let ido = self.family == "ido" || self.id.starts_with("ido");
+        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || is("clang");
+        let has = |l: &str| flags.iter().any(|f| f == l);
+        let places = match processor {
+            _ if ido => Places::Down,
+            "mips" | "mipsel" if gcc => Places::Up,
+            _ => Places::Unknown,
+        };
+        Habits {
+            rereads: ido,
+            spares: ido,
+            turns: ido,
+            counts: ido,
+            places,
+            plain: !flags.iter().any(|f| f.starts_with("-O") && f != "-O0"),
+            tails: gcc && !has("-O0"),
+            reverses: gcc && !is("clang") && !has("-O0") && !has("-O1"),
+        }
+    }
+
     /// How it takes C, for a processor's code.
-    pub fn language(&self, processor: &str) -> Language {
+    pub fn language(&self, processor: &str, flags: &[String]) -> Language {
         let wide = matches!(processor, "x64" | "arm64");
         let visual = self.family == "msvc" || self.id.starts_with("msvc");
         // Every GCC and Clang since 3 has a name for it.
@@ -91,7 +114,7 @@ impl Maker {
         } else {
             ("", "")
         };
-        let plain = Language { size, never, ..PLAIN };
+        let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 

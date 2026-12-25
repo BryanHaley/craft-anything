@@ -73,6 +73,9 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         wanted: BTreeSet::new(),
         budget: 4000,
     };
+    if r.picks {
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early);
+    }
     s.join_conditions();
     s.dominators = dominators(&s.b);
     s.joins = joins(&s.b);
@@ -89,11 +92,12 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     out
 }
 
-fn succs(o: &Out) -> Vec<usize> {
+pub fn succs(o: &Out) -> Vec<usize> {
     match o {
         Out::To(t) => vec![*t],
         Out::If(_, a, b) => vec![*a, *b],
         Out::Switch(_, t) => t.clone(),
+        Out::Pick(_, t, d) => t.iter().map(|x| x.1).chain([*d]).collect(),
         _ => Vec::new(),
     }
 }
@@ -337,6 +341,13 @@ impl Shaper<'_> {
             Out::Stop => None,
             Out::If(c, yes, no) => self.branch(b, c, (yes, no), around, out),
             Out::Switch(v, to) => self.a_switch(b, &v, &to, None, around, out),
+            Out::Pick(v, to, default) => {
+                let mut cases: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+                for (n, t) in to {
+                    cases.entry(t).or_default().push(n);
+                }
+                self.cases(b, v, cases, Some(default), around, out)
+            }
         }
     }
 
@@ -489,6 +500,11 @@ impl Shaper<'_> {
         if let Some(d) = default {
             cases.remove(&d);
         }
+        self.cases(b, value, cases, default, around, out)
+    }
+
+    /// Write a `switch` whose cases go to these blocks.
+    fn cases(&mut self, b: usize, value: Expr, cases: BTreeMap<usize, Vec<i64>>, default: Option<usize>, around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
         let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
         let mut order: Vec<usize> = cases.keys().copied().collect();

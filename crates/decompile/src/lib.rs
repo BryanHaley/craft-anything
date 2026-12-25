@@ -7,13 +7,17 @@ pub mod arrays;
 pub mod asm;
 pub mod compiler;
 pub mod copies;
+pub mod divide;
 pub mod facts;
 pub mod field;
 pub mod first;
 pub mod flow;
 pub mod front;
 pub mod guard;
+pub mod helpers;
 pub mod image;
+pub mod induction;
+pub mod jumps;
 pub mod laid;
 pub mod language;
 pub mod linked;
@@ -21,7 +25,9 @@ pub mod maker;
 pub mod moves;
 pub mod narrow;
 pub mod object;
+pub mod pairs;
 pub mod pcode;
+pub mod picks;
 pub mod print;
 pub mod program;
 pub mod raise;
@@ -42,6 +48,7 @@ pub mod tree;
 pub mod types;
 pub mod weave;
 pub mod which;
+pub mod words;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;
@@ -130,7 +137,7 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true };
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, habits: language::PLAIN.habits };
 
 const LEAKS: &str = "memory given back when a constructor fails";
 

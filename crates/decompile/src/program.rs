@@ -27,6 +27,8 @@ pub struct Program {
     /// Functions outside whose arguments aren't known.
     pub open: BTreeSet<u32>,
     pub functions: BTreeMap<u32, Function>,
+    /// Data reached from the small-data register: the compiler was told how few bytes it has.
+    pub small: BTreeSet<u32>,
     /// Places in code that something calls or keeps a pointer to.
     pub called: BTreeSet<u32>,
     /// What a library's function at an address is called, as its symbol table spells it.

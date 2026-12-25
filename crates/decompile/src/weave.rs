@@ -61,6 +61,11 @@ impl Weave {
         }
     }
 
+    /// The place a phi that has nothing going into it yet was made for.
+    pub fn waits(&self, phi: Id) -> Option<Loc> {
+        self.waiting.iter().flatten().find(|w| w.1 == phi).map(|w| w.0)
+    }
+
     pub fn size_of(&self, l: Loc) -> u32 {
         match l {
             Loc::Reg(r) => (self.width)(&self.s.regs, r),

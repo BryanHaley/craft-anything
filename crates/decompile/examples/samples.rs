@@ -27,7 +27,9 @@ struct Done {
 }
 
 fn first_line(s: &str) -> String {
-    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !l.trim().is_empty()));
+    // GCC before 3 only says where, and then what.
+    let idle = |l: &&str| l.trim().is_empty() || l.contains("In function") || l.contains("warning") || l.contains("::");
+    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !idle(l)));
     l.unwrap_or("").chars().take(200).collect()
 }
 
@@ -36,9 +38,24 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), maker.language(original.processor), &l) else {
-        return failed("no calling convention");
-    };
+    let language = maker.language(original.processor, flags);
+    // To see what each is worth: `HABITS=-tails,+rereads`.
+    let mut language = language;
+    for h in std::env::var("HABITS").unwrap_or_default().split(',') {
+        let on = h.starts_with('+');
+        let place = match h.trim_start_matches(['+', '-']) {
+            "tails" => &mut language.habits.tails,
+            "turns" => &mut language.habits.turns,
+            "counts" => &mut language.habits.counts,
+            "reverses" => &mut language.habits.reverses,
+            "rereads" => &mut language.habits.rereads,
+            "spares" => &mut language.habits.spares,
+            "plain" => &mut language.habits.plain,
+            _ => continue,
+        };
+        *place = on;
+    }
+    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
@@ -163,6 +180,8 @@ fn watch() {
 }
 
 fn main() {
+    // One sample's work may start another's on the same stack.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let args: Vec<String> = std::env::args().skip(1).collect();
     watch();
     // Big functions go deep.
