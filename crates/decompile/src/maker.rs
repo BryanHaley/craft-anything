@@ -1,6 +1,7 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
+use crate::language::{Habits, Language, PLAIN, Places};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -72,6 +73,60 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// What it does with these flags that tells what its code came from.
+    pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
+        let is = |n: &str| self.id.contains(n);
+        let ido = self.family == "ido" || self.id.starts_with("ido");
+        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || is("clang");
+        let has = |l: &str| flags.iter().any(|f| f == l);
+        let places = match processor {
+            _ if ido => Places::Down,
+            "mips" | "mipsel" | "mipsee" if gcc => Places::Up,
+            _ => Places::Unknown,
+        };
+        // Compiled small samples say so for each: GCC's later scheduler, as Sony had it.
+        let last_store = match () {
+            () if !(has("-O2") || has("-O3")) || !(self.id.starts_with("ee-gcc") || self.id.starts_with("psp-gcc")) => 0,
+            () if self.id.starts_with("ee-gcc3") => 2,
+            () => 1,
+        };
+        Habits {
+            rereads: ido,
+            spares: ido,
+            numbers: ido,
+            last_store,
+            returns: processor.starts_with("mips"),
+            turns: ido,
+            counts: ido,
+            places,
+            plain: !flags.iter().any(|f| optimises(f)),
+            tails: gcc && !has("-O0"),
+            reverses: gcc && !is("clang") && !has("-O0") && !has("-O1"),
+        }
+    }
+
+    /// How it takes C, for a processor's code.
+    pub fn language(&self, processor: &str, flags: &[String]) -> Language {
+        let wide = matches!(processor, "x64" | "arm64");
+        let visual = self.family == "msvc" || self.id.starts_with("msvc");
+        // Every GCC and Clang since 3 has a name for it.
+        let size = match (visual, wide) {
+            (true, true) => "unsigned __int64",
+            (false, true) => "__SIZE_TYPE__",
+            _ => "unsigned int",
+        };
+        let never = if visual {
+            // Known since Visual C++ 6.
+            if self.id.starts_with("msvc4") || self.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
+        } else if ["gcc", "clang", "agbcc"].iter().any(|n| self.id.contains(n)) {
+            ("", " __attribute__((noreturn))")
+        } else {
+            ("", "")
+        };
+        let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
+        if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
+    }
+
     fn is_linux(&self) -> bool {
         self.host == "wsl"
     }
@@ -135,7 +190,7 @@ impl Maker {
     }
 
     /// Link objects into a program, or a shared library: what the linker said, when it made none.
-    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], work: &Path) -> Result<Vec<u8>, String> {
+    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], more: &[String], work: &Path) -> Result<Vec<u8>, String> {
         let Some(line) = &self.link else { return Err("its description has no linker".into()) };
         let dir = work.join(format!("k{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -154,8 +209,14 @@ impl Maker {
         }
         if shared {
             // The compiler's driver comes first; what follows is the linker's.
-            args.push(if self.id.starts_with("msvc") { "/LD".into() } else { "-shared".into() });
+            if self.id.starts_with("msvc") {
+                args.extend(["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED"].map(String::from));
+            } else {
+                // What it needs of the system's is for whoever loads it to find.
+                args.extend(["-shared", "-nostdlib"].map(String::from));
+            }
         }
+        args.extend(more.iter().cloned());
         let commands = [vec![args]];
         let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
@@ -198,7 +259,7 @@ impl Maker {
         for (k, c) in commands.iter().enumerate() {
             let line: Vec<String> = c.iter().map(|a| a.iter().map(|x| quoted(x)).collect::<Vec<_>>().join(" ")).collect();
             script.push_str(&format!("({}) > u{k}.log 2>&1 &\n", line.join(" && ")));
-            if k % 4 == 3 {
+            if k % 3 == 2 {
                 script.push_str("wait\n");
             }
         }
@@ -218,5 +279,15 @@ impl Maker {
     /// The Linux folder that stands for a Windows one while its files are compiled.
     fn apart(dir: &Path) -> String {
         format!("/tmp/craft-{}", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+}
+
+/// Whether a flag turns optimisation on, in any of the ways compilers spell it.
+fn optimises(flag: &str) -> bool {
+    let f = flag.trim_start_matches(['-', '/']);
+    let level = |l: &str| l.is_empty() || l.starts_with(['1', '2', '3', 's', 'z', 'x', 't', 'g', 'f']);
+    match f.strip_prefix("optimize=") {
+        Some(l) => l != "0",
+        None => f == "opt" || f.strip_prefix(['O', 'o']).is_some_and(level),
     }
 }

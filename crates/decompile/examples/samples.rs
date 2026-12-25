@@ -7,12 +7,15 @@ mod running;
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Habits, Language, PLAIN, Places};
+use craft_anything_decompile::linked;
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::rest;
+use craft_anything_platform::sync::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 struct Done {
     name: String,
@@ -35,37 +38,7 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
-    // Every GCC and Clang since 3 has a name for it.
-    let size = match (maker.family.as_str(), original.processor) {
-        ("msvc", "x64" | "arm64") => "unsigned __int64",
-        (_, "x64" | "arm64") => "__SIZE_TYPE__",
-        _ => "unsigned int",
-    };
-    let never = if maker.family == "msvc" || maker.id.starts_with("msvc") {
-        // Known since Visual C++ 6.
-        if maker.id.starts_with("msvc4") || maker.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
-    } else if maker.id.contains("gcc") || maker.id.contains("clang") || maker.id.contains("agbcc") {
-        ("", " __attribute__((noreturn))")
-    } else {
-        ("", "")
-    };
-    let language = if maker.int64 {
-        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
-    } else {
-        Language { size, never, ..PLAIN }
-    };
-    let plain = !flags.iter().any(|f| f.starts_with("-O") && f != "-O0");
-    let any_mips = original.processor.starts_with("mips");
-    // Compiled small samples say so for each (GCC's later instruction scheduler).
-    let scheduled = flags.iter().any(|f| f == "-O2" || f == "-O3");
-    let last_store = match maker.id.as_str() {
-        i if !scheduled || !(i.starts_with("ee-gcc") || i.starts_with("psp-gcc")) => 0,
-        i if i.starts_with("ee-gcc3") => 2,
-        _ => 1,
-    };
-    let ido = maker.family == "ido" || maker.id.starts_with("ido");
-    let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
-    let language = Language { habits: Habits { last_store, rereads: ido, spares: ido, numbers: ido, tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, plain, places: if ido { Places::Down } else if gcc && any_mips { Places::Up } else { Places::Unknown }, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
+    let language = maker.language(original.processor, flags);
     // To see what each is worth: `HABITS=-tails,+rereads`.
     let mut language = language;
     for h in std::env::var("HABITS").unwrap_or_default().split(',') {
@@ -84,7 +57,10 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
         *place = on;
     }
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
+    busy().retain(|b| b.0 != file);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
     let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
@@ -142,11 +118,11 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
     let kept_count = kept.len();
     let said = rest::object(original, &kept, &wanted).and_then(|o| {
         objects.push(o);
-        maker.link(&objects, true, flags, &out.join("work"))
+        maker.link(&objects, true, flags, &[], &out.join("work"))
     });
     // One that isn't whole without others can't be linked alone, the original either.
     let said = said.map_err(|e| {
-        if maker.link(std::slice::from_ref(bytes), true, flags, &out.join("work")).is_ok() { e } else { "the original doesn't link alone either".into() }
+        if maker.link(std::slice::from_ref(bytes), true, flags, &[], &out.join("work")).is_ok() { e } else { "the original doesn't link alone either".into() }
     });
     let why = match said {
         Ok(b) => format!("links: {} bytes, {kept_count} functions as they were", b.len()),
@@ -155,10 +131,62 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
     done.push(Done { name: "(whole)".into(), near: None, does: None, why });
 }
 
+/// Link a sample, and read what came out with its own names only for saying which function is which.
+fn together(maker: &Maker, object: &Vec<u8>, shared: bool, flags: &[String], out: &Path) -> Result<Vec<Laid>, String> {
+    // Windows' files have only the names they offer.
+    let offered = |l: &Laid| l.functions.iter().filter(|f| !f.local).map(|f| format!("/EXPORT:{}", f.name.trim_start_matches('_'))).collect::<Vec<_>>();
+    let more: Vec<String> = if maker.id.starts_with("msvc") { laid::read(object)?.iter().flat_map(offered).collect() } else { Vec::new() };
+    let bytes = maker.link(std::slice::from_ref(object), shared, flags, &more, &out.join("work"))?;
+    let named = linked::read(&bytes, true)?;
+    let l = lifter(mode(&named.laid)).ok_or("no processor definition")?;
+    let names: std::collections::BTreeMap<u32, String> = named.laid.functions.iter().map(|f| (f.at, f.name.clone())).collect();
+    let mut found = linked::read(&bytes, false)?.functions(&l);
+    let own: Vec<&laid::Named> = laid::read(object)?
+        .iter()
+        .flat_map(|l| l.functions.clone())
+        .map(|f| f.name)
+        .filter_map(|n| named.laid.functions.iter().find(|f| f.name == n || format!("_{}", f.name) == n))
+        .collect();
+    let right = own.iter().filter(|f| found.functions.iter().any(|g| g.at == f.at)).count();
+    let _ = std::fs::write(out.join("found.txt"), format!("{right} of {} functions found, {} in all\n", own.len(), found.functions.len()));
+    // Those the linker brought aren't the sample's.
+    found.functions.retain_mut(|f| {
+        let name = names.get(&f.at).filter(|n| own.iter().any(|o| o.name == **n));
+        f.name = name.cloned().unwrap_or_default();
+        name.is_some()
+    });
+    Ok(vec![found])
+}
+
+/// Files being decompiled, and since when.
+static BUSY: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn busy() -> MutexGuard<'static, Vec<(String, Instant)>> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// End the whole run when a file takes longer than any should: a loop that never ends would keep
+/// a processor busy until someone noticed.
+fn watch() {
+    let most = std::env::var("SAMPLES_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some((file, _)) = busy().iter().find(|b| b.1.elapsed() > Duration::from_secs(most)) {
+                println!("stuck: decompiling {file} took more than {most} s, so the run was ended");
+                std::process::exit(3);
+            }
+        }
+    });
+}
+
 fn main() {
     // One sample's work may start another's on the same stack.
     let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    watch();
+    // Big functions go deep.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let [manifest, out, flags, samples @ ..] = &args[..] else {
         eprintln!("samples <manifest.json> <out folder> \"<flags>\" <sample>...");
         std::process::exit(2);
@@ -176,6 +204,8 @@ fn main() {
     let units: Vec<Unit> =
         samples.iter().filter_map(|s| Some(Unit { text: std::fs::read_to_string(s).ok()?, cpp: Path::new(s).extension().is_some_and(|e| e != "c") })).collect();
     let objects = maker.compile(&units, &all, &out.join("work"));
+    // As part of a linked file, with no names but those others can ask for.
+    let linked = std::env::var("SAMPLES_AS").ok();
     let results: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
@@ -185,7 +215,7 @@ fn main() {
             let _ = std::fs::create_dir_all(&folder);
             let done = match o {
                 Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
-                Ok(b) => match laid::read(&b) {
+                Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
                     Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample's object can't be read: {e}") }],
                     Ok(list) => list.iter().flat_map(|l| one(&maker, l, &b, &own, &folder)).collect(),
                 },

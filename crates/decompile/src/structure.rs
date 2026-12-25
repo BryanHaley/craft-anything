@@ -504,7 +504,15 @@ impl Shaper<'_> {
     }
 
     /// Write a `switch` whose cases go to these blocks.
-    fn cases(&mut self, b: usize, value: Expr, cases: BTreeMap<usize, Vec<i64>>, default: Option<usize>, around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {
+    fn cases(
+        &mut self,
+        b: usize,
+        value: Expr,
+        cases: BTreeMap<usize, Vec<i64>>,
+        default: Option<usize>,
+        around: &Around,
+        out: &mut Vec<Stmt>,
+    ) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
         let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
         let mut order: Vec<usize> = cases.keys().copied().collect();

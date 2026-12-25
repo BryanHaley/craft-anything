@@ -1,10 +1,10 @@
 //! From linked P-code to statements: which values are written where they're used and which are
 //! variables, and which values share a variable.
 
-use crate::facts::Helper;
 use crate::copies::apart as place_of;
-use crate::language::Habits;
+use crate::facts::Helper;
 use crate::guard::{Act, Guard, Place, part_of_this};
+use crate::language::Habits;
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
@@ -606,7 +606,12 @@ impl<'a> Raise<'a> {
                     && let Kind::Op(OpCode::Float(o)) = n.kind
                     && o != FloatOp::IntToFloat
                 {
-                    todo.extend(n.ins.iter().copied().filter(|i| matches!(self.s.node(*i).kind, Kind::Load | Kind::Entry(_) | Kind::Phi | Kind::Gave(_) | Kind::Const(_))));
+                    todo.extend(
+                        n.ins
+                            .iter()
+                            .copied()
+                            .filter(|i| matches!(self.s.node(*i).kind, Kind::Load | Kind::Entry(_) | Kind::Phi | Kind::Gave(_) | Kind::Const(_))),
+                    );
                 }
             }
         }
@@ -719,7 +724,11 @@ impl<'a> Raise<'a> {
                 false
             }
             Kind::Load
-                if self.choices.habits.rereads && points.len() > 1 && !phi && !matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_)) && points.iter().all(|p| self.quiet(id, *p)) =>
+                if self.choices.habits.rereads
+                    && points.len() > 1
+                    && !phi
+                    && !matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_))
+                    && points.iter().all(|p| self.quiet(id, *p)) =>
             {
                 false
             }
@@ -1329,7 +1338,8 @@ impl<'a> Raise<'a> {
     fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr, n: &Node) -> Expr {
         // One that was widened to be compared is widened by the language as well.
         if self.s.code.is_empty() && s == IntSign::Signed {
-            let widened = |e: &Expr, k: usize| e.ty(&self.vars).size() < self.node(n.ins[k]).size;
+            let spread = |k: usize| self.node(n.ins[k]).kind != Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned)));
+            let widened = |e: &Expr, k: usize| e.ty(&self.vars).size() < self.node(n.ins[k]).size && !spread(k);
             let (x, y) = (widened(&a, 0), widened(&b, 1));
             let (a, b) = (if x { a } else { self.signed(a) }, if y { b } else { self.signed(b) });
             // In code as it was written, what's first in it is worked out first.
@@ -1382,7 +1392,11 @@ impl<'a> Raise<'a> {
 
     /// Two sides as the source had them, where the compiler doesn't keep their order.
     fn turned(&self, o: Bin, a: Expr, b: Expr) -> Expr {
-        if !self.choices.habits.turns || !matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) || a.ty(&self.vars).is_float() || b.ty(&self.vars).is_float() {
+        if !self.choices.habits.turns
+            || !matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+            || a.ty(&self.vars).is_float()
+            || b.ty(&self.vars).is_float()
+        {
             return Expr::bin(o, a, b);
         }
         let leaf = |e: &Expr| matches!(e, Expr::Var(_)) || matches!(e, Expr::At(_, p) if matches!(**p, Expr::Local(_, 0)));

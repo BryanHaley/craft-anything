@@ -5,7 +5,6 @@
 use crate::image::Image;
 use crate::pcode::{BoolOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode};
 
-
 /// Whether a word is the trap taken when a number is divided by zero, or too big a quotient:
 /// `break` or `teq` with one of the two codes, wherever the assembler puts it.
 fn check(w: u32) -> bool {
@@ -112,8 +111,8 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
 /// A MIPS register by its number.
 fn register(lifter: &Lifter, n: u32) -> Option<Varnode> {
     const NAMES: [&str; 32] = [
-        "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
-        "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra",
+        "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8",
+        "t9", "k0", "k1", "gp", "sp", "s8", "ra",
     ];
     lifter.register(NAMES.get(n as usize)?)
 }
@@ -163,8 +162,7 @@ pub fn unaligned(image: &Image, lifter: &Lifter, at: u32, (from, to): (u32, u32)
     let addr = u64::from(at);
     let part = |v: Varnode, size: u32| Varnode { offset: if lifter.processor.big_endian { v.offset + u64::from(v.size - size) } else { v.offset }, size, ..v };
     let place = unique(0, 4);
-    let mut out =
-        vec![Op { addr, code: OpCode::Int(IntOp::Add), out: Some(place), ins: vec![part(base, 4), number(u64::from(start as u32), 4)] }];
+    let mut out = vec![Op { addr, code: OpCode::Int(IntOp::Add), out: Some(place), ins: vec![part(base, 4), number(u64::from(start as u32), 4)] }];
     if store {
         out.push(Op { addr, code: OpCode::Store, out: None, ins: vec![place, part(rt, size)] });
     } else if rt.size > size {

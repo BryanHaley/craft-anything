@@ -3,6 +3,7 @@
 
 pub mod abi;
 pub mod any;
+pub mod arrays;
 pub mod asm;
 pub mod compiler;
 pub mod copies;
@@ -19,6 +20,7 @@ pub mod induction;
 pub mod jumps;
 pub mod laid;
 pub mod language;
+pub mod linked;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
@@ -42,9 +44,11 @@ pub mod signs;
 pub mod split;
 pub mod ssa;
 pub mod structure;
+pub mod style;
 pub mod tree;
 pub mod types;
 pub mod weave;
+pub mod which;
 pub mod words;
 
 use guard::{Act, Guard, Place};

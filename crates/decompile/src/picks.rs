@@ -86,7 +86,11 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     }
     let sets = |k: usize| early.get(&k).map_or(&[][..], |l| l);
     // Only what's set for one of the ways on is done in a test after the first.
-    let only = |k: usize, from: usize| b[k].body[from..].iter().all(|s| matches!(s, Stmt::Set(v, e) if sets(k).iter().any(|x| x.1 == *v) && matches!(e, Expr::Num(..) | Expr::Var(_)) && Expr::Var(*v) != x));
+    let only = |k: usize, from: usize| {
+        b[k].body[from..]
+            .iter()
+            .all(|s| matches!(s, Stmt::Set(v, e) if sets(k).iter().any(|x| x.1 == *v) && matches!(e, Expr::Num(..) | Expr::Var(_)) && Expr::Var(*v) != x))
+    };
     let (mut tests, mut todo) = (BTreeSet::from([h]), succs(&b[h].out));
     while let Some(k) = todo.pop() {
         if tests.contains(&k) || b[k].preds.iter().any(|p| !tests.contains(p)) || k == 0 || !only(k, 0) {
@@ -119,7 +123,13 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
         let (mut at, mut done) = (h, Vec::new());
         for _ in 0..200 {
             let next = match &b[at].out {
-                Out::If(c, yes, no) => if value(c, &x, v)?.0 != 0 { *yes } else { *no },
+                Out::If(c, yes, no) => {
+                    if value(c, &x, v)?.0 != 0 {
+                        *yes
+                    } else {
+                        *no
+                    }
+                }
                 Out::To(t) => *t,
                 _ => return None,
             };
@@ -170,8 +180,9 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
         }
     }
     let kinds: BTreeSet<usize> = cases.values().map(|c| c.0).collect();
-    // One way for all of them is a condition with several parts.
-    if cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 {
+    // One way for all of them is a condition with several parts, and so is a long run of numbers
+    // that few tests tell from the rest.
+    if cases.len() < 2 || kinds.len() < 2 && cases.len() < 4 || kinds.len() < 3 && cases.len() > 4 * ifs {
         return None;
     }
     let mut made: Vec<((usize, Vec<Stmt>), usize)> = Vec::new();

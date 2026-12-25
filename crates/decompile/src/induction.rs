@@ -66,11 +66,16 @@ fn base(s: &mut Ssa, first: Id, start: Id, by: i64) -> Option<Id> {
 pub fn index(s: &mut Ssa, code: &Code) {
     for head in 1..code.blocks.len().min(s.blocks.len()) {
         let [a, b] = s.blocks[head].preds[..] else { continue };
-        let (enter, back) = if a < head && b >= head { (0, 1) } else if b < head && a >= head { (1, 0) } else { continue };
+        let (enter, back) = if a < head && b >= head {
+            (0, 1)
+        } else if b < head && a >= head {
+            (1, 0)
+        } else {
+            continue;
+        };
         let before = s.blocks[head].preds[enter];
         // Only entered past a test.
-        let guarded = matches!(s.blocks[before].end, End::To(_))
-            && matches!(s.blocks[before].preds[..], [g] if matches!(s.blocks[g].end, End::If { .. }));
+        let guarded = matches!(s.blocks[before].end, End::To(_)) && matches!(s.blocks[before].preds[..], [g] if matches!(s.blocks[g].end, End::If { .. }));
         if !guarded {
             continue;
         }
@@ -93,9 +98,8 @@ pub fn index(s: &mut Ssa, code: &Code) {
             let k = p.by / i.by;
             let Some(from) = base(s, p.first, i.first, k) else { continue };
             let next = s.resolve(s.node(p.phi).ins[back]);
-            let live = s.live();
-            for u in 0..live.len() {
-                if !live[u] || u as Id == next || u as Id == p.phi || s.resolve(u as Id) != u as Id {
+            for (u, live) in s.live().into_iter().enumerate() {
+                if !live || u as Id == next || u as Id == p.phi || s.resolve(u as Id) != u as Id {
                     continue;
                 }
                 for j in 0..s.nodes[u].ins.len() {

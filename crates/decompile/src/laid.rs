@@ -5,7 +5,8 @@ use crate::field::{Form, Order, coff, elf};
 use crate::image::{Image, Section};
 use object::read::archive::ArchiveFile;
 use object::{
-    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
+    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind,
+    SymbolKind,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -73,7 +74,7 @@ pub struct Laid {
     pub thumb: BTreeMap<u32, bool>,
 }
 
-fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
     // The library that reads the file has no name for this one.
     if f.format() == BinaryFormat::Elf && (Order { big: !f.is_little_endian() }).get(bytes, 18, 2) == Some(u64::from(object::elf::EM_SH)) {
         return Some(if f.is_little_endian() { "shel" } else { "sh" });

@@ -100,6 +100,13 @@ struct Outcome {
     memory: Vec<u8>,
 }
 
+/// The text at an address, or the first bytes there, as one number that stands for it.
+fn said(uc: &Unicorn<'_, Seen>, at: u64) -> u64 {
+    let b = uc.mem_read_as_vec(at, 64).or_else(|_| uc.mem_read_as_vec(at, 8)).unwrap_or_default();
+    let text = b.iter().position(|c| *c == 0).unwrap_or(8.min(b.len()));
+    b[..text.max(1).min(b.len())].iter().fold(0x1_0000_0000 | 0x811c_9dc5, |h, c| (h ^ u64::from(*c)).wrapping_mul(0x0100_0193) | 1 << 40)
+}
+
 /// Numbers that look random and are the same every time.
 fn next(x: &mut u64) -> u64 {
     *x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -191,6 +198,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
     let counts: std::collections::BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
     let odd = u64::from(thumb);
+    // Where numbers and text that never change are kept, in both objects.
+    let own = sections.iter().filter(|s| !s.writable && !s.code && s.name != "outside").map(|s| (u64::from(s.va), u64::from(s.va + s.size)));
+    let theirs = made.iter().filter(|s| u64::from(s.0) != page(u64::from(start))).map(|s| (u64::from(s.0), u64::from(s.0) + s.1.len() as u64));
+    let constants: Vec<(u64, u64)> = own.chain(theirs).collect();
     let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a)).collect();
     uc.add_code_hook(1, 0, move |uc, at, _| {
         uc.get_data_mut().steps += 1;
@@ -211,8 +222,11 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
             return;
         }
         let n = counts.get(&(at as u32)).copied().unwrap_or(0);
-        let given =
+        let given: Vec<u64> =
             (0..n).map(|k| arguments.get(k).map_or_else(|| read(uc, sp + word * (k as u64 + 1)), |r| uc.reg_read(*r).unwrap_or(0)) & 0xffff_ffff).collect();
+        // A constant of the made object's own is somewhere else than the original's: what's there
+        // is what counts.
+        let given = given.into_iter().map(|v| if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v }).collect();
         let d = uc.get_data_mut();
         d.calls.push((at as u32, given));
         if never.contains(&at) {

@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 
 const AT: u32 = 0x0040_1000;
 
@@ -61,7 +61,11 @@ fn a_wide_copy_is_one_assignment() {
 }
 
 fn mips(words: &[u32]) -> String {
-    source("mips", true, &words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>())
+    let l = lifter("mips").expect("a processor");
+    let language = Language { habits: Habits { returns: true, ..Habits::default() }, ..PLAIN };
+    let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
 }
 
 const RETURN: u32 = 0x03e0_0008;
@@ -109,4 +113,26 @@ fn a_call_is_written_once() {
     let s = source("x64", false, &code);
     let body = s.split_once('{').map_or("", |b| b.1);
     assert_eq!(body.matches("sub_").count(), 2, "{s}");
+}
+
+fn signs(code: &[u8]) -> craft_anything_decompile::signs::Signs {
+    let l = lifter("x86").expect("a processor");
+    Any::new(laid("x86", false, code), None, PLAIN, &l).expect("a convention").signs(AT, &l)
+}
+
+/// A jump hidden as a return is read as the jump it is, and said to have been hidden.
+#[test]
+fn a_hidden_jump_is_a_jump() {
+    // push 0x401007; ret; int 0x99; mov eax, 5; ret
+    let code = [0x68, 0x08, 0x10, 0x40, 0x00, 0xc3, 0xcd, 0x99, 0xb8, 5, 0, 0, 0, 0xc3];
+    assert!(source("x86", false, &code).contains("return 5;"));
+    assert!(!signs(&code).shield.is_empty());
+}
+
+/// A plain function shows no signs of anything.
+#[test]
+fn a_plain_function_has_no_signs() {
+    // mov eax, [esp+4]; imul eax, eax, 7; test eax, eax; jne +2; dec eax; nop; ret
+    let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
+    assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
 }

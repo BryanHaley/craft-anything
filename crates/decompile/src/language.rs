@@ -38,6 +38,8 @@ pub struct Habits {
     /// Of the stores at the end through one pointer, the last, which is the last to need it, is done
     /// at this place among them, counted from one. Zero when they keep their order.
     pub last_store: u8,
+    /// Each way back is put where it's written, so a value kept for one way out at the end shows.
+    pub returns: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
 }
@@ -74,7 +76,19 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, numbers: false, last_store: 0, plain: false },
+    habits: Habits {
+        tails: false,
+        turns: false,
+        counts: false,
+        reverses: false,
+        places: Places::Unknown,
+        rereads: false,
+        spares: false,
+        numbers: false,
+        last_store: 0,
+        returns: false,
+        plain: false,
+    },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -88,7 +102,19 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, numbers: false, last_store: 0, plain: false },
+    habits: Habits {
+        tails: false,
+        turns: false,
+        counts: false,
+        reverses: false,
+        places: Places::Unknown,
+        rereads: false,
+        spares: false,
+        numbers: false,
+        last_store: 0,
+        returns: false,
+        plain: false,
+    },
 };
 
 impl Language {
