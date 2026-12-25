@@ -1,5 +1,5 @@
 //! Functions a compiler calls for arithmetic its processor has no instruction for. The source has
-//! only an operator there. By name, as the libraries of GCC and SGI's compilers have them.
+//! only an operator there. By name, as the libraries of GCC, ARM and SGI's compilers have them.
 
 use crate::pcode::{FloatOp, IntOp, IntSign, OpCode};
 
@@ -9,13 +9,18 @@ pub struct Does {
     pub op: OpCode,
     pub takes: &'static [u32],
     pub gives: u32,
-    /// Gives a number that compares with zero as the two arguments compare; and whether they go
-    /// into the operation the other way round.
-    pub order: Option<bool>,
+    /// Gives a number that compares with zero as the two arguments compare.
+    pub order: bool,
+    /// The arguments go into the operation the other way round.
+    pub turned: bool,
+    /// What it leaves after its result: the remainder of a division.
+    pub also: Option<OpCode>,
+    /// Its argument has no sign, which the operation by itself doesn't say.
+    pub unsigned: bool,
 }
 
 const fn does(op: OpCode, takes: &'static [u32], gives: u32) -> Option<Does> {
-    Some(Does { op, takes, gives, order: None })
+    Some(Does { op, takes, gives, order: false, turned: false, also: None, unsigned: false })
 }
 
 /// What the function of that name does; the underscores before it are the format's own business.
@@ -23,6 +28,9 @@ pub fn helper(name: &str) -> Option<Does> {
     use FloatOp::{Add, Divide, FloatToFloat, IntToFloat, Multiply, Subtract, Truncate};
     use IntSign::{Signed, Unsigned};
     let name = name.trim_start_matches('_');
+    if let Some(n) = name.strip_prefix("aeabi_") {
+        return arm(n);
+    }
     // The two sizes of fraction GCC has names for, and those of the PlayStation 2's library.
     for (kind, n, pair, old) in [("sf", 4, &[4, 4], "fp"), ("df", 8, &[8, 8], "dp")] {
         let Some(rest) = name.strip_suffix(&format!("{kind}3")).or_else(|| name.strip_prefix(old)) else { continue };
@@ -48,13 +56,20 @@ pub fn helper(name: &str) -> Option<Does> {
         if op == FloatOp::Negate {
             return does(OpCode::Float(op), &takes[..1], takes[0]);
         }
-        return Some(Does { op: OpCode::Float(op), takes, gives: 4, order: Some(turned) });
+        return does(OpCode::Float(op), takes, 4).map(|d| Does { order: true, turned, ..d });
     }
     match name {
         "floatsisf" => does(OpCode::Float(IntToFloat), &[4], 4),
         "floatsidf" | "litodp" => does(OpCode::Float(IntToFloat), &[4], 8),
         "floatdisf" => does(OpCode::Float(IntToFloat), &[8], 4),
         "floatdidf" | "ll_to_d" => does(OpCode::Float(IntToFloat), &[8], 8),
+        "floatunsisf" => does(OpCode::Float(IntToFloat), &[4], 4).map(|d| Does { unsigned: true, ..d }),
+        "floatunsidf" => does(OpCode::Float(IntToFloat), &[4], 8).map(|d| Does { unsigned: true, ..d }),
+        "mulsi3" => does(OpCode::Int(IntOp::Multiply), &[4, 4], 4),
+        "divsi3" => does(OpCode::Int(IntOp::Divide(Signed)), &[4, 4], 4),
+        "udivsi3" => does(OpCode::Int(IntOp::Divide(Unsigned)), &[4, 4], 4),
+        "modsi3" => does(OpCode::Int(IntOp::Remainder(Signed)), &[4, 4], 4),
+        "umodsi3" => does(OpCode::Int(IntOp::Remainder(Unsigned)), &[4, 4], 4),
         "fixsfsi" => does(OpCode::Float(Truncate), &[4], 4),
         "fixdfsi" | "dptoli" => does(OpCode::Float(Truncate), &[8], 4),
         "extendsfdf2" | "fptodp" => does(OpCode::Float(FloatToFloat), &[4], 8),
@@ -72,4 +87,60 @@ pub fn helper(name: &str) -> Option<Does> {
         "ull_rshift" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 8], 8),
         _ => None,
     }
+}
+
+/// The same for the names in ARM's own rules.
+fn arm(name: &str) -> Option<Does> {
+    use IntSign::{Signed, Unsigned};
+    for (kind, takes) in [("fcmp", &[4, 4]), ("dcmp", &[8, 8])] {
+        let Some(relation) = name.strip_prefix(kind) else { continue };
+        let (op, turned) = match relation {
+            "eq" => (FloatOp::Equal, false),
+            "lt" => (FloatOp::LessThan, false),
+            "le" => (FloatOp::LessThanOrEqual, false),
+            "gt" => (FloatOp::LessThan, true),
+            "ge" => (FloatOp::LessThanOrEqual, true),
+            _ => return None,
+        };
+        return does(OpCode::Float(op), takes, 4).map(|d| Does { turned, ..d });
+    }
+    let both = |sign, takes, gives| does(OpCode::Int(IntOp::Divide(sign)), takes, gives).map(|d| Does { also: Some(OpCode::Int(IntOp::Remainder(sign))), ..d });
+    helper(match name {
+        "idivmod" => return both(Signed, &[4, 4], 4),
+        "uidivmod" => return both(Unsigned, &[4, 4], 4),
+        "ldivmod" => return both(Signed, &[8, 8], 8),
+        "uldivmod" => return both(Unsigned, &[8, 8], 8),
+        "frsub" => return helper("subsf3").map(|d| Does { turned: true, ..d }),
+        "drsub" => return helper("subdf3").map(|d| Does { turned: true, ..d }),
+        "idiv" => "divsi3",
+        "uidiv" => "udivsi3",
+        "lmul" => "muldi3",
+        "llsl" => "ashldi3",
+        "llsr" => "lshrdi3",
+        "lasr" => "ashrdi3",
+        "fadd" => "addsf3",
+        "fsub" => "subsf3",
+        "fmul" => "mulsf3",
+        "fdiv" => "divsf3",
+        "dadd" => "adddf3",
+        "dsub" => "subdf3",
+        "dmul" => "muldf3",
+        "ddiv" => "divdf3",
+        "i2f" => "floatsisf",
+        "i2d" => "floatsidf",
+        "ui2f" => "floatunsisf",
+        "ui2d" => "floatunsidf",
+        "f2iz" => "fixsfsi",
+        "d2iz" => "fixdfsi",
+        "f2d" => "extendsfdf2",
+        "d2f" => "truncdfsf2",
+        _ => return None,
+    })
+}
+
+/// Whether names like these are of ARM code whose fractions of eight bytes have their upper half
+/// first, whatever the order of bytes: the way before the rules that gave the others their names.
+pub fn upper_first<'a>(mut names: impl Iterator<Item = &'a String>) -> bool {
+    let old = |n: &String| !n.trim_start_matches('_').starts_with("aeabi_");
+    names.any(|n| old(n) && helper(n).is_some_and(|d| matches!(d.op, OpCode::Float(_)) && (d.gives == 8 || d.takes.contains(&8))))
 }
