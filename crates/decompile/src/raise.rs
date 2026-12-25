@@ -168,7 +168,16 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
-    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves, outward: s.flags, short: choices.habits.late != Late::Never }
+    Raised {
+        source,
+        blocks,
+        edges,
+        early,
+        picks: s.code.is_empty(),
+        leaves: choices.habits.leaves,
+        outward: s.flags,
+        short: choices.habits.late != Late::Never,
+    }
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
@@ -1870,7 +1879,10 @@ impl<'a> Raise<'a> {
                 }
                 // Where neither way minds what the other one sets, all are set together.
                 let agrees = |v: &Var, e: &Expr| both.iter().all(|(w, x)| w != v || x == e);
-                if (self.s.apart || self.s.flags) && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
+                if (self.s.apart || self.s.flags)
+                    && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t))
+                    && sets.iter().all(|(v, e)| agrees(v, e))
+                {
                     if block.succs.len() > 1 {
                         self.early.entry(b).or_default().extend(sets.iter().map(|s| (*t, s.0)));
                     }

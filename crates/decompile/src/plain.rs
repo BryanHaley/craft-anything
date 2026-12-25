@@ -155,7 +155,13 @@ fn shifted(guard: &Expr, again: &Expr, body: &[Stmt]) -> bool {
     let more = |e: &Expr| match e {
         Expr::Bin(Bin::Lt, n, x) => match (&**n, &**x) {
             (Expr::Num(n, _), Expr::Var(v)) => Some((*n, *v)),
-            (Expr::Num(n, _), Expr::Cast(Ty::Int(4, false), x)) if matches!(**x, Expr::Var(_)) => if let Expr::Var(v) = **x { Some((*n, v)) } else { None },
+            (Expr::Num(n, _), Expr::Cast(Ty::Int(4, false), x)) if matches!(**x, Expr::Var(_)) => {
+                if let Expr::Var(v) = **x {
+                    Some((*n, v))
+                } else {
+                    None
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -277,11 +283,15 @@ fn counted_last(s: &Stmt) -> Option<Stmt> {
     if continues(inner) {
         return None;
     }
-    let at = inner.iter().position(|s| matches!(s, Stmt::Set(v, Expr::Bin(Bin::Add | Bin::Sub, a, n)) if **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _)) && uses(c, *v)))?;
+    let at = inner.iter().position(
+        |s| matches!(s, Stmt::Set(v, Expr::Bin(Bin::Add | Bin::Sub, a, n)) if **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _)) && uses(c, *v)),
+    )?;
     let Stmt::Set(v, _) = &inner[at] else { return None };
     let mut looked = false;
     crate::tree::each_expr(&inner[at + 1..], &mut |x| looked |= uses(x, *v));
-    crate::tree::each_stmt(&inner[at + 1..], &mut |s| looked |= matches!(s, Stmt::Set(x, _) if x == v) || matches!(s, Stmt::Break | Stmt::Return(_) | Stmt::Goto(_)));
+    crate::tree::each_stmt(&inner[at + 1..], &mut |s| {
+        looked |= matches!(s, Stmt::Set(x, _) if x == v) || matches!(s, Stmt::Break | Stmt::Return(_) | Stmt::Goto(_))
+    });
     if looked || at + 1 == inner.len() {
         return None;
     }
@@ -345,7 +355,11 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         })
     };
     // One that's set further up may still be what others are worked out from.
-    let above = || inner.iter().find_map(|s| if let Stmt::Set(v, _) = s { step(*v).filter(|s| s.1.abs() == 1 && uses(c, *v)).map(|(at, by)| (*v, at, None, by)) } else { None });
+    let above = || {
+        inner
+            .iter()
+            .find_map(|s| if let Stmt::Set(v, _) = s { step(*v).filter(|s| s.1.abs() == 1 && uses(c, *v)).map(|(at, by)| (*v, at, None, by)) } else { None })
+    };
     let (i, at, first, way) = counter(true).or_else(|| counter(false)).or_else(above)?;
     let mut changes = false;
     crate::tree::each_stmt(inner, &mut |s| changes |= matches!(s, Stmt::Store(..) | Stmt::CopyAll(..)));

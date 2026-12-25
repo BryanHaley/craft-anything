@@ -285,7 +285,9 @@ impl Ssa {
         let whole = if taken == 4_503_601_774_854_144.0 {
             let x = self.node(low).clone();
             match x.kind {
-                Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor)) | OpCode::Int(IntOp::Add)) if self.constant(x.ins[1]) == Some(0x8000_0000) => self.resolve(x.ins[0]),
+                Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor)) | OpCode::Int(IntOp::Add)) if self.constant(x.ins[1]) == Some(0x8000_0000) => {
+                    self.resolve(x.ins[0])
+                }
                 Kind::Const(c) => self.number(c ^ 0x8000_0000, 4, id),
                 _ => return None,
             }
@@ -372,7 +374,10 @@ impl Ssa {
     /// A sum's sign and whether it went over, together: the number was less than this.
     pub fn less_by_sum(&mut self, over: Id, sign: Id, id: Id) -> Option<Id> {
         let (o, s) = (self.node(over).clone(), self.node(sign).clone());
-        if o.kind != Kind::Op(OpCode::Int(IntOp::Carry(Signed))) || s.kind != Kind::Op(OpCode::Int(IntOp::LessThan(Signed))) || self.constant(s.ins[1]) != Some(0) {
+        if o.kind != Kind::Op(OpCode::Int(IntOp::Carry(Signed)))
+            || s.kind != Kind::Op(OpCode::Int(IntOp::LessThan(Signed)))
+            || self.constant(s.ins[1]) != Some(0)
+        {
             return None;
         }
         let (x, sum, size) = (self.resolve(o.ins[0]), self.node(s.ins[0]), self.node(o.ins[1]).size);

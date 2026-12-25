@@ -1503,7 +1503,8 @@ impl Build<'_> {
             let near = |l: &[Op]| l.iter().any(|o| o.addr == from && leaves(o));
             self.goes = near(&code.ops[k..code.ops.len().min(k + 40)]) || near(&code.ops[k.saturating_sub(40)..k]);
             let real = |o: &Op| {
-                matches!(o.code, OpCode::Float(_)) || o.out.is_some_and(|v| v.space == Space::Register && self.front.fractions.iter().any(|f| inside(f, v.offset as u32)))
+                matches!(o.code, OpCode::Float(_))
+                    || o.out.is_some_and(|v| v.space == Space::Register && self.front.fractions.iter().any(|f| inside(f, v.offset as u32)))
             };
             self.fraction = self.front.abi.flags && code.ops[k..].iter().take_while(|o| o.addr == from).any(real);
             // The way back that a call puts on the stack is the call's own.
