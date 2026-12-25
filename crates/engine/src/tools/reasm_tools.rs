@@ -570,6 +570,11 @@ fn link_argv(m: &Manifest, layout: Layout, lenient: bool) -> Vec<String> {
     if lenient {
         v.push("--noinhibit-exec".into());
     }
+    // LLVM's linker stops at twenty errors, and the names it leaves undefined are given their
+    // addresses from what it says: FDNY's sub_42f280 failed on two imports that came after them.
+    if Path::new(&m.linker).file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("lld")) {
+        v.push("--error-limit=0".into());
+    }
     // The relocations it applied, kept: a moved library's base relocations are written from them.
     if matches!(layout, Layout::Moved | Layout::Hybrid) {
         v.push("--emit-relocs".into());

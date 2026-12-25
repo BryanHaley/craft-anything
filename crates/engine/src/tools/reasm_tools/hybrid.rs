@@ -2418,7 +2418,7 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
             }
         }
         let mut slots = copies.clone();
-        for attempt in 0..2 {
+        for _ in 0..LINK_ROUNDS {
             let script = hybrid_script(&moved, &placed, &provide, &slots).map_err(ToolError::invalid)?;
             write(&folder.join(Layout::Hybrid.script()), script.as_bytes())?;
             built = build(folder, m, Layout::Hybrid, false, deadline, &cancel)?;
@@ -2426,16 +2426,18 @@ fn make(ctx: &mut Ctx<'_>, folder: &Path, m: &mut Manifest, rec: &Record, deadli
                 break;
             }
             let undefined = built.undefined.clone();
-            slots = import_slots(folder, m, &undefined);
-            slots.extend(decorated_slots(&undefined, &provide));
-            slots.extend(runtime_slots(folder, m, &undefined, &provide));
+            let mut found = import_slots(folder, m, &undefined);
+            found.extend(decorated_slots(&undefined, &provide));
+            found.extend(runtime_slots(folder, m, &undefined, &provide));
             if undefined.iter().any(|u| u == "__except_list") {
-                slots.push(("__except_list".into(), "0".into()));
+                found.push(("__except_list".into(), "0".into()));
             }
-            if attempt == 1 || slots.is_empty() {
+            // What a round found stays for the next, which may only then come to more.
+            found.retain(|(n, _)| !slots.iter().any(|(s, _)| s == n));
+            if found.is_empty() {
                 break;
             }
-            slots.extend(copies.iter().cloned());
+            slots.extend(found);
         }
     }
     let (sname, stext) = script_with(m, Layout::Hybrid, first);
@@ -2575,6 +2577,9 @@ fn placeholders_in(text: &str) -> Vec<String> {
 /// The names a link error says nothing defines.
 /// The original's import slots for the undefined `__imp_` names a link asked for: each name's
 /// function (without its decoration) looked up in the original's import table.
+/// The most times a link is tried again with addresses for the names the one before left undefined.
+const LINK_ROUNDS: usize = 4;
+
 /// The names an undefined `__imp_` name can have in the import table: as decorated (a DLL that
 /// exports `__fastcall` functions by their decoration: FDNY's exe imports `@gePath_Sample@12` from
 /// Genesis.dll, and its C failed to link on `__imp_@gePath_Sample@12`), else plain (`__imp__Sleep@4`
