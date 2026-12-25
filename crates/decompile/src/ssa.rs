@@ -901,35 +901,43 @@ impl Ssa {
 
     /// A comparison with zero of what a helper says two fractions compare as (see
     /// [`crate::helpers::Does::order`]): the fractions' own, and whether it's the opposite. The
-    /// helper's answer is kept as a comparison of two bytes, widened.
+    /// helper's answer is kept as a comparison of two bytes, widened, or of three when its sides were
+    /// turned: only the sign that its name says is sure to be right.
     fn ordered(&self, o: IntOp, ins: &[Id], consts: &[Option<u64>]) -> Option<(FloatOp, Vec<Id>, bool)> {
-        let order = |k: usize| -> Option<(FloatOp, Vec<Id>)> {
+        let order = |k: usize| -> Option<(FloatOp, bool, Vec<Id>)> {
             let n = self.node(ins[k]);
             let n = if n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) { self.node(n.ins[0]) } else { return None };
             match n.kind {
-                Kind::Op(OpCode::Float(f)) if n.size == 2 => Some((f, n.ins.iter().map(|i| self.resolve(*i)).collect())),
+                Kind::Op(OpCode::Float(f)) if matches!(n.size, 2 | 3) => Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect())),
                 _ => None,
             }
         };
-        let ((f, x), c, left) = match (order(0), order(1)) {
+        let ((f, turned, x), c, left) = match (order(0), order(1)) {
             (Some(a), _) => (a, (*consts.get(1)?)?, true),
             (_, Some(b)) => (b, (*consts.first()?)?, false),
             _ => return None,
         };
-        // Whether zero itself is let through.
-        let with = match (o, c, left) {
-            (IntOp::Equal | IntOp::NotEqual, 0, _) => {
-                return (f == FloatOp::Equal || f == FloatOp::NotEqual).then(|| (f, x, (o == IntOp::Equal) != (f == FloatOp::Equal)));
+        let c = signed(c, self.node(ins[0]).size);
+        // What it lets through of less, the same and more.
+        let lets = [-1, 0, 1].map(|r| {
+            let (a, b) = if left { (r, c) } else { (c, r) };
+            match o {
+                IntOp::Equal => a == b,
+                IntOp::NotEqual => a != b,
+                IntOp::LessThan(_) => a < b,
+                _ => a <= b,
             }
-            (IntOp::LessThan(_), 0, _) => false,
-            (IntOp::LessThan(_), 1, true) | (IntOp::LessThanOrEqual(_), 0, _) => true,
+        });
+        let own = match (f, turned) {
+            (FloatOp::Equal, _) => [false, true, false],
+            (FloatOp::NotEqual, _) => [true, false, true],
+            (FloatOp::LessThan, false) => [true, false, false],
+            (FloatOp::LessThan, true) => [false, false, true],
+            (FloatOp::LessThanOrEqual, false) => [true, true, false],
+            (FloatOp::LessThanOrEqual, true) => [false, true, true],
             _ => return None,
         };
-        match f {
-            FloatOp::LessThan => Some((f, x, with)),
-            FloatOp::LessThanOrEqual => Some((f, x, !with)),
-            _ => None,
-        }
+        if lets == own { Some((f, x, false)) } else { (lets == own.map(|l| !l)).then_some((f, x, true)) }
     }
 
     /// Whether two nodes are the same value: one node, or the same part of one.

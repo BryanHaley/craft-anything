@@ -4,7 +4,7 @@
 use crate::copies::apart as place_of;
 use crate::facts::Helper;
 use crate::guard::{Act, Guard, Place, part_of_this};
-use crate::language::Habits;
+use crate::language::{Habits, Late};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::program::Program;
 use crate::shape::{Convention, Gives, Proto, Shapes, Target};
@@ -74,6 +74,11 @@ pub struct Raised {
     /// Whether tests one after another are to be taken for a `switch`. The search for 32-bit Visual
     /// C++ has its own ways to them.
     pub picks: bool,
+    /// A way out of its own that a branch jumps to comes first in the source: it's put last because
+    /// it's done under the condition.
+    pub outward: bool,
+    /// Which side a short one goes on is told apart later ([`Habits::late`]).
+    pub short: bool,
     /// See [`Habits::leaves`].
     pub leaves: bool,
 }
@@ -163,7 +168,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
-    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves }
+    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves, outward: s.flags, short: choices.habits.late != Late::Never }
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
@@ -607,6 +612,12 @@ impl<'a> Raise<'a> {
                 {
                     // What fractions are made of are fractions, wherever they come from.
                     todo.extend(n.ins.iter().filter(|i| !matches!(self.s.nodes[**i as usize].kind, Kind::Const(_) | Kind::Op(_))));
+                }
+                if let (Kind::Call(c), true) = (&n.kind, self.s.flags)
+                    && let Some(k) = c.proto.name.as_deref().and_then(crate::library::known)
+                {
+                    let takes = k.takes(if self.p.wide { 8 } else { 4 });
+                    todo.extend(n.ins.iter().skip(1).zip(takes).filter(|(_, t)| t.is_float()).map(|(i, _)| *i));
                 }
                 // Where fractions go in whole numbers' registers, only what's done with one tells.
                 if (self.s.apart || self.s.flags)
@@ -1764,7 +1775,7 @@ impl<'a> Raise<'a> {
                         };
                         let mut to = self.value(n.ins[0]);
                         // Written as a plain number, which may be any other's place.
-                        if self.choices.habits.strict && self.looked_again(block, n) {
+                        if self.choices.habits.strict && !self.s.flags && self.looked_again(block, n) {
                             to = Expr::Cast(Ty::Int(if self.p.wide { 8 } else { 4 }, true), Box::new(to));
                         }
                         list.push((n.at, Stmt::Store(t, to, e, n.addr)));
@@ -1859,7 +1870,7 @@ impl<'a> Raise<'a> {
                 }
                 // Where neither way minds what the other one sets, all are set together.
                 let agrees = |v: &Var, e: &Expr| both.iter().all(|(w, x)| w != v || x == e);
-                if self.s.apart && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
+                if (self.s.apart || self.s.flags) && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
                     if block.succs.len() > 1 {
                         self.early.entry(b).or_default().extend(sets.iter().map(|s| (*t, s.0)));
                     }

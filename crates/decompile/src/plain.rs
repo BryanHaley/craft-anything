@@ -113,8 +113,8 @@ fn first_test(guard: &Expr, again: &Expr, sets: &[(Var, Expr)], body: &[Stmt]) -
     let guard = canon(guard);
     let mut entry = canon(again);
     let mut asked = guard.clone();
-    if entry == asked {
-        return Some(again.clone());
+    if entry == asked || shifted(&guard, &entry, body) {
+        return Some(if entry == asked { again.clone() } else { guard });
     }
     for (v, e) in sets.iter().rev() {
         entry = canon(&with(&entry, *v, e));
@@ -147,6 +147,29 @@ fn first_test(guard: &Expr, again: &Expr, sets: &[(Var, Expr)], body: &[Stmt]) -
         }
         _ => None,
     }
+}
+
+/// Whether `again` asks of a number, before it's shifted into the variable `guard` asks of, the same
+/// as that: `x >> 1 > 15` is `x > 31`.
+fn shifted(guard: &Expr, again: &Expr, body: &[Stmt]) -> bool {
+    let more = |e: &Expr| match e {
+        Expr::Bin(Bin::Lt, n, x) => match (&**n, &**x) {
+            (Expr::Num(n, _), Expr::Var(v)) => Some((*n, *v)),
+            (Expr::Num(n, _), Expr::Cast(Ty::Int(4, false), x)) if matches!(**x, Expr::Var(_)) => if let Expr::Var(v) = **x { Some((*n, v)) } else { None },
+            _ => None,
+        },
+        _ => None,
+    };
+    let (Some((n, v)), Some((m, w))) = (more(guard), more(again)) else { return false };
+    let mut found = false;
+    crate::tree::each_stmt(body, &mut |s| {
+        if let Stmt::Set(x, Expr::Bin(Bin::Shr, a, k)) = s
+            && let (Expr::Var(from), Expr::Num(k @ 1..32, _)) = (&**a, &**k)
+        {
+            found |= *x == v && *from == w && n >= 0 && m == ((n + 1) << k) - 1;
+        }
+    });
+    found
 }
 
 /// Whether something goes on with the loop whose body this is.
@@ -219,6 +242,14 @@ pub fn arrays(body: &mut Vec<Stmt>) {
     each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
+            if in_step(b, k).is_none()
+                && let Some(later) = counted_last(&b[k])
+            {
+                let before = std::mem::replace(&mut b[k], later);
+                if in_step(b, k).is_none() {
+                    b[k] = before;
+                }
+            }
             while let Some((at, v, e)) = in_step(b, k) {
                 let Stmt::Loop(_, c, inner) = &mut b[k] else { break };
                 let last = inner.iter().rposition(|s| matches!(s, Stmt::Set(x, _) if *x == v));
@@ -238,6 +269,26 @@ pub fn arrays(body: &mut Vec<Stmt>) {
             k += 1;
         }
     });
+}
+
+/// A loop with its counter's step after everything else, where nothing in between looks at it.
+fn counted_last(s: &Stmt) -> Option<Stmt> {
+    let Stmt::Loop(kind, c, inner) = s else { return None };
+    if continues(inner) {
+        return None;
+    }
+    let at = inner.iter().position(|s| matches!(s, Stmt::Set(v, Expr::Bin(Bin::Add | Bin::Sub, a, n)) if **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _)) && uses(c, *v)))?;
+    let Stmt::Set(v, _) = &inner[at] else { return None };
+    let mut looked = false;
+    crate::tree::each_expr(&inner[at + 1..], &mut |x| looked |= uses(x, *v));
+    crate::tree::each_stmt(&inner[at + 1..], &mut |s| looked |= matches!(s, Stmt::Set(x, _) if x == v) || matches!(s, Stmt::Break | Stmt::Return(_) | Stmt::Goto(_)));
+    if looked || at + 1 == inner.len() {
+        return None;
+    }
+    let mut inner = inner.clone();
+    let step = inner.remove(at);
+    inner.push(step);
+    Some(Stmt::Loop(kind.clone(), c.clone(), inner))
 }
 
 /// How much an expression grows when a variable does by one, if that's always the same.
@@ -293,7 +344,9 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
             }
         })
     };
-    let (i, at, first, way) = counter(true).or_else(|| counter(false))?;
+    // One that's set further up may still be what others are worked out from.
+    let above = || inner.iter().find_map(|s| if let Stmt::Set(v, _) = s { step(*v).filter(|s| s.1.abs() == 1 && uses(c, *v)).map(|(at, by)| (*v, at, None, by)) } else { None });
+    let (i, at, first, way) = counter(true).or_else(|| counter(false)).or_else(above)?;
     let mut changes = false;
     crate::tree::each_stmt(inner, &mut |s| changes |= matches!(s, Stmt::Store(..) | Stmt::CopyAll(..)));
     crate::tree::each_expr(inner, &mut |e| changes |= matches!(e, Expr::Call(_)));
@@ -324,6 +377,10 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         let Some(first) = first.filter(|_| !along) else { return Some((j, v, e.clone())) };
         // `e + (i - first) * by`, as far as `by` goes with the counter.
         let by = by * way;
+        // One that goes up while the counter goes down was the compiler's doing, or a pointer.
+        if way < 0 && by < 0 {
+            continue;
+        }
         let far = if by == 1 { Expr::Var(i) } else { Expr::bin(Bin::Mul, Expr::Var(i), Expr::num(by)) };
         let from = crate::raise::add(e.clone(), -first * by);
         return Some((j, v, if from == Expr::num(0) { far } else { Expr::bin(Bin::Add, from, far) }));

@@ -56,6 +56,9 @@ pub struct Abi {
     pub aligned: bool,
     /// A pointer to a function points to its address and what its registers must hold.
     pub described: bool,
+    /// A number of eight bytes is put in a register by another instruction than one of four, told
+    /// apart by the top bit.
+    pub halves: bool,
     /// Arithmetic is done on whole registers, whatever the number in them.
     pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
@@ -91,6 +94,7 @@ const BASE: Abi = Abi {
     aligned: false,
     described: false,
     whole: false,
+    halves: false,
     apart: false,
 };
 
@@ -240,6 +244,7 @@ pub const ABIS: &[Abi] = &[
         float: Some("q0"),
         kept: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
         link: Some("x30"),
+        halves: true,
         flags: true,
         word: 8,
         address: 8,

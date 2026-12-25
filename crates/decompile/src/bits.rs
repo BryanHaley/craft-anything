@@ -244,7 +244,7 @@ impl Ssa {
             return Some(self.derived(OpCode::Int(IntOp::Multiply), vec![x, by], size, id));
         }
         if op == OpCode::Float(FloatOp::Subtract) && size == 8 {
-            return self.from_whole(a, b, id);
+            return self.whole_made_fraction(a, b, id);
         }
         if op != OpCode::Int(IntOp::Bitwise(BoolOp::Or)) || size != 4 {
             return None;
@@ -270,7 +270,7 @@ impl Ssa {
 
     /// A whole number made a fraction by putting it in the lower half of 2 to the 52nd, and taking
     /// that off again: PowerPC has no instruction for it. One with a sign has 2 to the 31st added.
-    fn from_whole(&mut self, a: Id, b: Id, id: Id) -> Option<Id> {
+    fn whole_made_fraction(&mut self, a: Id, b: Id, id: Id) -> Option<Id> {
         let n = self.node(b);
         let taken = match (&n.kind, n.size) {
             (Kind::Const(c), 8) => f64::from_bits(*c),

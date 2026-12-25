@@ -391,6 +391,10 @@ fn find_fixes(
         let mut add = r.addend();
         if r.has_implicit_addend() || f.format() == BinaryFormat::Coff {
             add = form.held(order, &l.image.data, (start + offset) as usize).ok_or("a relocation outside its section")?;
+            // What such a file has in a branch is counted from the section's start.
+            if family == "powerpc64" && l.coff && matches!(form, Form::Branch { .. }) {
+                add += i64::from(offset);
+            }
             if family == "mips" {
                 match form {
                     Form::High { .. } => {
@@ -416,7 +420,7 @@ fn find_fixes(
                 }
             }
         }
-        upper = Some(at).filter(|_| matches!(form, Form::High { .. }));
+        upper = matches!(form, Form::High { .. }).then_some(at);
         l.fixes.insert(at, Fix { at, form, kind, name, symbol, add, slot });
     }
     Ok(())

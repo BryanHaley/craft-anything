@@ -112,7 +112,7 @@ impl Maker {
             spares: ido,
             leaves: !processor.starts_with("mips"),
             last: !gcc || clang || since([3, 0]),
-            echoes: visual,
+            echoes: visual || clang,
             turns: ido,
             counts: ido,
             places,

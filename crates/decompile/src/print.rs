@@ -357,7 +357,9 @@ impl<'a> Printer<'a> {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
+                    // One that's used says what it gives.
+                    let gives = decls.iter().filter(|d| d.0.0 == *k).map(|d| d.1.gives).find(|g| *g != Ty::Void).unwrap_or(c.gives);
+                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.l.name(gives), function_name(*k), if any { &first } else { "" });
                 }
                 continue;
             }

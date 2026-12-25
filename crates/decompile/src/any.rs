@@ -87,7 +87,7 @@ impl Any {
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
         front.name(&program.names, lifter);
         program.upper_first = front.upper_first;
-        if front.abi.flags && laid.fixes.values().any(|x| x.slot) {
+        if front.abi.flags {
             let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
             program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
         }

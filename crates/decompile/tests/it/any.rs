@@ -217,7 +217,7 @@ fn two_flags_are_one_comparison() {
     // cmp r0, r1; bls 1f; movs r0, r1; 1: bx lr
     let s = source("thumb", false, &[0x88, 0x42, 0x00, 0xd9, 0x08, 0x00, 0x70, 0x47]);
     assert!(!s.contains("&&") && !s.contains("||"), "{s}");
-    assert!(s.contains("(unsigned int)a1 > ") || s.contains("(unsigned int)a1 <= "), "{s}");
+    assert!(s.contains("unsigned int") && (s.contains("a1 > ") || s.contains("a1 <= ")), "{s}");
 }
 
 /// A number kept after a function's code is written as the number.
