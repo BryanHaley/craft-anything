@@ -1512,9 +1512,18 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
 /// `items` (matched.h's declarations, by key) in their order, except that one comes after the
 /// others whose names it uses: an answer that changes a struct to use a type it adds keeps the
 /// struct where it was, before that type (FDNY's geRDriver_THandle came to use
-/// geRDriver_PixelFormat, added after it, and nothing built). Names that use each other keep
-/// their order.
-fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
+/// geRDriver_PixelFormat, added after it, and nothing built). A type and a function that use each
+/// other are parted by a line that names the type first (`struct SmartOwner;`, which FDNY's
+/// sub_483f20 left out); others that do keep their order.
+fn used_first(mut items: Vec<(String, String)>) -> Vec<(String, String)> {
+    while let Err(first) = in_order_of_use(&items) {
+        items.push(first);
+    }
+    in_order_of_use(&items).unwrap_or_default().into_iter().filter_map(|i| items.get(i).cloned()).collect()
+}
+
+/// The order [`used_first`] puts `items` in, or the line to add that breaks a circle in it.
+fn in_order_of_use(items: &[(String, String)]) -> Result<Vec<usize>, (String, String)> {
     let named = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("").to_string();
     let names: Vec<String> = items.iter().map(|(k, _)| named(k)).collect();
     // The names each one uses that others declare. A name counts as declared once any of its
@@ -1555,6 +1564,16 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
     };
     while order.len() < items.len() {
         let ready = (0..items.len()).find(|&i| !placed[i] && uses[i].iter().all(|n| declared(&placed, *n)));
+        if ready.is_none()
+            && let Some(i) = (0..items.len()).find(|&i| {
+                let by_name = |j: usize| j != i && !placed[j] && uses[j].contains(&(names[i].as_str(), false));
+                let named_first = names.iter().zip(&whole).any(|(n, w)| *n == names[i] && !w);
+                !placed[i] && whole[i] && !items[i].0.starts_with("typedef ") && !named_first && (0..items.len()).any(by_name)
+            })
+        {
+            let kind = items[i].0.split(' ').next().unwrap_or("struct");
+            return Err((format!("fwd {kind} {}", names[i]), format!("{kind} {};", names[i])));
+        }
         // Names that use each other with nothing to break the circle: the one with the fewest
         // names still to come goes next (the first of those).
         let next =
@@ -1562,8 +1581,7 @@ fn used_first(items: Vec<(String, String)>) -> Vec<(String, String)> {
         placed[next] = true;
         order.push(next);
     }
-    let mut items: Vec<Option<(String, String)>> = items.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|i| items[i].take()).collect()
+    Ok(order)
 }
 
 /// Whether the type `text` has a member or a base that is a whole `name` (`Vec3 at;`,
@@ -3483,6 +3501,16 @@ mod tests {
                 (Kind::AsmStub, "asm/f.s".into(), false),
             ]
         );
+    }
+
+    /// A class whose destructor calls a function that takes the class: it is named before both.
+    #[test]
+    fn a_class_and_a_function_that_use_each_other_are_told_of_first() {
+        let c = "struct Own { int *p; ~Own() { sub_2000(this); } };\nvoid __fastcall sub_2000(Own *self); /* 0x2000 */\nint sub_1000() { Own o; return 1; }\n";
+        let (h, _) = merge_header("", &parse_answer(c, &["sub_1000"]).unwrap().declarations);
+        let at = |t: &str| h.find(t).unwrap_or_else(|| panic!("no {t} in {h}"));
+        assert!(at("struct Own;") < at("void __fastcall sub_2000") && at("void __fastcall sub_2000") < at("struct Own {"), "{h}");
+        assert_eq!(merge_header(&h, &[]).0, h, "once is enough");
     }
 
     /// A class's function that an answer gives another return type has it in the class too, unless
