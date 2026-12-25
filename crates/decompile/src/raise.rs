@@ -754,7 +754,13 @@ impl<'a> Raise<'a> {
             }
             false
         };
-        (2..=4).contains(&points.len()) && points.iter().any(|p| p.0 == n.block) && points.iter().all(clear)
+        // Only where the address is as plain as a field's.
+        let mut at = self.node(n.ins[0]);
+        if matches!(at.kind, Kind::Op(OpCode::Int(IntOp::Add))) && self.s.constant(at.ins[1]).is_some() {
+            at = self.node(at.ins[0]);
+        }
+        let plain = !matches!(at.kind, Kind::Op(_)) || self.keep[n.ins[0] as usize];
+        plain && (2..=4).contains(&points.len()) && points.iter().any(|p| p.0 == n.block) && points.iter().all(clear)
     }
 
     fn decide(&mut self) {

@@ -215,3 +215,92 @@ pub fn loops(body: &mut Vec<Stmt>) {
         }
     });
 }
+
+/// Values that go up in step with a loop's counter are places in an array: `v[i]`, which a compiler
+/// turns into a pointer of its own.
+pub fn arrays(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k < b.len() {
+            while let Some((at, v, e)) = in_step(b, k) {
+                let Stmt::Loop(_, c, inner) = &mut b[k] else { break };
+                let last = inner.iter().rposition(|s| matches!(s, Stmt::Set(x, _) if *x == v));
+                if let Some(j) = last {
+                    inner.remove(j);
+                }
+                let mut swap = |x: &mut Expr| {
+                    if *x == Expr::Var(v) {
+                        *x = e.clone();
+                    }
+                };
+                c.each_mut(&mut swap);
+                crate::tree::each_expr_mut(inner, &mut swap);
+                b.remove(at);
+                k -= 1;
+            }
+            k += 1;
+        }
+    });
+}
+
+/// A variable set before the loop at `k` that goes up with its counter: where it's set, which it
+/// is, and what it is at each time round.
+fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
+    let Stmt::Loop(_, c, inner) = &b[k] else { return None };
+    if continues(inner) {
+        return None;
+    }
+    let sets = |body: &[Stmt], v: Var| {
+        let mut n = 0;
+        crate::tree::each_stmt(body, &mut |s| n += u32::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+        n
+    };
+    let step = |v: Var| -> Option<(usize, i64)> {
+        if sets(inner, v) != 1 {
+            return None;
+        }
+        inner.iter().enumerate().find_map(|(j, s)| match s {
+            Stmt::Set(x, Expr::Bin(o @ (Bin::Add | Bin::Sub), a, n)) if *x == v && **a == Expr::Var(v) => match **n {
+                Expr::Num(n, _) if n != 0 => Some((j, if *o == Bin::Add { n } else { -n })),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let from = k - b[..k].iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
+    let start = |j: usize| if let Stmt::Set(v, e) = &b[j] { Some((*v, e)) } else { None };
+    // The counter: from nothing, by one.
+    let (i, at) = (from..k).find_map(|j| {
+        let (v, e) = start(j)?;
+        let (at, by) = step(v)?;
+        (matches!(e, Expr::Num(0, _)) && by == 1 && uses(c, v)).then_some((v, at))
+    })?;
+    let mut changes = false;
+    crate::tree::each_stmt(inner, &mut |s| changes |= matches!(s, Stmt::Store(..) | Stmt::CopyAll(..)));
+    crate::tree::each_expr(inner, &mut |e| changes |= matches!(e, Expr::Call(_)));
+    for j in from..k {
+        let Some((v, e)) = start(j).filter(|s| s.0 != i) else { continue };
+        let Some((own, by)) = step(v) else { continue };
+        // Nothing between the two steps looks at either.
+        let (low, high) = (own.min(at), own.max(at));
+        let mut looked = false;
+        crate::tree::each_expr(&inner[low + 1..high], &mut |x| looked |= uses(x, v) || uses(x, i));
+        let (mut loads, mut calls, mut moves) = (false, false, false);
+        e.each(&mut |x| match x {
+            Expr::At(..) => loads = true,
+            Expr::Call(_) => calls = true,
+            Expr::Var(x) => moves |= sets(inner, *x) > 0,
+            _ => {}
+        });
+        let mut later = false;
+        crate::tree::each_expr(&b[j + 1..k], &mut |x| later |= uses(x, v));
+        crate::tree::each_expr(&b[k + 1..], &mut |x| later |= uses(x, v));
+        let again = b[j + 1..k].iter().any(|s| matches!(s, Stmt::Set(x, _) if *x == v || uses(e, *x)));
+        if looked || calls || moves || later || again || loads && changes {
+            continue;
+        }
+        let far = Expr::bin(Bin::Mul, Expr::Var(i), Expr::num(by));
+        return Some((j, v, if *e == Expr::num(0) { far } else { Expr::bin(Bin::Add, e.clone(), far) }));
+    }
+    None
+}

@@ -69,7 +69,7 @@ impl Any {
             .map(|f| (f.at, Function { entry: f.at, end: f.at + laid.extent(f.at), ..Function::default() }))
             .collect();
         let wide = front.abi.word == 8;
-        let mut program = Program { image: laid.image.clone(), wide, functions, ..Program::default() };
+        let mut program = Program { image: laid.image.clone(), wide, plain: true, functions, ..Program::default() };
         // What's outside is a function when something calls it.
         let mut called = BTreeSet::new();
         for f in program.functions.values() {
@@ -121,6 +121,7 @@ impl Any {
         shape_up(&mut source, &[]);
         plain::empties(&mut source.body);
         plain::loops(&mut source.body);
+        plain::arrays(&mut source.body);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)

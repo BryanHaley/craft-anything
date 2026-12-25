@@ -59,3 +59,28 @@ fn a_wide_copy_is_one_assignment() {
     assert_eq!(s.matches(" = ").count(), 1, "{s}");
     assert!(s.contains("struct S16"), "{s}");
 }
+
+/// What's pushed for a call each time round a loop is its arguments.
+#[test]
+fn a_loop_keeps_the_stack_where_it_was() {
+    // push ebx; mov ebx, [esp+8]; L: push ebx; call ebx; add esp, 4; dec ebx; jne L; pop ebx; ret
+    let s = source("x86", false, &[0x53, 0x8b, 0x5c, 0x24, 0x08, 0x53, 0xff, 0xd3, 0x83, 0xc4, 0x04, 0x4b, 0x75, 0xf7, 0x5b, 0xc3]);
+    assert!(s.contains("(*)(int)") && !s.contains("(int *)0"), "{s}");
+}
+
+/// The flags an x87 comparison leaves are one comparison in the source, with no question of
+/// whether both are numbers.
+#[test]
+fn flags_of_fractions_are_a_comparison() {
+    // fld [esp+8]; fld [esp+4]; fucomip st, st(1); fstp st(0); seta al; movzx eax, al; ret
+    let s = source("x86", false, &[0xd9, 0x44, 0x24, 0x08, 0xd9, 0x44, 0x24, 0x04, 0xdf, 0xe9, 0xdd, 0xd8, 0x0f, 0x97, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+    assert!(s.contains("a1 > a2") || s.contains("a2 < a1"), "{s}");
+}
+
+/// A function that learns where its code is only does so to find its data.
+#[test]
+fn where_the_code_is_says_nothing() {
+    // call L; L: pop ecx; mov eax, [esp+4]; ret
+    let s = source("x86", false, &[0xe8, 0, 0, 0, 0, 0x59, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
+    assert!(s.contains("return a1;") && !s.contains("sub_00401005"), "{s}");
+}

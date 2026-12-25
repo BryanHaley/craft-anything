@@ -37,6 +37,8 @@ pub struct Program {
     /// How many registers a function only its own file calls takes arguments in, and whether it
     /// takes more on the stack.
     pub own: BTreeMap<u32, (u32, bool)>,
+    /// Its compiler sends every `return` to one place ([`crate::plain`]).
+    pub plain: bool,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
 }

@@ -200,6 +200,7 @@ impl Front {
                 crate::narrow::narrow(&mut out.ssa);
                 crate::floats::ordered(&mut out.ssa);
                 counted(&mut out.ssa);
+                out.odd = out.odd.or_else(|| self.missing(&out.ssa));
                 return Some(out);
             }
         }
@@ -287,6 +288,26 @@ impl Front {
             wide = more;
             round += 1;
         }
+    }
+
+    /// What the source would have to say and can't: a value nobody gave, or a place on the stack
+    /// that isn't a variable's.
+    fn missing(&self, s: &Ssa) -> Option<String> {
+        let live = s.live();
+        let unknown = |i: Id| match s.node(i).kind {
+            Kind::Stack(k) if !s.objects.iter().any(|(a, b)| k >= *a && k < *b) => Some("a place on the stack that isn't any variable's"),
+            Kind::Entry(Loc::Reg(_)) => Some("what was in a register before the function"),
+            Kind::Entry(Loc::Slot(k)) if k < self.base() + self.abi.first => Some("what its caller has on the stack"),
+            Kind::Undef => Some("a value nothing has set"),
+            _ => None,
+        };
+        let used = s.nodes.iter().enumerate().filter(|(k, n)| live[*k] && n.kind != Kind::Phi).flat_map(|(_, n)| n.ins.iter().map(|i| (*i, n.addr)));
+        let ends = s.blocks.iter().filter_map(|b| match b.end {
+            End::If { cond, .. } => Some((cond, b.start)),
+            End::Switch { value, .. } => Some((value, b.start)),
+            _ => None,
+        });
+        used.chain(ends).find_map(|(i, at)| Some(format!("it uses {} at {at:x}", unknown(i)?)))
     }
 
     /// Read every register argument as its slot.
