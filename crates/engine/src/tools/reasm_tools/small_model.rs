@@ -2654,7 +2654,7 @@ pub(super) fn splice_text(text: &str, header: &str, names: &[String], asm_file: 
             None => format!("{INCLUDE_LINE}\n{out}"),
         };
     }
-    let (header, changed) = merge_header(header, &with_own_prototype(answer));
+    let (header, changed) = merge_header(&with_own_return(header, answer), &with_own_prototype(answer));
     Some((out, header, changed))
 }
 
@@ -2670,6 +2670,36 @@ fn with_own_prototype(answer: &Answer) -> Vec<(String, String)> {
         decls.push((key, format!("{};", head.trim_start_matches("static ").trim())));
     }
     decls
+}
+
+/// `header` with what the answer's function returns, when that is a class's, as its definition says:
+/// the class came from an earlier answer's guess, and one that corrected it didn't compile (FDNY's
+/// CRocRender::sub_494ad0, an `int` that two answers made a `char` and a `bool`). Where the answer
+/// gives the class itself, that says it.
+fn with_own_return(header: &str, answer: &Answer) -> String {
+    let head = strip_comments(answer.definition.split('{').next().unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ");
+    let own = || {
+        let (before, _) = head.split_once('(')?;
+        let (typed, name) = before.trim_end().rsplit_once("::")?;
+        let class = typed.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+        let returns = typed[..typed.len() - class.len()].trim().trim_end_matches("__thiscall").trim();
+        let is_it = |k: &str| ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+        if returns.is_empty() || answer.declarations.iter().any(|(k, _)| is_it(k)) {
+            return None;
+        }
+        let i = items(header).into_iter().find(|i| is_it(&i.key) && header[i.start..i.end].contains('{'))?;
+        let text = &header[i.start..i.end];
+        let m = member_functions(text).into_iter().find(|m| m.name == name && parameter_types(&m.text) == parameter_types(&head))?;
+        let at = m.text.find(&format!("{name}("))?;
+        let said = m.text[..at].trim();
+        let kept = if said.starts_with("virtual ") { "virtual " } else { "" };
+        if said.trim_start_matches("virtual ") == returns || !text.contains(&m.text) {
+            return None;
+        }
+        let class = text.replacen(&m.text, &format!("{kept}{returns} {}", &m.text[at..]), 1);
+        Some(format!("{}{class}{}", &header[..i.start], &header[i.end..]))
+    };
+    own().unwrap_or_else(|| header.to_string())
 }
 
 /// Whether `name` is a function's own copy of a shared one.
@@ -3453,6 +3483,18 @@ mod tests {
                 (Kind::AsmStub, "asm/f.s".into(), false),
             ]
         );
+    }
+
+    /// A class's function that an answer gives another return type has it in the class too, unless
+    /// the answer gives the class; one that takes something else is another function.
+    #[test]
+    fn a_classs_function_returns_what_its_definition_says() {
+        let header = "class R {\npublic:\n    virtual int sub_1000(const char *a); /* 0x1000 */\n    int sub_2000(int n);\n};\n";
+        let with = |c: &str| with_own_return(header, &parse_answer(c, &["sub_1000", "sub_2000"]).unwrap());
+        let got = with("bool R::sub_1000(const char *text)\n{\n    return text != 0;\n}\n");
+        assert!(got.contains("virtual bool sub_1000(const char *a); /* 0x1000 */") && got.contains("int sub_2000(int n);"), "{got}");
+        assert_eq!(with("char R::sub_2000(char n) { return n; }\n"), header);
+        assert_eq!(with("class R { public: bool sub_1000(const char *a); };\nbool R::sub_1000(const char *a) { return a != 0; }\n"), header);
     }
 
     /// A list of declarations cut short ends in words that aren't C, and with a character of more
