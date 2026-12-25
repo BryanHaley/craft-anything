@@ -248,6 +248,12 @@ pub(super) fn shared_name(name: &str) -> &str {
     }
 }
 
+/// A name a function in C may have: one a linker script can assign, or a destructor's (`~Class`),
+/// which the object has under its decorated name.
+pub(super) fn function_name_ok(s: &str) -> bool {
+    symbol_ok(s.strip_prefix('~').unwrap_or(s))
+}
+
 /// A name a linker script can assign: C's, with the decorations Microsoft's compilers add.
 pub(super) fn symbol_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "_$@?.".contains(c))
@@ -417,7 +423,7 @@ pub(super) fn native_reasm_hybrid(ctx: &mut Ctx<'_>, params: Value) -> Result<To
         if !Path::new(&f.source).is_absolute() || !Path::new(&f.source).is_file() {
             return Err(ToolError::invalid(format!("{:?} isn't an absolute path to a C file", f.source)));
         }
-        if !symbol_ok(&f.symbol) {
+        if !function_name_ok(&f.symbol) {
             return Err(ToolError::invalid(format!("{:?} isn't a C function's name", f.symbol)));
         }
         let name = m.functions.iter().find(|x| x.entry == entry).map(|x| x.name.clone()).unwrap_or_default();

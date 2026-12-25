@@ -1431,7 +1431,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         }
     };
     let symbol = bare(&def.key);
-    if symbol.is_empty() || !super::hybrid::symbol_ok(&symbol) {
+    if symbol.is_empty() || !super::hybrid::function_name_ok(&symbol) {
         return Err(format!("Its definition's name ({:?}) can't be read: write the function as `type name(parameters) {{ … }}`.", def.key));
     }
     let mut declarations = Vec::new();
@@ -3695,6 +3695,17 @@ mod tests {
         assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
         let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
         assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// A destructor is a function like any other: FDNY's sub_42b9e0 is one, and each answer that
+    /// wrote it so was refused for its name. Its object has it decorated.
+    #[test]
+    fn a_destructor_can_be_the_function() {
+        let a = parse_answer("class Box { public: int *p; ~Box(); };\nBox::~Box()\n{\n    *p = 0;\n}\n", &["sub_1000"]).unwrap();
+        assert_eq!(a.symbol, "~Box");
+        let defined = ["??0Box@@QAE@XZ", "??1Box@@QAE@XZ", "??1Other@@QAE@XZ"].map(String::from);
+        assert_eq!(super::super::hybrid::object_name("_~Box", "~Box", &defined), "??1Box@@QAE@XZ");
+        assert!(definition_in("Box::Box() { }\nBox::~Box() { p = 0; }\n", &["~Box".to_string()]).is_some_and(|t| t.contains("p = 0")));
     }
 
     /// A function its class declares inline is a helper, though its body doesn't say so.
