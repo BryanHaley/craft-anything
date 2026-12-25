@@ -426,6 +426,7 @@ impl Front {
                 loose: &code.loose,
                 handed: how.handed,
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
+                just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
                 saves: BTreeSet::new(),
@@ -460,6 +461,9 @@ impl Front {
                     _ => Some(Vec::new()),
                 };
                 continue;
+            }
+            if self.abi.processor.starts_with('x') {
+                crate::bytes::part(&mut b.weave.s);
             }
             b.weave.s.settle();
             let next = b.extents();
@@ -1203,6 +1207,8 @@ struct Build<'a> {
     handed: &'a BTreeSet<u32>,
     /// Calls, each with a register that's read after it: not one of its arguments.
     kept_past: BTreeSet<(u32, u32)>,
+    /// Calls, each with a register something was put in since the last one, and how many bytes.
+    just_put: BTreeMap<(u32, u32), u32>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
     /// Slots of arguments for calls.
@@ -1693,8 +1699,11 @@ impl Build<'_> {
         let mut ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
         if f.abi.spares {
             // One after another, up to the first that isn't one.
-            let end = (0..ints.len()).find(|n| ints[*n].is_none() || self.kept_past.contains(&(addr, f.ints[*n].0)));
-            ints.truncate(end.unwrap_or(ints.len()));
+            let end = (1..ints.len()).find(|n| self.kept_past.contains(&(addr, f.ints[*n].0))).unwrap_or(ints.len());
+            let put = |r: &Reg| self.just_put.get(&(addr, r.0)).copied();
+            // One before the last that something was put in is handed on as it came.
+            let last = f.ints[..end].iter().rposition(|r| put(r).is_some()).map_or(0, |n| n + 1);
+            ints = f.ints[..last].iter().map(|r| put(r).or(Some(f.abi.word))).collect();
         }
         let floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
