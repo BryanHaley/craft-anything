@@ -818,8 +818,10 @@ pub fn variable_arguments(asm: &str) -> BTreeMap<u64, usize> {
 fn with_variable_arguments(prototype: &str, fixed: usize) -> Option<String> {
     let (head, rest) = prototype.split_once('(')?;
     let (inside, after) = rest.rsplit_once(')')?;
-    // One that takes or gives a pointer to a function is left alone.
-    if inside.contains(['(', ')', '.']) || head.contains('(') {
+    // One that takes or gives a pointer to a function is left alone, and so is an operator: with
+    // `operator new(unsigned int, ...)` beside the compiler's own, every `new` was ambiguous, and
+    // nothing FDNY's sub_44b270 had for an answer compiled.
+    if inside.contains(['(', ')', '.']) || head.contains('(') || identifiers(head).contains("operator") {
         return None;
     }
     let given: Vec<&str> = inside.split(',').map(str::trim).filter(|p| !p.is_empty() && *p != "void").collect();
@@ -3651,6 +3653,7 @@ mod tests {
         assert_eq!(with_variable_arguments("void Log(const char *, char *);", 1).as_deref(), Some("void Log(const char *, ...);"));
         assert_eq!(with_variable_arguments("void Log(const char *, ...);", 1), None);
         assert_eq!(with_variable_arguments("void Log(void);", 1), None);
+        assert_eq!(with_variable_arguments("void *operator new(unsigned int);", 1), None);
     }
 
     /// An answer's own copies are named after its function wherever it uses them, with what it
