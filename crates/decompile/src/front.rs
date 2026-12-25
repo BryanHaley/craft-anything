@@ -1131,6 +1131,9 @@ impl Build<'_> {
         }
         let top = self.front.base();
         let list: Vec<i32> = list.into_iter().collect();
+        let above = top + self.front.abi.pushes;
+        let kept = self.saves.range(..top).next().map_or(self.front.abi.pushes, |k| above - k);
+        let filled = Some(self.front.abi.frame).filter(|f| *f > 0).map(|f| above - (kept + f - 1) / f * f);
         list.iter()
             .enumerate()
             .map(|(n, k)| {
@@ -1140,6 +1143,7 @@ impl Build<'_> {
                 end = self.stored.range(k + 1..end.max(k + 1)).find(|k| self.looked_at.contains(k)).map_or(end, |own| *own);
                 // As far as the last thing wider than a number in it goes.
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
+                end = filled.filter(|f| k < f && *f < end && !self.touched.range(f..&end).any(|_| true)).unwrap_or(end);
                 (*k, end.max(wide))
             })
             .collect()

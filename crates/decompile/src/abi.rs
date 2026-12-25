@@ -9,6 +9,9 @@ pub struct Abi {
     /// Registers whole-number arguments go in, in order.
     pub ints: &'static [&'static str],
     pub floats: &'static [&'static str],
+    /// Room for variables on the stack ends at a multiple of this from the caller's, where the
+    /// registers kept don't fill it.
+    pub frame: i32,
     /// Registers a compiler puts arguments in for a function only the file itself calls, in order.
     pub own: &'static [&'static str],
     /// The n-th argument has the n-th register of one kind or the other, not the next free one.
@@ -44,6 +47,7 @@ const BASE: Abi = Abi {
     processor: "",
     ints: &[],
     floats: &[],
+    frame: 0,
     own: &[],
     shared: false,
     homes: false,
@@ -195,7 +199,7 @@ pub const ABIS: &[Abi] = &[
     },
     X86,
     // GCC since 3.4, as with `regparm(3)`.
-    Abi { name: "x86-gcc", own: &["EAX", "EDX", "ECX"], ..X86 },
+    Abi { name: "x86-gcc", frame: 16, own: &["EAX", "EDX", "ECX"], ..X86 },
     // Clang, as with `fastcall` while everything fits.
     Abi { name: "x86-clang", own: &["ECX", "EDX"], ..X86 },
     SH,

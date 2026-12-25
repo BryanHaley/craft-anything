@@ -428,6 +428,16 @@ impl<'a> Printer<'a> {
         Some(name)
     }
 
+    /// The type of a place on the stack that's one plain variable.
+    fn single(&self, v: Var) -> Option<Ty> {
+        let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
+        if self.l.visual || self.thing(v).is_some() {
+            return None;
+        }
+        let known = self.points(&Expr::Local(v, 0)).and_then(|k| self.layout(k)).and_then(|l| l.plain);
+        known.or_else(|| (b == 4 && self.object(v).is_none()).then_some(INT)).filter(|t| t.size() == b)
+    }
+
     /// The layout a variable is declared as a pointer to.
     fn declared(&self, v: Var) -> Option<usize> {
         let slot = self.s.vars.get(v)?;
@@ -886,6 +896,7 @@ impl<'a> Printer<'a> {
             let _ = match slot.role {
                 Role::Param(_) => continue,
                 Role::Object(_) if let Some(t) = self.object(v) => writeln!(self.out, "    {t} {n};"),
+                Role::Object(_) if let Some(t) = self.single(v) => writeln!(self.out, "    {} {n};", self.l.name(t)),
                 Role::Object(b) if b % 4 == 0 => writeln!(self.out, "    int {n}[{}];", b / 4),
                 Role::Object(b) => writeln!(self.out, "    char {n}[{b}];"),
                 Role::Local => writeln!(self.out, "    {} {n};", self.var_type(v)),
@@ -1035,6 +1046,11 @@ impl<'a> Printer<'a> {
         {
             return if self.declared(*v).is_some() { format!("*(int *)&{}", self.var(*v)) } else { self.var(*v) };
         }
+        if let Expr::Local(v, 0) = a
+            && self.single(*v) == Some(t)
+        {
+            return self.var(*v);
+        }
         match self.lvalue(a) {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
@@ -1067,7 +1083,7 @@ impl<'a> Printer<'a> {
             Expr::Local(v, k) => {
                 let n = self.var(*v);
                 let base =
-                    if self.is_param(*v) || self.thing(*v).is_some() || self.s.vars.get(*v).is_some_and(|s| s.role == Role::Local) || self.object(*v).is_some()
+                    if self.is_param(*v) || self.thing(*v).is_some() || self.s.vars.get(*v).is_some_and(|s| s.role == Role::Local) || self.object(*v).is_some() || self.single(*v).is_some()
                     {
                         format!("({word})&{n}")
                     } else {
