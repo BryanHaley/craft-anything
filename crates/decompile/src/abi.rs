@@ -47,6 +47,8 @@ pub struct Abi {
     pub variadic: Option<&'static str>,
     /// A comparison is an instruction of its own, and nothing remembers how a subtraction came out.
     pub apart: bool,
+    /// What a function takes is worked out from all the calls of it at once, not from each alone.
+    pub agrees: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
 }
@@ -74,6 +76,7 @@ const BASE: Abi = Abi {
     word: 4,
     address: 4,
     variadic: None,
+    agrees: false,
     odd: 0,
     apart: false,
 };
@@ -166,6 +169,7 @@ const X64: Abi = Abi {
     variadic: Some("RAX"),
     word: 8,
     address: 8,
+    agrees: true,
     ..BASE
 };
 

@@ -89,6 +89,9 @@ impl Any {
         front.plain = language.habits.plain;
         front.spares = language.habits.spares;
         front.echoes = language.habits.echoes;
+        // `nop; pop rbp; ret` and `nop; leave; ret`
+        let mut code = laid.functions.iter().filter_map(|f| laid.image.from(f.at)?.get(..laid.extent(f.at) as usize));
+        front.nops = wide && language.habits.plain && code.any(|c| c.ends_with(&[0x90, 0x5d, 0xc3]) || c.ends_with(&[0x90, 0xc9, 0xc3]));
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
@@ -115,7 +118,7 @@ impl Any {
         Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
     }
 
-    fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
+    fn source(&self, entry: u32, lifter: &Lifter) -> Result<(Source, BTreeSet<u32>), String> {
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
         if self.front.thunk(&self.program.image, entry).is_some() {
             return Err("the compiler's own, to learn where its code is".into());
@@ -138,6 +141,16 @@ impl Any {
         }
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        let own = crate::frames::temporaries(&source);
+        if !crate::off("frames") {
+            crate::frames::scalars(&mut source);
+        }
+        if habits.plain && !crate::off("joined") {
+            crate::frames::joined(&mut source, &|v| own[v]);
+        }
+        if habits.rotates && !crate::off("loops") {
+            crate::loops::rotate(&mut source, true);
+        }
         shape_up(&mut source, &[]);
         if habits.places != Places::Unknown {
             scalars(&mut source);
@@ -169,7 +182,7 @@ impl Any {
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         plain::used_results(&mut source.body);
-        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
+        plain::unfit(&source.body, &source.vars).map_or(Ok((source, built.relied)), |why| Err(why.into()))
     }
 
     /// Signs that no compiler made a function as it is.
@@ -182,13 +195,25 @@ impl Any {
 
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
+        let mut relied: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut one = |e: u32| {
+            let (s, on) = self.source(e, lifter)?;
+            relied.insert(e, on);
+            Ok(s)
+        };
+        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, one(*e))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
         let mut types = Types::of(&self.program, &sources);
         types.single = true;
         let texts: BTreeMap<u32, Result<String, String>> =
             all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)))).collect();
-        let callees: BTreeMap<u32, Vec<u32>> = sources.iter().map(|s| (s.entry, self.own_callees(s))).collect();
+        let callees: BTreeMap<u32, Vec<u32>> = sources
+            .iter()
+            .map(|s| {
+                let on = relied.get(&s.entry).into_iter().flatten().filter(|t| **t != s.entry).copied();
+                (s.entry, self.own_callees(s).into_iter().chain(on).collect::<BTreeSet<_>>().into_iter().collect())
+            })
+            .collect();
         let written = |(entry, text): (&u32, &Result<String, String>)| {
             let front = self.language.habits.front.zip(text.as_ref().ok()).and_then(|(before, text)| {
                 let own: Vec<(u32, &str)> = callees.get(entry)?.iter().map(|c| Some((*c, texts.get(c)?.as_ref().ok()?.as_str()))).collect::<Option<_>>()?;

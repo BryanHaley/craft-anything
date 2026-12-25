@@ -111,12 +111,13 @@ impl Maker {
             rereads: ido || !visual && !processor.starts_with("mips"),
             spares: ido,
             leaves: !processor.starts_with("mips"),
-            last: !gcc || clang || since([3, 0]),
+            last: !gcc && processor != "x64" || clang || gcc && since([3, 0]),
             echoes: visual,
             turns: ido,
             counts: ido,
             places,
             plain: !flags.iter().any(|f| optimises(f)),
+            rotates: processor == "x64" && flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
             reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
             // Seen by compiling an early `return` against a wrapped body.
@@ -134,7 +135,7 @@ impl Maker {
                 _ => Own::Nothing,
             },
             front: match level {
-                _ if !gcc || !x86 || level == "0" => None,
+                _ if !gcc || !(x86 || processor == "x64") || level == "0" => None,
                 _ if !clang && since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
                 _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
                 _ => None,
@@ -162,7 +163,7 @@ impl Maker {
         } else {
             ("", "")
         };
-        let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
+        let plain = Language { size, never, attributes: never.1.contains("attribute"), habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 

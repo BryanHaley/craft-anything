@@ -64,6 +64,8 @@ pub struct Habits {
     /// A library function that gives back its first argument is only jumped to where that isn't
     /// given back: it's known without the call.
     pub echoes: bool,
+    /// Puts a loop's test at its end, and leaves out the first one where that's sure to hold.
+    pub rotates: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
     pub late: Late,
@@ -92,6 +94,7 @@ impl Habits {
         leaves: false,
         last: false,
         echoes: false,
+        rotates: false,
         plain: false,
         late: Late::Never,
         strict: false,
@@ -116,6 +119,8 @@ pub struct Language {
     pub suffix: &'static str,
     /// A signed whole number of one byte.
     pub byte: &'static str,
+    /// Takes GCC's `__attribute__`.
+    pub attributes: bool,
     /// The type of a size.
     pub size: &'static str,
     /// Addresses have eight bytes.
@@ -132,6 +137,7 @@ pub const VISUAL: Language = Language {
     unsigned_long: "unsigned __int64",
     suffix: "i64",
     byte: "char",
+    attributes: false,
     size: "unsigned int",
     wide: false,
     habits: Habits::NONE,
@@ -146,6 +152,7 @@ pub const PLAIN: Language = Language {
     unsigned_long: "unsigned long long",
     suffix: "LL",
     byte: "signed char",
+    attributes: false,
     size: "unsigned int",
     wide: false,
     habits: Habits::NONE,

@@ -13,9 +13,11 @@ pub mod field;
 pub mod first;
 pub mod floats;
 pub mod flow;
+pub mod frames;
 pub mod front;
 pub mod guard;
 pub mod helpers;
+pub mod idioms;
 pub mod image;
 pub mod induction;
 pub mod jumps;
@@ -23,6 +25,7 @@ pub mod laid;
 pub mod language;
 pub mod library;
 pub mod linked;
+pub mod loops;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
@@ -34,6 +37,7 @@ pub mod plain;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod reals;
 pub mod rest;
 pub mod rewrite;
 pub mod run;
@@ -317,4 +321,9 @@ fn plain_source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructor
     out.things.clear();
     out.left = left;
     Some(out)
+}
+
+/// Only while rules are measured against each other.
+pub fn off(name: &str) -> bool {
+    std::env::var("X64_OFF").is_ok_and(|v| v.split(',').any(|x| x == name))
 }
