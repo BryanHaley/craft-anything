@@ -31,7 +31,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         TOOLCHAIN_TOOL,
         "Which compiler built it",
-        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell. Then, or when only a weak tell names one, guess gives the best guess (what is usual for the processor, or the weak tell), its confidence, and a question for the person (core_person_ask). stated records their answer (compiler, version, build flags), even approximate, as their word with confidence stated: the setup, probe and build go ahead on it as best effort. A file that names its compiler surely keeps its own answer. save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
+        "Name the compiler and linker that built a program, with their versions, from the tells it carries: a PE's Rich header (each tool's product id and build) and linker version, an ELF's .comment, DWARF's producer, CodeWarrior's object comment, GCC/clang/rustc ident strings, runtime library strings, sections only one compiler writes and how functions start. Each tell is listed as found, with what it points to; confidence is high when a structure names the exact build, medium when the family is sure and the version comes from a weaker tell, low for a habit or a borrowed string. Other compilers the tells point to (a library built with another) are listed apart. Nothing named is unknown, with the reason: a stripped program often carries no tell. Then, or when only a weak tell names one, guess gives the best guess (what is usual for the processor, or the weak tell), its confidence, and a question for the person (core_person_ask). stated records their answer (compiler, version, build flags), even approximate, as their word with confidence stated: the setup, probe and build go ahead on it as best effort. A file that names its compiler surely keeps its own answer. known_compilers, a folder of learned compilers, adds by_code for a file with no tell: the compilers and flags its instructions are most like, and the functions that look written by hand, protected or packed (native_flags_trial with the same folder tries them). save writes the answer to app/accuracy/toolchain.json while a build is running (instruction matching's record). Uses the active target unless path is given. Nothing is executed.",
         "Find out which compiler, and which version, built a program.",
         Toolset::Native,
         Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -62,6 +62,11 @@ pub struct Params {
     /// The original's compiler as the person knows it, for a file that names none (a ROM).
     #[serde(default)]
     pub stated: Option<Stated>,
+    /// A folder of compilers whose way of writing code was learned (absolute; its styles,
+    /// manifest and settings.json): the code itself then says which compiler and flags it's most
+    /// like, and which functions look written by hand or protected. None of them is started.
+    #[serde(default)]
+    pub known_compilers: Option<String>,
 }
 
 /// A compiler the person says built the original.
@@ -613,6 +618,25 @@ fn native_toolchain_identify(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     }
     if let Ok((_, Some(note))) = &shape {
         limits.push(note.clone());
+    }
+    if p.known_compilers.is_some() && raw.is_some() {
+        limits.push(Limitation::new(
+            "code_not_compared",
+            "Raw code isn't compared with known compilers: that needs a program, library or object whose functions can be found.",
+        ));
+    }
+    if let Some(folder) = p.known_compilers.as_ref().filter(|_| raw.is_none()) {
+        ctx.report(None, "Comparing the code with compilers it could be from".to_string());
+        let cancel = ctx.cancel.clone();
+        let looked = super::known_compilers::look(&data, folder, None, &move || cancel.is_cancelled())?;
+        ctx.cancel.check()?;
+        limits.push(Limitation::new(
+            "likeness_is_not_proof",
+            "by_code ranks compilers by how the code is written. Neighbouring versions of one compiler write nearly the same, so only trying them (native_flags_trial with known_compilers) tells which it was.",
+        ));
+        if let Value::Object(m) = &mut result {
+            m.insert("by_code".into(), json!(looked));
+        }
     }
     match &shape {
         Ok(_) => limits.push(Limitation::new(

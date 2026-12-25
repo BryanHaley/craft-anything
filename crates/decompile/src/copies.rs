@@ -205,3 +205,56 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u3
         }
     }
 }
+
+/// Two words read and then both written next to each other are something of eight bytes copied:
+/// where registers have four, a compiler moves its halves together.
+pub fn halves(s: &mut Ssa) {
+    let live = s.live();
+    let mut users: HashMap<Id, u32> = HashMap::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        for i in &n.ins {
+            *users.entry(s.resolve(*i)).or_default() += 1;
+        }
+    }
+    for b in 0..s.blocks.len() {
+        let mut k = 0;
+        while k < s.blocks[b].effects.len() {
+            let effects = &s.blocks[b].effects;
+            let stores = |e: Id| {
+                let n = s.node(e);
+                let v = s.resolve(*n.ins.get(1)?);
+                let load = s.node(v);
+                let once = users.get(&v).copied().unwrap_or(0) == 1;
+                if n.kind != Kind::Store || load.kind != Kind::Load || load.size != 4 || !once {
+                    return None;
+                }
+                Some((apart(s, n.ins[0]), apart(s, load.ins[0]), effects.iter().position(|x| s.resolve(*x) == v)?))
+            };
+            let next = (k + 1..effects.len()).find(|j| s.node(effects[*j]).kind != Kind::Load);
+            let pair = stores(effects[k]).zip(next).and_then(|(x, j)| {
+                let y = stores(effects[j])?;
+                let beside = |a: (From, i64), b: (From, i64)| a.0 == b.0 && a.0 != From::Stack && b.1.wrapping_sub(a.1) == 4;
+                let (low, high) = if beside(x.0, y.0) { (x, y) } else { (y, x) };
+                let quiet = (low.2.min(high.2)..k).all(|m| s.node(effects[m]).kind == Kind::Load);
+                (beside(low.0, high.0) && beside(low.1, high.1) && low.2.max(high.2) < k && quiet).then_some((j, low.2, high.2, low.0 == x.0))
+            });
+            let Some((j, low, high, first)) = pair else {
+                k += 1;
+                continue;
+            };
+            let (to, from) = (effects[if first { k } else { j }], effects[low]);
+            let ins = [s.node(to).ins[0], s.node(from).ins[0]];
+            let last = s.node(effects[j]).clone();
+            let size = s.number(8, 4, to);
+            let id = s.raw(Kind::Text(Text::Copy), vec![ins[0], ins[1], size], 0, last.addr, last.block);
+            s.nodes[id as usize].at = last.at;
+            s.blocks[b].effects[j] = id;
+            let mut gone = [k, low, high];
+            gone.sort_unstable();
+            for g in gone.iter().rev() {
+                s.blocks[b].effects.remove(*g);
+            }
+            k = j.saturating_sub(2);
+        }
+    }
+}

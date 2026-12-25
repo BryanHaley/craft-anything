@@ -11,7 +11,7 @@ use object::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Where the first section goes.
-const BASE: u32 = 0x0040_1000;
+pub(crate) const BASE: u32 = 0x0040_1000;
 
 /// A place a linker fills in.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +105,9 @@ fn family(processor: &str) -> &str {
 
 /// Read an object file, or each of a static library's.
 pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
+    if crate::omf::is(bytes) {
+        return crate::omf::read(bytes);
+    }
     if FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
         return one(bytes).map(|l| vec![l]);
     }
@@ -219,6 +222,9 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             };
             at = at.wrapping_add(size).next_multiple_of(16);
         }
+    }
+    if let ("x86", Some((a, _))) = (processor, l.missing.iter().find(|m| m.1 == "_GLOBAL_OFFSET_TABLE_")) {
+        l.gp = *a;
     }
     if at > first {
         l.image.sections.push(Section { name: "outside".into(), va: first, size: at - first, offset: 0, raw: 0, code: false, writable: true });
@@ -379,7 +385,7 @@ fn find_fixes(
 }
 
 /// Write every place, now that each half of an address knows the other; the slots go at `table`.
-fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
+pub(crate) fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
     let wide = matches!(l.processor, "x64" | "arm64");
     let mut slots: BTreeMap<u32, u32> = BTreeMap::new();
     for x in l.fixes.values() {

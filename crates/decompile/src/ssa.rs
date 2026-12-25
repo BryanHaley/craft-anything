@@ -156,6 +156,10 @@ pub struct Ssa {
     pub variables: BTreeSet<Id>,
     /// Values kept in an argument's own place on the stack, by which: the source set the argument.
     pub reset: Vec<(Id, i32)>,
+    /// Without `code`: instructions that work out an address by themselves.
+    pub sums: BTreeSet<u32>,
+    /// Without `code`: each instruction's address and length.
+    pub steps: std::sync::Arc<BTreeMap<u32, u32>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +304,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             parted: false,
             variables: BTreeSet::new(),
             reset: Vec::new(),
+            sums: BTreeSet::new(),
+            steps: std::sync::Arc::default(),
         };
         let mut b = Build {
             p,
@@ -487,6 +493,9 @@ impl Ssa {
     /// a number.
     pub fn pointed(&self, id: Id) -> bool {
         let n = self.node(id);
+        if self.code.is_empty() {
+            return self.sums.contains(&n.addr) && n.kind == Kind::Op(OpCode::Int(IntOp::Add)) && n.ins.get(1).is_some_and(|c| self.constant(*c).is_some());
+        }
         let k = self.code.partition_point(|i| i.ip32() < n.addr);
         let Some(i) = self.code.get(k).filter(|i| i.ip32() == n.addr) else { return false };
         match i.mnemonic() {
@@ -1040,7 +1049,11 @@ impl Ssa {
             };
             let Kind::Op(OpCode::Int(IntOp::LessThan(sign))) = l.kind else { continue };
             let same = |s: &Self| {
-                (0..2).all(|k| s.resolve(e.ins[k]) == s.resolve(l.ins[k]) || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k])))
+                (0..2).all(|k| {
+                    s.resolve(e.ins[k]) == s.resolve(l.ins[k])
+                        || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k]))
+                        || s.code.is_empty() && s.alike(e.ins[k], l.ins[k], 0)
+                })
             };
             if !same(self) {
                 continue;
@@ -1221,7 +1234,8 @@ impl Ssa {
         self.links();
     }
 
-    fn links(&mut self) {
+    /// Have every use name the value itself, not one it was found to be the same as.
+    pub fn links(&mut self) {
         for k in 0..self.nodes.len() {
             for j in 0..self.nodes[k].ins.len() {
                 self.nodes[k].ins[j] = self.resolve(self.nodes[k].ins[j]);

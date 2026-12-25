@@ -50,22 +50,33 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
             "reverses" => &mut language.habits.reverses,
             "rereads" => &mut language.habits.rereads,
             "numbers" => &mut language.habits.numbers,
+            "leaves" => &mut language.habits.leaves,
+            "last" => &mut language.habits.last,
             "spares" => &mut language.habits.spares,
             "scales" => &mut language.habits.scales,
-            "returns" => &mut language.habits.returns,
             "plain" => &mut language.habits.plain,
             _ => continue,
         };
         *place = on;
     }
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
     busy().retain(|b| b.0 != file);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
-    let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
+    let mut made = maker.compile(&units, flags, &out.join("work"));
+    // One that doesn't compile with its callees may alone.
+    let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
+    let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
+    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: false })).collect();
+    if !units.is_empty() {
+        for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
+            made[k] = m;
+        }
+    }
+    let mut made = made.into_iter();
     let mut done = Vec::new();
     for w in written {
         let mut d = Done { name: name(w.entry), near: None, does: None, why: String::new() };
@@ -82,6 +93,9 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
                         Some(m) => {
                             let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
                             d.near = at.and_then(|a| any.compare(w.entry, &m, a, &l));
+                            if let (Some(a), true) = (at, std::env::var_os("SAMPLES_SHOW").is_some()) {
+                                text.push_str(&beside(&any.laid, w.entry, &m, a));
+                            }
                             if std::env::var_os("SAMPLES_RUN").is_some() {
                                 d.does = at.map(|a| running::compare(&any, w.entry, &m, a));
                             }
@@ -272,4 +286,28 @@ fn main() {
     for (w, n) in whys.iter().take(12) {
         println!("  {n} x {w}");
     }
+}
+
+/// x86 code of the original and of what was made, side by side, with a mark where they differ.
+fn beside(original: &Laid, entry: u32, made: &Laid, at: u32) -> String {
+    use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+    let list = |l: &Laid, at: u32| -> Vec<String> {
+        let Some(code) = l.image.read(at, l.extent(at) as usize).filter(|_| l.processor.starts_with('x')) else { return Vec::new() };
+        let (mut f, mut out) = (IntelFormatter::new(), Vec::new());
+        for i in &mut Decoder::with_ip(if l.processor == "x64" { 64 } else { 32 }, code, 0, DecoderOptions::NONE) {
+            let mut s = String::new();
+            f.format(&i, &mut s);
+            let to = l.fixes.range(at + i.ip() as u32..at + i.next_ip() as u32).next();
+            out.push(format!("{:3x} {s}{}", i.ip(), to.and_then(|x| x.1.name.as_deref()).map(|n| format!(" ; {n}")).unwrap_or_default()));
+        }
+        out
+    };
+    let (a, b) = (list(original, entry), list(made, at));
+    let one = |l: &[String], k: usize| l.get(k).cloned().unwrap_or_default();
+    let line = |k: usize| {
+        let (x, y) = (one(&a, k), one(&b, k));
+        let same = x.split(' ').skip(1).take(2).eq(y.split(' ').skip(1).take(2));
+        format!("// {} {x:46} {y}\n", if same { ' ' } else { '*' })
+    };
+    (0..a.len().max(b.len())).map(line).collect()
 }

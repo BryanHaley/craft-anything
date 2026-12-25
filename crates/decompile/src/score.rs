@@ -173,7 +173,8 @@ pub fn address_in(name: &str) -> Option<u32> {
     if let Some(r) = n.strip_prefix('?') {
         n = r.trim_start_matches(['?', '0', '1']).split('@').next()?;
     }
-    n = n.trim_start_matches(['_', '@']).split('@').next()?;
+    // Watcom puts one at the end of a function's name.
+    n = n.trim_start_matches(['_', '@']).split('@').next()?.trim_end_matches('_');
     // A callee put in front of its caller has its names made its own ([`crate::seen`]).
     if let Some((theirs, _)) = n.strip_prefix(crate::seen::OF).and_then(|r| r.rsplit_once('_')) {
         n = theirs;

@@ -65,6 +65,8 @@ pub struct Proto {
     pub open: bool,
     /// The fewest arguments any call seems to pass one that isn't known.
     pub fewest: Option<usize>,
+    /// The stack's place after its named arguments, when it looks at more by their address.
+    pub rest: Option<i32>,
     /// What it gives is what the code says, and there's nothing to guess.
     pub sure: bool,
     /// Set when it's known by name, not worked out from its code.
