@@ -586,8 +586,10 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     };
     let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
     let (was, own) = (pieces(given), pieces(code));
-    // A type by either of its words, and a name whatever it was declared as, is the answer's own.
-    let named: BTreeSet<String> = own.iter().map(|(k, _)| word(k)).collect();
+    // A type by either of its words, and a name whatever it was declared as, is the answer's own. A
+    // class's function isn't its class: a constructor goes by the class's name, and two answers of
+    // FDNY's sub_430f00 that left the class out as shown had none.
+    let named: BTreeSet<String> = own.iter().filter(|(k, _)| !k.contains("::")).map(|(k, _)| word(k)).collect();
     let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !named.contains(&word(&p.0))).collect();
     let mut used = vec![false; new.len()];
     let mut look = vec![code.to_string()];
@@ -3679,6 +3681,16 @@ mod tests {
         assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
         let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
         assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// A constructor that leaves out its class, which was shown, is lent it; one that gives it isn't.
+    #[test]
+    fn a_constructor_is_lent_the_class_it_leaves_out() {
+        let shown = "class Box { public: int n; Box(int a); };\n";
+        let lent = with_shown(shown, "", "Box::Box(int a)\n{\n    n = a;\n}\n");
+        assert!(lent.contains("class Box {") && lent.contains("n = a;"), "{lent}");
+        let whole = "class Box { public: int m; Box(int a); };\nBox::Box(int a) { m = a; }\n";
+        assert_eq!(with_shown(shown, "", whole), whole);
     }
 
     /// A function declared `static` without its body is declared plainly; one with a body in the
