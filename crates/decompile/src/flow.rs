@@ -88,6 +88,23 @@ impl Code {
         (last, !comes)
     }
 
+    /// Functions the compiler took to come back, whatever they do: there's code behind a call that
+    /// nothing else gets to. Read with nothing said to stop.
+    pub fn comes_back(&self) -> BTreeSet<u32> {
+        let to = |o: &Op| o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32);
+        // Where a jump through a table goes isn't known yet.
+        if self.ops.iter().any(|o| o.code == OpCode::BranchIndirect) {
+            return BTreeSet::new();
+        }
+        let jumps = |o: &&Op| matches!(o.code, OpCode::Branch | OpCode::BranchConditional);
+        let reached: BTreeSet<u32> = self.ops.iter().filter(jumps).filter_map(to).collect();
+        let behind = |o: &Op| Some(o.addr as u32 + self.instructions.get(&(o.addr as u32))?);
+        // What fills the room to the next function does nothing.
+        let done = |a: u32| self.ops.iter().any(|o| o.addr as u32 >= a && !matches!(o.code, OpCode::Pseudo(_)));
+        let calls = self.ops.iter().filter(|o| o.code == OpCode::Call);
+        calls.filter(|o| behind(o).is_some_and(|a| !reached.contains(&a) && done(a))).filter_map(to).collect()
+    }
+
     /// Follow a function's code from its entry; `tables` says where jumps through one go.
     pub fn read(image: &Image, f: &Function, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>, lifter: &Lifter) -> Option<Self> {
         let mut lifted: BTreeMap<u32, (Vec<Op>, u32)> = BTreeMap::new();

@@ -454,6 +454,19 @@ impl Shaper<'_> {
             out.extend(first);
             return Some(no);
         }
+        // Tests that go to a way out like one written further on, which only the last falls into, were
+        // one condition with that.
+        if self.together
+            && self.shares
+            && short(yes)
+            && first.is_empty()
+            && second.is_empty()
+            && let Some(own) = self.like(b, no, yes)
+        {
+            self.wanted.insert(self.b[own].start);
+            out.push(Stmt::If(c, vec![Stmt::Goto(self.b[own].start)], Vec::new()));
+            return Some(no);
+        }
         if around.leaves(yes) && !around.leaves(no) {
             self.walk(Some(yes), around, &mut second);
             out.push(Stmt::If(c, second, Vec::new()));
@@ -518,6 +531,21 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
+    }
+
+    /// The first way out from `no` on that's the same as `yes`, and that a test falls into.
+    fn like(&self, b: usize, no: usize, yes: usize) -> Option<usize> {
+        let Out::Return(Some(e)) = &self.b[yes].out else { return None };
+        (b + 1..yes).find(|k| {
+            let x = &self.b[*k];
+            let falls = |p: &usize| matches!(self.b[*p].out, Out::If(_, y, n) if n == *k && y != *k);
+            matches!(&x.out, Out::Return(Some(f)) if f == e)
+                && matches!(x.preds.as_slice(), [p] if falls(p))
+                && x.body == self.b[yes].body
+                && !self.done.contains(k)
+                && self.dominates(no, *k)
+                && !self.edges.contains_key(&(x.preds[0], *k))
+        })
     }
 
     /// Whether a branch goes to a way out of its own, and the other way ends in one too that says more

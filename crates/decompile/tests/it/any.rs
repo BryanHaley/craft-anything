@@ -184,6 +184,62 @@ fn a_counter_cut_to_a_byte_is_one() {
     assert!(s.contains("unsigned char c") && !s.contains("& 255"), "{s}");
 }
 
+/// An argument that's only handed on to a function that takes a fraction is one.
+#[test]
+fn a_fraction_handed_on_is_a_fraction() {
+    // addiu sp, sp, -24; sw ra, 20(sp); jal +0x1c; nop; lw ra, 20(sp); jr ra; addiu sp, sp, 24; then: jr ra; add.s f0, f12, f14
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0x0c10_0407, 0, 0x8fbf_0014, RETURN, 0x27bd_0018, RETURN, 0x460e_6000];
+    let bytes = code.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<u8>>();
+    let mut l = laid("mips", true, &bytes);
+    l.functions[0].size = 0x1c;
+    l.functions.push(Named { at: AT + 0x1c, size: 8, name: "g".into(), local: false, shared: false });
+    let lift = lifter("mips").expect("a processor");
+    let s = Any::new(l, None, PLAIN, &lift).expect("a convention").decompile(&lift).remove(0).text.expect("a source");
+    assert!(s.contains("float a1, float a2"), "{s}");
+}
+
+/// A test that goes round a way out of its own, and one before it that goes to the same elsewhere, are
+/// one condition.
+#[test]
+fn two_tests_for_one_way_out_are_one_condition() {
+    // bltz a0, R; nop; bgez a1, C; nop; j E; li v0, 1; C: sw a0, 0(a2); R: li v0, 1; E: jr ra; nop
+    let code = [0x0480_0006, 0, 0x04a1_0003, 0, 0x0810_0408, 0x2402_0001, 0xacc4_0000, 0x2402_0001, RETURN, 0];
+    let s = with(&code, Habits { tails: true, ..Habits::default() });
+    assert!(s.contains("||") && s.matches("return 1;").count() == 2, "{s}");
+}
+
+/// A number of two words that comes in two registers and is looked at in memory is one argument.
+#[test]
+fn an_argument_of_two_words_in_memory_is_one() {
+    // addiu sp, sp, -24; sw ra, 20(sp); sw a2, 32(sp); sw a3, 36(sp); move t9, a0; jalr t9; addiu a0, sp, 32;
+    // lw ra, 20(sp); ldc1 f0, 32(sp); jr ra; addiu sp, sp, 24
+    let code = [0x27bd_ffe8, 0xafbf_0014, 0xafa6_0020, 0xafa7_0024, 0x0080_c821, 0x0320_f809, 0x27a4_0020, 0x8fbf_0014, 0xd7a0_0020, RETURN, 0x27bd_0018];
+    let s = mips(&code);
+    assert!(s.contains("double a2)") && s.contains("return a2;"), "{s}");
+}
+
+/// An object in the format MIPS systems had before ELF is read as one in ELF.
+#[test]
+fn an_older_object_is_read() {
+    let mut b: Vec<u8> = Vec::new();
+    let words = |b: &mut Vec<u8>, l: &[u32]| l.iter().for_each(|w| b.extend(w.to_be_bytes()));
+    // The file's head, an empty one for a program, and one section.
+    words(&mut b, &[0x0160_0001, 0, 124, 96, 0x0038_0000]);
+    b.resize(76, 0);
+    b.extend(b".text\0\0\0");
+    words(&mut b, &[0, 0, 8, 116, 0, 0, 0, 0x20, RETURN, 0x0085_1021]);
+    // Where the names and the one symbol are, and those.
+    let mut table = [0u32; 24];
+    (table[0], table[16], table[17], table[22], table[23]) = (0x7009_0000, 2, 236, 1, 220);
+    words(&mut b, &table);
+    words(&mut b, &[0, 0, 0, 0x1820_0000]);
+    b.extend(b"f\0");
+    let l = craft_anything_decompile::laid::read(&b).expect("an object").remove(0);
+    assert_eq!((l.processor, l.functions[0].name.as_str()), ("mips", "f"));
+    // One that's cut short is refused.
+    assert!((0..230).all(|n| craft_anything_decompile::laid::read(&b[..n]).is_err()));
+}
+
 /// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
 #[test]
 fn a_conversion_is_no_comparison() {

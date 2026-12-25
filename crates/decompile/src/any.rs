@@ -81,12 +81,28 @@ impl Any {
             Program { image: laid.image.clone(), wide, plain: true, fixed: laid.fixes.keys().copied().collect(), functions, ..Program::default() };
         program.small = laid.fixes.values().filter(|x| matches!(x.form, Form::Small(_)) && !x.slot).map(Fix::to).collect();
         // What's outside is a function when something calls it.
-        let mut called = BTreeSet::new();
+        let (mut called, mut back) = (BTreeSet::new(), BTreeSet::new());
         for f in program.functions.values() {
             let Some(c) = Code::read(&program.image, f, &BTreeMap::new(), &BTreeSet::new(), lifter) else { continue };
-            called.extend(
-                c.ops.iter().filter(|o| matches!(o.code, OpCode::Call | OpCode::Branch)).filter_map(|o| Some(o.ins.first()?.offset as u32 & !front.abi.odd)),
-            );
+            if front.abi.apart {
+                back.extend(c.comes_back());
+            }
+            let to = |o: &crate::pcode::Op| Some(o.ins.first().filter(|_| matches!(o.code, OpCode::Call | OpCode::Branch))?.offset as u32 & !front.abi.odd);
+            called.extend(c.ops.iter().filter_map(to));
+            // What's behind a jump through a table isn't read yet: its calls are found one instruction
+            // after another.
+            let least = match front.abi.processor {
+                "x86" | "x64" => 1,
+                "thumb" | "sh" | "shel" | "68k" => 2,
+                _ => 4,
+            };
+            let mut at = f.entry;
+            while at < f.end && c.ops.iter().any(|o| o.code == OpCode::BranchIndirect) {
+                let one = program.image.from(at).and_then(|b| lifter.lift(b.get(..32).unwrap_or(b), u64::from(at)).ok());
+                let (ops, n) = one.unwrap_or_default();
+                called.extend(ops.iter().filter_map(to));
+                at += n.max(least);
+            }
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
@@ -104,7 +120,7 @@ impl Any {
         front.echoes = language.habits.echoes;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
-        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
+        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_')) && !back.contains(n.0)).map(|n| *n.0).collect();
         loop {
             let mut more = BTreeSet::new();
             for f in program.functions.values() {
@@ -115,7 +131,7 @@ impl Any {
                     more.insert(f.entry);
                 }
             }
-            more.retain(|a| !program.never.contains(a));
+            more.retain(|a| !program.never.contains(a) && !back.contains(a));
             if more.is_empty() {
                 break;
             }
@@ -163,6 +179,11 @@ impl Any {
         raised.shares = self.language.habits.tails;
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        if raised.shares && raised.together {
+            plain::either(&mut source.body);
+            plain::own_endings(&mut source.body);
+            structure::tidy(&mut source.body);
+        }
         shape_up(&mut source, &[]);
         let whole = self.laid.processor.starts_with("mips");
         if habits.plain && whole && !self.front.abi.homes {

@@ -1033,7 +1033,7 @@ impl Front {
             }
         }
         for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4) {
-            sizes.entry(*a).or_insert(if self.plain { (b - a) as u32 } else { self.abi.word });
+            sizes.entry(*a).or_insert(if self.plain || self.abi.homes { (b - a) as u32 } else { self.abi.word });
         }
         let word = self.abi.word;
         let mut out = Vec::new();
@@ -1042,7 +1042,7 @@ impl Front {
         let last = |l: &[i32]| l.iter().rposition(|k| sizes.contains_key(k)).map_or(0, |n| n + 1);
         let own: Vec<i32> = (0..self.inner.len()).map(|n| self.own_slot(n)).collect();
         for k in own.iter().take(last(&own)) {
-            out.push(Param { slot: *k, size: word, float: false });
+            out.push(Param { slot: *k, size: word, float: false, fraction: false });
         }
         let mut n = 0;
         while n < last(&ints) {
@@ -1058,11 +1058,11 @@ impl Front {
                 n += 1;
                 continue;
             }
-            out.push(Param { slot: ints[n], size, float: false });
+            out.push(Param { slot: ints[n], size, float: false, fraction: false });
             n += if size > word { 2 } else { 1 };
         }
         for (n, k) in floats.iter().take(last(&floats)).enumerate() {
-            let a = Param { slot: *k, size: sizes.get(k).copied().unwrap_or(4).min(8), float: true };
+            let a = Param { slot: *k, size: sizes.get(k).copied().unwrap_or(4).min(8), float: true, fraction: true };
             // Where an argument has one register or the other, only one of them counts.
             match out.get_mut(n).filter(|_| self.abi.shared) {
                 Some(o) if sizes.contains_key(k) => *o = a,
@@ -1074,11 +1074,42 @@ impl Front {
         for (k, size) in sizes.range(at..ARGUMENTS) {
             // Ones it never looks at still take their room.
             while at < *k && !(self.abi.pushes == 0 && word == 4 && *size == 8 && at + 4 == *k && (k - self.past()) % 8 == 0) {
-                out.push(Param { slot: at, size: self.abi.address, float: false });
+                out.push(Param { slot: at, size: self.abi.address, float: false, fraction: false });
                 at += word as i32;
             }
-            out.push(Param { slot: *k, size: *size, float: false });
+            out.push(Param { slot: *k, size: *size, float: false, fraction: false });
             at = k + (*size).max(word) as i32;
+        }
+        let fractions = self.fractions(s, &live);
+        for a in &mut out {
+            a.fraction |= fractions.contains(&a.slot);
+        }
+        out
+    }
+
+    /// The arguments that are fractions, going by what's done with them, or by what a function they're
+    /// handed on to takes.
+    fn fractions(&self, s: &Ssa, live: &[bool]) -> BTreeSet<i32> {
+        let given = |v: Id| match s.node(v).kind {
+            Kind::Entry(Loc::Slot(k)) if s.node(v).size >= 4 => Some((s.resolve(v), k)),
+            _ => None,
+        };
+        let mut out = BTreeSet::new();
+        for (id, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+            if let Some((_, k)) = given(id as Id).filter(|(v, k)| *k >= 4 && !out.contains(k) && crate::pairs::is_fraction(s, *v)) {
+                out.insert(k);
+            }
+            // One that's in memory, as something has its address.
+            if let (Kind::Load, Some(Kind::Stack(k))) = (&n.kind, n.ins.first().map(|i| &s.node(*i).kind))
+                && s.objects.iter().any(|(a, b)| a == k && b - a == n.size as i32)
+                && crate::pairs::is_fraction(s, id as Id)
+            {
+                out.insert(*k);
+            }
+            if let Kind::Call(c) = &n.kind {
+                let takes = n.ins.iter().skip(1).zip(&c.proto.params).filter(|(_, a)| a.fraction);
+                out.extend(takes.filter_map(|(i, _)| given(*i)).map(|(_, k)| k));
+            }
         }
         out
     }
@@ -1097,7 +1128,7 @@ impl Front {
                 if *n + 1 >= list.len() {
                     return None;
                 }
-                out.push(Param { slot: self.slot(*n, false), size, float: false });
+                out.push(Param { slot: self.slot(*n, false), size, float: false, fraction: false });
                 *n += 2;
                 continue;
             }
@@ -1105,10 +1136,10 @@ impl Front {
                 return None;
             }
             if *n < list.len() {
-                out.push(Param { slot: self.slot(*n, float), size, float });
+                out.push(Param { slot: self.slot(*n, float), size, float, fraction: float });
                 *n += 1;
             } else {
-                out.push(Param { slot: at, size, float: false });
+                out.push(Param { slot: at, size, float: false, fraction: t.is_float() });
                 at += size.max(word) as i32;
             }
         }
@@ -1162,7 +1193,8 @@ impl Front {
         }
         // Where registers of arguments keep what an earlier call left in them, all calls together
         // say how many there are.
-        let mut agreed = !self.abi.flags;
+        let together = self.abi.flags || self.abi.apart;
+        let mut agreed = !together;
         for round in 0..8 {
             let before = out.clone();
             let mut sites: BTreeMap<u32, Vec<Vec<Param>>> = BTreeMap::new();
@@ -1177,7 +1209,7 @@ impl Front {
                 let mut params = self.takes(&b.ssa);
                 let rest = self.rest(&b.ssa, &params);
                 params.retain(|a| rest.is_none_or(|k| a.slot != k));
-                if self.abi.flags {
+                if together {
                     each_call(&b.ssa, &mut out, &mut sites);
                 }
                 for (t, g) in taken(&b.ssa) {
@@ -2171,7 +2203,8 @@ impl Build<'_> {
         }
         if let Kind::Stack(k) = self.weave.s.node(at).kind {
             self.looked_at.insert(k);
-            if self.loose.contains(&addr) && k < self.front.base() {
+            let copied = || self.front.abi.apart && self.front.abi.own.is_some() && size == 4 && crate::jumps::copied_on(self.image, addr);
+            if k < self.front.base() && (self.loose.contains(&addr) || copied()) {
                 self.loosely.insert(k);
             }
             let t = self.touched.entry(k).or_default();
@@ -2212,7 +2245,7 @@ impl Build<'_> {
             }
             let from = self.weave.s.node(v);
             // An argument put where it would be had it come on the stack is there from the start.
-            if self.front.plain
+            if (self.front.plain || self.weave.object_at(k))
                 && self.front.abi.homes
                 && let Kind::Entry(Loc::Reg(r)) = from.kind
                 && self.front.argument(r).is_some_and(|(n, _)| self.front.base() + self.front.abi.first + n as i32 * self.front.abi.word as i32 == k)
@@ -2259,6 +2292,9 @@ impl Build<'_> {
         if !again && self.left(v, a, &mut BTreeSet::new()) {
             let own = self.handed.contains(&a) && matches!(self.weave.s.node(v).kind, Kind::Entry(_));
             return own.then_some(self.front.abi.address);
+        }
+        if self.front.abi.apart && !again && self.partly(v, a) {
+            return None;
         }
         // A number of four bytes, whatever the register has room for.
         let n = self.weave.s.node(v);
@@ -2330,6 +2366,33 @@ impl Build<'_> {
             Kind::Phi => !seen.insert(v) || n.ins.iter().all(|i| self.left(*i, r, seen)),
             _ => false,
         }
+    }
+
+    /// Whether a value is what a register held before on some of the ways here, and nothing else looks
+    /// at that: something else was kept there on the others, and it isn't passed.
+    fn partly(&self, v: Id, r: u32) -> bool {
+        let s = &self.weave.s;
+        let (mut todo, mut seen) = (vec![s.resolve(v)], BTreeSet::new());
+        let (mut old, mut put) = (BTreeSet::new(), false);
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let n = s.node(v);
+            match n.kind {
+                Kind::Phi if n.ins.is_empty() => {
+                    // Of a loop that isn't read to its end yet: what's there on the way in.
+                    let b = &s.blocks[n.block as usize];
+                    todo.extend(b.preds.iter().filter_map(|p| s.at_end[*p].get(&Loc::Reg(r))).map(|v| s.resolve(*v)));
+                }
+                Kind::Phi => todo.extend(n.ins.iter().map(|i| s.resolve(*i))),
+                Kind::Undef => _ = old.insert(v),
+                Kind::Entry(l) if l == Loc::Reg(r) => _ = old.insert(v),
+                _ => put = true,
+            }
+        }
+        let looks = |n: &Node| n.kind != Kind::Phi && n.ins.iter().any(|i| old.contains(&s.resolve(*i)));
+        put && !old.is_empty() && !s.nodes.iter().enumerate().any(|(k, n)| s.moved[k] == k as Id && looks(n))
     }
 
     /// Take out what registers of arguments hold for something else, going by an earlier call having
@@ -2446,10 +2509,10 @@ impl Build<'_> {
         }
         let mut out: Vec<Param> = Vec::new();
         for (n, w) in ints.iter().take(last(&ints)).enumerate().filter(|(_, w)| **w != Some(0)) {
-            out.push(Param { slot: f.slot(n, false), size: w.unwrap_or(f.abi.address), float: false });
+            out.push(Param { slot: f.slot(n, false), size: w.unwrap_or(f.abi.address), float: false, fraction: false });
         }
         for (n, w) in floats.iter().take(last(&floats)).enumerate() {
-            let a = Param { slot: f.slot(n, true), size: w.unwrap_or(4).min(8), float: true };
+            let a = Param { slot: f.slot(n, true), size: w.unwrap_or(4).min(8), float: true, fraction: true };
             match out.get_mut(n).filter(|_| f.abi.shared) {
                 Some(o) if ints[n].is_none() => *o = a,
                 Some(_) => {}
@@ -2460,7 +2523,7 @@ impl Build<'_> {
         let cleaned = self.pushes.as_ref().and_then(|p| p.cleans.get(&addr)).copied();
         if let Some(n) = cleaned {
             let k = f.past();
-            return (0..n / f.abi.word).map(|n| Param { slot: k + (n * f.abi.word) as i32, size: f.abi.word, float: false }).collect();
+            return (0..n / f.abi.word).map(|n| Param { slot: k + (n * f.abi.word) as i32, size: f.abi.word, float: false, fraction: false }).collect();
         }
         let first = out.len();
         if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
@@ -2468,7 +2531,7 @@ impl Build<'_> {
             let mut k = f.past();
             while self.fresh.contains_key(&(k - f.base() + depth)) && !self.weave.object_at(k - f.base() + depth) && out.len() < 24 {
                 let size = self.fresh.get(&(k - f.base() + depth)).copied().unwrap_or(4).max(4);
-                out.push(Param { slot: k, size, float: false });
+                out.push(Param { slot: k, size, float: false, fraction: false });
                 k += size.max(f.abi.word) as i32;
             }
         }
@@ -2675,7 +2738,7 @@ impl Build<'_> {
         }
         // What nothing was put in isn't passed, nor what would come after it, whatever others pass
         // or the function called hands on.
-        if f.abi.flags && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
+        if (f.abi.flags || f.abi.apart) && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
             let mut ended = [false; 2];
             let passed: Vec<(Param, Id)> = proto.params.iter().copied().zip(ins.split_off(1)).collect();
             let mut stays = |(a, v): &(Param, Id)| {
@@ -2831,7 +2894,10 @@ impl Build<'_> {
                     let n = if *k < top { *n } else { (*n).max(self.front.abi.word) };
                     return (*k, k + n as i32);
                 }
-                let mut end = if *k < top { top } else { k + self.front.abi.word as i32 };
+                // An argument may be a number of two words.
+                let word = self.front.abi.word;
+                let mut end =
+                    if *k < top { top } else { k + self.touched.get(k).map_or(word, |n| if self.front.abi.homes { word.max(*n) } else { word }) as i32 };
                 end = self.saves.range(k + 1..).next().map_or(end, |s| end.min(*s));
                 end = list.get(n + 1).map_or(end, |next| end.min(*next));
                 end = ends.range(k + 1..).next().map_or(end, |e| end.min(*e));

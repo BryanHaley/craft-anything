@@ -3,7 +3,7 @@
 
 use crate::raise::{Out, Piece, Raised};
 use crate::structure::ends;
-use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
+use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A name for a new block made from another: jumps go by them.
@@ -98,6 +98,14 @@ fn canon(e: &Expr) -> Expr {
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b) if matches!(*a, Expr::Num(..)) => Expr::Bin(o, b, a),
             x => x,
         };
+        // More than none, without a sign, is any at all.
+        let none = |e: &Expr| matches!(e, Expr::Num(0, _)) || matches!(e, Expr::Cast(_, z) if matches!(**z, Expr::Num(0, _)));
+        if let Expr::Bin(Bin::Lt, a, b) = x
+            && let Expr::Cast(Ty::Int(4, false), n) = &**b
+            && none(a)
+        {
+            *x = Expr::bin(Bin::Ne, (**n).clone(), Expr::num(0));
+        }
     });
     e
 }
@@ -400,6 +408,146 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         return Some((j, v, if from == Expr::num(0) { far } else { Expr::bin(Bin::Add, from, far) }));
     }
     None
+}
+
+/// `if (a) goto l; v = e; if (b) { l: return x; }` is `if (a || b) return x;`, where what's worked out
+/// between the tests can be part of the second.
+pub fn either(body: &mut Vec<Stmt>) {
+    let mut more = true;
+    while more {
+        more = false;
+        let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+        each_expr(body, &mut |x| {
+            if let Expr::Var(v) | Expr::Local(v, _) = x {
+                *total.entry(*v).or_default() += 1;
+            }
+        });
+        each_body_mut(body, &mut |b| {
+            if more {
+                return;
+            }
+            let Some((k, j, sets)) = (0..b.len()).rev().find_map(|k| joined(b, k, &total)) else { return };
+            let mut rest = b.split_off(j);
+            for (v, e) in sets.iter().rev() {
+                each_expr_mut(&mut rest, &mut |x| {
+                    if *x == Expr::Var(*v) {
+                        *x = e.clone();
+                    }
+                });
+            }
+            if let (Some(Stmt::If(second, ..)), Some(Stmt::If(first, ..))) = (rest.first_mut(), b.get(k)) {
+                *second = Expr::bin(Bin::Either, first.clone(), second.clone());
+            }
+            b.truncate(k);
+            b.append(&mut rest);
+            more = true;
+        });
+    }
+}
+
+/// A statement made of two or more values that both ways to it set, each only for it, was at the end
+/// of both: the compiler makes one of endings that are alike.
+pub fn own_endings(body: &mut Vec<Stmt>) {
+    let mut total: BTreeMap<Var, usize> = BTreeMap::new();
+    each_expr(body, &mut |x| {
+        if let Expr::Var(v) | Expr::Local(v, _) = x {
+            *total.entry(*v).or_default() += 1;
+        }
+    });
+    each_body_mut(body, &mut |b| {
+        for k in (1..b.len()).rev() {
+            let Stmt::Store(_, to, from, _) = &b[k] else { continue };
+            let Stmt::If(_, yes, no) = &b[k - 1] else { continue };
+            let mut parts = BTreeSet::new();
+            for e in [to, from] {
+                e.each(&mut |x| {
+                    if let Expr::Var(v) = x {
+                        parts.insert(*v);
+                    }
+                });
+            }
+            // What each way sets last.
+            let last = |way: &[Stmt]| -> BTreeSet<Var> {
+                let sets = way.iter().rev().map_while(|s| if let Stmt::Set(v, e) = s { plain(e).then_some(*v) } else { None });
+                sets.take_while(|v| parts.contains(v)).collect()
+            };
+            let (x, y) = (last(yes), last(no));
+            if x.len() < 2 || x != y || !x.iter().all(|v| total.get(v) == Some(&1)) {
+                continue;
+            }
+            let end = b.remove(k);
+            for way in b[k - 1].bodies_mut() {
+                let sets = way.split_off(way.len() - x.len());
+                let mut end = end.clone();
+                for s in &sets {
+                    if let Stmt::Set(v, e) = s {
+                        end.exprs_mut().into_iter().for_each(|x| *x = with(x, *v, e));
+                    }
+                }
+                way.push(end);
+            }
+        }
+    });
+}
+
+/// The second of two tests for one way out, and what's set between them, when each of those can be
+/// worked out where it's used instead.
+fn joined(b: &[Stmt], k: usize, total: &BTreeMap<Var, usize>) -> Option<(usize, usize, Vec<(Var, Expr)>)> {
+    let Stmt::If(_, to, no) = &b[k] else { return None };
+    let ([Stmt::Goto(l)], []) = (to.as_slice(), no.as_slice()) else { return None };
+    let mut sets = Vec::new();
+    for (j, s) in b.iter().enumerate().skip(k + 1) {
+        match s {
+            Stmt::Label(_) => {}
+            Stmt::Set(v, e) if plain(e) => sets.push((*v, e.clone())),
+            Stmt::If(_, to, no) if no.is_empty() => {
+                let here = matches!(to.as_slice(), [Stmt::Label(m), Stmt::Return(_)] | [Stmt::Goto(m)] if m == l);
+                // Something else comes in between.
+                let labels = b[k + 1..j].iter().any(|s| matches!(s, Stmt::Label(_)));
+                return (here && !labels && sets.iter().all(|(v, e)| stays(&b[k + 1..], *v, e, total.get(v)))).then_some((k, j, sets));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Working it out takes no jump and does nothing else.
+fn plain(e: &Expr) -> bool {
+    let mut found = parts(e);
+    e.each(&mut |x| found |= matches!(x, Expr::Call(_) | Expr::Made(..) | Expr::Choose(..)));
+    !found
+}
+
+/// Whether a value can be worked out again at each use of the variable, which are so many and all
+/// here: nothing changes what it's made of before the last.
+fn stays(rest: &[Stmt], v: Var, e: &Expr, total: Option<&usize>) -> bool {
+    let (mut sets, mut count, mut changed) = (0, 0, false);
+    for s in rest {
+        let one = std::slice::from_ref(s);
+        let (mut found, mut quiet) = (0, true);
+        each_expr(one, &mut |x| {
+            found += usize::from(uses_itself(x, v));
+            quiet &= !matches!(x, Expr::Call(_) | Expr::Made(..));
+        });
+        each_stmt(one, &mut |s| match s {
+            Stmt::Set(x, _) if *x == v => sets += 1,
+            Stmt::Set(x, _) => quiet &= !uses(e, *x),
+            Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::CopySteps(..) | Stmt::Scope(..) | Stmt::Give(_) => quiet = false,
+            _ => {}
+        });
+        // What a plain statement changes comes after it used the value.
+        if found > 0 && (changed || !quiet && !matches!(s, Stmt::Set(_, x) if plain(x))) {
+            return false;
+        }
+        count += found;
+        changed |= !quiet;
+    }
+    sets == 1 && total == Some(&count)
+}
+
+fn uses_itself(x: &Expr, v: Var) -> bool {
+    matches!(x, Expr::Var(y) | Expr::Local(y, _) if *y == v)
 }
 
 /// Values a variable already has aren't put there again: a compiler gives a constant's register

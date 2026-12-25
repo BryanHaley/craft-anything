@@ -10,6 +10,7 @@ pub mod bytes;
 pub mod compiler;
 pub mod copies;
 pub mod divide;
+pub mod ecoff;
 pub mod facts;
 pub mod field;
 pub mod first;

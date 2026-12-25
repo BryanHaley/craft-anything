@@ -91,7 +91,18 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
         let before = at.checked_sub(2 * delay).and_then(|b| Some((b, image.from(b)?)));
         before.is_some_and(|(b, bytes)| lifter.lift(bytes, u64::from(b)).is_ok_and(|(o, _)| o.iter().any(leaves)))
     };
-    if moved(to) && from < last && (likely || lifter.shares.get() || to < at || bare() || compares) {
+    // A test that goes round a jump would have been turned to go there itself, had the jump gone to
+    // code others go to: what's with it came first, and then the way out.
+    let round = || {
+        let before = at.checked_sub(2 * delay).and_then(|b| Some((b, image.from(b)?)));
+        let past = |o: &Op| o.code == OpCode::BranchConditional && target(o) == Some(at + n);
+        !likely
+            && delay == 4
+            && lifter.shares.get()
+            && to > at
+            && before.is_some_and(|(b, bytes)| lifter.lift(bytes, u64::from(b)).is_ok_and(|(o, _)| o.iter().any(past)))
+    };
+    if moved(to) && !round() && from < last && (likely || lifter.shares.get() || to < at || bare() || compares) {
         ops.drain(from..last);
         if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
             v.offset = u64::from(to - delay);
@@ -191,6 +202,15 @@ pub fn unaligned(image: &Image, lifter: &Lifter, at: u32, (from, to): (u32, u32)
         out.push(Op { addr, code: OpCode::Load, out: Some(rt), ins: vec![place] });
     }
     Some(out)
+}
+
+/// Whether a word that's loaded at `at` through the assembler's own register is put, as it is, where
+/// anything may start: a structure of parts smaller than a word.
+pub fn copied_on(image: &Image, at: u32) -> bool {
+    let goes = |w: u32| w >> 16 & 31 == 1;
+    let word = |k: u32| image.u32(at + 4 * k).unwrap_or(0);
+    let next = (1..4).map(word).find(|w| goes(*w) || w >> 26 == 0x23);
+    word(0) >> 26 == 0x23 && goes(word(0)) && next.is_some_and(|w| goes(w) && matches!(w >> 26, 0x2a | 0x2e))
 }
 
 /// The PSP's instructions for the greater and the less of two numbers. MIPS32, whose definition is

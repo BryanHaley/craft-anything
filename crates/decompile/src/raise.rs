@@ -647,6 +647,11 @@ impl<'a> Raise<'a> {
                     let takes = k.takes(if self.p.wide { 8 } else { 4 });
                     todo.extend(n.ins.iter().skip(1).zip(takes).filter(|(_, t)| t.is_float()).map(|(i, _)| *i));
                 }
+                // One that's only handed on is what the function called takes.
+                if let Kind::Call(c) = &n.kind {
+                    let takes = n.ins.iter().skip(1).zip(&c.proto.params).filter(|(i, a)| a.fraction && self.s.node(**i).size == a.size);
+                    todo.extend(takes.map(|(i, _)| *i).filter(|i| !matches!(self.s.node(*i).kind, Kind::Op(_) | Kind::Stack(_) | Kind::Const(_))));
+                }
                 // Where fractions go in whole numbers' registers, only what's done with one tells.
                 if (self.s.apart || self.s.flags)
                     && let Kind::Op(OpCode::Float(o)) = n.kind
@@ -785,6 +790,7 @@ impl<'a> Raise<'a> {
             {
                 false
             }
+            Kind::Load if self.s.apart && points.len() > 1 && !phi && self.read_after(id) && points.iter().all(|p| self.quiet(id, *p)) => false,
             Kind::Load if self.s.apart => phi || points.len() != 1 || !self.quiet(id, points[0]),
             Kind::Load if self.choices.habits.rereads && !phi && self.unchanged(id, n, &points) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
@@ -845,6 +851,28 @@ impl<'a> Raise<'a> {
             OpCode::Bool(BoolOp::Negate) => true,
             _ => self.s.is_bool(id) && self.users[id as usize].iter().all(|u| matches!(u, User::End(_))),
         }
+    }
+
+    /// Whether a value is read after another that it's worked with first: a variable would have been
+    /// set before, so it was read there, and again wherever else it's used.
+    fn read_after(&self, id: Id) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let earlier = |i: Id| {
+            let x = self.node(i);
+            let (i, x) = if matches!(x.kind, Kind::Op(OpCode::Int(IntOp::Extension(_)))) {
+                (self.s.resolve(x.ins[0]), self.node(x.ins[0]))
+            } else {
+                (self.s.resolve(i), x)
+            };
+            i != id && x.kind == Kind::Load && x.block == n.block && x.at < n.at && self.users[i as usize].len() == 1
+        };
+        self.users[id as usize].iter().any(|u| match u {
+            User::Node(u) => {
+                let x = &self.s.nodes[*u as usize];
+                matches!(x.kind, Kind::Op(OpCode::Int(_))) && x.block == n.block && x.ins.len() == 2 && x.ins.iter().any(|i| earlier(*i))
+            }
+            _ => false,
+        })
     }
 
     /// Whether an address has its number added in an instruction of its own though it needn't have.
@@ -1803,6 +1831,11 @@ impl<'a> Raise<'a> {
         let mut ins = n.ins.iter().copied();
         let to = ins.next().unwrap_or(0);
         let mut args: Vec<Expr> = ins.map(|i| self.value(i)).collect();
+        for (x, _) in args.iter_mut().zip(&c.proto.params).filter(|(_, a)| a.fraction && a.size == 4) {
+            if let Expr::Num(v, _) = *x {
+                *x = Expr::Real(f64::from(f32::from_bits(v as u32)), 4);
+            }
+        }
         let gives = match c.proto.gives {
             Gives::Float => Ty::Float(4),
             Gives::Real(n) => Ty::Float(n),
@@ -2114,11 +2147,14 @@ impl<'a> Raise<'a> {
         }
         for a in &proto.params {
             let object = self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2);
+            let ty = if a.fraction { Ty::Float(a.size) } else { Ty::Int(a.size, true) };
             if let Some(v) = object {
                 self.vars[v].role = Role::Param(out.len() as u32);
+                if a.fraction {
+                    self.vars[v].ty = ty;
+                }
             }
             let v = object.or_else(|| self.params.get(&a.slot).copied());
-            let ty = if a.float { Ty::Float(a.size) } else { Ty::Int(a.size, true) };
             let n = out.len();
             out.push(match self.argument(v, n) {
                 (_, None) => (ty, None),
