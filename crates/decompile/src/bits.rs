@@ -10,6 +10,13 @@ fn mask(size: u32) -> u64 {
     if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }
 }
 
+/// The name [`Kind::Math`] has for a whole number without its sign.
+pub const ABSOLUTE: &str = "absolute";
+
+fn an_op(k: &Kind) -> Option<OpCode> {
+    if let Kind::Op(o) = k { Some(*o) } else { None }
+}
+
 /// Which of two numbers' relations hold: the first is less, both are the same, it's greater.
 const LESS: u8 = 1;
 const SAME: u8 = 2;
@@ -65,6 +72,9 @@ impl Ssa {
         let Kind::Op(op) = n.kind else { return None };
         let a = self.resolve(*n.ins.first()?);
         let b = self.resolve(*n.ins.get(1)?);
+        if let Some(x) = self.across(op, a, b, n.size, id) {
+            return Some(x);
+        }
         let c = self.constant(b)?;
         let (an, size) = (self.node(a).clone(), n.size);
         let and = OpCode::Int(IntOp::Bitwise(BoolOp::And));
@@ -115,6 +125,16 @@ impl Ssa {
                         let rest = self.derived(op, vec![an.ins[1 - side], b], size, id);
                         Some(self.derived(OpCode::Int(IntOp::Bitwise(o)), vec![rest, an.ins[side]], size, id))
                     }
+                    // A bit of several put together, moved to the bottom.
+                    Kind::Op(OpCode::Int(IntOp::ShiftRight(Unsigned))) => {
+                        let (x, k) = (self.node(an.ins[0]).clone(), self.constant(an.ins[1]).filter(|k| *k < 64)?);
+                        if x.kind != Kind::Op(or) {
+                            return None;
+                        }
+                        let side = (0..2).find(|s| (self.may(x.ins[*s], 0) >> k) & c == 0)?;
+                        let rest = self.derived(an_op(&an.kind)?, vec![x.ins[1 - side], an.ins[1]], size, id);
+                        Some(self.derived(op, vec![rest, b], size, id))
+                    }
                     Kind::Op(o) if o == and => {
                         let d = self.constant(an.ins[1])?;
                         let both = self.number(c & d, size, id);
@@ -143,6 +163,85 @@ impl Ssa {
             }
             _ => None,
         }
+    }
+
+    /// Two registers' values that make one number of eight bytes: a sign above what it's the sign
+    /// of, and a shift from one half into the other.
+    fn across(&mut self, op: OpCode, a: Id, b: Id, size: u32, id: Id) -> Option<Id> {
+        let by = |s: &Self, x: Id, o: IntOp| {
+            let n = s.node(x);
+            if n.kind == Kind::Op(OpCode::Int(o)) { Some((s.resolve(n.ins[0]), s.constant(n.ins[1])?)) } else { None }
+        };
+        if op == OpCode::Piece && size == 8 {
+            let sign = by(self, a, IntOp::ShiftRight(Signed)).is_some_and(|(x, k)| k == 31 && x == b);
+            return sign.then(|| self.derived(OpCode::Int(IntOp::Extension(Signed)), vec![b], 8, id));
+        }
+        // Its bits turned over by its sign, less the sign.
+        if op == OpCode::Int(IntOp::Subtract) {
+            let (x, k) = by(self, b, IntOp::ShiftRight(Signed)).filter(|(_, k)| *k == 8 * u64::from(size) - 1)?;
+            let n = self.node(a);
+            let ins: Vec<Id> = n.ins.iter().map(|i| self.resolve(*i)).collect();
+            let sign = |i: Id| i == b || by(self, i, IntOp::ShiftRight(Signed)) == Some((x, k));
+            let turned = n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor))) && (ins[0] == x && sign(ins[1]) || ins[1] == x && sign(ins[0]));
+            return turned.then(|| {
+                let (addr, block, at) = (self.node(id).addr, self.node(id).block, self.node(id).at);
+                let new = self.raw(Kind::Math(ABSOLUTE), vec![x], size, addr, block);
+                self.nodes[new as usize].at = at;
+                new
+            });
+        }
+        if op == OpCode::Float(FloatOp::Subtract) && size == 8 {
+            return self.from_whole(a, b, id);
+        }
+        if op != OpCode::Int(IntOp::Bitwise(BoolOp::Or)) || size != 4 {
+            return None;
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            let (Some((lo, k)), Some((hi, j))) = (by(self, x, IntOp::ShiftRight(Unsigned)), by(self, y, IntOp::ShiftLeft)) else { continue };
+            let half = |v: Id| {
+                let n = self.node(v);
+                (n.kind == Kind::Op(OpCode::Subpiece)).then(|| (self.resolve(n.ins[0]), self.constant(n.ins[1])))
+            };
+            if let (Some((p, Some(0))), Some((q, Some(4)))) = (half(lo), half(hi))
+                && p == q
+                && k + j == 32
+                && self.node(p).size == 8
+            {
+                let by = self.number(k, 4, id);
+                let moved = self.derived(OpCode::Int(IntOp::ShiftRight(Signed)), vec![p, by], 8, id);
+                return Some(self.piece_of(moved, 0, 4, id));
+            }
+        }
+        None
+    }
+
+    /// A whole number made a fraction by putting it in the lower half of 2 to the 52nd, and taking
+    /// that off again: PowerPC has no instruction for it. One with a sign has 2 to the 31st added.
+    fn from_whole(&mut self, a: Id, b: Id, id: Id) -> Option<Id> {
+        let n = self.node(b);
+        let taken = match (&n.kind, n.size) {
+            (Kind::Const(c), 8) => f64::from_bits(*c),
+            (Kind::Op(OpCode::Float(FloatOp::FloatToFloat)), 8) => f64::from(f32::from_bits(self.constant(n.ins[0])? as u32)),
+            _ => return None,
+        };
+        let n = self.node(a).clone();
+        if n.kind != Kind::Op(OpCode::Piece) || self.constant(n.ins[0]) != Some(0x4330_0000) || self.node(n.ins[1]).size != 4 {
+            return None;
+        }
+        let low = self.resolve(n.ins[1]);
+        let whole = if taken == 4_503_601_774_854_144.0 {
+            let x = self.node(low).clone();
+            match x.kind {
+                Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor)) | OpCode::Int(IntOp::Add)) if self.constant(x.ins[1]) == Some(0x8000_0000) => self.resolve(x.ins[0]),
+                Kind::Const(c) => self.number(c ^ 0x8000_0000, 4, id),
+                _ => return None,
+            }
+        } else if taken == 4_503_599_627_370_496.0 {
+            self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![low], 8, id)
+        } else {
+            return None;
+        };
+        Some(self.derived(OpCode::Float(FloatOp::IntToFloat), vec![whole], 8, id))
     }
 
     /// A comparison with zero of what a helper says two fractions' order is: the comparison of the
@@ -204,6 +303,14 @@ impl Ssa {
         // The one that tells whether they're the same has them in the instruction's order.
         if p.sign.is_some() && q.sign.is_none() {
             (p, q) = (q, p);
+        }
+        // Whether a sum is some number may have been asked of what's added to.
+        if let (None, Some(c), Some(e)) = (p.sign, self.constant(p.y), self.constant(q.y)) {
+            let sum = self.node(q.x);
+            let added = (sum.kind == Kind::Op(OpCode::Int(IntOp::Add)) && self.resolve(sum.ins[0]) == p.x).then(|| self.constant(sum.ins[1])).flatten();
+            if added.is_some_and(|d| c.wrapping_add(d) & mask(sum.size) == e) {
+                (p.x, p.y) = (q.x, q.y);
+            }
         }
         let same = |x: Id, y: Id| x == y || self.constant(x).is_some() && self.constant(x) == self.constant(y) && self.node(x).size == self.node(y).size;
         if !(same(p.x, q.x) && same(p.y, q.y)) {

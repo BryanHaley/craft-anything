@@ -17,6 +17,7 @@ struct Shaper<'a> {
     done: HashSet<usize>,
     wanted: BTreeSet<u32>,
     budget: u32,
+    past: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,7 +63,18 @@ impl Around {
 }
 
 pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
+    shaped(p, r, false)
+}
+
+/// The same, going past ways out: a side that may leave the function in its middle still goes on
+/// where the other one does. Visual C++'s x86 code was measured without this.
+pub fn past_returns(p: &Program, r: &Raised) -> Vec<Stmt> {
+    shaped(p, r, true)
+}
+
+fn shaped(p: &Program, r: &Raised, past: bool) -> Vec<Stmt> {
     let mut s = Shaper {
+        past,
         p,
         b: r.blocks.clone(),
         edges: r.edges.clone(),
@@ -370,6 +382,7 @@ impl Shaper<'_> {
         }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
+        let join = self.meet((yes, no), inside.as_ref(), around.header).filter(|_| self.past).or(join);
         let end = self.walk(Some(no), &around.until(join.into_iter().chain([yes])), &mut first);
         if end.is_none() || end == Some(yes) {
             if first.is_empty() && second.is_empty() {
@@ -395,6 +408,27 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
+    }
+
+    /// The first block that both ways from a branch can get to without leaving the function.
+    fn meet(&self, (yes, no): (usize, usize), inside: Option<&Natural>, header: Option<usize>) -> Option<usize> {
+        let leaves = |x: usize| matches!(self.b[x].out, Out::Return(_)) && self.b[x].body.len() <= 1;
+        let reach = |from: usize| {
+            let (mut order, mut seen) = (Vec::new(), HashSet::new());
+            let mut todo = vec![(from, false)];
+            while let Some((x, after)) = todo.pop() {
+                if after {
+                    order.push(x);
+                } else if !leaves(x) && Some(x) != header && inside.is_none_or(|l| l.blocks.contains(&x)) && seen.insert(x) {
+                    todo.push((x, true));
+                    todo.extend(succs(&self.b[x].out).into_iter().map(|t| (t, false)));
+                }
+            }
+            order.reverse();
+            (order, seen)
+        };
+        let ((order, _), (_, other)) = (reach(yes), reach(no));
+        order.into_iter().find(|x| other.contains(x))
     }
 
     fn a_loop(&mut self, h: usize, around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {

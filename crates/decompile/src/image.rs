@@ -184,6 +184,11 @@ impl Image {
         self.section(va).is_some_and(|s| s.code || s.name == SLOTS || s.name == ".toc")
     }
 
+    /// Whether a program can only look at what's there.
+    pub fn is_constant(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| !s.writable && !s.code)
+    }
+
     pub fn is_code(&self, va: u32) -> bool {
         self.section(va).is_some_and(|s| s.code)
     }

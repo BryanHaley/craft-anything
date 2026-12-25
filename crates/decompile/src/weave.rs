@@ -143,7 +143,7 @@ impl Weave {
             ins.push(self.read(p, l));
         }
         self.s.nodes[phi as usize].ins = ins;
-        phi
+        if self.s.code.is_empty() { self.s.simplify(phi) } else { phi }
     }
 
     /// Which places turned out to hold one address on the stack whichever way led to them. What was

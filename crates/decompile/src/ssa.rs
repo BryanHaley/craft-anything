@@ -586,7 +586,12 @@ impl Ssa {
                         (sign == Unsigned && k >= xs).then(|| self.number(0, size, id))
                     }
                     Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_))))
-                        if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) =>
+                        if k == 0
+                            && (asize == 8 || matches!(o, IntOp::Bitwise(_)))
+                            // A product of two widened numbers was made for its upper half too.
+                            && !(o == IntOp::Multiply
+                                && self.code.is_empty()
+                                && ains.iter().all(|x| matches!(self.node(*x).kind, Kind::Op(OpCode::Int(IntOp::Extension(_)))))) =>
                     {
                         let parts: Vec<Id> = ains.iter().map(|x| self.piece_of(self.resolve(*x), 0, size, id)).collect();
                         Some(self.derived(OpCode::Int(o), parts, size, id))

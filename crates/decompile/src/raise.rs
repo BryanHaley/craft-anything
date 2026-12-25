@@ -990,6 +990,12 @@ impl<'a> Raise<'a> {
                 let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
             }
+            // Compilers know this for what it is, and not every one has a function for it.
+            Kind::Math(crate::bits::ABSOLUTE) => {
+                let x = self.signed(self.arg(n, 0));
+                let below = Expr::bin(Bin::Lt, x.clone(), Expr::Num(0, x.ty(&self.vars)));
+                Expr::Choose(Box::new(below), Box::new(Expr::Un(Un::Neg, Box::new(x.clone()))), Box::new(x))
+            }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
                 if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
@@ -1032,8 +1038,7 @@ impl<'a> Raise<'a> {
             return None;
         }
         let b = self.p.image.read(a, size as usize)?;
-        let v = if size == 4 { f64::from(f32::from_le_bytes(b.try_into().ok()?)) } else { f64::from_le_bytes(b.try_into().ok()?) };
-        v.is_finite().then_some(v)
+        fraction(crate::field::Order { big: self.p.image.big }.get(b, 0, size as u8)?, size)
     }
 
     /// A floating-point number that's worked on as the whole number its bits are.

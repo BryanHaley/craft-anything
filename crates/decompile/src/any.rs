@@ -128,7 +128,7 @@ impl Any {
         }
         let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
         let mut source = raised.source.clone();
-        source.body = structure::structure(&self.program, &raised);
+        source.body = structure::past_returns(&self.program, &raised);
         shape_up(&mut source, &[]);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
