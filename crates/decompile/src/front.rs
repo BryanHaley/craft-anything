@@ -9,7 +9,7 @@ use crate::abi::Abi;
 use crate::field::Order;
 use crate::flow::{Code, Go, Strings, blocks};
 use crate::image::Image;
-use crate::pcode::{BoolOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
+use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
 use crate::program::{Function, Program};
 use crate::shape::{Gives, Param, Proto, Target};
 use crate::tree::Ty;
@@ -44,6 +44,8 @@ pub struct Front {
     float: Option<Reg>,
     link: Option<Reg>,
     zero: Option<Reg>,
+    /// Says how fractions are rounded, where instructions change it.
+    control: Option<Reg>,
     variadic: Option<Reg>,
     /// What the small-data register holds.
     gp: u32,
@@ -85,6 +87,7 @@ impl Front {
             float: abi.float.and_then(get),
             link: abi.link.and_then(get),
             zero: abi.zero.and_then(get),
+            control: get("FPUControlWord"),
             variadic: abi.variadic.and_then(get),
             gp,
             big: lifter.processor.big_endian,
@@ -130,7 +133,7 @@ impl Front {
 
     /// Whether a call may change a register.
     fn lost(&self, r: u32) -> bool {
-        !(self.kept.iter().chain(&self.small).chain(&self.zero).any(|x| inside(x, r)) || inside(&self.sp, r))
+        !(self.kept.iter().chain(&self.small).chain(&self.zero).any(|x| inside(x, r)) || inside(&self.sp, r) || self.control.is_some_and(|c| inside(&c, r)))
     }
 
     /// Each register as wide as the widest thing done with it, so that a number of eight bytes in
@@ -181,6 +184,7 @@ impl Front {
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
                 crate::copies::join(&mut out.ssa);
                 crate::narrow::narrow(&mut out.ssa);
+                crate::floats::ordered(&mut out.ssa);
                 counted(&mut out.ssa);
                 return Some(out);
             }
@@ -836,6 +840,8 @@ impl Build<'_> {
         let v = match o.code {
             OpCode::Load => self.load(ins[0], out.size, addr),
             OpCode::Int(IntOp::Bitwise(BoolOp::And)) if let Some(k) = self.aligned(&ins) => self.weave.put(Kind::Stack(k), Vec::new(), out.size, addr),
+            // Told to round towards zero, which is how C makes a whole number.
+            OpCode::Float(FloatOp::Round) if self.towards_zero(addr) => ins[0],
             code if known => self.weave.put(Kind::Op(code), ins, out.size, addr),
             _ => self.weave.put(Kind::Undef, Vec::new(), out.size, addr),
         };
@@ -856,6 +862,13 @@ impl Build<'_> {
             }
             Space::Const => {}
         }
+    }
+
+    /// Whether the floating-point unit's control word isn't the one the function was given.
+    fn towards_zero(&mut self, addr: u32) -> bool {
+        let Some(c) = self.front.control else { return false };
+        let v = self.register(c.0, c.1, addr);
+        !matches!(self.weave.s.node(v).kind, Kind::Entry(_))
     }
 
     /// The stack pointer brought down to a round address: its caller's was one before the call.
@@ -946,6 +959,7 @@ impl Build<'_> {
         if let Kind::Stack(k) = self.weave.s.node(at).kind {
             // An old value kept, the way back among them: nothing in the source says so.
             if let Kind::Entry(Loc::Reg(r)) = self.weave.s.node(v).kind
+                && self.front.control.is_none_or(|c| !inside(&c, r))
                 && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r))
             {
                 self.saves.insert(k);

@@ -9,6 +9,7 @@ pub mod copies;
 pub mod facts;
 pub mod field;
 pub mod first;
+pub mod floats;
 pub mod flow;
 pub mod front;
 pub mod guard;

@@ -1203,6 +1203,7 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
+                    FloatOp::IntToFloat if self.s.code.is_empty() => Expr::cast(Ty::Float(if n.size == 4 { 4 } else { 8 }), a()),
                     FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
                     FloatOp::FloatToFloat => {
                         let x = a();
@@ -1211,6 +1212,8 @@ impl<'a> Raise<'a> {
                         }
                         if x.ty(&self.vars) == Ty::Float(n.size) { x } else { Expr::cast(Ty::Float(n.size), x) }
                     }
+                    FloatOp::Round if self.s.code.is_empty() => call("rint"),
+                    FloatOp::Truncate if n.size == 8 => Expr::cast(int, a()),
                     FloatOp::Truncate | FloatOp::Round => Expr::cast(INT, a()),
                     FloatOp::Ceiling => call("ceil"),
                     FloatOp::Floor => call("floor"),

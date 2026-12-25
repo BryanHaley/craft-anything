@@ -1,0 +1,161 @@
+//! Comparisons of fractions as the source has them. A processor leaves the outcome in flags, and code
+//! looks at them in many ways (`fnstsw` and `test`, `sahf`, `fucomi`, `comisd`), so each condition is
+//! worked out for the four outcomes there are, and what comes out says which comparison it is.
+
+use crate::pcode::{BoolOp, FloatOp, OpCode, evaluate};
+use crate::ssa::{End, Id, Kind, Ssa};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Less,
+    Same,
+    More,
+    /// One of them isn't a number.
+    Neither,
+}
+
+const ALL: [Outcome; 4] = [Outcome::Less, Outcome::Same, Outcome::More, Outcome::Neither];
+
+type Pair = (Id, Id);
+
+/// The first two numbers compared somewhere in a condition.
+fn pair(s: &Ssa, id: Id, depth: u32) -> Option<Pair> {
+    let n = s.node(id);
+    let Kind::Op(op) = n.kind else { return None };
+    match op {
+        OpCode::Float(FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::Equal | FloatOp::NotEqual) => Some((s.resolve(n.ins[0]), s.resolve(n.ins[1]))),
+        OpCode::Float(_) => None,
+        _ if depth > 24 => None,
+        _ => n.ins.iter().find_map(|i| pair(s, *i, depth + 1)),
+    }
+}
+
+/// The two numbers a condition asks of whether either isn't one.
+fn both(s: &Ssa, id: Id, depth: u32, out: &mut Vec<Id>) {
+    let n = s.node(id);
+    match n.kind {
+        Kind::Op(OpCode::Float(FloatOp::IsNaN)) => {
+            let x = s.resolve(n.ins[0]);
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+        Kind::Op(OpCode::Bool(_) | OpCode::Int(_) | OpCode::Popcount | OpCode::Subpiece | OpCode::Piece) if depth < 24 => {
+            n.ins.iter().for_each(|i| both(s, *i, depth + 1, out));
+        }
+        _ => {}
+    }
+}
+
+/// What a condition is after one outcome of comparing two numbers, if it's about nothing else.
+fn after(s: &Ssa, id: Id, p: Pair, o: Outcome, seen: &mut HashMap<Id, Option<u64>>) -> Option<u64> {
+    let id = s.resolve(id);
+    if let Some(v) = seen.get(&id) {
+        return *v;
+    }
+    seen.insert(id, None);
+    let n = s.node(id);
+    let same = |a: Id, b: Id| s.resolve(a) == b || s.constant(a).is_some() && s.constant(a) == s.constant(b) && s.node(a).size == s.node(b).size;
+    let v = match n.kind {
+        Kind::Const(c) => Some(c),
+        Kind::Op(OpCode::Float(FloatOp::IsNaN)) => (same(n.ins[0], p.0) || same(n.ins[0], p.1)).then_some(u64::from(o == Outcome::Neither)),
+        Kind::Op(OpCode::Float(f @ (FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::Equal | FloatOp::NotEqual))) => {
+            let o = if same(n.ins[0], p.0) && same(n.ins[1], p.1) {
+                Some(o)
+            } else if same(n.ins[0], p.1) && same(n.ins[1], p.0) {
+                Some(match o {
+                    Outcome::Less => Outcome::More,
+                    Outcome::More => Outcome::Less,
+                    o => o,
+                })
+            } else {
+                None
+            };
+            o.map(|o| {
+                u64::from(match f {
+                    FloatOp::LessThan => o == Outcome::Less,
+                    FloatOp::LessThanOrEqual => matches!(o, Outcome::Less | Outcome::Same),
+                    FloatOp::Equal => o == Outcome::Same,
+                    _ => o != Outcome::Same,
+                })
+            })
+        }
+        Kind::Op(op) => {
+            let ins: Option<Vec<u64>> = n.ins.iter().map(|i| after(s, *i, p, o, seen)).collect();
+            let sizes: Vec<u32> = n.ins.iter().map(|i| s.node(*i).size).collect();
+            ins.and_then(|i| evaluate(op, &i, &sizes, n.size))
+        }
+        _ => None,
+    };
+    seen.insert(id, v);
+    v
+}
+
+/// The comparison that's true after just these outcomes.
+fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
+    let mut one = |o: FloatOp, a: Id, b: Id| s.derived(OpCode::Float(o), vec![a, b], 1, like);
+    use FloatOp::{Equal, LessThan, LessThanOrEqual, NotEqual};
+    Some(match holds {
+        [true, false, false, false] => one(LessThan, x, y),
+        [true, true, false, false] => one(LessThanOrEqual, x, y),
+        [false, false, true, false] => one(LessThan, y, x),
+        [false, true, true, false] => one(LessThanOrEqual, y, x),
+        [false, true, false, false] => one(Equal, x, y),
+        [true, false, true, true] => one(NotEqual, x, y),
+        [true, false, true, false] => {
+            let (a, b) = (one(LessThan, x, y), one(LessThan, y, x));
+            s.derived(OpCode::Bool(BoolOp::Or), vec![a, b], 1, like)
+        }
+        [false, false, false, true] => {
+            let a = one(NotEqual, x, x);
+            if x == y || s.constant(y).is_some() || matches!(s.node(y).kind, Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if s.constant(s.node(y).ins[0]).is_some()) {
+                a
+            } else {
+                let b = s.derived(OpCode::Float(NotEqual), vec![y, y], 1, like);
+                s.derived(OpCode::Bool(BoolOp::Or), vec![a, b], 1, like)
+            }
+        }
+        [false, false, false, false] => s.number(0, 1, like),
+        [true, true, true, true] => s.number(1, 1, like),
+        _ => {
+            let not = write(s, (x, y), holds.map(|h| !h), like)?;
+            s.derived(OpCode::Bool(BoolOp::Negate), vec![not], 1, like)
+        }
+    })
+}
+
+/// Write each condition about two fractions as one comparison.
+pub fn ordered(s: &mut Ssa) {
+    let live = s.live();
+    let mut todo: Vec<Id> = Vec::new();
+    for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        // Where a condition is used: a wider number is made from it, or it's the whole of something.
+        if n.size == 1 && matches!(n.kind, Kind::Op(OpCode::Bool(_) | OpCode::Int(_))) {
+            todo.push(k as Id);
+        }
+    }
+    todo.extend(s.blocks.iter().filter_map(|b| if let End::If { cond, .. } = b.end { Some(cond) } else { None }));
+    for id in todo {
+        if s.resolve(id) != id {
+            continue;
+        }
+        let p = pair(s, id, 0).or_else(|| {
+            let mut l = Vec::new();
+            both(s, id, 0, &mut l);
+            Some((*l.first()?, *l.last()?))
+        });
+        let Some(p) = p else { continue };
+        let holds = ALL.map(|o| after(s, id, p, o, &mut HashMap::new()));
+        let [Some(a), Some(b), Some(c), Some(d)] = holds else { continue };
+        if [a, b, c, d].iter().any(|v| *v > 1) {
+            continue;
+        }
+        if let Some(new) = write(s, p, [a, b, c, d].map(|v| v == 1), id)
+            && s.resolve(new) != id
+        {
+            s.moved[id as usize] = s.resolve(new);
+        }
+    }
+    s.settle();
+}
