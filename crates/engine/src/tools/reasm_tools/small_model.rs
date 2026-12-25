@@ -1363,7 +1363,16 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
     let bare = |k: &str| k.rsplit("::").next().unwrap_or(k).to_string();
     // Left out without a word, FDNY's helpers came back as "undeclared identifier", and the models
     // gave up on what the author's own inline functions had made.
-    let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && is_helper(&c[i.start..i.end]);
+    // One its class says is inline is, though its body doesn't: the decompiler writes a returned
+    // object's constructor so, and without it the first versions of FDNY's sub_483f20 and
+    // sub_45d250 had an undefined `R_0045d250::R_0045d250`.
+    let inline_in_class = |i: &Item| {
+        let Some((class, name)) = i.key.rsplit_once("::") else { return false };
+        let is_it = |k: &str| ["class ", "struct "].iter().any(|w| k.strip_prefix(w) == Some(class));
+        let text = all.iter().find(|d| is_it(&d.key) && c[d.start..d.end].contains('{')).map(|d| &c[d.start..d.end]);
+        text.is_some_and(|t| member_functions(t).iter().any(|m| m.name == name && is_helper(&m.text)))
+    };
+    let helper = |i: &Item| i.kind == Kind::Definition && !wanted.iter().any(|w| bare(&i.key) == *w) && (is_helper(&c[i.start..i.end]) || inline_in_class(i));
     let defined = || all.iter().filter(|i| i.kind == Kind::Definition);
     // A statement outside every function: told that it defined ten functions called `if`, FDNY's
     // builder gave the same answer again.
@@ -3681,6 +3690,15 @@ mod tests {
         assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
         let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
         assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// A function its class declares inline is a helper, though its body doesn't say so.
+    #[test]
+    fn a_function_inline_in_its_class_is_a_helper() {
+        let c = "struct R { int w; __forceinline R(int a); };\nR::R(int a)\n{\n    w = a;\n}\nR sub_1000(int a)\n{\n    return R(a);\n}\n";
+        let a = parse_answer(c, &["sub_1000"]).unwrap();
+        assert_eq!(a.symbol, "sub_1000");
+        assert!(a.declarations.iter().any(|(_, t)| t.starts_with("R::R(int a)") && t.contains("w = a;")), "{:?}", a.declarations);
     }
 
     /// A constructor that leaves out its class, which was shown, is lent it; one that gives it isn't.
