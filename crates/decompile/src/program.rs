@@ -3,6 +3,7 @@
 //! pieces a jump leads back into joined up and the tables between functions left out.
 
 use crate::image::Image;
+use crate::library::Known;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +34,18 @@ pub struct Program {
     pub called: BTreeSet<u32>,
     /// What a library's function at an address is called, as its symbol table spells it.
     pub names: BTreeMap<u32, String>,
+    /// Functions of the C library, called by their names in the source.
+    pub known: BTreeMap<u32, Known>,
+    /// How many registers a function only its own file calls takes arguments in, and whether it
+    /// takes more on the stack.
+    pub own: BTreeMap<u32, (u32, bool)>,
+    /// The places a linker fills in, where the file says.
+    pub fixed: BTreeSet<u32>,
+    /// The registers a function may change, by the byte, where all it calls is known: a compiler
+    /// that looks keeps values in the others across a call of it.
+    pub changes: BTreeMap<u32, BTreeSet<u32>>,
+    /// Its compiler sends every `return` to one place ([`crate::plain`]).
+    pub plain: bool,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
 }

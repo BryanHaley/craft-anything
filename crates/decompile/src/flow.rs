@@ -253,6 +253,7 @@ impl Code {
 
 /// The blocks as the later stages take them, with nothing in them yet.
 pub fn blocks(code: &Code) -> Vec<Block> {
+    let mut starts = HashSet::new();
     let mut out: Vec<Block> = code
         .blocks
         .iter()
@@ -263,11 +264,15 @@ pub fn blocks(code: &Code) -> Vec<Block> {
                 Go::Table(t) => t.clone(),
                 _ => Vec::new(),
             };
-            // Those in one instruction are told apart by how many of it are before each.
-            let start = code.ops.get(r.start).map_or(0, |o| {
+            // Those in one instruction are told apart by how many of it are before each, and those of
+            // which there are several have a name for each.
+            let mut start = code.ops.get(r.start).map_or(0, |o| {
                 let before = code.blocks.iter().filter(|b| b.0.start < r.start && code.ops.get(b.0.start).is_some_and(|x| x.addr == o.addr));
                 o.addr as u32 + before.count() as u32
             });
+            while !starts.insert(start) {
+                start = start.wrapping_add(0x1000_0000);
+            }
             Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
         })
         .collect();

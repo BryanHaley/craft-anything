@@ -223,6 +223,9 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             at = at.wrapping_add(size).next_multiple_of(16);
         }
     }
+    if let ("x86", Some((a, _))) = (processor, l.missing.iter().find(|m| m.1 == "_GLOBAL_OFFSET_TABLE_")) {
+        l.gp = *a;
+    }
     if at > first {
         l.image.sections.push(Section { name: "outside".into(), va: first, size: at - first, offset: 0, raw: 0, code: false, writable: true });
     }

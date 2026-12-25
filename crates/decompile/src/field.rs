@@ -23,6 +23,8 @@ pub enum Form {
     Low(u8),
     /// The distance from the small-data register's value.
     Small(u8),
+    /// The whole distance from the table of addresses, whose address a register holds.
+    Base,
     /// PowerPC: as `Small`, and the register beside it.
     SmallBase,
     /// A `bl` of two Thumb halves.
@@ -81,6 +83,7 @@ impl Form {
         match self {
             Self::Whole(8) | Self::Far(8, _) => u64::MAX,
             Self::Whole(n) | Self::Far(n, _) => (1 << (8 * u32::from(n))) - 1,
+            Self::Base => 0xffff_ffff,
             Self::Branch { mask, .. } => u64::from(mask),
             Self::High { .. } | Self::Low(_) | Self::Small(_) => 0xffff,
             Self::SmallBase => 0x1f_ffff,
@@ -117,7 +120,7 @@ impl Form {
             }
             Self::High { round, .. } => u64::from(to.wrapping_add(if round { 0x8000 } else { 0 }) >> 16),
             Self::Low(_) => u64::from(to),
-            Self::Small(_) => u64::from(to.wrapping_sub(gp)),
+            Self::Small(_) | Self::Base => u64::from(to.wrapping_sub(gp)),
             Self::SmallBase => u64::from(to.wrapping_sub(gp) & 0xffff) | 13 << 16,
             Self::ThumbCall => {
                 let v = far(4) as u64;
@@ -169,6 +172,7 @@ impl Form {
             }
             Self::High { round, .. } => Part::High(w as u16, round),
             Self::Low(_) => Part::Low(w as u16),
+            Self::Base => Part::Whole(gp.wrapping_add(w as u32)),
             Self::Small(_) | Self::SmallBase => Part::Whole(gp.wrapping_add(sign(w & 0xffff, 16) as u32)),
             Self::ThumbCall => {
                 let s = w >> 26 & 1;
@@ -247,7 +251,9 @@ pub fn elf(machine: &str, kind: u32) -> Option<(Form, bool)> {
     let slot = |f: Form| Some((f, true));
     match (machine, kind) {
         ("x86", 1) | ("mips", 2) | ("powerpc", 1) | ("arm", 2 | 38) | ("68k", 1) | ("sh", 1) => here(Whole(4)),
-        ("x86", 2 | 4) => here(Far(4, 0)),
+        ("x86", 2 | 4 | 10) => here(Far(4, 0)),
+        ("x86", 9) => here(Form::Base),
+        ("x86", 3 | 43) => slot(Form::Base),
         ("x86", 20) => here(Whole(2)),
         ("x86", 21) => here(Far(2, 0)),
         ("x86", 22) => here(Whole(1)),

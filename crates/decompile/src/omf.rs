@@ -353,7 +353,11 @@ impl Module {
         let mut outside = Vec::new();
         for (name, size) in &self.outside {
             outside.push(at);
-            if *size > 0 { l.data.insert(at, name.clone()) } else { l.missing.insert(at, name.clone()) };
+            if *size > 0 {
+                l.data.insert(at, name.clone())
+            } else {
+                l.missing.insert(at, name.clone())
+            };
             at = at.wrapping_add((*size).max(16)).next_multiple_of(16);
         }
         if at > first {

@@ -78,7 +78,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);
-    s.joins = joins(&s.b);
+    s.joins = joins(&s.b, &if r.leaves { leaving(&s.b) } else { vec![false; s.b.len()] });
     s.find_loops();
     let mut out = Vec::new();
     s.walk(Some(0), &Around::default(), &mut out);
@@ -107,13 +107,35 @@ fn dominators(b: &[Piece]) -> Vec<Option<usize>> {
     tree(b.len(), 0, &next)
 }
 
-/// Immediate postdominators, all ends taken as going to one more block.
-fn joins(b: &[Piece]) -> Vec<Option<usize>> {
+/// Blocks from which every way ends in a return or a stop of its own, not in the one place the
+/// others go to.
+fn leaving(b: &[Piece]) -> Vec<bool> {
+    let returns = |k: &usize| matches!(b[*k].out, Out::Return(_));
+    let main = (0..b.len()).filter(returns).max_by_key(|k| (b[*k].preds.len(), *k)).filter(|k| b[*k].preds.len() > 1);
+    let Some(main) = main else { return vec![false; b.len()] };
+    let mut out: Vec<bool> = (0..b.len()).map(|k| k != main && matches!(b[k].out, Out::Return(_) | Out::Stop)).collect();
+    loop {
+        let more: Vec<usize> = (0..b.len())
+            .filter(|k| {
+                let s = succs(&b[*k].out);
+                !out[*k] && !s.is_empty() && s.iter().all(|t| out[*t])
+            })
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        more.into_iter().for_each(|k| out[k] = true);
+    }
+}
+
+/// Immediate postdominators, all ends taken as going to one more block; ways that leave early count
+/// only for the blocks on them.
+fn joins(b: &[Piece], leaving: &[bool]) -> Vec<Option<usize>> {
     let n = b.len();
     let mut back = vec![Vec::new(); n + 1];
     for (k, p) in b.iter().enumerate() {
         let s = succs(&p.out);
-        for t in &s {
+        for t in s.iter().filter(|t| leaving[k] || !leaving[**t]) {
             back[*t].push(k);
         }
         if s.is_empty() {
@@ -540,7 +562,8 @@ fn selector(v: &Expr) -> (Expr, i64, Option<u32>) {
             if let Expr::Bin(Bin::Add, x, t) = &**a {
                 let t = match &**t {
                     Expr::Global(t) => Some(*t),
-                    Expr::Num(t, _) => Some(*t as u32),
+                    // A small one is a field's place.
+                    Expr::Num(t, _) if *t >= 0x10000 => Some(*t as u32),
                     _ => None,
                 };
                 if t.is_some() {

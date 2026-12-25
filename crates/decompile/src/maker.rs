@@ -1,7 +1,7 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
-use crate::language::{Habits, Language, PLAIN, Places};
+use crate::language::{Habits, Language, Late, Own, PLAIN, Places};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -73,34 +73,81 @@ impl Maker {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Its calling convention's name, when not its processor's usual one.
+    pub fn convention(&self) -> Option<&str> {
+        self.abi.as_deref().or(match (self.family.as_str(), self.processor.as_str()) {
+            ("gcc" | "egcs" | "mingw-gcc", "x86") => Some("x86-gcc"),
+            ("clang" | "mingw-clang", "x86") => Some("x86-clang"),
+            _ => None,
+        })
+    }
+
     /// What it does with these flags that tells what its code came from.
     pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
-        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || is("clang");
+        let visual = self.is_visual();
+        let clang = is("clang");
+        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
+        let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
+        let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
+        let since = |v: [u32; 2]| version[..] >= v[..];
+        let modern = has("-std=c23")
+            || has("-std=gnu23")
+            || has("-std=c2x")
+            || has("-std=gnu2x")
+            || since([15, 0]) && !has("-ansi") && !flags.iter().any(|f| f.starts_with("-std="));
+        let x86 = processor == "x86";
         let places = match processor {
-            _ if ido => Places::Down,
+            _ if ido => Places::All,
             "mips" | "mipsel" if gcc => Places::Up,
+            // Seen by compiling two variables that have their addresses taken.
+            _ if gcc && level != "0" && since(if clang { [3, 4] } else { [4, 6] }) => Places::Up,
+            _ if gcc => Places::Down,
             _ => Places::Unknown,
         };
         Habits {
-            rereads: ido,
+            rereads: ido || !visual && !processor.starts_with("mips"),
             spares: ido,
-            returns: processor.starts_with("mips"),
+            leaves: !processor.starts_with("mips"),
+            last: !gcc || clang || since([3, 0]),
+            echoes: visual,
             turns: ido,
             counts: ido,
             places,
             plain: !flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
-            reverses: gcc && !is("clang") && !has("-O0") && !has("-O1"),
+            reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
+            // Seen by compiling an early `return` against a wrapped body.
+            late: match level {
+                _ if !gcc || clang || level == "0" => Late::Never,
+                _ if !since([3, 0]) => Late::Straight,
+                "s" => Late::Never,
+                _ if since([8, 0]) => Late::Always,
+                _ => Late::Never,
+            },
+            strict: gcc && !matches!(level, "0" | "1" | "g") && (clang || since([3, 0])) && !has("-fno-strict-aliasing"),
+            own: match self.convention() {
+                Some("x86-gcc") => Own::Regparm,
+                Some("x86-clang") => Own::Fastcall,
+                _ => Own::Nothing,
+            },
+            front: match level {
+                _ if !gcc || !x86 || level == "0" => None,
+                _ if !clang && since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
+                _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
+                _ => None,
+            },
+            next: gcc && !clang && !since([3, 0]),
+            bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }
     }
 
     /// How it takes C, for a processor's code.
     pub fn language(&self, processor: &str, flags: &[String]) -> Language {
         let wide = matches!(processor, "x64" | "arm64");
-        let visual = self.family == "msvc" || self.id.starts_with("msvc");
+        let visual = self.is_visual();
         // Every GCC and Clang since 3 has a name for it.
         let size = match (visual, wide) {
             (true, true) => "unsigned __int64",
@@ -117,6 +164,10 @@ impl Maker {
         };
         let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
+    }
+
+    fn is_visual(&self) -> bool {
+        self.family == "msvc" || self.id.starts_with("msvc")
     }
 
     fn is_linux(&self) -> bool {
