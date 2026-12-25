@@ -154,18 +154,18 @@ struct Site {
     least: usize,
     /// How many registers for fractions the call says it uses, to one that takes any number of arguments.
     reals: Option<usize>,
+    /// Which argument is a text that says what the others are.
+    format: Option<usize>,
+    /// The caller takes the arguments off the stack again.
+    cleaned: bool,
     open: bool,
 }
 
-/// Whether calls of one function pass it different numbers of arguments: one has something where
-/// another has nothing left.
+/// Whether calls of one function pass it different numbers of arguments: what's on the stack is there
+/// for the call, where a register may have something left in it.
 fn torn(sites: &[Site]) -> bool {
-    let differs = |of: &dyn Fn(&Site) -> &Vec<Seen>| {
-        let most = sites.iter().filter_map(|s| of(s).iter().position(|x| *x == Seen::Lost)).min().unwrap_or(usize::MAX);
-        sites.iter().any(|s| of(s).iter().skip(most).any(|x| matches!(x, Seen::Passed(_))))
-    };
     let stack = |s: &Site| s.stack.len();
-    differs(&|s| &s.ints) || sites.iter().map(stack).min() != sites.iter().map(stack).max()
+    sites.iter().map(stack).min() != sites.iter().map(stack).max()
 }
 
 /// How many arguments of each kind the calls of one function agree on, and how wide they are.
@@ -633,6 +633,7 @@ impl Front {
                 plain: vec![BTreeSet::new(); blocks.len()],
                 stale: vec![BTreeMap::new(); blocks.len()],
                 sites: Vec::new(),
+                wholes: BTreeSet::new(),
                 relied: BTreeSet::new(),
                 known: &p.changes,
                 given: HashMap::new(),
@@ -1085,7 +1086,11 @@ impl Front {
     /// What a function takes, from what it reads itself and what its callers put there for it.
     fn settled(&self, sites: &[Site], read: Vec<Param>, outside: bool) -> Vec<Param> {
         let all: Vec<&Site> = sites.iter().collect();
-        let (ints, mut floats) = agreed(&all, self.abi.shared, outside);
+        let (mut ints, mut floats) = agreed(&all, self.abi.shared, outside);
+        // Where memory is only reached by way of registers, those of arguments hold much else.
+        if !outside && self.abi.flags {
+            ints.clear();
+        }
         if !outside {
             // A fraction it doesn't look at was only left there.
             floats.clear();
@@ -1110,7 +1115,9 @@ impl Front {
         let stack: Vec<Param> = read.iter().filter(|p| !in_registers(p)).copied().collect();
         if !stack.is_empty() {
             out.extend(stack);
-        } else if ints.len() >= self.ints.len()
+        } else if (ints.len() >= self.ints.len() || self.abi.spares && ints.is_empty())
+            // One that's only on the stack is read by the function, if it's there at all.
+            && (outside || !self.ints.is_empty())
             && let Some(s) = sites.iter().min_by_key(|s| s.stack.len())
         {
             out.extend(&s.stack);
@@ -1350,6 +1357,9 @@ impl Front {
             *x = wider(*x, b.gives);
             if let Some(pr) = out.get_mut(e) {
                 pr.params = self.takes(&b.ssa);
+                pr.rest = self.rest(&b.ssa, &pr.params);
+                let rest = pr.rest;
+                pr.params.retain(|a| rest.is_none_or(|k| a.slot != k));
             }
             for s in b.sites {
                 if let Some(t) = s.target {
@@ -1360,12 +1370,23 @@ impl Front {
         for (t, pr) in out.iter_mut().filter(|p| p.1.name.is_none()) {
             // One that only hands on what it's given says less than one that uses it.
             pr.gives = gives.get(t).filter(|g| **g != Gives::Nothing).or_else(|| handed.get(t)).copied().unwrap_or_default();
+            if pr.rest.is_some() {
+                (pr.varargs, pr.open) = (true, true);
+                continue;
+            }
             let Some(l) = sites.get(t) else {
                 pr.open |= unread.contains(t);
                 continue;
             };
+            if std::env::var("SEEN").is_ok_and(|v| v == format!("{t:x}")) {
+                for s in l {
+                    eprintln!("{t:x} unread {} {:?} | {:?} {:?} {:?}", unread.contains(t), s.ints, s.floats, s.stack, s.format);
+                }
+            }
             // One that takes any number says so at each call.
-            pr.varargs = unread.contains(t) && l.iter().all(|s| s.reals.is_some());
+            pr.format = pr.format.or_else(|| l.iter().find_map(|s| s.format)).filter(|_| unread.contains(t));
+            pr.varargs =
+                unread.contains(t) && (l.iter().any(|s| s.cleaned) || pr.format.is_some() || 2 * l.iter().filter(|s| s.reals.is_some()).count() > l.len());
             pr.open = pr.varargs || unread.contains(t) && torn(l);
             if !pr.open {
                 let read = if unread.contains(t) { Vec::new() } else { std::mem::take(&mut pr.params) };
@@ -1812,6 +1833,8 @@ struct Build<'a> {
     relied: BTreeSet<u32>,
     /// What's known of the registers each function of the file changes.
     known: &'a BTreeMap<u32, BTreeSet<u32>>,
+    /// Registers of arguments that were given a number of eight bytes, by call.
+    wholes: BTreeSet<(u32, u32)>,
     sites: Vec<Site>,
     /// What's in the registers for arguments at each of those, then on the stack.
     given: HashMap<Id, Vec<Id>>,
@@ -2484,6 +2507,22 @@ impl Build<'_> {
         }
     }
 
+    /// Which argument is a text for `printf`, and how many whole numbers it says there are with it.
+    fn formatted(&self, params: &[Param], values: &[Id], known: Option<usize>) -> Option<(usize, usize)> {
+        let shared = self.front.abi.shared || !self.front.abi.floats.is_empty();
+        // Where fractions go elsewhere they aren't counted here.
+        let words = |s: &(u32, bool)| if shared && s.1 { 0 } else { s.0.div_ceil(self.front.abi.word) as usize };
+        let ints = params.iter().filter(|a| !a.float).count();
+        params.iter().zip(values).enumerate().take(self.front.ints.len()).filter(|(k, (a, _))| !a.float && known.is_none_or(|f| f == *k)).find_map(
+            |(k, (_, v))| {
+                let text = self.weave.s.constant(*v).and_then(|c| self.image.cstr(c as u32));
+                let sizes = conversions(&text?);
+                let n = k + 1 + sizes.iter().map(words).sum::<usize>();
+                (ints >= n && (known.is_some() || !sizes.is_empty())).then_some((k, n))
+            },
+        )
+    }
+
     /// What a text among the arguments says of those after it, when it's one for `printf`.
     fn format(&mut self, proto: &mut Proto, addr: u32) {
         let shared = self.front.abi.shared || !self.front.abi.floats.is_empty();
@@ -2546,6 +2585,12 @@ impl Build<'_> {
                 None => out.push(a),
             }
         }
+        self.stacked(out, addr, depth)
+    }
+
+    /// The same with the arguments on the stack after those in registers.
+    fn stacked(&self, mut out: Vec<Param>, addr: u32, depth: i32) -> Vec<Param> {
+        let f = self.front;
         // Where the caller takes them off again, all of them are on the stack.
         let cleaned = self.pushes.as_ref().and_then(|p| p.cleans.get(&addr)).copied();
         if let Some(n) = cleaned {
@@ -2554,13 +2599,7 @@ impl Build<'_> {
         }
         let first = out.len();
         if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
-            // As the callee sees it, and as this function does.
-            let mut k = f.past();
-            while self.fresh.contains_key(&(k - f.base() + depth)) && !self.weave.object_at(k - f.base() + depth) && out.len() < 24 {
-                let size = self.fresh.get(&(k - f.base() + depth)).copied().unwrap_or(4).max(4);
-                out.push(Param { slot: k, size, float: false });
-                k += size.max(f.abi.word) as i32;
-            }
+            out.extend(self.on_stack(depth));
         }
         // Room to keep the stack at a round address, made by pushing any register at all.
         let held = |b: &Self, a: &Param| b.weave.s.at_end[b.weave.here].get(&Loc::Slot(a.slot - f.base() + depth)).map(|v| b.weave.s.resolve(*v));
@@ -2591,8 +2630,22 @@ impl Build<'_> {
         let same = |v: &Varnode| v.space == Space::Const || v.space == Space::Register;
         let widens = o.ins.first().is_some_and(|v| v.space == Space::Register && self.piece(v.offset as u32, v.size).0 == Loc::Reg(r));
         self.stale[self.weave.here].remove(&r);
+        // With no way to put a number in memory or compare one there but by a register, only another
+        // register's value put in one says something. Some copy by adding nothing.
+        let nothing =
+            |v: &Varnode| v.space == Space::Const && v.offset == 0 || self.front.zero.is_some_and(|z| v.space == Space::Register && z.0 == v.offset as u32);
+        let whole = |v: &&Varnode| v.space == Space::Register;
+        let copies = match (o.code, &o.ins[..]) {
+            (OpCode::Copy, l) if !self.front.abi.flags => l.iter().all(same),
+            (OpCode::Copy, [a]) => whole(&a),
+            (OpCode::Int(IntOp::Bitwise(BoolOp::Or)), [a, b]) if self.front.abi.flags => whole(&a) && whole(&b) && a == b,
+            (OpCode::Int(IntOp::Add | IntOp::Bitwise(BoolOp::Or)), [a, b]) if self.front.abi.flags => {
+                nothing(a) && whole(&b) && !nothing(b) || nothing(b) && whole(&a) && !nothing(a)
+            }
+            _ => false,
+        };
         match o.code {
-            OpCode::Copy if o.ins.iter().all(same) => _ = self.plain[self.weave.here].insert(r),
+            _ if copies => _ = self.plain[self.weave.here].insert(r),
             OpCode::Int(IntOp::Extension(_)) if widens => {}
             _ => _ = self.plain[self.weave.here].remove(&r),
         }
@@ -2661,13 +2714,35 @@ impl Build<'_> {
         let mut out = Vec::new();
         // As the callee sees it, and as this function does.
         let mut k = f.past();
-        let own = |k: i32| self.fresh.contains_key(&k) && (!f.abi.homes || !self.looked_at.contains(&k) && !self.weave.object_at(k));
+        // Where every argument has its place on the stack, or is pushed, a variable is no argument.
+        let whole = |k: i32| f.abi.pushes != 4 && !f.abi.homes || !self.weave.object_at(k);
+        let own = |k: i32| self.fresh.contains_key(&k) && whole(k) && (!f.abi.homes || !self.looked_at.contains(&k));
         while own(k - f.base() + depth) && out.len() < 24 {
             let size = self.fresh.get(&(k - f.base() + depth)).copied().unwrap_or(4).max(4);
             out.push(Param { slot: k, size, float: false });
             k += size.max(f.abi.word) as i32;
         }
         out
+    }
+
+    /// What registers of arguments show where the function called keeps all it isn't given one in:
+    /// those put there one after another, up to the first that isn't. None are where the caller takes
+    /// them off the stack again.
+    fn one_after_another(&self, addr: u32) -> Vec<Seen> {
+        let ints = &self.front.ints;
+        if self.cleaned(addr).is_some() {
+            return vec![Seen::Lost; ints.len()];
+        }
+        let end = (1..ints.len()).find(|n| self.kept_past.contains(&(addr, ints[*n].0))).unwrap_or(ints.len());
+        let put = |r: &Reg| self.just_put.get(&(addr, r.0)).copied();
+        // One before the last that something was put in is handed on as it came.
+        let last = ints[..end].iter().rposition(|r| put(r).is_some()).map_or(0, |n| n + 1);
+        ints.iter().enumerate().map(|(n, r)| if n < last { Seen::Passed(put(r).unwrap_or(self.front.abi.word)) } else { Seen::Lost }).collect()
+    }
+
+    /// How many bytes of arguments a call takes off the stack again itself.
+    fn cleaned(&self, addr: u32) -> Option<u32> {
+        self.pushes.as_ref().and_then(|p| p.cleans.get(&addr)).copied()
     }
 
     /// What each register for arguments has in it for a call.
@@ -2680,6 +2755,10 @@ impl Build<'_> {
             let v = if none { self.weave.put(Kind::Undef, Vec::new(), w, addr) } else { self.weave.get(Loc::Reg(a), 0, w, addr) };
             // A register nothing here touches still has what the function was given.
             out.0.push(if none { Seen::Kept } else { Seen::Used(u32::from(self.plain[self.weave.here].contains(&a))) });
+            // Where a register's halves have names, the one that's put there says how wide a number is.
+            if self.front.abi.halves && self.put.get(&a) == Some(&8) {
+                self.wholes.insert((addr, r.0));
+            }
             out.1.push(v);
         }
         out
@@ -2692,14 +2771,17 @@ impl Build<'_> {
         // Those of the calls that aren't settled don't count as uses.
         let mut bare = self.weave.s.clone();
         for s in &sites {
-            if s.open {
+            if s.open || !std::env::var("OLD").is_ok_and(|v| v.contains('l')) {
                 bare.nodes[s.call as usize].ins.truncate(1);
             }
         }
         let live = bare.live();
+        let own = self.protos.get(&self.weave.s.entry).map_or(0, |p| p.params.iter().filter(|a| !a.float).count());
+        let calls: BTreeSet<Id> = sites.iter().map(|s| s.call).collect();
         for s in &mut sites {
             let (ints, floats) = (self.front.ints.len(), self.front.floats.len());
             let given: Vec<Id> = self.given.remove(&s.call).unwrap_or_default();
+            let ints_known = self.front.abi.spares;
             // One a value only went through on its way to another isn't one.
             for k in 0..ints.min(given.len()) {
                 let twin = |j: usize| s.ints[j] == Seen::Used(1) && self.weave.s.resolve(given[j]) == self.weave.s.resolve(given[k]);
@@ -2723,13 +2805,18 @@ impl Build<'_> {
                 let v = self.weave.s.resolve(*v);
                 let place = if float { &mut s.floats[k - ints] } else { &mut s.ints[k] };
                 let plain = *place == Seen::Used(1);
-                if *place == Seen::Kept {
+                if *place == Seen::Kept || ints_known && !float {
                     continue;
                 }
                 let mut x = self.holds(v, a, &mut BTreeSet::new());
                 // Put back where it came from.
                 if x == Seen::Kept && plain {
                     x = Seen::Used(self.width(v, 0));
+                }
+                if let Seen::Used(n) = &mut x
+                    && self.wholes.contains(&(self.weave.s.node(s.call).addr, r.0))
+                {
+                    *n = 8;
                 }
                 // A division leaves both its results, whichever was asked for.
                 let n = self.weave.s.node(v);
@@ -2741,12 +2828,27 @@ impl Build<'_> {
                 }
                 if let Seen::Used(n) = x {
                     // Nobody works out a place on the stack for later.
-                    let alone = !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v))
-                        || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_));
+                    let alone = if self.front.abi.flags {
+                        !used.contains(&v) && !self.busy(&calls, v)
+                    } else {
+                        !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v))
+                            || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_))
+                    };
                     x = if alone || plain && !float { Seen::Passed(n) } else { Seen::Used(n) };
                 }
                 let place = if float { &mut s.floats[k - ints] } else { &mut s.ints[k] };
                 *place = x;
+            }
+            if self.front.abi.flags {
+                // With every register before it there for the call, one that's used elsewhere is too.
+                for k in 0..ints {
+                    match s.ints[k] {
+                        Seen::Used(n) => s.ints[k] = Seen::Passed(n),
+                        Seen::Lost => break,
+                        Seen::Kept if k >= own => break,
+                        _ => {}
+                    }
+                }
             }
             if s.open {
                 let (mut a, mut b) = agreed(&[&*s], self.front.abi.shared, true);
@@ -2769,7 +2871,7 @@ impl Build<'_> {
                         a.push(Param { slot: a.len() as i32, size: self.front.abi.word, float: false });
                     }
                 }
-                let full = a.len() >= ints;
+                let full = a.len() >= ints || self.front.abi.spares && a.is_empty();
                 let mut params = Vec::new();
                 let mut ins = vec![self.weave.s.node(s.call).ins[0]];
                 for p in a.iter().chain(&b) {
@@ -2785,14 +2887,46 @@ impl Build<'_> {
                         ins.push(given[ints + floats + k]);
                     }
                 }
+                let known = if let Kind::Call(c) = &self.weave.s.node(s.call).kind { c.proto.format } else { None };
+                if self.front.abi.variadic.is_none() && self.front.abi.flags {
+                    s.format = known;
+                    if let Some((k, n)) = self.formatted(&params, &ins[1..], known) {
+                        s.format = Some(k);
+                        let mut seen = 0;
+                        let stays: Vec<bool> = params
+                            .iter()
+                            .map(|a| {
+                                seen += usize::from(!a.float);
+                                a.float || seen <= n
+                            })
+                            .collect();
+                        let mut stay = stays.iter();
+                        params.retain(|_| *stay.next().unwrap_or(&true));
+                        let mut stay = [true].iter().chain(&stays);
+                        ins.retain(|_| *stay.next().unwrap_or(&true));
+                    }
+                }
                 let n = &mut self.weave.s.nodes[s.call as usize];
                 n.ins = ins;
                 if let Kind::Call(c) = &mut n.kind {
                     c.proto.params = params;
+                    c.proto.varargs |= s.format.is_some();
+                    c.proto.format = s.format;
                 }
             }
         }
         self.sites = sites;
+    }
+
+    /// Whether anything but calls uses a value, or what it's the wider form of, if only for flags.
+    fn busy(&self, calls: &BTreeSet<Id>, v: Id) -> bool {
+        let s = &self.weave.s;
+        let n = s.node(v);
+        let low = if let Kind::Op(OpCode::Int(IntOp::Extension(_))) = n.kind { s.resolve(n.ins[0]) } else { v };
+        // Setting flags by it is no use of it.
+        let flags = |n: &Node| n.size == 1 && n.ins.get(1).is_none_or(|b| s.constant(*b) == Some(0));
+        let uses = |k: Id, n: &Node| k != v && n.kind != Kind::Phi && !flags(n) && n.ins.iter().any(|i| [v, low].contains(&s.resolve(*i)));
+        s.nodes.iter().enumerate().any(|(k, n)| s.moved[k] == k as Id && !calls.contains(&(k as Id)) && uses(k as Id, n))
     }
 
     /// The value a call passes for one of its parameters.
@@ -2976,14 +3110,22 @@ impl Build<'_> {
                 let some = if f.abi.homes { Seen::Kept } else { Seen::Used(0) };
                 let full = f.ints.iter().zip(&given).all(|(r, v)| self.holds(*v, whole(self.widths, *r).0, &mut BTreeSet::new()) >= some);
                 given.extend(more);
-                let stack = if full { self.on_stack(depth) } else { Vec::new() };
+                let ints = if f.abi.spares { self.one_after_another(addr) } else { ints };
+                let full = if f.abi.spares { !ints.contains(&Seen::Lost) || ints.iter().all(|x| *x == Seen::Lost) } else { full };
+                proto.varargs |= self.cleaned(addr).is_some();
+                let stack = match full {
+                    true if f.ints.is_empty() || f.abi.spares => self.stacked(Vec::new(), addr, depth),
+                    true => self.on_stack(depth),
+                    false => Vec::new(),
+                };
                 if open {
                     for a in &stack {
                         given.push(self.passed(a, depth, addr));
                     }
                 }
                 let to = if let Target::Direct(t) = target { Some(t) } else { None };
-                site = Some((Site { target: to, call: 0, ints, floats, stack, least, reals, open }, given));
+                site =
+                    Some((Site { target: to, call: 0, ints, floats, stack, least, reals, format: None, cleaned: self.cleaned(addr).is_some(), open }, given));
             }
         } else if proto.open && !proto.agreed {
             let named = std::mem::replace(&mut proto.params, self.guess(to, addr, depth));
@@ -3023,7 +3165,7 @@ impl Build<'_> {
         }
         // What nothing was put in isn't passed, nor what would come after it, whatever others pass
         // or the function called hands on.
-        if f.abi.flags && !f.agrees && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
+        if f.abi.flags && !open && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
             let mut ended = [false; 2];
             let passed: Vec<(Param, Id)> = proto.params.iter().copied().zip(ins.split_off(1)).collect();
             let mut stays = |(a, v): &(Param, Id)| {
@@ -3034,7 +3176,10 @@ impl Build<'_> {
             proto.params = params;
             ins.extend(values);
         }
-        let passed = proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count();
+        let passed = match &site {
+            Some((s, _)) if open => s.ints.iter().filter(|x| matches!(x, Seen::Passed(_))).count(),
+            _ => proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count(),
+        };
         let id = self.weave.effect(Kind::Call(Box::new(Callee { target, proto, slot: None, helper: None })), ins, word, addr);
         let r = self.weave.s.regs;
         let spared = |a: u32| f.abi.spares && a != r.eax && f.argument(a).is_some_and(|(n, float)| !float && n >= passed);
