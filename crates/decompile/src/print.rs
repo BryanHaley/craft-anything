@@ -309,13 +309,16 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
+            let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
             if let Some(t) = self.scalars.get(g) {
-                let _ = writeln!(o, "extern {} DAT_{g:08x};", self.l.name(*t));
+                let _ = writeln!(o, "extern {} DAT_{g:08x}{ours};", self.l.name(*t));
                 continue;
             }
             // Eight is the most any compiler takes for small unless it's told otherwise.
             let size = if self.p.small.contains(g) { "8" } else { "" };
-            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}];");
+            let align = 1u32 << g.trailing_zeros().min(3);
+            let align = if self.l.aligns && align > 1 { format!(" __attribute__((aligned({align})))") } else { String::new() };
+            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}]{align}{ours};");
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.
@@ -368,7 +371,9 @@ impl<'a> Printer<'a> {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
+                    // One that's used says what it gives.
+                    let gives = decls.iter().filter(|d| d.0.0 == *k).map(|d| d.1.gives).find(|g| *g != Ty::Void).unwrap_or(c.gives);
+                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.l.name(gives), function_name(*k), if any { &first } else { "" });
                 }
                 continue;
             }
@@ -562,7 +567,7 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
             Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
-            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s),
+            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a)
                     && to == l
@@ -1269,11 +1274,16 @@ impl<'a> Printer<'a> {
         match e {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
-            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
+            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
-            Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("({word}){}", self.var(*v)), 11),
+            Expr::Var(v) if self.declared(*v).is_some() => {
+                // A pointer that's a number without a sign is one still.
+                let own = self.s.vars.get(*v).map_or(INT, |s| s.ty);
+                let word = if own == Ty::Int(own.size(), false) { self.l.name(own) } else { word };
+                wrap(format!("({word}){}", self.var(*v)), 11)
+            }
             Expr::Var(v) if self.s.far.contains(v) => wrap(format!("(long){}", self.var(*v)), 11),
             Expr::Var(v) if self.elements.contains_key(v) => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
@@ -1354,6 +1364,7 @@ impl<'a> Printer<'a> {
                     && !t.is_float()
                     && let Some((s, _, Some(_))) = self.lvalue(a)
                 {
+                    let word = if !self.l.visual && *t == Ty::Int(t.size(), false) { self.l.name(*t) } else { word };
                     return wrap(format!("({word}){s}"), 11);
                 }
                 let s = self.at(*t, a);
@@ -1411,7 +1422,7 @@ impl<'a> Printer<'a> {
                 // Where addresses are far, near data's become so by themselves.
                 let a = if let (Expr::Cast(Ty::Far, x), true) = (a, self.l.far) { &**x } else { a };
                 return match (known.pointer(k), a) {
-                    (Some(_), Expr::Text(s, _)) => quoted(s),
+                    (Some(_), Expr::Text(s, _)) => quoted(s, self.l.returns),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };
@@ -1535,12 +1546,12 @@ fn real(v: f64, size: u32) -> String {
     s
 }
 
-fn quoted(s: &[u8]) -> String {
+/// `returns`: see [`Language::returns`].
+fn quoted(s: &[u8], returns: bool) -> String {
     let mut o = String::from("\"");
     for c in s {
         match c {
-            b'\n' => o.push_str("\\n"),
-            b'\r' => o.push_str("\\r"),
+            b'\n' | b'\r' => o.push_str(if (*c == b'\n') == returns { "\\r" } else { "\\n" }),
             b'\t' => o.push_str("\\t"),
             b'"' => o.push_str("\\\""),
             b'\\' => o.push_str("\\\\"),

@@ -121,6 +121,15 @@ pub const PROCESSORS: &[Processor] = &[
         delay: None,
     },
     Processor {
+        name: "powerpc64",
+        definition: file!("ppc_64_be.sla"),
+        settings: include_str!("../sleigh/ppc_64.pspec"),
+        big_endian: true,
+        word: 8,
+        stack: "r1",
+        delay: None,
+    },
+    Processor {
         name: "68k",
         definition: file!("68020.sla"),
         settings: include_str!("../sleigh/68000.pspec"),
@@ -258,6 +267,16 @@ impl Lifter {
         Ok(new)
     }
 
+    /// The instruction at `addr` as an assembler writes it, and its length in bytes.
+    pub fn text(&self, code: &[u8], addr: u64) -> Option<(String, u32)> {
+        let mut bytes = [0; 16];
+        bytes.iter_mut().zip(code).for_each(|(a, b)| *a = *b);
+        self.forget(addr, &bytes);
+        let at = Address::new(self.sleigh.default_code_space(), addr);
+        let t = self.sleigh.disassemble_native(&Code { bytes: code, start: addr }, at).ok()?;
+        Some((format!("{} {}", t.instruction.mnemonic, t.instruction.body), t.origin.size as u32))
+    }
+
     /// SLEIGH knows the last few instructions by address alone: when others are there now, as in
     /// what was compiled again, have it read elsewhere until it has none of them left.
     fn forget(&self, addr: u64, bytes: &[u8; 16]) {
@@ -309,6 +328,9 @@ impl Lifter {
         if self.processor.name == crate::short::NAME {
             ops = crate::short::widen(&ops, code);
         }
+        if self.processor.name == "arm64" {
+            compare_at_once(&mut ops);
+        }
         Ok((ops, p.origin.size as u32))
     }
 }
@@ -343,6 +365,22 @@ fn wrap_rotates(ops: &mut [Op]) {
             }
         }
     }
+}
+
+/// ARM64's comparison of two fractions sets its flags one way when either isn't a number, and goes
+/// round the rest: give each flag its value for both, so that there's no way round. Less and equal
+/// are false there already.
+fn compare_at_once(ops: &mut Vec<Op>) {
+    let float = |o: &Op, f: FloatOp| o.code == OpCode::Float(f);
+    let Some(jump) = ops.iter().position(|o| o.code == OpCode::BranchConditional) else { return };
+    let Some(odd) = ops[jump].ins.get(1).copied() else { return };
+    if ops.len() - jump != 5 || !ops[..jump].iter().any(|o| float(o, FloatOp::IsNaN)) || !float(&ops[jump + 1], FloatOp::LessThan) {
+        return;
+    }
+    let Some(less) = ops[jump + 1].out else { return };
+    (ops[jump + 3].code, ops[jump + 3].ins) = (OpCode::Bool(BoolOp::Negate), vec![less]);
+    (ops[jump + 4].code, ops[jump + 4].ins) = (OpCode::Copy, vec![odd]);
+    ops.remove(jump);
 }
 
 fn mask(size: u32) -> u64 {

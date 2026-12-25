@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 /// Put the halves of numbers of two words together, and those of far addresses.
 pub fn whole(s: &mut Ssa) {
     comparisons(s);
-    crate::pairs::join(s, false, &[]);
+    crate::pairs::join(s, false, false, &[]);
     // A variable of two words had a place for each before it was known.
     let two: BTreeSet<i32> = s
         .nodes

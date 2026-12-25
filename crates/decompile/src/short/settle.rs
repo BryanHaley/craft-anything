@@ -381,7 +381,9 @@ fn step_last(c: &Expr, inner: &mut Vec<Stmt>) {
             *e = crate::raise::add(Expr::Var(v), n - k);
         }
     });
-    let last = inner.len() - usize::from(matches!(inner.last(), Some(Stmt::Set(..))));
+    // The loop's own counter may go up after it, when that has nothing to do with it.
+    let apart = inner.last().is_some_and(|x| matches!(x, Stmt::Set(..)) && occurs(std::slice::from_ref(x), v) == 0);
+    let last = inner.len() - usize::from(apart);
     inner.insert(last, step);
 }
 

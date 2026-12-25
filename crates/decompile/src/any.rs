@@ -91,7 +91,12 @@ impl Any {
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
         let short = laid.image.short;
         program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?.with_words(short)))).collect();
-        front.name(&program.names);
+        front.name(&program.names, lifter);
+        program.upper_first = front.upper_first;
+        if front.abi.flags {
+            let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
+            program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
+        }
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.echoes = language.habits.echoes;
@@ -259,13 +264,30 @@ impl Any {
         // Where each place a linker fills in goes, in the original's addresses.
         let mut goes: BTreeMap<u32, Option<u32>> = BTreeMap::new();
         let mut known = true;
+        let pooled = self.front.abi.name == "ppc-mac";
         for (a, x) in made.fixes.range(at..at + n) {
             let k = a - at;
             let to = self.place(made, x, (at, entry), entry + k, past(&ours, *a), past(&theirs, entry + k));
+            let was = known;
             known &= to.is_some();
             goes.insert(k, to);
             // Which slot of the table of addresses a name has is the linker's choice.
             if x.slot {
+                // The start of what's kept for the whole file: what's used of it is looked at below.
+                let both = (made.image.section(x.to()), self.laid.fixes.get(&(entry + k)).filter(|f| f.slot).and_then(|f| self.laid.image.section(f.to())));
+                if let (None, (Some(p), Some(q))) = (to, both)
+                    && pooled
+                    && !p.code
+                    && !q.code
+                    && p.raw > 0
+                    && q.raw > 0
+                {
+                    known = was;
+                    if let (Some(a), Some(b)) = (code.get_mut(k as usize..k as usize + 2), original.get(k as usize..k as usize + 2)) {
+                        a.copy_from_slice(b);
+                    }
+                    continue;
+                }
                 let theirs = self.laid.fixes.get(&(entry + k)).filter(|f| f.slot && f.form == x.form && Some(f.to()) == to);
                 known &= theirs.is_some();
                 let (k, w) = (k as usize, usize::from(x.form.bytes()));
@@ -289,6 +311,22 @@ impl Any {
             } else {
                 known = false;
             }
+        }
+        // One of a jump to where a register says: the one for a whole file is where it happens to be.
+        for o in ours.ops.iter().filter(|o| self.front.abi.pools && o.code == OpCode::Call && !made.fixes.contains_key(&(o.addr as u32))) {
+            let odd = self.front.abi.odd;
+            let jump = |l: &Laid, a: u32| crate::front::jump_by(&l.image, a & !odd, self.front.abi.word, lifter);
+            let place = |c: &crate::pcode::Op| c.ins.first().map_or(0, |v| v.offset as u32);
+            let to = theirs.ops.iter().filter(|t| t.code == OpCode::Call && !self.laid.fixes.contains_key(&(t.addr as u32))).map(place);
+            let Some(r) = jump(made, place(o)) else { continue };
+            if let Some(to) = to.into_iter().find(|t| jump(&self.laid, *t) == Some(r)) {
+                let k = o.addr as u32 - at;
+                Form::ThumbCall.write(order, &mut code, k as usize, entry + k, to & !odd, 0);
+            }
+        }
+        if pooled {
+            let side = |file, at| crate::pool::Side { file, at };
+            known &= crate::pool::settle(side(made, at), side(&self.laid, entry), &mut code, original, &|a, b| self.alike(made, a, b));
         }
         let long = code.len().min(original.len());
         let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
