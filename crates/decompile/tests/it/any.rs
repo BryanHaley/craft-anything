@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 
 const AT: u32 = 0x0040_1000;
 
@@ -66,6 +66,39 @@ fn a_loop_keeps_the_stack_where_it_was() {
     // push ebx; mov ebx, [esp+8]; L: push ebx; call ebx; add esp, 4; dec ebx; jne L; pop ebx; ret
     let s = source("x86", false, &[0x53, 0x8b, 0x5c, 0x24, 0x08, 0x53, 0xff, 0xd3, 0x83, 0xc4, 0x04, 0x4b, 0x75, 0xf7, 0x5b, 0xc3]);
     assert!(s.contains("(*)(int)") && !s.contains("(int *)0"), "{s}");
+}
+
+/// A pointer that starts where a loop's counter says and goes along with it is a place in an array.
+#[test]
+fn a_pointer_beside_a_counter_is_an_index() {
+    // mov ecx, [esp+4]; mov eax, [esp+8]; dec eax; js E; lea edx, [ecx+eax*4];
+    // L: cmp dword [edx], -1; je R; sub edx, 4; dec eax; jns L; E: xor eax, eax; R: ret
+    let s = source(
+        "x86",
+        false,
+        &[
+            0x8b, 0x4c, 0x24, 0x04, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x78, 0x0e, 0x8d, 0x14, 0x81, 0x83, 0x3a, 0xff, 0x74, 0x08, 0x83, 0xea, 0x04, 0x48, 0x79,
+            0xf5, 0x33, 0xc0, 0xc3,
+        ],
+    );
+    assert!(s.contains("for (") && s.contains(" * 4") && !s.contains(" - 4"), "{s}");
+}
+
+/// What's read before it's needed was put in a variable; what's read just then may be read twice.
+#[test]
+fn memory_read_early_is_kept() {
+    let l = lifter("x86").expect("a processor");
+    let language = Language { habits: Habits { rereads: true, ..Habits::default() }, ..PLAIN };
+    let sets = |code: &[u8]| {
+        let any = Any::new(laid("x86", false, code), None, language, &l).expect("a convention");
+        any.decompile(&l).remove(0).text.expect("a source").matches(" = ").count()
+    };
+    // mov ecx, [esp+4]; mov edx, [ecx+28]; xor eax, eax; and what looks at edx twice
+    let (load, clear) = ([0x8b, 0x51, 0x1c], [0x33, 0xc0]);
+    let rest = [0x83, 0x7a, 0x04, 0x05, 0x75, 0x07, 0x83, 0x7a, 0x40, 0x00, 0x0f, 0x94, 0xc0, 0xc3];
+    let early = [&[0x8b, 0x4c, 0x24, 0x04][..], &load, &clear, &rest].concat();
+    let late = [&[0x8b, 0x4c, 0x24, 0x04][..], &clear, &load, &rest].concat();
+    assert!(sets(&early) > sets(&late));
 }
 
 /// The flags an x87 comparison leaves are one comparison in the source, with no question of

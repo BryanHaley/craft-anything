@@ -732,6 +732,7 @@ impl<'a> Raise<'a> {
             }
             Kind::Load
                 if self.choices.habits.rereads
+                    && self.s.apart
                     && points.len() > 1
                     && !phi
                     && !matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_))
