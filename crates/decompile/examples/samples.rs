@@ -62,7 +62,17 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
-    let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
+    let mut made = maker.compile(&units, flags, &out.join("work"));
+    // One that doesn't compile with its callees may alone.
+    let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
+    let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
+    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: false })).collect();
+    if !units.is_empty() {
+        for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
+            made[k] = m;
+        }
+    }
+    let mut made = made.into_iter();
     let mut done = Vec::new();
     for w in written {
         let mut d = Done { name: name(w.entry), near: None, does: None, why: String::new() };

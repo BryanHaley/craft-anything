@@ -34,6 +34,9 @@ pub struct Language {
     pub turns: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
     pub next: bool,
+    /// Looks at a file's own functions before their callers: what goes before one of them that's
+    /// put in front ([`crate::seen::in_front`]).
+    pub front: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,7 @@ pub const VISUAL: Language = Language {
     late: false,
     turns: false,
     next: false,
+    front: None,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -81,6 +85,7 @@ pub const PLAIN: Language = Language {
     late: false,
     turns: false,
     next: false,
+    front: None,
 };
 
 impl Language {

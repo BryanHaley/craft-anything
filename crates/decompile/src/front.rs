@@ -1262,6 +1262,7 @@ impl Build<'_> {
                 None => out.push(a),
             }
         }
+        let first = out.len();
         if out.len() >= f.ints.len() {
             // As the callee sees it, and as this function does.
             let mut k = f.past();
@@ -1269,6 +1270,22 @@ impl Build<'_> {
                 let size = self.fresh.get(&(k - f.base() + depth)).copied().unwrap_or(4).max(4);
                 out.push(Param { slot: k, size, float: false });
                 k += size.max(f.abi.word) as i32;
+            }
+        }
+        // Room to keep the stack at a round address, made by pushing any register at all.
+        let held = |b: &Self, a: &Param| b.weave.s.at_end[b.weave.here].get(&Loc::Slot(a.slot - f.base() + depth)).map(|v| b.weave.s.resolve(*v));
+        if f.abi.frame > 0 && (depth - f.base() - f.abi.pushes).rem_euclid(f.abi.frame) == 0 {
+            if let [.., a, b] = out[first..]
+                && let (Some(x), Some(y)) = (held(self, &a), held(self, &b))
+                && x == y
+                && !matches!(self.weave.s.node(x).kind, Kind::Const(_) | Kind::Stack(_))
+            {
+                out.truncate(out.len() - 2);
+            } else if let [.., b] = out[first..]
+                && let Some(y) = held(self, &b)
+                && (matches!(self.weave.s.node(y).kind, Kind::Undef | Kind::Entry(Loc::Reg(_))) || self.weave.s.node(y).kind == Kind::Gave(Loc::Reg(self.weave.s.regs.edx)))
+            {
+                out.pop();
             }
         }
         out

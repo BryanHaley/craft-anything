@@ -836,7 +836,7 @@ impl Ssa {
             };
             let Kind::Op(OpCode::Int(IntOp::LessThan(sign))) = l.kind else { continue };
             let same = |s: &Self| {
-                (0..2).all(|k| s.resolve(e.ins[k]) == s.resolve(l.ins[k]) || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k])))
+                (0..2).all(|k| s.resolve(e.ins[k]) == s.resolve(l.ins[k]) || (s.constant(e.ins[k]).is_some() && s.constant(e.ins[k]) == s.constant(l.ins[k])) || s.code.is_empty() && s.alike(e.ins[k], l.ins[k], 0))
             };
             if !same(self) {
                 continue;

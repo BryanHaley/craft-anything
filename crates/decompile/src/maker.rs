@@ -87,9 +87,14 @@ impl Maker {
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
         let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
         let since = |v: [u32; 2]| version[..] >= v[..];
+        let front = match self.processor.as_str() {
+            "x86" if since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
+            "x86" if since([3, 4]) => Some("static __attribute__((noinline)) "),
+            _ => None,
+        };
         match self.family.as_str() {
             // Each was seen by compiling two variables that have their addresses taken.
-            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late: !matches!(level, "0" | "s") && since([8, 0]), turns: level != "0" && !since([4, 0]), next: !since([3, 0]), ..l },
+            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late: !matches!(level, "0" | "s") && since([8, 0]), turns: level != "0" && !since([4, 0]), next: !since([3, 0]), front: front.filter(|_| level != "0"), ..l },
             "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), ..l },
             _ => l,
         }
