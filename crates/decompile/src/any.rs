@@ -188,6 +188,9 @@ impl Any {
         }
         if self.language.short {
             crate::short::tidy(&mut source, habits.alone);
+            if crate::short::beyond(&source) {
+                return Err("more of a word than there is".into());
+            }
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));

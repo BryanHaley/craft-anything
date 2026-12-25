@@ -1434,11 +1434,21 @@ impl<'a> Raise<'a> {
                 if self.s.apart && k == 0 && matches!(x, Expr::At(Ty::Int(..), _)) {
                     return Expr::cast(int, x);
                 }
-                if let Expr::At(Ty::Int(..) | Ty::Float(_), p) = x {
+                // Words are read as if they were wider: only what's really there is at a place of its own.
+                let (k, there) = match &x {
+                    Expr::At(Ty::Int(8, _), _) if self.s.step > 1 && (k == 4 || k == 5 && n.size == 1) => (k - 2, true),
+                    Expr::At(Ty::Int(..), _) if self.s.step > 1 => (k, k == 0 || k == 1 && n.size == 1),
+                    _ => (k, true),
+                };
+                if let (Expr::At(Ty::Int(..) | Ty::Float(_), p), true) = (&x, there) {
+                    let p = p.clone();
                     // Part of what's in memory is memory too.
                     let at = if k == 0 { *p } else { add(*p, k) };
                     return Expr::At(int, Box::new(at));
                 }
+                // What widening put above a word is refused by how far it's shifted.
+                let filler = self.s.step > 1 && self.node(n.ins[0]).size == 8 && (k % 4 > 1 || k % 4 == 1 && n.size > 1);
+                let (x, k) = if filler { (Expr::cast(INT, x), k.max(2)) } else { (x, k) };
                 let x = if k == 0 { x } else { Expr::bin(Bin::Shr, x, Expr::num(8 * k)) };
                 if let Expr::Num(v, _) = x { Expr::Num(signed(v as u64, n.size), int) } else { Expr::cast(int, x) }
             }

@@ -152,6 +152,19 @@ fn shared(s: &mut Source) {
     });
 }
 
+/// Whether bits are asked for that a word doesn't have: they're what widening it put there.
+pub fn beyond(s: &Source) -> bool {
+    let mut found = false;
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::Bin(Bin::Shr | Bin::Shl, x, n) = e
+            && let Expr::Num(n, _) = **n
+        {
+            found |= n > 15 && matches!(x.ty(&s.vars), Ty::Int(1 | 2 | 4, _));
+        }
+    });
+    found
+}
+
 /// One byte of a word that's only looked at there is part of what the word is.
 fn bytes(s: &mut Source) {
     let mut seen: BTreeMap<Var, (bool, bool)> = BTreeMap::new();

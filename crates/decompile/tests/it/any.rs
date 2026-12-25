@@ -257,3 +257,17 @@ fn a_loops_body_stays_in_it() {
     let s = short(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
     assert_eq!(s.matches("= 0;").count(), 1, "{s}");
 }
+
+/// A word is widened to be read, and what that put above it is nowhere in memory.
+#[test]
+fn a_word_has_nothing_above_it() {
+    // push bp; mov bp, sp; mov dx, [bp+4]; mov ax, dx; mov cx, dx; mov al, ah; mov dx, ax; mov al, dl; mov ah, cl; pop bp; ret
+    let l = lifter("x86-16").expect("a processor");
+    let code = [0x55, 0x8b, 0xec, 0x8b, 0x56, 0x04, 0x8b, 0xc2, 0x8b, 0xca, 0x8a, 0xc4, 0x8b, 0xd0, 0x8a, 0xc2, 0x8a, 0xe1, 0x5d, 0xc3];
+    let mut laid = laid("x86-16", false, &code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    let text = any.decompile(&l).remove(0).text.unwrap_or_default();
+    assert!(!text.contains("(int *)&a1)[1]"), "{text}");
+}
