@@ -713,6 +713,12 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
         let ty = types.iter().find(|(n, _)| *n == name && !typed.contains(name)).map(|(_, t)| *t);
         match ty.filter(|t| msvc && known.is_none() && t.ends_with("long long")) {
             Some(t) => out.push_str(&t.replace("long long", "__int64")),
+            // The program's own `new` is called by its operator's name: FDNY's sub_430f00 began with
+            // `(Class_00435810*)new(916)`, which isn't C++.
+            None if language.name == "C++" && known.is_some_and(|n| ["new", "delete"].contains(&n.name.as_str())) && rest.trim_start().starts_with('(') => {
+                out.push_str("operator ");
+                out.push_str(known.map_or(name, |n| n.name.as_str()));
+            }
             None => out.push_str(known.map_or(ty.unwrap_or(name), |n| n.name.as_str())),
         }
         let unnamed = ["DAT_", "UNK_", "PTR_"].iter().any(|p| name.starts_with(p)) || name.contains("Ram");
@@ -733,6 +739,12 @@ pub fn in_split_names(folder: &Path, source: &str, language: &super::lookup::Lan
     let headers = (language.name == "C").then(|| super::headers::headers_of(folder, load_record(folder).ok().flatten().as_ref(), std::iter::empty()));
     if let Some(h) = headers {
         out = tagged(&out, |name| h.members_of(name).is_some());
+    }
+    // The compiler declares those operators itself, and the decompiler's guess at one doesn't compile.
+    if let Ok(guess) = regex::Regex::new(r"(?m)^[ \t]*[A-Za-z_][\w \t*]*[ \t*]operator (?:new|delete)\([^()]*\);[ \t]*$") {
+        out = guess
+            .replace_all(&out, |c: &regex::Captures<'_>| if c[0].trim_start().starts_with("return") { c[0].to_string() } else { String::new() })
+            .into_owned();
     }
     format!("{externs}{out}")
 }
@@ -4424,6 +4436,10 @@ mod tests {
         assert_eq!(a.addresses.get("delete"), Some(&0x43d300));
         scrape(d.path(), &n, &a).unwrap();
         assert_eq!(addresses_for(d.path(), 0x43d330, std::slice::from_ref(&delete)).get(&delete), Some(&0x43d300));
+        // The decompiler's source calls it as the operator it is, and doesn't declare it.
+        let cpp = super::super::lookup::language("C++").unwrap();
+        let named = in_split_names(d.path(), "void FUN_0043d300(int);\nvoid f(char *p)\n{\n    FUN_0043d300(p);\n}\n", cpp);
+        assert!(named.contains("    operator delete(p);") && named.matches("delete").count() == 1, "{named}");
     }
 
     /// An undefined name a link reports, decorated or not, is given the address its name carries
