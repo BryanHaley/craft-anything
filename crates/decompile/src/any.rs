@@ -125,7 +125,14 @@ impl Any {
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
         tree::each_body_mut(&mut source.body, &mut own_value);
+        tree::each_body_mut(&mut source.body, &mut tested_last);
+        if self.language.habits.reverses {
+            tree::each_body_mut(&mut source.body, &mut turned_round);
+        }
         tree::each_body_mut(&mut source.body, &mut whole_loops);
+        if self.language.habits.counts {
+            tree::each_body_mut(&mut source.body, &mut counted);
+        }
         tree::each_body_mut(&mut source.body, &mut one_condition);
         tree::each_body_mut(&mut source.body, &mut given_at_once);
         let vars = source.vars.clone();
@@ -290,61 +297,150 @@ fn part_tails(r: &mut Raised) {
         for p in r.blocks[k].preds.clone() {
             let body = &mut r.blocks[p].body;
             let mut own = first.clone();
-            for s in body.split_off(body.len() - vars.len()) {
-                let Stmt::Set(v, e) = s else { continue };
+            body.retain(|s| {
+                let Stmt::Set(v, e) = s else { return true };
+                if !vars.contains(v) {
+                    return true;
+                }
                 for x in own.exprs_mut() {
                     x.each_mut(&mut |y| {
-                        if *y == Expr::Var(v) {
+                        if *y == Expr::Var(*v) {
                             *y = e.clone();
                         }
                     });
                 }
-            }
+                false
+            });
             if let Stmt::Store(t, _, e, _) = &mut own
                 && let Expr::Cast(c, x) = e
                 && c == t
             {
                 *e = (**x).clone();
             }
-            body.push(own);
+            // What's set for the things after it stays last.
+            let last = body.len() - body.iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
+            body.insert(last, own);
         }
     }
 }
 
-/// The variables that are only there for the first statement of a block, set last by each way to it.
+/// The variables that are only there for the first statement of a block, set at the end of each way
+/// to it.
 fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
     let b = &r.blocks[k];
     let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
     if b.preds.len() < 2 || b.preds.contains(&k) {
         return None;
     }
-    let last = |p: &usize, n: usize| -> Option<BTreeSet<Var>> {
-        let p = &r.blocks[*p];
-        let from = p.body.len().checked_sub(n)?;
-        let sets = p.body[from..].iter().map(|s| if let Stmt::Set(v, _) = s { Some(*v) } else { None }).collect::<Option<BTreeSet<Var>>>()?;
-        (matches!(p.out, Out::To(x) if x == k) && sets.len() == n).then_some(sets)
-    };
     let mut read = BTreeSet::new();
     first.exprs().iter().for_each(|e| {
         e.each(&mut |x| {
             if let Expr::Var(v) = x {
                 read.insert(*v);
             }
-        })
+        });
     });
-    // As many as every way sets the same of.
-    let mut found = (1..=read.len()).rev().filter_map(|n| {
-        let sets = last(&b.preds[0], n)?;
-        let all = b.preds.iter().all(|p| last(p, n).as_ref() == Some(&sets));
-        (all && sets.is_subset(&read) && sets.iter().all(|v| uses(r, *v) == (1, b.preds.len()))).then_some(sets)
-    });
-    let sets = found.next()?;
-    // None of them is worked out from another.
-    let alone = |p: &usize| {
-        let body = &r.blocks[*p].body;
-        body[body.len() - sets.len()..].iter().all(|s| !matches!(s, Stmt::Set(_, e) if sets.iter().any(|v| has(e, *v))))
+    let sets = |p: &usize| -> Option<Vec<(Var, Expr)>> {
+        let p = &r.blocks[*p];
+        let last = p.body.iter().rev().map_while(|s| if let Stmt::Set(v, e) = s { Some((*v, e.clone())) } else { None }).collect();
+        matches!(p.out, Out::To(x) if x == k).then_some(last)
     };
-    b.preds.iter().all(alone).then_some(sets)
+    let each: Vec<Vec<(Var, Expr)>> = b.preds.iter().map(sets).collect::<Option<_>>()?;
+    let own: BTreeSet<Var> = read
+        .into_iter()
+        .filter(|v| uses(r, *v) == (1, each.len()) && each.iter().all(|l| l.iter().filter(|s| s.0 == *v).count() == 1))
+        .collect();
+    // Doing it earlier must not change what the rest of them read.
+    let alone = |l: &Vec<(Var, Expr)>| l.iter().all(|(v, e)| own.contains(v) || matches!(e, Expr::Num(..) | Expr::Var(_)) || !matches!(first, Stmt::Do(_) | Stmt::Set(..)) && !reads_memory(e));
+    let once = |l: &Vec<(Var, Expr)>| l.iter().all(|(_, e)| own.iter().all(|v| !has(e, *v)));
+    (!own.is_empty() && each.iter().all(alone) && each.iter().all(once)).then_some(own)
+}
+
+fn reads_memory(e: &Expr) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_)));
+    found
+}
+
+/// `for (;;) { ...; w = v - 1; if (v == 0) break; v = w; }` has its test at the end, once the
+/// step is in front of it.
+fn tested_last(b: &mut Vec<Stmt>) {
+    for s in b {
+        let Stmt::Loop(kind @ Loop::Forever, test, body) = s else { continue };
+        let [.., Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)), Stmt::If(c, out, rest), Stmt::Set(v, Expr::Var(y))] = body.as_slice() else { continue };
+        let (Expr::Num(n, _), true, true, true) = (&**by, y == w, **x == Expr::Var(*v), rest.is_empty() && matches!(out.as_slice(), [Stmt::Break])) else { continue };
+        let Expr::Bin(e @ (Bin::Eq | Bin::Ne), l, z) = c else { continue };
+        let (Expr::Num(z, t), true) = (&**z, **l == Expr::Var(*v)) else { continue };
+        let mut breaks = 0;
+        tree::each_stmt(body, &mut |s| breaks += usize::from(matches!(s, Stmt::Continue)));
+        if breaks > 0 {
+            continue;
+        }
+        let after = if *o == Bin::Add { z + n } else { z - n };
+        let new = Expr::Bin(*e, Box::new(Expr::Var(*v)), Box::new(Expr::Num(after, *t))).opposite();
+        let step = Stmt::Set(*v, Expr::Bin(*o, x.clone(), by.clone()));
+        body.truncate(body.len() - 3);
+        body.push(step);
+        (*kind, *test) = (Loop::Do, new);
+    }
+}
+
+/// A counter that nothing looks at counts down in the code, and in the source up as counters do.
+fn turned_round(b: &mut Vec<Stmt>) {
+    for k in 0..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        let Some((Stmt::Loop(Loop::Do, c, body), after)) = rest.split_first_mut() else { continue };
+        let v = match c {
+            Expr::Bin(Bin::Ne, v, n) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(-1, _))) => v,
+            Expr::Bin(Bin::Ge, v, n) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(0, _))) => v,
+            Expr::Bin(Bin::Le, n, v) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(0, _))) => v,
+            _ => continue,
+        };
+        let Expr::Var(v) = **v else { continue };
+        let down = |s: &Stmt| match s {
+            Stmt::Set(w, Expr::Bin(Bin::Sub, x, n)) => *w == v && **x == Expr::Var(v) && matches!(**n, Expr::Num(1, _)),
+            Stmt::Set(w, Expr::Bin(Bin::Add, x, n)) => *w == v && **x == Expr::Var(v) && matches!(**n, Expr::Num(-1, _)),
+            _ => false,
+        };
+        let Some(step) = body.iter().position(down) else { continue };
+        let looks = |l: &[Stmt]| {
+            let mut n = 0;
+            tree::each_expr(l, &mut |e| n += usize::from(matches!(e, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+            n
+        };
+        let start = before.iter().rposition(|s| matches!(s, Stmt::Set(w, _) if *w == v));
+        let Some(start) = start.filter(|s| looks(body) == 1 && looks(after) == 0 && looks(&before[s + 1..]) == 0) else { continue };
+        let Stmt::Set(_, first) = &mut before[start] else { continue };
+        let count = match first {
+            Expr::Num(n, t) if *n > 0 => Expr::Num(*n + 1, *t),
+            Expr::Bin(Bin::Sub, x, n) if matches!((&**x, &**n), (Expr::Var(_), Expr::Num(1, _))) => (**x).clone(),
+            _ => continue,
+        };
+        *first = Expr::num(0);
+        body.remove(step);
+        body.push(Stmt::Set(v, Expr::bin(Bin::Add, Expr::Var(v), Expr::num(1))));
+        *c = Expr::bin(Bin::Lt, Expr::Var(v), count);
+    }
+}
+
+/// `do { ... i = i + 1; } while (i != n);` where `i` starts below `n` counts while it's less.
+fn counted(b: &mut Vec<Stmt>) {
+    for k in 0..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        let Some(Stmt::Loop(kind @ (Loop::Do | Loop::For), Expr::Bin(o @ Bin::Ne, i, n), body)) = rest.first_mut() else { continue };
+        let Expr::Var(v) = **i else { continue };
+        let up = matches!(body.last(), Some(Stmt::Set(w, Expr::Bin(Bin::Add, x, by)))
+            if *w == v && **x == Expr::Var(v) && matches!(**by, Expr::Num(c, _) if c > 0));
+        let start = before.iter().rev().find_map(|s| if let Stmt::Set(w, Expr::Num(c, _)) = s { (*w == v).then_some(*c) } else { None });
+        let below = match (start, &**n) {
+            (Some(a), Expr::Num(c, _)) => a < *c,
+            (Some(_), _) => *kind == Loop::Do,
+            _ => false,
+        };
+        if up && below {
+            *o = Bin::Lt;
+        }
+    }
 }
 
 /// Whether an expression is one or zero.
@@ -405,22 +501,69 @@ fn given_at_once(b: &mut Vec<Stmt>) {
 
 /// A loop tested at its end, only entered when the same test holds, is tested at its start.
 fn whole_loops(b: &mut Vec<Stmt>) {
-    for s in b {
-        let Stmt::If(c, yes, no) = s else { continue };
-        let [Stmt::Loop(Loop::Do, d, body)] = yes.as_mut_slice() else { continue };
-        if !no.is_empty() || c != d {
-            continue;
-        }
-        // The step is what the test looks at.
+    let mut k = 0;
+    while k < b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        k += 1;
+        let Some(Stmt::If(c, yes, no)) = rest.first_mut() else { continue };
+        // What sets the counter may be past the test that skips the loop.
+        let (inner, mut set) = match yes.as_mut_slice() {
+            [l @ Stmt::Loop(Loop::Do, ..)] => (l, None),
+            [s @ Stmt::Set(_, Expr::Num(..)), l @ Stmt::Loop(Loop::Do, ..)] => (l, Some(s.clone())),
+            _ => continue,
+        };
+        let Stmt::Loop(_, d, body) = inner else { continue };
         let mut read = Vec::new();
-        c.each(&mut |e| {
+        d.each(&mut |e| {
             if let Expr::Var(v) = e {
                 read.push(*v);
             }
         });
+        let start = |v: Var| match &set {
+            Some(Stmt::Set(w, e)) if *w == v => Some(e.clone()),
+            _ => before.iter().rev().find_map(|s| if let Stmt::Set(w, e @ Expr::Num(..)) = s { (*w == v).then(|| e.clone()) } else { None }),
+        };
+        let first = |v: Option<Var>| {
+            let mut e = d.clone();
+            if let Some((v, n)) = v.and_then(|v| Some((v, start(v)?))) {
+                e.each_mut(&mut |x| {
+                    if *x == Expr::Var(v) {
+                        *x = n.clone();
+                    }
+                });
+            }
+            e
+        };
+        let same = no.is_empty() && (alike(c, &first(None)) || read.iter().any(|v| alike(c, &first(Some(*v)))));
+        if !same {
+            continue;
+        }
+        // The step is what the test looks at.
         let kind = if matches!(body.last(), Some(Stmt::Set(v, _)) if read.contains(v)) { Loop::For } else { Loop::While };
-        *s = Stmt::Loop(kind, c.clone(), std::mem::take(body));
+        let new = Stmt::Loop(kind, d.clone(), std::mem::take(body));
+        b[k - 1] = new;
+        if let Some(s) = set.take() {
+            b.insert(k - 1, s);
+            k += 1;
+        }
     }
+}
+
+/// Whether two comparisons are the same, whichever side comes first.
+fn alike(a: &Expr, b: &Expr) -> bool {
+    let turned = |e: &Expr| match e {
+        Expr::Bin(o @ (Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge), x, y) => {
+            let o = match o {
+                Bin::Lt => Bin::Gt,
+                Bin::Le => Bin::Ge,
+                Bin::Gt => Bin::Lt,
+                _ => Bin::Le,
+            };
+            Some(Expr::Bin(o, y.clone(), x.clone()))
+        }
+        _ => None,
+    };
+    a == b || turned(a).as_ref() == Some(b)
 }
 
 /// `v = w; if (c) v = -w;` changes the variable itself.

@@ -146,12 +146,39 @@ impl Pairs<'_> {
                 (h.ins == l.ins && *a == Loc::Reg(up) && *b == Loc::Reg(down)).then_some(false)
             }
             _ if self.signs(hi, lo) => Some(false),
+            _ if self.upper(hi).is_some_and(|w| self.lower(w, lo, 0)) => Some(true),
             _ => {
                 let (_, x, y) = self.split(pair)?;
                 let simple = matches!(self.op(lo), Some((OpCode::Int(IntOp::Bitwise(_)), _)));
                 let (a, b) = (self.can(x, seen)?, self.can(y, seen)?);
                 Some(!simple || a || b)
             }
+        }
+    }
+
+    /// The number of eight bytes this is the upper half of.
+    fn upper(&self, hi: Id) -> Option<Id> {
+        let (o, i) = self.op(hi)?;
+        (o == OpCode::Subpiece && self.s.constant(i[1]) == Some(4) && self.s.node(i[0]).size == 8).then(|| i[0])
+    }
+
+    /// Whether `lo` is what's in the lower half of `whole`, worked out on lower halves alone.
+    fn lower(&self, whole: Id, lo: Id, depth: u32) -> bool {
+        let lo = self.s.resolve(lo);
+        if let (Some(a), Some(b)) = (self.s.constant(whole), self.s.constant(lo)) {
+            return a & 0xffff_ffff == b & 0xffff_ffff;
+        }
+        if matches!(self.op(lo), Some((OpCode::Subpiece, i)) if i[0] == whole && self.s.constant(i[1]) == Some(0)) {
+            return true;
+        }
+        match (self.op(whole), self.op(lo)) {
+            (Some((OpCode::Int(IntOp::Extension(_)), i)), _) => i[0] == lo,
+            (Some((OpCode::Piece, i)), _) => i[1] == lo,
+            (Some((OpCode::Int(a), i)), Some((OpCode::Int(b), j))) => {
+                let simple = matches!(a, IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_));
+                simple && a == b && depth < 6 && i.len() == j.len() && i.iter().zip(&j).all(|(x, y)| self.lower(*x, *y, depth + 1))
+            }
+            _ => false,
         }
     }
 
@@ -205,6 +232,7 @@ impl Pairs<'_> {
                 self.s.nodes[new as usize].at = h.at.max(l.at);
                 new
             }
+            _ if !self.signs(hi, lo) && self.upper(hi).is_some_and(|w| self.lower(w, lo, 0)) => self.upper(hi).unwrap_or(like),
             _ if self.signs(hi, lo) => self.s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![lo], 8, hi),
             _ => {
                 let Some((op, x, y)) = self.split(pair) else { return like };

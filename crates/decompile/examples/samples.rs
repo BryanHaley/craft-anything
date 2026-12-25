@@ -54,8 +54,9 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     } else {
         Language { size, never, ..PLAIN }
     };
+    let ido = maker.family == "ido" || maker.id.starts_with("ido");
     let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
-    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: maker.family == "ido" || maker.id.starts_with("ido") }, ..language };
+    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();

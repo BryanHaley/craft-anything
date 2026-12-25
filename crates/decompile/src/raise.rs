@@ -1332,18 +1332,13 @@ impl<'a> Raise<'a> {
             return Expr::bin(o, a, b);
         }
         let leaf = |e: &Expr| matches!(e, Expr::Var(_));
-        let reads = |e: &Expr| {
-            let mut found = false;
-            e.each(&mut |x| found |= matches!(x, Expr::At(_, p) if !matches!(**p, Expr::Global(_) | Expr::Local(..))));
-            found
-        };
         if leaf(&a) && !leaf(&b) && !matches!(b, Expr::Num(..)) {
             // First only when something is done to it.
             let t = a.ty(&self.vars);
             let whole = if let Ty::Int(n, _) = t { Ty::Int(n, false) } else { t };
             return Expr::bin(o, Expr::Cast(whole, Box::new(a)), b);
         }
-        if reads(&a) && reads(&b) { Expr::bin(o, b, a) } else { Expr::bin(o, a, b) }
+        Expr::bin(o, a, b)
     }
 
     /// `-condition & n`: one number or none.

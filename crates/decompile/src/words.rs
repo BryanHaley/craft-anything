@@ -128,8 +128,10 @@ pub fn shrink(s: &mut Ssa) {
             .collect();
         s.nodes[k].ins = new;
     }
+    let same: Vec<Id> = (0..s.nodes.len() as Id).map(|i| s.resolve(i)).collect();
     for b in &mut s.blocks {
         let turn = |i: &mut Id| {
+            *i = same[*i as usize];
             if is_small(*i) {
                 *i = low[*i as usize];
             }

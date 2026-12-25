@@ -1085,6 +1085,7 @@ impl<'a> Printer<'a> {
             }
             Expr::Bin(o, a, b) => {
                 let r = o.rank();
+                let (a, b) = if self.l.habits.turns && self.trades(*o, a, b) { (b, a) } else { (a, b) };
                 // A floating-point side makes the other one that too.
                 let (ta, tb) = (self.ty(a), self.ty(b));
                 let side = |x: &Expr, own: Ty, other: Ty, r: u8| {
@@ -1112,6 +1113,28 @@ impl<'a> Printer<'a> {
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
             Expr::Call(c) => self.call(c),
+        }
+    }
+
+    /// Whether the compiler turns the two sides round: see [`crate::language::Habits::turns`].
+    fn trades(&self, o: Bin, a: &Expr, b: &Expr) -> bool {
+        // Whether the first place read is a structure's member, as it's written.
+        let member = |e: &Expr| {
+            let mut found = None;
+            e.each(&mut |x| {
+                if let (None, Expr::At(t, p)) = (found, x)
+                    && !matches!(**p, Expr::Global(_) | Expr::Local(..))
+                {
+                    let s = self.at(*t, p);
+                    found = Some(!s.starts_with('*') || s.contains('&'));
+                }
+            });
+            found
+        };
+        match (o, member(a), member(b)) {
+            (Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, Some(false), Some(false)) => true,
+            (Bin::Eq | Bin::Ne, Some(true), Some(true)) => true,
+            _ => false,
         }
     }
 

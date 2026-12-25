@@ -9,9 +9,14 @@ use crate::tree::Ty;
 pub struct Habits {
     /// The same instructions at the end of two ways that meet are put there once.
     pub tails: bool,
-    /// Of two sides that could go either way round, a variable alone goes last, and of two that
-    /// both read memory the first does.
+    /// Of two sides that could go either way round, a variable alone goes last. Two that both read
+    /// memory trade places, for a sum when they're read through plain pointers and for equality
+    /// when they're members of structures.
     pub turns: bool,
+    /// A loop that counts to a number is tested for being there, not for being past it.
+    pub counts: bool,
+    /// A loop whose counter nothing looks at counts down to nothing.
+    pub reverses: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +51,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -60,7 +65,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false },
 };
 
 impl Language {

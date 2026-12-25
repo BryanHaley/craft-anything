@@ -247,14 +247,22 @@ fn has_fractions(l: &Laid) -> bool {
 
 /// SGI's compilers name no function that's the file's own: each is what's left after another's end.
 fn find_unnamed(l: &mut Laid) {
+    let own = |a: u32| Named { at: a, size: 0, name: format!("static_{a:x}"), local: true, shared: false };
+    for s in l.image.sections.iter().filter(|s| s.code && s.raw > 0) {
+        let k = l.functions.partition_point(|f| f.at < s.va);
+        if l.functions.get(k).is_some_and(|f| f.at > s.va && f.at < s.va + s.size) {
+            l.functions.insert(k, own(s.va));
+        }
+    }
     let mut k = 0;
     while let Some(f) = l.functions.get(k) {
-        let (at, end) = (f.at, f.at + l.extent(f.at));
-        let past = if f.size == 0 { mips_end(l, at, end) } else { None };
+        let limit = l.image.section(f.at).map_or(f.at, |s| s.va + s.raw);
+        let end = l.functions.get(k + 1).map_or(limit, |n| n.at.min(limit));
+        let past = if f.size == 0 { mips_end(l, f.at, end) } else { Some(f.at + f.size) };
         let next = past.and_then(|p| (p..end).step_by(4).find(|a| l.image.u32(*a).is_some_and(|w| w != 0)));
         k += 1;
         if let Some(a) = next {
-            l.functions.insert(k, Named { at: a, size: 0, name: format!("static_{a:x}"), local: true, shared: false });
+            l.functions.insert(k, own(a));
         }
     }
 }
