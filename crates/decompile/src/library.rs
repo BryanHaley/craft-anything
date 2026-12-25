@@ -49,7 +49,8 @@ pub fn ignored(name: &str) -> bool {
         || ["memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat"].iter().any(|n| rest.trim_end_matches("_chk") == *n)
         || matches!(rest, "puts" | "fputs" | "putc" | "fputc" | "putchar" | "fwrite" | "fclose" | "fflush" | "setvbuf" | "remove" | "unlink")
 }
-/// Whether Visual C++ knows by itself that a function gives back its first argument.
+
+/// Whether Visual C++ and Clang know by themselves that a function gives back its first argument.
 pub fn echoes(name: &str) -> bool {
     matches!(name, "memcpy" | "memset" | "strcpy" | "strcat")
 }

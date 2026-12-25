@@ -143,6 +143,8 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// A comparison is an instruction of its own: a difference that's looked at was worked out.
     pub apart: bool,
+    /// See [`crate::abi::Abi::flags`].
+    pub flags: bool,
     /// The stack pointer's value at the entry.
     pub top: i32,
     /// What's been put in each slot of a function with an exception frame.
@@ -295,6 +297,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             guarded: false,
             zeroed: BTreeSet::new(),
             apart: false,
+            flags: false,
             top: 0,
             kept: BTreeMap::new(),
             moved: Vec::new(),
@@ -478,7 +481,7 @@ impl Ssa {
     pub fn simplify(&mut self, id: Id) -> Id {
         let id = self.resolve(id);
         for _ in 0..40 {
-            let to = self.simpler(id).map(|t| self.resolve(t));
+            let to = self.simpler(id).or_else(|| if self.flags { self.by_bits(id) } else { None }).map(|t| self.resolve(t));
             match to {
                 Some(t) if t != id => {
                     self.moved[id as usize] = t;
@@ -624,7 +627,12 @@ impl Ssa {
                         (sign == Unsigned && k >= xs).then(|| self.number(0, size, id))
                     }
                     Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_))))
-                        if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) =>
+                        if k == 0
+                            && (asize == 8 || matches!(o, IntOp::Bitwise(_)))
+                            // A product of two widened numbers was made for its upper half too.
+                            && !(o == IntOp::Multiply
+                                && self.flags
+                                && ains.iter().all(|x| matches!(self.node(*x).kind, Kind::Op(OpCode::Int(IntOp::Extension(_)))))) =>
                     {
                         let parts: Vec<Id> = ains.iter().map(|x| self.piece_of(self.resolve(*x), 0, size, id)).collect();
                         Some(self.derived(OpCode::Int(o), parts, size, id))
@@ -904,35 +912,43 @@ impl Ssa {
 
     /// A comparison with zero of what a helper says two fractions compare as (see
     /// [`crate::helpers::Does::order`]): the fractions' own, and whether it's the opposite. The
-    /// helper's answer is kept as a comparison of two bytes, widened.
+    /// helper's answer is kept as a comparison of two bytes, widened, or of three when its sides were
+    /// turned: only the sign that its name says is sure to be right.
     fn ordered(&self, o: IntOp, ins: &[Id], consts: &[Option<u64>]) -> Option<(FloatOp, Vec<Id>, bool)> {
-        let order = |k: usize| -> Option<(FloatOp, Vec<Id>)> {
+        let order = |k: usize| -> Option<(FloatOp, bool, Vec<Id>)> {
             let n = self.node(ins[k]);
             let n = if n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) { self.node(n.ins[0]) } else { return None };
             match n.kind {
-                Kind::Op(OpCode::Float(f)) if n.size == 2 => Some((f, n.ins.iter().map(|i| self.resolve(*i)).collect())),
+                Kind::Op(OpCode::Float(f)) if matches!(n.size, 2 | 3) => Some((f, n.size == 3, n.ins.iter().map(|i| self.resolve(*i)).collect())),
                 _ => None,
             }
         };
-        let ((f, x), c, left) = match (order(0), order(1)) {
+        let ((f, turned, x), c, left) = match (order(0), order(1)) {
             (Some(a), _) => (a, (*consts.get(1)?)?, true),
             (_, Some(b)) => (b, (*consts.first()?)?, false),
             _ => return None,
         };
-        // Whether zero itself is let through.
-        let with = match (o, c, left) {
-            (IntOp::Equal | IntOp::NotEqual, 0, _) => {
-                return (f == FloatOp::Equal || f == FloatOp::NotEqual).then(|| (f, x, (o == IntOp::Equal) != (f == FloatOp::Equal)));
+        let c = signed(c, self.node(ins[0]).size);
+        // What it lets through of less, the same and more.
+        let lets = [-1, 0, 1].map(|r| {
+            let (a, b) = if left { (r, c) } else { (c, r) };
+            match o {
+                IntOp::Equal => a == b,
+                IntOp::NotEqual => a != b,
+                IntOp::LessThan(_) => a < b,
+                _ => a <= b,
             }
-            (IntOp::LessThan(_), 0, _) => false,
-            (IntOp::LessThan(_), 1, true) | (IntOp::LessThanOrEqual(_), 0, _) => true,
+        });
+        let own = match (f, turned) {
+            (FloatOp::Equal, _) => [false, true, false],
+            (FloatOp::NotEqual, _) => [true, false, true],
+            (FloatOp::LessThan, false) => [true, false, false],
+            (FloatOp::LessThan, true) => [false, false, true],
+            (FloatOp::LessThanOrEqual, false) => [true, true, false],
+            (FloatOp::LessThanOrEqual, true) => [false, true, true],
             _ => return None,
         };
-        match f {
-            FloatOp::LessThan => Some((f, x, with)),
-            FloatOp::LessThanOrEqual => Some((f, x, !with)),
-            _ => None,
-        }
+        if lets == own { Some((f, x, false)) } else { (lets == own.map(|l| !l)).then_some((f, x, true)) }
     }
 
     /// Whether two nodes are the same value: one node, or the same part of one.
@@ -1000,6 +1016,9 @@ impl Ssa {
         }
         if a == b {
             return Some(a);
+        }
+        if self.flags {
+            return self.both_compared(o, a, b, id);
         }
         // Below or equal, and the opposites: with `and`, both sides turned round.
         let side = |s: &Self, x: Id| -> (Node, bool) {
@@ -1073,6 +1092,11 @@ impl Ssa {
                     let r = self.derived(OpCode::Int(IntOp::LessThan(IntSign::Signed)), o.ins.clone(), 1, id);
                     return Some(not(self, r));
                 }
+            }
+            if self.flags
+                && let Some(r) = self.less_by_sum(if os == b { a } else { b }, os, id)
+            {
+                return Some(not(self, r));
             }
             if matches!(o.kind, Kind::Const(0)) && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) {
                 return Some(not(self, os));

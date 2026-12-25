@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The section a linker puts addresses in for code that finds them there.
+pub const SLOTS: &str = "addresses";
+
 /// One mapped section.
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -174,6 +177,16 @@ impl Image {
 
     pub fn mapped(&self, va: u32) -> bool {
         self.section(va).is_some()
+    }
+
+    /// Whether what's there is the same for good: among the code, or put there by a linker.
+    pub fn is_fixed(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| s.code || s.name == SLOTS || s.name == ".toc")
+    }
+
+    /// Whether a program can only look at what's there.
+    pub fn is_constant(&self, va: u32) -> bool {
+        self.section(va).is_some_and(|s| !s.writable && !s.code)
     }
 
     pub fn is_code(&self, va: u32) -> bool {

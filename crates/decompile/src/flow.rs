@@ -1,10 +1,12 @@
 //! A function's P-code in address order, cut into blocks, going only by the operations: jumps
 //! inside an instruction count as any other, as an instruction done under a condition has one.
 
+use crate::field::Order;
 use crate::image::Image;
 use crate::pcode::{Lifter, Op, OpCode, Space, Varnode, signed};
 use crate::program::Function;
 use crate::ssa::{Block, End};
+use crate::when::{self, Step};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
@@ -139,22 +141,31 @@ impl Code {
                 at += n;
             }
         }
-        let mut c = Self::cut(f, lifted, tables, never)?;
+        let instructions = lifted.iter().map(|(at, l)| (*at, l.1)).collect();
+        let thumb = lifter.processor.name == "thumb";
+        let steps = if thumb || lifter.processor.name == "arm" {
+            let flags: Vec<Varnode> = ["NG", "ZR", "CY", "OV"].iter().filter_map(|n| lifter.register(n)).collect();
+            let code = |at: u32| image.read(at, if thumb { 2 } else { 4 }).and_then(|b| Order { big: image.big }.get(b, 0, b.len() as u8)).map(|w| w as u32);
+            when::steps(lifted, tables, thumb, &flags, &code)
+        } else {
+            lifted.into_iter().map(|(at, (ops, n))| Step { at, ops, next: at + n }).collect()
+        };
+        let mut c = Self::cut(f, steps, tables, never)?;
         c.strings = text;
+        c.instructions = instructions;
         c.loose = loose;
         Some(c)
     }
 
-    fn cut(f: &Function, lifted: BTreeMap<u32, (Vec<Op>, u32)>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
+    fn cut(f: &Function, steps: Vec<Step>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
         let mut c = Self::default();
         let mut first: BTreeMap<u32, usize> = BTreeMap::new();
-        // Where each instruction's operations start, and the address after it.
+        // Where each step's operations start, and the address after it.
         let mut each: Vec<(usize, u32)> = Vec::new();
-        for (at, (ops, n)) in lifted {
+        for Step { at, ops, next } in steps {
             let start = c.ops.len();
             first.insert(at, start);
-            each.push((start, at + n));
-            c.instructions.insert(at, n);
+            each.push((start, next));
             c.ops.extend(ops);
             // One that does nothing still has to be somewhere to go to.
             if c.ops.len() == start {
