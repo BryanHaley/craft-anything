@@ -11,6 +11,9 @@ pub struct Abi {
     pub floats: &'static [&'static str],
     /// The n-th argument has the n-th register of one kind or the other, not the next free one.
     pub shared: bool,
+    /// A register for arguments is the callee's own only when there's an argument in it: a call
+    /// leaves the others as they were.
+    pub spares: bool,
     /// Each register argument has a place of its own on the stack, before the others'.
     pub homes: bool,
     /// The bytes between the stack pointer at a function's first instruction and its first
@@ -52,6 +55,7 @@ const BASE: Abi = Abi {
     ints: &[],
     floats: &[],
     shared: false,
+    spares: false,
     homes: false,
     first: 0,
     pushes: 0,
@@ -220,6 +224,20 @@ pub const ABIS: &[Abi] = &[
         upper: Some("EDX"),
         float: Some("ST0"),
         kept: &["EBX", "ESI", "EDI", "EBP"],
+        ..BASE
+    },
+    // Watcom's own; every register is kept that isn't given something.
+    Abi {
+        name: "x86-watcom",
+        processor: "x86",
+        ints: &["EAX", "EDX", "EBX", "ECX"],
+        spares: true,
+        first: 4,
+        pushes: 4,
+        result: "EAX",
+        upper: Some("EDX"),
+        float: Some("ST0"),
+        kept: &["ESI", "EDI", "EBP"],
         ..BASE
     },
     SH,
