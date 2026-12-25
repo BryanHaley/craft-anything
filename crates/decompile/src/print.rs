@@ -336,7 +336,7 @@ impl<'a> Printer<'a> {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
-                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, !self.l.visual));
+                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.never.1.contains("__attribute__")));
             }
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
