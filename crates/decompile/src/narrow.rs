@@ -29,7 +29,7 @@ fn wanted(s: &Ssa) -> Vec<u32> {
         match b.end {
             End::Return { eax, edx, st0 } => [eax, edx, st0].iter().for_each(|i| ask(&mut want, &mut todo, *i, u32::MAX)),
             End::If { cond, .. } => ask(&mut want, &mut todo, cond, u32::MAX),
-            End::Switch { value, .. } => ask(&mut want, &mut todo, value, u32::MAX),
+            End::Switch { value, .. } | End::Cases { value, .. } => ask(&mut want, &mut todo, value, u32::MAX),
             End::Tail(c) => ask(&mut want, &mut todo, c, u32::MAX),
             End::To(_) | End::Stop => {}
         }
@@ -65,7 +65,13 @@ fn wanted(s: &Ssa) -> Vec<u32> {
 
 /// Make values that hold more than anyone looks at narrower.
 pub fn narrow(s: &mut Ssa) {
-    let want = wanted(s);
+    let mut want = wanted(s);
+    let whole: Vec<Id> = s.whole.iter().map(|w| s.resolve(*w)).collect();
+    for w in whole {
+        if want[w as usize] > 0 && matches!(s.node(w).kind, Kind::Entry(_) | Kind::Gave(_)) {
+            want[w as usize] = s.node(w).size;
+        }
+    }
     let mut done: Vec<(Id, u32)> = Vec::new();
     for (id, w) in want.iter().enumerate() {
         let id = id as Id;

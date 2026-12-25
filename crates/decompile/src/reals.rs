@@ -58,7 +58,7 @@ fn passed(s: &Ssa, from: usize, to: usize) -> Vec<Id> {
 }
 
 /// A way from one block to another is no more.
-fn cut(s: &mut Ssa, from: usize, to: usize) {
+pub fn cut(s: &mut Ssa, from: usize, to: usize) {
     let Some(k) = s.blocks[to].preds.iter().position(|p| *p == from) else { return };
     let n = s.blocks[to].preds.len();
     for p in s.blocks[to].phis.clone() {

@@ -5,6 +5,7 @@ pub mod abi;
 pub mod any;
 pub mod asm;
 pub mod beside;
+pub mod cases;
 pub mod compiler;
 pub mod copies;
 pub mod facts;

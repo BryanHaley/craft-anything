@@ -546,6 +546,8 @@ impl<'a> Printer<'a> {
         }
         let s = match e {
             e if self.ty(e).is_float() => format!("({})({})", self.star(l), self.as_type(e, INT)),
+            Expr::Bin(..) if let Some(f) = self.inside(e) => format!("({}){f}", self.star(l)),
+            Expr::Cast(t, x) if self.l.wide && t.size() == 8 && matches!(**x, Expr::Bin(..)) && let Some(f) = self.inside(x) => format!("({}){f}", self.star(l)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
@@ -555,6 +557,20 @@ impl<'a> Printer<'a> {
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
         if rank > 11 { format!("({s})") } else { s }
+    }
+
+    /// The address of a field, by its name.
+    fn inside(&self, e: &Expr) -> Option<String> {
+        let from = base(e);
+        if !self.l.wide || from == e || matches!(from, Expr::Local(..)) {
+            return None;
+        }
+        let (vars, more) = self.vars.get(&self.s.entry)?;
+        let (l, k) = self.t.within(e, self.s, vars, more)?;
+        let layout = self.layout(l).filter(|x| x.plain.is_none())?;
+        layout.fields.get(&k).filter(|_| k > 0)?;
+        self.full(l);
+        Some(format!("&{}->field_{k:x}", self.ptr(from, l, 20)))
     }
 
     /// Memory at an address as a field: how it's written, its type, and what it points to.
@@ -1198,6 +1214,7 @@ impl<'a> Printer<'a> {
             Expr::Bin(Bin::Shr, d, k) if self.l.wide && let Some((a, b, size)) = self.between(d, k) => {
                 format!("((S{size} *){} - (S{size} *){})", self.bare(a), self.bare(b))
             }
+            Expr::Bin(Bin::Add, _, k) if matches!(**k, Expr::Num(..)) && let Some(f) = self.inside(e) => wrap(format!("({word}){f}"), 11),
             // Addresses are compared as what they are: a compiler takes two for seldom the same.
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b)
                 if self.l.wide && let Some(l) = self.pointed(a).or_else(|| self.pointed(b)) =>

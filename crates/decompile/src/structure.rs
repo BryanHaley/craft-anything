@@ -94,6 +94,7 @@ fn succs(o: &Out) -> Vec<usize> {
         Out::To(t) => vec![*t],
         Out::If(_, a, b) => vec![*a, *b],
         Out::Switch(_, t) => t.clone(),
+        Out::Cases(_, t, rest) => t.iter().map(|c| c.1).chain([*rest]).collect::<BTreeSet<_>>().into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -337,6 +338,13 @@ impl Shaper<'_> {
             Out::Stop => None,
             Out::If(c, yes, no) => self.branch(b, c, (yes, no), around, out),
             Out::Switch(v, to) => self.a_switch(b, &v, &to, None, around, out),
+            Out::Cases(v, to, rest) => {
+                let mut cases: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+                for (n, t) in to {
+                    cases.entry(t).or_default().push(n);
+                }
+                self.all_cases(b, v, cases, Some(rest), around, out)
+            }
         }
     }
 
@@ -489,10 +497,23 @@ impl Shaper<'_> {
         if let Some(d) = default {
             cases.remove(&d);
         }
+        self.all_cases(b, value, cases, default, around, out)
+    }
+
+    /// Each place a `switch` goes to, with the numbers that go there.
+    fn all_cases(
+        &mut self,
+        b: usize,
+        value: Expr,
+        cases: BTreeMap<usize, Vec<i64>>,
+        default: Option<usize>,
+        around: &Around,
+        out: &mut Vec<Stmt>,
+    ) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
         let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
         let mut order: Vec<usize> = cases.keys().copied().collect();
-        if let Some(d) = default.filter(|d| Some(*d) != join) {
+        if let Some(d) = default.filter(|d| Some(*d) != join || !self.edge(b, *d).is_empty()) {
             order.push(d);
             order.sort_unstable();
         }
@@ -500,7 +521,7 @@ impl Shaper<'_> {
         let mut list = Vec::new();
         for (k, t) in order.iter().enumerate() {
             let next = order.get(k + 1).copied();
-            let mut body = Vec::new();
+            let mut body = self.edge(b, *t);
             self.walk(Some(*t), &inner.until(next), &mut body);
             list.push(Case { values: cases.get(t).cloned().unwrap_or_default(), default: default == Some(*t), body });
         }

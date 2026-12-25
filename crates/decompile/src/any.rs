@@ -172,9 +172,9 @@ impl Any {
         let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        let own = crate::frames::temporaries(&source);
         crate::frames::scalars(&mut source);
         if self.habits.memory {
-            let own = crate::frames::temporaries(&source);
             crate::frames::joined(&mut source, &|v| own[v]);
         }
         crate::loops::rotate(&mut source, self.habits.rotates);

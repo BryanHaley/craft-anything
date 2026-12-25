@@ -118,6 +118,20 @@ pub fn scalars(s: &mut Source) {
             }
         }
     });
+    // What's put somewhere as it is has the type of what it was.
+    let vars = s.vars.clone();
+    crate::tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            if let Stmt::Store(t, _, e, _) = x
+                && let Ty::Int(n @ (1 | 2), _) = *t
+                && matches!(e, Expr::Var(_) | Expr::At(..))
+                && let own @ Ty::Int(m, _) = e.ty(&vars)
+                && m == n
+            {
+                *t = own;
+            }
+        }
+    });
 }
 
 fn reads(b: &[Stmt], v: Var) -> usize {

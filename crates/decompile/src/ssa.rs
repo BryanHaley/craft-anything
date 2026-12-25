@@ -103,6 +103,12 @@ pub enum End {
         value: Id,
         to: Vec<usize>,
     },
+    /// The same found another way: where each number goes, and all others.
+    Cases {
+        value: Id,
+        cases: Vec<(i64, usize)>,
+        rest: usize,
+    },
     Return {
         eax: Id,
         edx: Id,
@@ -148,6 +154,8 @@ pub struct Ssa {
     pub real: BTreeSet<Id>,
     /// Instructions that keep the difference they work out.
     pub differences: BTreeSet<u32>,
+    /// Values copied from register to register whole: that's how wide they are, whatever's looked at.
+    pub whole: BTreeSet<Id>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +296,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             moved: Vec::new(),
             real: BTreeSet::new(),
             differences: BTreeSet::new(),
+            whole: BTreeSet::new(),
         };
         let mut b = Build {
             p,
@@ -1054,7 +1063,7 @@ impl Ssa {
             todo.extend(b.effects.iter().filter(|e| !matches!(self.nodes[**e as usize].kind, Kind::Load)));
             match &b.end {
                 End::If { cond, .. } => todo.push(*cond),
-                End::Switch { value, .. } => todo.push(*value),
+                End::Switch { value, .. } | End::Cases { value, .. } => todo.push(*value),
                 End::Return { eax, edx, st0 } => todo.extend([eax, edx, st0]),
                 End::Tail(c) => todo.push(*c),
                 _ => {}
@@ -1109,7 +1118,7 @@ impl Ssa {
             let mut end = self.blocks[k].end.clone();
             match &mut end {
                 End::If { cond, .. } => *cond = self.resolve(*cond),
-                End::Switch { value, .. } => *value = self.resolve(*value),
+                End::Switch { value, .. } | End::Cases { value, .. } => *value = self.resolve(*value),
                 End::Return { eax, edx, st0 } => {
                     for x in [eax, edx, st0] {
                         *x = self.resolve(*x);
@@ -1142,7 +1151,7 @@ impl Ssa {
                         need[*cond as usize] = 1;
                         todo.push(*cond);
                     }
-                    End::Switch { value, .. } => {
+                    End::Switch { value, .. } | End::Cases { value, .. } => {
                         need[*value as usize] = 4;
                         todo.push(*value);
                     }

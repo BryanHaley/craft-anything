@@ -41,6 +41,8 @@ pub enum Out {
     To(usize),
     If(Expr, usize, usize),
     Switch(Expr, Vec<usize>),
+    /// The same with each number's own place, and that of all others.
+    Cases(Expr, Vec<(i64, usize)>, usize),
     Return(Option<Expr>),
     Stop,
 }
@@ -568,7 +570,7 @@ impl<'a> Raise<'a> {
             let mut end = |i: Id| self.users[i as usize].push(User::End(b as u32));
             match &block.end {
                 End::If { cond, .. } => end(*cond),
-                End::Switch { value, .. } => end(*value),
+                End::Switch { value, .. } | End::Cases { value, .. } => end(*value),
                 End::Return { eax, edx, st0 } => {
                     for x in [eax, edx, st0] {
                         end(*x);
@@ -779,6 +781,26 @@ impl<'a> Raise<'a> {
         let _ = id;
         match points {
             [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to),
+            [(b, to)] if self.s.code.is_empty() => {
+                // Nothing is done to memory on any way from here to there.
+                let still = |x: u32, from: u32, to: u32| !self.clobbers[x as usize].iter().any(|c| *c > from && *c < to);
+                if !still(block, at, LAST) || !still(*b, 0, *to) || *b as usize == 0 {
+                    return false;
+                }
+                let (mut todo, mut seen) = (self.s.blocks[*b as usize].preds.clone(), HashSet::new());
+                while let Some(x) = todo.pop() {
+                    if x as u32 == block || !seen.insert(x) {
+                        continue;
+                    }
+                    if x == 0 || x as u32 == *b || seen.len() > 6 || !still(x as u32, 0, LAST) {
+                        return false;
+                    }
+                    todo.extend(&self.s.blocks[x].preds);
+                }
+                // A place it's only sometimes used in would be asked for where it wasn't.
+                seen.iter().all(|x| self.s.blocks[*x].succs.iter().all(|t| *t as u32 == *b || seen.contains(t)))
+                    && self.s.blocks[block as usize].succs.iter().all(|t| *t as u32 == *b || seen.contains(t))
+            }
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
@@ -1021,6 +1043,11 @@ impl<'a> Raise<'a> {
             if a >= self.p.image.base + 0x1000 && self.p.image.mapped(a) {
                 return self.wide(self.address(a), size);
             }
+            // A little before where something starts: an index from one, or a field taken off.
+            let next = self.p.image.sections.iter().map(|s| s.va).filter(|s| *s > a && s - a <= 4096).min();
+            if let (true, Some(s)) = (self.s.code.is_empty() && a >= self.p.image.base + 0x1000, next) {
+                return self.wide(add(Expr::Global(s), i64::from(a) - i64::from(s)), size);
+            }
         }
         Expr::Num(v, Ty::Int(size.min(8), true))
     }
@@ -1043,7 +1070,9 @@ impl<'a> Raise<'a> {
         if self.p.functions.contains_key(&a) || self.p.names.contains_key(&a) {
             return Expr::Func(a);
         }
-        if let Some(s) = self.p.image.cstr(a).filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r'))) {
+        // What the linker fills in is an address, whatever it looks like.
+        let filled = self.p.wide && self.p.image.relocs.contains(&a);
+        if let Some(s) = self.p.image.cstr(a).filter(|_| !filled).filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r'))) {
             return Expr::Text(s.into_bytes(), a);
         }
         Expr::Global(a)
@@ -1576,6 +1605,9 @@ impl<'a> Raise<'a> {
                 }
             }
             list.sort_by_key(|l| l.0);
+            if self.s.code.is_empty() {
+                self.after_calls(&mut list);
+            }
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
             // What the blocks after this one expect in their variables.
@@ -1612,6 +1644,7 @@ impl<'a> Raise<'a> {
                 End::To(t) => Out::To(*t),
                 End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),
                 End::Switch { value, to } => Out::Switch(self.value(*value), to.clone()),
+                End::Cases { value, cases, rest } => Out::Cases(self.value(*value), cases.clone(), *rest),
                 End::Return { eax, edx, st0 } => Out::Return(gives.map(|t| match t {
                     Ty::Float(_) => self.value(*st0),
                     Ty::Int(8, _) => self.long(*eax, *edx),
@@ -1631,6 +1664,41 @@ impl<'a> Raise<'a> {
             out.push(Piece { start: block.start, body, out: end, preds: block.preds.clone() });
         }
         (out, edges)
+    }
+
+    /// A load done after a call whose result is only stored later on was written after the store,
+    /// where that can't change what's loaded.
+    fn after_calls(&self, list: &mut Vec<(u32, Stmt)>) {
+        let called = |s: &Stmt| {
+            let mut first = None;
+            for e in s.exprs() {
+                e.each(&mut |e| {
+                    if let Expr::Call(c) = e {
+                        first = Some(c.addr);
+                    }
+                });
+            }
+            first
+        };
+        let mut k = 0;
+        while k < list.len() {
+            let (at, Stmt::Set(v, Expr::At(t, from))) = &list[k] else {
+                k += 1;
+                continue;
+            };
+            let addr = self.s.nodes[*at as usize].addr;
+            let next = list.get(k + 1).filter(|n| called(&n.1).is_some_and(|c| c < addr) && !reads(std::slice::from_ref(&n.1), *v));
+            let Some((_, Stmt::Store(u, to, ..))) = next else {
+                k += 1;
+                continue;
+            };
+            let ((a, j), (b, i)) = (apart(from), apart(to));
+            let apart = a == b && (j + i64::from(t.size()) <= i || i + i64::from(u.size()) <= j);
+            if apart {
+                list.swap(k, k + 1);
+            }
+            k += 1;
+        }
     }
 
     fn long(&self, eax: Id, edx: Id) -> Expr {

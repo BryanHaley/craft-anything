@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 /// Where the first section goes.
 const BASE: u32 = 0x0040_1000;
 
+/// The section the table of addresses is put in that shared code looks things up in.
+pub const ADDRESSES: &str = "addresses";
+
 /// A place a linker fills in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fix {
@@ -316,7 +319,7 @@ fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
         for (to, at) in &slots {
             order.put(&mut l.image.data, (offset + at - table) as usize, if wide { 8 } else { 4 }, u64::from(*to));
         }
-        l.image.sections.push(Section { name: "addresses".into(), va: table, size, offset, raw: size, code: false, writable: false });
+        l.image.sections.push(Section { name: ADDRESSES.into(), va: table, size, offset, raw: size, code: false, writable: false });
     }
     Ok(())
 }

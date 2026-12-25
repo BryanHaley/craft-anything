@@ -34,6 +34,8 @@ struct Node {
     number: bool,
     /// Counted with: multiplied, compared with a number, set from a smaller one.
     counts: bool,
+    /// Places in it whose address is worked out.
+    marks: BTreeSet<i32>,
     /// Its table of virtual functions.
     table: Option<u32>,
 }
@@ -122,6 +124,7 @@ impl Graph {
             self.nodes[a].table = self.nodes[a].table.or(old.table);
             self.nodes[a].number |= old.number;
             self.nodes[a].counts |= old.counts;
+            self.nodes[a].marks.extend(old.marks);
             for (k, n) in old.uses {
                 *self.nodes[a].uses.entry(k).or_default() += n;
             }
@@ -241,6 +244,11 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// What's at an address nothing looks at.
+    fn bytes() -> Self {
+        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)) }
+    }
+
     /// How a pointer to it is declared.
     pub fn pointer(&self, l: &Language) -> String {
         self.plain.map_or_else(|| format!("{}*", self.name), |t| format!("{}*", l.name(t)))
@@ -313,7 +321,7 @@ pub struct Types {
     args: HashMap<(u32, u32), usize>,
     gives: HashMap<u32, usize>,
     globals: HashMap<u32, usize>,
-    /// Variables that hold an address nothing looks at.
+    /// What each variable that holds an address points to.
     plain: HashMap<(u32, Var), usize>,
     /// How many bytes an address has.
     word: u32,
@@ -445,8 +453,59 @@ impl Types {
                 let i = g.find(i);
                 g.nodes[i].counts = true;
             }
+            for s in sources {
+                each_expr(&s.body, &mut |e| {
+                    if let (x, k @ 1..0x1_0000) = apart(e)
+                        && let Some((i, j @ 0..0x1_0000)) = g.of(x, s, &own)
+                    {
+                        let i = g.find(i);
+                        g.nodes[i].marks.insert(j + k);
+                    }
+                });
+                // One that moves on isn't looking at a place further in.
+                each_stmt(&s.body, &mut |x| {
+                    if let Stmt::Set(v, e) = x
+                        && let (Expr::Var(w), k) = apart(e)
+                        && w == v
+                    {
+                        let i = g.id(Term::Var(s.entry, *v));
+                        let i = g.find(i);
+                        g.nodes[i].marks.remove(&k);
+                    }
+                });
+            }
         }
-        Self::frozen(&g, sources, p.wide)
+        let mut given: BTreeMap<(u32, u32), bool> = BTreeMap::new();
+        if p.wide {
+            // What functions outside take is only known from what they're given.
+            for s in sources {
+                let number = |e: &Expr| match e {
+                    Expr::Num(n, _) => *n != 0,
+                    Expr::Cast(_, x) => !x.is_address() && x.ty(&s.vars).size() < 8,
+                    Expr::Un(..) => true,
+                    Expr::Bin(o, ..) => !matches!(o, Bin::Add | Bin::Sub),
+                    _ => false,
+                };
+                each_expr(&s.body, &mut |e| {
+                    if let Expr::Call(c) = e
+                        && let Some(at) = callee(c).filter(|a| !own.contains(a))
+                    {
+                        for (k, a) in c.args.iter().enumerate() {
+                            let address = a.is_address() || a.ty(&s.vars).size() == 8 && !a.ty(&s.vars).is_float();
+                            let counted = !address || number(a) || g.of(a, s, &own).is_some_and(|(i, _)| g.nodes[g.find(i)].counts);
+                            *given.entry((at, k as u32)).or_insert(true) &= !counted;
+                        }
+                    }
+                });
+            }
+        }
+        let mut out = Self::frozen(&g, sources, p.wide);
+        if given.values().any(|g| *g) {
+            let l = out.layouts.len();
+            out.layouts.push(Layout::bytes());
+            out.args.extend(given.into_iter().filter(|g| g.1).map(|(k, _)| (k, l)));
+        }
+        out
     }
 
     /// `addresses`: what's as wide as an address and never counted with is taken to be one.
@@ -468,7 +527,7 @@ impl Types {
         }
         let mut index: HashMap<usize, usize> = HashMap::new();
         let mut taken: BTreeMap<String, u32> = BTreeMap::new();
-        let bytes = Layout { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)) };
+        let bytes = Layout::bytes();
         for i in 0..g.up.len() {
             if addresses && g.find(i) == i && g.nodes[i].uses.is_empty() && !g.nodes[i].number && !g.nodes[i].counts {
                 index.insert(i, out.layouts.len());
@@ -484,7 +543,14 @@ impl Types {
             if *n > 1 {
                 name.push_str(&format!("_{n}"));
             }
-            let l = Layout::of(name, &g.nodes[i].uses, class);
+            let mut uses = g.nodes[i].uses.clone();
+            if addresses {
+                // A place that only its address is used of has something in it all the same.
+                let new = |k: &&i32| !uses.keys().any(|(j, t)| (*j..*j + t.size() as i32).contains(*k));
+                let marks: Vec<i32> = g.nodes[i].marks.iter().filter(new).copied().collect();
+                uses.extend(marks.into_iter().map(|k| ((k, Ty::Int(1, true)), 0)));
+            }
+            let l = Layout::of(name, &uses, class);
             if !l.fields.is_empty() {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(l);
@@ -505,7 +571,7 @@ impl Types {
         for (t, i) in order {
             let Some(l) = index.get(&i).copied() else { continue };
             match t {
-                Term::Var(a, v) if g.nodes[i].uses.is_empty() => {
+                Term::Var(a, v) => {
                     out.plain.insert((*a, *v), l);
                 }
                 Term::Arg(a, k) => {
@@ -556,7 +622,6 @@ impl Types {
             if x.role == Role::Local
                 && x.ty.size() == self.word
                 && !x.ty.is_float()
-                && !uses_of(s, v)
                 && let Some(k) = self.plain.get(&(s.entry, v))
             {
                 l.vars.entry(v).or_insert(*k);
@@ -630,23 +695,6 @@ impl Types {
     pub fn layout<'a>(&'a self, l: usize, more: &'a [Layout]) -> Option<&'a Layout> {
         self.layouts.get(l).or_else(|| more.get(l.checked_sub(self.layouts.len())?))
     }
-}
-
-/// Whether a function looks at what a variable points to.
-fn uses_of(s: &Source, v: Var) -> bool {
-    let mut found = false;
-    let mut look = |a: &Expr| found |= matches!(base(a), Expr::Var(x) if *x == v);
-    each_expr(&s.body, &mut |e| {
-        if let Expr::At(_, a) = e {
-            look(a);
-        }
-    });
-    each_stmt(&s.body, &mut |x| {
-        if let Stmt::Store(_, a, ..) | Stmt::CopyAll(_, a, _) = x {
-            look(a);
-        }
-    });
-    found
 }
 
 /// What's counted with, so isn't an address, however many bytes it has.

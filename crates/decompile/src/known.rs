@@ -52,6 +52,15 @@ pub fn known(name: &str, long: u32, word: u32) -> Option<Known> {
     Some(Known { name, text, gives: what(text[..open].strip_suffix(name)?.trim(), long, word), params, varargs, always, format })
 }
 
+/// Whether what a function gives back is seldom looked at.
+pub fn ignored(name: &str) -> bool {
+    let rest = name.trim_start_matches('_');
+    rest.ends_with("printf")
+        || rest.ends_with("printf_chk")
+        || ["memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat"].iter().any(|n| rest.trim_end_matches("_chk") == *n)
+        || matches!(rest, "puts" | "fputs" | "putc" | "fputc" | "putchar" | "fwrite" | "fclose" | "fflush" | "setvbuf" | "remove" | "unlink")
+}
+
 /// The name in a declaration.
 fn called(line: &str) -> &str {
     let head = line.split('(').next().unwrap_or_default();

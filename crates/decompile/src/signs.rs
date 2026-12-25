@@ -213,7 +213,7 @@ fn dispatches(s: &Ssa) -> bool {
         let near: Vec<&End> = std::iter::once(&x.end).chain(x.succs.iter().map(|t| &s.blocks[*t].end)).collect();
         near.iter().any(|e| match e {
             End::If { cond, .. } => s.node(*cond).ins.iter().any(|i| below(s, *i, phi, 0)),
-            End::Switch { value, .. } => below(s, *value, phi, 0),
+            End::Switch { value, .. } | End::Cases { value, .. } => below(s, *value, phi, 0),
             _ => false,
         })
     };
