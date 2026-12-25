@@ -100,23 +100,21 @@ impl Trial<'_> {
     /// Try each compiler at each level of optimization on a few functions, and go on with the better ones
     /// on more; then the flags of those left, by orthogonal arrays.
     pub fn find(&self, makers: &[(Maker, Vec<Setting>)]) -> Found {
+        // The first setting is how hard it optimizes: judged at the wrong one, the right compiler
+        // looks no better than any other.
+        let starts = makers.iter().enumerate().map(|(i, (m, s))| (i, s.first().cloned().unwrap_or_else(|| vec![m.common_flags.clone()])));
+        self.find_from(makers, &starts.collect::<Vec<_>>())
+    }
+
+    /// The same, from flags that some of the compilers are thought to have had.
+    pub fn find_from(&self, makers: &[(Maker, Vec<Setting>)], starts: &[(usize, Vec<Vec<String>>)]) -> Found {
         let mut tried = 0;
         let mut read: Vec<Read> = Vec::new();
-        let mut left: Vec<(usize, Tried)> = makers
-            .iter()
-            .enumerate()
-            .map(|(i, (m, _))| (i, Tried { compiler: m.id.clone(), flags: Vec::new(), functions: 0, compiled: 0, exact: 0, alike: 0.0 }))
-            .collect();
+        let mut left: Vec<(usize, &[Vec<String>], Tried)> = starts.iter().map(|(i, f)| (*i, &f[..], none(&makers[*i].0, Vec::new()))).collect();
         for (count, keep) in [(5, 16), (12, 8), (30, 4)] {
-            for (i, t) in &mut left {
-                let (m, settings) = &makers[*i];
-                // The first setting is how hard it optimizes: judged at the wrong one, the right
-                // compiler looks no better than any other.
-                let levels: Vec<Vec<String>> = match settings.first() {
-                    Some(s) if t.functions == 0 => s.clone(),
-                    None if t.functions == 0 => vec![m.common_flags.clone()],
-                    _ => vec![t.flags.clone()],
-                };
+            for (i, first, t) in &mut left {
+                let m = &makers[*i].0;
+                let levels: Vec<Vec<String>> = if t.functions == 0 { first.to_vec() } else { vec![t.flags.clone()] };
                 tried += levels.len();
                 let mut all: Vec<Tried> = levels.iter().filter_map(|f| self.with(m, f, &mut read, count)).collect();
                 all.sort_by(better);
@@ -124,13 +122,13 @@ impl Trial<'_> {
                     *t = b;
                 }
             }
-            left.sort_by(|a, b| better(&a.1, &b.1));
+            left.sort_by(|a, b| better(&a.2, &b.2));
             // Those that can't be told apart from the last one kept stay too.
-            let edge = left.get(keep - 1).map(|l| l.1.clone());
-            left.retain(|l| edge.as_ref().is_none_or(|e| better(&l.1, e).is_le()));
+            let edge = left.get(keep - 1).map(|l| l.2.clone());
+            left.retain(|l| edge.as_ref().is_none_or(|e| better(&l.2, e).is_le()));
         }
-        let mut best: Vec<Tried> = left.iter().map(|l| l.1.clone()).collect();
-        for (i, _) in &left {
+        let mut best: Vec<Tried> = left.iter().map(|l| l.2.clone()).collect();
+        for (i, ..) in &left {
             let (m, settings) = &makers[*i];
             tried += self.flags(m, settings, &mut read, &mut best);
         }
