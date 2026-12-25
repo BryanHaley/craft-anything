@@ -63,8 +63,6 @@ pub struct Proto {
     pub params: Vec<Param>,
     /// What it takes isn't known, only what each call seems to pass.
     pub open: bool,
-    /// All its calls together say what it takes: `params` is that.
-    pub agreed: bool,
     /// The argument that says, as text, what the ones after it are.
     pub format: Option<usize>,
     /// The stack's place after its named arguments, when it looks at more by their address.
