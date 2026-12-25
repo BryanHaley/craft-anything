@@ -12,10 +12,12 @@ struct Parts<'e> {
     base: Option<&'e Expr>,
     index: Option<(&'e Expr, i64)>,
     more: i64,
+    /// What else is added, as an array of arrays has it.
+    rest: Vec<(&'e Expr, i64)>,
 }
 
 fn parts(a: &Expr) -> Option<Parts<'_>> {
-    let mut p = Parts { base: None, index: None, more: 0 };
+    let mut p = Parts { base: None, index: None, more: 0, rest: Vec::new() };
     let mut todo = vec![(a, 1)];
     while let Some((e, sign)) = todo.pop() {
         match e {
@@ -29,11 +31,34 @@ fn parts(a: &Expr) -> Option<Parts<'_>> {
                 let Expr::Num(n, _) = **n else { return None };
                 p.index = Some((x, n));
             }
+            Expr::Bin(Bin::Mul, x, y) if matches!((&**x, &**y), (Expr::Num(..), _) | (_, Expr::Num(..))) => {
+                let (x, n) = if let Expr::Num(n, _) = **y {
+                    (x, n)
+                } else if let Expr::Num(n, _) = **x {
+                    (y, n)
+                } else {
+                    return None;
+                };
+                p.rest.push((x, n));
+            }
+            e if e.is_address() && p.base.is_some_and(|b| !b.is_address()) => {
+                p.rest.extend(p.base.replace(e).map(|b| (b, 1)));
+            }
             e if p.base.is_none() => p.base = Some(e),
             // Of two plain numbers, the one that isn't known to be an address counts.
             e if p.index.is_none() => p.index = Some((e, 1)),
-            _ => return None,
+            e => p.rest.push((e, 1)),
         }
+    }
+    // The smallest step is within the last array.
+    if !p.rest.is_empty() {
+        if !p.base?.is_address() {
+            return None;
+        }
+        p.rest.extend(p.index.take());
+        p.rest.sort_by_key(|r| -r.1);
+        p.index = p.rest.pop();
+        return Some(p);
     }
     if let (Some(b), Some((i, 1))) = (p.base, p.index)
         && i.is_address()
@@ -58,7 +83,7 @@ pub(super) fn own_change<'e>(e: &'e Expr, own: &dyn Fn(&Expr) -> bool) -> Option
 pub(super) fn arrays(s: &Source) -> BTreeMap<Var, Ty> {
     let mut found: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
     let mut note = |t: Ty, a: &Expr| {
-        let Some(Parts { base: Some(Expr::Local(v, k)), index, more }) = parts(a) else { return };
+        let Some(Parts { base: Some(Expr::Local(v, k)), index, more, .. }) = parts(a) else { return };
         let size = i64::from(t.bytes(true).max(1));
         let one = (index.is_none_or(|i| i.1 == size) && (i64::from(*k) + more) % size == 0).then_some(t);
         found.entry(*v).and_modify(|x| *x = x.filter(|x| one.is_some_and(|o| o.size() == x.size()))).or_insert(one);
@@ -199,8 +224,8 @@ impl Printer<'_> {
             return self.changed(&n, o, by);
         }
         let value = match parts(e) {
-            Some(Parts { base: Some(b), index: None, more: 0 }) => self.far(b),
-            Some(Parts { base: Some(b), index, more }) => {
+            Some(Parts { base: Some(b), index: None, more: 0, .. }) => self.far(b),
+            Some(Parts { base: Some(b), index, more, rest }) if rest.is_empty() => {
                 let mut s = self.far(b);
                 if let Some((i, n)) = index {
                     s = if n == 1 { format!("{s} + {}", self.e(i, 9)) } else { format!("{s} + {} * {n}", self.e(i, 10)) };
@@ -242,7 +267,7 @@ impl Printer<'_> {
         };
         let size = i64::from(t.bytes(true).max(1));
         let whole = || format!("*({name}{far} *){}", self.tight(a));
-        let Some(Parts { base: Some(base), index, mut more }) = parts(a) else { return whole() };
+        let Some(Parts { base: Some(base), index, mut more, rest }) = parts(a) else { return whole() };
         let start;
         let base = if let Expr::Local(v, k) = base {
             more += i64::from(*k);
@@ -251,10 +276,15 @@ impl Printer<'_> {
         } else {
             base
         };
-        let from = self.bare(base);
+        let mut from = self.bare(base);
+        for (x, n) in &rest {
+            let x = if *n == 1 { self.e(x, 10) } else { format!("{} * {n}", self.e(x, 10)) };
+            from = format!("((char{far} *){from} + {x})");
+        }
         // Declared as what's there.
         let own = matches!(base, Expr::Var(v) | Expr::Stepped(v, _) if self.element(*v).is_some_and(|x| x == t)) && far != " far"
             || matches!(base, Expr::Local(v, _) if self.arrays.get(v) == Some(&t));
+        let own = own && rest.is_empty();
         let cast = if own { from.clone() } else { format!("(({name}{far} *){from})") };
         match index {
             Some((i, n)) if n == size && more % size == 0 => {

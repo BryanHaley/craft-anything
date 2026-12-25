@@ -246,7 +246,9 @@ impl Pairs<'_> {
             return true;
         }
         match (self.op(whole), self.op(lo)) {
-            (Some((OpCode::Int(IntOp::Extension(_)), i)), _) => i[0] == lo,
+            (Some((OpCode::Int(IntOp::Extension(k)), i)), low) => {
+                i[0] == lo || matches!(low, Some((OpCode::Int(IntOp::Extension(j)), x)) if (j == k || j == IntSign::Unsigned) && x[0] == i[0])
+            }
             (Some((OpCode::Piece, i)), _) => i[1] == lo,
             (Some((OpCode::Int(a), i)), Some((OpCode::Int(b), j))) => {
                 let simple = matches!(a, IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_));

@@ -783,11 +783,25 @@ impl<'a> Raise<'a> {
             // Its bits are looked at one by one: it has to be somewhere.
             Kind::Op(OpCode::Float(_)) if self.s.code.is_empty() && self.in_pieces(id) => true,
             Kind::Op(_) if points.len() <= 1 => false,
+            // An instruction that changes a place says it once.
+            Kind::Op(_) if self.s.step > 1 && self.in_place(id) => false,
             Kind::Op(op) => !self.cheap(id, *op),
             Kind::Text(_) => false,
             Kind::Math(_) => phi || points.len() > 1,
         };
         self.keep[id as usize] = keep;
+    }
+
+    /// Whether a value is only the address of what one instruction loads, changes and stores.
+    fn in_place(&self, id: Id) -> bool {
+        let mut at = None;
+        self.users[id as usize].iter().all(|u| match u {
+            User::Node(n) => {
+                let n = &self.s.nodes[*n as usize];
+                matches!(n.kind, Kind::Load | Kind::Store) && n.ins[0] == id && n.ins.get(1) != Some(&id) && *at.get_or_insert(n.addr) == n.addr
+            }
+            _ => false,
+        })
     }
 
     fn in_pieces(&self, id: Id) -> bool {
@@ -1928,6 +1942,8 @@ impl<'a> Raise<'a> {
                             .map(|i| self.s.node(*i))
                             .map_or(0, |n| if n.block as usize == b { n.at } else { 0 })
                     };
+                    // Of two copies of one number, the one that's left last was put there first.
+                    sets.reverse();
                     sets.sort_by_key(|s| when(&s.0));
                 }
                 // Where neither way minds what the other one sets, all are set together.
@@ -1957,6 +1973,13 @@ impl<'a> Raise<'a> {
                 ways.iter_mut().for_each(|w| w.1.retain(|s| !same.contains(s)));
                 ways.retain(|w| !w.1.is_empty());
                 both.extend(same);
+            }
+            // Numbers every way needs were there before what only one does.
+            if self.s.step > 1 && both.iter().all(|s| matches!(s.1, Expr::Num(..))) && !ways.is_empty() {
+                let read = |v: Var| ways.iter().any(|w| w.1.iter().any(|s| reads(&[Stmt::Do(s.1.clone())], v)));
+                if !both.iter().any(|s| read(s.0)) {
+                    body.extend(std::mem::take(&mut both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
+                }
             }
             for (k, (t, sets)) in ways.iter().enumerate() {
                 // One way's sets come before the others' too, if they're not on the way itself.

@@ -173,7 +173,7 @@ pub fn gives_two(s: &Ssa) -> bool {
             match n.kind {
                 Kind::Phi => todo.extend(n.ins.iter().map(|i| s.resolve(*i))),
                 Kind::Undef | Kind::Entry(_) | Kind::Gave(_) => return false,
-                _ if live[id as usize] || left(id) || half(s, &live, id) => return false,
+                _ if live[id as usize] || left(id) || half(s, &live, id) || from(id).is_some_and(|x| live[x as usize]) => return false,
                 _ => {}
             }
         }
@@ -185,9 +185,12 @@ pub fn gives_two(s: &Ssa) -> bool {
 /// Which of two numbers is more, by both halves: less, the same or more, for each.
 const WAYS: [i8; 3] = [-1, 0, 1];
 
+/// The two that are compared, whether it goes by the sign, and for which ways it holds.
+type Compared = ((Id, Id), Option<IntSign>, [bool; 3]);
+
 /// A comparison of two numbers of one word: the two, whether it goes by the sign, and for which
 /// ways it holds.
-fn compared(s: &Ssa, id: Id) -> Option<((Id, Id), Option<IntSign>, [bool; 3])> {
+fn compared(s: &Ssa, id: Id) -> Option<Compared> {
     let n = s.node(id);
     let Kind::Op(o) = n.kind else { return None };
     if o == OpCode::Bool(BoolOp::Negate) {
@@ -321,6 +324,10 @@ fn comparison(s: &Ssa, a: usize, turn: bool) -> Option<Found> {
     };
     let [less, equal, more] = [go(0, -1)?, go(0, 0)?, go(0, 1)?];
     if WAYS.iter().any(|l| go(-1, *l) != Some(less) || go(1, *l) != Some(more)) {
+        return None;
+    }
+    // Whether both halves are nothing is asked of the two put together.
+    if less == more && [y, ly].iter().chain([&x, &lx]).filter(|i| s.constant(**i) == Some(0)).count() > 1 {
         return None;
     }
     let sign = upper_sign.unwrap_or(IntSign::Signed);

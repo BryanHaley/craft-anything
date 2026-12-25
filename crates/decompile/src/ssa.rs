@@ -585,6 +585,24 @@ impl Ssa {
                 if consts[0] == Some(0) {
                     return Some(self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![b], size, id));
                 }
+                // A number worked on in its lowest byte alone.
+                if self.step > 1
+                    && bsize == 1
+                    && let Kind::Op(OpCode::Subpiece) = &akind
+                    && ains.get(1).and_then(|k| self.constant(*k)) == Some(1)
+                    && let low = self.nodes[b as usize].clone()
+                    && let Kind::Op(OpCode::Int(IntOp::Bitwise(o @ (BoolOp::And | BoolOp::Or | BoolOp::Xor)))) = low.kind
+                    && let Some(c) = self.constant(low.ins[1])
+                    && let part = self.node(low.ins[0]).clone()
+                    && part.kind == Kind::Op(OpCode::Subpiece)
+                    && self.constant(part.ins[1]) == Some(0)
+                    && let whole = sub(self, 0)?
+                    && self.resolve(part.ins[0]) == whole
+                    && self.nodes[whole as usize].size == size
+                {
+                    let c = self.number(if o == BoolOp::And { c | !0xff } else { c }, size, id);
+                    return Some(self.derived(OpCode::Int(IntOp::Bitwise(o)), vec![whole, c], size, id));
+                }
                 // `cdq`: the sign of a value above it.
                 if let Kind::Op(OpCode::Subpiece) = &akind
                     && ains.get(1).and_then(|k| self.constant(*k)) == Some(u64::from(bsize))

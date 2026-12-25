@@ -110,6 +110,9 @@ pub fn settle(s: &mut Source, fac: Option<u32>) {
             }
         }
     });
+    // Where a loop's variables are one with their places, it shows what it goes over.
+    borrowed(s);
+    homes(s);
 }
 
 /// What both sides of an `if` set first is set before it.
@@ -276,8 +279,128 @@ fn given_back(s: &mut Source, at: u32) {
     }
 }
 
+/// Loops as they were before the compiler counted down for them, and stepped its pointers first.
+pub fn upward(body: &mut Vec<Stmt>) {
+    tree::each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k < b.len() {
+            if let Some(new) = round(b, k) {
+                let n = new.len();
+                b.splice(k..=k, new);
+                k += n;
+            } else {
+                k += 1;
+            }
+        }
+        for s in b.iter_mut() {
+            if let Stmt::Loop(_, c, inner) = s {
+                step_last(c, inner);
+            }
+        }
+    });
+}
+
+/// `if (n > 0) { k = n; do { ... k = k - 1; } while (k != 0); }` with nothing else looking at `k`
+/// goes round as often as one that counts up to `n`.
+fn round(b: &[Stmt], at: usize) -> Option<Vec<Stmt>> {
+    let Stmt::If(Expr::Bin(o, x, y), yes, no) = &b[at] else { return None };
+    let n = match (o, &**x, &**y) {
+        (Bin::Lt, Expr::Num(0, _), n) | (Bin::Gt, n, Expr::Num(0, _)) => n,
+        _ => return None,
+    };
+    let (Stmt::Loop(Loop::Do, Expr::Bin(Bin::Ne, v, zero), inner), first) = yes.split_last()? else { return None };
+    let (Expr::Var(v), Expr::Num(0, _), true) = (&**v, &**zero, no.is_empty()) else { return None };
+    let start = first.iter().position(|s| matches!(s, Stmt::Set(w, e) if w == v && e == n))?;
+    let step = inner.iter().position(|s| matches!(s, Stmt::Set(w, Expr::Bin(Bin::Sub, x, one)) if w == v && **x == Expr::Var(*v) && **one == Expr::num(1)))?;
+    let steady = |e: &Expr| match e {
+        Expr::Var(w) => occurs(inner, *w) == 0 || !sets(inner, *w),
+        Expr::Num(..) => true,
+        _ => false,
+    };
+    let all = first.iter().all(|s| matches!(s, Stmt::Set(..)));
+    if !all || !steady(n) || occurs(inner, *v) != 2 || occurs(first, *v) != 1 || occurs(&b[at + 1..], *v) != 0 {
+        return None;
+    }
+    let mut goes = false;
+    tree::each_stmt(inner, &mut |s| goes |= matches!(s, Stmt::Continue | Stmt::Goto(_)));
+    if goes {
+        return None;
+    }
+    let mut out = first.to_vec();
+    out[start] = Stmt::Set(*v, Expr::num(0));
+    let mut inner = inner.clone();
+    inner.remove(step);
+    inner.push(Stmt::Set(*v, Expr::bin(Bin::Add, Expr::Var(*v), Expr::num(1))));
+    out.push(Stmt::Loop(Loop::For(1), Expr::bin(Bin::Lt, Expr::Var(*v), n.clone()), inner));
+    Some(out)
+}
+
+fn sets(b: &[Stmt], v: Var) -> bool {
+    let mut found = false;
+    tree::each_stmt(b, &mut |x| found |= matches!(x, Stmt::Set(y, _) if *y == v));
+    tree::each_expr(b, &mut |e| found |= matches!(e, Expr::Stepped(y, _) if *y == v));
+    found
+}
+
+/// A pointer stepped before anything's reached through it is stepped at the end instead.
+fn step_last(c: &Expr, inner: &mut Vec<Stmt>) {
+    let Some(Stmt::Set(v, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by))) = inner.first() else { return };
+    let (v, Expr::Num(n, _), true) = (*v, &**by, **x == Expr::Var(*v)) else { return };
+    let n = if *o == Bin::Add { *n } else { -n };
+    let mut goes = occurs(&[Stmt::Do(c.clone())], v) > 0 || sets(&inner[1..], v);
+    tree::each_stmt(inner, &mut |s| goes |= matches!(s, Stmt::Continue | Stmt::Goto(_) | Stmt::Break));
+    // Only where it's what an address is counted from, back by as much.
+    let (mut all, mut back) = (0, 0);
+    tree::each_expr(&inner[1..], &mut |e| match e {
+        Expr::Var(w) if *w == v => all += 1,
+        Expr::Bin(Bin::Sub, x, k) if **x == Expr::Var(v) && matches!(**k, Expr::Num(..)) => back += 1,
+        _ => {}
+    });
+    if goes || all == 0 || all != back {
+        return;
+    }
+    let step = inner.remove(0);
+    tree::each_expr_mut(inner, &mut |e| {
+        if let Expr::Bin(Bin::Sub, x, k) = e
+            && **x == Expr::Var(v)
+            && let Expr::Num(k, _) = **k
+        {
+            *e = crate::raise::add(Expr::Var(v), n - k);
+        }
+    });
+    let last = inner.len() - usize::from(matches!(inner.last(), Some(Stmt::Set(..))));
+    inner.insert(last, step);
+}
+
+/// `if (a < b) v = a; return v;` where nothing else is done with `v` gives back the less of two.
+fn less_or_more(s: &mut Source) {
+    let whole = s.body.clone();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        let Some(k) = b.len().checked_sub(2) else { return };
+        let (Stmt::If(c, yes, no), Stmt::Return(Some(Expr::Var(v)))) = (&b[k], &b[k + 1]) else { return };
+        let ([Stmt::Set(w, e)], true) = (yes.as_slice(), no.is_empty()) else { return };
+        let pure = |e: &Expr| matches!(e, Expr::Var(_) | Expr::Num(..));
+        let mut n = 0;
+        tree::each_stmt(&whole, &mut |x| n += usize::from(matches!(x, Stmt::Set(y, _) if y == v)));
+        let before = match b[..k].last() {
+            Some(Stmt::Set(y, a)) if y == v && pure(a) && n == 2 => Some(a.clone()),
+            _ if n == 1 && matches!(s.vars[*v].role, Role::Param(_)) => None,
+            _ => return,
+        };
+        if w != v || !pure(e) {
+            return;
+        }
+        let (from, other) = before.map_or((k, Expr::Var(*v)), |a| (k - 1, a));
+        let new = Expr::Choose(Box::new(c.clone()), Box::new(e.clone()), Box::new(other));
+        b.truncate(from);
+        b.push(Stmt::Return(Some(new)));
+    });
+}
+
 /// What's left to say as these compilers' users did, once everything has its place.
-pub fn tidy(s: &mut Source) {
+///
+/// `alone` as [`crate::language::Habits::alone`].
+pub fn tidy(s: &mut Source, alone: bool) {
     passing(s);
     stepped(s);
     order(s);
@@ -288,6 +411,9 @@ pub fn tidy(s: &mut Source) {
     same_all_along(s);
     signs(s);
     chosen(s);
+    if alone {
+        less_or_more(s);
+    }
     tree::each_expr_mut(&mut s.body, &mut |e| {
         if let Some(x) = distance(e) {
             *e = x;

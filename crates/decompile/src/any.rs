@@ -168,6 +168,9 @@ impl Any {
         tree::each_body_mut(&mut source.body, &mut tested_last);
         steps_last(&mut source.body);
         plain::loops(&mut source.body, !self.language.short || !habits.plain);
+        if self.language.short && habits.alone {
+            crate::short::upward(&mut source.body);
+        }
         if arrays {
             plain::arrays(&mut source.body, self.language.short);
         }
@@ -184,7 +187,7 @@ impl Any {
             plain::late(&mut source.body, habits.late == Late::Straight);
         }
         if self.language.short {
-            crate::short::tidy(&mut source);
+            crate::short::tidy(&mut source, habits.alone);
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
