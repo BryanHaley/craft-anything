@@ -24,7 +24,9 @@ fn pair(s: &Ssa, id: Id, depth: u32) -> Option<Pair> {
     let n = s.node(id);
     let Kind::Op(op) = n.kind else { return None };
     match op {
-        OpCode::Float(FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::Equal | FloatOp::NotEqual) => Some((s.resolve(n.ins[0]), s.resolve(n.ins[1]))),
+        OpCode::Float(FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::Equal | FloatOp::NotEqual) => {
+            Some((s.resolve(n.ins[0]), s.resolve(n.ins[1]))).filter(|p| p.0 != p.1)
+        }
         OpCode::Float(_) => None,
         _ if depth > 24 => None,
         _ => n.ins.iter().find_map(|i| pair(s, *i, depth + 1)),
@@ -61,7 +63,11 @@ fn after(s: &Ssa, id: Id, p: Pair, o: Outcome, seen: &mut HashMap<Id, Option<u64
         Kind::Const(c) => Some(c),
         Kind::Op(OpCode::Float(FloatOp::IsNaN)) => (same(n.ins[0], p.0) || same(n.ins[0], p.1)).then_some(u64::from(o == Outcome::Neither)),
         Kind::Op(OpCode::Float(f @ (FloatOp::LessThan | FloatOp::LessThanOrEqual | FloatOp::Equal | FloatOp::NotEqual))) => {
-            let o = if same(n.ins[0], p.0) && same(n.ins[1], p.1) {
+            // A number that isn't the same as itself isn't one.
+            let alone = (same(n.ins[0], p.0) || same(n.ins[0], p.1)) && s.resolve(n.ins[0]) == s.resolve(n.ins[1]);
+            let o = if alone {
+                Some(if o == Outcome::Neither { o } else { Outcome::Same })
+            } else if same(n.ins[0], p.0) && same(n.ins[1], p.1) {
                 Some(o)
             } else if same(n.ins[0], p.1) && same(n.ins[1], p.0) {
                 Some(match o {
@@ -136,8 +142,13 @@ pub fn ordered(s: &mut Ssa) {
         }
     }
     todo.extend(s.blocks.iter().filter_map(|b| if let End::If { cond, .. } = b.end { Some(cond) } else { None }));
+    // What's made of others comes first: it may be one comparison where they are none.
+    todo.sort_unstable();
+    todo.dedup();
+    todo.reverse();
+    let mut parts = std::collections::HashSet::new();
     for id in todo {
-        if s.resolve(id) != id {
+        if s.resolve(id) != id || parts.contains(&id) && !s.live()[id as usize] {
             continue;
         }
         let p = pair(s, id, 0).or_else(|| {
@@ -154,6 +165,7 @@ pub fn ordered(s: &mut Ssa) {
         if let Some(new) = write(s, p, [a, b, c, d].map(|v| v == 1), id)
             && s.resolve(new) != id
         {
+            parts.extend(s.node(id).ins.iter().map(|i| s.resolve(*i)));
             s.moved[id as usize] = s.resolve(new);
         }
     }

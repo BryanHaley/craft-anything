@@ -28,8 +28,8 @@ pub struct Language {
     pub flat: bool,
     /// Of two variables on the stack as large, the first declared is the lower one.
     pub rising: bool,
-    /// A `return` under a condition goes out of the way ([`crate::plain::late`]).
-    pub late: bool,
+    /// When a `return` under a condition goes out of the way ([`crate::plain::late`]).
+    pub late: Late,
     /// Turns loops round to count down to nothing ([`crate::plain::turned`]).
     pub turns: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
@@ -37,6 +37,16 @@ pub struct Language {
     /// Looks at a file's own functions before their callers: what goes before one of them that's
     /// put in front ([`crate::seen::in_front`]).
     pub front: Option<&'static str>,
+    /// Takes numbers of different sizes to be at different places.
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Late {
+    Never,
+    /// Where one comparison decides.
+    One,
+    Always,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +72,11 @@ pub const VISUAL: Language = Language {
     own: Own::Nothing,
     flat: false,
     rising: true,
-    late: false,
+    late: Late::Never,
     turns: false,
     next: false,
     front: None,
+    strict: false,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -82,10 +93,11 @@ pub const PLAIN: Language = Language {
     own: Own::Nothing,
     flat: false,
     rising: true,
-    late: false,
+    late: Late::Never,
     turns: false,
     next: false,
     front: None,
+    strict: false,
 };
 
 impl Language {

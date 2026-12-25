@@ -356,14 +356,15 @@ pub fn repeats(body: &mut Vec<Stmt>) {
 }
 
 /// A short `return` in one of the two places GCC tells apart: `if (c) return x;` puts it out of the
-/// way since version 8, and `if (!c) { ... } return x;` in it, so what's in the way was the second.
-pub fn late(body: &mut Vec<Stmt>) {
+/// way, and `if (!c) { ... } return x;` in it, so what's in the way was the second. `one` when only
+/// a single comparison does so.
+pub fn late(body: &mut Vec<Stmt>, one: bool) {
     let short = |b: &[Stmt]| matches!(b, [Stmt::Return(Some(Expr::Num(..) | Expr::Var(_)))]);
     let mut k = 0;
     while k < body.len() {
         let last = k + 2 == body.len();
         let turn = match &body[k] {
-            Stmt::If(_, yes, no) if no.is_empty() => {
+            Stmt::If(c, yes, no) if no.is_empty() && !(one && matches!(c, Expr::Bin(Bin::Both | Bin::Either, ..))) => {
                 let rest = &body[k + 1..];
                 if short(yes) && rest.len() > 1 && ends(rest) {
                     Some(false)
@@ -388,7 +389,7 @@ pub fn late(body: &mut Vec<Stmt>) {
             k += 1;
         } else {
             if let Some(Stmt::If(_, inner, _)) = body.get_mut(k) {
-                late(inner);
+                late(inner, one);
             }
             return;
         }

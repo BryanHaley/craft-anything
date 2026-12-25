@@ -1017,7 +1017,8 @@ impl Ssa {
         self.links();
     }
 
-    fn links(&mut self) {
+    /// Have every use name the value itself, not one it was found to be the same as.
+    pub fn links(&mut self) {
         for k in 0..self.nodes.len() {
             for j in 0..self.nodes[k].ins.len() {
                 self.nodes[k].ins[j] = self.resolve(self.nodes[k].ins[j]);

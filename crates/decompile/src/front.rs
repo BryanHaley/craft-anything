@@ -74,6 +74,8 @@ pub struct Built {
     pub odd_ends: Vec<(u32, &'static str)>,
     /// The first block with a call where the stack's depth isn't known.
     lost: Option<usize>,
+    /// It uses something nothing has set.
+    unset: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -189,18 +191,29 @@ impl Front {
 
     /// Build a function's linked P-code.
     pub fn build(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, lifter: &Lifter) -> Option<Built> {
+        let out = self.follow(p, f, protos, lifter, false)?;
+        if !out.unset {
+            return Some(out);
+        }
+        // Its compiler may have looked at what the callees leave alone.
+        let with = self.follow(p, f, protos, lifter, true).filter(|b| b.odd.is_none());
+        Some(with.unwrap_or(out))
+    }
+
+    /// The same; `keeps` when registers a callee in the file doesn't change stay as they were.
+    fn follow(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, lifter: &Lifter, keeps: bool) -> Option<Built> {
         // A jump through a table says where it goes only once its address is worked out.
         let (mut tables, mut undone) = (BTreeMap::new(), BTreeSet::new());
         loop {
             let mut code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
             let mut stops = BTreeSet::new();
-            let mut out = self.link(p, f, protos, &code, &stops)?;
+            let mut out = self.link(p, f, protos, &code, &stops, keeps)?;
             for _ in 0..60 {
                 let Some(b) = out.lost else { break };
                 if !crate::untangle::untangle(&mut code, &out.ssa, b, self.sp.0, &p.image, &mut stops) {
                     break;
                 }
-                out = self.link(p, f, protos, &code, &stops)?;
+                out = self.link(p, f, protos, &code, &stops, keeps)?;
             }
             let mut more = false;
             for (b, (r, g)) in code.blocks.iter().enumerate() {
@@ -235,7 +248,10 @@ impl Front {
                 crate::narrow::narrow(&mut out.ssa);
                 crate::floats::ordered(&mut out.ssa);
                 counted(&mut out.ssa);
-                out.odd = out.odd.or_else(|| self.missing(&out.ssa));
+                out.ssa.links();
+                let missing = self.missing(&out.ssa);
+                out.unset = out.odd.is_none() && missing.is_some();
+                out.odd = out.odd.or(missing);
                 return Some(out);
             }
         }
@@ -263,7 +279,7 @@ impl Front {
         out
     }
 
-    fn link(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code, stops: &BTreeSet<u32>) -> Option<Built> {
+    fn link(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code, stops: &BTreeSet<u32>, keeps: bool) -> Option<Built> {
         let widths = Rc::new(self.registers(code));
         let blocks = blocks(code);
         let regs = Regs {
@@ -302,6 +318,7 @@ impl Front {
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            weave.sp = (self.abi.pushes > 0).then_some(Loc::Reg(self.sp.0));
             weave.s.sums.clone_from(&sums);
             weave.moving.clone_from(&moving);
             let mut b = Build {
@@ -318,6 +335,7 @@ impl Front {
                 fresh: BTreeMap::new(),
                 lost: None,
                 stops,
+                changes: keeps.then_some(&p.changes),
                 given: BTreeSet::new(),
                 odd: None,
                 goes: false,
@@ -354,7 +372,8 @@ impl Front {
                     ends: b.ends,
                     undone: BTreeSet::new(),
                     odd_ends: Vec::new(),
-                    lost: b.lost,
+                    unset: false,
+                    lost: b.weave.clash.iter().copied().find(|m| crate::untangle::matters(code, *m, self.sp.0)).or(b.lost),
                 });
             }
             objects = next;
@@ -662,20 +681,19 @@ impl Front {
 /// Flags a subtraction leaves besides its result compare the result: `if (--n == 0)`.
 fn counted(s: &mut Ssa) {
     let live = s.live();
-    let mut subs: HashMap<u32, Id> = HashMap::new();
+    let mut subs: HashMap<u32, Vec<Id>> = HashMap::new();
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
         if n.kind == Kind::Op(OpCode::Int(IntOp::Subtract)) && s.resolve(k as Id) == k as Id {
-            subs.insert(n.addr, k as Id);
+            subs.entry(n.block).or_default().push(k as Id);
         }
     }
     let same = |a: Id, b: Id| s.resolve(a) == s.resolve(b) || s.constant(a).is_some() && s.constant(a) == s.constant(b);
     let mut found = Vec::new();
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
-        let Some(sub) = subs.get(&n.addr).copied().filter(|x| *x != k as Id) else { continue };
+        // A jump on the opposite asks it at the jump's own address.
+        let like = |x: &Id| *x != k as Id && n.ins.len() == 2 && (0..2).all(|j| same(n.ins[j], s.nodes[*x as usize].ins[j]));
+        let Some(sub) = subs.get(&n.block).into_iter().flatten().copied().rfind(|x| like(x) && s.nodes[*x as usize].addr <= n.addr) else { continue };
         let of = &s.nodes[sub as usize];
-        if n.ins.len() != 2 || !(0..2).all(|j| same(n.ins[j], of.ins[j])) {
-            continue;
-        }
         // Something other than this instruction's own flags needs the difference.
         let wanted = |u: &crate::ssa::Node| u.addr != of.addr && u.ins.iter().any(|i| s.resolve(*i) == sub);
         let kept = s.nodes.iter().enumerate().any(|(j, u)| live[j] && wanted(u));
@@ -860,6 +878,8 @@ struct Build<'a> {
     lost: Option<usize>,
     /// Functions that don't come back from here.
     stops: &'a BTreeSet<u32>,
+    /// The registers each function of the file may change, when others are to be kept.
+    changes: Option<&'a BTreeMap<u32, BTreeSet<u32>>>,
     /// Slots calls take their arguments from.
     given: BTreeSet<i32>,
     odd: Option<String>,
@@ -1357,7 +1377,12 @@ impl Build<'_> {
         }
         let id = self.weave.effect(Kind::Call(Box::new(Callee { target, proto, slot: None, helper: None })), ins, word, addr);
         let r = self.weave.s.regs;
-        for (a, n) in self.widths.iter().filter(|(a, _)| f.lost(**a)) {
+        let changed = match target {
+            Target::Direct(t) => self.changes.and_then(|c| c.get(&t)),
+            _ => None,
+        };
+        let same = |a: u32, n: u32| changed.is_some_and(|c| c.range(a..a + n).next().is_none());
+        for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n)) {
             let gave = [r.eax, r.edx, r.st0].contains(a);
             let v = if gave { self.weave.put(Kind::Gave(Loc::Reg(*a)), vec![id], *n, addr) } else { self.weave.put(Kind::Undef, Vec::new(), *n, addr) };
             self.weave.keep(Loc::Reg(*a), v);

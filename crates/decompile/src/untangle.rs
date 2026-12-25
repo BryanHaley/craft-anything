@@ -49,6 +49,31 @@ pub fn untangle(code: &mut Code, s: &Ssa, at: usize, sp: u32, image: &Image, nev
     true
 }
 
+/// Whether how deep the stack is matters after a block: there's a call before it's set anew.
+pub fn matters(code: &Code, m: usize, sp: u32) -> bool {
+    let (mut todo, mut seen) = (vec![m], BTreeSet::new());
+    while let Some(b) = todo.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        let mut anew = false;
+        for o in &code.ops[code.blocks[b].0.clone()] {
+            if matches!(o.code, OpCode::Call | OpCode::CallIndirect) {
+                return true;
+            }
+            let is = |v: &crate::pcode::Varnode| v.space == crate::pcode::Space::Register && v.offset as u32 == sp;
+            if o.out.as_ref().is_some_and(is) && !o.ins.iter().any(is) && o.code == OpCode::Copy {
+                anew = true;
+                break;
+            }
+        }
+        if !anew {
+            todo.extend(next(&code.blocks[b].1));
+        }
+    }
+    false
+}
+
 /// The call a block ends in, when only filler comes after it.
 fn last_call(code: &Code, b: usize, image: &Image) -> Option<usize> {
     let range = code.blocks[b].0.clone();

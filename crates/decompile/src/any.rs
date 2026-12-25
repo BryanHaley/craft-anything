@@ -6,7 +6,7 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
-use crate::language::Language;
+use crate::language::{Language, Late};
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
@@ -102,6 +102,7 @@ impl Any {
             }
             program.never.extend(more);
         }
+        program.changes = changes(&program, lifter);
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
         program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
         let shapes = Shapes { protos, ..Shapes::default() };
@@ -123,7 +124,7 @@ impl Any {
         if built.ssa.nodes.iter().enumerate().any(|(k, n)| live[k] && wide(n)) {
             return Err("a number of sixteen bytes".into());
         }
-        let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { again: true, ..CHOICES }, None);
+        let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { again: true, strict: self.language.strict, ..CHOICES }, None);
         plain::cases(&mut raised);
         plain::returns(&mut raised, &built.copied);
         let mut source = raised.source.clone();
@@ -136,8 +137,8 @@ impl Any {
         if self.language.turns {
             plain::turned(&mut source.body);
         }
-        if self.language.late {
-            plain::late(&mut source.body);
+        if self.language.late != Late::Never {
+            plain::late(&mut source.body, self.language.late == Late::One);
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
@@ -308,6 +309,40 @@ impl Any {
         let text = x.iter().position(|c| *c == 0).filter(|n| *n > 0 && x[..*n].iter().all(|c| (0x09..0x7f).contains(c)));
         let n = text.map_or_else(|| x.len().min(4), |n| n + 1);
         y.get(..n) == x.get(..n)
+    }
+}
+
+/// The registers each function may change, with those of what it calls; not for one that calls
+/// something that isn't known.
+fn changes(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut own: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
+    for (e, f) in &p.functions {
+        let Some(c) = Code::read(&p.image, f, &BTreeMap::new(), &p.never, lifter) else { continue };
+        let known = |o: &crate::pcode::Op| match o.code {
+            OpCode::CallIndirect | OpCode::BranchIndirect => false,
+            OpCode::Call => o.ins.first().is_some_and(|v| p.functions.contains_key(&(v.offset as u32))),
+            _ => true,
+        };
+        let away = c.blocks.iter().any(|b| matches!(b.1, crate::flow::Go::Out(_)));
+        if away || !c.strings.is_empty() || !c.ops.iter().all(known) {
+            continue;
+        }
+        let calls = c.ops.iter().filter(|o| o.code == OpCode::Call).filter_map(|o| Some(o.ins.first()?.offset as u32)).collect();
+        let outs = c.ops.iter().filter_map(|o| o.out).filter(|v| v.space == crate::pcode::Space::Register);
+        own.insert(*e, (outs.flat_map(|v| (v.offset as u32)..(v.offset as u32 + v.size)).collect(), calls));
+    }
+    loop {
+        let all: BTreeSet<u32> = own.keys().copied().collect();
+        let before = own.clone();
+        own.retain(|_, (_, calls)| calls.is_subset(&all));
+        for (regs, calls) in own.values_mut() {
+            for c in calls.iter() {
+                regs.extend(before.get(c).into_iter().flat_map(|b| &b.0));
+            }
+        }
+        if own == before {
+            return own.into_iter().map(|(e, (regs, _))| (e, regs)).collect();
+        }
     }
 }
 

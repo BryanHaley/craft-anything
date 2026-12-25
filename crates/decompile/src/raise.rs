@@ -34,6 +34,8 @@ pub struct Choices {
     pub object: bool,
     /// Its class has virtual functions, when it looks like a constructor or destructor of one.
     pub table: bool,
+    /// A number is never looked at through a pointer to one of another size (`-fstrict-aliasing`).
+    pub strict: bool,
     /// Look at memory again where nothing could have changed it, instead of keeping what it held.
     pub again: bool,
 }
@@ -721,11 +723,37 @@ impl<'a> Raise<'a> {
         }
     }
 
+    /// Whether what's stored at a point can't be what a load reads: another place from the same
+    /// pointer, or a number of another size where that's told apart.
+    fn apart_from(&self, load: Id, at: u32, block: u32) -> bool {
+        let n = &self.s.nodes[load as usize];
+        if !self.s.code.is_empty() || n.kind != Kind::Load {
+            return false;
+        }
+        let Some(store) = self.s.blocks[block as usize].effects.iter().map(|e| &self.s.nodes[*e as usize]).find(|e| e.at == at) else { return false };
+        let size = match store.kind {
+            Kind::Store => self.node(store.ins[1]).size,
+            Kind::Text(Text::Copy) => self.s.constant(store.ins[2]).unwrap_or(0) as u32,
+            _ => return false,
+        };
+        let from = |i: Id| -> (Id, i64) {
+            let (mut i, mut far) = (self.s.resolve(i), 0);
+            while let Kind::Op(OpCode::Int(IntOp::Add)) = self.s.nodes[i as usize].kind {
+                let x = &self.s.nodes[i as usize];
+                let Some(c) = self.s.constant(x.ins[1]) else { break };
+                far += signed(c, x.size);
+                i = self.s.resolve(x.ins[0]);
+            }
+            (i, far)
+        };
+        let ((a, j), (b, k)) = (from(n.ins[0]), from(store.ins[0]));
+        a == b && (j + i64::from(n.size) <= k || k + i64::from(size) <= j) || self.choices.strict && size != n.size && size > 1 && n.size > 1
+    }
+
     /// Whether a value read at one point can be written at its only use instead.
     fn reaches(&self, id: Id, at: u32, block: u32, points: &[Point]) -> bool {
-        let _ = id;
         match points {
-            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to),
+            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart_from(id, *c, block)),
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
