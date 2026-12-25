@@ -2,8 +2,8 @@
 //! on the way to one place, and what's left empty.
 
 use crate::raise::{Out, Piece, Raised};
-use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
 use crate::structure::ends;
+use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A name for a new block made from another: jumps go by them.
@@ -453,9 +453,8 @@ fn counts_down(b: &[Stmt], k: usize) -> Option<(Var, i64, usize)> {
     if !down || *first < 1 || continues(inner) {
         return None;
     }
-    let step = inner.iter().position(|s| {
-        matches!(s, Stmt::Set(x, Expr::Bin(Bin::Sub, a, n)) if x == v && **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _)))
-    })?;
+    let step =
+        inner.iter().position(|s| matches!(s, Stmt::Set(x, Expr::Bin(Bin::Sub, a, n)) if x == v && **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _))))?;
     let mut others = 0;
     crate::tree::each_stmt(inner, &mut |s| others += u32::from(matches!(s, Stmt::Set(x, _) if x == v)));
     // Each time round has to do as well in any order: it only stores, each at its own place.

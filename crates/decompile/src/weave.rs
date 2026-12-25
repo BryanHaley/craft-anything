@@ -38,7 +38,22 @@ type Width = Box<dyn Fn(&Regs, u32) -> u32>;
 impl Weave {
     pub fn new(s: Ssa, wide: BTreeSet<i32>, width: Width) -> Self {
         let n = s.blocks.len();
-        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0, moving: None, sp: None, only: None, clash: Vec::new(), rank: Vec::new(), taken: Vec::new() }
+        Self {
+            s,
+            here: 0,
+            sealed: vec![false; n],
+            filled: vec![false; n],
+            waiting: vec![Vec::new(); n],
+            wide,
+            width,
+            base: 0,
+            moving: None,
+            sp: None,
+            only: None,
+            clash: Vec::new(),
+            rank: Vec::new(),
+            taken: Vec::new(),
+        }
     }
 
     /// The blocks in reverse postorder, so that most values are known before they're asked for.
@@ -72,6 +87,11 @@ impl Weave {
                 }
             }
         }
+    }
+
+    /// The place a phi that has nothing going into it yet was made for.
+    pub fn waits(&self, phi: Id) -> Option<Loc> {
+        self.waiting.iter().flatten().find(|w| w.1 == phi).map(|w| w.0)
     }
 
     pub fn size_of(&self, l: Loc) -> u32 {

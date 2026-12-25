@@ -85,7 +85,18 @@ fn last_call(code: &Code, b: usize, image: &Image) -> Option<usize> {
     let k = range.clone().rfind(|k| matches!(code.ops[*k].code, OpCode::Call | OpCode::CallIndirect))?;
     let filler = |at: u32| {
         let starts = |l: &[&[u8]]| image.from(at).is_some_and(|b| l.iter().any(|p| b.starts_with(p)));
-        starts(&[&[0x90], &[0x66], &[0x2e], &[0x0f, 0x1f], &[0x8d, 0x76, 0], &[0x8d, 0xb6], &[0x8d, 0x74, 0x26], &[0x8d, 0xb4, 0x26], &[0x8d, 0xbc, 0x27], &[0x89, 0xf6]])
+        starts(&[
+            &[0x90],
+            &[0x66],
+            &[0x2e],
+            &[0x0f, 0x1f],
+            &[0x8d, 0x76, 0],
+            &[0x8d, 0xb6],
+            &[0x8d, 0x74, 0x26],
+            &[0x8d, 0xb4, 0x26],
+            &[0x8d, 0xbc, 0x27],
+            &[0x89, 0xf6],
+        ])
     };
     let from = code.ops[k].addr;
     code.ops[k..range.end].iter().filter(|o| o.addr != from).all(|o| filler(o.addr as u32)).then_some(k)

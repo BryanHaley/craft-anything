@@ -115,7 +115,10 @@ fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
         }
         [false, false, false, true] => {
             let a = one(NotEqual, x, x);
-            if x == y || s.constant(y).is_some() || matches!(s.node(y).kind, Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if s.constant(s.node(y).ins[0]).is_some()) {
+            if x == y
+                || s.constant(y).is_some()
+                || matches!(s.node(y).kind, Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) if s.constant(s.node(y).ins[0]).is_some())
+            {
                 a
             } else {
                 let b = s.derived(OpCode::Float(NotEqual), vec![y, y], 1, like);

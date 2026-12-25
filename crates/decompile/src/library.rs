@@ -37,9 +37,7 @@ pub struct Known {
 
 /// A function by the name a program's symbol table has for it.
 pub fn known(name: &str) -> Option<Known> {
-    let of = |n: &str| {
-        TABLE.split([';', '\n']).filter_map(|e| e.split_once(' ')).find(|e| e.0 == n).map(|(name, signature)| Known { name, signature })
-    };
+    let of = |n: &str| TABLE.split([';', '\n']).filter_map(|e| e.split_once(' ')).find(|e| e.0 == n).map(|(name, signature)| Known { name, signature });
     of(name).or_else(|| of(name.strip_prefix('_')?))
 }
 

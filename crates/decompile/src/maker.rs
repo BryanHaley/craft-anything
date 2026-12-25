@@ -1,8 +1,8 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
+use crate::language::{Habits, Language, Late, Own, PLAIN, Places};
 use craft_anything_platform::process::Process;
-use crate::language::{Language, Late};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -82,34 +82,85 @@ impl Maker {
         })
     }
 
-    /// What this version does with these flags that the source has to follow.
-    pub fn traits(&self, flags: &[String], l: Language) -> Language {
+    /// What it does with these flags that tells what its code came from.
+    pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
+        let is = |n: &str| self.id.contains(n);
+        let ido = self.family == "ido" || self.id.starts_with("ido");
+        let clang = is("clang");
+        let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || clang;
+        let has = |l: &str| flags.iter().any(|f| f == l);
         let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
         let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
         let since = |v: [u32; 2]| version[..] >= v[..];
-        let strict = !matches!(level, "0" | "1" | "g") && !flags.iter().any(|f| f == "-fno-strict-aliasing");
-        // Seen by compiling an early `return` against a wrapped body.
-        let late = match level {
-            "0" => Late::Never,
-            _ if !since([3, 0]) => Late::Straight,
-            "s" => Late::Never,
-            _ if since([8, 0]) => Late::Always,
-            _ => Late::Never,
+        let modern = has("-std=c23")
+            || has("-std=gnu23")
+            || has("-std=c2x")
+            || has("-std=gnu2x")
+            || since([15, 0]) && !has("-ansi") && !flags.iter().any(|f| f.starts_with("-std="));
+        let x86 = processor == "x86";
+        let places = match processor {
+            _ if ido => Places::All,
+            "mips" | "mipsel" if gcc => Places::Up,
+            // Seen by compiling two variables that have their addresses taken.
+            _ if gcc && level != "0" && since(if clang { [3, 4] } else { [4, 6] }) => Places::Up,
+            _ if gcc => Places::Down,
+            _ => Places::Unknown,
         };
-        let old = flags.iter().any(|f| f == "-ansi" || f.starts_with("-std=") && !f.contains("2x") && !f.contains("23"));
-        let prefix = if self.processor == "x86" && self.family.starts_with("mingw") { "_" } else { "" };
-        let front = match self.processor.as_str() {
-            "x86" if self.family.ends_with("clang") => Some("static __attribute__((noinline)) "),
-            "x86" if since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
-            "x86" if since([3, 4]) => Some("static __attribute__((noinline)) "),
-            _ => None,
-        };
-        match self.family.as_str() {
-            // Each was seen by compiling two variables that have their addresses taken.
-            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late, turns: level != "0" && !since([4, 0]), next: !since([3, 0]), front: front.filter(|_| level != "0"), strict: strict && since([3, 0]), bare: (since([15, 0]) && !old).then_some(prefix), ..l },
-            "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), strict, front: front.filter(|_| level != "0"), ..l },
-            _ => l,
+        Habits {
+            rereads: ido,
+            spares: ido,
+            returns: processor.starts_with("mips"),
+            turns: ido,
+            counts: ido,
+            places,
+            plain: !flags.iter().any(|f| optimises(f)),
+            tails: gcc && !has("-O0"),
+            reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
+            // Seen by compiling an early `return` against a wrapped body.
+            late: match level {
+                _ if !gcc || clang || level == "0" => Late::Never,
+                _ if !since([3, 0]) => Late::Straight,
+                "s" => Late::Never,
+                _ if since([8, 0]) => Late::Always,
+                _ => Late::Never,
+            },
+            strict: gcc && !matches!(level, "0" | "1" | "g") && (clang || since([3, 0])) && !has("-fno-strict-aliasing"),
+            own: match self.convention() {
+                Some("x86-gcc") => Own::Regparm,
+                Some("x86-clang") => Own::Fastcall,
+                _ => Own::Nothing,
+            },
+            front: match level {
+                _ if !gcc || !x86 || level == "0" => None,
+                _ if !clang && since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
+                _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
+                _ => None,
+            },
+            next: gcc && !clang && !since([3, 0]),
+            bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }
+    }
+
+    /// How it takes C, for a processor's code.
+    pub fn language(&self, processor: &str, flags: &[String]) -> Language {
+        let wide = matches!(processor, "x64" | "arm64");
+        let visual = self.family == "msvc" || self.id.starts_with("msvc");
+        // Every GCC and Clang since 3 has a name for it.
+        let size = match (visual, wide) {
+            (true, true) => "unsigned __int64",
+            (false, true) => "__SIZE_TYPE__",
+            _ => "unsigned int",
+        };
+        let never = if visual {
+            // Known since Visual C++ 6.
+            if self.id.starts_with("msvc4") || self.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
+        } else if ["gcc", "clang", "agbcc"].iter().any(|n| self.id.contains(n)) {
+            ("", " __attribute__((noreturn))")
+        } else {
+            ("", "")
+        };
+        let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
+        if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
     fn is_linux(&self) -> bool {
@@ -175,7 +226,7 @@ impl Maker {
     }
 
     /// Link objects into a program, or a shared library: what the linker said, when it made none.
-    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], work: &Path) -> Result<Vec<u8>, String> {
+    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], more: &[String], work: &Path) -> Result<Vec<u8>, String> {
         let Some(line) = &self.link else { return Err("its description has no linker".into()) };
         let dir = work.join(format!("k{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -194,8 +245,14 @@ impl Maker {
         }
         if shared {
             // The compiler's driver comes first; what follows is the linker's.
-            args.push(if self.id.starts_with("msvc") { "/LD".into() } else { "-shared".into() });
+            if self.id.starts_with("msvc") {
+                args.extend(["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED"].map(String::from));
+            } else {
+                // What it needs of the system's is for whoever loads it to find.
+                args.extend(["-shared", "-nostdlib"].map(String::from));
+            }
         }
+        args.extend(more.iter().cloned());
         let commands = [vec![args]];
         let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
@@ -238,7 +295,7 @@ impl Maker {
         for (k, c) in commands.iter().enumerate() {
             let line: Vec<String> = c.iter().map(|a| a.iter().map(|x| quoted(x)).collect::<Vec<_>>().join(" ")).collect();
             script.push_str(&format!("({}) > u{k}.log 2>&1 &\n", line.join(" && ")));
-            if k % 4 == 3 {
+            if k % 3 == 2 {
                 script.push_str("wait\n");
             }
         }
@@ -258,5 +315,15 @@ impl Maker {
     /// The Linux folder that stands for a Windows one while its files are compiled.
     fn apart(dir: &Path) -> String {
         format!("/tmp/craft-{}", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+}
+
+/// Whether a flag turns optimisation on, in any of the ways compilers spell it.
+fn optimises(flag: &str) -> bool {
+    let f = flag.trim_start_matches(['-', '/']);
+    let level = |l: &str| l.is_empty() || l.starts_with(['1', '2', '3', 's', 'z', 'x', 't', 'g', 'f']);
+    match f.strip_prefix("optimize=") {
+        Some(l) => l != "0",
+        None => f == "opt" || f.strip_prefix(['O', 'o']).is_some_and(level),
     }
 }

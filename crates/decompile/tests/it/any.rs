@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 
 const AT: u32 = 0x0040_1000;
 
@@ -83,6 +83,51 @@ fn where_the_code_is_says_nothing() {
     // call L; L: pop ecx; mov eax, [esp+4]; ret
     let s = source("x86", false, &[0xe8, 0, 0, 0, 0, 0x59, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
     assert!(s.contains("return a1;") && !s.contains("sub_00401005"), "{s}");
+}
+
+fn mips(words: &[u32]) -> String {
+    let l = lifter("mips").expect("a processor");
+    let language = Language { habits: Habits { returns: true, ..Habits::default() }, ..PLAIN };
+    let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+const RETURN: u32 = 0x03e0_0008;
+
+/// The traps around a division are the compiler's own, not something the source does.
+#[test]
+fn a_checked_division_is_a_division() {
+    // div a0, a1; bne a1, zero, over the break; nop; break 7; mflo v0; jr ra; nop
+    let s = mips(&[0x0085_001a, 0x14a0_0002, 0, 0x0007_000d, 0x0000_1012, RETURN, 0]);
+    assert!(s.contains("return a1 / a2;") && !s.contains("if"), "{s}");
+}
+
+/// Two ways to one `jr ra`, each with its own number in the result's register, are two returns.
+#[test]
+fn each_way_to_the_end_returns() {
+    // beq a0, zero, L; nop; b end; li v0, 5; L: li v0, 7; end: jr ra; nop
+    let s = mips(&[0x1080_0003, 0, 0x1000_0002, 0x2402_0005, 0x2402_0007, RETURN, 0]);
+    assert!(s.contains("return 5;") && s.contains("return 7;"), "{s}");
+}
+
+/// Words loaded together and then stored together are a structure; one after another they're not.
+#[test]
+fn words_copied_together_are_a_structure() {
+    let (load, store) = ([0x8ca2_0000, 0x8ca3_0004, 0x8ca6_0008], [0xac82_0000, 0xac83_0004, 0xac86_0008]);
+    let together = mips(&[load[0], load[1], load[2], store[0], store[1], RETURN, store[2]]);
+    assert!(together.contains("struct S12"), "{together}");
+    let apart = mips(&[load[0], store[0], load[1], store[1], load[2], RETURN, store[2]]);
+    assert!(!apart.contains("struct S"), "{apart}");
+}
+
+/// A loop whose jump back takes its first instruction along reads memory in one place.
+#[test]
+fn a_jump_that_does_its_targets_first_instruction_goes_there() {
+    // move v0, zero; L: lw v1, 0(a0); addiu a0, a0, 4; addu v0, v0, v1; bnel v1, zero, L + 4; lw v1, 0(a0); jr ra; nop
+    let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
+    let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
+    assert_eq!(s, plain);
 }
 
 /// A call's result that is only left in a register isn't given to the next call too.

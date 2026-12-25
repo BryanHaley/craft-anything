@@ -135,7 +135,9 @@ fn asked(s: &Ssa, n: &crate::ssa::Node, k: usize, bits: u64) -> u64 {
         OpCode::Int(IntOp::Extension(IntSign::Unsigned)) => bits,
         OpCode::Int(IntOp::Extension(IntSign::Signed)) => bits | if bits & !own != 0 { sign } else { 0 },
         OpCode::Int(IntOp::ShiftLeft) if let Some(c) = shift => bits >> c,
-        OpCode::Int(IntOp::ShiftRight(o)) if let Some(c) = shift => (bits << c) | if o == IntSign::Signed && bits << c >> c != bits || (bits << c) & !own != 0 { sign } else { 0 },
+        OpCode::Int(IntOp::ShiftRight(o)) if let Some(c) = shift => {
+            (bits << c) | if o == IntSign::Signed && bits << c >> c != bits || (bits << c) & !own != 0 { sign } else { 0 }
+        }
         OpCode::Subpiece if k == 0 => bits.checked_shl(8 * other.unwrap_or(0) as u32).unwrap_or(0),
         OpCode::Piece if k == 0 => bits.checked_shr(8 * s.node(n.ins[1]).size).unwrap_or(0),
         OpCode::Piece => bits,

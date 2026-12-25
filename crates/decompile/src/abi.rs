@@ -13,7 +13,7 @@ pub struct Abi {
     /// registers kept don't fill it.
     pub frame: i32,
     /// Registers a compiler puts arguments in for a function only the file itself calls, in order.
-    pub own: &'static [&'static str],
+    pub inner: &'static [&'static str],
     /// The n-th argument has the n-th register of one kind or the other, not the next free one.
     pub shared: bool,
     /// Each register argument has a place of its own on the stack, before the others'.
@@ -32,12 +32,21 @@ pub struct Abi {
     pub link: Option<&'static str>,
     /// Always zero.
     pub zero: Option<&'static str>,
+    /// Only the assembler uses it, and the compiler for what no variable is kept in.
+    pub own: Option<&'static str>,
+    /// Copies a structure by loading several words and then storing them: how many bytes the
+    /// smallest worth calling one has. Wide registers that no number needs say it by themselves.
+    pub copies: u32,
     /// Hold the address small data is found from.
     pub small: &'static [&'static str],
     /// Bytes of a whole-number register.
     pub word: u32,
+    /// Bytes of an address.
+    pub address: u32,
     /// Says how many registers for fractions a call uses, to a function that takes any number.
     pub variadic: Option<&'static str>,
+    /// A comparison is an instruction of its own, and nothing remembers how a subtraction came out.
+    pub apart: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
 }
@@ -48,7 +57,7 @@ const BASE: Abi = Abi {
     ints: &[],
     floats: &[],
     frame: 0,
-    own: &[],
+    inner: &[],
     shared: false,
     homes: false,
     first: 0,
@@ -59,10 +68,14 @@ const BASE: Abi = Abi {
     kept: &[],
     link: None,
     zero: None,
+    own: None,
+    copies: 16,
     small: &[],
     word: 4,
+    address: 4,
     variadic: None,
     odd: 0,
+    apart: false,
 };
 
 const MIPS: Abi = Abi {
@@ -78,8 +91,22 @@ const MIPS: Abi = Abi {
     kept: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"],
     link: Some("ra"),
     zero: Some("zero"),
+    own: Some("at"),
+    copies: 4,
     small: &["gp"],
+    apart: true,
     ..BASE
+};
+
+/// The convention of Sony's consoles' own compilers from the PlayStation 2 on.
+const MIPS_EABI: Abi = Abi {
+    name: "mipsel-eabi",
+    processor: "mipsel",
+    ints: &["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"],
+    floats: &["f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19"],
+    shared: false,
+    homes: false,
+    ..MIPS
 };
 
 const ARM: Abi = Abi {
@@ -138,6 +165,7 @@ const X64: Abi = Abi {
     kept: &["RBX", "RBP", "R12", "R13", "R14", "R15"],
     variadic: Some("RAX"),
     word: 8,
+    address: 8,
     ..BASE
 };
 
@@ -157,6 +185,10 @@ const X86: Abi = Abi {
 pub const ABIS: &[Abi] = &[
     MIPS,
     Abi { name: "mipsel-o32", processor: "mipsel", ..MIPS },
+    // With no processor for fractions, as the PlayStation: they go as whole numbers do.
+    Abi { name: "mipsel-soft", processor: "mipsel", floats: &[], float: None, ..MIPS },
+    MIPS_EABI,
+    Abi { name: "mipsee-eabi", processor: "mipsee", word: 8, upper: None, ..MIPS_EABI },
     POWERPC,
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },
@@ -172,6 +204,7 @@ pub const ABIS: &[Abi] = &[
         kept: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
         link: Some("x30"),
         word: 8,
+        address: 8,
         ..BASE
     },
     X64,
@@ -199,9 +232,9 @@ pub const ABIS: &[Abi] = &[
     },
     X86,
     // GCC since 3.4, as with `regparm(3)`.
-    Abi { name: "x86-gcc", frame: 16, own: &["EAX", "EDX", "ECX"], ..X86 },
+    Abi { name: "x86-gcc", frame: 16, inner: &["EAX", "EDX", "ECX"], ..X86 },
     // Clang, as with `fastcall` while everything fits.
-    Abi { name: "x86-clang", own: &["ECX", "EDX"], ..X86 },
+    Abi { name: "x86-clang", inner: &["ECX", "EDX"], ..X86 },
     SH,
     Abi { name: "sh-little", processor: "shel", ..SH },
 ];
