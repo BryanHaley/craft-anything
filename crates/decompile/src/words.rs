@@ -14,12 +14,18 @@ fn hands_on(kind: &Kind) -> bool {
     matches!(kind, Kind::Phi | Kind::Op(OpCode::Copy | OpCode::Int(IntOp::Bitwise(_))))
 }
 
+/// Arithmetic whose low half needs only low halves.
+fn works(op: &OpCode) -> bool {
+    matches!(op, OpCode::Int(IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::ShiftLeft))
+}
+
 fn compares(kind: &Kind) -> bool {
     matches!(kind, Kind::Op(OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))))
 }
 
-/// Which values of eight bytes really have so many.
-pub fn wide(s: &Ssa) -> Vec<bool> {
+/// Which values of eight bytes really have so many; `whole` when arithmetic is done on whole
+/// registers whatever is in them, and numbers without a sign are widened with zeros.
+pub fn wide(s: &Ssa, whole: bool) -> Vec<bool> {
     let live = s.live();
     let mut wide = vec![false; s.nodes.len()];
     let mut near: Vec<Vec<Id>> = vec![Vec::new(); s.nodes.len()];
@@ -30,8 +36,9 @@ pub fn wide(s: &Ssa) -> Vec<bool> {
         if n.size == 8 {
             let own = match &n.kind {
                 Kind::Load => true,
-                Kind::Const(c) => !is_low(*c),
-                Kind::Op(OpCode::Int(IntOp::Extension(sign))) => *sign == IntSign::Unsigned && s.node(n.ins[0]).size == 4,
+                Kind::Const(c) => !is_low(*c) && !(whole && c >> 32 == 0),
+                Kind::Op(OpCode::Int(IntOp::Extension(sign))) => !whole && *sign == IntSign::Unsigned && s.node(n.ins[0]).size == 4,
+                Kind::Op(op) if whole && works(op) => false,
                 Kind::Op(op) => !matches!(op, OpCode::Copy | OpCode::Int(IntOp::Bitwise(_))),
                 _ => false,
             };
@@ -45,10 +52,11 @@ pub fn wide(s: &Ssa) -> Vec<bool> {
                 continue;
             }
             let part = n.kind == Kind::Op(OpCode::Subpiece) && s.constant(n.ins[1]) == Some(0) && n.size <= 4;
-            if n.size == 8 && hands_on(&n.kind) {
+            let address = whole && matches!(n.kind, Kind::Load | Kind::Store | Kind::Call(_)) && s.resolve(n.ins[0]) == i;
+            if n.size == 8 && (hands_on(&n.kind) || whole && matches!(&n.kind, Kind::Op(o) if works(o))) {
                 near[k].push(i);
                 near[i as usize].push(id);
-            } else if !(part || compares(&n.kind) || matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Extension(_))))) {
+            } else if !(part || address || compares(&n.kind) || matches!(n.kind, Kind::Op(OpCode::Int(IntOp::Extension(_))))) {
                 todo.push(i);
             }
         }
@@ -62,8 +70,8 @@ pub fn wide(s: &Ssa) -> Vec<bool> {
 }
 
 /// Make the others as wide as they are.
-pub fn shrink(s: &mut Ssa) {
-    let wide = wide(s);
+pub fn shrink(s: &mut Ssa, whole: bool) {
+    let wide = wide(s, whole);
     let live = s.live();
     let old = s.nodes.len();
     let small: Vec<bool> = (0..old).map(|k| live[k] && !wide[k] && s.nodes[k].size == 8).collect();
@@ -107,9 +115,11 @@ pub fn shrink(s: &mut Ssa) {
         if !ins.iter().any(|i| is_small(*i)) {
             continue;
         }
-        let whole = |s: &Ssa, i: Id| is_small(i) || s.constant(i).is_some_and(is_low) || s.node(i).kind == Kind::Undef;
-        let both = compares(&n.kind) && ins.iter().all(|i| whole(s, *i));
-        let same = small[k] && hands_on(&n.kind) || both || n.kind == Kind::Op(OpCode::Subpiece);
+        let low_one = |s: &Ssa, i: Id| is_small(i) || s.constant(i).is_some_and(|c| is_low(c) || whole && c >> 32 == 0) || s.node(i).kind == Kind::Undef;
+        let both = compares(&n.kind) && ins.iter().all(|i| low_one(s, *i));
+        let works = whole && matches!(&n.kind, Kind::Op(o) if works(o));
+        let address = whole && matches!(n.kind, Kind::Load | Kind::Store | Kind::Call(_));
+        let same = small[k] && (hands_on(&n.kind) || works) || address || both || n.kind == Kind::Op(OpCode::Subpiece);
         let new = ins
             .iter()
             .map(|i| match (is_small(*i), same) {

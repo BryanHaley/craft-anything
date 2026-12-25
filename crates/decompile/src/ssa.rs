@@ -143,6 +143,8 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// A comparison is an instruction of its own: a difference that's looked at was worked out.
     pub apart: bool,
+    /// See [`crate::abi::Abi::flags`].
+    pub flags: bool,
     /// The stack pointer's value at the entry.
     pub top: i32,
     /// What's been put in each slot of a function with an exception frame.
@@ -289,6 +291,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             guarded: false,
             zeroed: BTreeSet::new(),
             apart: false,
+            flags: false,
             top: 0,
             kept: BTreeMap::new(),
             moved: Vec::new(),
@@ -469,7 +472,7 @@ impl Ssa {
     pub fn simplify(&mut self, id: Id) -> Id {
         let id = self.resolve(id);
         for _ in 0..40 {
-            let to = self.simpler(id).map(|t| self.resolve(t));
+            let to = self.simpler(id).or_else(|| if self.flags { self.by_bits(id) } else { None }).map(|t| self.resolve(t));
             match to {
                 Some(t) if t != id => {
                     self.moved[id as usize] = t;
@@ -615,7 +618,12 @@ impl Ssa {
                         (sign == Unsigned && k >= xs).then(|| self.number(0, size, id))
                     }
                     Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_))))
-                        if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) =>
+                        if k == 0
+                            && (asize == 8 || matches!(o, IntOp::Bitwise(_)))
+                            // A product of two widened numbers was made for its upper half too.
+                            && !(o == IntOp::Multiply
+                                && self.flags
+                                && ains.iter().all(|x| matches!(self.node(*x).kind, Kind::Op(OpCode::Int(IntOp::Extension(_)))))) =>
                     {
                         let parts: Vec<Id> = ains.iter().map(|x| self.piece_of(self.resolve(*x), 0, size, id)).collect();
                         Some(self.derived(OpCode::Int(o), parts, size, id))
@@ -990,6 +998,9 @@ impl Ssa {
         if a == b {
             return Some(a);
         }
+        if self.flags {
+            return self.both_compared(o, a, b, id);
+        }
         // Below or equal, and the opposites: with `and`, both sides turned round.
         let side = |s: &Self, x: Id| -> (Node, bool) {
             let (y, flipped) = s.peel(x);
@@ -1040,6 +1051,11 @@ impl Ssa {
                     let r = self.derived(OpCode::Int(IntOp::LessThan(IntSign::Signed)), o.ins.clone(), 1, id);
                     return Some(not(self, r));
                 }
+            }
+            if self.flags
+                && let Some(r) = self.less_by_sum(if os == b { a } else { b }, os, id)
+            {
+                return Some(not(self, r));
             }
             if matches!(o.kind, Kind::Const(0)) && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) {
                 return Some(not(self, os));

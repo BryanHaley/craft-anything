@@ -609,7 +609,7 @@ impl<'a> Raise<'a> {
                     todo.extend(n.ins.iter().filter(|i| !matches!(self.s.nodes[**i as usize].kind, Kind::Const(_) | Kind::Op(_))));
                 }
                 // Where fractions go in whole numbers' registers, only what's done with one tells.
-                if self.s.apart
+                if (self.s.apart || self.s.flags)
                     && let Kind::Op(OpCode::Float(o)) = n.kind
                     && o != FloatOp::IntToFloat
                 {
@@ -762,6 +762,18 @@ impl<'a> Raise<'a> {
         self.users[id as usize].iter().any(|u| matches!(u, User::Node(n) if self.s.nodes[*n as usize].kind == Kind::Op(OpCode::Subpiece)))
     }
 
+    /// Whether a value is worked out from a loop's variable and looked at where that changes.
+    fn outrun(&self, id: Id) -> bool {
+        let phi = self.node(self.node(id).ins[0]);
+        let ends = |b: u32| phi.kind == Kind::Phi && self.s.blocks[phi.block as usize].preds.contains(&(b as usize));
+        let looks = |u: &User| match u {
+            User::End(b) => ends(*b),
+            User::Node(n) => self.users[*n as usize].iter().any(|u| matches!(u, User::End(b) if ends(*b))),
+            User::Phi(_) => false,
+        };
+        self.users[id as usize].iter().any(looks)
+    }
+
     /// Worth writing again rather than keeping.
     fn cheap(&self, id: Id, op: OpCode) -> bool {
         let n = &self.s.nodes[id as usize];
@@ -778,6 +790,8 @@ impl<'a> Raise<'a> {
                 }
                 _ => false,
             }),
+            // One that a loop's test looks at after the variable it's worked out from moved on.
+            OpCode::Int(IntOp::Add) if plain(1) && self.s.flags && self.outrun(id) => false,
             OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
             _ if self.choices.repeat => true,
             OpCode::Bool(BoolOp::Negate) => true,
@@ -1050,6 +1064,22 @@ impl<'a> Raise<'a> {
             }
             return Ty::Int(size, unsigned <= sign);
         }
+        // Without a sign when that's the only way it's looked at.
+        if self.s.flags {
+            let looked = |m: &Id, u: &User| {
+                let User::Node(k) = u else { return None };
+                let n = &self.s.nodes[*k as usize];
+                match n.kind {
+                    Kind::Op(OpCode::Int(IntOp::ShiftRight(s))) if n.ins[0] == *m => Some(s),
+                    Kind::Op(OpCode::Int(IntOp::LessThan(s) | IntOp::LessThanOrEqual(s) | IntOp::Divide(s) | IntOp::Remainder(s) | IntOp::Extension(s))) => {
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            };
+            let signs: Vec<IntSign> = all.iter().flat_map(|m| self.users[*m as usize].iter().filter_map(move |u| looked(m, u))).collect();
+            return Ty::Int(size, signs.is_empty() || signs.contains(&IntSign::Signed));
+        }
         Ty::Int(size, true)
     }
 
@@ -1164,8 +1194,12 @@ impl<'a> Raise<'a> {
     fn expr(&self, id: Id) -> Expr {
         let n = self.node(id);
         match &n.kind {
-            Kind::Const(c) if self.s.apart && self.floats.contains(&id) => {
-                Expr::Real(if n.size == 4 { f64::from(f32::from_bits(*c as u32)) } else { f64::from_bits(*c) }, n.size)
+            Kind::Const(c)
+                if (self.s.apart || self.s.flags)
+                    && self.floats.contains(&id)
+                    && let Some(v) = fraction(*c, n.size) =>
+            {
+                Expr::Real(v, n.size)
             }
             Kind::Const(c) if self.only_number(*c, n) => Expr::Num(signed(*c, n.size), Ty::Int(n.size.min(8), true)),
             Kind::Const(c) => self.constant(*c, n.size),
@@ -1191,6 +1225,12 @@ impl<'a> Raise<'a> {
                 };
                 let e = Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
                 if *t == Text::Compare { Expr::bin(Bin::Eq, e, Expr::num(0)) } else { e }
+            }
+            // Compilers know this for what it is, and not every one has a function for it.
+            Kind::Math(crate::bits::ABSOLUTE) => {
+                let x = self.signed(self.arg(n, 0));
+                let below = Expr::bin(Bin::Lt, x.clone(), Expr::Num(0, x.ty(&self.vars)));
+                Expr::Choose(Box::new(below), Box::new(Expr::Un(Un::Neg, Box::new(x.clone()))), Box::new(x))
             }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
@@ -1236,8 +1276,7 @@ impl<'a> Raise<'a> {
         }
         let b = self.p.image.read(a, size as usize)?;
         let bits = crate::field::Order { big: self.p.image.big }.get(b, 0, size as u8)?;
-        let v = if size == 4 { f64::from(f32::from_bits(bits as u32)) } else { f64::from_bits(bits) };
-        v.is_finite().then_some(v)
+        fraction(if size == 8 && self.p.upper_first { bits.rotate_left(32) } else { bits }, size)
     }
 
     /// A floating-point number that's worked on as the whole number its bits are.
@@ -1277,7 +1316,7 @@ impl<'a> Raise<'a> {
         let one = |k: usize| if matches!(op, OpCode::Int(_)) { self.bits(self.arg(n, k)) } else { self.arg(n, k) };
         let a = || one(0);
         let b = || one(1);
-        let two = |o: Bin| self.turned(o, a(), b());
+        let two = |o: Bin| if self.second_first(n, o) { Expr::bin(o, b(), a()) } else { self.turned(o, a(), b()) };
         let int = Ty::Int(n.size.min(8), true);
         match op {
             OpCode::Copy => a(),
@@ -1298,7 +1337,7 @@ impl<'a> Raise<'a> {
                 let x = a();
                 // Part of a fraction is looked at where it is in memory.
                 if let (Expr::Var(v), true) = (&x, self.s.code.is_empty() && (x.ty(&self.vars).is_float() || self.floats.contains(&n.ins[0]))) {
-                    let k = if self.p.image.big { i64::from(self.node(n.ins[0]).size) - k - i64::from(n.size) } else { k };
+                    let k = if self.p.image.big || self.p.upper_first { i64::from(self.node(n.ins[0]).size) - k - i64::from(n.size) } else { k };
                     return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
                 }
                 // Loaded whole: storing or passing it is what cuts it off.
@@ -1400,6 +1439,15 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
+                    // One without a sign was widened on the way.
+                    FloatOp::IntToFloat
+                        if self.s.flags
+                            && let x = self.node(n.ins[0])
+                            && x.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned)))
+                            && self.node(x.ins[0]).size == 4 =>
+                    {
+                        Expr::cast(Ty::Float(if n.size == 4 { 4 } else { 8 }), self.unsigned(self.value(x.ins[0])))
+                    }
                     FloatOp::IntToFloat if self.s.code.is_empty() => Expr::cast(Ty::Float(if n.size == 4 { 4 } else { 8 }), a()),
                     FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
                     FloatOp::FloatToFloat => {
@@ -1435,7 +1483,7 @@ impl<'a> Raise<'a> {
     /// Bits that are a floating-point number.
     fn as_float(&self, e: Expr, size: u32) -> Expr {
         match e {
-            Expr::Num(v, _) if size == 4 => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
+            Expr::Num(v, _) if size == 4 && f32::from_bits(v as u32).is_finite() => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
             Expr::At(_, p) => Expr::At(Ty::Float(size), p),
             e => Expr::cast(Ty::Float(size), e),
         }
@@ -1501,6 +1549,10 @@ impl<'a> Raise<'a> {
         if let Expr::Un(Un::Neg, y) = b {
             return Expr::bin(Bin::Sub, a, *y);
         }
+        // A place in the program is what's counted from.
+        if self.s.flags && !a.is_address() && (b.is_address() || self.second_first(n, Bin::Add)) {
+            return Expr::bin(Bin::Add, b, a);
+        }
         // A number goes last, as it does in one address.
         if self.s.code.is_empty()
             && self.choices.habits.last
@@ -1511,6 +1563,35 @@ impl<'a> Raise<'a> {
             return add(Expr::bin(Bin::Add, (**x).clone(), b), c);
         }
         self.turned(Bin::Add, a, b)
+    }
+
+    /// When the first of what a value is worked out from, here, was done; none for one that's only
+    /// looked up.
+    fn begins(&self, id: Id, depth: u32) -> Option<u32> {
+        let n = self.node(id);
+        if self.named[id as usize].is_some() || depth > 12 {
+            return None;
+        }
+        match n.kind {
+            // What's only looked at is left where it is until it's needed.
+            Kind::Load | Kind::Gave(_) if depth == 0 => None,
+            Kind::Op(_) | Kind::Math(_) => Some(n.ins.iter().filter_map(|i| self.begins(*i, depth + 1)).min().unwrap_or(n.at).min(n.at)),
+            Kind::Load | Kind::Gave(_) => Some(n.at),
+            _ => None,
+        }
+    }
+
+    /// Whether the second of two sides, where either may come first, was worked out before the
+    /// first. Only one of them can be shifted by the instruction itself, so that one's second in it.
+    fn second_first(&self, n: &Node, o: Bin) -> bool {
+        let moved = |i: Id| {
+            let x = self.node(i);
+            x.addr == n.addr && matches!(x.kind, Kind::Op(OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_) | IntOp::Multiply)))
+        };
+        self.s.flags
+            && matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+            && moved(n.ins[1])
+            && matches!((self.begins(n.ins[0], 0), self.begins(n.ins[1], 0)), (Some(a), Some(b)) if b < a)
     }
 
     /// Two sides as the source had them, where the compiler doesn't keep their order.
@@ -2035,6 +2116,12 @@ pub fn add(e: Expr, c: i64) -> Expr {
         e if c < 0 => Expr::bin(Bin::Sub, e, Expr::num(-c)),
         e => Expr::bin(Bin::Add, e, Expr::num(c)),
     }
+}
+
+/// The fraction that bits are.
+fn fraction(bits: u64, size: u32) -> Option<f64> {
+    let v = if size == 4 { f64::from(f32::from_bits(bits as u32)) } else { f64::from_bits(bits) };
+    v.is_finite().then_some(v)
 }
 
 /// Whether a kind is always a variable.

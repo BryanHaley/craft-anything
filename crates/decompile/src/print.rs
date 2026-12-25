@@ -295,13 +295,16 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
+            let ours = if self.p.near.contains(g) { self.l.ours } else { "" };
             if let Some(t) = self.scalars.get(g) {
-                let _ = writeln!(o, "extern {} DAT_{g:08x};", self.l.name(*t));
+                let _ = writeln!(o, "extern {} DAT_{g:08x}{ours};", self.l.name(*t));
                 continue;
             }
             // Eight is the most any compiler takes for small unless it's told otherwise.
             let size = if self.p.small.contains(g) { "8" } else { "" };
-            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}];");
+            let align = 1u32 << g.trailing_zeros().min(3);
+            let align = if self.l.aligns && align > 1 { format!(" __attribute__((aligned({align})))") } else { String::new() };
+            let _ = writeln!(o, "extern char DAT_{g:08x}[{size}]{align}{ours};");
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.

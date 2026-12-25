@@ -8,12 +8,12 @@
 use crate::abi::Abi;
 use crate::field::Order;
 use crate::flow::{Code, Go, Strings, blocks};
-use crate::helpers::{Does, helper};
-use crate::image::Image;
+use crate::helpers::{Does, helper, upper_first};
+use crate::image::{Image, SLOTS};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode, evaluate};
 use crate::program::{Function, Program};
 use crate::shape::{Gives, Param, Proto, Target};
-use crate::ssa::{Callee, End, Id, Kind, Loc, Regs, Ssa, Text};
+use crate::ssa::{Callee, End, Id, Kind, Loc, Node, Regs, Ssa, Text};
 use crate::tree::Ty;
 use crate::weave::Weave;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -55,6 +55,14 @@ pub struct Front {
     big: bool,
     /// Functions that do arithmetic, by address.
     helpers: BTreeMap<u32, Does>,
+    /// Functions that only go on to where a register says, by address.
+    via: BTreeMap<u32, Varnode>,
+    /// The registers fractions are worked out in.
+    fractions: Vec<Reg>,
+    /// A fraction in two registers has its upper half in the first, whatever the order of bytes.
+    pub upper_first: bool,
+    /// See [`Abi::aligned`].
+    aligned: bool,
     /// Nothing was optimised: every variable is kept on the stack.
     pub plain: bool,
     /// See [`crate::language::Habits::spares`].
@@ -81,6 +89,9 @@ pub struct Built {
     pub odd: Option<String>,
     /// What it gives back, as far as its own code says.
     pub gives: Gives,
+    /// Whether it says itself that it gives something: Thumb code takes the way back in the first
+    /// register that has no result in it.
+    says: Option<bool>,
     /// Blocks that end by going on in another function.
     tails: BTreeSet<usize>,
     /// Blocks whose last change of the result's register only put another's value there.
@@ -134,6 +145,10 @@ impl Front {
             gp,
             big: lifter.processor.big_endian,
             helpers: BTreeMap::new(),
+            via: BTreeMap::new(),
+            fractions: (0..32).filter_map(|n| get(&format!("f{n}"))).collect(),
+            upper_first: false,
+            aligned: abi.aligned,
             plain: false,
             spares: false,
             echoes: false,
@@ -141,8 +156,52 @@ impl Front {
     }
 
     /// Say what the program calls functions from outside it.
-    pub fn name(&mut self, names: &BTreeMap<u32, String>) {
+    pub fn name(&mut self, names: &BTreeMap<u32, String>, lifter: &Lifter) {
         self.helpers = names.iter().filter_map(|(a, n)| Some((*a, helper(n)?))).collect();
+        if self.abi.pools {
+            let via = |n: &str| n.rsplit_once("_via_").and_then(|(_, r)| lifter.register(r));
+            self.via = names.iter().filter_map(|(a, n)| Some((*a, via(n)?))).collect();
+            // ARM's first way of passing numbers doesn't line them up either.
+            self.upper_first = upper_first(names.values());
+            self.aligned = !self.upper_first;
+        }
+    }
+
+    /// Whether a number may be in two registers whose halves are to be brought together.
+    fn in_pairs(&self) -> bool {
+        self.abi.word == 4 && self.upper.is_some() && (self.abi.apart || self.abi.flags)
+    }
+
+    /// A call of a jump to where a register says is a call of what's there: Thumb code has no other
+    /// way to call one. And PowerPC compilers keep registers by calling a piece of code for it, and
+    /// go back by another.
+    fn see_through(&self, p: &Program, code: &mut Code, lifter: &Lifter) {
+        if !self.abi.flags {
+            return;
+        }
+        let named = |o: &Op, what: &str| {
+            let name = o.ins.first().and_then(|v| p.names.get(&(v.offset as u32)));
+            let of = |n: &str| ["gpr", "fpr", "32gpr", "64gpr", "vmx"].iter().any(|r| n.starts_with(r));
+            name.is_some_and(|n| n.trim_start_matches('_').strip_prefix(what).is_some_and(of))
+        };
+        for (r, go) in &mut code.blocks {
+            let o = &mut code.ops[r.end - 1];
+            if matches!(go, Go::Out(Some(_))) && named(o, "rest") {
+                *go = Go::Return;
+                (o.code, o.ins) = (OpCode::Return, Vec::new());
+            }
+        }
+        for o in code.ops.iter_mut().filter(|o| o.code == OpCode::Call) {
+            if named(o, "save") || named(o, "rest") {
+                (o.code, o.ins) = (OpCode::Copy, vec![Varnode { space: Space::Const, offset: 0, size: 4 }]);
+                continue;
+            }
+            let t = o.ins[0].offset as u32 & !self.abi.odd;
+            let jump = || if !self.abi.pools || p.functions.contains_key(&t) { None } else { jump_by(&p.image, t, self.abi.word, lifter) };
+            if let Some(r) = self.via.get(&t).copied().or_else(jump) {
+                (o.code, o.ins) = (OpCode::CallIndirect, vec![r]);
+            }
+        }
     }
 
     /// The stack pointer's value at the entry, so that the first argument on the stack is past
@@ -255,6 +314,7 @@ impl Front {
         let (mut tables, mut undone) = (BTreeMap::new(), BTreeSet::new());
         loop {
             let mut code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
+            self.see_through(p, &mut code, lifter);
             let mut stops = BTreeSet::new();
             let mut out = self.link(p, f, protos, &code, &How { stops: &stops, keeps, handed })?;
             for _ in 0..60 {
@@ -286,19 +346,17 @@ impl Front {
             }
             if !more {
                 if self.abi.address < self.abi.word {
-                    crate::words::shrink(&mut out.ssa);
+                    crate::words::shrink(&mut out.ssa, self.abi.whole);
                 }
-                if self.abi.word == 4 && self.upper.is_some() && self.abi.apart {
+                if self.in_pairs() {
                     // One that leaves the register before it unused shows it has two words.
                     let live = out.ssa.live();
                     let read = |r: u32| (0..live.len()).any(|k| live[k] && out.ssa.nodes[k].kind == Kind::Entry(Loc::Reg(r)));
-                    let next: Vec<(u32, u32, bool)> = self
-                        .ints
-                        .chunks(2)
-                        .enumerate()
-                        .filter_map(|(n, c)| Some((c.first()?.0, c.get(1)?.0, n > 0 && !read(self.ints[2 * n - 1].0) && read(self.ints[2 * n - 2].0))))
-                        .collect();
-                    crate::pairs::join(&mut out.ssa, self.big, &next);
+                    let shows = |n: usize| n > 1 && !read(self.ints[n - 1].0) && read(self.ints[n - 2].0);
+                    let lined = self.abi.apart || self.aligned;
+                    let next: Vec<(u32, u32, bool)> =
+                        self.ints.windows(2).enumerate().filter(|(n, _)| !lined || n % 2 == 0).map(|(n, c)| (c[0].0, c[1].0, lined && shows(n))).collect();
+                    crate::pairs::join(&mut out.ssa, self.big, self.upper_first, &next);
                 }
                 if lifter.processor.delay.is_some() {
                     into_one_way(&mut out.ssa, &code);
@@ -307,13 +365,19 @@ impl Front {
                 out.undone = undone;
                 crate::narrow::unasked(&mut out.ssa);
                 out.code = code.clone();
-                if self.abi.apart {
+                if self.abi.apart || self.abi.flags {
                     crate::divide::undo(&mut out.ssa);
                 }
                 self.name_arguments(&mut out.ssa);
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
-                self.keep_result(&mut out.ssa, wider(out.gives, known));
+                // A fraction in a whole number's register is what the function says it is.
+                let soft = self.float.is_none() && matches!(out.gives, Gives::Real(_));
+                if soft {
+                    self.as_fraction(&mut out.ssa);
+                }
+                self.keep_result(&mut out.ssa, if soft { out.gives } else { wider(out.gives, known) });
+                pointed_give(&mut out.ssa);
                 self.split_returns(&mut out.ssa, &code);
                 crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
                 if self.abi.pushes == 4 {
@@ -340,6 +404,17 @@ impl Front {
                 out.odd = out.odd.or(missing);
                 return Some(out);
             }
+        }
+    }
+
+    /// Put what's given back where fractions are looked for, where the convention has no register
+    /// for them.
+    fn as_fraction(&self, s: &mut Ssa) {
+        let two = halves(s);
+        for k in 0..s.blocks.len() {
+            let End::Return { eax, edx, .. } = s.blocks[k].end else { continue };
+            let st0 = if two { s.resolve(s.node(eax).ins[0]) } else { eax };
+            s.blocks[k].end = End::Return { eax, edx, st0 };
         }
     }
 
@@ -400,6 +475,7 @@ impl Front {
                 guarded: false,
                 zeroed: BTreeSet::new(),
                 apart: self.abi.apart,
+                flags: self.abi.flags,
                 top: self.base(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
@@ -435,6 +511,9 @@ impl Front {
                 passed: BTreeSet::new(),
                 odd: None,
                 goes: false,
+                fraction: false,
+                says: None,
+                put: HashMap::new(),
                 tails: BTreeSet::new(),
                 copied: BTreeSet::new(),
                 ends: Vec::new(),
@@ -467,6 +546,7 @@ impl Front {
                 return Some(Built {
                     ssa: b.weave.s,
                     odd: b.odd,
+                    says: b.says,
                     gives: Gives::Nothing,
                     tails: b.tails,
                     copied: b.copied,
@@ -680,6 +760,11 @@ impl Front {
                 }
                 let n = s.node(id);
                 match &n.kind {
+                    // The argument that comes in the same register, on some ways only.
+                    Kind::Entry(Loc::Slot(a)) if self.abi.flags && !copied(&k) && *a == self.slot(0, float) => {
+                        size = size.max(n.size);
+                        continue;
+                    }
                     // A register that's as it was: nothing was given.
                     Kind::Undef => return None,
                     Kind::Entry(_) if !copied(&k) => return None,
@@ -727,11 +812,18 @@ impl Front {
             }
             some.then_some(size)
         };
+        if b.says == Some(false) {
+            return Gives::Nothing;
+        }
         let worked = real.iter().any(|(v, _)| matches!(s.node(*v).kind, Kind::Op(OpCode::Float(_))));
         let whole = if apart && worked { look(real.clone(), true).map_or_else(|| look(whole, false), |_| None) } else { look(whole, false) };
+        let whole = whole.or(b.says.map(|_| self.abi.word));
         // Both halves of one number.
-        if whole.is_some() && self.upper.is_some() && self.abi.word == 4 && self.abi.apart && halves(s) {
-            return Gives::Long;
+        if whole.is_some() && self.in_pairs() && halves(s) {
+            return if self.float.is_none() && ends_in_fraction(s) { Gives::Real(8) } else { Gives::Long };
+        }
+        if whole.is_some() && self.float.is_none() && self.in_pairs() && ends_in_fraction(s) {
+            return Gives::Real(4);
         }
         if let Some(n) = whole {
             return Gives::Int(n.min(self.abi.word));
@@ -768,6 +860,11 @@ impl Front {
         }
         let mut n = 0;
         while n < last(&ints) {
+            let two = |k: usize| ints.get(k).and_then(|k| sizes.get(k)).is_some_and(|s| *s > word);
+            if self.abi.flags && self.aligned && n % 2 == 1 && !sizes.contains_key(&ints[n]) && two(n + 1) {
+                n += 1;
+                continue;
+            }
             let size = sizes.get(&ints[n]).copied().unwrap_or(self.abi.address);
             out.push(Param { slot: ints[n], size, float: false });
             n += if size > word { 2 } else { 1 };
@@ -884,7 +981,7 @@ impl Front {
                     pr.rest = rest;
                     pr.varargs = rest.is_some();
                     pr.open = rest.is_some();
-                    pr.gives = wider(pr.gives, b.gives);
+                    pr.gives = if self.float.is_none() && matches!(b.gives, Gives::Real(_)) { b.gives } else { wider(pr.gives, b.gives) };
                 }
             }
             if out == before {
@@ -900,7 +997,8 @@ fn counted(s: &mut Ssa) {
     let live = s.live();
     let mut subs: HashMap<u32, Vec<Id>> = HashMap::new();
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
-        if n.kind == Kind::Op(OpCode::Int(IntOp::Subtract)) && s.resolve(k as Id) == k as Id {
+        let taken = n.kind == Kind::Op(OpCode::Int(IntOp::Add)) && s.flags && s.constant(n.ins[1]).is_some();
+        if (n.kind == Kind::Op(OpCode::Int(IntOp::Subtract)) || taken) && s.resolve(k as Id) == k as Id {
             subs.entry(n.block).or_default().push(k as Id);
         }
     }
@@ -908,7 +1006,16 @@ fn counted(s: &mut Ssa) {
     let mut found = Vec::new();
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
         // A jump on the opposite asks it at the jump's own address.
-        let like = |x: &Id| *x != k as Id && n.ins.len() == 2 && (0..2).all(|j| same(n.ins[j], s.nodes[*x as usize].ins[j]));
+        let like = |x: &Id| {
+            let d = &s.nodes[*x as usize];
+            let bits = 64 - 8 * d.size.min(8);
+            let by = || match (d.kind == Kind::Op(OpCode::Int(IntOp::Add)), s.constant(d.ins[1]), n.ins.get(1).and_then(|c| s.constant(*c))) {
+                (true, Some(c), Some(e)) => c.wrapping_add(e) << bits == 0,
+                (true, ..) => false,
+                _ => same(n.ins[1], d.ins[1]),
+            };
+            *x != k as Id && n.ins.len() == 2 && same(n.ins[0], d.ins[0]) && by()
+        };
         let Some(sub) = subs.get(&n.block).into_iter().flatten().copied().rfind(|x| like(x) && s.nodes[*x as usize].addr <= n.addr) else { continue };
         let of = &s.nodes[sub as usize];
         // Something other than this instruction's own flags needs the difference.
@@ -1019,6 +1126,27 @@ fn wider(a: Gives, b: Gives) -> Gives {
 
 /// How much of each callee's result a function uses.
 fn taken(s: &Ssa) -> Vec<(u32, Gives)> {
+    taken_by(s).into_iter().filter_map(|(_, t, g)| if let Target::Direct(t) = t { Some((t, g)) } else { None }).collect()
+}
+
+/// Say of each function called through a pointer what it gives: only its call tells.
+fn pointed_give(s: &mut Ssa) {
+    let mut found: BTreeMap<Id, Gives> = BTreeMap::new();
+    for (c, target, g) in taken_by(s) {
+        if target == Target::Pointer {
+            let e = found.entry(c).or_insert(Gives::Nothing);
+            *e = wider(*e, g);
+        }
+    }
+    for (c, g) in found {
+        if let Kind::Call(c) = &mut s.nodes[c as usize].kind {
+            c.proto.gives = g;
+        }
+    }
+}
+
+/// The same for each call, with what it calls.
+fn taken_by(s: &Ssa) -> Vec<(Id, Target, Gives)> {
     let live = s.live();
     let mut size: HashMap<Id, u32> = HashMap::new();
     for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -1042,20 +1170,39 @@ fn taken(s: &Ssa) -> Vec<(u32, Gives)> {
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
         let Kind::Gave(Loc::Reg(l)) = n.kind else { continue };
         let Kind::Call(c) = &s.node(n.ins[0]).kind else { continue };
-        let Target::Direct(t) = c.target else { continue };
         // One that's only handed on to this function's own caller may be left over.
         let Some(w) = size.get(&(k as Id)).copied() else { continue };
         let gives = match l {
-            l if l == s.regs.eax && s.apart && n.size == 8 && s.node(n.ins[0]).size == 4 => Gives::Long,
+            l if l == s.regs.eax && (s.apart || s.flags) && n.size == 8 && s.node(n.ins[0]).size == 4 => {
+                if s.regs.st0 >= NOWHERE && crate::pairs::is_fraction(s, k as Id) { Gives::Real(8) } else { Gives::Long }
+            }
+            l if l == s.regs.eax && s.flags && s.regs.st0 >= NOWHERE && crate::pairs::is_fraction(s, k as Id) => Gives::Real(w),
             l if l == s.regs.eax => Gives::Int(w),
             // Two halves used as one number are together by now; anything else there is left over.
-            l if l == s.regs.edx && s.apart => continue,
+            l if l == s.regs.edx && (s.apart || s.flags) => continue,
             l if l == s.regs.edx => Gives::Long,
             _ => Gives::Real(w.min(8)),
         };
-        out.push((t, gives));
+        out.push((s.resolve(n.ins[0]), c.target, gives));
     }
     out
+}
+
+/// Whether what's given back was worked out as a fraction.
+fn ends_in_fraction(s: &Ssa) -> bool {
+    s.blocks.iter().any(|b| {
+        let End::Return { eax, .. } = b.end else { return false };
+        let n = s.node(eax);
+        let v = if n.kind == Kind::Op(OpCode::Subpiece) && s.node(n.ins[0]).size == 8 { s.resolve(n.ins[0]) } else { s.resolve(eax) };
+        !matches!(s.node(v).kind, Kind::Entry(_) | Kind::Const(_)) && crate::pairs::is_fraction(s, v)
+    })
+}
+
+/// The register that the one instruction at an address jumps to, if that's what it does.
+pub fn jump_by(image: &Image, at: u32, word: u32, lifter: &Lifter) -> Option<Varnode> {
+    let (ops, _) = lifter.lift(image.from(at).filter(|_| image.is_code(at))?, u64::from(at)).ok()?;
+    let from = ops.iter().flat_map(|o| &o.ins).find(|v| v.space == Space::Register && v.size == word)?;
+    ops.last().filter(|o| matches!(o.code, OpCode::BranchIndirect | OpCode::Return)).map(|_| *from)
 }
 
 /// What a value is when `index` is `n`, going by the program's own unchanging memory.
@@ -1216,6 +1363,11 @@ struct Build<'a> {
     odd: Option<String>,
     /// The instruction being read jumps, calls or returns.
     goes: bool,
+    /// It works on fractions.
+    fraction: bool,
+    says: Option<bool>,
+    /// How many bytes the last thing put in each register had, in this block since the last call.
+    put: HashMap<u32, u32>,
     tails: BTreeSet<usize>,
     copied: BTreeSet<usize>,
     ends: Vec<Way>,
@@ -1228,11 +1380,16 @@ impl Build<'_> {
             self.temps[b] = self.temps[p].clone();
         }
         self.fresh.clear();
+        self.put.clear();
         for k in range.clone() {
             let from = code.ops[k].addr;
             let leaves = |o: &Op| matches!(o.code, OpCode::Return | OpCode::Call | OpCode::CallIndirect | OpCode::BranchIndirect | OpCode::Branch);
             let near = |l: &[Op]| l.iter().any(|o| o.addr == from && leaves(o));
             self.goes = near(&code.ops[k..code.ops.len().min(k + 40)]) || near(&code.ops[k.saturating_sub(40)..k]);
+            let real = |o: &Op| {
+                matches!(o.code, OpCode::Float(_)) || o.out.is_some_and(|v| v.space == Space::Register && self.front.fractions.iter().any(|f| inside(f, v.offset as u32)))
+            };
+            self.fraction = self.front.abi.flags && code.ops[k..].iter().take_while(|o| o.addr == from).any(real);
             // The way back that a call puts on the stack is the call's own.
             let o = &code.ops[k];
             let call = |o: &&Op| matches!(o.code, OpCode::Call | OpCode::CallIndirect);
@@ -1265,8 +1422,19 @@ impl Build<'_> {
             Go::Out(Some(a)) => self.goes_on(Target::Direct(*a & !self.front.abi.odd), None, addr),
             Go::Out(None) => {
                 let to = self.input(&last.ins[0], addr);
-                self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
-                self.goes_on(Target::Pointer, Some(to), addr)
+                let to = if self.front.abi.flags { self.without_mode(to) } else { to };
+                if self.front.abi.flags && self.goes_back(to, &mut BTreeSet::new()) {
+                    let by = code.ops[range.clone()].iter().filter(|o| o.addr == last.addr).flat_map(|o| &o.ins).find(|v| v.space == Space::Register);
+                    self.says = by.filter(|_| self.front.abi.pools).and_then(|v| match self.front.argument(v.offset as u32) {
+                        Some((0, false)) => Some(false),
+                        Some((1, false)) => Some(true),
+                        _ => None,
+                    });
+                    self.gives()
+                } else {
+                    self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
+                    self.goes_on(Target::Pointer, Some(to), addr)
+                }
             }
             Go::Table(t) => {
                 let to = self.input(&last.ins[0], addr);
@@ -1324,10 +1492,25 @@ impl Build<'_> {
         }
     }
 
-    /// An address to go to without the bit that says which kind of code is there (MIPS).
+    /// Whether a value is where the function was called from, whichever way it got here.
+    fn goes_back(&self, v: Id, seen: &mut BTreeSet<Id>) -> bool {
+        let v = self.weave.s.resolve(v);
+        let n = self.weave.s.node(v);
+        match n.kind {
+            Kind::Entry(Loc::Reg(r)) => self.front.link.is_some_and(|l| inside(&l, r)),
+            Kind::Phi => !n.ins.is_empty() && (!seen.insert(v) || n.ins.iter().all(|i| self.goes_back(*i, seen))),
+            _ => false,
+        }
+    }
+
+    /// An address to go to without the bit that says which kind of code is there (MIPS, ARM), or,
+    /// where a pointer is to a function's description, that pointer.
     fn without_mode(&self, to: Id) -> Id {
         let s = &self.weave.s;
         let n = s.node(to);
+        if self.front.abi.described && n.kind == Kind::Load {
+            return s.resolve(n.ins[0]);
+        }
         let and = n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)));
         if and && s.constant(n.ins[1]).is_some_and(|c| crate::pcode::signed(c, n.size) == -2) { s.resolve(n.ins[0]) } else { to }
     }
@@ -1366,7 +1549,12 @@ impl Build<'_> {
     /// Whether the last instruction here that changes the result only copies another register.
     fn only_copies(&self, ops: &[Op]) -> bool {
         let sets = |o: &&Op| o.out.is_some_and(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
-        let Some(last) = ops.iter().rfind(sets) else { return false };
+        let Some(k) = ops.iter().rposition(|o| sets(&o)) else { return false };
+        let last = &ops[k];
+        // What's put there for a call isn't given back.
+        if self.front.abi.flags && ops[k..].iter().any(|o| matches!(o.code, OpCode::Call | OpCode::CallIndirect)) {
+            return false;
+        }
         // An argument read from the stack, with nothing looking at the register after.
         if self.front.abi.pushes > 0 && ops.iter().any(|o| o.addr == last.addr && o.code == OpCode::Load) {
             let reads = |o: &Op| o.ins.iter().any(|v| v.space == Space::Register && inside(&self.front.result, v.offset as u32));
@@ -1381,6 +1569,7 @@ impl Build<'_> {
         for _ in 0..8 {
             let from: Vec<&Varnode> = match o.code {
                 OpCode::Copy | OpCode::Int(IntOp::Extension(_)) => o.ins.iter().collect(),
+                OpCode::Int(IntOp::Bitwise(BoolOp::Or)) if o.ins[0] == o.ins[1] => vec![&o.ins[0]],
                 OpCode::Int(IntOp::Add | IntOp::Bitwise(BoolOp::Or)) if o.ins.iter().any(nothing) => o.ins.iter().filter(|v| !nothing(v)).collect(),
                 _ => return false,
             };
@@ -1447,6 +1636,11 @@ impl Build<'_> {
         let ins: Vec<Id> = o.ins.iter().map(|v| self.input(v, addr)).collect();
         let Some(out) = o.out else { return };
         let v = match o.code {
+            // The instruction compared them the other way round and kept that there was no borrow.
+            OpCode::Int(IntOp::LessThanOrEqual(s)) if self.front.abi.flags => {
+                let less = self.weave.put(Kind::Op(OpCode::Int(IntOp::LessThan(s))), vec![ins[1], ins[0]], out.size, addr);
+                self.weave.put(Kind::Op(OpCode::Bool(BoolOp::Negate)), vec![less], out.size, addr)
+            }
             OpCode::Load => self.load(ins[0], out.size, addr),
             OpCode::Int(IntOp::Bitwise(BoolOp::And)) if let Some(k) = self.aligned(&ins) => self.weave.put(Kind::Stack(k), Vec::new(), out.size, addr),
             // Told to round towards zero, which is how C makes a whole number.
@@ -1463,6 +1657,10 @@ impl Build<'_> {
             }
             Space::Register => {
                 let (l, k) = self.piece(out.offset as u32, out.size);
+                if let (Loc::Reg(r), true) = (l, self.front.abi.flags) {
+                    let widened = o.code == OpCode::Int(IntOp::Extension(IntSign::Unsigned));
+                    self.put.insert(r, o.ins.first().filter(|v| widened && v.size == 4).map_or(out.size, |v| v.size));
+                }
                 self.weave.set(l, k, v, addr);
             }
             Space::Ram => {
@@ -1513,6 +1711,10 @@ impl Build<'_> {
             Kind::Entry(Loc::Reg(e)) if self.front.small.iter().any(|g| g.0 == e) => {
                 self.weave.put(Kind::Const(u64::from(self.front.gp)), Vec::new(), size, addr)
             }
+            // Nobody puts anything in a register of flags for a function to find.
+            Kind::Entry(Loc::Reg(e)) if self.front.abi.flags && self.weave.s.node(v).size == 1 && self.front.lost(e) && !self.front.takes_in(e) => {
+                self.weave.put(Kind::Undef, Vec::new(), size, addr)
+            }
             _ => v,
         }
     }
@@ -1529,11 +1731,24 @@ impl Build<'_> {
                 let s = &self.weave.s;
                 let has = |o: &u64, t: &Id| *o <= v.offset && v.offset + u64::from(v.size) <= *o + u64::from(s.node(*t).size);
                 let found = self.temps[self.weave.here].iter().find(|(o, t)| has(o, t)).map(|(o, t)| (*o, s.resolve(*t), s.node(*t).size));
-                let Some((o, t, n)) = found else { return self.weave.put(Kind::Undef, Vec::new(), v.size, addr) };
+                let Some((o, t, n)) = found else { return self.met(v, addr) };
                 let k = (v.offset - o) as u32;
                 self.weave.part(t, if self.front.big { n - k - v.size } else { k }, v.size, addr)
             }
         }
+    }
+
+    /// A temporary that was made in more than one way through an instruction.
+    fn met(&mut self, v: &Varnode, addr: u32) -> Id {
+        let b = self.weave.here;
+        let preds = self.weave.s.blocks[b].preds.clone();
+        let ins: Option<Vec<Id>> = preds.iter().map(|p| self.temps[*p].get(&v.offset).copied()).collect();
+        let whole = ins.filter(|l| l.len() > 1 && l.iter().all(|i| self.weave.s.node(*i).size == v.size));
+        let Some(ins) = whole else { return self.weave.put(Kind::Undef, Vec::new(), v.size, addr) };
+        let phi = self.weave.s.raw(Kind::Phi, ins, v.size, addr, b as u32);
+        self.weave.s.blocks[b].phis.push(phi);
+        self.temps[b].insert(v.offset, phi);
+        phi
     }
 
     /// A slot, and how far above its lowest byte a piece of it is.
@@ -1554,8 +1769,13 @@ impl Build<'_> {
         let at = self.weave.s.resolve(at);
         // A slot of the table of addresses holds what a linker put there.
         if let Some(a) = self.weave.s.constant(at).map(|a| a as u32)
-            && size == self.front.abi.word
-            && self.image.section(a).is_some_and(|s| s.name == "addresses")
+            && size <= 8
+            && if self.front.abi.flags {
+                // Nor does a number kept among the code change, or one a fraction is read from.
+                self.image.is_fixed(a) && (self.front.abi.pools || !self.image.is_code(a)) || self.fraction && self.image.is_constant(a)
+            } else {
+                size == self.front.abi.word && self.image.section(a).is_some_and(|s| s.name == SLOTS)
+            }
             && let Some(v) = self.image.read(a, size as usize).and_then(|b| Order { big: self.front.big }.get(b, 0, size as u8))
         {
             return self.weave.put(Kind::Const(v), Vec::new(), size, addr);
@@ -1632,14 +1852,17 @@ impl Build<'_> {
             return None;
         }
         let v = self.weave.get(Loc::Reg(a), 0, w, addr);
-        if self.left(v, a, &mut BTreeSet::new()) {
+        // Something was put there since the last call, if only what it held at the entry.
+        let again = self.put.contains_key(&a) && matches!(self.weave.s.node(v).kind, Kind::Entry(_));
+        if !again && self.left(v, a, &mut BTreeSet::new()) {
             let own = self.handed.contains(&a) && matches!(self.weave.s.node(v).kind, Kind::Entry(_));
             return own.then_some(self.front.abi.address);
         }
         // A number of four bytes, whatever the register has room for.
         let n = self.weave.s.node(v);
         let low = match n.kind {
-            Kind::Const(c) => c >> 31 == 0,
+            // Where a register's halves have names, the one that's put there says how wide it is.
+            Kind::Const(c) => c >> 31 == 0 && self.put.get(&a) != Some(&8),
             Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => self.weave.s.node(n.ins[0]).size <= 4,
             // Widened with its sign, as nearly all are.
             _ if self.front.abi.address < w => !self.eight(v, 0),
@@ -1670,7 +1893,7 @@ impl Build<'_> {
         match n.kind {
             Kind::Undef => true,
             // The upper half of a result is seldom looked at.
-            Kind::Gave(l) if l == Loc::Reg(self.weave.s.regs.edx) => true,
+            Kind::Gave(l) if l == Loc::Reg(self.weave.s.regs.edx) => !self.front.abi.flags || l == Loc::Reg(r),
             // Nor is there a fraction where the function called isn't known to give one.
             Kind::Gave(l) if l == Loc::Reg(self.weave.s.regs.st0) && l != Loc::Reg(self.weave.s.regs.eax) => {
                 !matches!(&self.weave.s.node(n.ins[0]).kind, Kind::Call(c) if matches!(c.proto.gives, Gives::Real(_)))
@@ -1683,15 +1906,74 @@ impl Build<'_> {
         }
     }
 
+    /// Take out what registers of arguments hold for something else, going by an earlier call having
+    /// left nothing in one before them, or by nothing having looked at one that would be passed on.
+    /// Zero stands for one that's passed over so that the next number starts where it must.
+    fn only_given(&mut self, list: &[Reg], given: &mut Vec<Option<u32>>, to: Option<Id>, addr: u32) {
+        let held: Vec<Option<Id>> = list
+            .iter()
+            .map(|r| {
+                let (a, w) = whole(self.widths, *r);
+                self.widths.contains_key(&a).then(|| self.weave.get(Loc::Reg(a), 0, w, addr))
+            })
+            .collect();
+        let s = &self.weave.s;
+        let kind = |n: usize| held[n].map(|v| &s.node(v).kind);
+        let known = self.protos.get(&s.entry).map_or(0, |p| p.params.iter().filter(|a| !a.float).count());
+        for n in 0..given.len() {
+            if given[n].is_some() {
+                continue;
+            }
+            let pair = self.front.aligned && n % 2 == 1 && n + 2 < given.len() && given[n + 1].is_some() && given[n + 2].is_some();
+            if pair && matches!((held[n + 1], held[n + 2]), (Some(x), Some(y)) if self.one_number(x, y)) {
+                given[n] = Some(0);
+            } else if !matches!(kind(n), None | Some(Kind::Entry(_))) {
+                given.truncate(n);
+                return;
+            }
+        }
+        while let Some(last) = given.iter().rposition(Option::is_some) {
+            given.truncate(last + 1);
+            let Some(v) = held[last].map(|v| s.resolve(v)) else { break };
+            let gap = given.iter().enumerate().any(|(n, g)| g.is_none() && n >= known);
+            // Setting flags by it is no use of it.
+            let flags = |n: &Node| n.size == 1 && n.ins.get(1).is_none_or(|b| s.constant(*b) == Some(0));
+            let uses = |n: &Node| n.kind != Kind::Phi && !flags(n) && n.ins.iter().any(|i| s.resolve(*i) == v);
+            let busy = || s.nodes.iter().enumerate().any(|(k, n)| s.moved[k] == k as Id && uses(n));
+            if to.is_some_and(|t| s.resolve(t) == v) || gap && busy() {
+                given.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Whether two values may be the halves of one number.
+    fn one_number(&self, x: Id, y: Id) -> bool {
+        let s = &self.weave.s;
+        let (a, b) = (s.node(x), s.node(y));
+        match (&a.kind, &b.kind) {
+            (Kind::Op(OpCode::Subpiece), Kind::Op(OpCode::Subpiece)) => s.resolve(a.ins[0]) == s.resolve(b.ins[0]),
+            (Kind::Gave(_), Kind::Gave(_)) => a.ins == b.ins,
+            (Kind::Phi, Kind::Phi) => a.block == b.block,
+            (Kind::Load, Kind::Load) | (Kind::Const(_), Kind::Const(_)) => true,
+            _ => false,
+        }
+    }
+
     /// The arguments a call seems to have: registers something was put in, and the stack's places
     /// after them.
-    fn guess(&mut self, addr: u32, depth: i32) -> Vec<Param> {
+    fn guess(&mut self, to: Option<Id>, addr: u32, depth: i32) -> Vec<Param> {
         let f = self.front;
-        let ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
-        let floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
+        let mut ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
+        let mut floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
+        if f.abi.flags {
+            self.only_given(&f.ints, &mut ints, to, addr);
+            self.only_given(&f.floats, &mut floats, to, addr);
+        }
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
         let mut out: Vec<Param> = Vec::new();
-        for (n, w) in ints.iter().take(last(&ints)).enumerate() {
+        for (n, w) in ints.iter().take(last(&ints)).enumerate().filter(|(_, w)| **w != Some(0)) {
             out.push(Param { slot: f.slot(n, false), size: w.unwrap_or(f.abi.address), float: false });
         }
         for (n, w) in floats.iter().take(last(&floats)).enumerate() {
@@ -1747,6 +2029,10 @@ impl Build<'_> {
                 && let Some(next) = list.get(n + 1)
             {
                 let (x, y) = (self.register(r.0, word, addr), self.register(next.0, word, addr));
+                let n = self.weave.s.node(x);
+                if f.upper_first && n.kind == Kind::Op(OpCode::Subpiece) && self.weave.s.constant(n.ins[1]) == Some(4) {
+                    return self.weave.put(Kind::Op(OpCode::Piece), vec![x, y], 2 * word, addr);
+                }
                 return self.joined(x, y, addr);
             }
             let w = r.1.max(whole(self.widths, r).1).max(a.size);
@@ -1761,15 +2047,18 @@ impl Build<'_> {
     fn compute(&mut self, does: &Does, addr: u32) {
         let (f, word) = (self.front, self.front.abi.word);
         let (mut ins, mut n) = (Vec::new(), 0u32);
+        let fraction = matches!(does.op, OpCode::Float(_));
         for size in does.takes {
             let words = size.div_ceil(word);
-            n = n.next_multiple_of(words);
+            if !f.upper_first {
+                n = n.next_multiple_of(words);
+            }
             let at = f.ints.get(n as usize).map(|r| r.0);
             let next = f.ints.get(n as usize + 1).map(|r| r.0);
             ins.push(match (at, next) {
                 (Some(a), Some(b)) if words == 2 => {
                     let (x, y) = (self.register(a, word, addr), self.register(b, word, addr));
-                    self.joined(x, y, addr)
+                    if f.upper_first && fraction { self.weave.put(Kind::Op(OpCode::Piece), vec![x, y], 2 * word, addr) } else { self.joined(x, y, addr) }
                 }
                 (Some(a), _) => self.register(if f.big { a + word - size } else { a }, *size, addr),
                 _ => self.weave.put(Kind::Undef, Vec::new(), *size, addr),
@@ -1781,21 +2070,40 @@ impl Build<'_> {
             let v = self.weave.put(Kind::Undef, Vec::new(), *n, addr);
             self.weave.keep(Loc::Reg(*a), v);
         }
-        if does.order == Some(true) {
+        if does.turned {
             ins.reverse();
         }
-        let mut v = self.weave.put(Kind::Op(does.op), ins, if does.order.is_some() { 2 } else { does.gives }, addr);
-        if does.order.is_some() || does.gives < word {
-            v = self.weave.put(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))), vec![v], word, addr);
+        if does.unsigned {
+            ins = ins.into_iter().map(|i| self.weave.put(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))), vec![i], 8, addr)).collect();
         }
-        if does.gives > word {
+        let second = does.also.map(|o| self.weave.put(Kind::Op(o), ins.clone(), does.gives, addr));
+        let truth = matches!(does.op, OpCode::Float(FloatOp::Equal | FloatOp::NotEqual | FloatOp::LessThan | FloatOp::LessThanOrEqual));
+        let size = match (truth, does.order) {
+            (true, true) => 2,
+            (true, false) => 1,
+            _ => does.gives,
+        };
+        let mut v = self.weave.put(Kind::Op(does.op), ins, size, addr);
+        if size < word {
+            let sign = if truth && !does.order { IntSign::Unsigned } else { IntSign::Signed };
+            v = self.weave.put(Kind::Op(OpCode::Int(IntOp::Extension(sign))), vec![v], word, addr);
+        }
+        // Each result in as many registers as it needs, one after another.
+        let mut places = [Some(r.eax), Some(r.edx)].into_iter().flatten().chain(f.ints.iter().skip(2).map(|r| r.0));
+        for v in std::iter::once(v).chain(second) {
+            let Some(a) = places.next() else { break };
+            if does.gives <= word {
+                self.weave.keep(Loc::Reg(a), v);
+                continue;
+            }
             let (low, high) = (self.weave.part(v, 0, word, addr), self.weave.part(v, word, word, addr));
-            let (first, second) = if f.big { (high, low) } else { (low, high) };
-            self.weave.keep(Loc::Reg(r.eax), first);
-            self.weave.keep(Loc::Reg(r.edx), second);
-        } else {
-            self.weave.keep(Loc::Reg(r.eax), v);
+            let (first, last) = if f.big || f.upper_first && fraction { (high, low) } else { (low, high) };
+            self.weave.keep(Loc::Reg(a), first);
+            if let Some(b) = places.next() {
+                self.weave.keep(Loc::Reg(b), last);
+            }
         }
+        self.put.clear();
         self.fresh.clear();
     }
 
@@ -1855,7 +2163,7 @@ impl Build<'_> {
         };
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
         if proto.open {
-            let named = std::mem::replace(&mut proto.params, self.guess(addr, depth));
+            let named = std::mem::replace(&mut proto.params, self.guess(to, addr, depth));
             let have = proto.params.len();
             proto.params.extend(named.into_iter().skip(have));
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
@@ -1868,7 +2176,7 @@ impl Build<'_> {
         }
         let word = f.abi.word;
         if let Target::Direct(t) = target
-            && !tail
+            && (!tail || f.abi.flags)
             && let Some(does) = f.helpers.get(&t)
         {
             self.compute(does, addr);
@@ -1900,6 +2208,7 @@ impl Build<'_> {
             self.weave.keep(Loc::Reg(f.sp.0), v);
         }
         self.fresh.clear();
+        self.put.clear();
         id
     }
 
