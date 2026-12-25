@@ -645,7 +645,10 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 let _ = at_start.put_back();
             }
             *shown.borrow_mut() = Some(header());
-            let told = match sm::brief(folder, &next) {
+            // It has C now, though it had none when the round began: without this FDNY's
+            // sub_459350 was told its best was 169 of 201 and not shown it, and went back to 118.
+            let in_place = sm::Next { in_c: next.in_c || now.is_some(), ..next.clone() };
+            let told = match sm::brief(folder, &in_place) {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
                     b.next.score = now.as_ref().map(|(s, _)| *s);
