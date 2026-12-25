@@ -536,6 +536,7 @@ impl Front {
                 loosely: BTreeSet::new(),
                 loose: &code.loose,
                 handed: how.handed,
+                kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
                 saves: BTreeSet::new(),
@@ -1532,6 +1533,8 @@ struct Build<'a> {
     loose: &'a BTreeSet<u32>,
     /// Registers of arguments that calls are given as they came.
     handed: &'a BTreeSet<u32>,
+    /// Calls, each with a register that's read after it: not one of its arguments.
+    kept_past: BTreeSet<(u32, u32)>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
     /// Slots of arguments for calls.
@@ -2069,7 +2072,12 @@ impl Build<'_> {
     /// after them.
     fn guess(&mut self, addr: u32, depth: i32) -> Vec<Param> {
         let f = self.front;
-        let ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
+        let mut ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
+        if f.abi.spares {
+            // One after another, up to the first that isn't one.
+            let end = (0..ints.len()).find(|n| ints[*n].is_none() || self.kept_past.contains(&(addr, f.ints[*n].0)));
+            ints.truncate(end.unwrap_or(ints.len()));
+        }
         let floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
         let mut out: Vec<Param> = Vec::new();
@@ -2085,7 +2093,7 @@ impl Build<'_> {
             }
         }
         let first = out.len();
-        if out.len() >= f.ints.len() {
+        if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
             // As the callee sees it, and as this function does.
             let mut k = f.past();
             while self.fresh.contains_key(&(k - f.base() + depth)) && !self.weave.object_at(k - f.base() + depth) && out.len() < 24 {
@@ -2515,8 +2523,10 @@ impl Build<'_> {
                 ins.push(self.passed(&a, depth, addr));
             }
         }
+        let passed = proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count();
         let id = self.weave.effect(Kind::Call(Box::new(Callee { target, proto, slot: None, helper: None })), ins, word, addr);
         let r = self.weave.s.regs;
+        let spared = |a: u32| f.abi.spares && a != r.eax && f.argument(a).is_some_and(|(n, float)| !float && n >= passed);
         let changed = match target {
             Target::Direct(t) => self.changes.and_then(|c| c.get(&t)),
             _ => None,
@@ -2535,7 +2545,7 @@ impl Build<'_> {
                 }
             }
         }
-        for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n)) {
+        for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n) && !spared(**a)) {
             let gave = [r.eax, r.edx, r.st0].contains(a);
             let v = if gave { self.weave.put(Kind::Gave(Loc::Reg(*a)), vec![id], *n, addr) } else { self.weave.put(Kind::Undef, Vec::new(), *n, addr) };
             self.weave.keep(Loc::Reg(*a), v);

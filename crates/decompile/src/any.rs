@@ -62,6 +62,11 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 }
 
 impl Any {
+    /// The calling convention's name.
+    pub fn convention(&self) -> &'static str {
+        self.front.abi.name
+    }
+
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { laid.convention.unwrap_or(mode(&laid)) };
         let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
@@ -94,7 +99,7 @@ impl Any {
         front.nops = wide && language.habits.plain && code.any(|c| c.ends_with(&[0x90, 0x5d, 0xc3]) || c.ends_with(&[0x90, 0xc9, 0xc3]));
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
-        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
+        program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
         loop {
             let mut more = BTreeSet::new();
             for f in program.functions.values() {
