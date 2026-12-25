@@ -1,0 +1,220 @@
+//! Jumps as the compiler had them before its assembler filled the instruction after each: a jump
+//! that takes its target's first instruction along goes to that instruction, and the checks around
+//! a division are part of the division.
+
+use crate::image::Image;
+use crate::pcode::{BoolOp, IntOp, IntSign, Lifter, Op, OpCode, Space, Varnode};
+
+/// Whether a word is the trap taken when a number is divided by zero, or too big a quotient:
+/// `break` or `teq` with one of the two codes, wherever the assembler puts it.
+fn check(w: u32) -> bool {
+    let codes = (w >> 16 & 0x3ff, w >> 6 & 0x3ff);
+    match w & 0xfc00_003f {
+        0x0d => matches!(codes, (6 | 7, 0) | (0, 6 | 7)),
+        0x34 => matches!(codes.1, 6 | 7),
+        _ => false,
+    }
+}
+
+fn leaves(o: &Op) -> bool {
+    matches!(o.code, OpCode::Branch | OpCode::BranchConditional | OpCode::BranchIndirect | OpCode::Return | OpCode::Call | OpCode::CallIndirect)
+}
+
+fn target(o: &Op) -> Option<u32> {
+    o.ins.first().filter(|v| v.space == Space::Ram).map(|v| v.offset as u32)
+}
+
+/// Whether an instruction done twice in a row does what it does once.
+fn twice(ops: &[Op]) -> bool {
+    let quiet = |o: &Op| !leaves(o) && o.code != OpCode::Store && !matches!(o.code, OpCode::Pseudo(_));
+    let reads = |r: &Varnode| ops.iter().flat_map(|o| &o.ins).any(|v| v.space == Space::Register && v.offset == r.offset);
+    ops.iter().all(quiet) && !ops.iter().filter_map(|o| o.out.as_ref()).filter(|v| v.space == Space::Register).any(reads)
+}
+
+/// Rewrite the operations of the instruction at `at`, `n` bytes with the one that goes with it.
+pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n: u32) {
+    let Some(delay) = lifter.processor.delay else { return };
+    if delay == 4 {
+        if image.u32(at).is_some_and(check) {
+            ops.clear();
+            return;
+        }
+        // The jump past the trap.
+        for (k, o) in ops.iter().enumerate() {
+            let Some(to) = target(o).filter(|t| (at + 8..=at + 20).contains(t)) else { continue };
+            if !image.u32(to - 4).is_some_and(check) {
+                continue;
+            }
+            if to == at + 8 {
+                // The trap is what goes with the jump.
+                ops.clear();
+            } else if o.code == OpCode::BranchConditional {
+                ops.remove(k);
+            }
+            return;
+        }
+    }
+    // Taken or not, the instruction with it is done; doing it once more changes nothing when it
+    // reads nothing it writes. So a jump past its target's first may go to that.
+    let along = |a: u32| image.from(a).and_then(|b| b.get(..delay as usize));
+    // Whether what's in front of a target is the instruction that goes with this jump.
+    let moved = |to: u32| to != at + n && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay));
+    if n == 2 * delay
+        && let Some(o) = ops.last_mut().filter(|o| o.code == OpCode::BranchConditional)
+        && let Some(to) = target(o).filter(|t| moved(*t))
+        && let Ok((own, _)) = lifter.lift(image.from(at + delay).unwrap_or_default(), u64::from(at + delay))
+        && !own.is_empty()
+        && twice(&own)
+    {
+        if let Some(v) = o.ins.first_mut() {
+            v.offset = u64::from(to - delay);
+        }
+        return;
+    }
+    if n != 2 * delay || !ops.last().is_some_and(|o| o.code == OpCode::Branch) {
+        return;
+    }
+    let Some(to) = ops.last().and_then(target) else { return };
+    let test = ops.iter().position(leaves).unwrap_or(0);
+    let last = ops.len() - 1;
+    let (from, likely) = match ops[test].code {
+        OpCode::BranchConditional if test < last => (test + 1, true),
+        OpCode::Branch if test == last => (0, false),
+        _ => return,
+    };
+    if moved(to) && from < last && (likely || lifter.shares.get() || to < at) {
+        ops.drain(from..last);
+        if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
+            v.offset = u64::from(to - delay);
+        }
+    }
+    if !likely || ops[test].ins.first().is_none_or(|v| v.space != Space::Ram) || ops.len() != test + 2 {
+        return;
+    }
+    // "Not taken unless" with nothing between is a plain conditional jump.
+    let (Some(cond), Some(there)) = (ops[test].ins.get(1).copied(), ops[test + 1].ins.first().copied()) else { return };
+    let not = ops[..test].iter().rposition(|o| o.out == Some(cond) && o.code == OpCode::Bool(BoolOp::Negate));
+    let cond = match not {
+        Some(k) => ops[k].ins[0],
+        None => {
+            let made = Varnode { space: Space::Unique, offset: u64::MAX - 0xff, size: 1 };
+            ops.insert(test, Op { addr: ops[test].addr, code: OpCode::Bool(BoolOp::Negate), out: Some(made), ins: vec![cond] });
+            made
+        }
+    };
+    ops.pop();
+    if let Some(o) = ops.last_mut() {
+        o.ins = vec![there, cond];
+    }
+}
+
+/// A MIPS register by its number.
+fn register(lifter: &Lifter, n: u32) -> Option<Varnode> {
+    const NAMES: [&str; 32] = [
+        "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8",
+        "t9", "k0", "k1", "gp", "sp", "s8", "ra",
+    ];
+    lifter.register(NAMES.get(n as usize)?)
+}
+
+const fn unique(k: u64, size: u32) -> Varnode {
+    Varnode { space: Space::Unique, offset: u64::MAX - 0xfff + 0x10 * k, size }
+}
+
+const fn number(v: u64, size: u32) -> Varnode {
+    Varnode { space: Space::Const, offset: v, size }
+}
+
+/// What one of a pair of instructions that load or store a number at any address does: the second
+/// does all of it, the first nothing. `None` when it's no such instruction, or alone.
+pub fn unaligned(image: &Image, lifter: &Lifter, at: u32, (from, to): (u32, u32)) -> Option<Vec<Op>> {
+    let w = image.u32(at)?;
+    // The other of the two, how many bytes they do together, and whether they store.
+    let (other, size, store) = match w >> 26 {
+        0x22 => (0x26, 4, false),
+        0x26 => (0x22, 4, false),
+        0x2a => (0x2e, 4, true),
+        0x2e => (0x2a, 4, true),
+        0x1a => (0x1b, 8, false),
+        0x1b => (0x1a, 8, false),
+        0x2c => (0x2d, 8, true),
+        0x2d => (0x2c, 8, true),
+        _ => return None,
+    };
+    let low = |w: u32| w as i16 as i32;
+    let last = size as i32 - 1;
+    let pair = |x: u32| x >> 26 == other && (x ^ w) & 0x03ff_0000 == 0 && (low(x) - low(w)).abs() == last;
+    let near = |a: u32| (from..to).contains(&a) && image.u32(a).is_some_and(pair);
+    let gap = 24;
+    let before = (1..gap).map(|k| at.wrapping_sub(4 * k)).find(|a| near(*a));
+    let after = (1..gap).map(|k| at + 4 * k).find(|a| near(*a));
+    let second = match (before, after) {
+        (Some(b), Some(a)) => at - b <= a - at,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => return None,
+    };
+    if !second {
+        return Some(Vec::new());
+    }
+    let start = low(w).min(low(image.u32(before?)?));
+    let (base, rt) = (register(lifter, w >> 21 & 31)?, register(lifter, w >> 16 & 31)?);
+    let addr = u64::from(at);
+    let part = |v: Varnode, size: u32| Varnode { offset: if lifter.processor.big_endian { v.offset + u64::from(v.size - size) } else { v.offset }, size, ..v };
+    let place = unique(0, 4);
+    let mut out = vec![Op { addr, code: OpCode::Int(IntOp::Add), out: Some(place), ins: vec![part(base, 4), number(u64::from(start as u32), 4)] }];
+    if store {
+        out.push(Op { addr, code: OpCode::Store, out: None, ins: vec![place, part(rt, size)] });
+    } else if rt.size > size {
+        out.push(Op { addr, code: OpCode::Load, out: Some(unique(1, size)), ins: vec![place] });
+        out.push(Op { addr, code: OpCode::Int(IntOp::Extension(IntSign::Signed)), out: Some(rt), ins: vec![unique(1, size)] });
+    } else {
+        out.push(Op { addr, code: OpCode::Load, out: Some(rt), ins: vec![place] });
+    }
+    Some(out)
+}
+
+/// The PSP's instructions for the greater and the less of two numbers. MIPS32, whose definition is
+/// used for it, has none with those codes.
+pub fn greater(image: &Image, lifter: &Lifter, at: u32) -> Option<Vec<Op>> {
+    let w = image.u32(at)?;
+    let less = match w & 0xfc00_07ff {
+        0x2c => false,
+        0x2d => true,
+        _ => return None,
+    };
+    if lifter.processor.word != 4 || lifter.processor.name != "mipsel" {
+        return None;
+    }
+    let get = |n: u32| if n == 0 { Some(number(0, 4)) } else { register(lifter, n) };
+    let (a, b, d) = (get(w >> 21 & 31)?, get(w >> 16 & 31)?, register(lifter, w >> 11 & 31)?);
+    let addr = u64::from(at);
+    let (x, y, no) = (unique(0, 4), unique(1, 4), unique(2, 1));
+    let sides = if less { vec![x, y] } else { vec![y, x] };
+    // Both are read before the result is written, which may be one of them.
+    Some(vec![
+        Op { addr, code: OpCode::Copy, out: Some(x), ins: vec![a] },
+        Op { addr, code: OpCode::Copy, out: Some(y), ins: vec![b] },
+        Op { addr, code: OpCode::Copy, out: Some(d), ins: vec![x] },
+        Op { addr, code: OpCode::Int(IntOp::LessThanOrEqual(IntSign::Signed)), out: Some(no), ins: sides },
+        Op { addr, code: OpCode::BranchConditional, out: None, ins: vec![number(2, 4), no] },
+        Op { addr, code: OpCode::Copy, out: Some(d), ins: vec![y] },
+    ])
+}
+
+/// Put other operations in place of those of the instruction at `a`, which is the one at `at` or
+/// goes along with it.
+pub fn instead(image: &Image, lifter: &Lifter, a: u32, at: u32, ops: &mut Vec<Op>, new: &[Op]) {
+    if a == at {
+        *ops = new.to_vec();
+        return;
+    }
+    let Ok((old, _)) = lifter.lift(image.from(a).unwrap_or_default(), u64::from(a)) else { return };
+    let codes = |l: &[Op]| l.iter().map(|o| o.code).collect::<Vec<_>>();
+    let Some(k) = (0..=ops.len().saturating_sub(old.len())).find(|k| !old.is_empty() && codes(&ops[*k..k + old.len()]) == codes(&old)) else { return };
+    let new = new.iter().cloned().map(|mut o| {
+        o.addr = u64::from(at);
+        o
+    });
+    ops.splice(k..k + old.len(), new);
+}

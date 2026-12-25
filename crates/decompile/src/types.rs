@@ -4,7 +4,6 @@
 //! read back) point to the same kind of thing. What's read and written through all of them are that
 //! thing's fields, and the member functions called on them are its members.
 
-use crate::known::What;
 use crate::language::Language;
 use crate::program::Program;
 use crate::tree::{Bin, Call, Expr, Role, Source, Stmt, Ty, Var, Who, each_expr, each_stmt};
@@ -32,10 +31,6 @@ struct Node {
     holds: BTreeMap<i32, usize>,
     /// Not a pointer: small numbers are put there.
     number: bool,
-    /// Counted with: multiplied, compared with a number, set from a smaller one.
-    counts: bool,
-    /// Places in it whose address is worked out.
-    marks: BTreeSet<i32>,
     /// Its table of virtual functions.
     table: Option<u32>,
 }
@@ -123,8 +118,6 @@ impl Graph {
             let old = std::mem::take(&mut self.nodes[b]);
             self.nodes[a].table = self.nodes[a].table.or(old.table);
             self.nodes[a].number |= old.number;
-            self.nodes[a].counts |= old.counts;
-            self.nodes[a].marks.extend(old.marks);
             for (k, n) in old.uses {
                 *self.nodes[a].uses.entry(k).or_default() += n;
             }
@@ -244,11 +237,6 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// What's at an address nothing looks at.
-    fn bytes() -> Self {
-        Self { name: String::new(), fields: BTreeMap::from([(0, Field { ty: Ty::Int(1, true), to: None })]), plain: Some(Ty::Int(1, true)) }
-    }
-
     /// How a pointer to it is declared.
     pub fn pointer(&self, l: &Language) -> String {
         self.plain.map_or_else(|| format!("{}*", self.name), |t| format!("{}*", l.name(t)))
@@ -321,10 +309,10 @@ pub struct Types {
     args: HashMap<(u32, u32), usize>,
     gives: HashMap<u32, usize>,
     globals: HashMap<u32, usize>,
-    /// What each variable that holds an address points to.
-    plain: HashMap<(u32, Var), usize>,
     /// How many bytes an address has.
     word: u32,
+    /// A place on the stack with one number in it is that number, not a structure.
+    pub single: bool,
     /// Members of a class, and the layout that is it.
     members: HashMap<u32, usize>,
 }
@@ -417,10 +405,10 @@ impl Types {
                         *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
                     }
                 }
-                // What's compared is of one kind.
-                Expr::Bin(Bin::Eq | Bin::Ne | Bin::Sub, a, b) if p.wide && a.ty(&s.vars).size() == g.word && b.ty(&s.vars).size() == g.word => {
-                    let (a, b) = (g.of(a, s, &own), g.of(b, s, &own));
-                    same(&mut inside, a, b);
+                // What's compared with a pointer points to the same.
+                Expr::Bin(o, a, b) if p.plain && o.compares() && !matches!(**a, Expr::Num(..)) && !matches!(**b, Expr::Num(..)) => {
+                    let (x, y) = (g.of(a, s, &own), g.of(b, s, &own));
+                    same(&mut inside, x, y);
                 }
                 Expr::Call(c) => {
                     let Some(at) = callee(c) else { return };
@@ -444,72 +432,10 @@ impl Types {
         for (.., a, b) in calls {
             g.join(a, b);
         }
-        if p.wide {
-            let mut counted = Vec::new();
-            for s in sources {
-                counts(&mut g, p, s, &own, &mut counted);
-            }
-            for i in counted {
-                let i = g.find(i);
-                g.nodes[i].counts = true;
-            }
-            for s in sources {
-                each_expr(&s.body, &mut |e| {
-                    if let (x, k @ 1..0x1_0000) = apart(e)
-                        && let Some((i, j @ 0..0x1_0000)) = g.of(x, s, &own)
-                    {
-                        let i = g.find(i);
-                        g.nodes[i].marks.insert(j + k);
-                    }
-                });
-                // One that moves on isn't looking at a place further in.
-                each_stmt(&s.body, &mut |x| {
-                    if let Stmt::Set(v, e) = x
-                        && let (Expr::Var(w), k) = apart(e)
-                        && w == v
-                    {
-                        let i = g.id(Term::Var(s.entry, *v));
-                        let i = g.find(i);
-                        g.nodes[i].marks.remove(&k);
-                    }
-                });
-            }
-        }
-        let mut given: BTreeMap<(u32, u32), bool> = BTreeMap::new();
-        if p.wide {
-            // What functions outside take is only known from what they're given.
-            for s in sources {
-                let number = |e: &Expr| match e {
-                    Expr::Num(n, _) => *n != 0,
-                    Expr::Cast(_, x) => !x.is_address() && x.ty(&s.vars).size() < 8,
-                    Expr::Un(..) => true,
-                    Expr::Bin(o, ..) => !matches!(o, Bin::Add | Bin::Sub),
-                    _ => false,
-                };
-                each_expr(&s.body, &mut |e| {
-                    if let Expr::Call(c) = e
-                        && let Some(at) = callee(c).filter(|a| !own.contains(a))
-                    {
-                        for (k, a) in c.args.iter().enumerate() {
-                            let address = a.is_address() || a.ty(&s.vars).size() == 8 && !a.ty(&s.vars).is_float();
-                            let counted = !address || number(a) || g.of(a, s, &own).is_some_and(|(i, _)| g.nodes[g.find(i)].counts);
-                            *given.entry((at, k as u32)).or_insert(true) &= !counted;
-                        }
-                    }
-                });
-            }
-        }
-        let mut out = Self::frozen(&g, sources, p.wide);
-        if given.values().any(|g| *g) {
-            let l = out.layouts.len();
-            out.layouts.push(Layout::bytes());
-            out.args.extend(given.into_iter().filter(|g| g.1).map(|(k, _)| (k, l)));
-        }
-        out
+        Self::frozen(&g, sources)
     }
 
-    /// `addresses`: what's as wide as an address and never counted with is taken to be one.
-    fn frozen(g: &Graph, sources: &[Source], addresses: bool) -> Self {
+    fn frozen(g: &Graph, sources: &[Source]) -> Self {
         let mut out = Self { word: g.word, ..Self::default() };
         // Each class goes by its first member's address, a structure by the first that points to it.
         let mut names: BTreeMap<usize, (bool, u32)> = BTreeMap::new();
@@ -527,12 +453,7 @@ impl Types {
         }
         let mut index: HashMap<usize, usize> = HashMap::new();
         let mut taken: BTreeMap<String, u32> = BTreeMap::new();
-        let bytes = Layout::bytes();
         for i in 0..g.up.len() {
-            if addresses && g.find(i) == i && g.nodes[i].uses.is_empty() && !g.nodes[i].number && !g.nodes[i].counts {
-                index.insert(i, out.layouts.len());
-                out.layouts.push(bytes.clone());
-            }
             if g.find(i) != i || g.nodes[i].uses.is_empty() {
                 continue;
             }
@@ -543,14 +464,7 @@ impl Types {
             if *n > 1 {
                 name.push_str(&format!("_{n}"));
             }
-            let mut uses = g.nodes[i].uses.clone();
-            if addresses {
-                // A place that only its address is used of has something in it all the same.
-                let new = |k: &&i32| !uses.keys().any(|(j, t)| (*j..*j + t.size() as i32).contains(*k));
-                let marks: Vec<i32> = g.nodes[i].marks.iter().filter(new).copied().collect();
-                uses.extend(marks.into_iter().map(|k| ((k, Ty::Int(1, true)), 0)));
-            }
-            let l = Layout::of(name, &uses, class);
+            let l = Layout::of(name, &g.nodes[i].uses, class);
             if !l.fields.is_empty() {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(l);
@@ -571,9 +485,6 @@ impl Types {
         for (t, i) in order {
             let Some(l) = index.get(&i).copied() else { continue };
             match t {
-                Term::Var(a, v) => {
-                    out.plain.insert((*a, *v), l);
-                }
                 Term::Arg(a, k) => {
                     out.args.insert((*a, *k), l);
                 }
@@ -592,11 +503,6 @@ impl Types {
             }
         }
         out
-    }
-
-    /// What a function gives a pointer to.
-    pub fn given(&self, at: u32) -> Option<usize> {
-        self.gives.get(&at).copied()
     }
 
     pub fn arg(&self, at: u32, k: usize) -> Option<usize> {
@@ -618,15 +524,6 @@ impl Types {
             }
         }
         l.spread();
-        for (v, x) in s.vars.iter().enumerate() {
-            if x.role == Role::Local
-                && x.ty.size() == self.word
-                && !x.ty.is_float()
-                && let Some(k) = self.plain.get(&(s.entry, v))
-            {
-                l.vars.entry(v).or_insert(*k);
-            }
-        }
         // Those left are known only by what's done through them here.
         let mut uses: BTreeMap<Var, BTreeMap<(i32, Ty), u32>> = BTreeMap::new();
         let mut note = |t: Ty, a: &Expr| {
@@ -652,7 +549,7 @@ impl Types {
             let object = s.vars.get(v).is_some_and(|s| matches!(s.role, Role::Object(_)));
             let pointer = s.vars.get(v).is_some_and(|s| s.role == Role::Local);
             if (object || pointer) && !l.vars.contains_key(&v) {
-                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object);
+                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object && !self.single);
                 if !made.fields.is_empty() {
                     l.vars.insert(v, self.layouts.len() + more.len());
                     more.push(made);
@@ -671,7 +568,7 @@ impl Types {
             Expr::This => self.class(s.entry),
             Expr::Global(a) => self.globals.get(a).copied(),
             Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
-            Expr::Call(c) => self.gives.get(&callee(c)?).copied().filter(|_| self.word == 4 || c.gives.size() == self.word),
+            Expr::Call(c) => self.gives.get(&callee(c)?).copied(),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
                     return vars.get(&v).copied();
@@ -695,66 +592,6 @@ impl Types {
     pub fn layout<'a>(&'a self, l: usize, more: &'a [Layout]) -> Option<&'a Layout> {
         self.layouts.get(l).or_else(|| more.get(l.checked_sub(self.layouts.len())?))
     }
-}
-
-/// What's counted with, so isn't an address, however many bytes it has.
-fn counts(g: &mut Graph, p: &Program, s: &Source, own: &BTreeSet<u32>, out: &mut Vec<usize>) {
-    let word = g.word;
-    let library = |c: &Call| callee(c).and_then(|at| crate::known::known(p.names.get(&at)?, word, word));
-    // Something only a number is.
-    let number = |e: &Expr| match e {
-        Expr::Num(n, _) => *n != 0,
-        Expr::Cast(t, x) => !t.is_float() && !x.is_address() && x.ty(&s.vars).size() < word,
-        Expr::Un(..) => true,
-        Expr::Bin(o, a, b) => !matches!(o, Bin::Add | Bin::Sub) || matches!((&**a, &**b), (Expr::Cast(_, x), Expr::Cast(_, y)) if !x.is_address() && !y.is_address()),
-        Expr::Call(c) => library(c).is_some_and(|k| matches!(k.gives, What::Int(_))),
-        _ => false,
-    };
-    let mut note = |g: &mut Graph, e: &Expr| {
-        if e.ty(&s.vars).size() == word
-            && let Some((i, 0)) = g.of(e, s, own)
-        {
-            out.push(i);
-        }
-    };
-    each_stmt(&s.body, &mut |x| match x {
-        Stmt::Set(v, e) if number(e) => note(g, &Expr::Var(*v)),
-        // Counted up, with nothing looked at there.
-        Stmt::Set(v, Expr::Bin(Bin::Add | Bin::Sub, a, b)) if **a == Expr::Var(*v) && matches!(**b, Expr::Num(..)) => note(g, &Expr::Var(*v)),
-        Stmt::Store(t, a, e, _) if t.size() == word && !t.is_float() => {
-            let there = Expr::At(*t, Box::new(a.clone()));
-            let up = matches!(e, Expr::Bin(Bin::Add | Bin::Sub, x, y) if **x == there && matches!(**y, Expr::Num(..)));
-            if number(e) || up {
-                note(g, &there);
-            }
-        }
-        Stmt::Return(Some(e)) if number(e) => {
-            let i = g.id(Term::Gives(s.entry));
-            g.nodes[i].counts = true;
-        }
-        _ => {}
-    });
-    each_expr(&s.body, &mut |e| match e {
-        Expr::Bin(o, a, b) => {
-            let signed = matches!(o, Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) && matches!(crate::tree::together(a.ty(&s.vars), b.ty(&s.vars)), Ty::Int(_, true));
-            let counted = signed || !(o.compares() || matches!(o, Bin::Add | Bin::Sub | Bin::Both | Bin::Either));
-            for (x, y) in [(a, b), (b, a)] {
-                if counted || o.compares() && number(y) {
-                    note(g, x);
-                }
-            }
-        }
-        Expr::Cast(t, a) if t.size() < word || t.is_float() => note(g, a),
-        Expr::Un(o, a) if *o != crate::tree::Un::No => note(g, a),
-        Expr::Call(c) => {
-            for (k, a) in library(c).iter().flat_map(|k| &k.params).zip(&c.args) {
-                if !matches!(k, What::Pointer(_)) {
-                    note(g, a);
-                }
-            }
-        }
-        _ => {}
-    });
 }
 
 /// The place an address starts from.

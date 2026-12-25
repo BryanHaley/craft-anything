@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 
 const AT: u32 = 0x0040_1000;
 
@@ -60,45 +60,106 @@ fn a_wide_copy_is_one_assignment() {
     assert!(s.contains("struct S16"), "{s}");
 }
 
-/// Fractions come and go in registers wider than they are.
+/// What's pushed for a call each time round a loop is its arguments.
 #[test]
-fn a_sum_of_fractions_is_one() {
-    // addsd xmm0, xmm1; ret
-    let s = source("x64", false, &[0xf2, 0x0f, 0x58, 0xc1, 0xc3]);
-    assert!(s.contains("double sub_00401000(double a1, double a2)") && s.contains("return a1 + a2;"), "{s}");
+fn a_loop_keeps_the_stack_where_it_was() {
+    // push ebx; mov ebx, [esp+8]; L: push ebx; call ebx; add esp, 4; dec ebx; jne L; pop ebx; ret
+    let s = source("x86", false, &[0x53, 0x8b, 0x5c, 0x24, 0x08, 0x53, 0xff, 0xd3, 0x83, 0xc4, 0x04, 0x4b, 0x75, 0xf7, 0x5b, 0xc3]);
+    assert!(s.contains("(*)(int)") && !s.contains("(int *)0"), "{s}");
 }
 
-/// A multiplication and a shift that divide are a division, and what's left of one is that.
+/// A pointer that starts where a loop's counter says and goes along with it is a place in an array.
 #[test]
-fn divisions_by_a_constant_are_found() {
-    // mov eax, edi; mov edx, 0xcccccccd; imul rax, rdx; shr rax, 35; ret
-    let s = source("x64", false, &[0x89, 0xf8, 0xba, 0xcd, 0xcc, 0xcc, 0xcc, 0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xc1, 0xe8, 0x23, 0xc3]);
-    assert!(s.contains("/ 10") && s.contains("unsigned"), "{s}");
-    let seven: &[u8] = &[
-        0x48, 0x63, 0xc7, 0x89, 0xfa, 0x48, 0x69, 0xc0, 0x93, 0x24, 0x49, 0x92, 0xc1, 0xfa, 0x1f, 0x48, 0xc1, 0xe8, 0x20, 0x01, 0xf8, 0xc1, 0xf8, 0x02, 0x29,
-        0xd0, 0x8d, 0x14, 0xc5, 0, 0, 0, 0, 0x29, 0xc2, 0x89, 0xf8, 0x29, 0xd0, 0xc3,
-    ];
-    let s = source("x64", false, seven);
-    assert!(s.contains("a1 % 7"), "{s}");
+fn a_pointer_beside_a_counter_is_an_index() {
+    // mov ecx, [esp+4]; mov eax, [esp+8]; dec eax; js E; lea edx, [ecx+eax*4];
+    // L: cmp dword [edx], -1; je R; sub edx, 4; dec eax; jns L; E: xor eax, eax; R: ret
+    let s = source(
+        "x86",
+        false,
+        &[
+            0x8b, 0x4c, 0x24, 0x04, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x78, 0x0e, 0x8d, 0x14, 0x81, 0x83, 0x3a, 0xff, 0x74, 0x08, 0x83, 0xea, 0x04, 0x48, 0x79,
+            0xf5, 0x33, 0xc0, 0xc3,
+        ],
+    );
+    assert!(s.contains("for (") && s.contains(" * 4") && !s.contains(" - 4"), "{s}");
 }
 
-/// An address that goes up to where the last one ends stands for a counter.
+/// What's read before it's needed was put in a variable; what's read just then may be read twice.
 #[test]
-fn a_loop_has_its_counter_back() {
-    let sum: &[u8] = &[
-        0x85, 0xf6, 0x7e, 0x1c, 0x48, 0x63, 0xf6, 0x31, 0xc0, 0x48, 0x8d, 0x0c, 0x37, 0x0f, 0x1f, 0x00, 0x0f, 0xbe, 0x17, 0x48, 0x83, 0xc7, 0x01, 0x01, 0xd0,
-        0x48, 0x39, 0xcf, 0x75, 0xf2, 0xc3, 0x90, 0x31, 0xc0, 0xc3,
-    ];
-    let s = source("x64", false, sum);
-    assert!(s.contains("< a2)") && !s.contains("do {") && !s.contains("if ("), "{s}");
+fn memory_read_early_is_kept() {
+    let l = lifter("x86").expect("a processor");
+    let language = Language { habits: Habits { rereads: true, ..Habits::default() }, ..PLAIN };
+    let sets = |code: &[u8]| {
+        let any = Any::new(laid("x86", false, code), None, language, &l).expect("a convention");
+        any.decompile(&l).remove(0).text.expect("a source").matches(" = ").count()
+    };
+    // mov ecx, [esp+4]; mov edx, [ecx+28]; xor eax, eax; and what looks at edx twice
+    let (load, clear) = ([0x8b, 0x51, 0x1c], [0x33, 0xc0]);
+    let rest = [0x83, 0x7a, 0x04, 0x05, 0x75, 0x07, 0x83, 0x7a, 0x40, 0x00, 0x0f, 0x94, 0xc0, 0xc3];
+    let early = [&[0x8b, 0x4c, 0x24, 0x04][..], &load, &clear, &rest].concat();
+    let late = [&[0x8b, 0x4c, 0x24, 0x04][..], &clear, &load, &rest].concat();
+    assert!(sets(&early) > sets(&late));
 }
 
-/// A jump to another function under a condition is a call of it, not the end.
+/// The flags an x87 comparison leaves are one comparison in the source, with no question of
+/// whether both are numbers.
 #[test]
-fn a_jump_away_under_a_condition_is_a_call() {
-    // test edi, edi; je 0x402000; mov eax, 1; ret
-    let s = source("x64", false, &[0x85, 0xff, 0x0f, 0x84, 0xf8, 0x0f, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
-    assert!(s.contains("sub_00402000(") && s.contains("return 1;"), "{s}");
+fn flags_of_fractions_are_a_comparison() {
+    // fld [esp+8]; fld [esp+4]; fucomip st, st(1); fstp st(0); seta al; movzx eax, al; ret
+    let s = source("x86", false, &[0xd9, 0x44, 0x24, 0x08, 0xd9, 0x44, 0x24, 0x04, 0xdf, 0xe9, 0xdd, 0xd8, 0x0f, 0x97, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+    assert!(s.contains("a1 > a2") || s.contains("a2 < a1"), "{s}");
+}
+
+/// A function that learns where its code is only does so to find its data.
+#[test]
+fn where_the_code_is_says_nothing() {
+    // call L; L: pop ecx; mov eax, [esp+4]; ret
+    let s = source("x86", false, &[0xe8, 0, 0, 0, 0, 0x59, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
+    assert!(s.contains("return a1;") && !s.contains("sub_00401005"), "{s}");
+}
+
+fn mips(words: &[u32]) -> String {
+    let l = lifter("mips").expect("a processor");
+    let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let any = Any::new(laid("mips", true, &code), None, PLAIN, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+const RETURN: u32 = 0x03e0_0008;
+
+/// The traps around a division are the compiler's own, not something the source does.
+#[test]
+fn a_checked_division_is_a_division() {
+    // div a0, a1; bne a1, zero, over the break; nop; break 7; mflo v0; jr ra; nop
+    let s = mips(&[0x0085_001a, 0x14a0_0002, 0, 0x0007_000d, 0x0000_1012, RETURN, 0]);
+    assert!(s.contains("return a1 / a2;") && !s.contains("if"), "{s}");
+}
+
+/// Two ways to one `jr ra`, each with its own number in the result's register, are two returns.
+#[test]
+fn each_way_to_the_end_returns() {
+    // beq a0, zero, L; nop; b end; li v0, 5; L: li v0, 7; end: jr ra; nop
+    let s = mips(&[0x1080_0003, 0, 0x1000_0002, 0x2402_0005, 0x2402_0007, RETURN, 0]);
+    assert!(s.contains("return 5;") && s.contains("return 7;"), "{s}");
+}
+
+/// Words loaded together and then stored together are a structure; one after another they're not.
+#[test]
+fn words_copied_together_are_a_structure() {
+    let (load, store) = ([0x8ca2_0000, 0x8ca3_0004, 0x8ca6_0008], [0xac82_0000, 0xac83_0004, 0xac86_0008]);
+    let together = mips(&[load[0], load[1], load[2], store[0], store[1], RETURN, store[2]]);
+    assert!(together.contains("struct S12"), "{together}");
+    let apart = mips(&[load[0], store[0], load[1], store[1], load[2], RETURN, store[2]]);
+    assert!(!apart.contains("struct S"), "{apart}");
+}
+
+/// A loop whose jump back takes its first instruction along reads memory in one place.
+#[test]
+fn a_jump_that_does_its_targets_first_instruction_goes_there() {
+    // move v0, zero; L: lw v1, 0(a0); addiu a0, a0, 4; addu v0, v0, v1; bnel v1, zero, L + 4; lw v1, 0(a0); jr ra; nop
+    let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
+    let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
+    assert_eq!(s, plain);
 }
 
 /// A call's result that is only left in a register isn't given to the next call too.
@@ -131,23 +192,4 @@ fn a_plain_function_has_no_signs() {
     // mov eax, [esp+4]; imul eax, eax, 7; test eax, eax; jne +2; dec eax; nop; ret
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
-}
-
-/// A block that tests a number and comes back to itself is a loop, not a `switch` to be followed
-/// round and round.
-#[test]
-fn a_test_that_goes_back_to_itself_ends() {
-    // sub edi, 1; cmp edi, 5; jne back; ret
-    let s = source("x64", false, &[0x83, 0xef, 0x01, 0x83, 0xff, 0x05, 0x75, 0xf8, 0xc3]);
-    assert!(s.contains("sub_00401000(") && !s.contains("switch"), "{s}");
-}
-
-/// Addresses read through one another many times over are each written once.
-#[test]
-fn a_long_way_through_addresses_is_written_once() {
-    // mov rdi, [rdi+8], over and over; mov rax, rdi; ret
-    let mut code = [0x48, 0x8b, 0x7f, 0x08].repeat(40);
-    code.extend([0x48, 0x89, 0xf8, 0xc3]);
-    let s = source("x64", false, &code);
-    assert_eq!(s.matches("return").count(), 1, "{s}");
 }

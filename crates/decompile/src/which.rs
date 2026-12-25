@@ -48,7 +48,7 @@ pub struct Trial<'a> {
     pub lifter: &'a Lifter,
     pub work: &'a Path,
     /// How a compiler takes its source.
-    pub language: &'a dyn Fn(&Maker) -> Language,
+    pub language: &'a dyn Fn(&Maker, &[String]) -> Language,
 }
 
 impl Trial<'_> {
@@ -81,32 +81,35 @@ impl Trial<'_> {
         out
     }
 
+    /// The same, with what's written for a compiler with these flags: once for all that speak and
+    /// do alike.
+    fn with(&self, m: &Maker, flags: &[String], read: &mut Vec<Read>, count: usize) -> Option<Tried> {
+        let k = (m.abi.clone(), (self.language)(m, flags));
+        let at = match read.iter().position(|r| r.0 == k) {
+            Some(i) => i,
+            None => {
+                let any = Any::new(self.laid.clone(), k.0.as_deref(), k.1, self.lifter)?;
+                let written = any.decompile(self.lifter);
+                read.push((k, any, written));
+                read.len() - 1
+            }
+        };
+        Some(self.one(m, flags, &read[at].1, &read[at].2, count))
+    }
+
     /// Try each compiler at each level of optimization on a few functions, and go on with the better ones
     /// on more; then the flags of those left, by orthogonal arrays.
     pub fn find(&self, makers: &[(Maker, Vec<Setting>)]) -> Found {
         let mut tried = 0;
-        // What's written is the same for all compilers that speak alike.
         let mut read: Vec<Read> = Vec::new();
-        let mut key = |m: &Maker| -> Option<usize> {
-            let k = (m.abi.clone(), (self.language)(m));
-            if let Some(i) = read.iter().position(|r| r.0 == k) {
-                return Some(i);
-            }
-            let any = Any::new(self.laid.clone(), k.0.as_deref(), k.1, self.lifter)?;
-            let written = any.decompile(self.lifter);
-            read.push((k, any, written));
-            Some(read.len() - 1)
-        };
-        let mut left: Vec<(usize, usize, Tried)> = Vec::new();
-        for (i, (m, _)) in makers.iter().enumerate() {
-            if let Some(k) = key(m) {
-                left.push((i, k, Tried { compiler: m.id.clone(), flags: Vec::new(), functions: 0, compiled: 0, exact: 0, alike: 0.0 }));
-            }
-        }
+        let mut left: Vec<(usize, Tried)> = makers
+            .iter()
+            .enumerate()
+            .map(|(i, (m, _))| (i, Tried { compiler: m.id.clone(), flags: Vec::new(), functions: 0, compiled: 0, exact: 0, alike: 0.0 }))
+            .collect();
         for (count, keep) in [(5, 16), (12, 8), (30, 4)] {
-            for (i, k, t) in &mut left {
+            for (i, t) in &mut left {
                 let (m, settings) = &makers[*i];
-                let (any, written) = (&read[*k].1, &read[*k].2);
                 // The first setting is how hard it optimizes: judged at the wrong one, the right
                 // compiler looks no better than any other.
                 let levels: Vec<Vec<String>> = match settings.first() {
@@ -115,21 +118,21 @@ impl Trial<'_> {
                     _ => vec![t.flags.clone()],
                 };
                 tried += levels.len();
-                let mut all: Vec<Tried> = levels.iter().map(|f| self.one(m, f, any, written, count)).collect();
+                let mut all: Vec<Tried> = levels.iter().filter_map(|f| self.with(m, f, &mut read, count)).collect();
                 all.sort_by(better);
                 if let Some(b) = all.into_iter().next() {
                     *t = b;
                 }
             }
-            left.sort_by(|a, b| better(&a.2, &b.2));
+            left.sort_by(|a, b| better(&a.1, &b.1));
             // Those that can't be told apart from the last one kept stay too.
-            let edge = left.get(keep - 1).map(|l| l.2.clone());
-            left.retain(|l| edge.as_ref().is_none_or(|e| better(&l.2, e).is_le()));
+            let edge = left.get(keep - 1).map(|l| l.1.clone());
+            left.retain(|l| edge.as_ref().is_none_or(|e| better(&l.1, e).is_le()));
         }
-        let mut best: Vec<Tried> = left.iter().map(|l| l.2.clone()).collect();
-        for (i, k, _) in &left {
+        let mut best: Vec<Tried> = left.iter().map(|l| l.1.clone()).collect();
+        for (i, _) in &left {
             let (m, settings) = &makers[*i];
-            tried += self.flags(m, settings, &read[*k].1, &read[*k].2, &mut best);
+            tried += self.flags(m, settings, &mut read, &mut best);
         }
         best.sort_by(better);
         let ties = best.iter().filter(|t| better(t, &best[0]).is_eq()).count();
@@ -143,19 +146,19 @@ impl Trial<'_> {
 
     /// Try a compiler's settings together, take the best choice of each, and check that against
     /// changing one setting at a time.
-    fn flags(&self, m: &Maker, settings: &[Setting], any: &Any, written: &[Written], best: &mut Vec<Tried>) -> usize {
+    fn flags(&self, m: &Maker, settings: &[Setting], read: &mut Vec<Read>, best: &mut Vec<Tried>) -> usize {
         if settings.is_empty() {
             return 0;
         }
         let join = |r: &[usize]| settings.iter().zip(r).flat_map(|(s, c)| s[*c].clone()).collect::<Vec<String>>();
         let choices: Vec<usize> = settings.iter().map(Vec::len).collect();
         let runs = arrays::runs(&choices);
-        let results: Vec<Tried> = runs.iter().map(|r| self.one(m, &join(r), any, written, 12)).collect();
+        let results: Vec<Tried> = runs.iter().map(|r| self.with(m, &join(r), read, 12).unwrap_or_else(|| none(m, join(r)))).collect();
         let scores: Vec<f64> = results.iter().map(|t| t.alike + t.exact as f64 / t.functions.max(1) as f64).collect();
         let top = |e: &Vec<f64>| (0..e.len()).max_by(|a, b| e[*a].total_cmp(&e[*b])).unwrap_or(0);
         let mut at: Vec<usize> = arrays::effects(&choices, &runs, &scores).iter().map(top).collect();
         let mut count = runs.len() + 1;
-        let mut now = self.one(m, &join(&at), any, written, 30);
+        let mut now = self.with(m, &join(&at), read, 30).unwrap_or_else(|| none(m, join(&at)));
         // Settings that work on each other show only here.
         for k in 0..choices.len() {
             for c in 0..choices[k] {
@@ -164,7 +167,7 @@ impl Trial<'_> {
                 }
                 let mut other = at.clone();
                 other[k] = c;
-                let t = self.one(m, &join(&other), any, written, 30);
+                let Some(t) = self.with(m, &join(&other), read, 30) else { continue };
                 count += 1;
                 match better(&t, &now) {
                     std::cmp::Ordering::Less => (at, now) = (other, t),
@@ -176,6 +179,11 @@ impl Trial<'_> {
         best.push(now);
         count
     }
+}
+
+/// Nothing came of trying it.
+fn none(m: &Maker, flags: Vec<String>) -> Tried {
+    Tried { compiler: m.id.clone(), flags, functions: 0, compiled: 0, exact: 0, alike: 0.0 }
 }
 
 /// The better first; equal when nothing tells them apart.

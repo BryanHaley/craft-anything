@@ -4,6 +4,104 @@
 
 use crate::tree::Ty;
 
+/// Which way a function's variables go on the stack, in the order they're declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Places {
+    #[default]
+    Unknown,
+    Up,
+    Down,
+    /// Down, and those kept in registers have their places all the same.
+    All,
+}
+
+/// When a `return` under a condition goes out of the way ([`crate::plain::late`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Late {
+    #[default]
+    Never,
+    /// Where the other way is one straight run of statements.
+    Straight,
+    Always,
+}
+
+/// How a function is given the convention a compiler chose for one no other file calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Own {
+    #[default]
+    Nothing,
+    /// GCC's `regparm` with their number.
+    Regparm,
+    /// `fastcall`, which is the same while there's nothing on the stack; with more, only a
+    /// function no other file can call has it.
+    Fastcall,
+}
+
+/// What a compiler does with code that shows in how the source was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Habits {
+    /// The same instructions at the end of two ways that meet are put there once.
+    pub tails: bool,
+    /// Of two sides that could go either way round, a variable alone goes last. Two that both read
+    /// memory trade places, for a sum when they're read through plain pointers and for equality
+    /// when they're members of structures.
+    pub turns: bool,
+    /// A loop that counts to a number is tested for being there, not for being past it.
+    pub counts: bool,
+    /// A loop whose counter nothing looks at counts down to nothing.
+    pub reverses: bool,
+    pub places: Places,
+    /// Memory read twice with nothing written between is read once, so one value used twice was
+    /// written as read twice.
+    pub rereads: bool,
+    /// After a call, a value is only ever in the result's register to be given back.
+    pub spares: bool,
+    /// A `return` in the middle goes its own way out, and what comes after doesn't wait for it.
+    pub leaves: bool,
+    /// A sum of two variables and a number is kept in the order it's written, the number last in
+    /// what the compiler makes of `a[i]`.
+    pub last: bool,
+    /// A library function that gives back its first argument is only jumped to where that isn't
+    /// given back: it's known without the call.
+    pub echoes: bool,
+    /// Nothing was optimised: each variable stays in memory.
+    pub plain: bool,
+    pub late: Late,
+    /// Takes numbers of different sizes to be at different places.
+    pub strict: bool,
+    pub own: Own,
+    /// Looks at a file's own functions before their callers: what goes before one of them that's
+    /// put in front ([`crate::seen::in_front`]).
+    pub front: Option<&'static str>,
+    /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
+    pub next: bool,
+    /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
+    /// name for each, and by its own in the object, with this before it.
+    pub bare: Option<&'static str>,
+}
+
+impl Habits {
+    pub const NONE: Self = Self {
+        tails: false,
+        turns: false,
+        counts: false,
+        reverses: false,
+        places: Places::Unknown,
+        rereads: false,
+        spares: false,
+        leaves: false,
+        last: false,
+        echoes: false,
+        plain: false,
+        late: Late::Never,
+        strict: false,
+        own: Own::Nothing,
+        front: None,
+        next: false,
+        bare: None,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Language {
     /// C++: classes, functions told apart by what they take, `extern "C"`.
@@ -22,8 +120,7 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
-    /// Takes GCC's `__attribute__`.
-    pub attributes: bool,
+    pub habits: Habits,
 }
 
 /// What Visual C++ takes as C++.
@@ -37,7 +134,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    attributes: false,
+    habits: Habits::NONE,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -51,7 +148,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    attributes: false,
+    habits: Habits::NONE,
 };
 
 impl Language {
@@ -62,6 +159,16 @@ impl Language {
             Ty::Int(8, true) => self.long,
             Ty::Int(8, false) => self.unsigned_long,
             t => t.name(),
+        }
+    }
+
+    /// What goes before a function that takes so many arguments in registers of its compiler's choice.
+    pub fn owned(&self, registers: u32, stack: bool) -> String {
+        match self.habits.own {
+            Own::Fastcall if stack => String::new(),
+            Own::Nothing => String::new(),
+            Own::Regparm => format!("__attribute__((regparm({registers}))) "),
+            Own::Fastcall => "__attribute__((fastcall)) ".into(),
         }
     }
 
