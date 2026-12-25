@@ -189,8 +189,20 @@ impl Join<'_> {
         }
     }
 
+    /// Whether two halves that can be one number surely are: something made both at once.
+    fn sure(&self, hi: Id, lo: Id, depth: u32) -> bool {
+        let (hi, lo) = (self.s.resolve(hi), self.s.resolve(lo));
+        let (a, b) = (self.s.node(hi), self.s.node(lo));
+        match (&a.kind, &b.kind) {
+            (Kind::Gave(_), Kind::Gave(_)) => a.ins == b.ins,
+            (Kind::Phi, Kind::Phi) => depth < 6 && a.ins.iter().zip(&b.ins).any(|(x, y)| self.sure(*x, *y, depth + 1)),
+            _ => matches!((self.half(hi), self.half(lo)), (Some((x, 4)), Some((y, 0))) if x == y),
+        }
+    }
+
     /// What's passed in two registers to a function nobody said anything about.
     fn passed(&mut self) {
+        let mut known = Known::new();
         for id in 0..self.s.nodes.len() {
             let Kind::Call(c) = &self.s.nodes[id].kind else { continue };
             if !c.proto.open && c.target != Target::Pointer {
@@ -200,13 +212,14 @@ impl Join<'_> {
             let mut ins = self.s.nodes[id].ins.clone();
             let mut k = 0;
             while k + 1 < c.proto.params.len() && k + 2 < ins.len() {
-                let (Some((x, p)), Some((y, q))) = (self.half(ins[k + 1]), self.half(ins[k + 2])) else {
-                    k += 1;
-                    continue;
-                };
-                let upper = p == 4;
-                if x == y && p != q && (upper && (self.h.big || self.h.upper_first) || !upper && !self.h.big) {
-                    ins[k + 1] = x;
+                let (x, y) = (ins[k + 1], ins[k + 2]);
+                let upper = self.h.big || self.h.upper_first && matches!(self.half(x), Some((_, 4)));
+                let ways = [(x, y, upper), (y, x, !self.h.big), (x, y, self.h.upper_first)];
+                let fits = |j: &Self, (hi, lo, may): &(Id, Id, bool)| *may && j.can(*hi, *lo, &mut BTreeMap::new()) && j.sure(*hi, *lo, 0);
+                if let Some((hi, lo, _)) = ways.into_iter().find(|w| fits(self, w))
+                    && let Some(whole) = self.join(hi, lo, &mut known)
+                {
+                    ins[k + 1] = whole;
                     ins.remove(k + 2);
                     c.proto.params[k] = Param { size: 8, ..c.proto.params[k] };
                     c.proto.params.remove(k + 1);
@@ -218,6 +231,7 @@ impl Join<'_> {
                 self.s.nodes[id].kind = Kind::Call(c);
             }
         }
+        self.replace(&known);
     }
 
     /// A result in two registers, when each way out gives a whole number and one surely does.

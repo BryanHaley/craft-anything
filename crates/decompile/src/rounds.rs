@@ -58,10 +58,35 @@ fn same(before: &Expr, own: &Expr, set: &[(Var, Expr)]) -> bool {
     plain(before) == plain(own) || plain(before) == plain(&first)
 }
 
+/// A test of a number that the loop's variable is so many bits of, as one of the variable.
+fn of_shifted(own: &Expr, inside: &[Stmt]) -> Option<Expr> {
+    let Expr::Bin(Bin::Ge, t, c) = plain(own) else { return None };
+    let Expr::Num(c, _) = *c else { return None };
+    let bare = |e: &Expr| if let Expr::Cast(Ty::Int(4, _), x) = e { (**x).clone() } else { e.clone() };
+    let t = bare(&t);
+    inside.iter().rev().find_map(|s| {
+        let Stmt::Set(v, Expr::Bin(Bin::Shr, x, k)) = s else { return None };
+        let Expr::Num(k @ 1..=31, _) = **k else { return None };
+        (bare(x) == t && c & ((1 << k) - 1) == 0).then(|| Expr::Bin(Bin::Ge, Box::new(Expr::Var(*v)), Box::new(Expr::Num(c >> k, Ty::Int(4, true)))))
+    })
+}
+
 /// Take the tests before loops that are the loops' own into them.
 pub fn own_tests(list: &mut Vec<Stmt>) {
     let mut set: Vec<(Var, Expr)> = Vec::new();
     for s in list.iter_mut() {
+        // The variable was tested, and the compiler tests what it was worked out from.
+        if let Stmt::If(c, body, other) = s
+            && other.is_empty()
+            && let [Stmt::Loop(Loop::Do, own, inside)] = body.as_mut_slice()
+            && let Some(Expr::Bin(_, v, n)) = of_shifted(own, inside)
+            && let Expr::Bin(o, x, m) = plain(c)
+            && o == Bin::Ge
+            && m == n
+            && (x == v || matches!(&*x, Expr::Cast(_, x) if *x == v))
+        {
+            *own = c.clone();
+        }
         let own = match s {
             Stmt::If(c, body, other) if other.is_empty() => {
                 matches!(body.as_slice(), [Stmt::Loop(Loop::Do, own, _)] if !calls(own) && same(c, own, &set))

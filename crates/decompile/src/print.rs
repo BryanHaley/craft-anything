@@ -1038,7 +1038,11 @@ impl<'a> Printer<'a> {
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", function_name(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
-            Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("({word}){}", self.var(*v)), 11),
+            Expr::Var(v) if self.declared(*v).is_some() => {
+                let own = self.s.vars.get(*v).map_or(INT, |s| s.ty);
+                let word = if own == Ty::Int(own.size(), false) { self.l.name(own) } else { word };
+                wrap(format!("({word}){}", self.var(*v)), 11)
+            }
             Expr::Var(v) => self.var(*v),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
@@ -1071,6 +1075,13 @@ impl<'a> Printer<'a> {
             }
             Expr::Bin(o, a, b) => {
                 let r = o.rank();
+                // A place in the program is compared as the pointer it is.
+                if !self.l.visual
+                    && matches!(o, Bin::Eq | Bin::Ne)
+                    && let Expr::Global(g) = &**b
+                {
+                    return wrap(format!("(char *){} {} DAT_{g:08x}", self.tight(a), o.text()), r);
+                }
                 // A floating-point side makes the other one that too.
                 let (ta, tb) = (self.ty(a), self.ty(b));
                 let side = |x: &Expr, own: Ty, other: Ty, r: u8| {
@@ -1090,6 +1101,7 @@ impl<'a> Printer<'a> {
                     && !t.is_float()
                     && let Some((s, _, Some(_))) = self.lvalue(a)
                 {
+                    let word = if !self.l.visual && *t == Ty::Int(t.size(), false) { self.l.name(*t) } else { word };
                     return wrap(format!("({word}){s}"), 11);
                 }
                 let s = self.at(*t, a);

@@ -589,7 +589,8 @@ impl<'a> Raise<'a> {
                 if self.s.code.is_empty() && matches!(n.kind, Kind::Gave(_)) && gives(self.s.node(n.ins[0])) {
                     todo.push(id as Id);
                 }
-                if self.s.code.is_empty() && matches!(n.kind, Kind::Op(OpCode::Float(o)) if o != FloatOp::IntToFloat) {
+                let order = |k: &Kind| matches!(k, Kind::Math(m) if m.starts_with("order "));
+                if self.s.code.is_empty() && (order(&n.kind) || matches!(n.kind, Kind::Op(OpCode::Float(o)) if o != FloatOp::IntToFloat)) {
                     todo.extend(&n.ins);
                 }
             }
@@ -1051,6 +1052,14 @@ impl<'a> Raise<'a> {
                 let below = Expr::bin(Bin::Lt, x.clone(), Expr::Num(0, x.ty(&self.vars)));
                 Expr::Choose(Box::new(below), Box::new(Expr::Un(Un::Neg, Box::new(x.clone()))), Box::new(x))
             }
+            // An order that's looked at some other way than by comparing it with zero.
+            Kind::Math(name) if let Some(o) = name.strip_prefix("order ") => {
+                let (a, b) = (self.arg(n, 0), self.arg(n, 1));
+                if matches!(o, "eq" | "ne") {
+                    return Expr::bin(Bin::Ne, a, b);
+                }
+                Expr::bin(Bin::Sub, Expr::bin(Bin::Gt, a.clone(), b.clone()), Expr::bin(Bin::Lt, a, b))
+            }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
                 if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
@@ -1292,6 +1301,8 @@ impl<'a> Raise<'a> {
             return None;
         }
         match n.kind {
+            // What's only looked at is left where it is until it's needed.
+            Kind::Load | Kind::Gave(_) if depth == 0 => None,
             Kind::Op(_) | Kind::Math(_) => Some(n.ins.iter().filter_map(|i| self.begins(*i, depth + 1)).min().unwrap_or(n.at).min(n.at)),
             Kind::Load | Kind::Gave(_) => Some(n.at),
             _ => None,
@@ -1302,7 +1313,9 @@ impl<'a> Raise<'a> {
     /// first: the source has them in the order they're done, whatever the instruction takes.
     /// Visual C++'s x86 code was measured without this.
     fn turned(&self, n: &Node) -> bool {
-        self.s.code.is_empty() && matches!((self.begins(n.ins[0], 0), self.begins(n.ins[1], 0)), (Some(a), Some(b)) if b < a)
+        // Only one of them can be shifted by the instruction itself, so that one's second.
+        let shifts = |i: Id| self.node(i).addr == n.addr && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_) | IntOp::Multiply)));
+        self.s.code.is_empty() && shifts(n.ins[1]) && matches!((self.begins(n.ins[0], 0), self.begins(n.ins[1], 0)), (Some(a), Some(b)) if b < a)
     }
 
     fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
@@ -1423,7 +1436,8 @@ impl<'a> Raise<'a> {
             Gives::Float => Ty::Float(4),
             Gives::Real(n) => Ty::Float(n),
             Gives::Long | Gives::Int(8) => Ty::Int(8, true),
-            _ if !self.uses_result(n) => Ty::Void,
+            // Another call says it gives something. Visual C++'s x86 code was measured without this.
+            _ if !self.uses_result(n) && (!self.s.code.is_empty() || c.proto.gives == Gives::Nothing) => Ty::Void,
             Gives::Int(1) => Ty::Int(1, true),
             Gives::Int(2) => Ty::Int(2, true),
             _ => INT,

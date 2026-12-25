@@ -623,8 +623,12 @@ impl Ssa {
             }
             OpCode::Bool(BoolOp::Negate) => match akind {
                 Kind::Op(OpCode::Bool(BoolOp::Negate)) => sub(self, 0),
-                Kind::Op(OpCode::Int(IntOp::Equal)) => Some(self.derived(OpCode::Int(IntOp::NotEqual), ains, 1, id)),
-                Kind::Op(OpCode::Int(IntOp::NotEqual)) => Some(self.derived(OpCode::Int(IntOp::Equal), ains, 1, id)),
+                // Without the instructions, where it was compared is all that tells which did it.
+                Kind::Op(OpCode::Int(o @ (IntOp::Equal | IntOp::NotEqual))) => {
+                    let other = if o == IntOp::Equal { IntOp::NotEqual } else { IntOp::Equal };
+                    let like = if self.code.is_empty() { a } else { id };
+                    Some(self.derived(OpCode::Int(other), ains, 1, like))
+                }
                 _ => None,
             },
             OpCode::Bool(o @ (BoolOp::And | BoolOp::Or)) => self.both(o, a, b?, id),

@@ -31,6 +31,8 @@ pub struct Abi {
     pub small: &'static [&'static str],
     /// Bytes of a whole-number register.
     pub word: u32,
+    /// A number in two registers starts in the first, the third, and so on.
+    pub aligned: bool,
     /// A number of eight bytes is put in a register by another instruction than one of four,
     /// whatever number it is.
     pub halves: bool,
@@ -61,6 +63,7 @@ const BASE: Abi = Abi {
     zero: None,
     small: &[],
     word: 4,
+    aligned: false,
     halves: false,
     pointer: None,
     described: false,
@@ -80,6 +83,7 @@ const MIPS: Abi = Abi {
     float: Some("f0"),
     kept: &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31"],
     link: Some("ra"),
+    aligned: true,
     zero: Some("zero"),
     small: &["gp"],
     ..BASE
@@ -93,6 +97,7 @@ const ARM: Abi = Abi {
     upper: Some("r1"),
     kept: &["r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"],
     link: Some("lr"),
+    aligned: true,
     odd: 1,
     ..BASE
 };
@@ -124,6 +129,7 @@ const POWERPC: Abi = Abi {
         "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31", "cr2", "cr3", "cr4",
     ],
     link: Some("LR"),
+    aligned: true,
     small: &["r13", "r2"],
     ..BASE
 };

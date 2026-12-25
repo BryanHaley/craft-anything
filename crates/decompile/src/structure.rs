@@ -382,7 +382,8 @@ impl Shaper<'_> {
         }
         // A way out of its own that the branch jumps to comes first in the source: it's put last
         // because it's done under the condition.
-        if self.past && matches!(self.b[yes].out, Out::Return(_)) && self.b[yes].preds == [b] && !around.stops.contains(&yes) && !self.done.contains(&yes) && self.returns(no) {
+        let bare = matches!(self.b[no].out, Out::Return(None | Some(Expr::Var(_) | Expr::Num(..)))) && self.b[no].body.is_empty();
+        if self.past && !bare && matches!(self.b[yes].out, Out::Return(_)) && self.b[yes].preds == [b] && !around.stops.contains(&yes) && !self.done.contains(&yes) && self.returns(no) {
             self.walk(Some(yes), &Around::default(), &mut second);
             out.push(Stmt::If(c, second, Vec::new()));
             out.extend(first);

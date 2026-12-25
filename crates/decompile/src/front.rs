@@ -76,6 +76,8 @@ pub struct Front {
     pub helpers: BTreeMap<u32, Help>,
     /// A fraction in two registers has its upper half in the first, whatever the order of bytes.
     pub upper_first: bool,
+    /// A number in two registers starts in the first, the third, and so on.
+    pub aligned: bool,
     /// What the small-data register holds.
     gp: u32,
     big: bool,
@@ -89,6 +91,9 @@ pub struct Built {
     pub odd: Option<String>,
     /// What it gives back, as far as its own code says.
     pub gives: Gives,
+    /// Whether it says itself that it gives something: Thumb code takes the way back in the first
+    /// register that has no result in it.
+    says: Option<bool>,
     /// Blocks that end by going on in another function.
     tails: BTreeSet<usize>,
     /// Blocks whose last change of the result's register only put another's value there.
@@ -134,6 +139,7 @@ impl Front {
             via: BTreeMap::new(),
             helpers: BTreeMap::new(),
             upper_first: false,
+            aligned: abi.aligned,
             gp,
             big: lifter.processor.big_endian,
         })
@@ -338,6 +344,7 @@ impl Front {
                 odd: None,
                 goes: false,
                 fraction: false,
+                says: None,
                 tails: BTreeSet::new(),
                 copied: BTreeSet::new(),
                 ends: Vec::new(),
@@ -358,6 +365,7 @@ impl Front {
                     ssa: b.weave.s,
                     odd: b.odd,
                     gives: Gives::Nothing,
+                    says: b.says,
                     tails: b.tails,
                     copied: b.copied,
                     ends: b.ends,
@@ -487,7 +495,8 @@ impl Front {
                         continue;
                     }
                     Kind::Const(c) => {
-                        some = true;
+                        // One put there for a call that isn't always done is left over.
+                        some |= !live[id as usize] || put;
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
@@ -504,7 +513,10 @@ impl Front {
             }
             some.then_some(size)
         };
-        if let Some(n) = look(whole, false) {
+        if b.says == Some(false) {
+            return Gives::Nothing;
+        }
+        if let Some(n) = look(whole, false).or(b.says.map(|_| self.abi.word)) {
             let two = |k: &Block| matches!(k.end, End::Return { eax, .. } if s.node(eax).size > self.abi.word);
             let fraction = |k: &Block| matches!(k.end, End::Return { eax, st0, .. } if s.resolve(eax) == s.resolve(st0));
             if n > self.abi.word && s.blocks.iter().any(two) {
@@ -543,6 +555,11 @@ impl Front {
         let last = |l: &[i32]| l.iter().rposition(|k| sizes.contains_key(k)).map_or(0, |n| n + 1);
         let mut n = 0;
         while n < last(&ints) {
+            let two = |k: usize| ints.get(k).and_then(|k| sizes.get(k)).is_some_and(|s| *s > word);
+            if self.aligned && n % 2 == 1 && !sizes.contains_key(&ints[n]) && two(n + 1) {
+                n += 1;
+                continue;
+            }
             let size = sizes.get(&ints[n]).copied().unwrap_or(word);
             out.push(Param { slot: ints[n], size, float: false });
             n += if size > word { 2 } else { 1 };
@@ -637,7 +654,8 @@ impl Front {
                 let Some(mut l) = same.next() else { continue };
                 for other in same {
                     for (a, b) in l.iter_mut().zip(other) {
-                        a.size = a.size.max(b.size);
+                        // Two registers left over look like one number of both.
+                        a.size = if self.abi.word == 8 { a.size.max(b.size) } else { a.size.min(b.size) };
                     }
                 }
                 pr.params = l;
@@ -923,6 +941,8 @@ enum Given {
     Untouched,
     /// Nothing, after another call.
     Lost,
+    /// Nothing, as a number of two registers has to start in the next.
+    Over,
     /// A value put there, and how wide it is.
     Set(Id, u32),
 }
@@ -949,6 +969,7 @@ struct Build<'a> {
     goes: bool,
     /// It works on fractions.
     fraction: bool,
+    says: Option<bool>,
     tails: BTreeSet<usize>,
     copied: BTreeSet<usize>,
     ends: Vec<Way>,
@@ -1002,7 +1023,15 @@ impl Build<'_> {
                 self.ends.push(Way { at: addr, to, stack: to, kept: Vec::new() });
                 let to = self.place_of(to);
                 let back = self.goes_back(to, &mut BTreeSet::new());
-                if back { self.gives() } else { self.goes_on(Target::Pointer, Some(to), addr) }
+                if back {
+                    let by = code.ops[range.clone()].iter().filter(|o| o.addr == last.addr).flat_map(|o| &o.ins).find(|v| v.space == Space::Register);
+                    self.says = by.and_then(|v| match self.front.argument(v.offset as u32) {
+                        Some((0, false)) => Some(false),
+                        Some((1, false)) => Some(true),
+                        _ => None,
+                    });
+                    self.gives()
+                } else { self.goes_on(Target::Pointer, Some(to), addr) }
             }
             Go::Table(t) => {
                 let to = self.input(&last.ins[0], addr);
@@ -1078,7 +1107,8 @@ impl Build<'_> {
         // Some processors copy by adding nothing, and set their flags with it.
         let zero = |o: &Op| o.code == OpCode::Int(IntOp::Add) && o.ins[1].space == Space::Const && o.ins[1].offset == 0;
         let flag = |o: &Op| o.out.is_some_and(|v| v.size == 1 && v.space != Space::Ram) && o.code != OpCode::Load;
-        let plain = |o: &Op| zero(o) || flag(o) || matches!(o.code, OpCode::Copy | OpCode::Int(IntOp::Extension(_)) | OpCode::Return | OpCode::Branch);
+        let twice = |o: &Op| o.code == OpCode::Int(IntOp::Bitwise(BoolOp::Or)) && o.ins[0] == o.ins[1];
+        let plain = |o: &Op| zero(o) || twice(o) || flag(o) || matches!(o.code, OpCode::Copy | OpCode::Int(IntOp::Extension(_)) | OpCode::Return | OpCode::Branch);
         if zero(last) {
             return ops.iter().filter(|o| o.addr == last.addr).all(plain);
         }
@@ -1310,8 +1340,17 @@ impl Build<'_> {
     /// one an earlier call left nothing in, and without what's there for something else.
     fn seem(&mut self, list: &[Reg], to: Option<Id>, addr: u32) -> Vec<Option<u32>> {
         let mut all: Vec<Given> = Vec::new();
-        for r in list {
+        for (n, r) in list.iter().enumerate() {
             match self.given(*r, addr) {
+                // One that's passed over so that the next number starts where it must.
+                Given::Lost | Given::Untouched
+                    if self.front.aligned
+                        && n % 2 == 1
+                        && n + 2 < list.len()
+                        && matches!((self.given(list[n + 1], addr), self.given(list[n + 2], addr)), (Given::Set(x, _), Given::Set(y, _)) if self.halves(x, y)) =>
+                {
+                    all.push(Given::Over);
+                }
                 // Each kind of register is counted by itself, unless they share their places.
                 Given::Lost if !self.front.abi.shared => break,
                 g => all.push(g),
@@ -1328,7 +1367,8 @@ impl Build<'_> {
             let gap = all.iter().enumerate().any(|(n, g)| matches!(g, Given::Untouched) && n >= known);
             let s = &self.weave.s;
             // Setting flags by it is no use of it.
-            let uses = |n: &Node| n.kind != Kind::Phi && n.size > 1 && n.ins.iter().any(|i| s.resolve(*i) == v);
+            let flags = |n: &Node| n.size == 1 && n.ins.get(1).is_none_or(|b| s.constant(*b) == Some(0));
+            let uses = |n: &Node| n.kind != Kind::Phi && !flags(n) && n.ins.iter().any(|i| s.resolve(*i) == v);
             let busy = || s.constant(v).is_none() && s.nodes.iter().any(uses);
             if to.is_some_and(|t| s.resolve(t) == v) || !self.front.abi.shared && gap && busy() {
                 all.pop();
@@ -1336,7 +1376,25 @@ impl Build<'_> {
                 break;
             }
         }
-        all.into_iter().map(|g| if let Given::Set(_, w) = g { Some(w) } else { None }).collect()
+        let width = |g| match g {
+            Given::Set(_, w) => Some(w),
+            Given::Over => Some(0),
+            _ => None,
+        };
+        all.into_iter().map(width).collect()
+    }
+
+    /// Whether two values are the halves of one number, or what one call left in two registers.
+    fn halves(&self, x: Id, y: Id) -> bool {
+        let s = &self.weave.s;
+        let (a, b) = (s.node(x), s.node(y));
+        match (&a.kind, &b.kind) {
+            (Kind::Op(OpCode::Subpiece), Kind::Op(OpCode::Subpiece)) => s.resolve(a.ins[0]) == s.resolve(b.ins[0]),
+            (Kind::Gave(_), Kind::Gave(_)) => a.ins == b.ins,
+            (Kind::Phi, Kind::Phi) => a.block == b.block,
+            (Kind::Load, Kind::Load) | (Kind::Const(_), Kind::Const(_)) => true,
+            _ => false,
+        }
     }
 
     /// Whether a value is what a register held before the function put anything there.
@@ -1365,7 +1423,7 @@ impl Build<'_> {
         let floats = self.seem(&f.floats, to, addr);
         let last = |l: &[Option<u32>]| l.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
         let mut out: Vec<Param> = Vec::new();
-        for (n, w) in ints.iter().take(last(&ints)).enumerate() {
+        for (n, w) in ints.iter().take(last(&ints)).enumerate().filter(|(_, w)| **w != Some(0)) {
             out.push(Param { slot: f.slot(n, false), size: w.unwrap_or(f.abi.word), float: false });
         }
         for (n, w) in floats.iter().take(last(&floats)).enumerate() {
