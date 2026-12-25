@@ -211,6 +211,15 @@ fn a_bit_of_a_condition_register_is_the_comparison() {
     assert!(!s.contains("<<") && !s.contains('&'), "{s}");
 }
 
+/// So does one that's looked at after the ways that made it meet again.
+#[test]
+fn a_kept_comparison_is_made_where_it_is_looked_at() {
+    // cmpwi cr6, r3, 0; bge cr6, 1f; add r3, r3, r4; cmpwi cr6, r3, 0; 1: stw r3, 0(r5); blt cr6, 2f; li r3, 7; blr; 2: li r3, 9; blr
+    let code = [0x2f03_0000, 0x4098_000c, 0x7c63_2214, 0x2f03_0000, 0x9065_0000, 0x4198_000c, 0x3860_0007, 0x4e80_0020, 0x3860_0009, 0x4e80_0020];
+    let s = source("powerpc", true, &words(&code, true));
+    assert!(!s.contains("<<") && !s.contains(">>"), "{s}");
+}
+
 /// A carry and a zero looked at together are one unsigned comparison.
 #[test]
 fn two_flags_are_one_comparison() {

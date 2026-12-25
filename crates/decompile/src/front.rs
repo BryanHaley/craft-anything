@@ -364,6 +364,9 @@ impl Front {
                 }
                 out.odd_ends = self.odd_ends(&out);
                 out.undone = undone;
+                if self.abi.flags {
+                    crate::bits::through_phis(&mut out.ssa);
+                }
                 crate::narrow::unasked(&mut out.ssa);
                 out.code = code.clone();
                 if self.abi.apart || self.abi.flags {

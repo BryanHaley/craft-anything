@@ -5,6 +5,7 @@
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
 use crate::ssa::{Id, Kind, Ssa};
 use IntSign::{Signed, Unsigned};
+use std::collections::{HashMap, HashSet};
 
 fn mask(size: u32) -> u64 {
     if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }
@@ -389,5 +390,102 @@ impl Ssa {
         }
         let c = self.number(c.wrapping_neg() as u64, size, id);
         Some(self.derived(OpCode::Int(IntOp::LessThan(Signed)), vec![x, c], 1, id))
+    }
+}
+
+/// Look at one bit of what a register of comparisons' results holds on each way on its own: a
+/// processor that keeps them for later has the comparison itself in the source.
+pub fn through_phis(s: &mut Ssa) {
+    let live = s.live();
+    let (mut made, mut found) = (HashMap::new(), Vec::new());
+    for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
+        if s.resolve(id) == id
+            && let Some((phi, k)) = s.bit_of_phi(id)
+            && s.packed(phi, &mut HashSet::new())
+        {
+            let new = s.one_bit(phi, k, &mut made);
+            s.moved[id as usize] = new;
+            found.push(new);
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    s.settle();
+    for id in found {
+        if let Some(new) = s.compared_after(s.resolve(id)) {
+            let old = s.resolve(id);
+            s.moved[old as usize] = new;
+        }
+    }
+    s.settle();
+}
+
+impl Ssa {
+    /// The phi of one byte that a value is one bit of, and which bit.
+    fn bit_of_phi(&self, id: Id) -> Option<(Id, u64)> {
+        let n = self.node(id);
+        if n.kind != Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) || n.size != 1 || self.constant(n.ins[1]) != Some(1) {
+            return None;
+        }
+        let x = self.resolve(n.ins[0]);
+        let m = self.node(x);
+        let (phi, k) = if m.kind == Kind::Op(OpCode::Int(IntOp::ShiftRight(Unsigned))) { (self.resolve(m.ins[0]), self.constant(m.ins[1])?) } else { (x, 0) };
+        (self.node(phi).kind == Kind::Phi && self.node(phi).size == 1).then_some((phi, k))
+    }
+
+    /// Whether every way puts several conditions there, a bit each.
+    fn packed(&self, id: Id, seen: &mut HashSet<Id>) -> bool {
+        let id = self.resolve(id);
+        let n = self.node(id);
+        match n.kind {
+            Kind::Phi => !seen.insert(id) || n.ins.iter().all(|i| self.packed(*i, seen)),
+            Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Or))) => n.ins.iter().all(|i| self.packed(*i, seen)),
+            Kind::Const(_) | Kind::Undef => true,
+            // Whether anything went over so far, which nobody knows.
+            Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) if self.node(n.ins[0]).kind == Kind::Undef => true,
+            _ => self.is_bit(id),
+        }
+    }
+
+    fn one_bit(&mut self, id: Id, k: u64, made: &mut HashMap<(Id, u64), Id>) -> Id {
+        let id = self.resolve(id);
+        if let Some(new) = made.get(&(id, k)) {
+            return *new;
+        }
+        let n = self.node(id).clone();
+        if n.kind != Kind::Phi {
+            let (by, one) = (self.number(k, 4, id), self.number(1, 1, id));
+            let moved = self.derived(OpCode::Int(IntOp::ShiftRight(Unsigned)), vec![id, by], 1, id);
+            return self.derived(OpCode::Int(IntOp::Bitwise(BoolOp::And)), vec![moved, one], 1, id);
+        }
+        let new = self.raw(Kind::Phi, Vec::new(), 1, n.addr, n.block);
+        self.nodes[new as usize].at = n.at;
+        self.blocks[n.block as usize].phis.push(new);
+        made.insert((id, k), new);
+        let ins = n.ins.iter().map(|i| self.one_bit(*i, k, made)).collect();
+        self.nodes[new as usize].ins = ins;
+        new
+    }
+
+    /// The same comparison made on every way as one where they meet.
+    fn compared_after(&mut self, phi: Id) -> Option<Id> {
+        let n = self.node(phi).clone();
+        let ins: Vec<Id> = n.ins.iter().map(|i| self.resolve(*i)).collect();
+        let first = self.node(*ins.first()?).kind.clone();
+        let Kind::Op(op @ OpCode::Int(IntOp::Equal | IntOp::NotEqual | IntOp::LessThan(_) | IntOp::LessThanOrEqual(_))) = first else { return None };
+        if n.kind != Kind::Phi || ins.iter().any(|i| self.node(*i).kind != first) {
+            return None;
+        }
+        let side = |s: &Self, j: usize| {
+            let each: Vec<Id> = ins.iter().map(|i| s.resolve(s.node(*i).ins[j])).collect();
+            if each.iter().all(|x| s.same_number(*x, each[0])) {
+                return Some(each[0]);
+            }
+            let joins = |p: &&Id| s.node(**p).ins.iter().map(|i| s.resolve(*i)).eq(each.iter().copied());
+            s.blocks[n.block as usize].phis.iter().find(joins).map(|p| s.resolve(*p))
+        };
+        let (a, b) = (side(self, 0)?, side(self, 1)?);
+        Some(self.derived(op, vec![a, b], 1, phi))
     }
 }
