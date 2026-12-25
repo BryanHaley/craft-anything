@@ -1,6 +1,8 @@
 //! Running a compiler from a description of it: one JSON file for each version says what to start
 //! and how its arguments go, so a new compiler needs no code here.
 
+use crate::any::Habits;
+use crate::language::{Language, PLAIN};
 use craft_anything_platform::process::Process;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -70,6 +72,33 @@ impl Maker {
     pub fn read(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// How it takes C, for a processor's code.
+    pub fn language(&self, processor: &str) -> Language {
+        let wide = matches!(processor, "x64" | "arm64");
+        let visual = self.family == "msvc" || self.id.starts_with("msvc");
+        // Every GCC and Clang since 3 has a name for it.
+        let size = match (visual, wide) {
+            (true, true) => "unsigned __int64",
+            (false, true) => "__SIZE_TYPE__",
+            _ => "unsigned int",
+        };
+        let never = if visual {
+            // Known since Visual C++ 6.
+            if self.id.starts_with("msvc4") || self.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
+        } else if ["gcc", "clang", "agbcc"].iter().any(|n| self.id.contains(n)) {
+            ("", " __attribute__((noreturn))")
+        } else {
+            ("", "")
+        };
+        let plain = Language { size, never, attributes: never.1.contains("attribute"), ..PLAIN };
+        if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
+    }
+
+    /// What it does with some flags.
+    pub fn habits(&self, flags: &[String]) -> Habits {
+        Habits::of(&self.family, &self.version, flags)
     }
 
     fn is_linux(&self) -> bool {

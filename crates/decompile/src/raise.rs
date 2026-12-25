@@ -1762,6 +1762,9 @@ impl<'a> Raise<'a> {
                 None if a.float => Ty::Float(a.size),
                 None => Ty::Int(a.size, true),
             };
+            if let Some(v) = object.filter(|_| self.s.code.is_empty()) {
+                self.vars[v].ty = ty;
+            }
             let n = out.len();
             out.push(match self.argument(v, n) {
                 (_, None) => (ty, None),

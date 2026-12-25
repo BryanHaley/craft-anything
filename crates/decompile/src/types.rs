@@ -671,7 +671,7 @@ impl Types {
             Expr::This => self.class(s.entry),
             Expr::Global(a) => self.globals.get(a).copied(),
             Expr::Cast(t, x) if t.size() == self.word && !t.is_float() => self.points(x, s, vars, more),
-            Expr::Call(c) => self.gives.get(&callee(c)?).copied(),
+            Expr::Call(c) => self.gives.get(&callee(c)?).copied().filter(|_| self.word == 4 || c.gives.size() == self.word),
             Expr::At(t, a) if t.size() == self.word && !t.is_float() => {
                 if let Some(v) = parameter(a, s) {
                     return vars.get(&v).copied();

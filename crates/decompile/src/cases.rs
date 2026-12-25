@@ -155,12 +155,12 @@ pub fn find(s: &mut Ssa, once: bool) {
             continue;
         }
         let ends: BTreeSet<usize> = places.iter().copied().chain([rest]).collect();
-        let into = |t: usize| -> Vec<usize> { s.blocks[t].preds.iter().copied().filter(|p| tests.contains_key(p)).collect() };
-        if !ends.iter().all(|t| into(*t).iter().map(|p| handed(s, *p, *t)).collect::<BTreeSet<_>>().len() == 1) {
+        let into: Vec<(usize, Vec<usize>)> =
+            ends.iter().map(|t| (*t, s.blocks[*t].preds.iter().copied().filter(|p| tests.contains_key(p)).collect())).collect();
+        if !into.iter().all(|(t, from)| from.iter().map(|p| handed(s, *p, *t)).collect::<BTreeSet<_>>().len() == 1) {
             continue;
         }
-        for t in &ends {
-            let from = into(*t);
+        for (t, from) in &into {
             for p in from.iter().skip(1) {
                 crate::reals::cut(s, *p, *t);
             }

@@ -184,6 +184,11 @@ impl Any {
         Ok((source, built.known))
     }
 
+    /// A function's values as they're linked, for a look at why something came out as it did.
+    pub fn linked(&self, entry: u32, lifter: &Lifter) -> Option<crate::ssa::Ssa> {
+        Some(self.front.build(&self.program, self.program.functions.get(&entry)?, &self.shapes.protos, lifter)?.ssa)
+    }
+
     /// Signs that no compiler made a function as it is.
     pub fn signs(&self, entry: u32, lifter: &Lifter) -> Signs {
         let Some(f) = self.program.functions.get(&entry) else { return Signs::default() };
