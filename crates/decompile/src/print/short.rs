@@ -188,6 +188,16 @@ impl Printer<'_> {
         if rank > 11 && !cast.is_empty() { format!("({s})") } else { s }
     }
 
+    /// A place in memory that's looked at and then changed.
+    pub(super) fn after(&self, t: Ty, a: &Expr, by: i64, rank: u8) -> String {
+        let place = self.at(t, a);
+        if by.abs() == 1 {
+            return self.changed(&place, Bin::Add, &Expr::num(by));
+        }
+        let s = format!("(int)(*(char (**)[{}])&{place}){}", by.abs(), if by < 0 { "--" } else { "++" });
+        if rank > 11 { format!("({s})") } else { s }
+    }
+
     /// A place changed by one thing: up or down by one has a way of its own, which these compilers
     /// do in the place itself for a byte too.
     pub(super) fn changed(&self, place: &str, o: Bin, by: &Expr) -> String {
@@ -287,6 +297,10 @@ impl Printer<'_> {
         let own = own && rest.is_empty();
         let cast = if own { from.clone() } else { format!("(({name}{far} *){from})") };
         match index {
+            // A field that's an array: where it starts is no part of what goes up.
+            Some((i, n)) if n == size && more != 0 && !own && matches!(base, Expr::Var(_) | Expr::At(..)) => {
+                format!("(({name}{far} *)((char{far} *){from} {} {}))[{}]", if more < 0 { '-' } else { '+' }, more.abs(), self.e(i, 0))
+            }
             Some((i, n)) if n == size && more % size == 0 => {
                 let k = more / size;
                 let i = if k == 0 { self.e(i, 0) } else { format!("{} {} {}", self.e(i, 9), if k < 0 { '-' } else { '+' }, k.abs()) };

@@ -17,14 +17,26 @@ pub enum Verdict {
 }
 
 const PAGE: u64 = 0x1000;
+/// Where things are that no object has.
+#[derive(Clone, Copy)]
+struct Room {
+    beside: u32,
+    scratch: u64,
+    size: u64,
+    stack: u64,
+    stack_size: u64,
+    /// Where both go back to.
+    end: u64,
+    /// The bits of an address that count.
+    bits: u64,
+}
+
+const WIDE: Room = Room { beside: BESIDE, scratch: 0x2000_0000, size: 0x2_0000, stack: 0x3000_0000, stack_size: 0x10_0000, end: 0x1000_0000, bits: u64::MAX };
+/// All in one segment: the original in its first half.
+const SEGMENT: Room = Room { beside: 0x8000, scratch: 0xc000, size: 0x2000, stack: 0xe000, stack_size: 0x1800, end: 0xf800, bits: 0xffff };
+
 /// Where the made object is put, past the original's addresses and near enough for any call.
 const BESIDE: u32 = 0x0100_0000;
-const SCRATCH: u64 = 0x2000_0000;
-const SCRATCH_SIZE: u64 = 0x2_0000;
-const STACK: u64 = 0x3000_0000;
-const STACK_SIZE: u64 = 0x10_0000;
-/// Where both go back to.
-const END: u64 = 0x1000_0000;
 const TRIALS: u64 = 6;
 
 struct Machine {
@@ -40,11 +52,27 @@ struct Machine {
     small: Option<i32>,
     word: u64,
     big: bool,
+    /// Where the upper half of a result of two words is.
+    upper: Option<i32>,
+    room: Room,
 }
 
 fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
     use RegisterX86 as X;
-    let m = |arch, mode, pc, sp, link, arguments: Vec<i32>, result| Machine { arch, mode, pc, sp, link, arguments, result, small: None, word: 4, big: false };
+    let m = |arch, mode, pc, sp, link, arguments: Vec<i32>, result| Machine {
+        arch,
+        mode,
+        pc,
+        sp,
+        link,
+        arguments,
+        result,
+        small: None,
+        word: 4,
+        big: false,
+        upper: None,
+        room: WIDE,
+    };
     let run = |a: i32, n: i32| (a..a + n).collect::<Vec<_>>();
     Some(match l.processor {
         "x86" if convention == "x86-watcom" => {
@@ -52,6 +80,10 @@ fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
             m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, given.to_vec(), X::EAX as i32)
         }
         "x86" => m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, Vec::new(), X::EAX as i32),
+        "x86-16" => {
+            let ax = m(Arch::X86, Mode::MODE_16, X::IP as i32, X::SP as i32, None, Vec::new(), X::AX as i32);
+            Machine { word: 2, upper: Some(X::DX as i32), room: SEGMENT, ..ax }
+        }
         "x64" => {
             let regs = if l.coff { vec![X::RCX, X::RDX, X::R8, X::R9] } else { vec![X::RDI, X::RSI, X::RDX, X::RCX, X::R8, X::R9] };
             let regs = regs.into_iter().map(|r| r as i32).collect();
@@ -123,12 +155,13 @@ fn page(a: u64) -> u64 {
 
 /// Memory everything is found in: small numbers, and addresses in it.
 fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
+    let Room { scratch, size, .. } = m.room;
     let mut seed = 0x1234_5678 ^ trial.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut out = Vec::new();
-    while (out.len() as u64) < SCRATCH_SIZE {
+    while (out.len() as u64) < size {
         let r = next(&mut seed);
         let v = match r % 4 {
-            0 | 1 => SCRATCH + SCRATCH_SIZE / 4 + (r >> 8) % (SCRATCH_SIZE / 2) / 16 * 16,
+            0 | 1 => scratch + size / 4 + (r >> 8) % (size / 2) / 16 * 16,
             2 => (r >> 8) % 9,
             _ => (r >> 8) & 0xffff,
         };
@@ -144,32 +177,47 @@ fn scratch(m: &Machine, trial: u64) -> Vec<u8> {
 
 fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool, trial: u64) -> Option<Outcome> {
     let mut uc = Unicorn::new_with_data(m.arch, m.mode, Seen::default()).ok()?;
+    let Room { scratch: memory_at, size: memory_size, stack, stack_size, end, bits, .. } = m.room;
+    let one = bits != u64::MAX;
+    let start = (u64::from(start) & bits) as u32;
     let sections = &any.laid.image.sections;
     let last = sections.iter().map(|s| s.va + s.size).max()?;
     let base = page(u64::from(sections.iter().map(|s| s.va).min()?));
-    uc.mem_map(base, page(u64::from(last) + 2 * PAGE) - base, Prot::ALL).ok()?;
+    if one {
+        // Each has to fit in its part of the segment.
+        let fits = |a: u32, n: u32, from: u64, to: u64| (u64::from(a) & bits) >= from && (u64::from(a) & bits) + u64::from(n) <= to && a >> 16 == last >> 16;
+        let theirs = made.iter().all(|s| fits(s.0, s.1.len() as u32, u64::from(m.room.beside), memory_at));
+        if !theirs || !sections.iter().all(|s| fits(s.va, s.size, 0, u64::from(m.room.beside))) {
+            return None;
+        }
+        uc.mem_map(0, bits + 1, Prot::ALL).ok()?;
+    } else {
+        uc.mem_map(base, page(u64::from(last) + 2 * PAGE) - base, Prot::ALL).ok()?;
+    }
     for s in sections {
         let b = any.laid.image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?;
-        uc.mem_write(u64::from(s.va), b).ok()?;
+        uc.mem_write(u64::from(s.va) & bits, b).ok()?;
     }
     if let (Some(a), Some(z)) = (made.iter().map(|s| s.0).min(), made.iter().map(|s| s.0 + s.1.len() as u32).max()) {
         let a = page(u64::from(a));
-        uc.mem_map(a, page(u64::from(z) + 2 * PAGE) - a, Prot::ALL).ok()?;
+        if !one {
+            uc.mem_map(a, page(u64::from(z) + 2 * PAGE) - a, Prot::ALL).ok()?;
+        }
         for (at, b) in made {
-            uc.mem_write(u64::from(*at), b).ok()?;
+            uc.mem_write(u64::from(*at) & bits, b).ok()?;
         }
     }
-    for (a, n) in [(SCRATCH, SCRATCH_SIZE), (STACK, STACK_SIZE), (END, PAGE)] {
+    for (a, n) in [(memory_at, memory_size), (stack, stack_size), (end, PAGE)].into_iter().filter(|_| !one) {
         uc.mem_map(a, n, Prot::ALL).ok()?;
     }
-    uc.mem_write(SCRATCH, &scratch(m, trial)).ok()?;
+    uc.mem_write(memory_at, &scratch(m, trial)).ok()?;
     // Arguments: addresses first, as most functions take one, then small numbers too.
     let mut seed = trial.wrapping_mul(77) + 5;
     let mut argument = |k: u64| {
         let r = next(&mut seed);
-        if k == 0 || !(r + trial).is_multiple_of(3) { SCRATCH + SCRATCH_SIZE / 4 + 0x400 * k } else { r % (4 << (3 * trial.min(4))) }
+        if k == 0 || !(r + trial).is_multiple_of(3) { memory_at + memory_size / 4 + memory_size / 128 * k } else { r % (4 << (3 * trial.min(4))) }
     };
-    let sp = STACK + STACK_SIZE - 0x4000;
+    let sp = stack + stack_size - stack_size / 64;
     let number = |v: u64| {
         let b = v.to_le_bytes();
         let mut b = b[..m.word as usize].to_vec();
@@ -186,9 +234,9 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         uc.mem_write(sp + m.word * (k + 1), &number(v)).ok()?;
     }
     uc.reg_write(m.sp, sp).ok()?;
-    uc.mem_write(sp, &number(END)).ok()?;
+    uc.mem_write(sp, &number(end)).ok()?;
     if let Some(l) = m.link {
-        uc.reg_write(l, END).ok()?;
+        uc.reg_write(l, end).ok()?;
     }
     if let Some(r) = m.small {
         uc.reg_write(r, u64::from(any.laid.gp)).ok()?;
@@ -198,15 +246,20 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         uc.reg_write(RegisterMIPS::R0 as i32 + 25, u64::from(start)).ok()?;
     }
     let functions: std::collections::BTreeSet<u64> =
-        any.laid.functions.iter().map(|f| u64::from(f.at)).chain(any.laid.missing.keys().map(|a| u64::from(*a))).collect();
+        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|a| u64::from(a) & bits).collect();
     let (pc, sp_register, link, result, word, big, arguments) = (m.pc, m.sp, m.link, m.result, m.word, m.big, m.arguments.clone());
-    let counts: std::collections::BTreeMap<u32, usize> = functions.iter().map(|f| (*f as u32, any.takes(*f as u32))).collect();
+    let counts: std::collections::BTreeMap<u32, usize> =
+        any.laid.functions.iter().map(|f| f.at).chain(any.laid.missing.keys().copied()).map(|f| ((u64::from(f) & bits) as u32, any.takes(f))).collect();
     let odd = u64::from(thumb);
     // Where numbers and text that never change are kept, in both objects.
-    let own = sections.iter().filter(|s| !s.writable && !s.code && s.name != "outside").map(|s| (u64::from(s.va), u64::from(s.va + s.size)));
-    let theirs = made.iter().filter(|s| u64::from(s.0) != page(u64::from(start))).map(|s| (u64::from(s.0), u64::from(s.0) + s.1.len() as u64));
+    let own = sections
+        .iter()
+        .filter(|s| !s.writable && !s.code && s.name != "outside")
+        .map(|s| (u64::from(s.va) & bits, (u64::from(s.va) & bits) + u64::from(s.size)));
+    let theirs =
+        made.iter().filter(|s| u64::from(s.0) & bits != page(u64::from(start))).map(|s| (u64::from(s.0) & bits, (u64::from(s.0) & bits) + s.1.len() as u64));
     let constants: Vec<(u64, u64)> = own.chain(theirs).collect();
-    let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a)).collect();
+    let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a) & bits).collect();
     uc.add_code_hook(1, 0, move |uc, at, _| {
         uc.get_data_mut().steps += 1;
         let read = |uc: &Unicorn<'_, Seen>, a: u64| {
@@ -222,7 +275,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         let sp = uc.reg_read(sp_register).unwrap_or(0);
         let back = link.map_or_else(|| read(uc, sp), |l| uc.reg_read(l).unwrap_or(0));
         // A loop back to the first instruction isn't a call.
-        if at == u64::from(start) && back == END {
+        if at == u64::from(start) && back == end {
             return;
         }
         let n = counts.get(&(at as u32)).copied().unwrap_or(0);
@@ -241,34 +294,39 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         let gives = match (d.calls.len() as u64 + trial) % 4 {
             0 => 0,
             1 => 1,
-            2 => SCRATCH + SCRATCH_SIZE / 2,
+            2 => memory_at + memory_size / 2,
             _ => 7,
         };
         let _ = uc.reg_write(result, gives);
         if link.is_none() {
             let _ = uc.reg_write(sp_register, sp + word);
         }
-        let _ = uc.reg_write(pc, back | if back == END { 0 } else { odd });
+        let _ = uc.reg_write(pc, back | if back == end { 0 } else { odd });
     })
     .ok()?;
-    let ran = uc.emu_start(u64::from(start) | odd, END, 0, 200_000);
+    let ran = uc.emu_start(u64::from(start) | odd, end, 0, 200_000);
     let over = uc.get_data().over;
-    let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == END));
-    let mut memory = uc.mem_read_as_vec(SCRATCH, SCRATCH_SIZE as usize).ok()?;
+    let finished = ran.is_ok() && (over || uc.reg_read(m.pc).is_ok_and(|p| p & !1 == end));
+    let mut memory = uc.mem_read_as_vec(memory_at, memory_size as usize).ok()?;
     for s in sections.iter().filter(|s| s.writable && s.name != "outside") {
-        memory.extend(uc.mem_read_as_vec(u64::from(s.va), s.size as usize).ok()?);
+        memory.extend(uc.mem_read_as_vec(u64::from(s.va) & bits, s.size as usize).ok()?);
     }
-    let result = if over { 0 } else { uc.reg_read(m.result).unwrap_or(0) };
+    let of = |r: i32| uc.reg_read(r).unwrap_or(0);
+    let result = if over { 0 } else { m.upper.map_or_else(|| of(m.result), |r| of(m.result) & 0xffff | (of(r) & 0xffff) << 16) };
     Some(Outcome { finished, result, memory, calls: std::mem::take(&mut uc.get_data_mut().calls) })
 }
 
 /// Run both, and compare.
 pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
-    let Some(sections) = any.beside(made, BESIDE) else { return Verdict::Unknown };
+    let room = if any.laid.image.short { SEGMENT } else { WIDE };
+    let Some(sections) = any.beside(made, room.beside) else { return Verdict::Unknown };
     let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
     let (Some(a), Some(b)) = (machine(&any.laid, old, any.convention()), machine(made, new, any.convention())) else { return Verdict::Unknown };
     let mask = match any.gives(entry) {
         Gives::Nothing | Gives::Float | Gives::Real(_) => 0,
+        // Read as if a word were wider.
+        Gives::Long if room.bits == 0xffff => 0xffff_ffff,
+        Gives::Int(3..) if room.bits == 0xffff => 0xffff,
         Gives::Int(1) => 0xff,
         Gives::Int(2) => 0xffff,
         Gives::Int(8) => u64::MAX,
@@ -276,7 +334,7 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
     };
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
-        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + BESIDE, &b, new, t)) else { continue };
+        let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + room.beside, &b, new, t)) else { continue };
         if !x.finished && !y.finished {
             continue;
         }

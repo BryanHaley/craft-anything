@@ -161,12 +161,15 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let early = std::mem::take(&mut r.early);
     let params = r.arguments(&proto);
     let things = r.things(guard);
+    let (anew, kept) = crate::short::stores(&s);
     let source = Source {
         entry: s.entry,
         top: s.top,
         places: r.objects.iter().map(|(a, _, v)| (*v, *a)).collect(),
         homes: r.homes(),
         far: std::collections::BTreeSet::new(),
+        anew,
+        kept,
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,
@@ -2117,7 +2120,7 @@ impl<'a> Raise<'a> {
             body.extend(one_at_a_time(both).into_iter().map(|(v, e)| Stmt::Set(v, e)));
             let end = match &block.end {
                 End::To(t) => Out::To(*t),
-                End::If { cond, yes, no } => Out::If(self.value(*cond), *yes, *no),
+                End::If { cond, yes, no } => Out::If(self.above_zero(self.value(*cond), *yes, *no), *yes, *no),
                 End::Switch { value, to } => Out::Switch(self.value(*value), to.clone()),
                 End::Return { eax, edx, st0 } => Out::Return(gives.map(|t| match t {
                     Ty::Float(_) => self.value(*st0),
@@ -2138,6 +2141,22 @@ impl<'a> Raise<'a> {
             out.push(Piece { start: block.start, body, out: end, preds: block.preds.clone() });
         }
         (out, edges)
+    }
+
+    /// A number without a sign that's asked whether it's above zero: the flags say no more than that
+    /// it's not zero, but the jump is another one.
+    fn above_zero(&self, c: Expr, yes: usize, no: usize) -> Expr {
+        let next = self.s.blocks[no].start;
+        let jump = |b: &[u8]| next.wrapping_add(b[1] as i8 as u32) == self.s.blocks[yes].start && matches!(b[0], 0x76 | 0x77);
+        if self.s.step == 1 || !next.checked_sub(2).and_then(|a| self.p.image.read(a, 2)).is_some_and(jump) {
+            return c;
+        }
+        match c {
+            Expr::Bin(o @ (Bin::Eq | Bin::Ne), x, z) if matches!(*z, Expr::Num(0, _)) && x.ty(&self.vars).size() == 4 => {
+                Expr::bin(if o == Bin::Eq { Bin::Le } else { Bin::Gt }, self.unsigned(*x), *z)
+            }
+            c => c,
+        }
     }
 
     /// Whether the original read something again after a store, as if that could have changed it:

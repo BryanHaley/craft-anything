@@ -1,6 +1,7 @@
 //! The source tree of 16-bit code: places on the stack become variables, and what these compilers
 //! and their users have ways of their own for is written so.
 
+use crate::merge::{alike, occurs, rename, sets};
 use crate::tree::{self, Bin, Expr, Loop, Role, Source, Stmt, Ty, Un, Var};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,6 +114,68 @@ pub fn settle(s: &mut Source, fac: Option<u32>) {
     // Where a loop's variables are one with their places, it shows what it goes over.
     borrowed(s);
     homes(s);
+}
+
+/// `x = p->n; p->n = p->n - 1; if (x)` is `if (p->n--)`.
+fn afterwards(s: &mut Source) {
+    let whole = s.body.clone();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        let mut k = 0;
+        while k + 2 < b.len() {
+            if let Some((x, new)) = after(&whole, b, k) {
+                if let Some(z) = b.get_mut(k + 2) {
+                    tree::each_expr_mut(std::slice::from_mut(z), &mut |e| {
+                        if *e == Expr::Var(x) {
+                            *e = new.clone();
+                        }
+                    });
+                }
+                b.drain(k..k + 2);
+            } else {
+                k += 1;
+            }
+        }
+    });
+}
+
+fn after(whole: &[Stmt], b: &[Stmt], k: usize) -> Option<(Var, Expr)> {
+    let (Stmt::Set(x, Expr::At(t @ Ty::Int(1 | 4, _), a)), Stmt::Store(u, to, Expr::Bin(o @ (Bin::Add | Bin::Sub), old, by), _)) = (&b[k], &b[k + 1]) else {
+        return None;
+    };
+    let itself = matches!(&**old, Expr::At(w, c) if w.size() == t.size() && c == a) || **old == Expr::Var(*x);
+    let Expr::Num(n @ 1.., _) = **by else { return None };
+    let next = &b[k + 2];
+    let here = usize::from(**old == Expr::Var(*x));
+    let once = occurs(whole, *x) == 2 + here && occurs(&b[k..k + 2], *x) == 1 + here;
+    if !itself || !once || to != &**a || u.size() != t.size() || t.size() == 1 && n != 1 || matches!(next, Stmt::Loop(..)) {
+        return None;
+    }
+    // Looked at in the next statement whatever happens, before anything's called and apart from the place.
+    let exprs = next.exprs();
+    let at = exprs.iter().find(|e| surely(e, *x))?;
+    let (mut calls, mut others) = (0, false);
+    for e in &exprs {
+        e.each(&mut |e| {
+            calls += usize::from(matches!(e, Expr::Call(_)));
+            others |= matches!(e, Expr::At(_, c) if c == a);
+        });
+    }
+    let mut inside = false;
+    at.each(&mut |e| {
+        if let Expr::Call(_) = e {
+            inside |= surely(e, *x);
+        }
+    });
+    (!others && (calls == 0 || calls == 1 && inside)).then(|| (*x, Expr::After(*t, a.clone(), if *o == Bin::Add { n } else { -n })))
+}
+
+/// Whether an expression always looks at a variable.
+fn surely(e: &Expr, x: Var) -> bool {
+    match e {
+        Expr::Var(v) => *v == x,
+        Expr::Bin(Bin::Both | Bin::Either, a, _) | Expr::Choose(a, ..) => surely(a, x),
+        e => e.parts().into_iter().any(|p| surely(p, x)),
+    }
 }
 
 /// What both sides of an `if` set first is set before it.
@@ -348,13 +411,6 @@ fn round(b: &[Stmt], at: usize) -> Option<Vec<Stmt>> {
     Some(out)
 }
 
-fn sets(b: &[Stmt], v: Var) -> bool {
-    let mut found = false;
-    tree::each_stmt(b, &mut |x| found |= matches!(x, Stmt::Set(y, _) if *y == v));
-    tree::each_expr(b, &mut |e| found |= matches!(e, Expr::Stepped(y, _) if *y == v));
-    found
-}
-
 /// A pointer stepped before anything's reached through it is stepped at the end instead.
 fn step_last(c: &Expr, inner: &mut Vec<Stmt>) {
     let Some(Stmt::Set(v, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by))) = inner.first() else { return };
@@ -417,6 +473,9 @@ fn less_or_more(s: &mut Source) {
 /// `alone` as [`crate::language::Habits::alone`].
 pub fn tidy(s: &mut Source, alone: bool) {
     passing(s);
+    super::places::chained(s);
+    super::places::characters(s);
+    afterwards(s);
     stepped(s);
     order(s);
     borrowed(s);
@@ -676,44 +735,6 @@ fn order(s: &mut Source) {
             }
         }
     });
-}
-
-fn occurs(b: &[Stmt], v: Var) -> usize {
-    let mut n = 0;
-    tree::each_expr(b, &mut |e| n += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) | Expr::Stepped(x, _) if *x == v)));
-    tree::each_stmt(b, &mut |x| n += usize::from(matches!(x, Stmt::Set(y, _) if *y == v)));
-    n
-}
-
-/// Write one variable for another everywhere.
-fn rename(s: &mut Source, from: Var, to: Var) {
-    tree::each_expr_mut(&mut s.body, &mut |e| {
-        if let Expr::Var(x) | Expr::Local(x, _) | Expr::Stepped(x, _) = e
-            && *x == from
-        {
-            *x = to;
-        }
-    });
-    tree::each_body_mut(&mut s.body, &mut |b| {
-        for x in b.iter_mut() {
-            if let Stmt::Set(y, _) = x
-                && *y == from
-            {
-                *y = to;
-            }
-        }
-        b.retain(|x| !matches!(x, Stmt::Set(y, Expr::Var(z)) if y == z));
-    });
-    if s.far.remove(&from) {
-        s.far.insert(to);
-    }
-}
-
-/// Whether two variables could be one, going by their types.
-fn alike(s: &Source, v: Var, p: Var) -> bool {
-    let (a, b) = (&s.vars[v], &s.vars[p]);
-    let whole = |r: &Role| matches!(r, Role::Local | Role::Param(_));
-    v != p && a.role == Role::Local && whole(&b.role) && a.ty.size() == b.ty.size() && a.ty.is_float() == b.ty.is_float()
 }
 
 /// A register that a variable on the stack is in for a while: `r = v; ...r...; v = r;` with

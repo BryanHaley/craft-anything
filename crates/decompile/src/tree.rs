@@ -217,6 +217,10 @@ pub enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     /// A variable's value, and then so much is added to it: `v++`.
     Stepped(Var, i64),
+    /// What's in memory there, and then so much is added to it: `p->n--`.
+    After(Ty, Box<Expr>, i64),
+    /// What's in memory there gets a value, which is this one's too: `a = b = 0`.
+    Put(Ty, Box<Expr>, Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -334,6 +338,10 @@ pub struct Source {
     pub homes: BTreeMap<Var, u32>,
     /// Variables that are addresses of two words ([`crate::short`]).
     pub far: BTreeSet<Var>,
+    /// Stores, by address, of something worked out from what an instruction before had loaded there.
+    pub anew: BTreeSet<u32>,
+    /// Stores of a number that was in a register, and which.
+    pub kept: BTreeMap<u32, u32>,
     pub gives: Option<Ty>,
     pub member: bool,
     pub fast: bool,
@@ -376,7 +384,7 @@ impl Expr {
 
     pub fn ty(&self, vars: &[Slot]) -> Ty {
         match self {
-            Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
+            Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) | Self::After(t, ..) | Self::Put(t, ..) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
             Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
@@ -417,8 +425,8 @@ impl Expr {
 
     pub fn parts(&self) -> Vec<&Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
-            Self::Bin(_, a, b) => vec![a, b],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
+            Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &c.who {
                 Who::Pointer { at, .. } => c.args.iter().chain([&**at]).collect(),
@@ -430,8 +438,8 @@ impl Expr {
 
     pub fn parts_mut(&mut self) -> Vec<&mut Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
-            Self::Bin(_, a, b) => vec![a, b],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::After(_, a, _) => vec![a],
+            Self::Bin(_, a, b) | Self::Put(_, a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &mut c.who {
                 Who::Pointer { at, .. } => c.args.iter_mut().chain([&mut **at]).collect(),

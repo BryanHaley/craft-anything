@@ -163,6 +163,9 @@ impl Any {
             scalars(&mut source);
         }
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
+        if habits.merges {
+            crate::merge::copies(&mut source);
+        }
         plain::repeats(&mut source.body);
         plain::answers(&mut source.body, &source.vars);
         plain::empties(&mut source.body);
@@ -629,7 +632,7 @@ fn tail(r: &Raised, k: usize, two: bool) -> Option<BTreeSet<Var>> {
 
 fn reads_memory(e: &Expr) -> bool {
     let mut found = false;
-    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_) | Expr::Stepped(..)));
+    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_) | Expr::Stepped(..) | Expr::After(..) | Expr::Put(..)));
     found
 }
 

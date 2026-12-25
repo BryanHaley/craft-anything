@@ -94,7 +94,7 @@ impl Maker {
             let alone = flags.iter().any(whole);
             let rereads = alone || flags.iter().any(|f| f == "-Z");
             let tails = flags.iter().any(|f| optimises(f));
-            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+            return Habits { leaves: true, last: true, merges: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
         }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
@@ -152,6 +152,7 @@ impl Maker {
                 _ => None,
             },
             alone: false,
+            merges: std::env::var("MERGES").is_ok(),
             next: gcc && !clang && !since([3, 0]),
             bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }

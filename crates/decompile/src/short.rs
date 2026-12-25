@@ -7,10 +7,12 @@
 //! share a slot. A constant is widened with its sign, which keeps every comparison as it was.
 
 mod blocks;
+mod places;
 mod settle;
 mod whole;
 
 pub use blocks::thread;
+pub use places::stores;
 pub use settle::{beyond, settle, tidy, upward};
 pub use whole::{gives_two, half, whole};
 

@@ -1093,25 +1093,30 @@ impl<'a> Printer<'a> {
         }
     }
 
+    fn stored(&self, t: Ty, a: &Expr, e: &Expr) -> String {
+        match self.lvalue(a) {
+            Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {}", self.ptr(e, to, 0)),
+            _ => format!("{} = {}", self.at(t, a), self.as_type(e, t)),
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt, depth: usize) {
         match s {
             Stmt::Set(..) => {
                 let t = self.set(s).unwrap_or_default();
                 self.line(depth, &format!("{t};"));
             }
-            Stmt::Store(t, a, e, _)
+            Stmt::Store(t, a, e, n)
                 if self.l.short
+                    && !self.s.anew.contains(n)
                     && let Some((o, by)) = own_change(e, &|x| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)) =>
             {
                 let t = self.changed(&self.at(*t, a), o, by);
                 self.line(depth, &format!("{t};"));
             }
             Stmt::Store(t, a, e, _) => {
-                let t = match self.lvalue(a) {
-                    Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {};", self.ptr(e, to, 0)),
-                    _ => format!("{} = {};", self.at(*t, a), self.as_type(e, *t)),
-                };
-                self.line(depth, &t);
+                let t = self.stored(*t, a, e);
+                self.line(depth, &format!("{t};"));
             }
             Stmt::CopyBytes(n, a, b) => {
                 let t = format!("*(B{n} *){} = *(B{n} *){};", self.tight(a), self.tight(b));
@@ -1288,6 +1293,8 @@ impl<'a> Printer<'a> {
             Expr::Var(v) if self.elements.contains_key(v) => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
             Expr::Stepped(v, by) => self.stepped(*v, *by, rank),
+            Expr::After(t, a, by) => self.after(*t, a, *by, rank),
+            Expr::Put(t, a, x) => format!("({})", self.stored(*t, a, x)),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
             Expr::Outer => "me".to_string(),

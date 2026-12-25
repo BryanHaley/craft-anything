@@ -319,6 +319,32 @@ fn words(all: &[u32], big: bool) -> Vec<u8> {
     all.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
 }
 
+/// What a call gave and the variable it's put in are one where nothing sets either in between.
+#[test]
+fn a_copy_that_only_starts_a_variable_is_that_variable() {
+    // push bp; mov bp, sp; push si; call f; mov si, ax; inc ax; cmp ax, 10; jbe L; xor si, si; L: mov ax, si; pop si; pop bp; ret
+    let l = lifter("x86-16").expect("a processor");
+    let code = [0x55, 0x8b, 0xec, 0x56, 0xe8, 0xf9, 0xff, 0x8b, 0xf0, 0x40, 0x3d, 0x0a, 0x00, 0x76, 0x02, 0x33, 0xf6, 0x8b, 0xc6, 0x5e, 0x5d, 0xc3];
+    let count = |merges: bool| {
+        let mut laid = laid("x86-16", false, &code);
+        laid.image.short = true;
+        let habits = Habits { merges, ..PLAIN.habits };
+        let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
+        let any = Any::new(laid, None, language, &l).expect("a convention");
+        let s = any.decompile(&l).remove(0).text.expect("a source");
+        s.lines().filter(|l| l.starts_with("    int i") && l.ends_with(';')).count()
+    };
+    assert!(count(true) < count(false));
+}
+
+/// A number in memory that's looked at and then changed is `p->n--`.
+#[test]
+fn a_place_is_changed_after_its_looked_at() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+2]; dec word [bx+2]; or ax, ax; je L; mov word [bx], 5; L: pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x02, 0xff, 0x4f, 0x02, 0x0b, 0xc0, 0x74, 0x04, 0xc7, 0x07, 0x05, 0x00, 0x5d, 0xc3]);
+    assert!(s.lines().any(|l| l.contains("if (") && l.contains("--")), "{s}");
+}
+
 /// A pointer stepped first in a loop is stepped after what's read behind it.
 #[test]
 fn a_step_moved_to_the_end_is_after_the_last_look() {
@@ -336,4 +362,24 @@ fn a_step_moved_to_the_end_is_after_the_last_look() {
     let s = Any::new(laid, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
     let (step, look) = (s.find("a1++"), s.find("*a1"));
     assert!(s.contains("*a1++") || s.contains("[-1]") || look < step, "{s}");
+}
+
+/// `m -= k` is done in memory, and `m = m - k` isn't.
+#[test]
+fn a_place_worked_on_in_a_register_is_written_as_that() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; ... ; pop bp; ret
+    let of = |middle: &[u8]| short(&[&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04][..], middle, &[0x5d, 0xc3]].concat());
+    // mov ax, [bp+6]; sub [bx+2], ax
+    let there = of(&[0x8b, 0x46, 0x06, 0x29, 0x47, 0x02]);
+    // mov ax, [bx+2]; sub ax, [bp+6]; mov [bx+2], ax
+    let anew = of(&[0x8b, 0x47, 0x02, 0x2b, 0x46, 0x06, 0x89, 0x47, 0x02]);
+    assert!(there.contains("-=") && !anew.contains("-="), "{there}{anew}");
+}
+
+/// A zero in a register put in two places was written once.
+#[test]
+fn one_zero_in_two_places_is_one_statement() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; xor ax, ax; mov [bx+2], ax; mov [bx+6], ax; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x33, 0xc0, 0x89, 0x47, 0x02, 0x89, 0x47, 0x06, 0x5d, 0xc3]);
+    assert_eq!(s.matches(';').count() - s.lines().filter(|l| !l.starts_with("    ")).map(|l| l.matches(';').count()).sum::<usize>(), 1, "{s}");
 }
