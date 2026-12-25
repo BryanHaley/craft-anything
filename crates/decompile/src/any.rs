@@ -243,13 +243,30 @@ impl Any {
         // Where each place a linker fills in goes, in the original's addresses.
         let mut goes: BTreeMap<u32, Option<u32>> = BTreeMap::new();
         let mut known = true;
+        let pooled = self.front.abi.name == "ppc-mac";
         for (a, x) in made.fixes.range(at..at + n) {
             let k = a - at;
             let to = self.place(made, x, (at, entry), entry + k, past(&ours, *a), past(&theirs, entry + k));
+            let was = known;
             known &= to.is_some();
             goes.insert(k, to);
             // Which slot of the table of addresses a name has is the linker's choice.
             if x.slot {
+                // The start of what's kept for the whole file: what's used of it is looked at below.
+                let both = (made.image.section(x.to()), self.laid.fixes.get(&(entry + k)).filter(|f| f.slot).and_then(|f| self.laid.image.section(f.to())));
+                if let (None, (Some(p), Some(q))) = (to, both)
+                    && pooled
+                    && !p.code
+                    && !q.code
+                    && p.raw > 0
+                    && q.raw > 0
+                {
+                    known = was;
+                    if let (Some(a), Some(b)) = (code.get_mut(k as usize..k as usize + 2), original.get(k as usize..k as usize + 2)) {
+                        a.copy_from_slice(b);
+                    }
+                    continue;
+                }
                 let theirs = self.laid.fixes.get(&(entry + k)).filter(|f| f.slot && f.form == x.form && Some(f.to()) == to);
                 known &= theirs.is_some();
                 let (k, w) = (k as usize, usize::from(x.form.bytes()));
@@ -284,6 +301,10 @@ impl Any {
                 let k = o.addr as u32 - at;
                 Form::ThumbCall.write(order, &mut code, k as usize, entry + k, to & !odd, 0);
             }
+        }
+        if pooled {
+            let side = |file, at| crate::pool::Side { file, at };
+            known &= crate::pool::settle(side(made, at), side(&self.laid, entry), &mut code, original, &|a, b| self.alike(made, a, b));
         }
         let long = code.len().min(original.len());
         let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);

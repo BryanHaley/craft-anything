@@ -541,7 +541,7 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
             Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
-            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s),
+            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a)
                     && to == l
@@ -1214,7 +1214,7 @@ impl<'a> Printer<'a> {
         match e {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
-            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
+            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
@@ -1339,7 +1339,7 @@ impl<'a> Printer<'a> {
                 && let Some(known) = self.p.known.get(at)
             {
                 return match (known.pointer(k), a) {
-                    (Some(_), Expr::Text(s, _)) => quoted(s),
+                    (Some(_), Expr::Text(s, _)) => quoted(s, self.l.returns),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };
@@ -1463,12 +1463,12 @@ fn real(v: f64, size: u32) -> String {
     s
 }
 
-fn quoted(s: &[u8]) -> String {
+/// `returns`: see [`Language::returns`].
+fn quoted(s: &[u8], returns: bool) -> String {
     let mut o = String::from("\"");
     for c in s {
         match c {
-            b'\n' => o.push_str("\\n"),
-            b'\r' => o.push_str("\\r"),
+            b'\n' | b'\r' => o.push_str(if (*c == b'\n') == returns { "\\r" } else { "\\n" }),
             b'\t' => o.push_str("\\t"),
             b'"' => o.push_str("\\\""),
             b'\\' => o.push_str("\\\\"),

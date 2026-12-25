@@ -35,6 +35,7 @@ pub mod pairs;
 pub mod pcode;
 pub mod picks;
 pub mod plain;
+pub mod pool;
 pub mod print;
 pub mod program;
 pub mod raise;
@@ -59,6 +60,7 @@ pub mod weave;
 pub mod when;
 pub mod which;
 pub mod words;
+pub mod xcoff;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;

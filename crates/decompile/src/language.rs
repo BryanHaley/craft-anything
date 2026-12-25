@@ -125,6 +125,8 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// `\n` is what others write as `\r`, and the other way round.
+    pub returns: bool,
     pub habits: Habits,
 }
 
@@ -141,6 +143,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    returns: false,
     habits: Habits::NONE,
 };
 
@@ -157,6 +160,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    returns: false,
     habits: Habits::NONE,
 };
 

@@ -258,6 +258,16 @@ impl Lifter {
         Ok(new)
     }
 
+    /// The instruction at `addr` as an assembler writes it, and its length in bytes.
+    pub fn text(&self, code: &[u8], addr: u64) -> Option<(String, u32)> {
+        let mut bytes = [0; 16];
+        bytes.iter_mut().zip(code).for_each(|(a, b)| *a = *b);
+        self.forget(addr, &bytes);
+        let at = Address::new(self.sleigh.default_code_space(), addr);
+        let t = self.sleigh.disassemble_native(&Code { bytes: code, start: addr }, at).ok()?;
+        Some((format!("{} {}", t.instruction.mnemonic, t.instruction.body), t.origin.size as u32))
+    }
+
     /// SLEIGH knows the last few instructions by address alone: when others are there now, as in
     /// what was compiled again, have it read elsewhere until it has none of them left.
     fn forget(&self, addr: u64, bytes: &[u8; 16]) {

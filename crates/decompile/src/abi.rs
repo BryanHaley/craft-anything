@@ -234,6 +234,8 @@ pub const ABIS: &[Abi] = &[
     POWERPC,
     POWERPC64,
     // Registers of eight bytes and addresses of four.
+    // The Mac's: room for every argument in a register, and data by way of a table r2 points into.
+    Abi { name: "ppc-mac", floats: POWERPC64.floats, homes: true, first: 24, aligned: false, small: &["r2"], ..POWERPC },
     Abi { name: "xbox360", first: 16, small: &[], address: 4, described: false, whole: true, ..POWERPC64 },
     ARM,
     Abi { name: "thumb", processor: "thumb", ..ARM },

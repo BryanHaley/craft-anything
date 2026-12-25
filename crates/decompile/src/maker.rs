@@ -166,7 +166,7 @@ impl Maker {
         let aligns = !never.1.is_empty() && matches!(processor, "arm" | "thumb");
         // Not every one has it: those only say so.
         let ours = if never.1.is_empty() { "" } else { " __attribute__((visibility(\"hidden\")))" };
-        let plain = Language { size, never, aligns, ours, habits: self.habits(processor, flags), ..PLAIN };
+        let plain = Language { size, never, aligns, ours, returns: self.family == "mpw", habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
     }
 
