@@ -206,3 +206,22 @@ The text of these listings is scrambled in the PDFs; look at the page itself fir
 `samples/index.json` marks some programs as held: they are measured, never tuned on. lz4 was marked
 so, but its misses were read while the first x64 rules were written (2026-12-24). Leave it out of
 held-out numbers.
+
+## 32-bit Visual C++ by version (found by compiling variants, 2026-12-24)
+
+| What | 4.0-6.0 | 7.0-10.0 | 14.0-14.50 |
+|---|---|---|---|
+| Order of locals at `/Od` | by name: sixteen lists by a sum of the letters, the last declared first in each | the same with another sum | smallest first, then most used, then first used |
+| `static` functions' arguments | the stack | registers it chooses, eax first | the stack |
+| Result of a call that ends a function | 6.0: `pop ecx` when nobody wants it, `add esp, 4` when it's given on | the same; `jmp` when nothing is left to do | `jmp` |
+| `a \|\| b` before a short `return` | the return goes after everything else | the same; two `if`s with the same return share one right after a test | both give one return at the end |
+| `c ? n : 0` | `setcc; dec; and` | the same | `cmov` from 14.0 |
+| `strlen` | `repne scasb` | from 9.0 at the latest a loop to the zero | the loop |
+| Fractions | x87 | x87 | SSE2, results in ST0 |
+
+- `switch` takes each case's number off what is left (`sub`/`dec` and `je`) up to 10.0 and in most cases later. An `if` chain compares.
+- `shl r, 1` is `x << 1`; `x * 2` is `add r, r`.
+- `(int)((__int64)x >> 32)` makes 6.0 write `sar r, 32`, which does nothing: write `x >> 31`.
+- `/Od` keeps every variable in the frame, so each store is one statement of the source, and `for` puts its step before the test.
+- At `/O2` names and the order of declarations don't move locals; sizes and first uses do.
+- A function called in the same file is looked into (7.0 on): what it leaves alone stays in registers across the call.
