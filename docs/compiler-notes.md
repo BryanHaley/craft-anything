@@ -201,6 +201,18 @@ All flag combinations cannot be run. For each compiler version:
 
 The text of these listings is scrambled in the PDFs; look at the page itself first: Y listings 18.12, 19.9, 21.6, 21.11, 44, 53.3, 53.4; E tables A.1-A.4 and B.1, figures A.11, A.12, B.1, B.2, C.5, C.6, and the constructor listings around E 585.
 
+## 12. 16-bit code of DOS compilers
+
+Seen by compiling our own samples (`samples/idioms16`) with Borland C++ 2.0 and 3.1 and Microsoft C 5.1 and 6.0.
+
+- **How it's read** (`short.rs`): each word is read as one of four bytes and two words as one of eight, so everything after the lift sees 32-bit x86 code. Memory keeps its distances; the stack has twice its room. `Language::short` turns the sizes back when they're written.
+- **Without optimisation Borland does what the source says**: `x = x + 1` is a load, `inc` and a store, `x += 1` and `x++` change memory in place. Casts, pointers and arrays for the same address are the same code. Variables get SI, DI, then the stack downwards, in the order they're declared.
+- **Microsoft 6 looks at how an address is written**: a number added to an `int` is worked out first, one added to a pointer goes in the instruction. With optimisation both count loops down (`loop`, `dec`) and step pointers.
+- **Numbers of two words** are added with `adc`, compared upper half first (`jl`, `jg`, then the lower half unsigned) and given back in DX and AX. Upper halves come first in Borland's stores. Multiplying, dividing and shifting call the library: `N_LXMUL@` (DX:AX by CX:BX), `N_LDIV@` and its like (stack, which they clean), `N_LXLSH@` (DX:AX by CL); `__aNlmul`, `__aNldiv` (all on the stack), and shifts one place at a time in a loop.
+- **`switch`**: a table in the code after the function (Borland) or after the jump (Microsoft). Far-apart values: Borland looks through a list with `loop`, and jumps by the place found; Microsoft compares, or takes each value off in turn.
+- **Fractions** come with names (`FIDRQQ`, `FIWRQQ`) that only tell the linker which instructions to replace. Microsoft's functions give one back in `__fac` with its address in AX.
+- **Functions no other file calls have no name** in either's objects.
+
 ## Samples that were looked at
 
 `samples/index.json` marks some programs as held: they are measured, never tuned on. lz4 was marked

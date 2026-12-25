@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod short;
+
 /// Where the slots of arguments that come in registers start, out of the way of the stack's.
 const ARGUMENTS: i32 = 0x10_0000;
 /// No register is here.
@@ -120,7 +122,7 @@ impl Front {
             ints: all(abi.ints),
             inner: all(abi.inner),
             floats: all(abi.floats),
-            kept: all(abi.kept),
+            kept: all(abi.kept).into_iter().chain(crate::short::NEAR.into_iter().filter(|_| abi.short)).collect(),
             small: all(abi.small),
             sp: get(lifter.processor.stack)?,
             result: get(abi.result)?,
@@ -142,13 +144,19 @@ impl Front {
 
     /// Say what the program calls functions from outside it.
     pub fn name(&mut self, names: &BTreeMap<u32, String>) {
-        self.helpers = names.iter().filter_map(|(a, n)| Some((*a, helper(n)?))).collect();
+        let find = if self.abi.short { short::helper } else { helper };
+        self.helpers = names.iter().filter_map(|(a, n)| Some((*a, find(n)?))).collect();
     }
 
     /// The stack pointer's value at the entry, so that the first argument on the stack is past
     /// everything of the function's own.
     fn base(&self) -> i32 {
         if self.abi.first >= 4 { 0 } else { 4 }
+    }
+
+    /// Whether it passes everything on the stack, as x86 code does.
+    fn stacks(&self) -> bool {
+        self.abi.pushes == 4 || self.abi.short
     }
 
     /// The slot of the n-th register for whole numbers, or for fractions.
@@ -300,6 +308,9 @@ impl Front {
                         .collect();
                     crate::pairs::join(&mut out.ssa, self.big, &next);
                 }
+                if self.abi.short {
+                    crate::short::whole(&mut out.ssa);
+                }
                 if lifter.processor.delay.is_some() {
                     into_one_way(&mut out.ssa, &code);
                 }
@@ -314,9 +325,12 @@ impl Front {
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
+                if self.abi.short {
+                    crate::short::whole(&mut out.ssa);
+                }
                 self.split_returns(&mut out.ssa, &code);
                 crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
-                if self.abi.pushes == 4 {
+                if self.stacks() && !self.abi.short {
                     crate::copies::halves(&mut out.ssa);
                 }
                 // A lone number that may start anywhere has no type in the language.
@@ -384,8 +398,8 @@ impl Front {
             status: NOWHERE + 8,
         };
         let (mut objects, mut wide): (Vec<(i32, i32)>, BTreeSet<i32>) = (Vec::new(), BTreeSet::new());
-        let sums = if self.abi.pushes == 4 { self.sums(code) } else { BTreeSet::new() };
-        let steps = Arc::new(if self.abi.pushes == 4 { code.instructions.clone() } else { BTreeMap::new() });
+        let sums = if self.stacks() { self.sums(code) } else { BTreeSet::new() };
+        let steps = Arc::new(if self.stacks() { code.instructions.clone() } else { BTreeMap::new() });
         let mut moving = Some(BTreeSet::new());
         let (mut round, mut tries, mut only) = (0, 0, None);
         loop {
@@ -405,6 +419,7 @@ impl Front {
                 moved: Vec::new(),
                 sums: BTreeSet::new(),
                 steps: Arc::clone(&steps),
+                step: if self.abi.short { 2 } else { 1 },
             };
             let (w, word, sp) = (Rc::clone(&widths), self.abi.word, self.base());
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
@@ -424,6 +439,9 @@ impl Front {
                 touched: BTreeMap::new(),
                 loosely: BTreeSet::new(),
                 loose: &code.loose,
+                fractions: &code.fractions,
+                moves: &code.moves,
+                placed: BTreeSet::new(),
                 handed: how.handed,
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
                 pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
@@ -736,7 +754,7 @@ impl Front {
         let worked = real.iter().any(|(v, _)| matches!(s.node(*v).kind, Kind::Op(OpCode::Float(_))));
         let whole = if apart && worked { look(real.clone(), true).map_or_else(|| look(whole, false), |_| None) } else { look(whole, false) };
         // Both halves of one number.
-        if whole.is_some() && self.upper.is_some() && self.abi.word == 4 && self.abi.apart && halves(s) {
+        if whole.is_some() && self.upper.is_some() && self.abi.word == 4 && (self.abi.apart && halves(s) || self.abi.short && crate::short::gives_two(s)) {
             return Gives::Long;
         }
         if let Some(n) = whole {
@@ -806,7 +824,7 @@ impl Front {
         let word = self.abi.word;
         let mut out = Vec::new();
         for t in types {
-            let size = t.size().max(4);
+            let size = if self.abi.short && t.is_float() { 2 * t.size() } else { t.size().max(4) };
             let (n, list, float) = if t.is_float() && !self.floats.is_empty() { (&mut floats, &self.floats, true) } else { (&mut ints, &self.ints, false) };
             if t.is_float() && self.abi.shared || size > word && !self.ints.is_empty() && !float {
                 return None;
@@ -833,7 +851,7 @@ impl Front {
     /// Where the arguments a function has no names for start: only the address of the last is
     /// looked at, as `va_start` does.
     fn rest(&self, s: &Ssa, params: &[Param]) -> Option<i32> {
-        let last = params.last().filter(|a| params.len() > 1 && a.slot >= self.past() && a.slot < ARGUMENTS && self.abi.pushes == 4)?;
+        let last = params.last().filter(|a| params.len() > 1 && a.slot >= self.past() && a.slot < ARGUMENTS && self.stacks())?;
         let live = s.live();
         let mut only = false;
         for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -1204,6 +1222,11 @@ struct Build<'a> {
     /// Places on the stack that numbers which may start anywhere are put in or taken from.
     loosely: BTreeSet<i32>,
     loose: &'a BTreeSet<u32>,
+    fractions: &'a BTreeSet<u32>,
+    /// Instructions that push or pop, and the places on the stack that others use: only those are
+    /// variables' where all of them are in memory.
+    moves: &'a BTreeSet<u32>,
+    placed: BTreeSet<i32>,
     /// Registers of arguments that calls are given as they came.
     handed: &'a BTreeSet<u32>,
     /// Calls, each with a register that's read after it: not one of its arguments.
@@ -1320,7 +1343,10 @@ impl Build<'_> {
     fn string(&mut self, s: Strings, addr: u32) {
         let w = self.front.abi.word;
         let reg = |k: u32| (k * w, w);
-        let (to, from) = (self.register(reg(7).0, w, addr), self.register(reg(6).0, w, addr));
+        let (mut to, from) = (self.register(reg(7).0, w, addr), self.register(reg(6).0, w, addr));
+        if self.front.abi.short {
+            to = self.reached(to, addr);
+        }
         let mut bytes = self.weave.put(Kind::Const(u64::from(s.unit)), Vec::new(), w, addr);
         if s.repeated {
             let count = self.register(reg(1).0, w, addr);
@@ -1330,10 +1356,21 @@ impl Build<'_> {
         }
         let (text, mid) = if s.copy { (Text::Copy, from) } else { (Text::Fill, self.register(0, s.unit.min(4), addr)) };
         self.weave.effect(Kind::Text(text), vec![to, mid, bytes], 0, addr);
+        let to = self.register(reg(7).0, w, addr);
         for (r, v) in [(7, to), (6, from)].into_iter().take(if s.copy { 2 } else { 1 }) {
             let after = self.weave.put(Kind::Op(OpCode::Int(IntOp::Add)), vec![v, bytes], w, addr);
             self.write_register(reg(r).0, after, addr);
         }
+    }
+
+    /// Where a string instruction writes: near data when that's the segment it's given.
+    fn reached(&mut self, to: Id, addr: u32) -> Id {
+        let (r, n) = crate::short::FAR;
+        let seg = self.register(r, n, addr);
+        if matches!(self.weave.s.node(seg).kind, Kind::Entry(Loc::Reg(r)) if crate::short::NEAR.iter().any(|s| s.0 == r)) {
+            return to;
+        }
+        self.weave.put(Kind::Op(OpCode::Piece), vec![seg, to], 2 * n, addr)
     }
 
     /// An address to go to without the bit that says which kind of code is there (MIPS).
@@ -1562,6 +1599,17 @@ impl Build<'_> {
         self.weave.put(Kind::Op(OpCode::Piece), ins, size, addr)
     }
 
+    /// Note how much of the stack is used at a place.
+    fn touch(&mut self, k: i32, size: u32, addr: u32) {
+        // A byte is half a word there, and a fraction has its real size.
+        let size = if self.front.abi.short && (size < 4 || self.fractions.contains(&addr)) { 2 * size } else { size };
+        let t = self.touched.entry(k).or_default();
+        *t = (*t).max(size);
+        if !self.moves.contains(&addr) {
+            self.placed.insert(k);
+        }
+    }
+
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
         let at = self.weave.s.resolve(at);
         // A slot of the table of addresses holds what a linker put there.
@@ -1577,8 +1625,7 @@ impl Build<'_> {
             if self.loose.contains(&addr) && k < self.front.base() {
                 self.loosely.insert(k);
             }
-            let t = self.touched.entry(k).or_default();
-            *t = (*t).max(size);
+            self.touch(k, size, addr);
             if !self.weave.object_at(k) {
                 if let Some((l, o)) = self.place(k, size) {
                     return self.weave.get(l, o, size, addr);
@@ -1625,8 +1672,7 @@ impl Build<'_> {
             if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) {
                 self.fresh.insert(k, size);
             }
-            let t = self.touched.entry(k).or_default();
-            *t = (*t).max(size);
+            self.touch(k, size, addr);
             if !self.weave.object_at(k) {
                 if let Some((l, o)) = self.place(k, size) {
                     return self.weave.set(l, o, v, addr);
@@ -1903,6 +1949,10 @@ impl Build<'_> {
             && !tail
             && let Some(does) = f.helpers.get(&t)
         {
+            if f.abi.short {
+                self.on_words(does, depth, addr);
+                return self.weave.put(Kind::Undef, Vec::new(), word, addr);
+            }
             self.compute(does, addr);
             return self.weave.put(Kind::Undef, Vec::new(), word, addr);
         }
@@ -2041,7 +2091,13 @@ impl Build<'_> {
         };
         list.retain(|o| !ends.contains(o));
         let top = self.front.base();
-        let own = |k: &i32| if *k < top { !self.saves.contains(k) && !self.passed.contains(k) } else { *k >= self.front.past() };
+        let own = |k: &i32| {
+            if *k < top {
+                !self.saves.contains(k) && !self.passed.contains(k) && (!self.front.abi.short || self.placed.contains(k))
+            } else {
+                *k >= self.front.past()
+            }
+        };
         let flat: BTreeMap<i32, u32> = self.touched.iter().filter(|(k, _)| self.front.plain && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
         list.extend(flat.keys());
         let list: Vec<i32> = list.into_iter().collect();

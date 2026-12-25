@@ -1,6 +1,6 @@
 //! The source tree: what's printed as C and C++, and what the search changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,6 +20,15 @@ impl Ty {
             Self::Void => 0,
             Self::Bool => 1,
             Self::Int(n, _) | Self::Float(n) => n,
+        }
+    }
+
+    /// The bytes it has in memory; `short` when a word has two there and four here
+    /// ([`crate::short`]).
+    pub fn bytes(self, short: bool) -> u32 {
+        match self {
+            Self::Int(n, _) if short && n > 1 => n / 2,
+            t => t.size(),
         }
     }
 
@@ -315,6 +324,10 @@ pub struct Source {
     pub top: i32,
     /// How far below the stack pointer the function was entered with each object starts.
     pub places: BTreeMap<Var, i32>,
+    /// The register each variable is in, for those that are in one.
+    pub homes: BTreeMap<Var, u32>,
+    /// Variables that are addresses of two words ([`crate::short`]).
+    pub far: BTreeSet<Var>,
     pub gives: Option<Ty>,
     pub member: bool,
     pub fast: bool,

@@ -147,6 +147,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         entry: s.entry,
         top: s.top,
         places: r.objects.iter().map(|(a, _, v)| (*v, *a)).collect(),
+        homes: r.homes(),
+        far: std::collections::BTreeSet::new(),
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,
@@ -545,6 +547,21 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
 }
 
 impl<'a> Raise<'a> {
+    /// The register each variable is in at the end of the most blocks.
+    fn homes(&self) -> BTreeMap<Var, u32> {
+        let mut seen: BTreeMap<(Var, u32), u32> = BTreeMap::new();
+        for (l, id) in self.s.at_end.iter().flatten() {
+            if let (Loc::Reg(r), Some(v)) = (l, self.named.get(self.s.resolve(*id) as usize).copied().flatten()) {
+                *seen.entry((v, *r)).or_default() += 1;
+            }
+        }
+        let mut out: BTreeMap<Var, (u32, u32)> = BTreeMap::new();
+        for ((v, r), n) in seen {
+            out.entry(v).and_modify(|b| *b = if n > b.1 { (r, n) } else { *b }).or_insert((r, n));
+        }
+        out.into_iter().map(|(v, (r, _))| (v, r)).collect()
+    }
+
     fn node(&self, id: Id) -> &'a Node {
         let s: &'a Ssa = self.s;
         s.node(id)
@@ -722,7 +739,7 @@ impl<'a> Raise<'a> {
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
             // An object of the function's own is read again each time.
             Kind::Load
-                if self.s.apart
+                if (self.s.apart || self.s.step > 1)
                     && points.len() > 1
                     && matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_))
                     && !phi
@@ -947,7 +964,7 @@ impl<'a> Raise<'a> {
     fn name(&mut self, proto: &Proto) {
         let n = self.s.nodes.len();
         for (a, b) in &self.s.objects {
-            self.vars.push(Slot { role: Role::Object((*b - *a) as u32), ty: INT });
+            self.vars.push(Slot { role: Role::Object((*b - *a) as u32 / self.s.step as u32), ty: INT });
             self.objects.push((*a, *b, self.vars.len() - 1));
         }
         let mut group: Vec<Id> = (0..n as Id).collect();
@@ -1214,9 +1231,9 @@ impl<'a> Raise<'a> {
     /// The address of a place on the stack.
     fn place(&self, k: i32) -> Expr {
         match self.objects.iter().find(|(a, b, _)| k >= *a && k < *b) {
-            Some((a, _, v)) => Expr::Local(*v, k - a),
+            Some((a, _, v)) => Expr::Local(*v, (k - a) / self.s.step),
             // Where one ends.
-            None => self.objects.iter().find(|o| o.1 == k).map_or(Expr::num(0), |(a, _, v)| Expr::Local(*v, k - a)),
+            None => self.objects.iter().find(|o| o.1 == k).map_or(Expr::num(0), |(a, _, v)| Expr::Local(*v, (k - a) / self.s.step)),
         }
     }
 

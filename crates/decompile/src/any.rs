@@ -89,9 +89,10 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
-        program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
+        let short = laid.image.short;
+        program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?.with_words(short)))).collect();
         front.name(&program.names);
-        front.plain = language.habits.plain;
+        front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.echoes = language.habits.echoes;
         lifter.shares.set(!language.habits.turns);
@@ -143,6 +144,9 @@ impl Any {
         }
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        if self.language.short {
+            crate::short::settle(&mut source, self.laid.missing.iter().find(|m| m.1 == "__fac").map(|m| *m.0));
+        }
         shape_up(&mut source, &[]);
         if habits.places != Places::Unknown {
             scalars(&mut source);
@@ -262,8 +266,9 @@ impl Any {
             let theirs = made.functions.iter().find(|f| f.at == to).and_then(|f| address_in(&f.name));
             let place = entry + k;
             if let Some(to) = theirs {
-                goes.insert(k, Some(to.wrapping_sub(4)));
-                Form::Far(4, 0).write(order, &mut code, k as usize, place, to.wrapping_sub(4), 0);
+                let n = distance(made);
+                goes.insert(k, Some(to.wrapping_sub(u32::from(n))));
+                Form::Far(n, 0).write(order, &mut code, k as usize, place, to.wrapping_sub(u32::from(n)), 0);
             } else {
                 known = false;
             }
@@ -273,7 +278,11 @@ impl Any {
         let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
         let calls: BTreeMap<u32, u32> = inner_calls(&self.laid, entry, &theirs).into_iter().collect();
         let b = tokens(&self.laid, entry, &theirs, &|k| {
-            self.laid.fixes.get(&(entry + k)).map(|x| u64::from(x.to())).or_else(|| calls.get(&k).map(|t| u64::from(t.wrapping_sub(4))))
+            self.laid
+                .fixes
+                .get(&(entry + k))
+                .map(|x| u64::from(x.to()))
+                .or_else(|| calls.get(&k).map(|t| u64::from(t.wrapping_sub(u32::from(distance(&self.laid))))))
         });
         let share = if a.is_empty() && b.is_empty() { 0.0 } else { 2.0 * common(&a, &b) as f64 / (a.len() + b.len()) as f64 };
         Some(Near { exact, instructions: b.len(), share })
@@ -303,7 +312,7 @@ impl Any {
         }
         let entries = |l: &'_ Laid, a: u32, start: u32| -> Vec<u32> {
             (0..1024)
-                .map_while(|n| l.fixes.get(&a.wrapping_add(4 * n)).filter(|f| matches!(f.form, Form::Whole(_))))
+                .map_while(|n| l.fixes.get(&a.wrapping_add(u32::from(distance(l)) * n)).filter(|f| matches!(f.form, Form::Whole(_))))
                 .map(|f| f.to().wrapping_sub(start))
                 .collect()
         };
@@ -722,6 +731,11 @@ fn padding(b: &[u8]) -> bool {
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 
+/// How many bytes an x86 call says where to go in.
+fn distance(l: &Laid) -> u8 {
+    if l.image.short { 2 } else { 4 }
+}
+
 /// Where a function's x86 code calls or goes on in another of its file with nothing for a linker to
 /// fill in: the place of each distance, and where to.
 fn inner_calls(l: &Laid, at: u32, c: &Code) -> Vec<(u32, u32)> {
@@ -734,8 +748,9 @@ fn inner_calls(l: &Laid, at: u32, c: &Code) -> Vec<(u32, u32)> {
         let (a, Some(v)) = (o.addr as u32, o.ins.first()) else { continue };
         let (to, n) = (v.offset as u32, c.instructions.get(&a).copied().unwrap_or(0));
         let outside = v.space != crate::pcode::Space::Const && !(at..end).contains(&to) || o.code == OpCode::Call && to == at;
-        if outside && n >= 5 && l.fixes.range(a..a + n).next().is_none() {
-            out.push((a + n - 4 - at, to));
+        let w = u32::from(distance(l));
+        if outside && n > w && l.fixes.range(a..a + n).next().is_none() {
+            out.push((a + n - w - at, to));
         }
     }
     out.dedup();
@@ -775,7 +790,7 @@ fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>) -> Vec<V
             }
             if let Some((k, _)) = calls.iter().find(|x| (*a - at..*a - at + n).contains(&x.0)) {
                 let k = (k + at - a) as usize;
-                order.put(&mut b, k, 4, 0);
+                order.put(&mut b, k, distance(l), 0);
                 b.extend(to(*a - at + k as u32).unwrap_or(0).to_le_bytes());
             }
             Some(b)

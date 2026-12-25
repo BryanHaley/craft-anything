@@ -32,6 +32,11 @@ pub struct Code {
     pub loose: BTreeSet<u32>,
     /// Instructions that fill or copy memory in one go.
     pub strings: BTreeMap<u32, Strings>,
+    /// Instructions that load or store a fraction (16-bit x86, where a word on the stack is
+    /// smaller).
+    pub fractions: BTreeSet<u32>,
+    /// Instructions that push or pop (the same).
+    pub moves: BTreeSet<u32>,
 }
 
 /// `rep stos` and `rep movs`, and the bytes each step does.
@@ -43,8 +48,8 @@ pub struct Strings {
 }
 
 /// x86's string instructions, whose P-code is a loop over itself.
-fn strings(bytes: &[u8], long: bool) -> Option<Strings> {
-    let (mut k, mut repeated, mut unit) = (0, false, 4);
+fn strings(bytes: &[u8], long: bool, short: bool) -> Option<Strings> {
+    let (mut k, mut repeated, mut unit) = (0, false, if short { 2 } else { 4 });
     loop {
         match *bytes.get(k)? {
             0xf3 => repeated = true,
@@ -93,15 +98,25 @@ impl Code {
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
         let mut loose = BTreeSet::new();
+        let (mut fractions, mut moves) = (BTreeSet::new(), BTreeSet::new());
         while let Some(mut at) = todo.pop() {
             while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
                 let (mut ops, n) = lifter.lift(bytes.get(..32).unwrap_or(bytes), u64::from(at)).ok()?;
-                if let Some(s) = strings(bytes, long).filter(|_| x86) {
+                if let Some(s) = strings(bytes, long, image.short).filter(|_| x86) {
                     text.insert(at, s);
                     ops.clear();
                 }
                 let n = n.max(1);
+                let mut n = n;
+                if image.short {
+                    if let Some((all, long)) = crate::short::searched(image, lifter, at).or_else(|| crate::short::shifted(image, at)) {
+                        (ops, n) = (all, long);
+                    }
+                    crate::short::addresses(image, at, n, &mut ops)?;
+                    fractions.extend(crate::short::fraction(&ops).then_some(at));
+                    moves.extend(crate::short::pushes(&ops).then_some(at));
+                }
                 crate::jumps::straighten(image, lifter, at, &mut ops, n);
                 if lifter.processor.delay == Some(4) {
                     // One done along with a jump is among the jump's own.
@@ -142,6 +157,8 @@ impl Code {
         let mut c = Self::cut(f, lifted, tables, never)?;
         c.strings = text;
         c.loose = loose;
+        c.fractions = fractions;
+        c.moves = moves;
         Some(c)
     }
 

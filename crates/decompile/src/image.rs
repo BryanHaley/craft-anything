@@ -36,6 +36,10 @@ pub struct Image {
     pub relocs: BTreeSet<u32>,
     /// Numbers are kept highest byte first.
     pub big: bool,
+    /// Its code is for 16-bit x86, and read as [`crate::short`] says.
+    pub short: bool,
+    /// Whole addresses, by the places that have room only for their lower halves.
+    pub near: BTreeMap<u32, u32>,
 }
 
 pub(crate) fn u16_at(b: &[u8], o: usize) -> Option<u16> {

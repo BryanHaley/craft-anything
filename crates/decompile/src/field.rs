@@ -34,6 +34,8 @@ pub enum Form {
     /// ARM64: the page, and the place in it in units of so many bits.
     Page,
     InPage(u8),
+    /// 16-bit x86: which segment, in two bytes.
+    Segment,
     /// Nothing is filled in.
     Nothing,
 }
@@ -73,6 +75,7 @@ impl Form {
         match self {
             Self::Whole(n) | Self::Far(n, _) | Self::Low(n) | Self::Small(n) => n,
             Self::Branch { word, .. } | Self::High { word, .. } => word,
+            Self::Segment => 2,
             Self::Nothing => 0,
             _ => 4,
         }
@@ -92,6 +95,7 @@ impl Form {
             Self::Move(false, _) => 0xf_0fff,
             Self::Page => 0x60ff_ffe0,
             Self::InPage(_) => 0x3f_fc00,
+            Self::Segment => 0xffff,
             Self::Nothing => 0,
         }
     }
@@ -106,7 +110,7 @@ impl Form {
 
     /// Write a target's address (`to`) at the place `at` of `b`, which is loaded at `place`.
     pub fn write(self, o: Order, b: &mut [u8], at: usize, place: u32, to: u32, gp: u32) -> Option<()> {
-        if self == Self::Nothing {
+        if matches!(self, Self::Nothing | Self::Segment) {
             return Some(());
         }
         let old = self.word(o, b, at)?;
@@ -138,7 +142,7 @@ impl Form {
                 (v & 3) << 29 | (v >> 2 & 0x7_ffff) << 5
             }
             Self::InPage(s) => u64::from((to & 0xfff) >> s) << 10,
-            Self::Nothing => 0,
+            Self::Nothing | Self::Segment => 0,
         };
         let m = self.mask();
         let new = old & !m | v & m;
@@ -153,7 +157,7 @@ impl Form {
 
     /// What a place says: the whole target, or the part of it that's written there.
     pub fn read(self, o: Order, b: &[u8], at: usize, place: u32, gp: u32) -> Option<Part> {
-        if self == Self::Nothing {
+        if matches!(self, Self::Nothing | Self::Segment) {
             return None;
         }
         let w = self.word(o, b, at)?;
@@ -188,7 +192,7 @@ impl Form {
                 Part::High12(((i64::from(place >> 12) + v) << 12) as u32)
             }
             Self::InPage(s) => Part::Low12((w >> 10 & 0xfff) as u32 as u16 * (1 << s)),
-            Self::Nothing => return None,
+            Self::Nothing | Self::Segment => return None,
         })
     }
 
@@ -204,6 +208,7 @@ impl Form {
             }
             Self::High { .. } => ((w & 0xffff) << 16) as i64,
             Self::Low(_) | Self::Small(_) => sign(w & 0xffff, 16),
+            Self::Segment => 0,
             _ => match self.read(o, b, at, 0, 0)? {
                 Part::Whole(v) => i64::from(v as i32) - if self == Self::ThumbCall { 4 } else { 0 },
                 Part::High(v, _) => i64::from(v) << 16,

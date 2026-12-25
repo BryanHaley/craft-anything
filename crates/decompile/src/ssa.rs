@@ -152,6 +152,9 @@ pub struct Ssa {
     pub sums: BTreeSet<u32>,
     /// Without `code`: each instruction's address and length.
     pub steps: std::sync::Arc<BTreeMap<u32, u32>>,
+    /// How far apart two bytes of the stack are in its places here: two for 16-bit code
+    /// ([`crate::short`]).
+    pub step: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,6 +297,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             moved: Vec::new(),
             sums: BTreeSet::new(),
             steps: std::sync::Arc::default(),
+            step: 1,
         };
         let mut b = Build {
             p,
@@ -491,6 +495,23 @@ impl Ssa {
 
     /// One step: another node to use instead, `id` itself when it was changed in place, `None`
     /// when there's nothing to do.
+    /// [`crate::short`]: two halves of a number looked at together.
+    fn halves_together(&mut self, a: Id, b: Id, id: Id) -> Option<Id> {
+        let part = |s: &Self, i: Id, at: u64| {
+            let n = s.node(i);
+            (n.kind == Kind::Op(OpCode::Subpiece) && s.constant(n.ins[1]) == Some(at) && s.node(n.ins[0]).size == 8 && n.size == 4).then(|| s.resolve(n.ins[0]))
+        };
+        let n = self.node(a).clone();
+        if self.step == 1 || self.constant(b) != Some(0) || n.kind != Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Or))) {
+            return None;
+        }
+        let (x, y) = (self.resolve(n.ins[0]), self.resolve(n.ins[1]));
+        let whole = part(self, x, 0).filter(|w| part(self, y, 4) == Some(*w)).or_else(|| part(self, y, 0).filter(|w| part(self, x, 4) == Some(*w)))?;
+        let zero = self.number(0, 8, id);
+        self.nodes[id as usize].ins = vec![whole, zero];
+        Some(id)
+    }
+
     fn simpler(&mut self, id: Id) -> Option<Id> {
         let ins: Vec<Id> = self.nodes[id as usize].ins.iter().map(|i| self.resolve(*i)).collect();
         self.nodes[id as usize].ins.clone_from(&ins);
@@ -658,6 +679,7 @@ impl Ssa {
                 let new = self.derived(OpCode::Float(o), x, 1, id);
                 Some(if not { self.derived(OpCode::Bool(BoolOp::Negate), vec![new], 1, id) } else { new })
             }
+            OpCode::Int(IntOp::Equal | IntOp::NotEqual) if let Some(x) = self.halves_together(a, b?, id) => Some(x),
             OpCode::Int(IntOp::Equal | IntOp::NotEqual) => self.equality(op == OpCode::Int(IntOp::Equal), a, b?, cb, id),
             OpCode::Int(IntOp::LessThan(Signed)) if cb == Some(0) => {
                 // The sign of a comparison's difference, kept as it is: `js` after `cmp`.
@@ -673,15 +695,15 @@ impl Ssa {
                     return Some(id);
                 }
                 if let (Kind::Stack(k), Some(c)) = (&akind, cb) {
-                    let k = k.wrapping_add(signed(c, size) as i32);
+                    let k = k.wrapping_add(self.step.wrapping_mul(signed(c, size) as i32));
                     return Some(self.stack(k, id));
                 }
                 // A place in an array on the stack: how far in is part of where it starts.
-                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), true) = (&akind, cb, self.apart) {
+                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), true) = (&akind, cb, self.apart || self.step > 1) {
                     let (x, y) = (sub(self, 0)?, sub(self, 1)?);
                     for (at, by) in [(x, y), (y, x)] {
                         if let Kind::Stack(k) = self.node(at).kind {
-                            let new = self.stack(k.wrapping_add(signed(c, size) as i32), at);
+                            let new = self.stack(k.wrapping_add(self.step.wrapping_mul(signed(c, size) as i32)), at);
                             return Some(self.derived(op, vec![new, by], size, id));
                         }
                     }
@@ -707,7 +729,7 @@ impl Ssa {
                     return Some(self.derived(OpCode::Int(IntOp::Negate), vec![b], size, id));
                 }
                 if let (Kind::Stack(k), Some(c)) = (&akind, cb) {
-                    let k = k.wrapping_sub(signed(c, size) as i32);
+                    let k = k.wrapping_sub(self.step.wrapping_mul(signed(c, size) as i32));
                     return Some(self.stack(k, id));
                 }
                 None

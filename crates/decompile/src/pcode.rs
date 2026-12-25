@@ -67,6 +67,15 @@ pub const PROCESSORS: &[Processor] = &[
         delay: None,
     },
     Processor {
+        name: crate::short::NAME,
+        definition: file!("x86.sla"),
+        settings: include_str!("../sleigh/x86-16-real.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "ESP",
+        delay: None,
+    },
+    Processor {
         name: "x64",
         definition: file!("x86-64.sla"),
         settings: include_str!("../sleigh/x86-64.pspec"),
@@ -296,6 +305,9 @@ impl Lifter {
             .collect();
         if self.processor.name == "68k" {
             wrap_rotates(&mut ops);
+        }
+        if self.processor.name == crate::short::NAME {
+            ops = crate::short::widen(&ops, code);
         }
         Ok((ops, p.origin.size as u32))
     }

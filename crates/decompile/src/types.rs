@@ -38,6 +38,7 @@ struct Node {
 #[derive(Debug, Default)]
 struct Graph {
     word: u32,
+    short: bool,
     ids: HashMap<Term, usize>,
     up: Vec<usize>,
     nodes: Vec<Node>,
@@ -82,10 +83,10 @@ impl Graph {
         }
         let (x, y) = if x.uses.len() > y.uses.len() { (y, x) } else { (x, y) };
         for (k, t) in x.uses.keys() {
-            let end = k + t.size() as i32;
+            let end = k + t.bytes(self.short) as i32;
             // As far as a field before it could reach.
             let near = y.uses.range((k - 7, Ty::Void)..(end, Ty::Void));
-            if near.clone().any(|((j, u), _)| j + u.size() as i32 > *k && (j != k || u.size() != t.size()))
+            if near.clone().any(|((j, u), _)| j + u.bytes(self.short) as i32 > *k && (j != k || u.size() != t.size()))
                 && !y.uses.keys().any(|(j, u)| j == k && u.size() == t.size())
             {
                 return false;
@@ -234,6 +235,8 @@ pub struct Layout {
     pub fields: BTreeMap<i32, Field>,
     /// Pointers to it are pointers to its one plain value.
     pub plain: Option<Ty>,
+    /// See [`Ty::bytes`].
+    short: bool,
 }
 
 impl Layout {
@@ -243,7 +246,7 @@ impl Layout {
     }
 
     pub fn size(&self) -> i32 {
-        self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.size() as i32)
+        self.fields.last_key_value().map_or(0, |(k, f)| k + f.ty.bytes(self.short) as i32)
     }
 
     /// Its fields as members of a structure, `most` bytes of them when given.
@@ -255,9 +258,10 @@ impl Layout {
             let mut out = String::new();
             let mut at = from;
             while at < to {
-                if at % 4 == 0 && to - at >= 4 {
-                    out.push_str(&format!("int unknown_{at:x}[{}]; ", (to - at) / 4));
-                    at += (to - at) / 4 * 4;
+                let int = l.int() as i32;
+                if at % int == 0 && to - at >= int {
+                    out.push_str(&format!("int unknown_{at:x}[{}]; ", (to - at) / int));
+                    at += (to - at) / int * int;
                 } else {
                     out.push_str(&format!("char unknown_{at:x}; "));
                     at += 1;
@@ -266,7 +270,7 @@ impl Layout {
             out
         };
         for (k, f) in &self.fields {
-            let end = k + f.ty.size() as i32;
+            let end = k + f.ty.bytes(self.short) as i32;
             if most.is_some_and(|m| end > m) {
                 break;
             }
@@ -281,15 +285,17 @@ impl Layout {
         out
     }
 
-    fn of(name: String, uses: &BTreeMap<(i32, Ty), u32>, keep: bool) -> Self {
+    fn of(name: String, uses: &BTreeMap<(i32, Ty), u32>, keep: bool, short: bool) -> Self {
+        // Compilers for DOS put a number at any address when they're told nothing about it.
+        let round = |t: Ty| if short { 1 } else { t.size() as i32 };
         // The most used reading of each place wins; what overlaps it is written with a cast.
         let mut all: Vec<(u32, i32, Ty)> =
-            uses.iter().map(|((k, t), n)| (*n, *k, *t)).filter(|x| x.1 >= 0 && x.1 < 0x10000 && x.2.size() > 0 && x.1 % x.2.size() as i32 == 0).collect();
+            uses.iter().map(|((k, t), n)| (*n, *k, *t)).filter(|x| x.1 >= 0 && x.1 < 0x10000 && x.2.size() > 0 && x.1 % round(x.2) == 0).collect();
         all.sort_by_key(|x| (std::cmp::Reverse(x.0), x.1));
         let mut fields: BTreeMap<i32, Field> = BTreeMap::new();
         for (_, k, ty) in all {
-            let end = k + ty.size() as i32;
-            let free = fields.range(..end).next_back().is_none_or(|(j, f)| j + f.ty.size() as i32 <= k);
+            let end = k + ty.bytes(short) as i32;
+            let free = fields.range(..end).next_back().is_none_or(|(j, f)| j + f.ty.bytes(short) as i32 <= k);
             if free {
                 fields.insert(k, Field { ty, to: None });
             }
@@ -298,7 +304,7 @@ impl Layout {
             Some((0, f)) if fields.len() == 1 && !keep => Some(f.ty),
             _ => None,
         };
-        Self { name, fields, plain }
+        Self { name, fields, plain, short }
     }
 }
 
@@ -313,6 +319,8 @@ pub struct Types {
     word: u32,
     /// A place on the stack with one number in it is that number, not a structure.
     pub single: bool,
+    /// See [`Ty::bytes`].
+    short: bool,
     /// Members of a class, and the layout that is it.
     members: HashMap<u32, usize>,
 }
@@ -321,7 +329,7 @@ impl Types {
     pub fn of(p: &Program, sources: &[Source]) -> Self {
         let own: BTreeSet<u32> = sources.iter().map(|s| s.entry).collect();
         let through = followed(sources, &own);
-        let mut g = Graph { word: if p.wide { 8 } else { 4 }, ..Graph::default() };
+        let mut g = Graph { word: if p.wide { 8 } else { 4 }, short: p.image.short, ..Graph::default() };
         // Within functions first, then along calls, `this` before other arguments, and what's
         // called least often first: what many call is the likeliest to take several kinds.
         let (mut inside, mut calls) = (Vec::new(), Vec::new());
@@ -436,7 +444,7 @@ impl Types {
     }
 
     fn frozen(g: &Graph, sources: &[Source]) -> Self {
-        let mut out = Self { word: g.word, ..Self::default() };
+        let mut out = Self { word: g.word, short: g.short, ..Self::default() };
         // Each class goes by its first member's address, a structure by the first that points to it.
         let mut names: BTreeMap<usize, (bool, u32)> = BTreeMap::new();
         for s in sources.iter().filter(|s| s.member) {
@@ -464,7 +472,7 @@ impl Types {
             if *n > 1 {
                 name.push_str(&format!("_{n}"));
             }
-            let l = Layout::of(name, &g.nodes[i].uses, class);
+            let l = Layout::of(name, &g.nodes[i].uses, class, g.short);
             if !l.fields.is_empty() {
                 index.insert(i, out.layouts.len());
                 out.layouts.push(l);
@@ -549,7 +557,7 @@ impl Types {
             let object = s.vars.get(v).is_some_and(|s| matches!(s.role, Role::Object(_)));
             let pointer = s.vars.get(v).is_some_and(|s| s.role == Role::Local);
             if (object || pointer) && !l.vars.contains_key(&v) {
-                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object && !self.single);
+                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object && !self.single, self.short);
                 if !made.fields.is_empty() {
                     l.vars.insert(v, self.layouts.len() + more.len());
                     more.push(made);

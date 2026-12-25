@@ -292,7 +292,18 @@ fn beside(original: &Laid, entry: u32, made: &Laid, at: u32) -> String {
     let list = |l: &Laid, at: u32| -> Vec<String> {
         let Some(code) = l.image.read(at, l.extent(at) as usize).filter(|_| l.processor.starts_with('x')) else { return Vec::new() };
         let (mut f, mut out) = (IntelFormatter::new(), Vec::new());
-        for i in &mut Decoder::with_ip(if l.processor == "x64" { 64 } else { 32 }, code, 0, DecoderOptions::NONE) {
+        for i in &mut Decoder::with_ip(
+            if l.processor == "x64" {
+                64
+            } else if l.image.short {
+                16
+            } else {
+                32
+            },
+            code,
+            0,
+            DecoderOptions::NONE,
+        ) {
             let mut s = String::new();
             f.format(&i, &mut s);
             let to = l.fixes.range(at + i.ip() as u32..at + i.next_ip() as u32).next();

@@ -193,3 +193,37 @@ fn a_plain_function_has_no_signs() {
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
 }
+
+/// 16-bit x86 code, in the language of its compilers.
+fn short(code: &[u8]) -> String {
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+/// A word is an `int` and an address takes one: `int f(int *a, int n)`.
+#[test]
+fn a_word_of_two_bytes_is_an_int() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+2]; add ax, [bp+6]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x02, 0x03, 0x46, 0x06, 0x5d, 0xc3]);
+    assert!(s.contains("int sub_") && s.contains("a1") && s.contains("a2") && !s.contains("a3"), "{s}");
+    assert!(!s.contains("short") && !s.contains("long"), "{s}");
+}
+
+/// Both halves of a number are one `long`: added, compared and given back.
+#[test]
+fn two_words_are_a_long() {
+    // push bp; mov bp, sp; mov ax, [bp+4]; mov dx, [bp+6]; add ax, [bp+8]; adc dx, [bp+10]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 0x04, 0x8b, 0x56, 0x06, 0x03, 0x46, 0x08, 0x13, 0x56, 0x0a, 0x5d, 0xc3]);
+    assert!(s.contains("long sub_") && s.contains("return a1 + a2;"), "{s}");
+    // push bp; mov bp, sp; mov ax, [bp+6]; mov dx, [bp+4]; cmp ax, [bp+10]; jg L; jl M; cmp dx, [bp+8]; jae L;
+    // M: mov ax, 1; jmp E; L: xor ax, ax; E: pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, 0x8b, 0x56, 0x04, 0x3b, 0x46, 0x0a, 0x7f, 0x0c, 0x7c, 0x05, 0x3b, 0x56, 0x08, 0x73, 0x05, 0xb8, 0x01, 0x00, 0xeb,
+        0x02, 0x33, 0xc0, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("a1 < a2") || s.contains("a1 >= a2") || s.contains("a2 > a1"), "{s}");
+}
