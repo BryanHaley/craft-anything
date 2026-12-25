@@ -21,7 +21,7 @@ pub enum Go {
     Stop,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Code {
     pub ops: Vec<Op>,
     /// Each block's operations, and how it ends; the entry's is the first.

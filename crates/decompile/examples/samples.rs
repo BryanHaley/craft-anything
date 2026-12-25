@@ -126,6 +126,8 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Big functions go deep.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let [manifest, out, flags, samples @ ..] = &args[..] else {
         eprintln!("samples <manifest.json> <out folder> \"<flags>\" <sample>...");
         std::process::exit(2);
