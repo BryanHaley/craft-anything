@@ -1130,13 +1130,11 @@ impl Build<'_> {
                 _ => return false,
             };
             let [v] = from[..] else { return false };
-            match v.space {
-                Space::Register => return true,
-                Space::Unique => {}
-                _ => return false,
+            // Loading half a register clears the rest with a copy of what was just loaded.
+            match mine.iter().rev().find(|x| x.out == Some(*v)) {
+                Some(before) => o = before,
+                None => return v.space == Space::Register,
             }
-            let Some(before) = mine.iter().rev().find(|x| x.out == Some(*v)) else { return false };
-            o = before;
         }
         false
     }
