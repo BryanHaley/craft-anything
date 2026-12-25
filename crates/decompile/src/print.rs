@@ -34,13 +34,15 @@ struct Printer<'a> {
     named: RefCell<BTreeSet<String>>,
     /// Functions called several ways, where each way needs a name.
     several: BTreeSet<u32>,
+    /// Those declared once for all of them, with no word on what most arguments are.
+    loose: BTreeSet<u32>,
     /// Functions used by a name that isn't a class's.
     outside: BTreeSet<u32>,
     used: RefCell<BTreeMap<String, String>>,
     /// Member functions declared, by class.
     members: BTreeMap<String, String>,
-    /// The program's data that's a number, or a row of them: its type, and whether it's only one.
-    numbers: BTreeMap<u32, (Ty, bool)>,
+    /// Data declared as the number it is.
+    scalars: BTreeMap<u32, Ty>,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -69,16 +71,17 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         vars: BTreeMap::new(),
         named: RefCell::default(),
         several: BTreeSet::new(),
+        loose: BTreeSet::new(),
         outside: BTreeSet::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
-        numbers: BTreeMap::new(),
+        scalars: BTreeMap::new(),
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
     }
     if l.habits.places != Places::Unknown {
-        pr.numbers = if l.wide && !crate::off("rows") { numbers(s) } else { scalars(p, s).into_iter().map(|(g, t)| (g, (t, true))).collect() };
+        pr.scalars = scalars(p, s);
     }
     pr.file();
     pr.out
@@ -314,8 +317,8 @@ impl<'a> Printer<'a> {
         for g in &data {
             // Eight is the most any compiler takes for small unless it's told otherwise.
             let size = if self.p.small.contains(g) { "8" } else { "" };
-            let _ = match self.numbers.get(g) {
-                Some((t, one)) => writeln!(o, "extern {} DAT_{g:08x}{};", self.l.name(*t), if *one { "" } else { "[]" }),
+            let _ = match self.scalars.get(g) {
+                Some(t) => writeln!(o, "extern {} DAT_{g:08x};", self.l.name(*t)),
                 None => writeln!(o, "extern char DAT_{g:08x}[{size}];"),
             };
         }
@@ -368,8 +371,11 @@ impl<'a> Printer<'a> {
                 if decls.keys().find(|d| d.0 == *k) == Some(key) {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
+                    // One call that uses what it gives is enough.
+                    let gives = decls.iter().filter(|d| d.0.0 == *k).map(|d| d.1.gives).find(|t| *t != Ty::Void).unwrap_or(Ty::Void);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.given(*k, c.gives), function_name(*k), if any { &first } else { "" });
+                    let _ = writeln!(o, "{}{} {}({});", self.owned(*k), self.given(*k, gives), function_name(*k), if any { &first } else { "" });
+                    self.loose.insert(*k);
                 }
                 continue;
             }
@@ -446,34 +452,13 @@ impl<'a> Printer<'a> {
         self.out = top + &o + &self.out;
     }
 
-    /// The address of the program's data.
-    fn data(&self, a: u32) -> String {
-        format!("{}DAT_{a:08x}", if self.numbers.get(&a).is_some_and(|n| n.1) { "&" } else { "" })
-    }
-
-    /// Data that's a number or one of a row, by its name.
-    fn one_of(&self, t: Ty, a: &Expr) -> Option<String> {
-        let (g, index, k) = in_data(a, t.size())?;
-        let (own, one) = *self.numbers.get(&g)?;
-        if own != t && !(own.size() == t.size() && !t.is_float()) {
-            return None;
-        }
-        let name = if own == t { format!("DAT_{g:08x}") } else { format!("(({} *){})", self.l.name(t), self.data(g)) };
-        Some(match index {
-            None if one && k == 0 && own == t => name,
-            None => format!("{name}[{k}]"),
-            Some(i) if k == 0 => format!("{name}[{}]", self.e(&i, 0)),
-            Some(i) => format!("{name}[{} {} {}]", self.e(&i, 9), if k < 0 { "-" } else { "+" }, k.abs()),
-        })
-    }
-
     /// A pointer without what makes it a number.
     fn bare(&self, e: &Expr) -> String {
         match e {
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && (x.is_address() || self.points(x).is_some()) => self.bare(x),
             Expr::Var(v) => self.var(*v),
             Expr::Text(s, _) => quoted(s),
-            Expr::Global(a) => self.data(*a),
+            Expr::Global(a) => format!("DAT_{a:08x}"),
             Expr::Func(a) => self.name_of(*a),
             e => self.tight(e),
         }
@@ -591,7 +576,10 @@ impl<'a> Printer<'a> {
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a) {
                     // Written once: what's in it may go on as deep again.
-                    let s = if to == l { return s } else { format!("({}){s}", self.star(l)) };
+                    if to == l {
+                        return s;
+                    }
+                    let s = if self.l.visual { format!("({})((int){s})", self.star(l)) } else { format!("({}){s}", self.star(l)) };
                     return if rank > 11 { format!("({s})") } else { s };
                 }
             }
@@ -607,7 +595,7 @@ impl<'a> Printer<'a> {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
-            Expr::Global(a) => format!("({}){}", self.star(l), self.data(*a)),
+            Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
@@ -631,7 +619,7 @@ impl<'a> Printer<'a> {
     /// Memory at an address as a field: how it's written, its type, and what it points to.
     fn lvalue(&self, a: &Expr) -> Option<(String, Ty, Option<usize>)> {
         if let Expr::Global(g) = a
-            && let Some((t, true)) = self.numbers.get(g)
+            && let Some(t) = self.scalars.get(g)
         {
             return Some((format!("DAT_{g:08x}"), *t, None));
         }
@@ -1290,9 +1278,6 @@ impl<'a> Printer<'a> {
 
     /// The same where what's there is worked out already.
     fn at_known(&self, t: Ty, a: &Expr, there: Option<(String, Ty, Option<usize>)>) -> String {
-        if let Some(s) = self.one_of(t, a) {
-            return s;
-        }
         if let Expr::Local(v, 0) = a
             && self.is_param(*v)
             && t == if self.l.visual { INT } else { self.s.vars.get(*v).map_or(INT, |s| s.ty) }
@@ -1320,7 +1305,7 @@ impl<'a> Printer<'a> {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
-            Expr::Global(a) => wrap(format!("({word}){}", self.data(*a)), 11),
+            Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("({word}){}", self.var(*v)), 11),
@@ -1461,6 +1446,7 @@ impl<'a> Printer<'a> {
                 };
             }
             if let (Who::At { at, .. }, false, false) = (&c.who, made, c.varargs)
+                && !self.loose.contains(at)
                 && let Some(l) = self.arg(*at, k, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
             {
                 return self.ptr(a, l, 0);
@@ -1547,76 +1533,6 @@ impl<'a> Printer<'a> {
             }
         }
     }
-}
-
-/// An address in the program's data: whose, how many numbers of `size` bytes on as something says,
-/// and how many more.
-fn in_data(a: &Expr, size: u32) -> Option<(u32, Option<Expr>, i64)> {
-    let mut parts = Vec::new();
-    let mut todo = vec![(a, false)];
-    while let Some((e, minus)) = todo.pop() {
-        match e {
-            Expr::Bin(Bin::Add, x, y) => todo.extend([(&**x, minus), (&**y, minus)]),
-            Expr::Bin(Bin::Sub, x, y) if matches!(**y, Expr::Num(..)) => todo.extend([(&**x, minus), (&**y, !minus)]),
-            Expr::Cast(Ty::Int(4 | 8, _), x) if x.is_address() => todo.push((x, minus)),
-            e => parts.push((e, minus)),
-        }
-    }
-    let (mut whose, mut index, mut past) = (None, None, 0i64);
-    for (e, minus) in parts {
-        match e {
-            Expr::Global(g) if whose.is_none() => whose = Some(*g),
-            Expr::Num(n, _) => past += if minus { -n } else { *n },
-            Expr::Bin(Bin::Mul, x, n) if index.is_none() && !minus && matches!(**n, Expr::Num(n, _) if n == i64::from(size)) => {
-                // An index is as wide as it was before it was put in an address.
-                index = Some(match &**x {
-                    Expr::Cast(Ty::Int(8, true), y) if !matches!(**y, Expr::Num(..)) => (**y).clone(),
-                    x => x.clone(),
-                });
-            }
-            Expr::Cast(Ty::Int(8, true), x) if size == 1 && index.is_none() && !minus => index = Some((**x).clone()),
-            _ => return None,
-        }
-    }
-    (past % i64::from(size.max(1)) == 0).then_some(())?;
-    Some((whose?, index, past / i64::from(size.max(1))))
-}
-
-/// The data an address is in, whatever is added to where it starts.
-fn within(a: &Expr) -> Option<u32> {
-    match a {
-        Expr::Global(g) => Some(*g),
-        Expr::At(..) | Expr::Call(_) => None,
-        a => a.parts().into_iter().find_map(within),
-    }
-}
-
-/// The data a function looks at only as numbers of one kind.
-fn numbers(s: &Source) -> BTreeMap<u32, (Ty, bool)> {
-    let mut out: BTreeMap<u32, Option<(Ty, bool)>> = BTreeMap::new();
-    let mut note = |t: Ty, a: &Expr| {
-        let Some(g) = within(a) else { return };
-        let one = in_data(a, t.size()).map(|(_, i, k)| (t, i.is_none() && k == 0));
-        out.entry(g)
-            .and_modify(|have| {
-                *have = match (*have, one) {
-                    (Some((x, p)), Some((y, q))) if x.size() == y.size() && x.is_float() == y.is_float() => Some((x, p && q)),
-                    _ => None,
-                }
-            })
-            .or_insert(one);
-    };
-    each_expr(&s.body, &mut |e| {
-        if let Expr::At(t, a) = e {
-            note(*t, a);
-        }
-    });
-    each_stmt(&s.body, &mut |x| match x {
-        Stmt::Store(t, a, ..) => note(*t, a),
-        Stmt::CopyAll(_, a, b) => [a, b].into_iter().for_each(|x| note(Ty::Void, x)),
-        _ => {}
-    });
-    out.into_iter().filter_map(|(g, x)| Some((g, x.filter(|x| x.0.size() > 0)?))).collect()
 }
 
 /// The variables a list needs declared: those a constructor in it has for itself aren't.

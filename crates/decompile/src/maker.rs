@@ -117,9 +117,8 @@ impl Maker {
             counts: ido,
             places,
             plain: !flags.iter().any(|f| optimises(f)),
-            rotates: processor == "x64" && flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
-            reverses: gcc && !clang && !has("-O0") && !has("-O1") && (processor.starts_with("mips") || !since([4, 0])),
+            reverses: gcc && level != "0" && (clang || level != "1" && (processor.starts_with("mips") || !since([4, 0]))),
             // Seen by compiling an early `return` against a wrapped body.
             late: match level {
                 _ if !gcc || clang || level == "0" => Late::Never,

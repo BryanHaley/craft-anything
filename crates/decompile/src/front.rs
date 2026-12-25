@@ -437,6 +437,19 @@ impl Front {
                     out.odd.get_or_insert(format!("a value of more than eight bytes at {a:x}"));
                 }
                 let missing = self.missing(&out.ssa);
+                // DEBUG
+                if missing.is_some() && std::env::var("X64_SEEN").is_ok_and(|v| v == format!("{:x}", f.entry)) {
+                    eprintln!("{:x} {missing:?}", f.entry);
+                    for (k, n) in out.ssa.nodes.iter().enumerate() {
+                        if let Kind::Call(c) = &n.kind {
+                            eprintln!("call {k} at {:x} {:?} {:?}", n.addr, c.target, c.proto);
+                            for i in &n.ins {
+                                eprintln!("   {:?}", out.ssa.node(*i));
+                            }
+                        }
+                    }
+                }
+                // DEBUG END
                 out.unset = out.odd.is_none() && missing.is_some();
                 out.odd = out.odd.or(missing);
                 return Some(out);
@@ -1162,9 +1175,6 @@ impl Front {
             }
         }
         for (t, pr) in out.iter_mut().filter(|p| p.1.name.is_none()) {
-            if std::env::var("X64_SEEN").is_ok_and(|v| v == format!("{t:x}")) {
-                eprintln!("{t:x} unread {} reads {:?}\n{:#?}", unread.contains(t), pr.params, sites.get(t));
-            }
             // One that only hands on what it's given says less than one that uses it.
             pr.gives = gives.get(t).filter(|g| **g != Gives::Nothing).or_else(|| handed.get(t)).copied().unwrap_or_default();
             let Some(l) = sites.get(t) else {
@@ -1792,7 +1802,7 @@ impl Build<'_> {
         let ins: Vec<Id> = o.ins.iter().map(|v| self.input(v, addr)).collect();
         let Some(out) = o.out else { return };
         self.changed(o, &out);
-        if out.space == Space::Register && o.code == OpCode::Int(IntOp::Subtract) && self.front.abi.agrees && !crate::off("differences") {
+        if out.space == Space::Register && o.code == OpCode::Int(IntOp::Subtract) && self.front.abi.agrees {
             self.weave.s.differences.insert(addr);
         }
         if o.code == OpCode::Copy && self.front.abi.agrees && out.space == Space::Register && o.ins[0].space == Space::Register && out.size == 8 {
@@ -2536,10 +2546,10 @@ impl Build<'_> {
         let same = |a: u32, n: u32| changed.is_some_and(|c| c.range(a..a + n).next().is_none());
         for (a, n) in self.widths.iter().filter(|(a, _)| f.abi.agrees && f.lost(**a)) {
             self.plain[self.weave.here].remove(a);
-            if same(*a, *n) {
-                if let Target::Direct(t) = target {
-                    self.stale[self.weave.here].insert(*a, t);
-                }
+            if let Target::Direct(t) = target
+                && same(*a, *n)
+            {
+                self.stale[self.weave.here].insert(*a, t);
             }
         }
         for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n) && !spared(**a)) {

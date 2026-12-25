@@ -64,8 +64,6 @@ pub struct Habits {
     /// A library function that gives back its first argument is only jumped to where that isn't
     /// given back: it's known without the call.
     pub echoes: bool,
-    /// Puts a loop's test at its end, and leaves out the first one where that's sure to hold.
-    pub rotates: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
     pub late: Late,
@@ -94,7 +92,6 @@ impl Habits {
         leaves: false,
         last: false,
         echoes: false,
-        rotates: false,
         plain: false,
         late: Late::Never,
         strict: false,

@@ -451,7 +451,7 @@ impl Types {
         for (.., a, b) in calls {
             g.join(a, b);
         }
-        if p.wide && !crate::off("pointers") {
+        if p.wide {
             let mut counted = Vec::new();
             for s in sources {
                 counts(&mut g, p, s, &own, &mut counted);
@@ -483,7 +483,7 @@ impl Types {
             }
         }
         let mut given: BTreeMap<(u32, u32), bool> = BTreeMap::new();
-        if p.wide && !crate::off("pointers") {
+        if p.wide {
             // What functions outside take is only known from what they're given.
             for s in sources {
                 let number = |e: &Expr| match e {
@@ -506,7 +506,11 @@ impl Types {
                 });
             }
         }
-        let mut out = Self::frozen(&g, sources, p.wide && !crate::off("pointers"));
+        let mut out = Self::frozen(&g, sources, p.wide);
+        // The search for 32-bit Visual C++ types a function's own variables by itself.
+        if !p.plain {
+            out.plain.clear();
+        }
         if given.values().any(|g| *g) {
             let l = out.layouts.len();
             out.layouts.push(Layout::bytes());

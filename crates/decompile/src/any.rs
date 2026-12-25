@@ -6,7 +6,7 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
-use crate::language::{Language, Late, Places};
+use crate::language::{Language, Late};
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::raise::{Choices, Out, Raised};
@@ -14,7 +14,7 @@ use crate::score::address_in;
 use crate::shape::{Gives, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::{Bin, Expr, Loop, Role, Source, Stmt, Ty, Var, Who};
+use crate::tree::{Bin, Expr, Loop, Source, Stmt, Var, Who};
 use crate::types::Types;
 use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,19 +147,11 @@ impl Any {
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
         let own = crate::frames::temporaries(&source);
-        if !crate::off("frames") {
-            crate::frames::scalars(&mut source);
-        }
-        if habits.plain && !crate::off("joined") {
+        crate::frames::scalars(&mut source);
+        if habits.plain {
             crate::frames::joined(&mut source, &|v| own[v]);
         }
-        if habits.rotates && !crate::off("loops") {
-            crate::loops::rotate(&mut source, true);
-        }
         shape_up(&mut source, &[]);
-        if habits.places != Places::Unknown && crate::off("frames") {
-            scalars(&mut source);
-        }
         tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
         plain::repeats(&mut source.body);
         plain::answers(&mut source.body, &source.vars);
@@ -418,76 +410,6 @@ fn changes(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
             return own.into_iter().map(|(e, (regs, _))| (e, regs)).collect();
         }
     }
-}
-
-/// An object on the stack that's always read and written whole is a variable that something has the
-/// address of.
-fn scalars(s: &mut Source) {
-    let mut kinds: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
-    let mut seen = |v: Var, t: Option<Ty>| {
-        kinds
-            .entry(v)
-            .and_modify(|k| {
-                if *k != t {
-                    *k = None
-                }
-            })
-            .or_insert(t);
-    };
-    tree::each_expr(&s.body, &mut |e| {
-        if let Expr::At(t, a) = e
-            && let Expr::Local(v, k) = &**a
-        {
-            seen(*v, (*k == 0).then_some(*t));
-        }
-    });
-    tree::each_stmt(&s.body, &mut |x| match x {
-        Stmt::Store(t, Expr::Local(v, k), ..) => seen(*v, (*k == 0).then_some(*t)),
-        Stmt::CopyAll(_, a, b) | Stmt::CopyBytes(_, a, b) => {
-            for e in [a, b] {
-                e.each(&mut |e| {
-                    if let Expr::Local(v, _) = e {
-                        seen(*v, None);
-                    }
-                });
-            }
-        }
-        _ => {}
-    });
-    // Another place in one, as something may go by.
-    tree::each_expr(&s.body, &mut |e| {
-        if let Expr::Local(v, k) = e
-            && *k != 0
-        {
-            seen(*v, None);
-        }
-    });
-    let own: BTreeMap<Var, Ty> = kinds
-        .into_iter()
-        .filter_map(|(v, t)| Some((v, t?)))
-        .filter(|(v, t)| matches!(s.vars.get(*v).map(|s| &s.role), Some(Role::Object(n)) if *n == t.size() || t.size() < 4 && *n == 4))
-        .collect();
-    for (v, t) in &own {
-        s.vars[*v] = tree::Slot { role: Role::Local, ty: *t };
-    }
-    let whole = |e: &mut Expr| {
-        if let Expr::At(_, a) = e
-            && let Expr::Local(v, 0) = **a
-            && own.contains_key(&v)
-        {
-            *e = Expr::Var(v);
-        }
-    };
-    tree::each_expr_mut(&mut s.body, &mut |e| whole(e));
-    tree::each_body_mut(&mut s.body, &mut |b| {
-        for x in b {
-            if let Stmt::Store(_, Expr::Local(v, 0), e, _) = x
-                && own.contains_key(v)
-            {
-                *x = Stmt::Set(*v, e.clone());
-            }
-        }
-    });
 }
 
 /// How often a function reads a variable, and how often it's set.

@@ -216,20 +216,6 @@ fn divisions_by_a_constant_are_found() {
     assert!(s.contains("a1 % 7"), "{s}");
 }
 
-/// An address that goes up to where the last one ends stands for a counter.
-#[test]
-fn a_loop_has_its_counter_back() {
-    let sum: &[u8] = &[
-        0x85, 0xf6, 0x7e, 0x1c, 0x48, 0x63, 0xf6, 0x31, 0xc0, 0x48, 0x8d, 0x0c, 0x37, 0x0f, 0x1f, 0x00, 0x0f, 0xbe, 0x17, 0x48, 0x83, 0xc7, 0x01, 0x01, 0xd0,
-        0x48, 0x39, 0xcf, 0x75, 0xf2, 0xc3, 0x90, 0x31, 0xc0, 0xc3,
-    ];
-    let l = lifter("x64").expect("a processor");
-    let language = Language { habits: Habits { rotates: true, ..Habits::default() }, ..PLAIN };
-    let any = Any::new(laid("x64", false, sum), None, language, &l).expect("a convention");
-    let s = any.decompile(&l).remove(0).text.expect("a source");
-    assert!(s.contains("< a2") && !s.contains("do {") && !s.contains("if ("), "{s}");
-}
-
 /// A jump to another function under a condition is a call of it, not the end.
 #[test]
 fn a_jump_away_under_a_condition_is_a_call() {

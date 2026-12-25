@@ -426,7 +426,7 @@ pub fn late(body: &mut Vec<Stmt>, run: bool) {
 }
 
 /// A loop that counts down to nothing without the count mattering was written counting up: GCC
-/// before 4 turned such loops round.
+/// before 4 and Clang turn such loops round.
 pub fn turned(body: &mut Vec<Stmt>) {
     each_body_mut(body, &mut |b| {
         for k in 1..b.len() {
@@ -444,8 +444,12 @@ pub fn turned(body: &mut Vec<Stmt>) {
 /// The counter of such a loop, how many times it goes round, and where in it the step is.
 fn counts_down(b: &[Stmt], k: usize) -> Option<(Var, i64, usize)> {
     let (Stmt::Set(v, Expr::Num(first, _)), Stmt::Loop(Loop::Do, c, inner)) = (&b[k - 1], &b[k]) else { return None };
-    let down = matches!(c, Expr::Bin(Bin::Ge, x, z) if **x == Expr::Var(*v) && matches!(**z, Expr::Num(0, _)));
-    if !down || *first < 1 || continues(inner) {
+    // Down to nothing with the last time round there, or without.
+    let last = match c {
+        Expr::Bin(o @ (Bin::Ge | Bin::Ne), x, z) if **x == Expr::Var(*v) && matches!(**z, Expr::Num(0, _)) => i64::from(*o == Bin::Ge),
+        _ => return None,
+    };
+    if *first < 1 || continues(inner) {
         return None;
     }
     let step =
@@ -465,7 +469,7 @@ fn counts_down(b: &[Stmt], k: usize) -> Option<(Var, i64, usize)> {
     }
     let mut later = false;
     crate::tree::each_expr(&b[k + 1..], &mut |x| later |= uses(x, *v));
-    (others == 1 && !later && (!used || stores && !reads)).then_some((*v, first + 1, step))
+    (others == 1 && !later && (!used || stores && !reads)).then_some((*v, first + last, step))
 }
 
 /// A branch that ends giving back just what's given back after it says so once.

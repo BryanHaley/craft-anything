@@ -93,6 +93,8 @@ struct Raise<'a> {
     /// The registers its compiler chose to pass it arguments in.
     chosen: Vec<u32>,
     objects: Vec<(i32, i32, Var)>,
+    /// Loads of one or two bytes that are made wider without a sign.
+    unsigned: HashSet<Id>,
     /// Parameters that have a place on the stack: the store that puts each there, its slot and the place.
     homes: Vec<(Id, i32, Var)>,
     floats: HashSet<Id>,
@@ -132,6 +134,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         params: BTreeMap::new(),
         chosen: s.regs.chosen(proto.chosen).collect(),
         objects: Vec::new(),
+        unsigned: HashSet::new(),
         homes: Vec::new(),
         floats: HashSet::new(),
         choices,
@@ -139,6 +142,11 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         early: HashMap::new(),
     };
     r.find_users();
+    if p.wide {
+        // Whether anything still looks at the wider number or not: that's how it was read.
+        let widened = |n: &&Node| n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned)));
+        r.unsigned = s.nodes.iter().filter(widened).map(|n| s.resolve(n.ins[0])).filter(|i| s.node(*i).kind == Kind::Load && s.node(*i).size < 4).collect();
+    }
     r.find_floats(&proto, gives);
     r.decide();
     r.name(&proto);
@@ -598,7 +606,7 @@ impl<'a> Raise<'a> {
 
     /// Whether a value is a number of the floating-point kind, going by what's done with it.
     fn find_floats(&mut self, proto: &Proto, gives: Option<Ty>) {
-        if self.p.wide && !self.s.apart && !crate::off("floats") {
+        if self.p.wide && !self.s.apart {
             return self.follow_floats(proto, gives);
         }
         let mut todo: Vec<Id> = Vec::new();
@@ -711,7 +719,9 @@ impl<'a> Raise<'a> {
                 User::End(b) => out.push((b, LAST)),
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
-                    if self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
+                    // What a call is given is looked at when it's called, wherever it's written.
+                    let called = self.p.wide && matches!(node.kind, Kind::Call(_));
+                    if self.stands(n) || called { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
         }
@@ -1067,7 +1077,7 @@ impl<'a> Raise<'a> {
 
     /// Parameters put on the stack before anything else is done, as one is whose address is taken.
     fn find_homes(&mut self, proto: &Proto) {
-        if !self.p.wide || crate::off("homes") {
+        if !self.p.wide {
             return;
         }
         let s = self.s;
@@ -1261,7 +1271,7 @@ impl<'a> Raise<'a> {
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
             Kind::Entry(_) => Expr::num(0),
             Kind::Stack(k) => self.wide(self.place(*k), n.size),
-            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, true) }),
+            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, !self.unsigned.contains(&id)) }),
             Kind::Gave(l) => {
                 let c = self.node(n.ins[0]);
                 let e = self.call(c);

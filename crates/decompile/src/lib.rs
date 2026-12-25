@@ -25,7 +25,6 @@ pub mod laid;
 pub mod language;
 pub mod library;
 pub mod linked;
-pub mod loops;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
@@ -323,9 +322,4 @@ fn plain_source(s: &split::Split, entry: u32, lifter: &pcode::Lifter, destructor
     out.things.clear();
     out.left = left;
     Some(out)
-}
-
-/// Only while rules are measured against each other.
-pub fn off(name: &str) -> bool {
-    std::env::var("X64_OFF").is_ok_and(|v| v.split(',').any(|x| x == name))
 }
