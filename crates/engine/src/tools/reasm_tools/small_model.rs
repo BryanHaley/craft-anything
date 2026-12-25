@@ -594,10 +594,11 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     // one, 18 of 80 answers for FDNY's member functions were refused for defining it twice.
     let of_class = |key: &str| key.rsplit(' ').next().filter(|n| n.contains("::")).map(str::to_string);
     let written: BTreeSet<String> = own.iter().filter_map(|(k, _)| of_class(k)).collect();
-    // By the address its name carries too: the class it was guessed to be of may have another name.
-    let at: BTreeSet<u64> = written.iter().filter_map(|n| address_in_name(&word(n))).collect();
+    // By the address its name carries too, whatever class either was guessed to be of, or none.
+    let at: BTreeSet<u64> = own.iter().filter_map(|(k, _)| address_in_name(&word(k))).collect();
     let is_own = |key: &str| {
-        named.contains(&word(key)) || of_class(key).is_some_and(|n| written.contains(&n) || address_in_name(&word(&n)).is_some_and(|a| at.contains(&a)))
+        let word = word(key);
+        named.contains(&word) || of_class(key).is_some_and(|n| written.contains(&n)) || address_in_name(&word).is_some_and(|a| at.contains(&a))
     };
     let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0)).collect();
     let mut used = vec![false; new.len()];
@@ -3736,6 +3737,12 @@ mod tests {
         assert!(parse_answer(&lent, &["sub_1000"]).is_ok(), "{lent}");
         let lent = with_shown(shown, "", "class Crate { public: int n; int sub_00001000(int a); };\nint Crate::sub_00001000(int a) { return a; }\n");
         assert!(!lent.contains("Box::sub_1000"), "{lent}");
+        // Nor one that was of no class, or is of none now.
+        let plain = "int sub_1000(int a) { return 7; }\n";
+        let member = "class Crate { public: int sub_00001000(int a); };\nint Crate::sub_00001000(int a) { return a; }\n";
+        for (shown, code) in [(plain, member), (member, plain)] {
+            assert!(parse_answer(&with_shown(shown, "", code), &["sub_1000"]).is_ok_and(|a| code.contains(a.definition.trim())), "{code}");
+        }
     }
 
     /// A function declared `static` without its body is declared plainly; one with a body in the
