@@ -131,8 +131,25 @@ fn write(s: &mut Ssa, (x, y): Pair, holds: [bool; 4], like: Id) -> Option<Id> {
     })
 }
 
+/// A fraction with its sign's bit cleared or turned round, as SSE code does it.
+fn signs(s: &mut Ssa) {
+    use crate::pcode::IntOp;
+    for id in 0..s.nodes.len() as Id {
+        let n = s.nodes[id as usize].clone();
+        let (Kind::Op(OpCode::Int(IntOp::Bitwise(o))), 8) = (&n.kind, n.size) else { continue };
+        let op = match (o, s.constant(n.ins.get(1).copied().unwrap_or(id))) {
+            (BoolOp::And, Some(0x7fff_ffff_ffff_ffff)) => FloatOp::AbsoluteValue,
+            (BoolOp::Xor, Some(0x8000_0000_0000_0000)) => FloatOp::Negate,
+            _ => continue,
+        };
+        s.nodes[id as usize].kind = Kind::Op(OpCode::Float(op));
+        s.nodes[id as usize].ins.truncate(1);
+    }
+}
+
 /// Write each condition about two fractions as one comparison.
 pub fn ordered(s: &mut Ssa) {
+    signs(s);
     let live = s.live();
     let mut todo: Vec<Id> = Vec::new();
     for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {

@@ -146,6 +146,8 @@ pub struct Ssa {
     pub moved: Vec<Id>,
     /// Without `code`: instructions that work out an address by themselves.
     pub sums: BTreeSet<u32>,
+    /// Without `code`: each instruction's address and length.
+    pub steps: std::rc::Rc<BTreeMap<u32, u32>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -285,6 +287,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             kept: BTreeMap::new(),
             moved: Vec::new(),
             sums: BTreeSet::new(),
+            steps: std::rc::Rc::default(),
         };
         let mut b = Build {
             p,

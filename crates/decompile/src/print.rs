@@ -1,6 +1,6 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
-use crate::language::{Language, VISUAL};
+use crate::language::{Language, Own, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
 use crate::tree::{Bin, Call, Expr, INT, Loop, RETURNED, Role, Source, Stmt, Thing, Ty, Un, Var, Where, Who, Whole, each_expr, each_stmt};
@@ -32,6 +32,8 @@ struct Printer<'a> {
     vars: BTreeMap<u32, (BTreeMap<Var, usize>, Vec<Layout>)>,
     /// Structures the file names, and the fields of those it looks into.
     named: RefCell<BTreeSet<String>>,
+    /// Functions called several ways, where each way needs a name.
+    several: BTreeSet<u32>,
     /// Functions used by a name that isn't a class's.
     outside: BTreeSet<u32>,
     used: RefCell<BTreeMap<String, String>>,
@@ -64,6 +66,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         t,
         vars: BTreeMap::new(),
         named: RefCell::default(),
+        several: BTreeSet::new(),
         outside: BTreeSet::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
@@ -279,13 +282,24 @@ impl<'a> Printer<'a> {
         }
         for k in decls.keys().map(|d| d.0).chain(code.iter().copied()).collect::<BTreeSet<_>>().iter().filter_map(|a| self.p.known.get(a)) {
             if !KNOWN.iter().any(|n| n.0 == k.name && named.contains(n.0)) {
-                let _ = writeln!(o, "{};", k.declared(self.l.size, self.l.long, !self.l.visual));
+                // One that never comes back has to say so where the compiler doesn't know it.
+                let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
+                let (before, after) = if never { self.l.never } else { ("", "") };
+                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, !self.l.visual));
             }
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
         for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry && !self.p.known.contains_key(&d.0.0)) {
             let k = &key.0;
             // Without C++'s overloading, one that's called several ways says nothing of what it takes.
+            if let Some(prefix) = self.l.bare.filter(|_| several(*k)) {
+                let types = self.args.get(key).cloned().unwrap_or_default();
+                let takes = if types.is_empty() { "void".to_string() } else { self.takes(*k, &types, 0, c.varargs) };
+                let (gives, name) = (self.l.name(c.gives), function_name(*k));
+                let _ = writeln!(o, "{}{gives} {name}_{}({takes}) __asm__(\"{prefix}{name}\");", self.owned(*k), types.len());
+                self.several.insert(*k);
+                continue;
+            }
             if !self.l.plus && several(*k) {
                 if decls.keys().find(|d| d.0 == *k) == Some(key) {
                     // One that takes any number of arguments says so at every call.
@@ -382,9 +396,14 @@ impl<'a> Printer<'a> {
         self.p.known.get(&a).map_or_else(|| function_name(a), |k| k.name.to_string())
     }
 
+    /// Whether only `static` gives a function the convention it has.
+    fn private(&self, a: u32) -> bool {
+        self.l.own == Own::Fastcall && self.p.own.get(&a).is_some_and(|o| o.1)
+    }
+
     /// What's written before a function for the registers it takes arguments in.
     fn owned(&self, a: u32) -> String {
-        self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0))
+        self.p.own.get(&a).map_or_else(String::new, |o| self.l.owned(o.0, o.1))
     }
 
     /// How a pointer to a structure is declared.
@@ -834,12 +853,20 @@ impl<'a> Printer<'a> {
             writeln!(self.out, "\n{gives} {class}::{name}({params})\n{{")
         } else {
             let own = if s.chosen && self.l.visual { "__declspec(noinline) static " } else { "" };
-            let own = format!("{own}{}", self.owned(s.entry));
+            let private = self.private(s.entry);
+            let own = format!("{own}{}{}", if private { "static __attribute__((noinline)) " } else { "" }, self.owned(s.entry));
             writeln!(self.out, "\n{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
         self.body(&s.body, 1);
         self.out.push_str("}\n");
+        // Someone else calls it too, with who knows what: seen with one caller alone, an argument
+        // that's always the same would be put in the function.
+        if self.l.own == Own::Fastcall && self.p.own.contains_key(&s.entry) {
+            let passed: Vec<String> = (1..=s.params.len()).map(|k| format!("a{k}")).collect();
+            let back = if gives == "void" { "" } else { "return " };
+            let _ = writeln!(self.out, "\n{gives} craft_calls_{name}({params})\n{{\n    {back}{name}({});\n}}", passed.join(", "));
+        }
         // One nobody calls has no code. The function alone decides its registers, whoever does.
         if s.chosen && !s.member {
             let passed: Vec<String> = (1..=s.params.len()).map(|k| format!("a{k}")).collect();
@@ -1223,6 +1250,7 @@ impl<'a> Printer<'a> {
                 };
                 format!("{}{}({})", if object == "this" { String::new() } else { format!("{object}->") }, function_name(*at), args(1))
             }
+            Who::At { at, .. } if self.several.contains(at) => format!("{}_{}({})", function_name(*at), c.args.len(), args(0)),
             Who::At { at, .. } => format!("{}({})", self.name_of(*at), args(0)),
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
             Who::Virtual(k) => {

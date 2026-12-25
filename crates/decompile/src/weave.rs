@@ -24,7 +24,11 @@ pub struct Weave {
     /// The stack pointer, where it's always taken so: ways that come together with it at different
     /// places are noted in `clash`.
     pub sp: Option<Loc>,
+    /// Other registers it's still taken for, when there were too many that weren't so.
+    pub only: Option<Vec<Loc>>,
     pub clash: Vec<usize>,
+    /// Each block's place in the order they're read.
+    rank: Vec<usize>,
     /// What was taken so, to be checked once the loop is read.
     taken: Vec<(usize, Loc, i32)>,
 }
@@ -34,7 +38,7 @@ type Width = Box<dyn Fn(&Regs, u32) -> u32>;
 impl Weave {
     pub fn new(s: Ssa, wide: BTreeSet<i32>, width: Width) -> Self {
         let n = s.blocks.len();
-        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0, moving: None, sp: None, clash: Vec::new(), taken: Vec::new() }
+        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0, moving: None, sp: None, only: None, clash: Vec::new(), rank: Vec::new(), taken: Vec::new() }
     }
 
     /// The blocks in reverse postorder, so that most values are known before they're asked for.
@@ -124,6 +128,11 @@ impl Weave {
     fn one_place(&mut self, phi: Id, b: usize, l: Loc) -> Id {
         let ins: Vec<Id> = self.s.nodes[phi as usize].ins.iter().map(|i| self.s.resolve(*i)).filter(|i| *i != phi).collect();
         let Some(first) = ins.first().copied().filter(|_| self.moving.is_some()) else { return phi };
+        // One value on every way in is that value, whatever it comes to.
+        if ins.iter().all(|i| *i == first) {
+            self.s.moved[phi as usize] = first;
+            return first;
+        }
         let Kind::Stack(k) = self.s.node(first).kind else { return phi };
         if ins.iter().any(|i| self.s.node(*i).kind != Kind::Stack(k)) {
             if self.sp != Some(l) || !ins.iter().all(|i| matches!(self.s.node(*i).kind, Kind::Stack(_))) {
@@ -137,14 +146,25 @@ impl Weave {
 
     /// A stack address at a loop's start, as the way in has it.
     fn steady(&mut self, b: usize, l: Loc) -> Option<Id> {
-        if self.sealed[b] || self.moving.as_ref().is_none_or(|m| self.sp != Some(l) && m.contains(&(b, l))) {
+        if self.sp != Some(l) && self.only.as_ref().is_some_and(|o| !o.contains(&l)) {
+            return None;
+        }
+        // Along one way there's nothing to choose.
+        if self.sealed[b] && self.s.blocks[b].preds.len() < 2 && b != 0 || self.moving.as_ref().is_none_or(|m| self.sp != Some(l) && m.contains(&(b, l))) {
             return None;
         }
         let v = if b == 0 {
             let size = self.size_of(l);
             self.entry_value(l, size)
         } else {
-            let p = self.s.blocks[b].preds.iter().copied().find(|p| self.filled[*p])?;
+            // The way read first never leads back here.
+            if self.rank.is_empty() {
+                self.rank = vec![usize::MAX; self.s.blocks.len()];
+                for (k, x) in self.order().into_iter().enumerate() {
+                    self.rank[x] = k;
+                }
+            }
+            let p = self.s.blocks[b].preds.iter().copied().filter(|p| self.filled[*p] && self.rank[*p] < self.rank[b]).min_by_key(|p| self.rank[*p])?;
             self.read(p, l)
         };
         let Kind::Stack(k) = self.s.node(v).kind else { return None };
@@ -159,7 +179,7 @@ impl Weave {
             for p in self.s.blocks[b].preds.clone() {
                 let v = self.read(p, l);
                 if self.s.node(v).kind != Kind::Stack(k) {
-                    if self.sp == Some(l) && matches!(self.s.node(v).kind, Kind::Stack(_)) {
+                    if self.sp == Some(l) {
                         self.clash.push(b);
                     } else {
                         out.insert((b, l));

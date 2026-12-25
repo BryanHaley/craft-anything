@@ -39,13 +39,16 @@ pub struct Language {
     pub front: Option<&'static str>,
     /// Takes numbers of different sizes to be at different places.
     pub strict: bool,
+    /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
+    /// name for each, and by its own in the object, with this before it.
+    pub bare: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Late {
     Never,
-    /// Where one comparison decides.
-    One,
+    /// Where the other way is one straight run of statements.
+    Straight,
     Always,
 }
 
@@ -54,7 +57,8 @@ pub enum Own {
     Nothing,
     /// GCC's `regparm` with their number.
     Regparm,
-    /// `fastcall`, which is the same while there's nothing on the stack.
+    /// `fastcall`, which is the same while there's nothing on the stack; with more, only a
+    /// function no other file can call has it.
     Fastcall,
 }
 
@@ -77,6 +81,7 @@ pub const VISUAL: Language = Language {
     next: false,
     front: None,
     strict: false,
+    bare: None,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -98,6 +103,7 @@ pub const PLAIN: Language = Language {
     next: false,
     front: None,
     strict: false,
+    bare: None,
 };
 
 impl Language {
@@ -112,8 +118,9 @@ impl Language {
     }
 
     /// What goes before a function that takes so many arguments in registers of its compiler's choice.
-    pub fn owned(&self, registers: u32) -> String {
+    pub fn owned(&self, registers: u32, stack: bool) -> String {
         match self.own {
+            Own::Fastcall if stack => String::new(),
             Own::Nothing => String::new(),
             Own::Regparm => format!("__attribute__((regparm({registers}))) "),
             Own::Fastcall => "__attribute__((fastcall)) ".into(),

@@ -91,20 +91,23 @@ impl Maker {
         // Seen by compiling an early `return` against a wrapped body.
         let late = match level {
             "0" => Late::Never,
-            _ if !since([3, 0]) => Late::One,
+            _ if !since([3, 0]) => Late::Straight,
             "s" => Late::Never,
             _ if since([8, 0]) => Late::Always,
             _ => Late::Never,
         };
+        let old = flags.iter().any(|f| f == "-ansi" || f.starts_with("-std=") && !f.contains("2x") && !f.contains("23"));
+        let prefix = if self.processor == "x86" && self.family.starts_with("mingw") { "_" } else { "" };
         let front = match self.processor.as_str() {
+            "x86" if self.family.ends_with("clang") => Some("static __attribute__((noinline)) "),
             "x86" if since([4, 5]) => Some("static __attribute__((noinline, noclone)) "),
             "x86" if since([3, 4]) => Some("static __attribute__((noinline)) "),
             _ => None,
         };
         match self.family.as_str() {
             // Each was seen by compiling two variables that have their addresses taken.
-            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late, turns: level != "0" && !since([4, 0]), next: !since([3, 0]), front: front.filter(|_| level != "0"), strict: strict && since([3, 0]), ..l },
-            "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), strict, ..l },
+            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late, turns: level != "0" && !since([4, 0]), next: !since([3, 0]), front: front.filter(|_| level != "0"), strict: strict && since([3, 0]), bare: (since([15, 0]) && !old).then_some(prefix), ..l },
+            "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), strict, front: front.filter(|_| level != "0"), ..l },
             _ => l,
         }
     }

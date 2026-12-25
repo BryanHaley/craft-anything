@@ -73,7 +73,7 @@ impl Any {
             .map(|f| (f.at, Function { entry: f.at, end: f.at + laid.extent(f.at), ..Function::default() }))
             .collect();
         let wide = front.abi.word == 8;
-        let mut program = Program { image: laid.image.clone(), wide, plain: true, functions, ..Program::default() };
+        let mut program = Program { image: laid.image.clone(), wide, plain: true, fixed: laid.fixes.keys().copied().collect(), functions, ..Program::default() };
         // What's outside is a function when something calls it.
         let mut called = BTreeSet::new();
         for f in program.functions.values() {
@@ -131,18 +131,24 @@ impl Any {
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
         plain::repeats(&mut source.body);
+        plain::answers(&mut source.body, &source.vars);
         plain::empties(&mut source.body);
+        plain::once(&mut source.body);
+        if self.language.strict {
+            plain::in_order(&mut source.body);
+        }
         plain::loops(&mut source.body);
         plain::arrays(&mut source.body);
         if self.language.turns {
             plain::turned(&mut source.body);
         }
         if self.language.late != Late::Never {
-            plain::late(&mut source.body, self.language.late == Late::One);
+            plain::late(&mut source.body, self.language.late == Late::Straight);
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
-        Ok(source)
+        plain::used_results(&mut source.body);
+        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
     }
 
     /// Signs that no compiler made a function as it is.

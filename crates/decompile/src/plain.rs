@@ -6,6 +6,15 @@ use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
 use crate::structure::ends;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A name for a new block made from another: jumps go by them.
+fn own_start(r: &Raised, like: usize) -> u32 {
+    let mut start = r.blocks[like].start;
+    while r.blocks.iter().any(|b| b.start == start) {
+        start = start.wrapping_add(0x1000_0000);
+    }
+    start
+}
+
 /// Every way to a block that only gives back what was put in a variable gives it back itself: a
 /// compiler sends each `return` to one place. `copied` are the blocks that take the value from
 /// another register, where it was a variable's.
@@ -32,7 +41,7 @@ pub fn returns(r: &mut Raised, copied: &BTreeSet<usize>) {
                     let Some(mut body) = r.edges.remove(&(p, at)) else { continue };
                     let e = set(&mut body).unwrap_or(Expr::Var(v));
                     let new = r.blocks.len();
-                    let start = r.blocks[at].start;
+                    let start = own_start(r, at);
                     r.blocks.push(Piece { start, body, out: Out::Return(Some(e)), preds: vec![p] });
                     r.blocks[p].out = if yes == at { Out::If(c, new, no) } else { Out::If(c, yes, new) };
                 }
@@ -50,7 +59,8 @@ pub fn cases(r: &mut Raised) {
     for (a, t) in ways {
         let Some(body) = r.edges.remove(&(a, t)) else { continue };
         let new = r.blocks.len();
-        r.blocks.push(Piece { start: r.blocks[t].start, body, out: Out::To(t), preds: vec![a] });
+        let start = own_start(r, t);
+        r.blocks.push(Piece { start, body, out: Out::To(t), preds: vec![a] });
         if let Out::Switch(_, to) = &mut r.blocks[a].out {
             to.iter_mut().filter(|x| **x == t).for_each(|x| *x = new);
         }
@@ -60,6 +70,29 @@ pub fn cases(r: &mut Raised) {
             }
         }
     }
+}
+
+/// `v = 0; if (c) return d; return v;` is `return c && d;`, and with 1 `return !c || d;`.
+pub fn answers(body: &mut Vec<Stmt>, vars: &[crate::tree::Slot]) {
+    each_body_mut(body, &mut |b| {
+        let n = b.len();
+        if n < 2 {
+            return;
+        }
+        let (Stmt::If(c, yes, no), Stmt::Return(Some(last))) = (&b[n - 2], &b[n - 1]) else { return };
+        let ([Stmt::Return(Some(d))], true) = (&yes[..], no.is_empty()) else { return };
+        let (known, from) = match (last, b.len().checked_sub(3).map(|k| &b[k])) {
+            (Expr::Num(v, _), _) => (*v, n - 2),
+            (Expr::Var(v), Some(Stmt::Set(x, Expr::Num(k, _)))) if v == x && !uses(c, *v) && !uses(d, *v) => (*k, n - 3),
+            _ => return,
+        };
+        if d.ty(vars) != Ty::Bool || !matches!(known, 0 | 1) {
+            return;
+        }
+        let both = if known == 0 { Expr::bin(Bin::Both, c.clone(), d.clone()) } else { Expr::bin(Bin::Either, c.clone().opposite(), d.clone()) };
+        b.truncate(from);
+        b.push(Stmt::Return(Some(both)));
+    });
 }
 
 /// Take out branches with nothing in them.
@@ -356,19 +389,20 @@ pub fn repeats(body: &mut Vec<Stmt>) {
 }
 
 /// A short `return` in one of the two places GCC tells apart: `if (c) return x;` puts it out of the
-/// way, and `if (!c) { ... } return x;` in it, so what's in the way was the second. `one` when only
-/// a single comparison does so.
-pub fn late(body: &mut Vec<Stmt>, one: bool) {
+/// way, and `if (!c) { ... } return x;` in it, so what's in the way was the second. `run` when that's
+/// only so where the other way is one straight run of statements.
+pub fn late(body: &mut Vec<Stmt>, run: bool) {
+    let fits = |b: &[Stmt]| !run || b.iter().all(|s| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::Do(_) | Stmt::Return(_)));
     let short = |b: &[Stmt]| matches!(b, [Stmt::Return(Some(Expr::Num(..) | Expr::Var(_)))]);
     let mut k = 0;
     while k < body.len() {
         let last = k + 2 == body.len();
         let turn = match &body[k] {
-            Stmt::If(c, yes, no) if no.is_empty() && !(one && matches!(c, Expr::Bin(Bin::Both | Bin::Either, ..))) => {
+            Stmt::If(c, yes, no) if no.is_empty() && !(run && matches!(c, Expr::Bin(Bin::Both | Bin::Either, ..))) => {
                 let rest = &body[k + 1..];
-                if short(yes) && rest.len() > 1 && ends(rest) {
+                if short(yes) && rest.len() > 1 && ends(rest) && fits(rest) {
                     Some(false)
-                } else if last && short(rest) && yes.len() > 1 && ends(yes) {
+                } else if last && short(rest) && yes.len() > 1 && ends(yes) && fits(yes) {
                     Some(true)
                 } else {
                     None
@@ -389,7 +423,7 @@ pub fn late(body: &mut Vec<Stmt>, one: bool) {
             k += 1;
         } else {
             if let Some(Stmt::If(_, inner, _)) = body.get_mut(k) {
-                late(inner, one);
+                late(inner, run);
             }
             return;
         }
@@ -438,4 +472,92 @@ fn counts_down(b: &[Stmt], k: usize) -> Option<(Var, i64, usize)> {
     let mut later = false;
     crate::tree::each_expr(&b[k + 1..], &mut |x| later |= uses(x, *v));
     (others == 1 && !later && (!used || stores && !reads)).then_some((*v, first + 1, step))
+}
+
+/// A branch that ends giving back just what's given back after it says so once.
+pub fn once(body: &mut Vec<Stmt>) {
+    fn drop_last(b: &mut Vec<Stmt>, last: &Stmt) {
+        if b.len() > 1 && b.last() == Some(last) {
+            b.pop();
+            settle(b, last);
+        }
+    }
+    fn settle(b: &mut [Stmt], last: &Stmt) {
+        if let Some(Stmt::If(_, yes, no)) = b.last_mut() {
+            drop_last(yes, last);
+            drop_last(no, last);
+        }
+    }
+    each_body_mut(body, &mut |b| {
+        if let Some((last @ Stmt::Return(Some(Expr::Num(..) | Expr::Var(_))), rest)) = b.split_last_mut() {
+            let last = last.clone();
+            settle(rest, &last);
+        }
+    });
+}
+
+/// Two parts of one structure copied one after the other go in the order they lie: which goes
+/// first in the instructions is the scheduler's choice.
+pub fn in_order(body: &mut Vec<Stmt>) {
+    let place = |e: &Expr| match e {
+        Expr::Cast(Ty::Int(..), x) => crate::raise::apart(x),
+        e => crate::raise::apart(e),
+    };
+    let part = |s: &Stmt| match s {
+        Stmt::Store(t, to, Expr::At(_, from), _) => Some((place(to), place(from), i64::from(t.size()))),
+        _ => None,
+    };
+    each_body_mut(body, &mut |b| {
+        for k in 1..b.len() {
+            let (Some((to, from, _)), Some((to2, from2, n))) = (part(&b[k - 1]), part(&b[k])) else { continue };
+            if to.0 == to2.0 && from.0 == from2.0 && to.1 == to2.1 + n && from.1 == from2.1 + n {
+                b.swap(k - 1, k);
+            }
+        }
+    });
+}
+
+/// A call whose result is used gives one, whatever its own code seemed to say.
+pub fn used_results(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        for s in b {
+            let alone = matches!(s, Stmt::Do(Expr::Call(_)));
+            for e in s.exprs_mut() {
+                let parts = if alone { e.parts_mut() } else { vec![e] };
+                for p in parts {
+                    p.each_mut(&mut |x| {
+                        if let Expr::Call(c) = x
+                            && c.gives == Ty::Void
+                            && !matches!(c.who, crate::tree::Who::Named(_))
+                        {
+                            c.gives = INT;
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// What's in a source that no compiler takes: the reason, if there is one.
+pub fn unfit(body: &[Stmt], vars: &[crate::tree::Slot]) -> Option<&'static str> {
+    let (mut labels, mut jumps, mut twice) = (BTreeSet::new(), BTreeSet::new(), false);
+    crate::tree::each_stmt(body, &mut |s| match s {
+        Stmt::Label(l) => twice |= !labels.insert(*l),
+        Stmt::Goto(l) => _ = jumps.insert(*l),
+        _ => {}
+    });
+    if twice {
+        return Some("a place with one name in two");
+    }
+    if !jumps.is_subset(&labels) {
+        return Some("a jump to code that has no place in it");
+    }
+    let mut bits = false;
+    crate::tree::each_expr(body, &mut |e| {
+        if let Expr::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::Shr | Bin::Rem, a, b) = e {
+            bits |= a.ty(vars).is_float() || b.ty(vars).is_float();
+        }
+    });
+    bits.then_some("a fraction's bits worked on as a number's")
 }

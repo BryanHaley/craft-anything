@@ -236,7 +236,9 @@ pub fn in_front(caller: &str, callees: &[(u32, &str)], before: &str) -> Option<S
         for l in lines {
             put(own(l), &mut structs)?;
         }
-        bodies.push_str(before);
+        if !body.starts_with("static ") {
+            bodies.push_str(before);
+        }
         bodies.push_str(&own(body));
         bodies.push('\n');
     }

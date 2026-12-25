@@ -37,6 +37,8 @@ pub struct Program {
     /// How many registers a function only its own file calls takes arguments in, and whether it
     /// takes more on the stack.
     pub own: BTreeMap<u32, (u32, bool)>,
+    /// The places a linker fills in, where the file says.
+    pub fixed: BTreeSet<u32>,
     /// The registers a function may change, by the byte, where all it calls is known: a compiler
     /// that looks keeps values in the others across a call of it.
     pub changes: BTreeMap<u32, BTreeSet<u32>>,

@@ -405,6 +405,11 @@ impl Types {
                         *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
                     }
                 }
+                // What's compared with a pointer points to the same.
+                Expr::Bin(o, a, b) if p.plain && o.compares() && !matches!(**a, Expr::Num(..)) && !matches!(**b, Expr::Num(..)) => {
+                    let (x, y) = (g.of(a, s, &own), g.of(b, s, &own));
+                    same(&mut inside, x, y);
+                }
                 Expr::Call(c) => {
                     let Some(at) = callee(c) else { return };
                     *callers.entry(at).or_default() += 1;

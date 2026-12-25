@@ -32,14 +32,19 @@ pub fn untangle(code: &mut Code, s: &Ssa, at: usize, sp: u32, image: &Image, nev
     };
     let count = |k: i32| ways.iter().filter(|w| w.1 == k).count();
     let Some(usual) = ways.iter().map(|w| w.1).max_by_key(|k| (count(*k), *k)) else { return false };
-    let Some((p, own)) = ways.iter().copied().find(|w| w.1 != usual) else { return false };
-    if own < usual
-        && let Some(k) = last_call(code, p, image)
-    {
+    let Some((other, _)) = ways.iter().copied().find(|w| w.1 != usual) else { return false };
+    // One that came straight from a call, with the stack as no way after a return has it.
+    let called = ways.iter().copied().filter(|w| ways.iter().any(|x| x.1 != w.1)).filter_map(|w| Some((w, last_call(code, w.0, image)?)));
+    let (p, cut) = match called.min_by_key(|((_, d), _)| (count(*d), *d)) {
+        Some(((p, d), k)) if d != usual || count(usual) == 1 => (p, Some(k)),
+        _ => (other, None),
+    };
+    if let Some(k) = cut {
         if let (OpCode::Call, Some(v)) = (code.ops[k].code, code.ops[k].ins.first()) {
             never.insert(v.offset as u32);
         }
         code.blocks[p] = (code.blocks[p].0.start..k + 1, Go::Stop);
+        only_reached(code);
         return true;
     }
     if reaches(code, m, p) || code.blocks.len() > 2000 {
@@ -106,6 +111,33 @@ fn reaches(code: &Code, from: usize, to: usize) -> bool {
         }
     }
     false
+}
+
+/// Leave out the blocks nothing goes to any more.
+fn only_reached(code: &mut Code) {
+    let (mut todo, mut seen) = (vec![0], BTreeSet::new());
+    while let Some(b) = todo.pop() {
+        if seen.insert(b) {
+            todo.extend(next(&code.blocks[b].1));
+        }
+    }
+    let place: std::collections::HashMap<usize, usize> = seen.iter().enumerate().map(|(k, b)| (*b, k)).collect();
+    let to = |x: &mut usize| *x = place.get(x).copied().unwrap_or(0);
+    let mut left = Vec::with_capacity(seen.len());
+    for b in &seen {
+        let (r, mut g) = code.blocks[*b].clone();
+        match &mut g {
+            Go::To(a) => to(a),
+            Go::If(a, b) => {
+                to(a);
+                to(b);
+            }
+            Go::Table(t) => t.iter_mut().for_each(to),
+            _ => {}
+        }
+        left.push((r, g));
+    }
+    code.blocks = left;
 }
 
 /// Give the way from `p` a copy of `m` of its own, right after `p`.
