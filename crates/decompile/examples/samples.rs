@@ -7,7 +7,6 @@ mod running;
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Language, PLAIN};
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::rest;
 use rayon::prelude::*;
@@ -33,26 +32,9 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
-    // Every GCC and Clang since 3 has a name for it.
-    let size = match (maker.family.as_str(), original.processor) {
-        ("msvc", "x64" | "arm64") => "unsigned __int64",
-        (_, "x64" | "arm64") => "__SIZE_TYPE__",
-        _ => "unsigned int",
+    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), maker.language(original.processor), &l) else {
+        return failed("no calling convention");
     };
-    let never = if maker.family == "msvc" || maker.id.starts_with("msvc") {
-        // Known since Visual C++ 6.
-        if maker.id.starts_with("msvc4") || maker.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
-    } else if maker.id.contains("gcc") || maker.id.contains("clang") || maker.id.contains("agbcc") {
-        ("", " __attribute__((noreturn))")
-    } else {
-        ("", "")
-    };
-    let language = if maker.int64 {
-        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
-    } else {
-        Language { size, never, ..PLAIN }
-    };
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();

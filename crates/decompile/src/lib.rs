@@ -3,6 +3,7 @@
 
 pub mod abi;
 pub mod any;
+pub mod arrays;
 pub mod asm;
 pub mod compiler;
 pub mod copies;
@@ -35,9 +36,11 @@ pub mod signs;
 pub mod split;
 pub mod ssa;
 pub mod structure;
+pub mod style;
 pub mod tree;
 pub mod types;
 pub mod weave;
+pub mod which;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;
