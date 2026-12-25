@@ -52,7 +52,7 @@ fn plain(name: &str) -> &str {
 /// Where a function's code ends: some compilers put a word of nothing after it, and then what a
 /// debugger needs to know of it, its name among that.
 fn end_of(code: &[u8]) -> u32 {
-    let words: Vec<u32> = code.chunks_exact(4).map(|w| ORDER.get(w, 0, 4).unwrap_or(0) as u32).collect();
+    let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|w| ORDER.get(w, 0, 4).unwrap_or(0) as u32).collect();
     // After an unconditional jump, to the link register or anywhere.
     let leaves = |w: u32| w == 0x4e80_0020 || w >> 26 == 18 && w & 1 == 0;
     let end = words.windows(2).position(|w| leaves(w[0]) && w[1] == 0);

@@ -101,7 +101,7 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
                                 d.does = at.map(|a| running::compare(&any, w.entry, &m, a));
                             }
                             if d.near.is_none() {
-                                d.why = "it isn't in its object".into();
+                                d.why = at.map_or("it isn't in its object", |_| "its object's code can't be followed").into();
                             }
                         }
                     },

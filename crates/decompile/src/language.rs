@@ -84,6 +84,8 @@ pub struct Habits {
     /// Looks at a file's own functions before their callers: what goes before one of them that's
     /// put in front ([`crate::seen::in_front`]).
     pub front: Option<&'static str>,
+    /// Every `return` has a way out of its own: what several ways bring to one is one expression.
+    pub alone: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
     pub next: bool,
     /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
@@ -112,6 +114,7 @@ impl Habits {
         strict: false,
         own: Own::Nothing,
         front: None,
+        alone: false,
         next: false,
         bare: None,
     };
@@ -140,6 +143,11 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// An `int` and an address have two bytes, a `long` four: [`crate::short`] says what they are
+    /// before they're written.
+    pub short: bool,
+    /// An address has two words unless it says otherwise, as the larger memory models of DOS have it.
+    pub far: bool,
     /// `\n` is what others write as `\r`, and the other way round.
     pub returns: bool,
     pub habits: Habits,
@@ -158,6 +166,8 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    short: false,
+    far: false,
     returns: false,
     habits: Habits::NONE,
 };
@@ -175,6 +185,8 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    short: false,
+    far: false,
     returns: false,
     habits: Habits::NONE,
 };
@@ -219,7 +231,22 @@ impl Language {
         out.join(", ")
     }
 
+    /// Bytes of an `int`.
+    pub fn int(&self) -> u32 {
+        if self.short { 2 } else { 4 }
+    }
+
     pub fn number(&self, v: i64, t: Ty) -> String {
+        if self.short {
+            return match t {
+                // Each half is a word with its sign above it.
+                Ty::Int(8, _) => format!("{}L", ((v >> 32 << 16) | v & 0xffff) as i32),
+                _ if v as i16 == i16::MIN || matches!(t, Ty::Int(4, false)) && v as i16 > 255 || matches!(t, Ty::Int(4, false)) && (v as i16) < 0 => {
+                    format!("0x{:x}", v as u16)
+                }
+                _ => (v as i16).to_string(),
+            };
+        }
         if t.size() == 8 {
             // The lowest has no way to be written whole.
             return if v == i64::MIN && !self.visual { format!("(-{}{1} - 1{1})", i64::MAX, self.suffix) } else { format!("{v}{}", self.suffix) };

@@ -25,6 +25,8 @@ struct Shaper<'a> {
     done: HashSet<usize>,
     wanted: BTreeSet<u32>,
     budget: u32,
+    /// See [`Raised::still`].
+    still: bool,
     outward: bool,
     short: bool,
 }
@@ -88,11 +90,12 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         done: HashSet::new(),
         wanted: BTreeSet::new(),
         budget: 4000,
+        still: r.still,
         outward: r.outward,
         short: r.short,
     };
     if r.picks {
-        crate::picks::find(&mut s.b, &mut s.edges, &r.early);
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short);
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);
@@ -254,6 +257,10 @@ impl Shaper<'_> {
         for a in 0..self.b.len() {
             let Out::If(ca, yes, no) = &self.b[a].out else { continue };
             for (next, other, falls) in [(*no, *yes, true), (*yes, *no, false)] {
+                // One further up was a statement in a loop, where nothing moves blocks.
+                if self.still && self.b[next].start < self.b[a].start {
+                    continue;
+                }
                 if next == a || next == other || !self.b[next].body.is_empty() || self.b[next].preds != [a] || self.edges.contains_key(&(a, next)) {
                     continue;
                 }
@@ -609,7 +616,18 @@ impl Shaper<'_> {
             if matches!(body.last(), Some(Stmt::Continue)) {
                 body.pop();
             }
-            out.push(Stmt::Loop(Loop::While, c, body));
+            // Where nothing moves blocks, a `for` has its step before its test.
+            let step = &self.b[latch].body;
+            let [at, first] = [h, into].map(|k| self.b[k].start);
+            let before = self.p.image.short
+                && l.latches.len() == 1
+                && latch != into
+                && self.b[latch].start < at
+                && at < first
+                && !step.is_empty()
+                && step.iter().all(|s| matches!(s, Stmt::Set(..)))
+                && body.ends_with(step);
+            out.push(Stmt::Loop(if before { Loop::For(step.len()) } else { Loop::While }, c, body));
             return follow;
         }
         body.extend(self.b[h].body.clone());

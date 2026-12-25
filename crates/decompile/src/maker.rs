@@ -33,6 +33,9 @@ pub struct Maker {
     pub link: Option<Vec<String>>,
     /// Commands one after another, where one doesn't do it all.
     pub steps: Option<Vec<Vec<String>>>,
+    /// One command for many files, where starting it takes longer than compiling: their names go
+    /// after it, and it makes each one's `.o` and `.log` itself. Linux only.
+    pub batch: Option<Vec<String>>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -87,6 +90,15 @@ impl Maker {
 
     /// What it does with these flags that tells what its code came from.
     pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
+        if processor == crate::short::NAME {
+            // Borland's `-O` only shortens jumps; what works on the whole function came with 3.0.
+            let whole =
+                |f: &String| if self.is_visual() { f.starts_with("/O") && !f.starts_with("/Od") } else { f.len() > 2 && f.starts_with("-O") && f != "-Od" };
+            let alone = flags.iter().any(whole);
+            let rereads = alone || flags.iter().any(|f| f == "-Z");
+            let tails = flags.iter().any(|f| optimises(f));
+            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+        }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
         let visual = self.is_visual();
@@ -152,6 +164,7 @@ impl Maker {
                 _ if clang || since([3, 4]) => Some("static __attribute__((noinline)) "),
                 _ => None,
             },
+            alone: false,
             next: gcc && !clang && !since([3, 0]),
             bare: (gcc && !clang && modern).then_some(if x86 && self.family.starts_with("mingw") { "_" } else { "" }),
         }
@@ -159,6 +172,18 @@ impl Maker {
 
     /// How it takes C, for a processor's code.
     pub fn language(&self, processor: &str, flags: &[String]) -> Language {
+        if processor == crate::short::NAME {
+            return Language {
+                long: "long",
+                unsigned_long: "unsigned long",
+                suffix: "L",
+                byte: "char",
+                short: true,
+                far: flags.iter().any(|f| ["-mc", "-ml", "-mh", "/AC", "/AL", "/AH"].contains(&f.as_str())),
+                habits: self.habits(processor, flags),
+                ..PLAIN
+            };
+        }
         let visual = self.is_visual();
         let wide = matches!(processor, "x64" | "arm64") || processor == "powerpc64" && !visual;
         // Every GCC and Clang since 3 has a name for it.
@@ -238,7 +263,23 @@ impl Maker {
             let Some(c) = self.commands(u, &flags, &dir, &format!("u{k}")) else { return fail(format!("{} says no command", self.id)) };
             commands.push(c);
         }
-        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let said = match &self.batch {
+            Some(b) if self.is_linux() => {
+                // As many at a time as anything else is.
+                let names: Vec<String> = (0..units.len()).map(|k| format!("u{k}")).collect();
+                let one = |l: &[String]| {
+                    let line = b.iter().map(|a| self.fill(a, &Self::apart(&dir)).replace("{flags}", &flags.join(" ")));
+                    vec![line.chain(l.iter().cloned()).collect()]
+                };
+                self.in_linux(&dir, &names.chunks(units.len().div_ceil(3).max(1)).map(one).collect::<Vec<_>>());
+                names
+                    .iter()
+                    .map(|n| std::fs::read(dir.join(format!("{n}.log"))).map_or_else(|_| String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
+                    .collect()
+            }
+            _ if self.is_linux() => self.in_linux(&dir, &commands),
+            _ => self.here(&dir, &commands),
+        };
         let out = said
             .into_iter()
             .enumerate()

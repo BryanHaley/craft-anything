@@ -68,6 +68,9 @@ pub struct Abi {
     pub whole: bool,
     /// Bits of a code address that say something else (Thumb code).
     pub odd: u32,
+    /// Its words have two bytes and are read as four ([`crate::short`]). Those of four are worked
+    /// on in halves, and every variable on the stack is there each time it's used.
+    pub short: bool,
 }
 
 const BASE: Abi = Abi {
@@ -103,6 +106,7 @@ const BASE: Abi = Abi {
     whole: false,
     halves: false,
     apart: false,
+    short: false,
 };
 
 const MIPS: Abi = Abi {
@@ -284,6 +288,9 @@ pub const ABIS: &[Abi] = &[
         ..BASE
     },
     X86,
+    // Every compiler for DOS, but Watcom's.
+    Abi { name: "x86-16-cdecl", processor: crate::short::NAME, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
+    Abi { name: "x86-16-far", processor: crate::short::NAME, first: 8, pushes: 8, kept: &["ESI", "EDI", "EBP"], short: true, ..X86 },
     // GCC since 3.4, as with `regparm(3)`.
     Abi { name: "x86-gcc", frame: 16, inner: &["EAX", "EDX", "ECX"], ..X86 },
     // Clang, as with `fastcall` while everything fits.
