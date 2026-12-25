@@ -185,6 +185,9 @@ impl Any {
         if whole {
             small(&mut source);
         }
+        if habits.reverses && whole {
+            tree::each_body_mut(&mut source.body, &mut |b| turned_round(b));
+        }
         plain::loops(&mut source.body);
         plain::arrays(&mut source.body);
         if habits.reverses {
@@ -435,7 +438,9 @@ fn kept_arguments(s: &mut Source) {
                 same.insert(*v, *p);
                 gone.push(k);
             }
-            Stmt::Store(t, Expr::Local(v, 0), Expr::Var(p), _) if own(*p) && t.size() == 4 && matches!(s.vars[*v].role, Role::Object(4)) && !same.contains_key(v) => {
+            Stmt::Store(t, Expr::Local(v, 0), Expr::Var(p), _)
+                if own(*p) && t.size() == 4 && matches!(s.vars[*v].role, Role::Object(4)) && !same.contains_key(v) =>
+            {
                 same.insert(*v, *p);
                 gone.push(k);
             }
@@ -464,6 +469,44 @@ fn kept_arguments(s: &mut Source) {
         Expr::Var(v) | Expr::Local(v, _) => *v = same.get(v).copied().unwrap_or(*v),
         _ => {}
     });
+}
+
+/// A counter that nothing looks at counts down in the code, and in the source up as counters do.
+fn turned_round(b: &mut [Stmt]) {
+    for k in 0..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        let Some((Stmt::Loop(Loop::Do, c, body), after)) = rest.split_first_mut() else { continue };
+        let v = match c {
+            Expr::Bin(Bin::Ne, v, n) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(-1, _))) => v,
+            Expr::Bin(Bin::Ge, v, n) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(0, _))) => v,
+            Expr::Bin(Bin::Le, n, v) if matches!((&**v, &**n), (Expr::Var(_), Expr::Num(0, _))) => v,
+            _ => continue,
+        };
+        let Expr::Var(v) = **v else { continue };
+        let down = |s: &Stmt| match s {
+            Stmt::Set(w, Expr::Bin(Bin::Sub, x, n)) => *w == v && **x == Expr::Var(v) && matches!(**n, Expr::Num(1, _)),
+            Stmt::Set(w, Expr::Bin(Bin::Add, x, n)) => *w == v && **x == Expr::Var(v) && matches!(**n, Expr::Num(-1, _)),
+            _ => false,
+        };
+        let Some(step) = body.iter().position(down) else { continue };
+        let looks = |l: &[Stmt]| {
+            let mut n = 0;
+            tree::each_expr(l, &mut |e| n += usize::from(matches!(e, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+            n
+        };
+        let start = before.iter().rposition(|s| matches!(s, Stmt::Set(w, _) if *w == v));
+        let Some(start) = start.filter(|s| looks(body) == 1 && looks(after) == 0 && looks(&before[s + 1..]) == 0) else { continue };
+        let Stmt::Set(_, first) = &mut before[start] else { continue };
+        let count = match first {
+            Expr::Num(n, t) if *n > 0 => Expr::Num(*n + 1, *t),
+            Expr::Bin(Bin::Sub, x, n) if matches!((&**x, &**n), (Expr::Var(_), Expr::Num(1, _))) => (**x).clone(),
+            _ => continue,
+        };
+        *first = Expr::num(0);
+        body.remove(step);
+        body.push(Stmt::Set(v, Expr::bin(Bin::Add, Expr::Var(v), Expr::num(1))));
+        *c = Expr::bin(Bin::Lt, Expr::Var(v), count);
+    }
 }
 
 /// Of two products added in an address, the compiler works out the last one first.

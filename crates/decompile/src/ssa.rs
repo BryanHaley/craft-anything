@@ -420,7 +420,11 @@ impl Ssa {
         for (new, a, c) in std::mem::take(&mut self.folds) {
             let (new, a) = (self.resolve(new), self.resolve(a));
             let whole = live[new as usize] && live[a as usize] && kept.contains(&a) && !kept.contains(&new);
-            if whole && a != new && self.nodes[new as usize].kind == Kind::Op(OpCode::Int(IntOp::Add)) && self.nodes[a as usize].kind == Kind::Op(OpCode::Int(IntOp::Add)) {
+            if whole
+                && a != new
+                && self.nodes[new as usize].kind == Kind::Op(OpCode::Int(IntOp::Add))
+                && self.nodes[a as usize].kind == Kind::Op(OpCode::Int(IntOp::Add))
+            {
                 let k = self.number(c, self.nodes[new as usize].size, new);
                 self.nodes[new as usize].ins = vec![a, k];
             }

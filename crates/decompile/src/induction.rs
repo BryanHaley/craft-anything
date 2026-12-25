@@ -174,9 +174,18 @@ fn unscaled(s: &mut Ssa, head: usize, enter: usize, back: usize) {
         let End::If { cond, .. } = s.blocks[latch].end else { continue };
         let cond = s.resolve(cond);
         let test = s.node(cond).clone();
-        let (Kind::Op(OpCode::Int(IntOp::LessThan(_) | IntOp::LessThanOrEqual(_) | IntOp::Equal | IntOp::NotEqual)), [a, b]) = (&test.kind, &test.ins[..]) else { continue };
+        let (Kind::Op(OpCode::Int(IntOp::LessThan(_) | IntOp::LessThanOrEqual(_) | IntOp::Equal | IntOp::NotEqual)), [a, b]) = (&test.kind, &test.ins[..])
+        else {
+            continue;
+        };
         let (a, b) = (s.resolve(*a), s.resolve(*b));
-        let far = if a == next { b } else if b == next { a } else { continue };
+        let far = if a == next {
+            b
+        } else if b == next {
+            a
+        } else {
+            continue;
+        };
         let Some((end, m)) = times(s, far) else { continue };
         let first = match times(s, p.first) {
             Some((x, k)) if k == m => x,

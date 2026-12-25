@@ -30,7 +30,8 @@ pub fn order(s: &mut Ssa, code: &Code, ring: &[u32]) {
         let mut steps: Vec<Step> = Vec::new();
         // What went with the jump here is part of this.
         let own = |a: u32| code.ops[range.clone()].iter().any(|o| o.addr as u32 == a);
-        let before: BTreeSet<u32> = s.nodes.iter().filter(|n| n.block as usize == b && matches!(n.kind, Kind::Op(_) | Kind::Load) && !own(n.addr)).map(|n| n.addr).collect();
+        let before: BTreeSet<u32> =
+            s.nodes.iter().filter(|n| n.block as usize == b && matches!(n.kind, Kind::Op(_) | Kind::Load) && !own(n.addr)).map(|n| n.addr).collect();
         let moved = code.ops.iter().filter(|o| before.contains(&(o.addr as u32)) && !matches!(o.code, OpCode::Branch | OpCode::BranchConditional));
         for o in moved.chain(&code.ops[range.clone()]) {
             if steps.last().is_none_or(|l| l.addr != o.addr as u32) {
@@ -64,7 +65,11 @@ pub fn order(s: &mut Ssa, code: &Code, ring: &[u32]) {
                 }
                 if let Some(n) = numbers.get(&k) {
                     let (first, last) = (steps[k].addr, steps[k].addr);
-                    out = Some(out.map_or(Need { number: *n, first, last }, |o| Need { number: o.number.min(*n), first: o.first.min(first), last: o.last.max(last) }));
+                    out = Some(out.map_or(Need { number: *n, first, last }, |o| Need {
+                        number: o.number.min(*n),
+                        first: o.first.min(first),
+                        last: o.last.max(last),
+                    }));
                 }
             }
             out
@@ -135,9 +140,12 @@ pub fn again(s: &mut Ssa, code: &Code, ring: &[u32]) {
                 continue;
             }
             // Until something else may change what's there.
-            let end = s.blocks[b].effects.iter().map(|o| s.node(*o)).filter(|o| o.at > n.at && !matches!(o.kind, Kind::Load)).map(|o| o.at).min().unwrap_or(u32::MAX);
+            let end =
+                s.blocks[b].effects.iter().map(|o| s.node(*o)).filter(|o| o.at > n.at && !matches!(o.kind, Kind::Load)).map(|o| o.at).min().unwrap_or(u32::MAX);
             let users: Vec<usize> = (0..live.len()).filter(|k| live[*k] && *k as Id != e && s.nodes[*k].ins.iter().any(|i| s.resolve(*i) == v)).collect();
-            let near = |k: &usize| s.nodes[*k].block as usize == b && s.nodes[*k].at > n.at && s.nodes[*k].at <= end && matches!(s.nodes[*k].kind, Kind::Op(_) | Kind::Store);
+            let near = |k: &usize| {
+                s.nodes[*k].block as usize == b && s.nodes[*k].at > n.at && s.nodes[*k].at <= end && matches!(s.nodes[*k].kind, Kind::Op(_) | Kind::Store)
+            };
             if users.is_empty() || !users.iter().all(near) || ends_with(s, v) {
                 continue;
             }
@@ -185,7 +193,8 @@ pub fn variables(s: &Ssa, code: &Code, regs: &[u32]) -> BTreeSet<Id> {
         let Some([u]) = users.get(id).map(Vec::as_slice) else { return false };
         let own = matches!(n.kind, Kind::Load) || matches!(n.kind, Kind::Op(OpCode::Int(_)));
         // What a value is worked out from on the way is in the register it ends in.
-        let regs: BTreeSet<u64> = code.ops.iter().filter(|o| o.addr as u32 == n.addr).filter_map(|o| o.out).filter(|v| v.space == Space::Register).map(|v| v.offset).collect();
+        let regs: BTreeSet<u64> =
+            code.ops.iter().filter(|o| o.addr as u32 == n.addr).filter_map(|o| o.out).filter(|v| v.space == Space::Register).map(|v| v.offset).collect();
         let again = code.blocks.iter().filter(|b| code.ops[b.0.clone()].iter().any(|o| o.addr as u32 == n.addr)).any(|b| {
             code.ops[b.0.clone()].iter().any(|o| o.addr as u32 > n.addr && o.out.is_some_and(|v| v.space == Space::Register && regs.contains(&v.offset)))
         });
@@ -266,7 +275,11 @@ pub fn last_store(s: &mut Ssa, place: usize) {
         // Loads among them set an order of their own.
         let copies = run.iter().any(|(_, e)| s.node(s.node(*e).ins[1]).kind == Kind::Load);
         let loads = copies || effects[from..].iter().any(|e| s.node(*e).kind == Kind::Load && s.node(*e).at > s.node(first).at);
-        let needed = s.nodes.iter().enumerate().any(|(k, n)| live[k] && n.ins.iter().any(|i| s.resolve(*i) == pointer) && (n.block as usize != b || n.at > ended || n.kind == Kind::Phi))
+        let needed = s
+            .nodes
+            .iter()
+            .enumerate()
+            .any(|(k, n)| live[k] && n.ins.iter().any(|i| s.resolve(*i) == pointer) && (n.block as usize != b || n.at > ended || n.kind == Kind::Phi))
             || s.blocks.iter().any(|x| matches!(x.end, crate::ssa::End::Return { eax, edx, .. } if [eax, edx].iter().any(|v| s.resolve(*v) == pointer)));
         if loads || needed || run.iter().any(|(_, e)| base(*e) != crate::copies::From::Value(pointer)) {
             continue;
