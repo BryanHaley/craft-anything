@@ -163,7 +163,9 @@ fn agreed(sites: &[&Site], shared: bool, outside: bool) -> (Vec<Param>, Vec<Para
         let n = lists.iter().map(Vec::len).max().unwrap_or(0);
         let most = lists.iter().map(|l| l.iter().position(|x| *x == Seen::Lost).unwrap_or(n)).min().unwrap_or(0);
         // What the function itself doesn't read is only an argument if every call has one.
-        let passed = |k: usize| all(k).any(|x| matches!(x, Seen::Passed(_))) && (outside || all(k).all(|x| matches!(x, Seen::Passed(_) | Seen::Kept)));
+        // Fractions are left behind in their registers more than numbers are: each call has to have one.
+        let whole = |x: Seen| if float { matches!(x, Seen::Passed(_) | Seen::Used(_)) } else { outside || matches!(x, Seen::Passed(_) | Seen::Kept) };
+        let passed = |k: usize| all(k).any(|x| matches!(x, Seen::Passed(_))) && all(k).all(whole);
         let mut least = (0..most).rev().find(|k| passed(*k)).map_or(0, |k| k + 1);
         // One used for something else as well is an argument when every call has it.
         let every = |k: usize| all(k).any(|x| matches!(x, Seen::Used(_))) && all(k).all(|x| x != Seen::Lost);
