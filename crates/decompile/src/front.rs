@@ -50,6 +50,8 @@ pub struct Front {
     /// What the small-data register holds.
     gp: u32,
     big: bool,
+    /// Every variable is read from its place on the stack ([`crate::language::Language::flat`]).
+    pub flat: bool,
 }
 
 /// What building one function told.
@@ -91,6 +93,7 @@ impl Front {
             variadic: abi.variadic.and_then(get),
             gp,
             big: lifter.processor.big_endian,
+            flat: false,
         })
     }
 
@@ -252,6 +255,7 @@ impl Front {
                 stored: BTreeSet::new(),
                 saves: BTreeSet::new(),
                 fresh: BTreeSet::new(),
+                given: BTreeSet::new(),
                 odd: None,
                 goes: false,
                 tails: BTreeSet::new(),
@@ -399,8 +403,8 @@ impl Front {
                 *e = (*e).max(n.size);
             }
         }
-        for (a, _) in s.objects.iter().filter(|(a, _)| *a >= 4) {
-            sizes.entry(*a).or_insert(self.abi.word);
+        for (a, b) in s.objects.iter().filter(|(a, _)| *a >= 4) {
+            sizes.entry(*a).or_insert(if self.flat { (b - a) as u32 } else { self.abi.word });
         }
         let word = self.abi.word;
         let mut out = Vec::new();
@@ -712,6 +716,8 @@ struct Build<'a> {
     saves: BTreeSet<i32>,
     /// Slots written since the last call: arguments, if they're where those go.
     fresh: BTreeSet<i32>,
+    /// Slots calls take their arguments from.
+    given: BTreeSet<i32>,
     odd: Option<String>,
     /// The instruction being read jumps, calls or returns.
     goes: bool,
@@ -1093,7 +1099,7 @@ impl Build<'_> {
         if out.len() >= f.ints.len() {
             // As the callee sees it, and as this function does.
             let mut k = f.past();
-            while self.fresh.contains(&(k - f.base() + depth)) && out.len() < 24 {
+            while self.fresh.contains(&(k - f.base() + depth)) && !self.weave.object_at(k - f.base() + depth) && out.len() < 24 {
                 let size = self.touched.get(&(k - f.base() + depth)).copied().unwrap_or(4).max(4);
                 out.push(Param { slot: k, size, float: false });
                 k += size.max(f.abi.word) as i32;
@@ -1122,6 +1128,7 @@ impl Build<'_> {
             let w = r.1.max(whole(self.widths, r).1).max(a.size);
             return self.register(if f.big { r.0 + w - a.size } else { r.0 }, a.size, addr);
         }
+        self.given.insert(a.slot - f.base() + depth);
         let at = self.weave.put(Kind::Stack(a.slot - f.base() + depth), Vec::new(), f.abi.word, addr);
         self.load(at, a.size, addr)
     }
@@ -1196,6 +1203,9 @@ impl Build<'_> {
             }
         }
         let top = self.front.base();
+        let own = |k: &i32| if *k < top { !self.saves.contains(k) && !self.given.contains(k) } else { *k >= self.front.past() };
+        let flat: BTreeMap<i32, u32> = self.touched.iter().filter(|(k, _)| self.front.flat && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
+        list.extend(flat.keys());
         let list: Vec<i32> = list.into_iter().collect();
         let above = top + self.front.abi.pushes;
         let kept = self.saves.range(..top).next().map_or(self.front.abi.pushes, |k| above - k);
@@ -1203,6 +1213,10 @@ impl Build<'_> {
         list.iter()
             .enumerate()
             .map(|(n, k)| {
+                if let Some(n) = flat.get(k) {
+                    let n = if *k < top { *n } else { (*n).max(self.front.abi.word) };
+                    return (*k, k + n as i32);
+                }
                 let mut end = if *k < top { top } else { k + self.front.abi.word as i32 };
                 end = self.saves.range(k + 1..).next().map_or(end, |s| end.min(*s));
                 end = list.get(n + 1).map_or(end, |next| end.min(*next));

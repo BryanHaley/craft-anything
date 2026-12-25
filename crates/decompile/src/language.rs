@@ -24,6 +24,10 @@ pub struct Language {
     pub wide: bool,
     /// How a function is given the convention a compiler chose for one no other file calls.
     pub own: Own,
+    /// Without optimizing, every variable has its place on the stack and is read from there.
+    pub flat: bool,
+    /// Of two variables on the stack as large, the first declared is the lower one.
+    pub rising: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +51,8 @@ pub const VISUAL: Language = Language {
     size: "unsigned int",
     wide: false,
     own: Own::Nothing,
+    flat: false,
+    rising: true,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -61,6 +67,8 @@ pub const PLAIN: Language = Language {
     size: "unsigned int",
     wide: false,
     own: Own::Nothing,
+    flat: false,
+    rising: true,
 };
 
 impl Language {

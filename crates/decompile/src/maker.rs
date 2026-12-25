@@ -2,6 +2,7 @@
 //! and how its arguments go, so a new compiler needs no code here.
 
 use craft_anything_platform::process::Process;
+use crate::language::Language;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,10 +76,23 @@ impl Maker {
     /// Its calling convention's name, when not its processor's usual one.
     pub fn convention(&self) -> Option<&str> {
         self.abi.as_deref().or(match (self.family.as_str(), self.processor.as_str()) {
-            ("gcc" | "egcs", "x86") => Some("x86-gcc"),
-            ("clang", "x86") => Some("x86-clang"),
+            ("gcc" | "egcs" | "mingw-gcc", "x86") => Some("x86-gcc"),
+            ("clang" | "mingw-clang", "x86") => Some("x86-clang"),
             _ => None,
         })
+    }
+
+    /// What this version does with these flags that the source has to follow.
+    pub fn traits(&self, flags: &[String], l: Language) -> Language {
+        let level = flags.iter().rev().find_map(|f| f.strip_prefix("-O")).unwrap_or("0");
+        let version: Vec<u32> = self.version.split('.').map_while(|n| n.parse().ok()).collect();
+        let since = |v: [u32; 2]| version[..] >= v[..];
+        match self.family.as_str() {
+            // Each was seen by compiling two variables that have their addresses taken.
+            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), ..l },
+            "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), ..l },
+            _ => l,
+        }
     }
 
     fn is_linux(&self) -> bool {

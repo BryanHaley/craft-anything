@@ -886,8 +886,13 @@ impl<'a> Printer<'a> {
 
     fn variables(&mut self, used: &BTreeSet<Var>) {
         let s = self.s;
-        for v in used {
-            let v = *v;
+        let place = |v: &Var| !self.l.visual && matches!(s.vars.get(*v).map(|v| &v.role), Some(Role::Object(_)));
+        let mut order: Vec<Var> = used.iter().copied().filter(|v| place(v)).collect();
+        if !self.l.rising {
+            order.reverse();
+        }
+        order.extend(used.iter().filter(|v| !place(v)));
+        for v in order {
             if matches!(self.thing(v), Some(k) if matches!(s.things[&k].at, Where::Local(_))) {
                 continue;
             }

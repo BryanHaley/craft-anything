@@ -60,7 +60,8 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
-        let front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        front.flat = language.flat;
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()

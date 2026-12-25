@@ -50,7 +50,7 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
         Some("x86-clang") => Own::Fastcall,
         _ => Own::Nothing,
     };
-    let language = Language { own, ..language };
+    let language = maker.traits(flags, Language { own, ..language });
     let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
