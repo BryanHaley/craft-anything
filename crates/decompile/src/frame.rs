@@ -1,7 +1,7 @@
 //! Functions nothing was optimised in: each place in the frame that's always looked at whole is a
 //! variable, and what's written is as many statements as the source had.
 
-use crate::tree::{Expr, Loop, Role, Source, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Expr, Role, Source, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What's done with one place.
@@ -41,7 +41,7 @@ pub fn settle(s: &mut Source) {
     for (v, u) in &uses {
         let size = match s.vars.get(*v).map(|x| &x.role) {
             Some(Role::Object(n)) => *n,
-            Some(Role::Param(_)) if s.places.iter().any(|p| p.0 == *v) => u.types.keys().map(|t| t.size()).max().unwrap_or(4),
+            Some(Role::Param(_)) if s.places.contains_key(v) => u.types.keys().map(|t| t.size()).max().unwrap_or(4),
             _ => continue,
         };
         if u.parts || !matches!(size, 1 | 2 | 4 | 8) || u.types.is_empty() || u.types.keys().any(|t| t.size() != size) {
@@ -113,7 +113,7 @@ fn this(s: &mut Source) {
 /// had, isn't in that place any more: a variable of the function's own has been given the room.
 pub fn own_rooms(s: &mut Source) {
     for k in 0..s.params.len() {
-        let Some(room) = s.params[k].1.filter(|v| s.places.is_empty() && matches!(s.vars[*v].role, Role::Param(_))) else { continue };
+        let Some(room) = s.params[k].1.filter(|v| matches!(s.vars[*v].role, Role::Param(_))) else { continue };
         let of = |e: &Expr| matches!(e, Expr::Local(v, _) if *v == room);
         let mentions = |x: &Stmt| {
             let mut n = 0;
@@ -141,25 +141,4 @@ pub fn own_rooms(s: &mut Source) {
         s.vars[room].role = Role::Object(4);
         s.params[k] = (s.vars[v].ty, Some(v));
     }
-}
-
-/// `if (c) do { } while (c)` is how a loop tested first is compiled.
-pub fn loops(body: &mut Vec<Stmt>) {
-    each_body_mut(body, &mut |b| {
-        for x in b.iter_mut() {
-            if let Stmt::If(c, yes, no) = x
-                && no.is_empty()
-                && let [Stmt::Loop(Loop::Do, d, inner)] = &mut yes[..]
-                && *d == *c
-                && !goes_on(inner)
-            {
-                *x = Stmt::Loop(Loop::While, c.clone(), std::mem::take(inner));
-            }
-        }
-    });
-}
-
-/// Whether a loop's own `continue` is in it.
-fn goes_on(b: &[Stmt]) -> bool {
-    b.iter().any(|s| matches!(s, Stmt::Continue) || !matches!(s, Stmt::Loop(..)) && s.bodies().iter().any(|b| goes_on(b)))
 }

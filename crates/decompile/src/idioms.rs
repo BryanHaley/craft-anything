@@ -86,7 +86,9 @@ fn length(s: &mut Ssa, h: usize) -> bool {
 
 /// `strcmp`: two bytes each time round, then `sbb eax, eax; sbb eax, -1` for the sign, or zero.
 fn order(s: &mut Ssa, h: usize) -> bool {
-    let told = |c: &[Instruction]| c.windows(2).any(|w| w[0].mnemonic() == Mnemonic::Sbb && w[1].mnemonic() == Mnemonic::Sbb && w[0].op0_register() == w[1].op0_register());
+    let told = |c: &[Instruction]| {
+        c.windows(2).any(|w| w[0].mnemonic() == Mnemonic::Sbb && w[1].mnemonic() == Mnemonic::Sbb && w[0].op0_register() == w[1].op0_register())
+    };
     let code = |s: &Ssa, b: usize| s.code.get(s.blocks[b].code.clone()).unwrap_or(&[]).to_vec();
     // The first test: to the sign when the bytes differ.
     let End::If { yes, no, .. } = s.blocks[h].end else { return false };
@@ -120,9 +122,12 @@ fn order(s: &mut Ssa, h: usize) -> bool {
     let Some(before) = before else { return false };
     let ways = |b: usize, s: &Ssa| s.blocks[join].preds.iter().position(|p| *p == b);
     let (Some(i), Some(_)) = (ways(sign, s), ways(zero, s)) else { return false };
-    let Some(result) = s.blocks[join].phis.iter().map(|p| s.resolve(*p)).find(|p| {
-        s.node(*p).ins.get(ways(zero, s).unwrap_or(0)).is_some_and(|v| s.constant(*v) == Some(0)) && s.node(*p).size == 4
-    }) else {
+    let Some(result) = s.blocks[join]
+        .phis
+        .iter()
+        .map(|p| s.resolve(*p))
+        .find(|p| s.node(*p).ins.get(ways(zero, s).unwrap_or(0)).is_some_and(|v| s.constant(*v) == Some(0)) && s.node(*p).size == 4)
+    else {
         return false;
     };
     let (at, addr) = (s.node(x).at, s.node(x).addr);

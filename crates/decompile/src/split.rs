@@ -1,12 +1,12 @@
 //! Opening a project's split folder: the original program, where its code starts, which functions
 //! are a library's, and the compiler that made it.
 
+use crate::Studied;
 use crate::compiler::Compiler;
 use crate::image::Image;
 use crate::object::{Compiled, Object, Refers};
 use crate::program::Program;
 use crate::score::{Score, Target, address_in, compare};
-use crate::Studied;
 use crate::shape::Shapes;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

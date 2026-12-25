@@ -223,10 +223,10 @@ pub struct Call {
 pub enum Loop {
     /// Tested before each time round.
     While,
-    /// The same, with so many of its last statements done after each time, before the test.
-    For(usize),
     /// Tested after.
     Do,
+    /// Tested before each time round; so many statements at the body's end are its step.
+    For(usize),
     Forever,
 }
 
@@ -244,6 +244,8 @@ pub enum Stmt {
     Store(Ty, Expr, Expr, u32),
     /// So many bytes copied whole, as a structure is.
     CopyAll(u32, Expr, Expr),
+    /// The same for one that can start at any address.
+    CopyBytes(u32, Expr, Expr),
     Do(Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Loop(Loop, Expr, Vec<Stmt>),
@@ -298,6 +300,8 @@ pub enum Role {
     Local,
     /// So many bytes of memory on the stack.
     Object(u32),
+    /// Where the arguments without names start.
+    Rest,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -311,6 +315,10 @@ pub struct Slot {
 pub struct Source {
     pub entry: u32,
     pub vars: Vec<Slot>,
+    /// The stack pointer the function was entered with, as those places count.
+    pub top: i32,
+    /// How far below the stack pointer the function was entered with each object starts.
+    pub places: BTreeMap<Var, i32>,
     pub gives: Option<Ty>,
     pub member: bool,
     pub fast: bool,
@@ -333,8 +341,6 @@ pub struct Source {
     pub left: Vec<(usize, &'static str)>,
     /// Labels something jumps to.
     pub notes: BTreeMap<u32, String>,
-    /// Where each variable is in the frame, when nothing was optimised.
-    pub places: Vec<(Var, i32)>,
 }
 
 impl Expr {
@@ -472,7 +478,7 @@ impl Stmt {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
             Self::Return(e) => e.iter().collect(),
             _ => Vec::new(),
         }
@@ -481,7 +487,7 @@ impl Stmt {
     pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
             Self::Return(e) => e.iter_mut().collect(),
             _ => Vec::new(),
         }

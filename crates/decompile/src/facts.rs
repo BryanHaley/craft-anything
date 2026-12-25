@@ -168,12 +168,8 @@ const HELPERS: &[(&str, Helper)] = &[
 ];
 
 /// Those only looked for in object files ([`crate::program::Program::object`]).
-const LATER: &[(&str, Helper)] = &[
-    ("__ftol2_sse", Helper::FloatToInt),
-    ("__allshl", Helper::Shift("<<")),
-    ("__allshr", Helper::Shift(">>")),
-    ("__aullshr", Helper::Shift("u>>")),
-];
+const LATER: &[(&str, Helper)] =
+    &[("__ftol2_sse", Helper::FloatToInt), ("__allshl", Helper::Shift("<<")), ("__allshr", Helper::Shift(">>")), ("__aullshr", Helper::Shift("u>>"))];
 
 pub fn later(name: &str) -> Option<Helper> {
     LATER.iter().find(|h| h.0 == name).map(|h| h.1)

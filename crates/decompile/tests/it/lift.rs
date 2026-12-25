@@ -207,3 +207,13 @@ fn p_code_does_what_the_processor_does() {
         println!("{}: {} functions agree with the emulator in {runs} runs", s.name, functions.len());
     }
 }
+
+/// Other code at an address already read is read again.
+#[test]
+fn what_was_there_before_is_forgotten() {
+    let l = Lifter::new(processor("x86").expect("x86")).expect("a lifter");
+    // ret; then push ebx.
+    let first = l.lift(&[0xc3], 0x1000).expect("an instruction").0;
+    let second = l.lift(&[0x53], 0x1000).expect("an instruction").0;
+    assert_ne!(first.last().map(|o| o.code), second.last().map(|o| o.code));
+}

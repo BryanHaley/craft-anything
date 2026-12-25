@@ -53,23 +53,6 @@ fn value(e: &Expr, held: &Expr, n: i64) -> Option<i64> {
     })
 }
 
-/// The value a condition compares with a number, and whether the number was taken off it first.
-pub fn held(c: &Expr) -> Option<(Expr, bool)> {
-    let (o, mut e) = match c {
-        Expr::Bin(o, a, b) if o.compares() && matches!(**b, Expr::Num(..)) => (*o, &**a),
-        Expr::Un(Un::No, a) => return held(a),
-        _ => return None,
-    };
-    let mut counted = false;
-    while let Expr::Bin(Bin::Add | Bin::Sub, a, n) = e
-        && matches!(**n, Expr::Num(..))
-    {
-        e = a;
-        counted = matches!(o, Bin::Eq | Bin::Ne);
-    }
-    (!matches!(e, Expr::Num(..))).then(|| (e.clone(), counted))
-}
-
 /// The numbers in a condition: those the value may be, or be next to.
 fn numbers(e: &Expr, out: &mut BTreeSet<i64>) {
     e.each(&mut |x| {

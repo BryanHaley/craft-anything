@@ -3,7 +3,10 @@
 
 pub mod abi;
 pub mod any;
+pub mod arrays;
 pub mod asm;
+pub mod bits;
+pub mod bytes;
 pub mod cases;
 pub mod compiler;
 pub mod copies;
@@ -11,23 +14,35 @@ pub mod divide;
 pub mod facts;
 pub mod field;
 pub mod first;
-pub mod frame;
+pub mod floats;
 pub mod flow;
+pub mod frame;
 pub mod front;
 pub mod guard;
+pub mod helpers;
 pub mod idioms;
 pub mod image;
+pub mod induction;
+pub mod jumps;
+pub mod keeps;
 pub mod laid;
 pub mod language;
+pub mod library;
+pub mod linked;
 pub mod maker;
 pub mod mangled;
 pub mod moves;
 pub mod narrow;
 pub mod object;
+pub mod omf;
+pub mod pairs;
 pub mod pcode;
+pub mod picks;
+pub mod plain;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod report;
 pub mod rest;
 pub mod rewrite;
 pub mod run;
@@ -40,10 +55,15 @@ pub mod signs;
 pub mod split;
 pub mod ssa;
 pub mod structure;
+pub mod style;
 pub mod tree;
 pub mod types;
+pub mod untangle;
 pub mod visual;
 pub mod weave;
+pub mod when;
+pub mod which;
+pub mod words;
 
 use guard::{Act, Guard, Place};
 use rayon::prelude::*;
@@ -141,7 +161,7 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true };
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, habits: language::PLAIN.habits };
 
 const LEAKS: &str = "memory given back when a constructor fails";
 
@@ -177,7 +197,7 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
         frame::settle(&mut source);
     } else if s.program.object {
         frame::own_rooms(&mut source);
-        frame::loops(&mut source.body);
+        plain::loops(&mut source.body);
     }
     source
 }

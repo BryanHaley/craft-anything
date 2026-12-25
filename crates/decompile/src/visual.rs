@@ -4,43 +4,20 @@
 use crate::field::Form;
 use crate::image::Import;
 use crate::laid::Laid;
+use crate::language::{Habits, Language};
 use crate::pcode::Lifter;
 use crate::program::{Function, Program};
 use crate::shape::Shapes;
 use crate::tree::Source;
 use crate::{CHOICES, Destructors, Studied, raise::Choices, source};
-use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{FlowControl, Instruction, Mnemonic, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default)]
 pub struct Visual {
     pub studied: Studied,
     destructors: Destructors,
-}
-
-/// Whether nothing was optimised: functions have a frame, and what's just stored is loaded again.
-fn kept(p: &Program) -> bool {
-    let (mut again, mut others, mut all) = (0, 0u32, 0u32);
-    for f in p.functions.values() {
-        let code = p.instructions(f);
-        // A jump on to another function is all some have.
-        if code.len() < 3 {
-            continue;
-        }
-        all += 1;
-        let framed = code.iter().take(2).any(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == Register::EBP)
-            && code.iter().take(4).any(|i| i.mnemonic() == Mnemonic::Mov && i.op0_register() == Register::EBP && i.op1_register() == Register::ESP);
-        others += u32::from(!framed);
-        let place = |i: &Instruction, k: u32| {
-            (i.op_kind(k) == OpKind::Memory && i.memory_base() == Register::EBP && i.memory_index() == Register::None).then(|| i.memory_displacement32())
-        };
-        again += code.windows(2).filter(|w: &&[Instruction]| {
-            let moves = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op1_kind() != OpKind::Immediate32;
-            moves(&w[0]) && moves(&w[1]) && place(&w[0], 0).is_some_and(|a| place(&w[1], 1) == Some(a))
-        }).count();
-    }
-    // Some may be assembly.
-    again > 0 && 8 * others <= all
+    habits: Habits,
 }
 
 /// Functions outside that calls push something for that nobody takes off: what's after each
@@ -52,14 +29,19 @@ fn uncleaned(p: &Program) -> BTreeSet<u32> {
         let to: BTreeSet<u32> = code.iter().filter(|i| i.is_jcc_short_or_near() || i.is_jmp_short_or_near()).map(|i| i.near_branch32()).collect();
         for (k, i) in code.iter().enumerate().filter(|(_, i)| i.is_call_near() && p.open.contains(&i.near_branch32())) {
             let pushed = code[..k].iter().rev().take_while(|j| j.flow_control() == FlowControl::Next).take(8).any(|j| j.mnemonic() == Mnemonic::Push);
-            let ends = |n: &Instruction| matches!(n.mnemonic(), Mnemonic::Add | Mnemonic::Pop | Mnemonic::Leave | Mnemonic::Ret) || n.op0_register() == Register::ESP;
+            let ends =
+                |n: &Instruction| matches!(n.mnemonic(), Mnemonic::Add | Mnemonic::Pop | Mnemonic::Leave | Mnemonic::Ret) || n.op0_register() == Register::ESP;
             let after = code.get(k + 1).is_none_or(|n| to.contains(&n.ip32()) && !ends(n));
             let e = comes.entry(i.near_branch32()).or_default();
             *e = (e.0 || !after, e.1 || pushed);
         }
     }
     // One whose name says how much it takes cleans up itself.
-    comes.into_iter().filter(|(t, (comes, pushed))| !comes && *pushed && p.names.get(t).is_some_and(|n| n.starts_with('_') && !n.contains('@'))).map(|c| c.0).collect()
+    comes
+        .into_iter()
+        .filter(|(t, (comes, pushed))| !comes && *pushed && p.names.get(t).is_some_and(|n| n.starts_with('_') && !n.contains('@')))
+        .map(|c| c.0)
+        .collect()
 }
 
 /// Whether an address is given to an instruction as a number, as a function's is.
@@ -70,8 +52,9 @@ fn pushed(l: &Laid, at: u32) -> bool {
 }
 
 impl Visual {
-    /// `plus` when it was made from C++; `never` are the functions that don't come back.
-    pub fn new(l: &Laid, plus: bool, never: &BTreeSet<u32>) -> Self {
+    /// `never` are the functions that don't come back.
+    pub fn new(l: &Laid, language: &Language, never: &BTreeSet<u32>) -> Self {
+        let plus = language.plus;
         let mut image = l.image.clone();
         let mut names: BTreeMap<u32, String> = BTreeMap::new();
         for (at, name) in &l.missing {
@@ -93,7 +76,7 @@ impl Visual {
         image.exports = starts.iter().map(|a| (*a, String::new())).collect();
         let open = names.keys().copied().collect();
         let mut program = Program::among(image, &starts, names, open, !plus);
-        program.kept = kept(&program);
+        program.kept = language.habits.plain;
         program.object = true;
         // The compiler only knew it of those that something calls last of all.
         let last = |f: &Function| program.instructions(f).last().filter(|i| i.is_call_near()).map(|i| i.near_branch32());
@@ -104,7 +87,7 @@ impl Visual {
         let list = program.functions.keys().copied().collect();
         let studied = Studied { program, shapes, list };
         let destructors = if plus { Destructors::of(&studied) } else { Destructors::default() };
-        Self { studied, destructors }
+        Self { studied, destructors, habits: language.habits }
     }
 
     /// The functions of the program's own that `entry` calls and that take arguments in registers
@@ -121,7 +104,7 @@ impl Visual {
     /// A function's source, or why this can't read it.
     pub fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
         let plus = !self.studied.program.c;
-        let choices = Choices { object: plus, table: plus, ..CHOICES };
+        let choices = Choices { object: plus, table: plus, habits: self.habits, ..CHOICES };
         if !self.studied.program.functions.contains_key(&entry) {
             return Err("its code can't be followed".into());
         }

@@ -1,19 +1,20 @@
 //! Structures copied and cleared a wide register at a time: the loads and stores together are one
 //! assignment in the source.
 
+use crate::abi::Abi;
 use crate::pcode::{IntOp, OpCode};
 use crate::ssa::{Id, Kind, Ssa, Text};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// An address as what it's counted from and how far past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum From {
+pub enum From {
     Value(Id),
     Stack,
     Nothing,
 }
 
-fn apart(s: &Ssa, id: Id) -> (From, i64) {
+pub fn apart(s: &Ssa, id: Id) -> (From, i64) {
     let id = s.resolve(id);
     let n = s.node(id);
     match &n.kind {
@@ -59,8 +60,56 @@ fn runs(mut l: Vec<Piece>) -> Vec<(Vec<Piece>, i64)> {
     out
 }
 
-/// Join them, where a register wider than any number the language has is used.
-pub fn join(s: &mut Ssa) {
+/// The runs of words that were copied as one structure, going by the order it was done in: as many
+/// loaded as there are registers for it and then stored, over and over, or one after another with
+/// every other one `through` the assembler's own register.
+fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>, loose: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
+    const ROOM: usize = 4;
+    l.sort_by_key(|p| p.store);
+    let own = |p: &Piece| p.load.is_some_and(|k| through.contains(&s.node(effects[k]).addr));
+    let mut out: Vec<Vec<Piece>> = Vec::new();
+    // How many were loaded together last, and whether another may follow.
+    let mut open = false;
+    let mut l = l.into_iter().peekable();
+    while let Some(p) = l.next() {
+        let after = |r: &Vec<Piece>, p: &Piece| r.last().is_some_and(|q| q.to.1 + q.size == p.to.1);
+        // Bytes are only the end of something wider, unless it can start anywhere.
+        let wide = p.size >= 4 || out.last().is_some_and(|r| open && after(r, &p));
+        if !wide {
+            open = false;
+            continue;
+        }
+        if own(&p) {
+            match out.last_mut().filter(|r| open && r.len() % 2 == 0 && after(r, &p)) {
+                Some(r) => r.push(p),
+                None => out.push(vec![p]),
+            }
+            open = true;
+            let next = l.next_if(|q| !own(q) && out.last().is_some_and(|r| after(r, q)));
+            if let (Some(r), Some(q)) = (out.last_mut(), next) {
+                r.push(q);
+            }
+            continue;
+        }
+        let first = p.store;
+        let mut group = vec![p];
+        while let Some(q) = l.next_if(|q| q.load.is_some_and(|k| k < first) && after(&group, q)) {
+            group.push(q);
+        }
+        let full = group.len() == ROOM;
+        match out.last_mut().filter(|r| open && after(r, &group[0])) {
+            Some(r) => r.extend(group),
+            None if group.len() > 1 || group[0].load.is_some_and(|k| loose.contains(&s.node(effects[k]).addr)) => out.push(group),
+            None => {}
+        }
+        open = full;
+    }
+    out
+}
+
+/// Join them, where a register wider than any number the language has is used, or where the order
+/// they're done in says so.
+pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u32>) {
     let mut users: HashMap<Id, u32> = HashMap::new();
     let live = s.live();
     for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -100,8 +149,12 @@ pub fn join(s: &mut Ssa) {
         }
         let mut gone = vec![false; effects.len()];
         let mut new: HashMap<usize, Id> = HashMap::new();
+        let words = abi.copies < 16;
+        if words {
+            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through, loose)).collect();
+        }
         for (l, bytes) in groups.into_iter().flat_map(runs) {
-            if !l.iter().any(|p| p.size >= 16) {
+            if !words && !l.iter().any(|p| p.size >= 16) {
                 continue;
             }
             let first = l.iter().map(|p| p.load.unwrap_or(p.store).min(p.store)).min().unwrap_or(0);
@@ -133,6 +186,9 @@ pub fn join(s: &mut Ssa) {
             let n = s.node(effects[last]).clone();
             let id = s.raw(Kind::Text(text), vec![to, mid, size], 0, n.addr, n.block);
             s.nodes[id as usize].at = n.at;
+            if l.iter().any(|p| loose.contains(&s.node(effects[p.store]).addr)) {
+                s.nodes[id as usize].size = 1;
+            }
             for p in &l {
                 gone[p.store] = true;
                 if let Some(k) = p.load {
@@ -143,6 +199,59 @@ pub fn join(s: &mut Ssa) {
         }
         if !new.is_empty() {
             s.blocks[b].effects = effects.iter().enumerate().filter_map(|(k, e)| new.get(&k).copied().or((!gone[k]).then_some(*e))).collect();
+        }
+    }
+}
+
+/// Two words read and then both written next to each other are something of eight bytes copied:
+/// where registers have four, a compiler moves its halves together.
+pub fn halves(s: &mut Ssa) {
+    let live = s.live();
+    let mut users: HashMap<Id, u32> = HashMap::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        for i in &n.ins {
+            *users.entry(s.resolve(*i)).or_default() += 1;
+        }
+    }
+    for b in 0..s.blocks.len() {
+        let mut k = 0;
+        while k < s.blocks[b].effects.len() {
+            let effects = &s.blocks[b].effects;
+            let stores = |e: Id| {
+                let n = s.node(e);
+                let v = s.resolve(*n.ins.get(1)?);
+                let load = s.node(v);
+                let once = users.get(&v).copied().unwrap_or(0) == 1;
+                if n.kind != Kind::Store || load.kind != Kind::Load || load.size != 4 || !once {
+                    return None;
+                }
+                Some((apart(s, n.ins[0]), apart(s, load.ins[0]), effects.iter().position(|x| s.resolve(*x) == v)?))
+            };
+            let next = (k + 1..effects.len()).find(|j| s.node(effects[*j]).kind != Kind::Load);
+            let pair = stores(effects[k]).zip(next).and_then(|(x, j)| {
+                let y = stores(effects[j])?;
+                let beside = |a: (From, i64), b: (From, i64)| a.0 == b.0 && a.0 != From::Stack && b.1.wrapping_sub(a.1) == 4;
+                let (low, high) = if beside(x.0, y.0) { (x, y) } else { (y, x) };
+                let quiet = (low.2.min(high.2)..k).all(|m| s.node(effects[m]).kind == Kind::Load);
+                (beside(low.0, high.0) && beside(low.1, high.1) && low.2.max(high.2) < k && quiet).then_some((j, low.2, high.2, low.0 == x.0))
+            });
+            let Some((j, low, high, first)) = pair else {
+                k += 1;
+                continue;
+            };
+            let (to, from) = (effects[if first { k } else { j }], effects[low]);
+            let ins = [s.node(to).ins[0], s.node(from).ins[0]];
+            let last = s.node(effects[j]).clone();
+            let size = s.number(8, 4, to);
+            let id = s.raw(Kind::Text(Text::Copy), vec![ins[0], ins[1], size], 0, last.addr, last.block);
+            s.nodes[id as usize].at = last.at;
+            s.blocks[b].effects[j] = id;
+            let mut gone = [k, low, high];
+            gone.sort_unstable();
+            for g in gone.iter().rev() {
+                s.blocks[b].effects.remove(*g);
+            }
+            k = j.saturating_sub(2);
         }
     }
 }

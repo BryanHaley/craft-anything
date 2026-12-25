@@ -313,6 +313,8 @@ pub struct Types {
     globals: HashMap<u32, usize>,
     /// How many bytes an address has.
     word: u32,
+    /// A place on the stack with one number in it is that number, not a structure.
+    pub single: bool,
     /// Members of a class, and the layout that is it.
     members: HashMap<u32, usize>,
 }
@@ -404,6 +406,11 @@ impl Types {
                         let i = g.find(i);
                         *g.nodes[i].uses.entry((k, *t)).or_default() += 1;
                     }
+                }
+                // What's compared with a pointer points to the same.
+                Expr::Bin(o, a, b) if p.plain && o.compares() && !matches!(**a, Expr::Num(..)) && !matches!(**b, Expr::Num(..)) => {
+                    let (x, y) = (g.of(a, s, &own), g.of(b, s, &own));
+                    same(&mut inside, x, y);
                 }
                 Expr::Call(c) => {
                     let Some(at) = callee(c) else { return };
@@ -544,7 +551,7 @@ impl Types {
             let object = s.vars.get(v).is_some_and(|s| matches!(s.role, Role::Object(_)));
             let pointer = s.vars.get(v).is_some_and(|s| s.role == Role::Local);
             if (object || pointer) && !l.vars.contains_key(&v) {
-                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object);
+                let made = Layout::of(format!("Local_{:08x}_{v}", s.entry), &u, object && !self.single);
                 if !made.fields.is_empty() {
                     l.vars.insert(v, self.layouts.len() + more.len());
                     more.push(made);

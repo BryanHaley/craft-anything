@@ -6,6 +6,8 @@
 
 use libsla::{Address, GhidraSleigh, InstructionLoader, Sleigh, VarnodeData};
 pub use libsla::{AnalysisOp, BoolOp, FloatOp, IntOp, IntSign, OpCode, PseudoOp};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// Where a value is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,6 +45,8 @@ pub struct Processor {
     pub big_endian: bool,
     pub word: u32,
     pub stack: &'static str,
+    /// A jump takes the instruction after it along; how many bytes those have.
+    pub delay: Option<u32>,
 }
 
 macro_rules! file {
@@ -53,16 +57,114 @@ macro_rules! file {
 
 /// Every processor the decompiler reads.
 pub const PROCESSORS: &[Processor] = &[
-    Processor { name: "x86", definition: file!("x86.sla"), settings: include_str!("../sleigh/x86.pspec"), big_endian: false, word: 4, stack: "ESP" },
-    Processor { name: "x64", definition: file!("x86-64.sla"), settings: include_str!("../sleigh/x86-64.pspec"), big_endian: false, word: 8, stack: "RSP" },
-    Processor { name: "arm", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMt.pspec"), big_endian: false, word: 4, stack: "sp" },
-    Processor { name: "thumb", definition: file!("ARM8_le.sla"), settings: include_str!("../sleigh/ARMtTHUMB.pspec"), big_endian: false, word: 4, stack: "sp" },
-    Processor { name: "arm64", definition: file!("AARCH64.sla"), settings: include_str!("../sleigh/AARCH64.pspec"), big_endian: false, word: 8, stack: "sp" },
-    Processor { name: "powerpc", definition: file!("ppc_32_be.sla"), settings: include_str!("../sleigh/ppc_32.pspec"), big_endian: true, word: 4, stack: "r1" },
-    Processor { name: "68k", definition: file!("68020.sla"), settings: include_str!("../sleigh/68000.pspec"), big_endian: true, word: 4, stack: "SP" },
-    Processor { name: "mips", definition: file!("mips32be.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: true, word: 4, stack: "sp" },
-    Processor { name: "mipsel", definition: file!("mips32le.sla"), settings: include_str!("../sleigh/mips32.pspec"), big_endian: false, word: 4, stack: "sp" },
-    Processor { name: "sh", definition: file!("SuperH4_be.sla"), settings: include_str!("../sleigh/SuperH4.pspec"), big_endian: true, word: 4, stack: "r15" },
+    Processor {
+        name: "x86",
+        definition: file!("x86.sla"),
+        settings: include_str!("../sleigh/x86.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "ESP",
+        delay: None,
+    },
+    Processor {
+        name: "x64",
+        definition: file!("x86-64.sla"),
+        settings: include_str!("../sleigh/x86-64.pspec"),
+        big_endian: false,
+        word: 8,
+        stack: "RSP",
+        delay: None,
+    },
+    Processor {
+        name: "arm",
+        definition: file!("ARM8_le.sla"),
+        settings: include_str!("../sleigh/ARMt.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "sp",
+        delay: None,
+    },
+    Processor {
+        name: "thumb",
+        definition: file!("ARM8_le.sla"),
+        settings: include_str!("../sleigh/ARMtTHUMB.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "sp",
+        delay: None,
+    },
+    Processor {
+        name: "arm64",
+        definition: file!("AARCH64.sla"),
+        settings: include_str!("../sleigh/AARCH64.pspec"),
+        big_endian: false,
+        word: 8,
+        stack: "sp",
+        delay: None,
+    },
+    Processor {
+        name: "powerpc",
+        definition: file!("ppc_32_be.sla"),
+        settings: include_str!("../sleigh/ppc_32.pspec"),
+        big_endian: true,
+        word: 4,
+        stack: "r1",
+        delay: None,
+    },
+    Processor {
+        name: "powerpc64",
+        definition: file!("ppc_64_be.sla"),
+        settings: include_str!("../sleigh/ppc_64.pspec"),
+        big_endian: true,
+        word: 8,
+        stack: "r1",
+        delay: None,
+    },
+    Processor {
+        name: "68k",
+        definition: file!("68020.sla"),
+        settings: include_str!("../sleigh/68000.pspec"),
+        big_endian: true,
+        word: 4,
+        stack: "SP",
+        delay: None,
+    },
+    Processor {
+        name: "mips",
+        definition: file!("mips32be.sla"),
+        settings: include_str!("../sleigh/mips32.pspec"),
+        big_endian: true,
+        word: 4,
+        stack: "sp",
+        delay: Some(4),
+    },
+    Processor {
+        name: "mipsel",
+        definition: file!("mips32le.sla"),
+        settings: include_str!("../sleigh/mips32.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "sp",
+        delay: Some(4),
+    },
+    Processor {
+        name: "mipsee",
+        definition: file!("mipsee.sla"),
+        settings: include_str!("../sleigh/mips64.pspec"),
+        big_endian: false,
+        word: 4,
+        stack: "sp",
+        delay: Some(4),
+    },
+    Processor {
+        name: "sh",
+        definition: file!("SuperH4_be.sla"),
+        settings: include_str!("../sleigh/SuperH4.pspec"),
+        big_endian: true,
+        word: 4,
+        stack: "r15",
+        delay: Some(2),
+    },
     Processor {
         name: "shel",
         definition: file!("SuperH4_le.sla"),
@@ -70,6 +172,7 @@ pub const PROCESSORS: &[Processor] = &[
         big_endian: false,
         word: 4,
         stack: "r15",
+        delay: Some(2),
     },
 ];
 
@@ -91,11 +194,23 @@ impl InstructionLoader for Code<'_> {
     }
 }
 
-/// SLEIGH set up for one processor and one program. It remembers instructions by address, so
-/// each program needs its own.
+/// What instructions were lifted to, by their address and bytes.
+type Known = HashMap<(u64, [u8; 16]), (Vec<Op>, u32)>;
+
+/// How many addresses SLEIGH remembers the instructions of.
+const REMEMBERED: usize = 8;
+
+/// SLEIGH set up for one processor.
 pub struct Lifter {
     pub processor: &'static Processor,
     sleigh: GhidraSleigh,
+    known: RefCell<Known>,
+    /// The last addresses read, with their bytes, and how many made-up ones were.
+    recent: RefCell<Vec<(u64, [u8; 16])>>,
+    past: Cell<u64>,
+    /// The compiler puts the same end of two ways there once, so that two that are the same say its
+    /// assembler copied one.
+    pub shares: Cell<bool>,
 }
 
 impl std::fmt::Debug for Lifter {
@@ -111,7 +226,7 @@ impl Lifter {
             .map_err(|e| format!("{e:?}"))?
             .build(processor.definition)
             .map_err(|e| format!("{e:?}"))?;
-        Ok(Self { processor, sleigh })
+        Ok(Self { processor, sleigh, known: RefCell::default(), recent: RefCell::default(), past: Cell::new(0), shares: Cell::new(true) })
     }
 
     /// The register of that name.
@@ -132,6 +247,41 @@ impl Lifter {
     /// along with it when it's a jump that has one (MIPS). `code` starts at the
     /// instruction and should go on past it: a branch may take the next one with it.
     pub fn lift(&self, code: &[u8], addr: u64) -> Result<(Vec<Op>, u32), String> {
+        let mut bytes = [0; 16];
+        bytes.iter_mut().zip(code).for_each(|(a, b)| *a = *b);
+        if let Some(k) = self.known.borrow().get(&(addr, bytes)) {
+            return Ok(k.clone());
+        }
+        self.forget(addr, &bytes);
+        let new = self.read(code, addr)?;
+        self.known.borrow_mut().insert((addr, bytes), new.clone());
+        Ok(new)
+    }
+
+    /// SLEIGH knows the last few instructions by address alone: when others are there now, as in
+    /// what was compiled again, have it read elsewhere until it has none of them left.
+    fn forget(&self, addr: u64, bytes: &[u8; 16]) {
+        let mut recent = self.recent.borrow_mut();
+        let other = |(a, b): &(u64, [u8; 16])| {
+            let (ours, theirs) = (a.saturating_sub(addr) as usize, addr.saturating_sub(*a) as usize);
+            ours < 16 && theirs < 16 && bytes[ours..].iter().zip(&b[theirs..]).any(|(x, y)| x != y)
+        };
+        if recent.iter().any(other) {
+            recent.clear();
+            for _ in 0..REMEMBERED {
+                let k = self.past.get();
+                self.past.set(k + 1);
+                // Whether there's an instruction there doesn't matter.
+                let _ = self.read(&[], 0xf000_0000 + 4 * (k % 0x100_0000));
+            }
+        }
+        if recent.len() == REMEMBERED {
+            recent.remove(0);
+        }
+        recent.push((addr, *bytes));
+    }
+
+    fn read(&self, code: &[u8], addr: u64) -> Result<(Vec<Op>, u32), String> {
         let space = self.sleigh.default_code_space();
         let ram = space.name.to_string();
         let p = self.sleigh.disassemble_pcode(&Code { bytes: code, start: addr }, Address::new(space, addr)).map_err(|e| format!("{addr:x}: {e:?}"))?;
@@ -155,6 +305,9 @@ impl Lifter {
             .collect();
         if self.processor.name == "68k" {
             wrap_rotates(&mut ops);
+        }
+        if self.processor.name == "arm64" {
+            compare_at_once(&mut ops);
         }
         Ok((ops, p.origin.size as u32))
     }
@@ -190,6 +343,22 @@ fn wrap_rotates(ops: &mut [Op]) {
             }
         }
     }
+}
+
+/// ARM64's comparison of two fractions sets its flags one way when either isn't a number, and goes
+/// round the rest: give each flag its value for both, so that there's no way round. Less and equal
+/// are false there already.
+fn compare_at_once(ops: &mut Vec<Op>) {
+    let float = |o: &Op, f: FloatOp| o.code == OpCode::Float(f);
+    let Some(jump) = ops.iter().position(|o| o.code == OpCode::BranchConditional) else { return };
+    let Some(odd) = ops[jump].ins.get(1).copied() else { return };
+    if ops.len() - jump != 5 || !ops[..jump].iter().any(|o| float(o, FloatOp::IsNaN)) || !float(&ops[jump + 1], FloatOp::LessThan) {
+        return;
+    }
+    let Some(less) = ops[jump + 1].out else { return };
+    (ops[jump + 3].code, ops[jump + 3].ins) = (OpCode::Bool(BoolOp::Negate), vec![less]);
+    (ops[jump + 4].code, ops[jump + 4].ins) = (OpCode::Copy, vec![odd]);
+    ops.remove(jump);
 }
 
 fn mask(size: u32) -> u64 {

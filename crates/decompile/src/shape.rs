@@ -2,8 +2,8 @@
 //! is at each of its instructions. Worked out for the whole program at once, as each function's
 //! depends on what it calls.
 
-use crate::{facts, mangled};
 use crate::program::{Function, Program, table_of};
+use crate::{facts, mangled};
 use iced_x86::{FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -65,6 +65,12 @@ pub struct Proto {
     pub params: Vec<Param>,
     /// What it takes isn't known, only what each call seems to pass.
     pub open: bool,
+    /// All its calls together say what it takes: `params` is that.
+    pub agreed: bool,
+    /// The argument that says, as text, what the ones after it are.
+    pub format: Option<usize>,
+    /// The stack's place after its named arguments, when it looks at more by their address.
+    pub rest: Option<i32>,
     /// What it gives is what the code says, and there's nothing to guess.
     pub sure: bool,
     /// Set when it's known by name, not worked out from its code.
@@ -242,7 +248,7 @@ impl Shapes {
             self.writes.insert(*e, own);
             calls.insert(*e, to);
         }
-        loop {
+        for _ in 0..64 {
             let mut changed = false;
             for (e, to) in &calls {
                 let all = to.iter().fold(self.writes[e], |w, t| w | self.writes.get(t).copied().unwrap_or(7));
@@ -263,7 +269,9 @@ impl Shapes {
             s.protos.insert(*slot, facts::import(i, imports));
         }
         for (e, name) in &p.names {
-            if let Some(known) = facts::library(name).or_else(|| p.open.contains(e).then(|| facts::later_proto(name).or_else(|| mangled::proto(name))).flatten()) {
+            if let Some(known) =
+                facts::library(name).or_else(|| p.open.contains(e).then(|| facts::later_proto(name).or_else(|| mangled::proto(name))).flatten())
+            {
                 s.protos.insert(*e, known);
             }
         }
@@ -504,7 +512,10 @@ impl Shapes {
                         // Room for a floating-point argument is an argument.
                         let args = n <= 16
                             && code[k + 1..].iter().take(8).any(|j| {
-                                (matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) || p.object && matches!(j.mnemonic(), Mnemonic::Movsd | Mnemonic::Movss)) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0
+                                (matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst)
+                                    || p.object && matches!(j.mnemonic(), Mnemonic::Movsd | Mnemonic::Movss))
+                                    && j.memory_base() == Register::ESP
+                                    && j.memory_displacement32() == 0
                             })
                             && k > 6;
                         for _ in 0..n / 4 {
@@ -570,7 +581,11 @@ impl Shapes {
                                 // Those of earlier calls were counted as taken there.
                                 let n = st.pending();
                                 cleaned(code.get(k + 1..).unwrap_or(&[])).unwrap_or(n).min(n)
-                            } else if c.varargs { cleaned(code.get(k + 1..).unwrap_or(&[])).unwrap_or(0).min(st.pending()) } else { c.stack - c.pops / 4 };
+                            } else if c.varargs {
+                                cleaned(code.get(k + 1..).unwrap_or(&[])).unwrap_or(0).min(st.pending())
+                            } else {
+                                c.stack - c.pops / 4
+                            };
                             st.pop(c.pops as i32);
                             // The caller takes these off later; no other call gets them.
                             for w in st.words.iter_mut().rev().take(taken as usize) {
@@ -993,7 +1008,8 @@ impl Shapes {
             let unwanted = p.object && used.get(e).is_some_and(|u| !u.1);
             if long
                 && !unwanted
-                && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float) {
+                && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float)
+            {
                 pr.gives = Gives::Long;
             }
         }

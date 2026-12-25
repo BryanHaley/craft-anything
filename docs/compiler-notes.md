@@ -63,7 +63,7 @@ Flags whose effect is absent from a function cannot be read from it. Report thos
 | x86 fastcall | ECX, EDX, stack | callee cleans |
 | x86 `this` | ECX in Visual C++; first stack argument in GCC | constructors return `this` in Visual C++ (Y 543) |
 | GCC `-mregparm` | EAX, EDX, ECX | caller cleans |
-| Watcom | EAX, EDX, EBX, ECX | |
+| Watcom | EAX, EDX, EBX, ECX, one after another | a call changes only EAX and the registers it was given something in, so one that is read after a call before it is written was no argument of it. Functions that take any number get everything on the stack, and the caller cleans (`add esp`). A function saves the others with `push` before anything else |
 | Win64 | RCX, RDX, R8, R9, XMM0-3 | 32 bytes of home space |
 | System V x64 | RDI, RSI, RDX, RCX, R8, R9, XMM0-7 | AL = vector count before a variadic call; 128-byte red zone |
 | ARM | R0-R3 | |
@@ -117,6 +117,12 @@ The PowerPC, SH, 68k, EE and N32/EABI conventions are not in the books; take the
 **What not to tidy.** Matching needs compiler leftovers: repeated tests, a dead second jump, writes to a global nobody reads (Y 606), reloads after a store through another pointer (Y 512; no reload suggests `restrict`).
 
 **Order as a search move:** local declaration order (it changes stack slots, and differently by version, Y 53), argument evaluation order, operand order. The same instructions in another order points at the processor-tuning flag first (E 58).
+
+### Seen in the loop
+
+- **CH and CL (all x86).** A register's second byte is often a variable of its own (Watcom keeps an `unsigned char` in CH while CL is a shift count). Joined up as one register it reads as shifts and masks; `bytes.rs` splits it, and only where the second byte is used: elsewhere it is one variable that is looked at in part.
+- **A lifter remembers addresses.** SLEIGH keeps the last eight instructions it read by address alone. Recompiled functions all start at the same address, so other code there was read as the old code. `Lifter::forget` makes it read again.
+- **How code is written says the family, not the version.** On held-out files, instruction shapes alone named the right family 33 times of 33 and the right optimisation level 23 times, but the right version 7 times. Trying the nearest ones decides between versions.
 
 ## 5. Hand-written assembly
 

@@ -3,6 +3,7 @@
 //! pieces a jump leads back into joined up and the tables between functions left out.
 
 use crate::image::Image;
+use crate::library::Known;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,15 +23,33 @@ pub struct Program {
     pub image: Image,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// Data found without the table of addresses, as only a file's own is where there may be one.
+    pub near: BTreeSet<u32>,
+    /// A fraction's upper half is first in memory, whatever the order of bytes.
+    pub upper_first: bool,
     /// Functions that never come back.
     pub never: BTreeSet<u32>,
     /// Functions outside whose arguments aren't known.
     pub open: BTreeSet<u32>,
     pub functions: BTreeMap<u32, Function>,
+    /// Data reached from the small-data register: the compiler was told how few bytes it has.
+    pub small: BTreeSet<u32>,
     /// Places in code that something calls or keeps a pointer to.
     pub called: BTreeSet<u32>,
     /// What a library's function at an address is called, as its symbol table spells it.
     pub names: BTreeMap<u32, String>,
+    /// Functions of the C library, called by their names in the source.
+    pub known: BTreeMap<u32, Known>,
+    /// How many registers a function only its own file calls takes arguments in, and whether it
+    /// takes more on the stack.
+    pub own: BTreeMap<u32, (u32, bool)>,
+    /// The places a linker fills in, where the file says.
+    pub fixed: BTreeSet<u32>,
+    /// The registers a function may change, by the byte, where all it calls is known: a compiler
+    /// that looks keeps values in the others across a call of it.
+    pub changes: BTreeMap<u32, BTreeSet<u32>>,
+    /// Its compiler sends every `return` to one place ([`crate::plain`]).
+    pub plain: bool,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
     /// It's made from C, which has no `this`.

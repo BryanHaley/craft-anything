@@ -7,12 +7,15 @@ mod running;
 
 use craft_anything_decompile::any::{Any, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
-use craft_anything_decompile::language::{Language, PLAIN, VISUAL};
+use craft_anything_decompile::linked;
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::rest;
+use craft_anything_platform::sync::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 struct Done {
     name: String,
@@ -24,7 +27,9 @@ struct Done {
 }
 
 fn first_line(s: &str) -> String {
-    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !l.trim().is_empty()));
+    // GCC before 3 only says where, and then what.
+    let idle = |l: &&str| l.trim().is_empty() || l.contains("In function") || l.contains("warning") || l.contains("::");
+    let l = s.lines().find(|l| l.contains("error") || l.contains("Error")).or_else(|| s.lines().find(|l| !idle(l)));
     l.unwrap_or("").chars().take(200).collect()
 }
 
@@ -33,35 +38,46 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
     let name = |e: u32| names.iter().find(|n| n.0 == e).map_or_else(String::new, |n| n.1.clone());
     let failed = |why: &str| names.iter().map(|n| Done { name: n.1.clone(), near: None, does: None, why: why.to_string() }).collect::<Vec<_>>();
     let Some(l) = lifter(mode(original)) else { return failed("no processor definition") };
-    // Every GCC and Clang since 3 has a name for it.
-    let size = match (maker.family.as_str(), original.processor) {
-        ("msvc", "x64" | "arm64") => "unsigned __int64",
-        (_, "x64" | "arm64") => "__SIZE_TYPE__",
-        _ => "unsigned int",
-    };
-    let never = if maker.family == "msvc" || maker.id.starts_with("msvc") {
-        // Known since Visual C++ 6.
-        if maker.id.starts_with("msvc4") || maker.id.starts_with("msvc5") { ("", "") } else { ("__declspec(noreturn) ", "") }
-    } else if maker.id.contains("gcc") || maker.id.contains("clang") || maker.id.contains("agbcc") {
-        ("", " __attribute__((noreturn))")
-    } else {
-        ("", "")
-    };
+    let language = maker.language(original.processor, flags);
     // Only this front end reads what C++ adds.
-    let visual = maker.convention() == Some("x86-visual");
-    let plus = cpp && visual;
-    let language = if visual {
-        Language { never, plus, names: maker.names(), apart: if maker.visual() < Some(7) { "" } else { VISUAL.apart }, ..VISUAL }
-    } else if maker.int64 {
-        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
-    } else {
-        Language { size, never, ..PLAIN }
-    };
+    let plus = cpp && maker.convention() == Some("x86-visual");
+    // To see what each is worth: `HABITS=-tails,+rereads`.
+    let mut language = language;
+    language.plus = plus;
+    for h in std::env::var("HABITS").unwrap_or_default().split(',') {
+        let on = h.starts_with('+');
+        let place = match h.trim_start_matches(['+', '-']) {
+            "tails" => &mut language.habits.tails,
+            "turns" => &mut language.habits.turns,
+            "counts" => &mut language.habits.counts,
+            "reverses" => &mut language.habits.reverses,
+            "rereads" => &mut language.habits.rereads,
+            "leaves" => &mut language.habits.leaves,
+            "last" => &mut language.habits.last,
+            "spares" => &mut language.habits.spares,
+            "plain" => &mut language.habits.plain,
+            _ => continue,
+        };
+        *place = on;
+    }
     let Some(any) = Any::new(original.clone().stripped(), maker.convention(), language, &l) else { return failed("no calling convention") };
+    let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
+    busy().retain(|b| b.0 != file);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: plus })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
-    let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
+    let mut made = maker.compile(&units, flags, &out.join("work"));
+    // One that doesn't compile with its callees may alone.
+    let fine: Vec<usize> = (0..written.len()).filter(|k| written[*k].text.is_ok()).collect();
+    let again: Vec<usize> = (0..made.len()).filter(|k| made[*k].is_err() && written[fine[*k]].alone.is_some()).collect();
+    let units: Vec<Unit> = again.iter().filter_map(|k| Some(Unit { text: written[fine[*k]].alone.clone()?, cpp: plus })).collect();
+    if !units.is_empty() {
+        for (k, m) in again.into_iter().zip(maker.compile(&units, flags, &out.join("work"))) {
+            made[k] = m;
+        }
+    }
+    let mut made = made.into_iter();
     let mut done = Vec::new();
     for w in written {
         let mut d = Done { name: name(w.entry), near: None, does: None, why: String::new() };
@@ -78,6 +94,9 @@ fn one(maker: &Maker, original: &Laid, (bytes, cpp): (&Vec<u8>, bool), flags: &[
                         Some(m) => {
                             let at = m.functions.iter().find(|f| craft_anything_decompile::score::address_in(&f.name) == Some(w.entry)).map(|f| f.at);
                             d.near = at.and_then(|a| any.compare(w.entry, &m, a, &l));
+                            if let (Some(a), true) = (at, std::env::var_os("SAMPLES_SHOW").is_some()) {
+                                text.push_str(&beside(&any.laid, w.entry, &m, a));
+                            }
                             if std::env::var_os("SAMPLES_RUN").is_some() {
                                 d.does = at.map(|a| running::compare(&any, w.entry, &m, a));
                             }
@@ -117,11 +136,11 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
     let kept_count = kept.len();
     let said = rest::object(original, &kept, &wanted).and_then(|o| {
         objects.push(o);
-        maker.link(&objects, true, flags, &out.join("work"))
+        maker.link(&objects, true, flags, &[], &out.join("work"))
     });
     // One that isn't whole without others can't be linked alone, the original either.
     let said = said.map_err(|e| {
-        if maker.link(std::slice::from_ref(bytes), true, flags, &out.join("work")).is_ok() { e } else { "the original doesn't link alone either".into() }
+        if maker.link(std::slice::from_ref(bytes), true, flags, &[], &out.join("work")).is_ok() { e } else { "the original doesn't link alone either".into() }
     });
     let why = match said {
         Ok(b) => format!("links: {} bytes, {kept_count} functions as they were", b.len()),
@@ -130,8 +149,62 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
     done.push(Done { name: "(whole)".into(), near: None, does: None, why });
 }
 
+/// Link a sample, and read what came out with its own names only for saying which function is which.
+fn together(maker: &Maker, object: &Vec<u8>, shared: bool, flags: &[String], out: &Path) -> Result<Vec<Laid>, String> {
+    // Windows' files have only the names they offer.
+    let offered = |l: &Laid| l.functions.iter().filter(|f| !f.local).map(|f| format!("/EXPORT:{}", f.name.trim_start_matches('_'))).collect::<Vec<_>>();
+    let more: Vec<String> = if maker.id.starts_with("msvc") { laid::read(object)?.iter().flat_map(offered).collect() } else { Vec::new() };
+    let bytes = maker.link(std::slice::from_ref(object), shared, flags, &more, &out.join("work"))?;
+    let named = linked::read(&bytes, true)?;
+    let l = lifter(mode(&named.laid)).ok_or("no processor definition")?;
+    let names: std::collections::BTreeMap<u32, String> = named.laid.functions.iter().map(|f| (f.at, f.name.clone())).collect();
+    let mut found = linked::read(&bytes, false)?.functions(&l);
+    let own: Vec<&laid::Named> = laid::read(object)?
+        .iter()
+        .flat_map(|l| l.functions.clone())
+        .map(|f| f.name)
+        .filter_map(|n| named.laid.functions.iter().find(|f| f.name == n || format!("_{}", f.name) == n))
+        .collect();
+    let right = own.iter().filter(|f| found.functions.iter().any(|g| g.at == f.at)).count();
+    let _ = std::fs::write(out.join("found.txt"), format!("{right} of {} functions found, {} in all\n", own.len(), found.functions.len()));
+    // Those the linker brought aren't the sample's.
+    found.functions.retain_mut(|f| {
+        let name = names.get(&f.at).filter(|n| own.iter().any(|o| o.name == **n));
+        f.name = name.cloned().unwrap_or_default();
+        name.is_some()
+    });
+    Ok(vec![found])
+}
+
+/// Files being decompiled, and since when.
+static BUSY: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn busy() -> MutexGuard<'static, Vec<(String, Instant)>> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// End the whole run when a file takes longer than any should: a loop that never ends would keep
+/// a processor busy until someone noticed.
+fn watch() {
+    let most = std::env::var("SAMPLES_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some((file, _)) = busy().iter().find(|b| b.1.elapsed() > Duration::from_secs(most)) {
+                println!("stuck: decompiling {file} took more than {most} s, so the run was ended");
+                std::process::exit(3);
+            }
+        }
+    });
+}
+
 fn main() {
+    // One sample's work may start another's on the same stack.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    watch();
+    // Big functions go deep.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let [manifest, out, flags, samples @ ..] = &args[..] else {
         eprintln!("samples <manifest.json> <out folder> \"<flags>\" <sample>...");
         std::process::exit(2);
@@ -149,6 +222,8 @@ fn main() {
     let units: Vec<Unit> =
         samples.iter().filter_map(|s| Some(Unit { text: std::fs::read_to_string(s).ok()?, cpp: Path::new(s).extension().is_some_and(|e| e != "c") })).collect();
     let objects = maker.compile(&units, &all, &out.join("work"));
+    // As part of a linked file, with no names but those others can ask for.
+    let linked = std::env::var("SAMPLES_AS").ok();
     let results: Vec<(String, Vec<Done>)> = samples
         .par_iter()
         .zip(objects)
@@ -159,7 +234,7 @@ fn main() {
             let _ = std::fs::create_dir_all(&folder);
             let done = match o {
                 Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample doesn't compile: {}", first_line(&e)) }],
-                Ok(b) => match laid::read(&b) {
+                Ok(b) => match linked.as_ref().map_or_else(|| laid::read(&b), |how| together(&maker, &b, how == "shared", &own, &folder)) {
                     Err(e) => vec![Done { name: format!("({stem})"), near: None, does: None, why: format!("sample's object can't be read: {e}") }],
                     Ok(list) => list.iter().flat_map(|l| one(&maker, l, (&b, u.cpp), &own, &folder)).collect(),
                 },
@@ -214,4 +289,28 @@ fn main() {
     for (w, n) in whys.iter().take(12) {
         println!("  {n} x {w}");
     }
+}
+
+/// x86 code of the original and of what was made, side by side, with a mark where they differ.
+fn beside(original: &Laid, entry: u32, made: &Laid, at: u32) -> String {
+    use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+    let list = |l: &Laid, at: u32| -> Vec<String> {
+        let Some(code) = l.image.read(at, l.extent(at) as usize).filter(|_| l.processor.starts_with('x')) else { return Vec::new() };
+        let (mut f, mut out) = (IntelFormatter::new(), Vec::new());
+        for i in &mut Decoder::with_ip(if l.processor == "x64" { 64 } else { 32 }, code, 0, DecoderOptions::NONE) {
+            let mut s = String::new();
+            f.format(&i, &mut s);
+            let to = l.fixes.range(at + i.ip() as u32..at + i.next_ip() as u32).next();
+            out.push(format!("{:3x} {s}{}", i.ip(), to.and_then(|x| x.1.name.as_deref()).map(|n| format!(" ; {n}")).unwrap_or_default()));
+        }
+        out
+    };
+    let (a, b) = (list(original, entry), list(made, at));
+    let one = |l: &[String], k: usize| l.get(k).cloned().unwrap_or_default();
+    let line = |k: usize| {
+        let (x, y) = (one(&a, k), one(&b, k));
+        let same = x.split(' ').skip(1).take(2).eq(y.split(' ').skip(1).take(2));
+        format!("// {} {x:46} {y}\n", if same { ' ' } else { '*' })
+    };
+    (0..a.len().max(b.len())).map(line).collect()
 }

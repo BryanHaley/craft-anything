@@ -1,0 +1,33 @@
+--- a/mips.sinc
++++ b/mips.sinc
+@@ -140,7 +140,7 @@
+ @ifdef MIPS64_32ADDRS   # used for 64-bit mips restricted to 32-bit addresses
+ 
+ @define REGSIZE "8"     # General purpose register size (8 or 4)
+-@define FREGSIZE "8"    # Floating point register size (8 or 4)
++@define FREGSIZE "4"    # Floating point register size (8 or 4)
+ @define ADDRSIZE "4"    # Memory address size (8 or 4, virtual and physical)
+ @define DREGSIZE "16"     # 2x REGSIZE used for accumulators
+ @define SIZETO4  "4"   # In 32-bit mode, no truncation needed
+--- a/mips64Instructions.sinc
++++ b/mips64Instructions.sinc
+@@ -71,9 +71,6 @@
+ :dmfc0 RT, RD0                  is $(AMODE) & prime=16 & copop=1 & RT & RD0 & zero6=0 {    
+     RT = RD0;
+ }
+-:dmfc1 RT, fs                   is $(AMODE) & prime=17 & copop=1 & RT & fs & bigfunct=0 {    
+-    RT = fs;
+-}
+ :dmfc2 RT, immed                is $(AMODE) & prime=18 & copop=1 & RT & immed {
+     RT = getCopReg(2:1, immed:4);
+ }
+@@ -83,9 +80,6 @@
+     RD0 = RTsrc;
+ }
+ # 0100 0100 101t tttt ssss s000 0000 0000
+-:dmtc1 RTsrc, fs                is $(AMODE) & prime=17 & copop=5 & RTsrc & fs & bigfunct=0 {
+-    fs = RTsrc;
+-}
+ :dmtc2 RTsrc, immed             is $(AMODE) & prime=18 & copop=5 & RTsrc & immed {
+     setCopReg(2:1, immed:4, RTsrc);
+ }

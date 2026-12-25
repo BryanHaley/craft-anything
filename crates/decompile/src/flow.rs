@@ -1,10 +1,12 @@
 //! A function's P-code in address order, cut into blocks, going only by the operations: jumps
 //! inside an instruction count as any other, as an instruction done under a condition has one.
 
+use crate::field::Order;
 use crate::image::Image;
 use crate::pcode::{Lifter, Op, OpCode, Space, Varnode, signed};
 use crate::program::Function;
 use crate::ssa::{Block, End};
+use crate::when::{self, Step};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
@@ -21,13 +23,15 @@ pub enum Go {
     Stop,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Code {
     pub ops: Vec<Op>,
     /// Each block's operations, and how it ends; the entry's is the first.
     pub blocks: Vec<(Range<usize>, Go)>,
     /// Each instruction's address and length.
     pub instructions: BTreeMap<u32, u32>,
+    /// Instructions that finish a load or store of a number that may start at any address.
+    pub loose: BTreeSet<u32>,
     /// Instructions that fill or copy memory in one go.
     pub strings: BTreeMap<u32, Strings>,
 }
@@ -90,6 +94,7 @@ impl Code {
         let mut todo = vec![f.entry];
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
+        let mut loose = BTreeSet::new();
         while let Some(mut at) = todo.pop() {
             while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
@@ -99,6 +104,19 @@ impl Code {
                     ops.clear();
                 }
                 let n = n.max(1);
+                crate::jumps::straighten(image, lifter, at, &mut ops, n);
+                if lifter.processor.delay == Some(4) {
+                    // One done along with a jump is among the jump's own.
+                    for a in (at..at + n).step_by(4) {
+                        if let Some(whole) = crate::jumps::unaligned(image, lifter, a, (f.entry, f.end)) {
+                            loose.insert(at);
+                            crate::jumps::instead(image, lifter, a, at, &mut ops, &whole);
+                        }
+                        if let Some(o) = crate::jumps::greater(image, lifter, a) {
+                            crate::jumps::instead(image, lifter, a, at, &mut ops, &o);
+                        }
+                    }
+                }
                 // What comes after a condition inside the instruction may not be done.
                 let mut maybe = false;
                 let mut on = true;
@@ -123,21 +141,31 @@ impl Code {
                 at += n;
             }
         }
-        let mut c = Self::cut(f, lifted, tables, never)?;
+        let instructions = lifted.iter().map(|(at, l)| (*at, l.1)).collect();
+        let thumb = lifter.processor.name == "thumb";
+        let steps = if thumb || lifter.processor.name == "arm" {
+            let flags: Vec<Varnode> = ["NG", "ZR", "CY", "OV"].iter().filter_map(|n| lifter.register(n)).collect();
+            let code = |at: u32| image.read(at, if thumb { 2 } else { 4 }).and_then(|b| Order { big: image.big }.get(b, 0, b.len() as u8)).map(|w| w as u32);
+            when::steps(lifted, tables, thumb, &flags, &code)
+        } else {
+            lifted.into_iter().map(|(at, (ops, n))| Step { at, ops, next: at + n }).collect()
+        };
+        let mut c = Self::cut(f, steps, tables, never)?;
         c.strings = text;
+        c.instructions = instructions;
+        c.loose = loose;
         Some(c)
     }
 
-    fn cut(f: &Function, lifted: BTreeMap<u32, (Vec<Op>, u32)>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
+    fn cut(f: &Function, steps: Vec<Step>, tables: &BTreeMap<u32, Vec<u32>>, never: &BTreeSet<u32>) -> Option<Self> {
         let mut c = Self::default();
         let mut first: BTreeMap<u32, usize> = BTreeMap::new();
-        // Where each instruction's operations start, and the address after it.
+        // Where each step's operations start, and the address after it.
         let mut each: Vec<(usize, u32)> = Vec::new();
-        for (at, (ops, n)) in lifted {
+        for Step { at, ops, next } in steps {
             let start = c.ops.len();
             first.insert(at, start);
-            each.push((start, at + n));
-            c.instructions.insert(at, n);
+            each.push((start, next));
             c.ops.extend(ops);
             // One that does nothing still has to be somewhere to go to.
             if c.ops.len() == start {
@@ -236,6 +264,7 @@ impl Code {
 
 /// The blocks as the later stages take them, with nothing in them yet.
 pub fn blocks(code: &Code) -> Vec<Block> {
+    let mut starts = HashSet::new();
     let mut out: Vec<Block> = code
         .blocks
         .iter()
@@ -246,7 +275,15 @@ pub fn blocks(code: &Code) -> Vec<Block> {
                 Go::Table(t) => t.clone(),
                 _ => Vec::new(),
             };
-            let start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            // Those in one instruction are told apart by how many of it are before each, and those of
+            // which there are several have a name for each.
+            let mut start = code.ops.get(r.start).map_or(0, |o| {
+                let before = code.blocks.iter().filter(|b| b.0.start < r.start && code.ops.get(b.0.start).is_some_and(|x| x.addr == o.addr));
+                o.addr as u32 + before.count() as u32
+            });
+            while !starts.insert(start) {
+                start = start.wrapping_add(0x1000_0000);
+            }
             Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
         })
         .collect();

@@ -83,7 +83,11 @@ fn signature(name: &str) -> Option<Proto> {
             Passed::Object => return None,
         };
         if convention == Convention::Fast && n == 1 && matches!(a, Passed::Int(_)) && !edx {
-            if ecx { edx = true } else { ecx = true }
+            if ecx {
+                edx = true
+            } else {
+                ecx = true
+            }
             continue;
         }
         words += n;
@@ -152,7 +156,11 @@ impl Reader<'_> {
                 b'$' => {
                     // A template: its name, then what it's given, with types counted afresh.
                     let kept = std::mem::take(&mut self.types);
-                    if self.eat(b'?') { _ = self.next()? } else { self.word()? }
+                    if self.eat(b'?') {
+                        _ = self.next()?
+                    } else {
+                        self.word()?
+                    }
                     while !self.eat(b'@') {
                         self.given()?;
                     }

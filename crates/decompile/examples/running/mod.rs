@@ -42,11 +42,15 @@ struct Machine {
     big: bool,
 }
 
-fn machine(l: &Laid, thumb: bool) -> Option<Machine> {
+fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
     use RegisterX86 as X;
     let m = |arch, mode, pc, sp, link, arguments: Vec<i32>, result| Machine { arch, mode, pc, sp, link, arguments, result, small: None, word: 4, big: false };
     let run = |a: i32, n: i32| (a..a + n).collect::<Vec<_>>();
     Some(match l.processor {
+        "x86" if convention == "x86-watcom" => {
+            let given = [X::EAX, X::EDX, X::EBX, X::ECX].map(|r| r as i32);
+            m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, given.to_vec(), X::EAX as i32)
+        }
         "x86" => m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, Vec::new(), X::EAX as i32),
         "x64" => {
             let regs = if l.coff { vec![X::RCX, X::RDX, X::R8, X::R9] } else { vec![X::RDI, X::RSI, X::RDX, X::RCX, X::R8, X::R9] };
@@ -112,6 +116,13 @@ fn held(sections: &[(u32, Vec<u8>)], v: u64) -> Option<Vec<u8>> {
 /// Whether two numbers are the same, or lead to the same in the original and in what was made.
 fn alike(old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)], a: u64, b: u64) -> bool {
     a == b || held(new, b).is_some_and(|n| held(old, a) == Some(n))
+}
+
+/// The text at an address, or the first bytes there, as one number that stands for it.
+fn said(uc: &Unicorn<'_, Seen>, at: u64) -> u64 {
+    let b = uc.mem_read_as_vec(at, 64).or_else(|_| uc.mem_read_as_vec(at, 8)).unwrap_or_default();
+    let text = b.iter().position(|c| *c == 0).unwrap_or(8.min(b.len()));
+    b[..text.max(1).min(b.len())].iter().fold(0x1_0000_0000 | 0x811c_9dc5, |h, c| (h ^ u64::from(*c)).wrapping_mul(0x0100_0193) | 1 << 40)
 }
 
 /// Numbers that look random and are the same every time.
@@ -218,6 +229,10 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
     let beside: std::collections::BTreeMap<u32, (u32, (bool, bool))> =
         functions.iter().map(|f| (*f as u32, (any.pops(*f as u32), any.registers(*f as u32)))).collect();
     let odd = u64::from(thumb);
+    // Where numbers and text that never change are kept, in both objects.
+    let own = sections.iter().filter(|s| !s.writable && !s.code && s.name != "outside").map(|s| (u64::from(s.va), u64::from(s.va + s.size)));
+    let theirs = made.iter().filter(|s| u64::from(s.0) != page(u64::from(start))).map(|s| (u64::from(s.0), u64::from(s.0) + s.1.len() as u64));
+    let constants: Vec<(u64, u64)> = own.chain(theirs).collect();
     let never: std::collections::BTreeSet<u64> = any.program.never.iter().map(|a| u64::from(*a)).collect();
     uc.add_code_hook(1, 0, move |uc, at, _| {
         uc.get_data_mut().steps += 1;
@@ -244,6 +259,9 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
         for (_, r) in [(ecx, RegisterX86::ECX), (edx, RegisterX86::EDX)].into_iter().filter(|x| x.0) {
             given.push(uc.reg_read(r as i32).unwrap_or(0));
         }
+        // A constant of the made object's own is somewhere else than the original's: what's there
+        // is what counts.
+        let given = given.into_iter().map(|v| if constants.iter().any(|(a, z)| (*a..*z).contains(&v)) { said(uc, v) } else { v }).collect();
         let d = uc.get_data_mut();
         d.calls.push((at as u32, given));
         if never.contains(&at) {
@@ -279,7 +297,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
 pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
     let Some(sections) = any.beside(made, BESIDE) else { return Verdict::Unknown };
     let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
-    let (Some(a), Some(b)) = (machine(&any.laid, old), machine(made, new)) else { return Verdict::Unknown };
+    let (Some(a), Some(b)) = (machine(&any.laid, old, any.convention()), machine(made, new, any.convention())) else { return Verdict::Unknown };
     let mask = match any.gives(entry) {
         Gives::Nothing | Gives::Float | Gives::Real(_) => 0,
         Gives::Int(1) => 0xff,
@@ -288,11 +306,8 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         _ => 0xffff_ffff,
     };
     let image = &any.laid.image;
-    let old_sections: Vec<(u32, Vec<u8>)> = image
-        .sections
-        .iter()
-        .filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec())))
-        .collect();
+    let old_sections: Vec<(u32, Vec<u8>)> =
+        image.sections.iter().filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec()))).collect();
     let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
     let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
     let mut verdict = Verdict::Unknown;
