@@ -183,6 +183,9 @@ impl Front {
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
                 crate::copies::join(&mut out.ssa);
+                if self.abi.pushes == 4 {
+                    crate::copies::halves(&mut out.ssa);
+                }
                 crate::narrow::narrow(&mut out.ssa);
                 crate::floats::ordered(&mut out.ssa);
                 counted(&mut out.ssa);
