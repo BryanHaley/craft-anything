@@ -209,8 +209,9 @@ fn without_bodies(s: &str) -> String {
     out
 }
 
-/// The name a pointer declarator in parentheses gives (`(__cdecl *Handler)` gives `Handler`), when
-/// `s` has one right after `open`.
+/// The name a pointer declarator in parentheses gives (`(__cdecl *Handler)` gives `Handler`, and
+/// so does `(Target::*Handler)`, a pointer to a class's function), when `s` has one right after
+/// `open`.
 fn pointer_name(s: &str, open: usize) -> Option<String> {
     let inner = &s[open + 1..];
     let star = inner.find('*')?;
@@ -219,7 +220,7 @@ fn pointer_name(s: &str, open: usize) -> Option<String> {
     let follows = inner[close + 1..].trim_start();
     if star > close
         || !(follows.starts_with('(') || follows.starts_with('['))
-        || !inner[..star].trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c.is_whitespace())
+        || !inner[..star].trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c.is_whitespace())
     {
         return None;
     }
@@ -3619,6 +3620,9 @@ mod tests {
         let c = "extern \"C\" __declspec(dllimport) void Add(int, ...);\nextern \"C\" __declspec(dllimport) int __fastcall Make(int);\n__declspec( dllimport ) int count;\n__declspec(noinline) static int Help(int a) { return a; }\nint odd __attribute__((aligned(4)));\n__declspec\n";
         let keys: Vec<String> = items(c).into_iter().map(|i| i.key).collect();
         assert_eq!(keys[..5], ["decl Add", "decl Make", "decl count", "Help", "decl odd"], "{keys:?}");
+        let c = "typedef void (Target::*Method)(int, int);\nextern void (Target::*DAT_004dc038)(int);\n";
+        let keys: Vec<String> = items(c).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys, ["typedef Method", "decl DAT_004dc038"]);
     }
 
     /// A list of declarations cut short ends in words that aren't C, and with a character of more
