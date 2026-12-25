@@ -10,9 +10,12 @@ use craft_anything_decompile::laid::{self, Laid};
 use craft_anything_decompile::linked;
 use craft_anything_decompile::maker::{Maker, Unit};
 use craft_anything_decompile::rest;
+use craft_anything_platform::sync::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 struct Done {
     name: String,
@@ -36,7 +39,10 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), maker.language(original.processor), &l) else {
         return failed("no calling convention");
     };
+    let file = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    busy().push((file.clone(), Instant::now()));
     let written = any.decompile(&l);
+    busy().retain(|b| b.0 != file);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let sources: Vec<(u32, String)> = written.iter().filter_map(|w| Some((w.entry, w.text.clone().ok()?))).collect();
     let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();
@@ -134,8 +140,31 @@ fn together(maker: &Maker, object: &Vec<u8>, shared: bool, flags: &[String], out
     Ok(vec![found])
 }
 
+/// Files being decompiled, and since when.
+static BUSY: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn busy() -> MutexGuard<'static, Vec<(String, Instant)>> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// End the whole run when a file takes longer than any should: a loop that never ends would keep
+/// a processor busy until someone noticed.
+fn watch() {
+    let most = std::env::var("SAMPLES_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(180);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some((file, _)) = busy().iter().find(|b| b.1.elapsed() > Duration::from_secs(most)) {
+                println!("stuck: decompiling {file} took more than {most} s, so the run was ended");
+                std::process::exit(3);
+            }
+        }
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    watch();
     // Big functions go deep.
     let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let [manifest, out, flags, samples @ ..] = &args[..] else {
