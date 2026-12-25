@@ -41,6 +41,11 @@ pub fn known(name: &str) -> Option<Known> {
     of(name).or_else(|| of(name.strip_prefix('_')?))
 }
 
+/// Whether Visual C++ knows by itself that a function gives back its first argument.
+pub fn echoes(name: &str) -> bool {
+    matches!(name, "memcpy" | "memset" | "strcpy" | "strcat")
+}
+
 impl Known {
     /// It takes any number of arguments after those named.
     pub fn varargs(self) -> bool {

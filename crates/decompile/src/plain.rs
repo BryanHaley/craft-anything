@@ -15,43 +15,6 @@ fn own_start(r: &Raised, like: usize) -> u32 {
     start
 }
 
-/// Every way to a block that only gives back what was put in a variable gives it back itself: a
-/// compiler sends each `return` to one place. `copied` are the blocks that take the value from
-/// another register, where it was a variable's.
-pub fn returns(r: &mut Raised, copied: &BTreeSet<usize>) {
-    for at in 0..r.blocks.len() {
-        let Out::Return(Some(Expr::Var(v))) = r.blocks[at].out else { continue };
-        if !r.blocks[at].body.is_empty() || r.blocks[at].preds.len() < 2 || copied.contains(&at) {
-            continue;
-        }
-        for p in r.blocks[at].preds.clone() {
-            let set = |body: &mut Vec<Stmt>| match body.last() {
-                Some(Stmt::Set(x, _)) if *x == v => match body.pop() {
-                    Some(Stmt::Set(_, e)) => Some(e),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match r.blocks[p].out.clone() {
-                Out::To(_) => {
-                    let e = set(&mut r.blocks[p].body).unwrap_or(Expr::Var(v));
-                    r.blocks[p].out = Out::Return(Some(e));
-                }
-                Out::If(c, yes, no) if yes != no => {
-                    let Some(mut body) = r.edges.remove(&(p, at)) else { continue };
-                    let e = set(&mut body).unwrap_or(Expr::Var(v));
-                    let new = r.blocks.len();
-                    let start = own_start(r, at);
-                    r.blocks.push(Piece { start, body, out: Out::Return(Some(e)), preds: vec![p] });
-                    r.blocks[p].out = if yes == at { Out::If(c, new, no) } else { Out::If(c, yes, new) };
-                }
-                _ => continue,
-            }
-            r.blocks[at].preds.retain(|x| *x != p);
-        }
-    }
-}
-
 /// What's to be done on the way to a `switch`'s case gets a block of its own there.
 pub fn cases(r: &mut Raised) {
     let mut ways: Vec<(usize, usize)> = r.edges.keys().copied().filter(|(a, _)| matches!(r.blocks[*a].out, Out::Switch(..))).collect();
@@ -277,6 +240,22 @@ pub fn arrays(body: &mut Vec<Stmt>) {
     });
 }
 
+/// How much an expression grows when a variable does by one, if that's always the same.
+fn slope(e: &Expr, v: Var) -> Option<i64> {
+    match e {
+        Expr::Var(x) if *x == v => Some(1),
+        e if !uses(e, v) => Some(0),
+        Expr::Cast(Ty::Int(4, _), x) => slope(x, v),
+        Expr::Bin(Bin::Add, a, b) => Some(slope(a, v)? + slope(b, v)?),
+        Expr::Bin(Bin::Sub, a, b) => Some(slope(a, v)? - slope(b, v)?),
+        Expr::Bin(Bin::Mul, a, b) => match (&**a, &**b) {
+            (x, Expr::Num(n, _)) | (Expr::Num(n, _), x) => Some(slope(x, v)? * n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A variable set before the loop at `k` that goes up with its counter: where it's set, which it
 /// is, and what it is at each time round.
 fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
@@ -303,15 +282,18 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
     };
     let from = k - b[..k].iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
     let start = |j: usize| if let Stmt::Set(v, e) = &b[j] { Some((*v, e)) } else { None };
-    // The counter: from a number, by one, up or down.
-    let (i, at, first, way) = (from..k).find_map(|j| {
-        let (v, e) = start(j)?;
-        let (at, by) = step(v)?;
-        match e {
-            Expr::Num(n, _) if by.abs() == 1 && (*n == 0 || by == -1) && uses(c, v) => Some((v, at, *n, by)),
-            _ => None,
-        }
-    })?;
+    // The counter: by one, up or down, and what it starts at where that's a number.
+    let counter = |known: bool| {
+        (from..k).find_map(|j| {
+            let (v, e) = start(j)?;
+            let (at, by) = step(v).filter(|s| s.1.abs() == 1 && uses(c, v))?;
+            match e {
+                Expr::Num(n, _) => (known && (*n == 0 || by == -1)).then_some((v, at, Some(*n), by)),
+                _ => (!known).then_some((v, at, None, by)),
+            }
+        })
+    };
+    let (i, at, first, way) = counter(true).or_else(|| counter(false))?;
     let mut changes = false;
     crate::tree::each_stmt(inner, &mut |s| changes |= matches!(s, Stmt::Store(..) | Stmt::CopyAll(..)));
     crate::tree::each_expr(inner, &mut |e| changes |= matches!(e, Expr::Call(_)));
@@ -326,9 +308,12 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         e.each(&mut |x| match x {
             Expr::At(..) => loads = true,
             Expr::Call(_) => calls = true,
-            Expr::Var(x) => moves |= sets(inner, *x) > 0,
+            Expr::Var(x) => moves |= *x != i && sets(inner, *x) > 0,
             _ => {}
         });
+        // One that starts where the counter says stays there.
+        let along = uses(e, i);
+        moves |= if along { slope(e, i) != Some(by * way) } else { first.is_none() };
         let mut later = false;
         crate::tree::each_expr(&b[j + 1..k], &mut |x| later |= uses(x, v));
         crate::tree::each_expr(&b[k + 1..], &mut |x| later |= uses(x, v));
@@ -336,6 +321,7 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         if looked || calls || moves || later || again || loads && changes {
             continue;
         }
+        let Some(first) = first.filter(|_| !along) else { return Some((j, v, e.clone())) };
         // `e + (i - first) * by`, as far as `by` goes with the counter.
         let by = by * way;
         let far = if by == 1 { Expr::Var(i) } else { Expr::bin(Bin::Mul, Expr::Var(i), Expr::num(by)) };
@@ -388,11 +374,20 @@ pub fn repeats(body: &mut Vec<Stmt>) {
     walk(body, &mut BTreeMap::new());
 }
 
+/// Whether working an expression out takes a jump.
+fn parts(e: &Expr) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::Bin(Bin::Both | Bin::Either, ..)));
+    found
+}
+
 /// A short `return` in one of the two places GCC tells apart: `if (c) return x;` puts it out of the
 /// way, and `if (!c) { ... } return x;` in it, so what's in the way was the second. `run` when that's
 /// only so where the other way is one straight run of statements.
 pub fn late(body: &mut Vec<Stmt>, run: bool) {
-    let fits = |b: &[Stmt]| !run || b.iter().all(|s| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::Do(_) | Stmt::Return(_)));
+    let plain =
+        |s: &Stmt| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::CopyAll(..) | Stmt::Do(_) | Stmt::Return(_)) && !s.exprs().into_iter().any(parts);
+    let fits = |b: &[Stmt]| !run || b.iter().all(plain);
     let short = |b: &[Stmt]| matches!(b, [Stmt::Return(Some(Expr::Num(..) | Expr::Var(_)))]);
     let mut k = 0;
     while k < body.len() {

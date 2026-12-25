@@ -141,8 +141,7 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices =
-    Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, again: false, habits: language::PLAIN.habits };
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, habits: language::PLAIN.habits };
 
 const LEAKS: &str = "memory given back when a constructor fails";
 

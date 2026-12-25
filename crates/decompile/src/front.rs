@@ -59,8 +59,8 @@ pub struct Front {
     pub plain: bool,
     /// See [`crate::language::Habits::spares`].
     pub spares: bool,
-    /// See [`crate::language::Habits::returns`].
-    pub returns: bool,
+    /// See [`crate::language::Habits::echoes`].
+    pub echoes: bool,
 }
 
 /// How to follow a function's code.
@@ -136,7 +136,7 @@ impl Front {
             helpers: BTreeMap::new(),
             plain: false,
             spares: false,
-            returns: false,
+            echoes: false,
         })
     }
 
@@ -314,9 +314,7 @@ impl Front {
                 out.gives = self.gives_back(&out, protos);
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
-                if self.returns {
-                    self.split_returns(&mut out.ssa, &code);
-                }
+                self.split_returns(&mut out.ssa, &code);
                 crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
                 if self.abi.pushes == 4 {
                     crate::copies::halves(&mut out.ssa);
@@ -697,6 +695,9 @@ impl Front {
                     Kind::Gave(_) => {
                         let Kind::Call(c) = &s.node(n.ins[0]).kind else { return None };
                         let known = if let Target::Direct(t) = c.target { protos.get(&t).filter(|p| !p.open) } else { None };
+                        if self.echoes && b.tails.contains(&k) && known.and_then(|p| p.name.as_deref()).is_some_and(crate::library::echoes) {
+                            continue;
+                        }
                         size = size.max(match known.map(|p| p.gives) {
                             None => n.size.min(if float { 8 } else { self.abi.word }),
                             Some(Gives::Int(m)) if !float => m,

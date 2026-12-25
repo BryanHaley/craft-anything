@@ -86,6 +86,7 @@ impl Maker {
     pub fn habits(&self, processor: &str, flags: &[String]) -> Habits {
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");
+        let visual = self.is_visual();
         let clang = is("clang");
         let gcc = is("gcc") || is("egcs") || self.id.starts_with("psyq") || clang;
         let has = |l: &str| flags.iter().any(|f| f == l);
@@ -107,9 +108,11 @@ impl Maker {
             _ => Places::Unknown,
         };
         Habits {
-            rereads: ido,
+            rereads: ido || !visual && !processor.starts_with("mips"),
             spares: ido,
-            returns: processor.starts_with("mips"),
+            leaves: !processor.starts_with("mips"),
+            last: !gcc || clang || since([3, 0]),
+            echoes: visual,
             turns: ido,
             counts: ido,
             places,
@@ -144,7 +147,7 @@ impl Maker {
     /// How it takes C, for a processor's code.
     pub fn language(&self, processor: &str, flags: &[String]) -> Language {
         let wide = matches!(processor, "x64" | "arm64");
-        let visual = self.family == "msvc" || self.id.starts_with("msvc");
+        let visual = self.is_visual();
         // Every GCC and Clang since 3 has a name for it.
         let size = match (visual, wide) {
             (true, true) => "unsigned __int64",
@@ -161,6 +164,10 @@ impl Maker {
         };
         let plain = Language { size, never, habits: self.habits(processor, flags), ..PLAIN };
         if self.int64 { Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", ..plain } } else { plain }
+    }
+
+    fn is_visual(&self) -> bool {
+        self.family == "msvc" || self.id.starts_with("msvc")
     }
 
     fn is_linux(&self) -> bool {

@@ -49,6 +49,8 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
             "counts" => &mut language.habits.counts,
             "reverses" => &mut language.habits.reverses,
             "rereads" => &mut language.habits.rereads,
+            "leaves" => &mut language.habits.leaves,
+            "last" => &mut language.habits.last,
             "spares" => &mut language.habits.spares,
             "plain" => &mut language.habits.plain,
             _ => continue,

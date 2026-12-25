@@ -56,8 +56,14 @@ pub struct Habits {
     pub rereads: bool,
     /// After a call, a value is only ever in the result's register to be given back.
     pub spares: bool,
-    /// Each way back is put where it's written, so a value kept for one way out at the end shows.
-    pub returns: bool,
+    /// A `return` in the middle goes its own way out, and what comes after doesn't wait for it.
+    pub leaves: bool,
+    /// A sum of two variables and a number is kept in the order it's written, the number last in
+    /// what the compiler makes of `a[i]`.
+    pub last: bool,
+    /// A library function that gives back its first argument is only jumped to where that isn't
+    /// given back: it's known without the call.
+    pub echoes: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
     pub late: Late,
@@ -83,7 +89,9 @@ impl Habits {
         places: Places::Unknown,
         rereads: false,
         spares: false,
-        returns: false,
+        leaves: false,
+        last: false,
+        echoes: false,
         plain: false,
         late: Late::Never,
         strict: false,

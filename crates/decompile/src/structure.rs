@@ -78,7 +78,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);
-    s.joins = joins(&s.b, &if p.plain { leaving(&s.b) } else { vec![false; s.b.len()] });
+    s.joins = joins(&s.b, &if r.leaves { leaving(&s.b) } else { vec![false; s.b.len()] });
     s.find_loops();
     let mut out = Vec::new();
     s.walk(Some(0), &Around::default(), &mut out);

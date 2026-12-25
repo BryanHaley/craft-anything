@@ -36,8 +36,6 @@ pub struct Choices {
     pub object: bool,
     /// Its class has virtual functions, when it looks like a constructor or destructor of one.
     pub table: bool,
-    /// Look at memory again where nothing could have changed it, instead of keeping what it held.
-    pub again: bool,
     pub habits: Habits,
 }
 
@@ -76,6 +74,8 @@ pub struct Raised {
     /// Whether tests one after another are to be taken for a `switch`. The search for 32-bit Visual
     /// C++ has its own ways to them.
     pub picks: bool,
+    /// See [`Habits::leaves`].
+    pub leaves: bool,
 }
 
 struct Raise<'a> {
@@ -163,7 +163,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
-    Raised { source, blocks, edges, early, picks: s.code.is_empty() }
+    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves }
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
@@ -740,7 +740,7 @@ impl<'a> Raise<'a> {
                 false
             }
             Kind::Load if self.s.apart => phi || points.len() != 1 || !self.quiet(id, points[0]),
-            Kind::Load if self.choices.again && !phi && self.unchanged(id, n, &points) => false,
+            Kind::Load if self.choices.habits.rereads && !phi && self.unchanged(id, n, &points) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -1502,6 +1502,7 @@ impl<'a> Raise<'a> {
         }
         // A number goes last, as it does in one address.
         if self.s.code.is_empty()
+            && self.choices.habits.last
             && let Expr::Bin(Bin::Add, x, c) = &a
             && let Expr::Num(c, _) = **c
             && !x.is_address()
