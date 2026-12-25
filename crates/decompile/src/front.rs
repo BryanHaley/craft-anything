@@ -131,6 +131,14 @@ impl Front {
         self.ints.iter().chain(&self.floats).chain(&self.own).any(|x| inside(x, r))
     }
 
+    /// The register `mov r, [esp]; ret` puts its caller's address in.
+    pub fn thunk(&self, image: &Image, at: u32) -> Option<u32> {
+        match *image.from(at).filter(|_| self.abi.pushes == 4)?.get(..4)? {
+            [0x8b, r, 0x24, 0xc3] if r & 0xc7 == 0x04 => Some(4 * u32::from(r >> 3 & 7)),
+            _ => None,
+        }
+    }
+
     /// Whether a call may change a register.
     fn lost(&self, r: u32) -> bool {
         !(self.kept.iter().chain(&self.small).chain(&self.zero).any(|x| inside(x, r)) || inside(&self.sp, r) || self.control.is_some_and(|c| inside(&c, r)))
@@ -166,7 +174,7 @@ impl Front {
         let mut tables = BTreeMap::new();
         loop {
             let code = Code::read(&p.image, f, &tables, &p.never, lifter)?;
-            let mut out = self.link(f, protos, &code)?;
+            let mut out = self.link(p, f, protos, &code)?;
             let mut more = false;
             for (b, (r, g)) in code.blocks.iter().enumerate() {
                 if matches!(g, Go::Out(None))
@@ -194,7 +202,7 @@ impl Front {
         }
     }
 
-    fn link(&self, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code) -> Option<Built> {
+    fn link(&self, p: &Program, f: &Function, protos: &BTreeMap<u32, Proto>, code: &Code) -> Option<Built> {
         let widths = Rc::new(self.registers(code));
         let blocks = blocks(code);
         let regs = Regs {
@@ -234,6 +242,7 @@ impl Front {
             weave.moving.clone_from(&moving);
             let mut b = Build {
                 front: self,
+                image: &p.image,
                 protos,
                 widths: &widths,
                 weave,
@@ -690,6 +699,7 @@ fn bare(s: &Ssa, id: Id) -> Id {
 
 struct Build<'a> {
     front: &'a Front,
+    image: &'a Image,
     protos: &'a BTreeMap<u32, Proto>,
     widths: &'a BTreeMap<u32, u32>,
     weave: Weave,
@@ -728,6 +738,10 @@ impl Build<'_> {
                 && self.front.abi.pushes > 0
                 && o.ins[1].space == Space::Const
                 && code.ops[k..].iter().take_while(|x| x.addr == o.addr).any(|x| call(&x));
+            if let Some(next) = self.asks_where(o, code) {
+                self.here(o, next);
+                continue;
+            }
             if let Some(s) = code.strings.get(&(o.addr as u32)) {
                 self.string(*s, o.addr as u32);
             } else if !back {
@@ -755,6 +769,33 @@ impl Build<'_> {
             Go::Stop => End::Stop,
         };
         self.weave.s.blocks[b].end = end;
+    }
+
+    /// The address after a call whose only use is to learn it, as x86 code that can be anywhere
+    /// does: of the very next instruction, or of a function that gives back where it returns to.
+    fn asks_where(&self, o: &Op, code: &Code) -> Option<u32> {
+        if o.code != OpCode::Call || self.front.abi.pushes != 4 {
+            return None;
+        }
+        let (at, to) = (o.addr as u32, o.ins.first()?.offset as u32);
+        let next = at + code.instructions.get(&at)?;
+        (to == next || self.front.thunk(self.image, to).is_some()).then_some(next)
+    }
+
+    fn here(&mut self, o: &Op, next: u32) {
+        let (addr, to) = (o.addr as u32, o.ins[0].offset as u32);
+        let v = self.weave.put(Kind::Const(u64::from(next)), Vec::new(), 4, addr);
+        if to == next {
+            let sp = self.register(self.front.sp.0, 4, addr);
+            return self.store(sp, v, addr);
+        }
+        if let Some(r) = self.front.thunk(self.image, to) {
+            self.write_register(r, v, addr);
+            let sp = self.register(self.front.sp.0, 4, addr);
+            let four = self.weave.put(Kind::Const(4), Vec::new(), 4, addr);
+            let up = self.weave.put(Kind::Op(OpCode::Int(IntOp::Add)), vec![sp, four], 4, addr);
+            self.write_register(self.front.sp.0, up, addr);
+        }
     }
 
     /// x86's `stos` and `movs`: `rdi` is where to, `rsi` where from and `rcx` how many.
@@ -939,6 +980,14 @@ impl Build<'_> {
 
     fn load(&mut self, at: Id, size: u32, addr: u32) -> Id {
         let at = self.weave.s.resolve(at);
+        // A slot of the table of addresses holds what a linker put there.
+        if let Some(a) = self.weave.s.constant(at).map(|a| a as u32)
+            && size == self.front.abi.word
+            && self.image.section(a).is_some_and(|s| s.name == "addresses")
+            && let Some(v) = self.image.read(a, size as usize).and_then(|b| Order { big: self.front.big }.get(b, 0, size as u8))
+        {
+            return self.weave.put(Kind::Const(v), Vec::new(), size, addr);
+        }
         if let Kind::Stack(k) = self.weave.s.node(at).kind {
             self.looked_at.insert(k);
             let t = self.touched.entry(k).or_default();

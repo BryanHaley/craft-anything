@@ -105,6 +105,9 @@ impl Any {
 
     fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
+        if self.front.thunk(&self.program.image, entry).is_some() {
+            return Err("the compiler's own, to learn where its code is".into());
+        }
         let built = self.front.build(&self.program, f, &self.shapes.protos, lifter).ok_or("its code can't be followed")?;
         if let Some(why) = built.odd {
             return Err(why);
@@ -152,6 +155,16 @@ impl Any {
             let to = self.place(made, x, entry + k, past(&ours, *a), past(&theirs, entry + k));
             known &= to.is_some();
             goes.insert(k, to);
+            // Which slot of the table of addresses a name has is the linker's choice.
+            if x.slot {
+                let theirs = self.laid.fixes.get(&(entry + k)).filter(|f| f.slot && f.form == x.form && Some(f.to()) == to);
+                known &= theirs.is_some();
+                let (k, w) = (k as usize, usize::from(x.form.bytes()));
+                if let (Some(_), Some(a), Some(b)) = (theirs, code.get_mut(k..k + w), original.get(k..k + w)) {
+                    a.copy_from_slice(b);
+                }
+                continue;
+            }
             if let Some(to) = to {
                 x.form.write(order, &mut code, k as usize, entry + k, to, self.laid.gp);
             }
