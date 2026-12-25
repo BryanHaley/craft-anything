@@ -33,6 +33,8 @@ pub struct Habits {
     pub rereads: bool,
     /// After a call, a value is only ever in the result's register to be given back.
     pub spares: bool,
+    /// Each way back is put where it's written, so a value kept for one way out at the end shows.
+    pub returns: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
 }
@@ -69,7 +71,17 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
+    habits: Habits {
+        tails: false,
+        turns: false,
+        counts: false,
+        reverses: false,
+        places: Places::Unknown,
+        rereads: false,
+        spares: false,
+        returns: false,
+        plain: false,
+    },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -83,7 +95,17 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: Places::Unknown, rereads: false, spares: false, plain: false },
+    habits: Habits {
+        tails: false,
+        turns: false,
+        counts: false,
+        reverses: false,
+        places: Places::Unknown,
+        rereads: false,
+        spares: false,
+        returns: false,
+        plain: false,
+    },
 };
 
 impl Language {

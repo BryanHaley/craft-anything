@@ -9,8 +9,8 @@ use crate::laid::{Fix, Laid};
 use crate::language::{Language, Places};
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
-use crate::score::address_in;
 use crate::raise::{Choices, Out, Raised};
+use crate::score::address_in;
 use crate::shape::{Gives, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
@@ -84,6 +84,7 @@ impl Any {
         front.name(&program.names);
         front.plain = language.habits.plain && front.abi.apart;
         front.spares = language.habits.spares;
+        front.returns = language.habits.returns;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
@@ -130,16 +131,16 @@ impl Any {
         if self.language.habits.places != Places::Unknown {
             scalars(&mut source);
         }
-        tree::each_body_mut(&mut source.body, &mut own_value);
+        tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
         tree::each_body_mut(&mut source.body, &mut tested_last);
         steps_last(&mut source.body);
         if self.language.habits.reverses {
-            tree::each_body_mut(&mut source.body, &mut turned_round);
+            tree::each_body_mut(&mut source.body, &mut |b| turned_round(b));
         }
         tree::each_body_mut(&mut source.body, &mut whole_loops);
         tree::each_body_mut(&mut source.body, &mut |b| b.retain(|s| !matches!(s, Stmt::Do(e) if !reads_memory(e))));
         if self.language.habits.counts {
-            tree::each_body_mut(&mut source.body, &mut counted);
+            tree::each_body_mut(&mut source.body, &mut |b| counted(b));
         }
         tree::each_body_mut(&mut source.body, &mut one_condition);
         tree::each_body_mut(&mut source.body, &mut given_at_once);
@@ -231,7 +232,10 @@ impl Any {
             return (x.to() - at == to.wrapping_sub(entry)).then_some(to);
         }
         let entries = |l: &'_ Laid, a: u32, start: u32| -> Vec<u32> {
-            (0..1024).map_while(|n| l.fixes.get(&a.wrapping_add(4 * n)).filter(|f| matches!(f.form, Form::Whole(_)))).map(|f| f.to().wrapping_sub(start)).collect()
+            (0..1024)
+                .map_while(|n| l.fixes.get(&a.wrapping_add(4 * n)).filter(|f| matches!(f.form, Form::Whole(_))))
+                .map(|f| f.to().wrapping_sub(start))
+                .collect()
         };
         if made.fixes.get(&x.to()).is_some_and(|f| matches!(f.form, Form::Whole(_)) && own(f.to())) {
             let (ours, theirs) = (entries(made, x.to(), at), entries(&self.laid, to, entry));
@@ -292,7 +296,14 @@ impl Any {
 fn scalars(s: &mut Source) {
     let mut kinds: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
     let mut seen = |v: Var, t: Option<Ty>| {
-        kinds.entry(v).and_modify(|k| if *k != t { *k = None }).or_insert(t);
+        kinds
+            .entry(v)
+            .and_modify(|k| {
+                if *k != t {
+                    *k = None
+                }
+            })
+            .or_insert(t);
     };
     tree::each_expr(&s.body, &mut |e| {
         if let Expr::At(t, a) = e
@@ -431,12 +442,12 @@ fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
         matches!(p.out, Out::To(x) if x == k).then_some(last)
     };
     let each: Vec<Vec<(Var, Expr)>> = b.preds.iter().map(sets).collect::<Option<_>>()?;
-    let own: BTreeSet<Var> = read
-        .into_iter()
-        .filter(|v| uses(r, *v) == (1, each.len()) && each.iter().all(|l| l.iter().filter(|s| s.0 == *v).count() == 1))
-        .collect();
+    let own: BTreeSet<Var> =
+        read.into_iter().filter(|v| uses(r, *v) == (1, each.len()) && each.iter().all(|l| l.iter().filter(|s| s.0 == *v).count() == 1)).collect();
     // Doing it earlier must not change what the rest of them read.
-    let alone = |l: &Vec<(Var, Expr)>| l.iter().all(|(v, e)| own.contains(v) || matches!(e, Expr::Num(..) | Expr::Var(_)) || !matches!(first, Stmt::Do(_) | Stmt::Set(..)) && !reads_memory(e));
+    let alone = |l: &Vec<(Var, Expr)>| {
+        l.iter().all(|(v, e)| own.contains(v) || matches!(e, Expr::Num(..) | Expr::Var(_)) || !matches!(first, Stmt::Do(_) | Stmt::Set(..)) && !reads_memory(e))
+    };
     let once = |l: &Vec<(Var, Expr)>| l.iter().all(|(_, e)| own.iter().all(|v| !has(e, *v)));
     (!own.is_empty() && each.iter().all(alone) && each.iter().all(once)).then_some(own)
 }
@@ -503,8 +514,12 @@ fn count(e: &Expr, v: Var) -> usize {
 fn tested_last(b: &mut Vec<Stmt>) {
     for s in b {
         let Stmt::Loop(kind @ Loop::Forever, test, body) = s else { continue };
-        let [.., Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)), Stmt::If(c, out, rest), Stmt::Set(v, Expr::Var(y))] = body.as_slice() else { continue };
-        let (Expr::Num(n, _), true, true, true) = (&**by, y == w, **x == Expr::Var(*v), rest.is_empty() && matches!(out.as_slice(), [Stmt::Break])) else { continue };
+        let [.., Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)), Stmt::If(c, out, rest), Stmt::Set(v, Expr::Var(y))] = body.as_slice() else {
+            continue;
+        };
+        let (Expr::Num(n, _), true, true, true) = (&**by, y == w, **x == Expr::Var(*v), rest.is_empty() && matches!(out.as_slice(), [Stmt::Break])) else {
+            continue;
+        };
         let Expr::Bin(e @ (Bin::Eq | Bin::Ne), l, z) = c else { continue };
         let (Expr::Num(z, t), true) = (&**z, **l == Expr::Var(*v)) else { continue };
         let mut breaks = 0;
@@ -522,7 +537,7 @@ fn tested_last(b: &mut Vec<Stmt>) {
 }
 
 /// A counter that nothing looks at counts down in the code, and in the source up as counters do.
-fn turned_round(b: &mut Vec<Stmt>) {
+fn turned_round(b: &mut [Stmt]) {
     for k in 0..b.len() {
         let (before, rest) = b.split_at_mut(k);
         let Some((Stmt::Loop(Loop::Do, c, body), after)) = rest.split_first_mut() else { continue };
@@ -560,7 +575,7 @@ fn turned_round(b: &mut Vec<Stmt>) {
 }
 
 /// `do { ... i = i + 1; } while (i != n);` where `i` starts below `n` counts while it's less.
-fn counted(b: &mut Vec<Stmt>) {
+fn counted(b: &mut [Stmt]) {
     for k in 0..b.len() {
         let (before, rest) = b.split_at_mut(k);
         let Some(Stmt::Loop(kind @ (Loop::Do | Loop::For), Expr::Bin(o @ Bin::Ne, i, n), body)) = rest.first_mut() else { continue };
@@ -753,7 +768,7 @@ fn alike(a: &Expr, b: &Expr) -> bool {
 }
 
 /// `v = w; if (c) v = -w;` changes the variable itself.
-fn own_value(b: &mut Vec<Stmt>) {
+fn own_value(b: &mut [Stmt]) {
     for k in 1..b.len() {
         let (before, rest) = b.split_at_mut(k);
         if let (Some(Stmt::Set(v, Expr::Var(w))), Some(Stmt::If(_, yes, no))) = (before.last(), rest.first_mut())

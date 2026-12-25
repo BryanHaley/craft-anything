@@ -5,7 +5,8 @@ use crate::field::{Form, Order, coff, elf};
 use crate::image::{Image, Section};
 use object::read::archive::ArchiveFile;
 use object::{
-    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
+    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind,
+    SymbolKind,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

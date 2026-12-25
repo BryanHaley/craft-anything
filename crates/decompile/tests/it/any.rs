@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::PLAIN;
+use craft_anything_decompile::language::{Habits, Language, PLAIN};
 
 const AT: u32 = 0x0040_1000;
 
@@ -61,7 +61,11 @@ fn a_wide_copy_is_one_assignment() {
 }
 
 fn mips(words: &[u32]) -> String {
-    source("mips", true, &words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>())
+    let l = lifter("mips").expect("a processor");
+    let language = Language { habits: Habits { returns: true, ..Habits::default() }, ..PLAIN };
+    let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
 }
 
 const RETURN: u32 = 0x03e0_0008;

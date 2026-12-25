@@ -517,7 +517,10 @@ impl Ssa {
             OpCode::Copy if asize == size => Some(a),
             OpCode::Int(IntOp::Extension(_)) if asize == size => Some(a),
             // An address is the same in a register of either width.
-            OpCode::Int(IntOp::Extension(Signed)) if size == 8 && let Kind::Stack(k) = akind => {
+            OpCode::Int(IntOp::Extension(Signed))
+                if size == 8
+                    && let Kind::Stack(k) = akind =>
+            {
                 let new = self.stack(k, id);
                 self.nodes[new as usize].size = 8;
                 Some(new)
@@ -729,7 +732,11 @@ impl Ssa {
                     (BoolOp::Or, Some(c)) if c == full => return b.into(),
                     _ => {}
                 }
-                if o == BoolOp::And && cb == Some(1) && self.apart && let Some(x) = self.bit_of(a, 0, 0) {
+                if o == BoolOp::And
+                    && cb == Some(1)
+                    && self.apart
+                    && let Some(x) = self.bit_of(a, 0, 0)
+                {
                     return Some(if size == 1 { x } else { self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![x], size, id) });
                 }
                 if o == BoolOp::And
@@ -894,7 +901,9 @@ impl Ssa {
         };
         // Whether zero itself is let through.
         let with = match (o, c, left) {
-            (IntOp::Equal | IntOp::NotEqual, 0, _) => return (f == FloatOp::Equal || f == FloatOp::NotEqual).then(|| (f, x, (o == IntOp::Equal) != (f == FloatOp::Equal))),
+            (IntOp::Equal | IntOp::NotEqual, 0, _) => {
+                return (f == FloatOp::Equal || f == FloatOp::NotEqual).then(|| (f, x, (o == IntOp::Equal) != (f == FloatOp::Equal)));
+            }
             (IntOp::LessThan(_), 0, _) => false,
             (IntOp::LessThan(_), 1, true) | (IntOp::LessThanOrEqual(_), 0, _) => true,
             _ => return None,

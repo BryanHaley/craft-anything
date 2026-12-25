@@ -87,10 +87,11 @@ impl Maker {
         Habits {
             rereads: ido,
             spares: ido,
+            returns: processor.starts_with("mips"),
             turns: ido,
             counts: ido,
             places,
-            plain: !flags.iter().any(|f| f.starts_with("-O") && f != "-O0"),
+            plain: !flags.iter().any(|f| optimises(f)),
             tails: gcc && !has("-O0"),
             reverses: gcc && !is("clang") && !has("-O0") && !has("-O1"),
         }
@@ -250,7 +251,7 @@ impl Maker {
         for (k, c) in commands.iter().enumerate() {
             let line: Vec<String> = c.iter().map(|a| a.iter().map(|x| quoted(x)).collect::<Vec<_>>().join(" ")).collect();
             script.push_str(&format!("({}) > u{k}.log 2>&1 &\n", line.join(" && ")));
-            if k % 4 == 3 {
+            if k % 3 == 2 {
                 script.push_str("wait\n");
             }
         }
@@ -270,5 +271,15 @@ impl Maker {
     /// The Linux folder that stands for a Windows one while its files are compiled.
     fn apart(dir: &Path) -> String {
         format!("/tmp/craft-{}", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    }
+}
+
+/// Whether a flag turns optimisation on, in any of the ways compilers spell it.
+fn optimises(flag: &str) -> bool {
+    let f = flag.trim_start_matches(['-', '/']);
+    let level = |l: &str| l.is_empty() || l.starts_with(['1', '2', '3', 's', 'z', 'x', 't', 'g', 'f']);
+    match f.strip_prefix("optimize=") {
+        Some(l) => l != "0",
+        None => f == "opt" || f.strip_prefix(['O', 'o']).is_some_and(level),
     }
 }

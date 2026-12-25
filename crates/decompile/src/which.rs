@@ -102,8 +102,11 @@ impl Trial<'_> {
     pub fn find(&self, makers: &[(Maker, Vec<Setting>)]) -> Found {
         let mut tried = 0;
         let mut read: Vec<Read> = Vec::new();
-        let mut left: Vec<(usize, Tried)> =
-            makers.iter().enumerate().map(|(i, (m, _))| (i, Tried { compiler: m.id.clone(), flags: Vec::new(), functions: 0, compiled: 0, exact: 0, alike: 0.0 })).collect();
+        let mut left: Vec<(usize, Tried)> = makers
+            .iter()
+            .enumerate()
+            .map(|(i, (m, _))| (i, Tried { compiler: m.id.clone(), flags: Vec::new(), functions: 0, compiled: 0, exact: 0, alike: 0.0 }))
+            .collect();
         for (count, keep) in [(5, 16), (12, 8), (30, 4)] {
             for (i, t) in &mut left {
                 let (m, settings) = &makers[*i];

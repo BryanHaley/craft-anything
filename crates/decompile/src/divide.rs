@@ -61,7 +61,7 @@ impl Divide<'_> {
     /// The number that dividing by is multiplying by `m` and taking what's above so many bits.
     fn divisor(m: u128, bits: u64, spare: u64) -> Option<u64> {
         let whole = 1u128 << bits;
-        let d = (whole + m - 1) / m;
+        let d = whole.div_ceil(m);
         let over = (m * d).checked_sub(whole)?;
         (d > 1 && over <= 1u128 << spare && d < 1 << 32).then_some(d as u64)
     }
@@ -121,14 +121,32 @@ impl Divide<'_> {
         let more = |x: Id, y: Id, k: u64| matches!(self.op(y), Some((IntOp::Add, i, Some(c))) if i[0] == x && c == (1 << k) - 1);
         let (x, k) = if let Some((p, k)) = down(id) {
             let (a, b) = sides(p)?;
-            (if more(a, b, k) { a } else if more(b, a, k) { b } else { return None }, k)
+            (
+                if more(a, b, k) {
+                    a
+                } else if more(b, a, k) {
+                    b
+                } else {
+                    return None;
+                },
+                k,
+            )
         } else {
             let (a, b) = sides(id)?;
             let ((a, k), (b, j)) = (down(a)?, down(b)?);
             if k != j {
                 return None;
             }
-            (if more(a, b, k) { a } else if more(b, a, k) { b } else { return None }, k)
+            (
+                if more(a, b, k) {
+                    a
+                } else if more(b, a, k) {
+                    b
+                } else {
+                    return None;
+                },
+                k,
+            )
         };
         // Which is taken is up to the sign.
         let sign = |c: Id| matches!(self.op(c), Some((IntOp::LessThan(IntSign::Signed) | IntOp::LessThanOrEqual(IntSign::Signed), i, _)) if i.contains(&x) && i.iter().any(|i| self.s.constant(*i) == Some(0)));
