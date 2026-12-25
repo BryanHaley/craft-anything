@@ -38,6 +38,6 @@ fn main() {
         .collect();
     let work = std::path::absolute(work).unwrap_or_else(|_| work.into());
     let language = |m: &Maker, f: &[String]| m.language(laid.processor, f);
-    let found = Trial { laid: &laid, lifter: &l, work: &work, language: &language }.find(&makers);
+    let found = Trial { laid: &laid, lifter: &l, work: &work, language: &language, stop: &|| false }.find(&makers);
     println!("{}", serde_json::to_string_pretty(&found).unwrap_or_default());
 }

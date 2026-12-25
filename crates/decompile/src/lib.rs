@@ -34,6 +34,7 @@ pub mod plain;
 pub mod print;
 pub mod program;
 pub mod raise;
+pub mod report;
 pub mod rest;
 pub mod rewrite;
 pub mod run;
