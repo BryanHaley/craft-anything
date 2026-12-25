@@ -6,16 +6,17 @@ use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
 use crate::laid::{Fix, Laid};
-use crate::language::Language;
-use crate::pcode::{Lifter, Op, OpCode, processor};
+use crate::language::{Language, Late, Places};
+use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
+use crate::raise::{Choices, Out, Raised};
 use crate::score::address_in;
 use crate::shape::{Gives, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::Source;
+use crate::tree::{Bin, Expr, Loop, Role, Source, Stmt, Ty, Var, Who};
 use crate::types::Types;
-use crate::{CHOICES, as_whole, helpers, raise, rounds, shape_up, structure, tree};
+use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -36,6 +37,8 @@ const NEVER: &[&str] =
 pub struct Written {
     pub entry: u32,
     pub text: Result<String, String>,
+    /// The same without the callees put in front of it, for when those don't compile with it.
+    pub alone: Option<String>,
 }
 
 /// How near what was made is to the original.
@@ -60,26 +63,18 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
-        let usual = match laid.processor {
-            "x64" if laid.coff => "x64-windows",
-            "powerpc64" if laid.coff => "xbox360",
-            _ => mode(&laid),
-        };
+        let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { laid.convention.unwrap_or(mode(&laid)) };
         let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
-        let via = |n: &str| n.rsplit_once("_via_").and_then(|(_, r)| lifter.register(r));
-        front.helpers = laid.missing.iter().filter_map(|(a, n)| Some((*a, helpers::known(n)?))).collect();
-        // Nor does ARM's first way line them up.
-        front.aligned &= !helpers::upper_first(laid.processor, laid.missing.values());
-        front.upper_first = helpers::upper_first(laid.processor, laid.missing.values());
-        front.via = laid.missing.iter().filter_map(|(a, n)| Some((*a, via(n)?))).collect();
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()
             .filter(|f| laid.extent(f.at) > 0)
             .map(|f| (f.at, Function { entry: f.at, end: f.at + laid.extent(f.at), ..Function::default() }))
             .collect();
-        let wide = front.abi.pointer.unwrap_or(front.abi.word) == 8;
-        let mut program = Program { image: laid.image.clone(), wide, functions, ..Program::default() };
+        let wide = front.abi.address == 8;
+        let mut program =
+            Program { image: laid.image.clone(), wide, plain: true, fixed: laid.fixes.keys().copied().collect(), functions, ..Program::default() };
+        program.small = laid.fixes.values().filter(|x| matches!(x.form, Form::Small(_)) && !x.slot).map(Fix::to).collect();
         // What's outside is a function when something calls it.
         let mut called = BTreeSet::new();
         for f in program.functions.values() {
@@ -89,9 +84,12 @@ impl Any {
             );
         }
         program.names = laid.missing.iter().filter(|m| called.contains(m.0)).map(|(a, n)| (*a, n.clone())).collect();
-        let code = |x: &&Fix| laid.image.is_code(x.at) && !x.slot && !laid.missing.contains_key(&x.symbol);
-        program.near = laid.fixes.values().filter(code).map(Fix::to).collect();
-        program.upper_first = front.upper_first;
+        program.known = program.names.iter().filter_map(|(a, n)| Some((*a, crate::library::known(n)?))).collect();
+        front.name(&program.names);
+        front.plain = language.habits.plain;
+        front.spares = language.habits.spares;
+        front.echoes = language.habits.echoes;
+        lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_start_matches('_'))).map(|n| *n.0).collect();
         loop {
@@ -110,13 +108,18 @@ impl Any {
             }
             program.never.extend(more);
         }
+        program.changes = changes(&program, lifter);
         let protos = front.protos(&program, &BTreeMap::new(), lifter);
+        program.own = protos.iter().filter_map(|(a, p)| Some((*a, front.own_arguments(p)?))).collect();
         let shapes = Shapes { protos, ..Shapes::default() };
         Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
     }
 
     fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
+        if self.front.thunk(&self.program.image, entry).is_some() {
+            return Err("the compiler's own, to learn where its code is".into());
+        }
         let built = self.front.build(&self.program, f, &self.shapes.protos, lifter).ok_or("its code can't be followed")?;
         if let Some(why) = built.odd {
             return Err(why);
@@ -127,14 +130,46 @@ impl Any {
         if built.ssa.nodes.iter().enumerate().any(|(k, n)| live[k] && wide(n)) {
             return Err("a number of sixteen bytes".into());
         }
-        let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
+        let habits = self.language.habits;
+        let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { habits, ..CHOICES }, None);
+        plain::cases(&mut raised);
+        if habits.tails {
+            part_tails(&mut raised);
+        }
         let mut source = raised.source.clone();
-        source.body = structure::past_returns(&self.program, &raised);
-        tree::each_body_mut(&mut source.body, &mut rounds::own_tests);
+        source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
+        if habits.places != Places::Unknown {
+            scalars(&mut source);
+        }
+        tree::each_body_mut(&mut source.body, &mut |b| own_value(b));
+        plain::repeats(&mut source.body);
+        plain::answers(&mut source.body, &source.vars);
+        plain::empties(&mut source.body);
+        plain::once(&mut source.body);
+        if habits.strict {
+            plain::in_order(&mut source.body);
+        }
+        tree::each_body_mut(&mut source.body, &mut tested_last);
+        steps_last(&mut source.body);
+        plain::loops(&mut source.body);
+        plain::arrays(&mut source.body);
+        if habits.reverses {
+            plain::turned(&mut source.body);
+        }
+        tree::each_body_mut(&mut source.body, &mut |b| b.retain(|s| !matches!(s, Stmt::Do(e) if !reads_memory(e))));
+        if habits.counts {
+            tree::each_body_mut(&mut source.body, &mut |b| counted(b));
+        }
+        picked_at_once(&mut source.body);
+        plain::empties(&mut source.body);
+        if habits.late != Late::Never {
+            plain::late(&mut source.body, habits.late == Late::Straight);
+        }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
-        Ok(source)
+        plain::used_results(&mut source.body);
+        plain::unfit(&source.body, &source.vars).map_or(Ok(source), |why| Err(why.into()))
     }
 
     /// Signs that no compiler made a function as it is.
@@ -149,8 +184,37 @@ impl Any {
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
         let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
-        let types = Types::of(&self.program, &sources);
-        all.into_iter().map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)) }).collect()
+        let mut types = Types::of(&self.program, &sources);
+        types.single = true;
+        let texts: BTreeMap<u32, Result<String, String>> =
+            all.into_iter().map(|(entry, s)| (entry, s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)))).collect();
+        let callees: BTreeMap<u32, Vec<u32>> = sources.iter().map(|s| (s.entry, self.own_callees(s))).collect();
+        let written = |(entry, text): (&u32, &Result<String, String>)| {
+            let front = self.language.habits.front.zip(text.as_ref().ok()).and_then(|(before, text)| {
+                let own: Vec<(u32, &str)> = callees.get(entry)?.iter().map(|c| Some((*c, texts.get(c)?.as_ref().ok()?.as_str()))).collect::<Option<_>>()?;
+                (!own.is_empty()).then(|| crate::seen::in_front(text, &own, before))?
+            });
+            match (front, text) {
+                (Some(f), Ok(t)) => Written { entry: *entry, text: Ok(f), alone: Some(t.clone()) },
+                (_, t) => Written { entry: *entry, text: t.clone(), alone: None },
+            }
+        };
+        texts.iter().map(written).collect()
+    }
+
+    /// The functions only this file calls that a function calls.
+    fn own_callees(&self, s: &Source) -> Vec<u32> {
+        let mut out = BTreeSet::new();
+        tree::each_expr(&s.body, &mut |e| {
+            if let Expr::Call(c) = e
+                && let Who::At { at, .. } = c.who
+                && at != s.entry
+                && self.program.own.contains_key(&at)
+            {
+                out.insert(at);
+            }
+        });
+        out.into_iter().collect()
     }
 
     /// Each instruction's address and length.
@@ -171,34 +235,47 @@ impl Any {
         let mut known = true;
         for (a, x) in made.fixes.range(at..at + n) {
             let k = a - at;
-            let to = self.place(made, x, entry + k, past(&ours, *a), past(&theirs, entry + k));
+            let to = self.place(made, x, (at, entry), entry + k, past(&ours, *a), past(&theirs, entry + k));
             known &= to.is_some();
             goes.insert(k, to);
+            // Which slot of the table of addresses a name has is the linker's choice.
+            if x.slot {
+                let theirs = self.laid.fixes.get(&(entry + k)).filter(|f| f.slot && f.form == x.form && Some(f.to()) == to);
+                known &= theirs.is_some();
+                let (k, w) = (k as usize, usize::from(x.form.bytes()));
+                if let (Some(_), Some(a), Some(b)) = (theirs, code.get_mut(k..k + w), original.get(k..k + w)) {
+                    a.copy_from_slice(b);
+                }
+                continue;
+            }
             if let Some(to) = to {
                 x.form.write(order, &mut code, k as usize, entry + k, to, self.laid.gp);
             }
         }
-        // A call of a jump to where a register says: the one for a whole file is where it happens to be.
-        for o in ours.ops.iter().filter(|o| o.code == OpCode::Call && !made.fixes.contains_key(&(o.addr as u32))) {
-            let jump = |l: &Laid, a: u32| crate::front::jump_by(&l.image, a & !self.front.abi.odd, self.front.abi.word, lifter);
-            let place = |c: &Op| c.ins.first().map_or(0, |v| v.offset as u32);
-            let (k, form) = (o.addr as u32 - at, if self.front.abi.odd > 0 { Form::ThumbCall } else { continue });
-            let to = theirs.ops.iter().filter(|t| t.code == OpCode::Call && !self.laid.fixes.contains_key(&(t.addr as u32))).map(place);
-            let Some(r) = jump(made, place(o)) else { continue };
-            if let Some(to) = to.into_iter().find(|t| jump(&self.laid, *t) == Some(r)) {
-                form.write(order, &mut code, k as usize, entry + k, to & !self.front.abi.odd, 0);
+        // A call of a function in the same file is filled in already, for where that one is.
+        for (k, to) in inner_calls(made, at, &ours) {
+            let theirs = made.functions.iter().find(|f| f.at == to).and_then(|f| address_in(&f.name));
+            let place = entry + k;
+            if let Some(to) = theirs {
+                goes.insert(k, Some(to.wrapping_sub(4)));
+                Form::Far(4, 0).write(order, &mut code, k as usize, place, to.wrapping_sub(4), 0);
+            } else {
+                known = false;
             }
         }
         let long = code.len().min(original.len());
         let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
         let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
-        let b = tokens(&self.laid, entry, &theirs, &|k| self.laid.fixes.get(&(entry + k)).map(|x| u64::from(x.to())));
+        let calls: BTreeMap<u32, u32> = inner_calls(&self.laid, entry, &theirs).into_iter().collect();
+        let b = tokens(&self.laid, entry, &theirs, &|k| {
+            self.laid.fixes.get(&(entry + k)).map(|x| u64::from(x.to())).or_else(|| calls.get(&k).map(|t| u64::from(t.wrapping_sub(4))))
+        });
         let share = if a.is_empty() && b.is_empty() { 0.0 } else { 2.0 * common(&a, &b) as f64 / (a.len() + b.len()) as f64 };
         Some(Near { exact, instructions: b.len(), share })
     }
 
     /// The place in the original that something the made code uses stands for.
-    fn place(&self, made: &Laid, x: &Fix, here: u32, ours: u32, theirs: u32) -> Option<u32> {
+    fn place(&self, made: &Laid, x: &Fix, (at, entry): (u32, u32), here: u32, ours: u32, theirs: u32) -> Option<u32> {
         if let Some(a) = x.name.as_deref().and_then(address_in) {
             return Some(a.wrapping_add(x.add as u32));
         }
@@ -214,6 +291,21 @@ impl Any {
                 _ => return None,
             },
         };
+        // The function's own code is where it is in the function, as a table of its places is.
+        let own = |a: u32| (at..at + made.extent(at)).contains(&a);
+        if own(x.to()) {
+            return (x.to() - at == to.wrapping_sub(entry)).then_some(to);
+        }
+        let entries = |l: &'_ Laid, a: u32, start: u32| -> Vec<u32> {
+            (0..1024)
+                .map_while(|n| l.fixes.get(&a.wrapping_add(4 * n)).filter(|f| matches!(f.form, Form::Whole(_))))
+                .map(|f| f.to().wrapping_sub(start))
+                .collect()
+        };
+        if made.fixes.get(&x.to()).is_some_and(|f| matches!(f.form, Form::Whole(_)) && own(f.to())) {
+            let (ours, theirs) = (entries(made, x.to(), at), entries(&self.laid, to, entry));
+            return theirs.starts_with(&ours).then_some(to);
+        }
         let (skip, over) = if matches!(x.form, Form::Far(..)) { (ours, theirs) } else { (0, 0) };
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
     }
@@ -264,6 +356,357 @@ impl Any {
     }
 }
 
+/// The registers each function may change, with those of what it calls; not for one that calls
+/// something that isn't known.
+fn changes(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut own: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
+    for (e, f) in &p.functions {
+        let Some(c) = Code::read(&p.image, f, &BTreeMap::new(), &p.never, lifter) else { continue };
+        let known = |o: &crate::pcode::Op| match o.code {
+            OpCode::CallIndirect | OpCode::BranchIndirect => false,
+            OpCode::Call => o.ins.first().is_some_and(|v| p.functions.contains_key(&(v.offset as u32))),
+            _ => true,
+        };
+        let away = c.blocks.iter().any(|b| matches!(b.1, crate::flow::Go::Out(_)));
+        if away || !c.strings.is_empty() || !c.ops.iter().all(known) {
+            continue;
+        }
+        let calls = c.ops.iter().filter(|o| o.code == OpCode::Call).filter_map(|o| Some(o.ins.first()?.offset as u32)).collect();
+        let outs = c.ops.iter().filter_map(|o| o.out).filter(|v| v.space == crate::pcode::Space::Register);
+        own.insert(*e, (outs.flat_map(|v| (v.offset as u32)..(v.offset as u32 + v.size)).collect(), calls));
+    }
+    loop {
+        let all: BTreeSet<u32> = own.keys().copied().collect();
+        let before = own.clone();
+        own.retain(|_, (_, calls)| calls.is_subset(&all));
+        for (regs, calls) in own.values_mut() {
+            for c in calls.iter() {
+                regs.extend(before.get(c).into_iter().flat_map(|b| &b.0));
+            }
+        }
+        if own == before {
+            return own.into_iter().map(|(e, (regs, _))| (e, regs)).collect();
+        }
+    }
+}
+
+/// An object on the stack that's always read and written whole is a variable that something has the
+/// address of.
+fn scalars(s: &mut Source) {
+    let mut kinds: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
+    let mut seen = |v: Var, t: Option<Ty>| {
+        kinds
+            .entry(v)
+            .and_modify(|k| {
+                if *k != t {
+                    *k = None
+                }
+            })
+            .or_insert(t);
+    };
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::At(t, a) = e
+            && let Expr::Local(v, k) = &**a
+        {
+            seen(*v, (*k == 0).then_some(*t));
+        }
+    });
+    tree::each_stmt(&s.body, &mut |x| match x {
+        Stmt::Store(t, Expr::Local(v, k), ..) => seen(*v, (*k == 0).then_some(*t)),
+        Stmt::CopyAll(_, a, b) | Stmt::CopyBytes(_, a, b) => {
+            for e in [a, b] {
+                e.each(&mut |e| {
+                    if let Expr::Local(v, _) = e {
+                        seen(*v, None);
+                    }
+                });
+            }
+        }
+        _ => {}
+    });
+    // Another place in one, as something may go by.
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::Local(v, k) = e
+            && *k != 0
+        {
+            seen(*v, None);
+        }
+    });
+    let own: BTreeMap<Var, Ty> = kinds
+        .into_iter()
+        .filter_map(|(v, t)| Some((v, t?)))
+        .filter(|(v, t)| matches!(s.vars.get(*v).map(|s| &s.role), Some(Role::Object(n)) if *n == t.size() || t.size() < 4 && *n == 4))
+        .collect();
+    for (v, t) in &own {
+        s.vars[*v] = tree::Slot { role: Role::Local, ty: *t };
+    }
+    let whole = |e: &mut Expr| {
+        if let Expr::At(_, a) = e
+            && let Expr::Local(v, 0) = **a
+            && own.contains_key(&v)
+        {
+            *e = Expr::Var(v);
+        }
+    };
+    tree::each_expr_mut(&mut s.body, &mut |e| whole(e));
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            if let Stmt::Store(_, Expr::Local(v, 0), e, _) = x
+                && own.contains_key(v)
+            {
+                *x = Stmt::Set(*v, e.clone());
+            }
+        }
+    });
+}
+
+/// How often a function reads a variable, and how often it's set.
+fn uses(r: &Raised, v: Var) -> (usize, usize) {
+    let (mut reads, mut sets) = (0, 0);
+    let mut look = |b: &[Stmt]| {
+        tree::each_expr(b, &mut |e| reads += usize::from(matches!(e, Expr::Var(x) | Expr::Local(x, _) if *x == v)));
+        tree::each_stmt(b, &mut |s| sets += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+    };
+    r.edges.values().for_each(|b| look(b));
+    for b in &r.blocks {
+        look(&b.body);
+        if let Out::If(e, ..) | Out::Switch(e, _) | Out::Pick(e, ..) | Out::Return(Some(e)) = &b.out {
+            look(&[Stmt::Do(e.clone())]);
+        }
+    }
+    (reads, sets)
+}
+
+/// What each way to a place sets, only for the first thing done there, was done by each of them.
+fn part_tails(r: &mut Raised) {
+    let mut tries = 0;
+    while let Some((k, vars)) = (0..r.blocks.len()).find_map(|k| Some((k, tail(r, k)?))) {
+        tries += 1;
+        if tries > 400 {
+            return;
+        }
+        let first = r.blocks[k].body.remove(0);
+        for p in r.blocks[k].preds.clone() {
+            let body = &mut r.blocks[p].body;
+            let mut own = first.clone();
+            body.retain(|s| {
+                let Stmt::Set(v, e) = s else { return true };
+                if !vars.contains(v) {
+                    return true;
+                }
+                for x in own.exprs_mut() {
+                    x.each_mut(&mut |y| {
+                        if *y == Expr::Var(*v) {
+                            *y = e.clone();
+                        }
+                    });
+                }
+                false
+            });
+            if let Stmt::Store(t, _, e, _) = &mut own
+                && let Expr::Cast(c, x) = e
+                && c == t
+            {
+                *e = (**x).clone();
+            }
+            // What's set for the things after it stays last.
+            let last = body.len() - body.iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
+            body.insert(last, own);
+        }
+    }
+}
+
+/// The variables that are only there for the first statement of a block, set at the end of each way
+/// to it.
+fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
+    let b = &r.blocks[k];
+    let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
+    // Two ways that only make a number to pass on may well be a variable with that number.
+    let halves = b.preds.len() == 2 && r.blocks[b.preds[0]].preds == r.blocks[b.preds[1]].preds;
+    let least = if matches!(first, Stmt::Store(..)) || !halves { 2 } else { 3 };
+    if b.preds.len() < least || b.preds.contains(&k) {
+        return None;
+    }
+    let mut read = BTreeSet::new();
+    first.exprs().iter().for_each(|e| {
+        e.each(&mut |x| {
+            if let Expr::Var(v) = x {
+                read.insert(*v);
+            }
+        });
+    });
+    let sets = |p: &usize| -> Option<Vec<(Var, Expr)>> {
+        let p = &r.blocks[*p];
+        let last = p.body.iter().rev().map_while(|s| if let Stmt::Set(v, e) = s { Some((*v, e.clone())) } else { None }).collect();
+        matches!(p.out, Out::To(x) if x == k).then_some(last)
+    };
+    let each: Vec<Vec<(Var, Expr)>> = b.preds.iter().map(sets).collect::<Option<_>>()?;
+    let own: BTreeSet<Var> =
+        read.into_iter().filter(|v| uses(r, *v) == (1, each.len()) && each.iter().all(|l| l.iter().filter(|s| s.0 == *v).count() == 1)).collect();
+    // Doing it earlier must not change what the rest of them read.
+    let alone = |l: &Vec<(Var, Expr)>| {
+        l.iter().all(|(v, e)| own.contains(v) || matches!(e, Expr::Num(..) | Expr::Var(_)) || !matches!(first, Stmt::Do(_) | Stmt::Set(..)) && !reads_memory(e))
+    };
+    let once = |l: &Vec<(Var, Expr)>| l.iter().all(|(_, e)| own.iter().all(|v| !has(e, *v)));
+    (!own.is_empty() && each.iter().all(alone) && each.iter().all(once)).then_some(own)
+}
+
+fn reads_memory(e: &Expr) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_)));
+    found
+}
+
+/// `do { w = v + 1; ...v...; v = w; } while (w < n);` with `w` for nothing else counts at its end:
+/// the compiler only worked out the next value early.
+fn steps_last(body: &mut Vec<Stmt>) {
+    let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
+    tree::each_expr(body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) = e {
+            *reads.entry(*v).or_default() += 1;
+        }
+    });
+    tree::each_body_mut(body, &mut |b| {
+        for s in b {
+            let Stmt::Loop(kind, test, body) = s else { continue };
+            // The steps may also be in front of a way back that isn't at the end.
+            let mut k = body.len();
+            while k > 0 && matches!(body[k - 1], Stmt::Set(_, Expr::Var(_))) {
+                k -= 1;
+                let Stmt::Set(v, Expr::Var(w)) = body[k].clone() else { break };
+                let Some(early) = body[..k].iter().position(|s| matches!(s, Stmt::Set(x, _) if *x == w)) else { continue };
+                let Stmt::Set(_, next) = body[early].clone() else { continue };
+                let moves = matches!(&next, Expr::Bin(Bin::Add | Bin::Sub, x, n) if **x == Expr::Var(v) && matches!(**n, Expr::Num(..)))
+                    || matches!(&next, Expr::Cast(_, x) if matches!(&**x, Expr::Bin(Bin::Add | Bin::Sub, x, n) if has(x, v) && matches!(**n, Expr::Num(..))));
+                let looked = usize::from(*kind == Loop::Do) * count(test, w);
+                let sets = |l: &[Stmt], v: Var| {
+                    let mut n = 0;
+                    tree::each_stmt(l, &mut |s| n += usize::from(matches!(s, Stmt::Set(x, _) if *x == v)));
+                    n
+                };
+                if !moves || reads.get(&w).copied().unwrap_or(0) != 1 + looked || sets(body, w) != 1 || sets(body, v) != 1 {
+                    continue;
+                }
+                body[k] = Stmt::Set(v, next);
+                body.remove(early);
+                k -= 1;
+                if *kind == Loop::Do {
+                    test.each_mut(&mut |e| {
+                        if *e == Expr::Var(w) {
+                            *e = Expr::Var(v);
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn count(e: &Expr, v: Var) -> usize {
+    let mut n = 0;
+    e.each(&mut |x| n += usize::from(matches!(x, Expr::Var(w) | Expr::Local(w, _) if *w == v)));
+    n
+}
+
+/// `for (;;) { ...; w = v - 1; if (v == 0) break; v = w; }` has its test at the end, once the
+/// step is in front of it.
+fn tested_last(b: &mut Vec<Stmt>) {
+    for s in b {
+        let Stmt::Loop(kind @ Loop::Forever, test, body) = s else { continue };
+        let [.., Stmt::Set(w, Expr::Bin(o @ (Bin::Add | Bin::Sub), x, by)), Stmt::If(c, out, rest), Stmt::Set(v, Expr::Var(y))] = body.as_slice() else {
+            continue;
+        };
+        let (Expr::Num(n, _), true, true, true) = (&**by, y == w, **x == Expr::Var(*v), rest.is_empty() && matches!(out.as_slice(), [Stmt::Break])) else {
+            continue;
+        };
+        let Expr::Bin(e @ (Bin::Eq | Bin::Ne), l, z) = c else { continue };
+        let (Expr::Num(z, t), true) = (&**z, **l == Expr::Var(*v)) else { continue };
+        let mut breaks = 0;
+        tree::each_stmt(body, &mut |s| breaks += usize::from(matches!(s, Stmt::Continue)));
+        if breaks > 0 {
+            continue;
+        }
+        let after = if *o == Bin::Add { z + n } else { z - n };
+        let new = Expr::Bin(*e, Box::new(Expr::Var(*v)), Box::new(Expr::Num(after, *t))).opposite();
+        let step = Stmt::Set(*v, Expr::Bin(*o, x.clone(), by.clone()));
+        body.truncate(body.len() - 3);
+        body.push(step);
+        (*kind, *test) = (Loop::Do, new);
+    }
+}
+
+/// `do { ... i = i + 1; } while (i != n);` where `i` starts below `n` counts while it's less.
+fn counted(b: &mut [Stmt]) {
+    for k in 0..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        let Some(Stmt::Loop(kind @ (Loop::Do | Loop::For(_)), Expr::Bin(o @ Bin::Ne, i, n), body)) = rest.first_mut() else { continue };
+        let Expr::Var(v) = **i else { continue };
+        let up = matches!(body.last(), Some(Stmt::Set(w, Expr::Bin(Bin::Add, x, by)))
+            if *w == v && **x == Expr::Var(v) && matches!(**by, Expr::Num(c, _) if c > 0));
+        let start = before.iter().rev().find_map(|s| if let Stmt::Set(w, Expr::Num(c, _)) = s { (*w == v).then_some(*c) } else { None });
+        let below = match (start, &**n) {
+            (Some(a), Expr::Num(c, _)) => a < *c,
+            (Some(_), _) => *kind == Loop::Do,
+            _ => false,
+        };
+        if up && below {
+            *o = Bin::Lt;
+        }
+    }
+}
+
+fn has(e: &Expr, v: Var) -> bool {
+    let mut found = false;
+    e.each(&mut |x| found |= matches!(x, Expr::Var(w) | Expr::Local(w, _) if *w == v));
+    found
+}
+
+/// `v = e; switch (v) ...` where nothing else looks at `v`.
+fn picked_at_once(body: &mut Vec<Stmt>) {
+    let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
+    tree::each_expr(body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) = e {
+            *reads.entry(*v).or_default() += 1;
+        }
+    });
+    tree::each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k + 1 < b.len() {
+            let (before, rest) = b.split_at_mut(k + 1);
+            if let (Some(Stmt::Set(v, e)), Some(Stmt::Switch(x, _))) = (before.last(), rest.first_mut())
+                && *x == Expr::Var(*v)
+                && reads.get(v) == Some(&1)
+            {
+                *x = e.clone();
+                b.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    });
+}
+
+/// `v = w; if (c) v = -w;` changes the variable itself.
+fn own_value(b: &mut [Stmt]) {
+    for k in 1..b.len() {
+        let (before, rest) = b.split_at_mut(k);
+        if let (Some(Stmt::Set(v, Expr::Var(w))), Some(Stmt::If(_, yes, no))) = (before.last(), rest.first_mut())
+            && let ([Stmt::Set(x, e)], []) = (yes.as_mut_slice(), no.as_slice())
+            && x == v
+        {
+            let mut own = false;
+            e.each(&mut |y| own |= *y == Expr::Var(*v));
+            if !own {
+                e.each_mut(&mut |y| {
+                    if *y == Expr::Var(*w) {
+                        *y = Expr::Var(*v);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// How far the end of the instruction around an address is from it.
 fn past(c: &Code, a: u32) -> u32 {
     c.instructions.range(..=a).next_back().map_or(0, |(i, n)| (i + n).saturating_sub(a))
@@ -274,11 +717,32 @@ fn padding(b: &[u8]) -> bool {
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 
+/// Where a function's x86 code calls or goes on in another of its file with nothing for a linker to
+/// fill in: the place of each distance, and where to.
+fn inner_calls(l: &Laid, at: u32, c: &Code) -> Vec<(u32, u32)> {
+    if !l.processor.starts_with('x') {
+        return Vec::new();
+    }
+    let end = at + l.extent(at);
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for o in c.ops.iter().filter(|o| matches!(o.code, OpCode::Call | OpCode::Branch | OpCode::BranchConditional)) {
+        let (a, Some(v)) = (o.addr as u32, o.ins.first()) else { continue };
+        let (to, n) = (v.offset as u32, c.instructions.get(&a).copied().unwrap_or(0));
+        let outside = v.space != crate::pcode::Space::Const && !(at..end).contains(&to) || o.code == OpCode::Call && to == at;
+        if outside && n >= 5 && l.fixes.range(a..a + n).next().is_none() {
+            out.push((a + n - 4 - at, to));
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// Each instruction in a form two functions' can be compared in: a jump inside the function says
 /// only what kind it is.
 fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>) -> Vec<Vec<u8>> {
     let order = Order { big: l.image.big };
     let mut kinds: BTreeMap<u32, String> = BTreeMap::new();
+    let calls = inner_calls(l, at, c);
     let end = at + l.extent(at);
     for o in &c.ops {
         if matches!(o.code, OpCode::Branch | OpCode::BranchConditional) && o.ins.first().is_some_and(|v| (at..end).contains(&(v.offset as u32))) {
@@ -303,6 +767,11 @@ fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>) -> Vec<V
                     order.put(&mut b, k, w, v & !x.form.mask());
                 }
                 b.extend(to(p - at).unwrap_or(0).to_le_bytes());
+            }
+            if let Some((k, _)) = calls.iter().find(|x| (*a - at..*a - at + n).contains(&x.0)) {
+                let k = (k + at - a) as usize;
+                order.put(&mut b, k, 4, 0);
+                b.extend(to(*a - at + k as u32).unwrap_or(0).to_le_bytes());
             }
             Some(b)
         })

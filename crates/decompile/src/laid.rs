@@ -2,12 +2,13 @@
 //! with what a linker would fill in filled in, so that they read as a program does.
 
 use crate::field::{Form, Order, coff, elf};
-use crate::image::{Image, SLOTS, Section};
+use crate::image::{Image, Section};
 use object::read::archive::ArchiveFile;
 use object::{
-    Architecture, BinaryFormat, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
+    Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind,
+    SymbolKind,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Where the first section goes.
 const BASE: u32 = 0x0040_1000;
@@ -65,13 +66,15 @@ pub struct Laid {
     pub gp: u32,
     /// Kinds of relocation that aren't known, and how many.
     pub unknown: BTreeMap<u32, u32>,
+    /// The calling convention it says it has, by [`crate::abi::Abi`]'s name.
+    pub convention: Option<&'static str>,
     /// Whether it's in Windows' format.
     pub coff: bool,
     /// Which addresses hold Thumb code, where that changes.
     pub thumb: BTreeMap<u32, bool>,
 }
 
-fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
     // The library that reads the file has no name for this one.
     if f.format() == BinaryFormat::Elf && (Order { big: !f.is_little_endian() }).get(bytes, 18, 2) == Some(u64::from(object::elf::EM_SH)) {
         return Some(if f.is_little_endian() { "shel" } else { "sh" });
@@ -82,25 +85,27 @@ fn processor(f: &object::File<'_>, bytes: &[u8]) -> Option<&'static str> {
         (Architecture::Arm, true) => "arm",
         (Architecture::Aarch64, true) => "arm64",
         (Architecture::PowerPc, false) => "powerpc",
-        (Architecture::PowerPc64, false) => "powerpc64",
         (Architecture::M68k, _) => "68k",
         (Architecture::Mips, false) => "mips",
+        // The PlayStation 2's main processor.
+        (Architecture::Mips, true) if mips_flags(f) & 0x00ff_0000 == 0x0092_0000 => "mipsee",
         (Architecture::Mips, true) => "mipsel",
         _ => return None,
     })
 }
 
-/// What the code of a file that can be put anywhere counts its table of addresses from.
-const TABLE: &str = "_GLOBAL_OFFSET_TABLE_";
+fn mips_flags(f: &object::File<'_>) -> u32 {
+    if let FileFlags::Elf { e_flags, .. } = f.flags() { e_flags } else { 0 }
+}
 
 /// The name relocations go by: they don't change with the order of bytes.
 fn family(processor: &str) -> &str {
-    processor.strip_suffix("el").unwrap_or(processor)
+    if processor.starts_with("mips") { "mips" } else { processor.strip_suffix("el").unwrap_or(processor) }
 }
 
 /// Read an object file, or each of a static library's.
 pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
-    if bytes.starts_with(&XBOX360) || FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
+    if FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
         return one(bytes).map(|l| vec![l]);
     }
     let a = ArchiveFile::parse(bytes).map_err(|e| e.to_string())?;
@@ -120,7 +125,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
 /// Which stretch of memory a section goes in, lowest first.
 fn rank(s: &object::Section<'_, '_>) -> Option<u8> {
     let name = s.name().unwrap_or("");
-    let small = [".sdata", ".sbss", ".lit4", ".lit8", ".toc"].iter().any(|p| name.starts_with(p));
+    let small = [".sdata", ".sbss", ".lit4", ".lit8"].iter().any(|p| name.starts_with(p));
     Some(match s.kind() {
         SectionKind::Text => 0,
         k if small => 3 + u8::from(k == SectionKind::UninitializedData),
@@ -148,7 +153,8 @@ fn sections<'d, 'f>(f: &'f object::File<'d>, l: &mut Laid) -> Result<Placed<'d, 
         let size = u32::try_from(s.size()).map_err(|e| e.to_string())?;
         let offset = l.image.data.len() as u32;
         let name = s.name().unwrap_or("").to_string();
-        l.image.sections.push(Section { name, va: at, size, offset, raw: data.len() as u32, code: *r == 0, writable: *r >= 2 });
+        let writable = *r >= 2 && !name.starts_with(".lit");
+        l.image.sections.push(Section { name, va: at, size, offset, raw: data.len() as u32, code: *r == 0, writable });
         l.image.data.extend(data);
         placed.insert(s.index().0, at);
         if *r == 3 && l.gp == 0 {
@@ -159,25 +165,20 @@ fn sections<'d, 'f>(f: &'f object::File<'d>, l: &mut Laid) -> Result<Placed<'d, 
     Ok((list, placed))
 }
 
-/// How a COFF file for the Xbox 360 starts. The library that reads the file has no name for it.
-const XBOX360: [u8; 2] = [0xf2, 0x01];
-
 fn one(bytes: &[u8]) -> Result<Laid, String> {
-    let xbox = bytes.starts_with(&XBOX360);
-    // Everything around the code is as in any other COFF file.
-    let named = if xbox { [&object::pe::IMAGE_FILE_MACHINE_I386.to_le_bytes(), &bytes[2..]].concat() } else { Vec::new() };
-    let f = object::File::parse(if xbox { &named[..] } else { bytes }).map_err(|e| e.to_string())?;
-    let processor =
-        if xbox { Some("powerpc64") } else { processor(&f, bytes) }.ok_or_else(|| format!("a processor that isn't known: {:?}", f.architecture()))?;
-    let order = Order { big: xbox || !f.is_little_endian() };
+    let f = object::File::parse(bytes).map_err(|e| e.to_string())?;
+    let processor = processor(&f, bytes).ok_or_else(|| format!("a processor that isn't known: {:?}", f.architecture()))?;
+    let order = Order { big: !f.is_little_endian() };
     let mut l = Laid { processor, coff: f.format() == BinaryFormat::Coff, ..Laid::default() };
     l.image.big = order.big;
+    if processor == "mipsel" && mips_flags(&f) & 0xf000 == 0x3000 {
+        l.convention = Some("mipsel-eabi");
+    }
     let (list, placed) = sections(&f, &mut l)?;
     let first = l.image.sections.iter().map(|s| s.va + s.size).max().unwrap_or(BASE).next_multiple_of(0x1000);
     if l.gp == 0 {
         l.gp = first.wrapping_add(0x7ff0);
     }
-    let described = descriptors(&f, &placed);
     // Names it hasn't got, common ones too, one after another.
     let (mut at, mut where_is) = (first, HashMap::new());
     for s in f.symbols() {
@@ -191,10 +192,6 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
                     l.thumb.insert(a, name.starts_with("$t"));
                 }
                 continue;
-            }
-            // A function's name is its description's: the function itself is where that says.
-            if s.kind() != SymbolKind::Section {
-                a = described.get(&a).copied().unwrap_or(a);
             }
             let code = l.image.is_code(a);
             if processor == "arm" && code && s.kind() == SymbolKind::Text && a & 1 == 1 {
@@ -223,14 +220,11 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             at = at.wrapping_add(size).next_multiple_of(16);
         }
     }
+    if let ("x86", Some((a, _))) = (processor, l.missing.iter().find(|m| m.1 == "_GLOBAL_OFFSET_TABLE_")) {
+        l.gp = *a;
+    }
     if at > first {
         l.image.sections.push(Section { name: "outside".into(), va: first, size: at - first, offset: 0, raw: 0, code: false, writable: true });
-    }
-    let table = at.next_multiple_of(0x1000);
-    if let Some(i) = f.symbols().find(|s| s.is_undefined() && s.name() == Ok(TABLE)).map(|s| s.index().0) {
-        // What's counted from it is counted from there on.
-        l.gp = table;
-        where_is.insert(i, table);
     }
     l.functions.sort_by_key(|f| (f.at, f.local));
     l.functions.dedup_by_key(|n| n.at);
@@ -239,24 +233,76 @@ fn one(bytes: &[u8]) -> Result<Laid, String> {
             find_fixes(&f, s, &placed, &where_is, order, &mut l)?;
         }
     }
-    fill(&mut l, order, table)?;
+    fill(&mut l, order, at.next_multiple_of(0x1000))?;
+    if family(l.processor) == "mips" {
+        find_unnamed(&mut l);
+    }
+    if l.processor == "mipsel" && l.convention.is_none() && !has_fractions(&l) {
+        l.convention = Some("mipsel-soft");
+    }
     Ok(l)
 }
 
-/// Where the code of each function that has a description is, by where that is.
-fn descriptors(f: &object::File<'_>, placed: &HashMap<usize, u32>) -> HashMap<u32, u32> {
-    let mut out = HashMap::new();
-    let Some(s) = f.section_by_name(".opd") else { return out };
-    let Some(base) = placed.get(&s.index().0) else { return out };
-    for (offset, r) in s.relocations() {
-        let RelocationTarget::Symbol(i) = r.target() else { continue };
-        let Ok(y) = f.symbol_by_index(i) else { continue };
-        let Some(code) = y.section_index().and_then(|k| placed.get(&k.0)) else { continue };
-        if matches!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_PPC64_ADDR64 }) {
-            out.insert(base.wrapping_add(offset as u32), code.wrapping_add(y.address() as u32).wrapping_add(r.addend() as u32));
+/// Whether any MIPS code uses the processor for fractions.
+fn has_fractions(l: &Laid) -> bool {
+    let words = |s: &Section| (s.va..s.va + s.raw).step_by(4).any(|a| l.image.u32(a).is_some_and(|w| matches!(w >> 26, 0x11 | 0x31 | 0x35 | 0x39 | 0x3d)));
+    l.image.sections.iter().filter(|s| s.code).any(words)
+}
+
+/// SGI's compilers name no function that's the file's own: each is what's left after another's end.
+fn find_unnamed(l: &mut Laid) {
+    let own = |a: u32| Named { at: a, size: 0, name: format!("static_{a:x}"), local: true, shared: false };
+    for s in l.image.sections.iter().filter(|s| s.code && s.raw > 0) {
+        let k = l.functions.partition_point(|f| f.at < s.va);
+        if l.functions.get(k).is_some_and(|f| f.at > s.va && f.at < s.va + s.size) {
+            l.functions.insert(k, own(s.va));
         }
     }
-    out
+    let mut k = 0;
+    while let Some(f) = l.functions.get(k) {
+        let limit = l.image.section(f.at).map_or(f.at, |s| s.va + s.raw);
+        let end = l.functions.get(k + 1).map_or(limit, |n| n.at.min(limit));
+        let past = if f.size == 0 { mips_end(l, f.at, end) } else { Some(f.at + f.size) };
+        let next = past.and_then(|p| (p..end).step_by(4).find(|a| l.image.u32(*a).is_some_and(|w| w != 0)));
+        k += 1;
+        if let Some(a) = next {
+            l.functions.insert(k, own(a));
+        }
+    }
+}
+
+/// Where a MIPS function's code ends, going by the first return no jump goes past.
+fn mips_end(l: &Laid, at: u32, end: u32) -> Option<u32> {
+    let mut far = at;
+    // The last place outside the code that was used, and the last bound tested for.
+    let (mut table, mut most) = (None, 0);
+    for a in (at..end).step_by(4) {
+        let w = l.image.u32(a)?;
+        let near = (a + 4).wrapping_add(((w as i16 as i32) << 2) as u32);
+        match w >> 26 {
+            1 | 4..=7 | 0x14..=0x17 => far = far.max(near),
+            0x11 if w >> 21 & 0x1f == 8 => far = far.max(near),
+            2 => far = far.max((a & 0xf000_0000) | (w & 0x3ff_ffff) << 2).min(end),
+            0xb => most = w & 0xffff,
+            0 if w & 0x3f == 8 && w >> 21 & 0x1f == 31 && a + 8 > far => {
+                // Without optimisation a last return is there that nothing gets to.
+                let (mut last, called) = (a + 8, |a: u32| l.fixes.values().any(|x| x.to() == a));
+                while last + 8 <= end && l.image.u32(last) == Some(0x03e0_0008) && l.image.u32(last + 4) == Some(0) && !called(last) {
+                    last += 8;
+                }
+                return Some(last);
+            }
+            0 if w & 0x3f == 8 && w >> 21 & 0x1f != 31 => {
+                let to = (0..most).filter_map(|n| l.fixes.get(&(table? + 4 * n))).map(Fix::to).filter(|t| (at..end).contains(t));
+                far = to.max().map_or(far, |t| far.max(t));
+            }
+            _ => {}
+        }
+        if let Some(x) = l.fixes.get(&a).filter(|x| matches!(x.form, Form::Low(_)) && !l.image.is_code(x.to())) {
+            table = Some(x.to());
+        }
+    }
+    None
 }
 
 /// The places of one section a linker fills in, each with its whole number to add.
@@ -273,16 +319,10 @@ fn find_fixes(
     let Some(start) = l.image.section(base).map(|x| x.offset) else { return Ok(()) };
     // Upper halves whose lower one comes later: the place, the symbol, the number so far.
     let mut waiting: Vec<(u32, u32, i64)> = Vec::new();
-    // A COFF file for PowerPC says the lower half of an upper one's number after it.
-    let mut upper: Option<u32> = None;
+    // Whether the last half seen of each symbol was a lower one: what waited has it then.
+    let mut paired: BTreeSet<u32> = BTreeSet::new();
     for (offset, r) in s.relocations() {
         let offset = offset as u32;
-        if let (true, RelocationFlags::Coff { typ: object::pe::IMAGE_REL_PPC_PAIR }) = (family == "powerpc64", r.flags()) {
-            if let (Some(x), RelocationTarget::Symbol(low)) = (upper.take().and_then(|u| l.fixes.get_mut(&u)), r.target()) {
-                x.add += i64::from(low.0 as i16);
-            }
-            continue;
-        }
         let (kind, form) = match r.flags() {
             RelocationFlags::Elf { r_type } => (r_type, elf(family, r_type)),
             RelocationFlags::Coff { typ } => (u32::from(typ), coff(family, u32::from(typ)).map(|f| (f, false))),
@@ -313,13 +353,19 @@ fn find_fixes(
             add = form.held(order, &l.image.data, (start + offset) as usize).ok_or("a relocation outside its section")?;
             if family == "mips" {
                 match form {
-                    Form::High { .. } => waiting.push((at, symbol, add)),
+                    Form::High { .. } => {
+                        if paired.remove(&symbol) {
+                            waiting.retain(|w| w.1 != symbol);
+                        }
+                        waiting.push((at, symbol, add));
+                    }
                     Form::Small(_) if slot && name.is_none() => {
                         add <<= 16;
                         waiting.push((at, symbol, add));
                     }
                     Form::Low(_) => {
-                        for (h, _, high) in waiting.iter().filter(|w| w.1 == symbol) {
+                        let first = paired.insert(symbol);
+                        for (h, _, high) in waiting.iter().filter(|w| w.1 == symbol && first) {
                             if let Some(x) = l.fixes.get_mut(h) {
                                 x.add = high.wrapping_add(add);
                             }
@@ -330,7 +376,6 @@ fn find_fixes(
                 }
             }
         }
-        upper = Some(at).filter(|_| matches!(form, Form::High { .. }));
         l.fixes.insert(at, Fix { at, form, kind, name, symbol, add, slot });
     }
     Ok(())
@@ -338,7 +383,7 @@ fn find_fixes(
 
 /// Write every place, now that each half of an address knows the other; the slots go at `table`.
 fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
-    let wide = matches!(l.processor, "x64" | "arm64" | "powerpc64");
+    let wide = matches!(l.processor, "x64" | "arm64");
     let mut slots: BTreeMap<u32, u32> = BTreeMap::new();
     for x in l.fixes.values() {
         let mut to = x.to();
@@ -363,7 +408,7 @@ fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
         for (to, at) in &slots {
             order.put(&mut l.image.data, (offset + at - table) as usize, if wide { 8 } else { 4 }, u64::from(*to));
         }
-        l.image.sections.push(Section { name: SLOTS.into(), va: table, size, offset, raw: size, code: false, writable: false });
+        l.image.sections.push(Section { name: "addresses".into(), va: table, size, offset, raw: size, code: false, writable: false });
     }
     Ok(())
 }

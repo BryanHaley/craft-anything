@@ -17,7 +17,6 @@ struct Shaper<'a> {
     done: HashSet<usize>,
     wanted: BTreeSet<u32>,
     budget: u32,
-    past: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,18 +62,7 @@ impl Around {
 }
 
 pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
-    shaped(p, r, false)
-}
-
-/// The same, going past ways out: a side that may leave the function in its middle still goes on
-/// where the other one does. Visual C++'s x86 code was measured without this.
-pub fn past_returns(p: &Program, r: &Raised) -> Vec<Stmt> {
-    shaped(p, r, true)
-}
-
-fn shaped(p: &Program, r: &Raised, past: bool) -> Vec<Stmt> {
     let mut s = Shaper {
-        past,
         p,
         b: r.blocks.clone(),
         edges: r.edges.clone(),
@@ -85,9 +73,12 @@ fn shaped(p: &Program, r: &Raised, past: bool) -> Vec<Stmt> {
         wanted: BTreeSet::new(),
         budget: 4000,
     };
+    if r.picks {
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early);
+    }
     s.join_conditions();
     s.dominators = dominators(&s.b);
-    s.joins = joins(&s.b);
+    s.joins = joins(&s.b, &if r.leaves { leaving(&s.b) } else { vec![false; s.b.len()] });
     s.find_loops();
     let mut out = Vec::new();
     s.walk(Some(0), &Around::default(), &mut out);
@@ -101,11 +92,12 @@ fn shaped(p: &Program, r: &Raised, past: bool) -> Vec<Stmt> {
     out
 }
 
-fn succs(o: &Out) -> Vec<usize> {
+pub fn succs(o: &Out) -> Vec<usize> {
     match o {
         Out::To(t) => vec![*t],
         Out::If(_, a, b) => vec![*a, *b],
         Out::Switch(_, t) => t.clone(),
+        Out::Pick(_, t, d) => t.iter().map(|x| x.1).chain([*d]).collect(),
         _ => Vec::new(),
     }
 }
@@ -115,13 +107,35 @@ fn dominators(b: &[Piece]) -> Vec<Option<usize>> {
     tree(b.len(), 0, &next)
 }
 
-/// Immediate postdominators, all ends taken as going to one more block.
-fn joins(b: &[Piece]) -> Vec<Option<usize>> {
+/// Blocks from which every way ends in a return or a stop of its own, not in the one place the
+/// others go to.
+fn leaving(b: &[Piece]) -> Vec<bool> {
+    let returns = |k: &usize| matches!(b[*k].out, Out::Return(_));
+    let main = (0..b.len()).filter(returns).max_by_key(|k| (b[*k].preds.len(), *k)).filter(|k| b[*k].preds.len() > 1);
+    let Some(main) = main else { return vec![false; b.len()] };
+    let mut out: Vec<bool> = (0..b.len()).map(|k| k != main && matches!(b[k].out, Out::Return(_) | Out::Stop)).collect();
+    loop {
+        let more: Vec<usize> = (0..b.len())
+            .filter(|k| {
+                let s = succs(&b[*k].out);
+                !out[*k] && !s.is_empty() && s.iter().all(|t| out[*t])
+            })
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        more.into_iter().for_each(|k| out[k] = true);
+    }
+}
+
+/// Immediate postdominators, all ends taken as going to one more block; ways that leave early count
+/// only for the blocks on them.
+fn joins(b: &[Piece], leaving: &[bool]) -> Vec<Option<usize>> {
     let n = b.len();
     let mut back = vec![Vec::new(); n + 1];
     for (k, p) in b.iter().enumerate() {
         let s = succs(&p.out);
-        for t in &s {
+        for t in s.iter().filter(|t| leaving[k] || !leaving[**t]) {
             back[*t].push(k);
         }
         if s.is_empty() {
@@ -349,6 +363,13 @@ impl Shaper<'_> {
             Out::Stop => None,
             Out::If(c, yes, no) => self.branch(b, c, (yes, no), around, out),
             Out::Switch(v, to) => self.a_switch(b, &v, &to, None, around, out),
+            Out::Pick(v, to, default) => {
+                let mut cases: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+                for (n, t) in to {
+                    cases.entry(t).or_default().push(n);
+                }
+                self.cases(b, v, cases, Some(default), around, out)
+            }
         }
     }
 
@@ -380,18 +401,8 @@ impl Shaper<'_> {
             out.extend(second);
             return Some(yes);
         }
-        // A way out of its own that the branch jumps to comes first in the source: it's put last
-        // because it's done under the condition.
-        let bare = matches!(self.b[no].out, Out::Return(None | Some(Expr::Var(_) | Expr::Num(..)))) && self.b[no].body.is_empty();
-        if self.past && !bare && matches!(self.b[yes].out, Out::Return(_)) && self.b[yes].preds == [b] && !around.stops.contains(&yes) && !self.done.contains(&yes) && self.returns(no) {
-            self.walk(Some(yes), &Around::default(), &mut second);
-            out.push(Stmt::If(c, second, Vec::new()));
-            out.extend(first);
-            return Some(no);
-        }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
-        let join = self.meet((yes, no), inside.as_ref(), around.header).filter(|_| self.past).or(join);
         let end = self.walk(Some(no), &around.until(join.into_iter().chain([yes])), &mut first);
         if end.is_none() || end == Some(yes) {
             if first.is_empty() && second.is_empty() {
@@ -417,39 +428,6 @@ impl Shaper<'_> {
             out.push(Stmt::If(c.opposite(), first, second));
         }
         end
-    }
-
-    /// Whether a block goes straight to a way out.
-    fn returns(&self, mut b: usize) -> bool {
-        for _ in 0..self.b.len() {
-            match self.b[b].out {
-                Out::To(t) => b = t,
-                Out::Return(_) => return true,
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// The first block that both ways from a branch can get to without leaving the function.
-    fn meet(&self, (yes, no): (usize, usize), inside: Option<&Natural>, header: Option<usize>) -> Option<usize> {
-        let leaves = |x: usize| matches!(self.b[x].out, Out::Return(_)) && self.b[x].body.len() <= 1;
-        let reach = |from: usize| {
-            let (mut order, mut seen) = (Vec::new(), HashSet::new());
-            let mut todo = vec![(from, false)];
-            while let Some((x, after)) = todo.pop() {
-                if after {
-                    order.push(x);
-                } else if !leaves(x) && Some(x) != header && inside.is_none_or(|l| l.blocks.contains(&x)) && seen.insert(x) {
-                    todo.push((x, true));
-                    todo.extend(succs(&self.b[x].out).into_iter().map(|t| (t, false)));
-                }
-            }
-            order.reverse();
-            (order, seen)
-        };
-        let ((order, _), (_, other)) = (reach(yes), reach(no));
-        order.into_iter().find(|x| other.contains(x))
     }
 
     fn a_loop(&mut self, h: usize, around: &Around, out: &mut Vec<Stmt>) -> Option<usize> {
@@ -544,6 +522,19 @@ impl Shaper<'_> {
         if let Some(d) = default {
             cases.remove(&d);
         }
+        self.cases(b, value, cases, default, around, out)
+    }
+
+    /// Write a `switch` whose cases go to these blocks.
+    fn cases(
+        &mut self,
+        b: usize,
+        value: Expr,
+        cases: BTreeMap<usize, Vec<i64>>,
+        default: Option<usize>,
+        around: &Around,
+        out: &mut Vec<Stmt>,
+    ) -> Option<usize> {
         let inside = around.header.and_then(|h| self.loops.get(&h));
         let join = self.joins[b].filter(|j| inside.is_none_or(|l| l.blocks.contains(j) || Some(*j) == l.follow));
         let mut order: Vec<usize> = cases.keys().copied().collect();
@@ -571,7 +562,8 @@ fn selector(v: &Expr) -> (Expr, i64, Option<u32>) {
             if let Expr::Bin(Bin::Add, x, t) = &**a {
                 let t = match &**t {
                     Expr::Global(t) => Some(*t),
-                    Expr::Num(t, _) => Some(*t as u32),
+                    // A small one is a field's place.
+                    Expr::Num(t, _) if *t >= 0x10000 => Some(*t as u32),
                     _ => None,
                 };
                 if t.is_some() {

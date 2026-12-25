@@ -1,143 +1,75 @@
-//! Functions a compiler calls for what its processor has no instruction for. The source has an
-//! operator there, and calling them by name would be another program.
+//! Functions a compiler calls for arithmetic its processor has no instruction for. The source has
+//! only an operator there. By name, as the libraries of GCC and SGI's compilers have them.
 
 use crate::pcode::{FloatOp, IntOp, IntSign, OpCode};
-use IntSign::{Signed, Unsigned};
 
-/// What one does with its arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Does {
-    One(OpCode),
-    /// The same with its arguments the other way round.
-    Turned(OpCode),
-    /// A quotient, and the remainder after it.
-    Both(IntSign),
-    /// A number that's compared with zero as its arguments are with each other. The name says
-    /// which comparison the source has.
-    Order(&'static str),
-    /// One or none; the flag when the arguments are the other way round.
-    Truth(FloatOp, bool),
-    /// A whole number without a sign as a fraction.
-    FromUnsigned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Help {
-    pub does: Does,
-    /// The bytes of each argument, and of the result.
+/// What a helper does, how many bytes each of its arguments has, and how many its result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Does {
+    pub op: OpCode,
     pub takes: &'static [u32],
     pub gives: u32,
+    /// Gives a number that compares with zero as the two arguments compare; and whether they go
+    /// into the operation the other way round.
+    pub order: Option<bool>,
 }
 
-/// The names [`Does::Order`] has.
-pub const ORDERS: [&str; 6] = ["order eq", "order ne", "order lt", "order le", "order gt", "order ge"];
-
-/// What a helper of GCC's library, or of ARM's own rules for one, does.
-pub fn known(name: &str) -> Option<Help> {
-    let help = |does, takes: &'static [u32], gives| Some(Help { does, takes, gives });
-    let float = |o: FloatOp| Does::One(OpCode::Float(o));
-    let int = |o: IntOp| Does::One(OpCode::Int(o));
-    if let Some(n) = name.strip_prefix("__aeabi_") {
-        let truth = |o: &str| {
-            Some(match o {
-                "eq" => Does::Truth(FloatOp::Equal, false),
-                "lt" => Does::Truth(FloatOp::LessThan, false),
-                "le" => Does::Truth(FloatOp::LessThanOrEqual, false),
-                "ge" => Does::Truth(FloatOp::LessThanOrEqual, true),
-                "gt" => Does::Truth(FloatOp::LessThan, true),
-                _ => return None,
-            })
-        };
-        if let Some(o) = n.strip_prefix("dcmp") {
-            return help(truth(o)?, &[8, 8], 4);
-        }
-        if let Some(o) = n.strip_prefix("fcmp") {
-            return help(truth(o)?, &[4, 4], 4);
-        }
-        let n = match n {
-            "idiv" => "divsi3",
-            "uidiv" => "udivsi3",
-            "idivmod" => return help(Does::Both(Signed), &[4, 4], 4),
-            "uidivmod" => return help(Does::Both(Unsigned), &[4, 4], 4),
-            "ldivmod" => return help(Does::Both(Signed), &[8, 8], 8),
-            "uldivmod" => return help(Does::Both(Unsigned), &[8, 8], 8),
-            "drsub" => return help(Does::Turned(OpCode::Float(FloatOp::Subtract)), &[8, 8], 8),
-            "frsub" => return help(Does::Turned(OpCode::Float(FloatOp::Subtract)), &[4, 4], 4),
-            "lmul" => "muldi3",
-            "llsl" => "ashldi3",
-            "llsr" => "lshrdi3",
-            "lasr" => "ashrdi3",
-            "dadd" => "adddf3",
-            "dsub" => "subdf3",
-            "dmul" => "muldf3",
-            "ddiv" => "divdf3",
-            "fadd" => "addsf3",
-            "fsub" => "subsf3",
-            "fmul" => "mulsf3",
-            "fdiv" => "divsf3",
-            "i2d" => "floatsidf",
-            "i2f" => "floatsisf",
-            "ui2d" => "floatunsidf",
-            "ui2f" => "floatunsisf",
-            "d2iz" => "fixdfsi",
-            "f2iz" => "fixsfsi",
-            "f2d" => "extendsfdf2",
-            "d2f" => "truncdfsf2",
-            _ => return None,
-        };
-        return known(&format!("__{n}"));
-    }
-    let n = name.strip_prefix("__")?;
-    let arithmetic = |o: &str| {
-        Some(float(match o {
-            "add" => FloatOp::Add,
-            "sub" => FloatOp::Subtract,
-            "mul" => FloatOp::Multiply,
-            "div" => FloatOp::Divide,
-            _ => return None,
-        }))
-    };
-    let order = |o: &str| ORDERS.iter().find(|x| x.ends_with(&format!(" {o}"))).copied().map(Does::Order);
-    if let Some(o) = n.strip_suffix("df3") {
-        return help(arithmetic(o)?, &[8, 8], 8);
-    }
-    if let Some(o) = n.strip_suffix("sf3") {
-        return help(arithmetic(o)?, &[4, 4], 4);
-    }
-    match n {
-        "divsi3" => help(int(IntOp::Divide(Signed)), &[4, 4], 4),
-        "udivsi3" => help(int(IntOp::Divide(Unsigned)), &[4, 4], 4),
-        "modsi3" => help(int(IntOp::Remainder(Signed)), &[4, 4], 4),
-        "umodsi3" => help(int(IntOp::Remainder(Unsigned)), &[4, 4], 4),
-        "mulsi3" => help(int(IntOp::Multiply), &[4, 4], 4),
-        "divdi3" => help(int(IntOp::Divide(Signed)), &[8, 8], 8),
-        "udivdi3" => help(int(IntOp::Divide(Unsigned)), &[8, 8], 8),
-        "moddi3" => help(int(IntOp::Remainder(Signed)), &[8, 8], 8),
-        "umoddi3" => help(int(IntOp::Remainder(Unsigned)), &[8, 8], 8),
-        "muldi3" => help(int(IntOp::Multiply), &[8, 8], 8),
-        "ashldi3" => help(int(IntOp::ShiftLeft), &[8, 4], 8),
-        "ashrdi3" => help(int(IntOp::ShiftRight(Signed)), &[8, 4], 8),
-        "lshrdi3" => help(int(IntOp::ShiftRight(Unsigned)), &[8, 4], 8),
-        "negdf2" => help(float(FloatOp::Negate), &[8], 8),
-        "negsf2" => help(float(FloatOp::Negate), &[4], 4),
-        "floatsidf" => help(float(FloatOp::IntToFloat), &[4], 8),
-        "floatsisf" => help(float(FloatOp::IntToFloat), &[4], 4),
-        "floatunsidf" => help(Does::FromUnsigned, &[4], 8),
-        "floatunsisf" => help(Does::FromUnsigned, &[4], 4),
-        "fixdfsi" => help(float(FloatOp::Truncate), &[8], 4),
-        "fixsfsi" => help(float(FloatOp::Truncate), &[4], 4),
-        "extendsfdf2" => help(float(FloatOp::FloatToFloat), &[4], 8),
-        "truncdfsf2" => help(float(FloatOp::FloatToFloat), &[8], 4),
-        _ => match (n.strip_suffix("df2"), n.strip_suffix("sf2")) {
-            (Some(o), _) => help(order(o)?, &[8, 8], 4),
-            (_, Some(o)) => help(order(o)?, &[4, 4], 4),
-            _ => None,
-        },
-    }
+const fn does(op: OpCode, takes: &'static [u32], gives: u32) -> Option<Does> {
+    Some(Does { op, takes, gives, order: None })
 }
 
-/// Whether names like these are of code whose fractions of eight bytes have their upper half
-/// first, whatever the order of bytes: ARM's first way, which its later rules changed.
-pub fn upper_first<'a>(processor: &str, mut names: impl Iterator<Item = &'a String>) -> bool {
-    processor == "arm" && names.any(|n| known(n).is_some_and(|h| !n.starts_with("__aeabi_") && (h.gives == 8 || h.takes.contains(&8)) && matches!(h.does, Does::Order(_) | Does::FromUnsigned | Does::One(OpCode::Float(_)))))
+/// What the function of that name does; the underscores before it are the format's own business.
+pub fn helper(name: &str) -> Option<Does> {
+    use FloatOp::{Add, Divide, FloatToFloat, IntToFloat, Multiply, Subtract, Truncate};
+    use IntSign::{Signed, Unsigned};
+    let name = name.trim_start_matches('_');
+    // The two sizes of fraction GCC has names for, and those of the PlayStation 2's library.
+    for (kind, n, pair, old) in [("sf", 4, &[4, 4], "fp"), ("df", 8, &[8, 8], "dp")] {
+        let Some(rest) = name.strip_suffix(&format!("{kind}3")).or_else(|| name.strip_prefix(old)) else { continue };
+        let op = match rest {
+            "add" => Add,
+            "sub" => Subtract,
+            "mul" => Multiply,
+            "div" => Divide,
+            _ => continue,
+        };
+        return does(OpCode::Float(op), pair, n);
+    }
+    if let Some((relation, takes)) = ["sf2", "df2"].iter().zip([&[4, 4], &[8, 8]]).find_map(|(e, t)| Some((name.strip_suffix(e)?, t))) {
+        let (op, turned) = match relation {
+            "eq" => (FloatOp::Equal, false),
+            "ne" => (FloatOp::NotEqual, false),
+            "lt" => (FloatOp::LessThan, false),
+            "le" => (FloatOp::LessThanOrEqual, false),
+            "gt" => (FloatOp::LessThan, true),
+            "ge" => (FloatOp::LessThanOrEqual, true),
+            _ => ("neg" == relation).then_some((FloatOp::Negate, false))?,
+        };
+        if op == FloatOp::Negate {
+            return does(OpCode::Float(op), &takes[..1], takes[0]);
+        }
+        return Some(Does { op: OpCode::Float(op), takes, gives: 4, order: Some(turned) });
+    }
+    match name {
+        "floatsisf" => does(OpCode::Float(IntToFloat), &[4], 4),
+        "floatsidf" | "litodp" => does(OpCode::Float(IntToFloat), &[4], 8),
+        "floatdisf" => does(OpCode::Float(IntToFloat), &[8], 4),
+        "floatdidf" | "ll_to_d" => does(OpCode::Float(IntToFloat), &[8], 8),
+        "fixsfsi" => does(OpCode::Float(Truncate), &[4], 4),
+        "fixdfsi" | "dptoli" => does(OpCode::Float(Truncate), &[8], 4),
+        "extendsfdf2" | "fptodp" => does(OpCode::Float(FloatToFloat), &[4], 8),
+        "truncdfsf2" | "dptofp" => does(OpCode::Float(FloatToFloat), &[8], 4),
+        "muldi3" | "ll_mul" => does(OpCode::Int(IntOp::Multiply), &[8, 8], 8),
+        "divdi3" | "ll_div" => does(OpCode::Int(IntOp::Divide(Signed)), &[8, 8], 8),
+        "udivdi3" | "ull_div" => does(OpCode::Int(IntOp::Divide(Unsigned)), &[8, 8], 8),
+        "moddi3" | "ll_rem" => does(OpCode::Int(IntOp::Remainder(Signed)), &[8, 8], 8),
+        "umoddi3" | "ull_rem" => does(OpCode::Int(IntOp::Remainder(Unsigned)), &[8, 8], 8),
+        "ashldi3" => does(OpCode::Int(IntOp::ShiftLeft), &[8, 4], 8),
+        "ashrdi3" => does(OpCode::Int(IntOp::ShiftRight(Signed)), &[8, 4], 8),
+        "lshrdi3" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 4], 8),
+        "ll_lshift" => does(OpCode::Int(IntOp::ShiftLeft), &[8, 8], 8),
+        "ll_rshift" => does(OpCode::Int(IntOp::ShiftRight(Signed)), &[8, 8], 8),
+        "ull_rshift" => does(OpCode::Int(IntOp::ShiftRight(Unsigned)), &[8, 8], 8),
+        _ => None,
+    }
 }
