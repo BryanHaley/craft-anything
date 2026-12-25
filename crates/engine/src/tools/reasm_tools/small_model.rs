@@ -590,7 +590,12 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     // class's function isn't its class: a constructor goes by the class's name, and two answers of
     // FDNY's sub_430f00 that left the class out as shown had none.
     let named: BTreeSet<String> = own.iter().filter(|(k, _)| !k.contains("::")).map(|(k, _)| word(k)).collect();
-    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !named.contains(&word(&p.0))).collect();
+    // One it writes, whatever it takes now, is its own: lent the version it was shown beside the new
+    // one, 18 of 80 answers for FDNY's member functions were refused for defining it twice.
+    let of_class = |key: &str| key.rsplit(' ').next().filter(|n| n.contains("::")).map(str::to_string);
+    let written: BTreeSet<String> = own.iter().filter_map(|(k, _)| of_class(k)).collect();
+    let is_own = |key: &str| named.contains(&word(key)) || of_class(key).is_some_and(|n| written.contains(&n));
+    let new: Vec<(String, String)> = pieces(shown).into_iter().filter(|p| !was.contains(p) && !is_own(&p.0)).collect();
     let mut used = vec![false; new.len()];
     let mut look = vec![code.to_string()];
     while let Some(text) = look.pop() {
@@ -3709,6 +3714,11 @@ mod tests {
         assert!(lent.contains("class Box {") && lent.contains("n = a;"), "{lent}");
         let whole = "class Box { public: int m; Box(int a); };\nBox::Box(int a) { m = a; }\n";
         assert_eq!(with_shown(shown, "", whole), whole);
+        // The function itself, shown as it was, isn't lent beside the answer's, whatever it takes.
+        let shown = "class Box { public: int n; int sub_1000(int a); };\nint Box::sub_1000(int a) { return n; }\n";
+        let lent = with_shown(shown, "", "int Box::sub_1000(char a)\n{\n    return n + a;\n}\n");
+        assert!(lent.contains("class Box {") && lent.matches("Box::sub_1000").count() == 1 && lent.contains("n + a"), "{lent}");
+        assert!(parse_answer(&lent, &["sub_1000"]).is_ok(), "{lent}");
     }
 
     /// A function declared `static` without its body is declared plainly; one with a body in the
