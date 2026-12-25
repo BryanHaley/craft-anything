@@ -228,6 +228,7 @@ fn far(s: &mut Source) {
             }
             through(a);
         }
+        Expr::Cast(Ty::Far, a) => through(a),
         _ => {}
     });
     let mut stepped = BTreeSet::new();

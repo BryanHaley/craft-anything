@@ -626,7 +626,9 @@ impl Front {
             let found = (1..code.blocks.len()).find(|k| {
                 let b = &s.blocks[*k];
                 let End::Return { eax, edx, st0 } = b.end else { return false };
+                // Ways that meet before they go to the end were one expression.
                 b.effects.is_empty()
+                    && (!self.abi.short || matches!(code.blocks[*k].1, Go::Return))
                     && b.preds.len() > 1
                     && !code.ops[code.blocks[*k].0.clone()].iter().any(result)
                     && [eax, edx, st0].iter().any(|v| s.node(*v).kind == Kind::Phi && s.node(*v).block as usize == *k)
@@ -715,6 +717,13 @@ impl Front {
                 }
                 let n = s.node(id);
                 match &n.kind {
+                    // Nor is what the unit for fractions said, or half of a number moved whole.
+                    _ if self.abi.short && (b.code.states.contains(&n.addr) || !live[id as usize] && crate::short::half(s, live, id)) => {
+                        if !copied(&k) {
+                            continue;
+                        }
+                        some = true;
+                    }
                     // A register that's as it was: nothing was given.
                     Kind::Undef => return None,
                     Kind::Entry(_) if !copied(&k) => return None,
@@ -1733,7 +1742,7 @@ impl Build<'_> {
                 self.loosely.insert(k);
             }
             self.stored.insert(k);
-            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) {
+            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) && (!self.front.abi.short || self.moves.contains(&addr)) {
                 self.fresh.insert(k, size);
             }
             self.touch(k, size, addr);

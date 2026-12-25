@@ -89,7 +89,8 @@ impl Build<'_> {
             }
             [4, ..] => {
                 let [ax, cx, dx, bx] = [0, 1, 2, 3].map(|k| register(self, k));
-                vec![self.joined(ax, dx, addr), self.joined(bx, cx, addr)]
+                // What was worked out first is out of the way of the second.
+                vec![self.joined(bx, cx, addr), self.joined(ax, dx, addr)]
             }
             [8, 8] => {
                 let first = depth + self.front.abi.pushes;

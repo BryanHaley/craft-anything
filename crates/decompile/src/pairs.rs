@@ -78,6 +78,16 @@ impl Pairs<'_> {
         }
         let int = |o: &OpCode| if let OpCode::Int(i) = o { Some(*i) } else { None };
         let (oh, ol) = (int(&h.0)?, int(&l.0)?);
+        // Bits set in one half alone.
+        if self.s.step > 1 {
+            let sets = |o: IntOp| matches!(o, IntOp::Bitwise(BoolOp::Or | BoolOp::Xor));
+            if sets(oh) && self.s.constant(h.1[1]).is_some() && !sets(ol) {
+                return Some((h.0, (h.1[0], lo), (h.1[1], self.zero)));
+            }
+            if sets(ol) && self.s.constant(l.1[1]).is_some() && !sets(oh) {
+                return Some((l.0, (hi, l.1[0]), (self.zero, l.1[1])));
+            }
+        }
         if let (IntOp::Bitwise(a), IntOp::Bitwise(b)) = (oh, ol) {
             return (a == b && a != BoolOp::Negate).then(|| (l.0, (h.1[0], l.1[0]), (h.1[1], l.1[1])));
         }
@@ -94,6 +104,11 @@ impl Pairs<'_> {
         if oh != ol || !matches!(ol, IntOp::Add | IntOp::Subtract) {
             return None;
         }
+        // A number in an instruction is there each time it's looked at.
+        let same = |a: &[Id], b: &[Id]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x == y || self.s.step > 1 && self.s.constant(*x).is_some() && self.s.constant(*x) == self.s.constant(*y))
+        };
         // The carry is a comparison of the lower halves, widened.
         let carry = |id: Id| -> bool {
             let less = match self.op(id) {
@@ -101,10 +116,10 @@ impl Pairs<'_> {
                 _ => id,
             };
             if let (IntOp::Add, Some((OpCode::Int(IntOp::Carry(IntSign::Unsigned)), i))) = (ol, self.op(less)) {
-                return i == l.1;
+                return same(&i, &l.1);
             }
             let Some((OpCode::Int(IntOp::LessThan(IntSign::Unsigned)), i)) = self.op(less) else { return false };
-            if ol == IntOp::Add { i[0] == lo && l.1.contains(&i[1]) } else { i == l.1 }
+            if ol == IntOp::Add { i[0] == lo && l.1.contains(&i[1]) } else { same(&i, &l.1) }
         };
         let within = |rest: Id| self.op(rest).filter(|r| r.0 == h.0).map(|r| r.1);
         let (x, y) = (h.1[0], h.1[1]);

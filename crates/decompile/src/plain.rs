@@ -218,11 +218,13 @@ pub fn loops(body: &mut Vec<Stmt>, steps: bool) {
 
 /// Values that go up in step with a loop's counter are places in an array: `v[i]`, which a compiler
 /// turns into a pointer of its own.
-pub fn arrays(body: &mut Vec<Stmt>) {
+///
+/// `any` when a counter may start anywhere, as compilers for DOS leave it.
+pub fn arrays(body: &mut Vec<Stmt>, any: bool) {
     each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
-            while let Some((at, v, e)) = in_step(b, k) {
+            while let Some((at, v, e)) = in_step(b, k, any) {
                 let Stmt::Loop(_, c, inner) = &mut b[k] else { break };
                 let last = inner.iter().rposition(|s| matches!(s, Stmt::Set(x, _) if *x == v));
                 if let Some(j) = last {
@@ -261,7 +263,7 @@ fn slope(e: &Expr, v: Var) -> Option<i64> {
 
 /// A variable set before the loop at `k` that goes up with its counter: where it's set, which it
 /// is, and what it is at each time round.
-fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
+fn in_step(b: &[Stmt], k: usize, any: bool) -> Option<(usize, Var, Expr)> {
     let Stmt::Loop(_, c, inner) = &b[k] else { return None };
     if continues(inner) {
         return None;
@@ -291,7 +293,7 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
             let (v, e) = start(j)?;
             let (at, by) = step(v).filter(|s| s.1.abs() == 1 && uses(c, v))?;
             match e {
-                Expr::Num(n, _) => (known && (*n == 0 || by == -1)).then_some((v, at, Some(*n), by)),
+                Expr::Num(n, _) => (known && (*n == 0 || by == -1 || any)).then_some((v, at, Some(*n), by)),
                 _ => (!known).then_some((v, at, None, by)),
             }
         })

@@ -76,6 +76,8 @@ pub struct Raised {
     pub picks: bool,
     /// See [`Habits::leaves`].
     pub leaves: bool,
+    /// Its blocks are in the source's order (16-bit code whose loops nobody turned round).
+    pub still: bool,
 }
 
 /// A use of a value, by the user's place and address, that has it change right after.
@@ -176,7 +178,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
-    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves }
+    Raised { source, blocks, edges, early, picks: s.code.is_empty(), leaves: choices.habits.leaves, still: s.step > 1 && !choices.habits.alone }
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
@@ -1183,59 +1185,49 @@ impl<'a> Raise<'a> {
     /// Variables that go up or down where they're looked at, as `*p++` has it: what's added comes
     /// before the old value's last use, in code that's done in the source's order.
     fn find_steps(&mut self) {
-        for (b, block) in self.s.blocks.iter().enumerate() {
-            for t in &block.succs {
-                let next = &self.s.blocks[*t];
-                let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
-                for phi in &next.phis {
-                    let node = self.node(*phi);
-                    let extra = node.ins.len() - next.preds.len().min(node.ins.len());
-                    let (Some(new), Some(v)) = (node.ins.get(k + extra).map(|i| self.s.resolve(*i)), self.named[*phi as usize]) else { continue };
-                    let sum = self.node(new);
-                    let by = match sum.kind {
-                        Kind::Op(OpCode::Int(IntOp::Add)) => self.s.constant(sum.ins[1]).map(|c| signed(c, sum.size)),
-                        Kind::Op(OpCode::Int(IntOp::Subtract)) => self.s.constant(sum.ins[1]).map(|c| -signed(c, sum.size)),
-                        _ => None,
-                    };
-                    let Some(by) = by.filter(|_| sum.block as usize == b) else { continue };
-                    let old = self.s.resolve(sum.ins[0]);
-                    // It goes nowhere but in the variable, though that had the old value until then.
-                    let others = self
-                        .s
-                        .blocks
-                        .iter()
-                        .flat_map(|x| &x.phis)
-                        .filter(|p| self.live[**p as usize] && self.node(**p).ins.iter().any(|i| self.s.resolve(*i) == new));
-                    if self.named[old as usize] != Some(v)
-                        || self.users[new as usize].iter().any(|u| !matches!(u, User::Phi(x) if *x as usize == b))
-                        || others.into_iter().any(|p| self.named[*p as usize] != Some(v))
-                    {
-                        continue;
+        let phis: Vec<Id> = self.s.blocks.iter().flat_map(|b| b.phis.iter().copied()).filter(|p| self.live[*p as usize]).collect();
+        for phi in &phis {
+            let Some(v) = self.named[*phi as usize] else { continue };
+            for new in self.node(*phi).ins.clone() {
+                let new = self.s.resolve(new);
+                let sum = self.node(new);
+                let by = match sum.kind {
+                    Kind::Op(OpCode::Int(IntOp::Add)) => self.s.constant(sum.ins[1]).map(|c| signed(c, sum.size)),
+                    Kind::Op(OpCode::Int(IntOp::Subtract)) => self.s.constant(sum.ins[1]).map(|c| -signed(c, sum.size)),
+                    _ => None,
+                };
+                let Some(by) = by else { continue };
+                let (old, b) = (self.s.resolve(sum.ins[0]), sum.block);
+                // It goes nowhere but in the variable, though that had the old value until then.
+                let into = |p: &&Id| self.node(**p).ins.iter().any(|i| self.s.resolve(*i) == new);
+                if self.named[old as usize] != Some(v)
+                    || self.users[new as usize].iter().any(|u| !matches!(u, User::Phi(_)))
+                    || phis.iter().filter(into).any(|p| self.named[*p as usize] != Some(v))
+                {
+                    continue;
+                }
+                let mut uses: Vec<Id> = Vec::new();
+                let mut fits = true;
+                for u in &self.users[old as usize] {
+                    match u {
+                        User::Node(n) if *n == new => {}
+                        User::Node(n) if self.node(*n).block == b => uses.push(*n),
+                        _ => fits = false,
                     }
-                    let mut uses: Vec<Id> = Vec::new();
-                    let mut fits = true;
-                    for u in &self.users[old as usize] {
-                        match u {
-                            User::Node(n) if *n == new => {}
-                            User::Node(n) if self.node(*n).block as usize == b => uses.push(*n),
-                            _ => fits = false,
-                        }
-                    }
-                    uses.sort_by_key(|u| self.node(*u).at);
-                    uses.dedup();
-                    let Some((last, before)) = uses.split_last() else { continue };
-                    let done = |u: Id| {
-                        self.points.get(&u).and_then(|p| p.iter().map(|p| if p.0 as usize == b { p.1 } else { u32::MAX }).max()).unwrap_or(self.node(u).at)
-                    };
-                    let once =
-                        self.points.get(last).is_none_or(|p| p.len() <= 1) && self.node(*last).ins.iter().filter(|i| self.s.resolve(**i) == old).count() == 1;
-                    fits &= self.node(*last).at > sum.at && before.iter().all(|u| self.node(*u).at < sum.at && done(*u) < done(*last)) && once;
-                    // One that's worth a statement by itself is left as one.
-                    if fits && !matches!(self.node(*last).kind, Kind::Phi | Kind::Call(_)) {
-                        let n = self.node(*last);
-                        self.steps.insert((n.at, n.addr, old), by);
-                        self.stepped.insert(new);
-                    }
+                }
+                uses.sort_by_key(|u| self.node(*u).at);
+                uses.dedup();
+                let Some((last, before)) = uses.split_last() else { continue };
+                let done = |u: Id| self.points.get(&u).and_then(|p| p.iter().map(|p| if p.0 == b { p.1 } else { u32::MAX }).max()).unwrap_or(self.node(u).at);
+                // Worked out once, though it may be looked at more often where it's kept.
+                let once = self.keep[*last as usize] || self.points.get(last).is_none_or(|p| p.len() <= 1);
+                let once = once && self.node(*last).ins.iter().filter(|i| self.s.resolve(**i) == old).count() == 1;
+                fits &= self.node(*last).at > sum.at && before.iter().all(|u| self.node(*u).at < sum.at && done(*u) < done(*last)) && once;
+                // One that's worth a statement by itself is left as one.
+                if fits && !matches!(self.node(*last).kind, Kind::Phi | Kind::Call(_)) {
+                    let n = self.node(*last);
+                    self.steps.insert((n.at, n.addr, old), by);
+                    self.stepped.insert(new);
                 }
             }
         }

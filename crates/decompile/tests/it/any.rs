@@ -248,3 +248,12 @@ fn a_pointer_is_stepped_where_its_used() {
     assert_eq!(s.matches("++").count(), 2, "{s}");
     assert!(s.starts_with("void") || s.contains("\nvoid"), "{s}");
 }
+
+/// A body right before its loop's test is more than the step of a `for`.
+#[test]
+fn a_loops_body_stays_in_it() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si], 0; inc si; inc si; T: cmp si, [bp+6]; jb B;
+    // pop si; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.matches("= 0;").count(), 1, "{s}");
+}

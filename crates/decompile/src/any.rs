@@ -169,7 +169,7 @@ impl Any {
         steps_last(&mut source.body);
         plain::loops(&mut source.body, !self.language.short || !habits.plain);
         if arrays {
-            plain::arrays(&mut source.body);
+            plain::arrays(&mut source.body, self.language.short);
         }
         if habits.reverses {
             plain::turned(&mut source.body);

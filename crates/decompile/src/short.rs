@@ -12,7 +12,7 @@ mod whole;
 
 pub use blocks::thread;
 pub use settle::{settle, tidy};
-pub use whole::{gives_two, whole};
+pub use whole::{gives_two, half, whole};
 
 use crate::image::Image;
 use crate::laid::{Laid, Named};

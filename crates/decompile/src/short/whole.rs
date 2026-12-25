@@ -25,8 +25,9 @@ pub fn whole(s: &mut Ssa) {
     far_stores(s);
     let live = s.live();
     // The lower half alone goes up with an address, wherever that is.
-    let pairs: Vec<usize> =
-        (0..live.len()).filter(|k| live[*k] && s.resolve(*k as Id) == *k as Id && s.nodes[*k].size == 8 && s.nodes[*k].kind == Kind::Op(OpCode::Piece)).collect();
+    let pairs: Vec<usize> = (0..live.len())
+        .filter(|k| live[*k] && s.resolve(*k as Id) == *k as Id && s.nodes[*k].size == 8 && s.nodes[*k].kind == Kind::Op(OpCode::Piece))
+        .collect();
     for id in pairs {
         if let Some(new) = address(s, id as Id).filter(|n| *n != id as Id) {
             s.moved[id] = new;
@@ -105,6 +106,21 @@ fn address(s: &mut Ssa, id: Id) -> Option<Id> {
     None
 }
 
+/// Whether a word is loaded from where a number of two words is loaded whole.
+pub fn half(s: &Ssa, live: &[bool], id: Id) -> bool {
+    let place = |i: Id| crate::copies::apart(s, s.node(i).ins[0]);
+    if s.node(id).kind != Kind::Load || s.node(id).size != 4 {
+        return false;
+    }
+    let (p, k) = place(id);
+    s.nodes.iter().enumerate().any(|(j, n)| {
+        live.get(j) == Some(&true) && n.kind == Kind::Load && n.size == 8 && {
+            let (q, i) = place(j as Id);
+            p == q && (0..=4).contains(&(k - i))
+        }
+    })
+}
+
 /// Whether every way back leaves something in the upper word's register that nothing else is for.
 pub fn gives_two(s: &Ssa) -> bool {
     let mut bare = s.clone();
@@ -135,6 +151,9 @@ pub fn gives_two(s: &Ssa) -> bool {
     let all = s.blocks.iter().all(|b| {
         let End::Return { eax, edx, .. } = b.end else { return true };
         any = true;
+        if s.resolve(edx) == s.resolve(eax) {
+            return false;
+        }
         if from(edx).is_some() && from(edx) == from(eax) && !left(s.resolve(edx)) {
             return true;
         }
@@ -143,18 +162,7 @@ pub fn gives_two(s: &Ssa) -> bool {
             return true;
         }
         // Half of a number that's looked at whole was only loaded for that.
-        let part = |id: Id| {
-            let place = |i: Id| crate::copies::apart(s, s.node(i).ins[0]);
-            s.node(id).kind == Kind::Load && {
-                let (p, k) = place(id);
-                s.nodes.iter().enumerate().any(|(j, n)| {
-                    live[j] && n.kind == Kind::Load && n.size == 8 && {
-                        let (q, i) = place(j as Id);
-                        p == q && (0..=4).contains(&(k - i))
-                    }
-                })
-            }
-        };
+
         // Whatever way it came.
         let (mut todo, mut seen) = (vec![s.resolve(edx)], BTreeSet::new());
         while let Some(id) = todo.pop() {
@@ -165,7 +173,7 @@ pub fn gives_two(s: &Ssa) -> bool {
             match n.kind {
                 Kind::Phi => todo.extend(n.ins.iter().map(|i| s.resolve(*i))),
                 Kind::Undef | Kind::Entry(_) | Kind::Gave(_) => return false,
-                _ if live[id as usize] || left(id) || part(id) => return false,
+                _ if live[id as usize] || left(id) || half(s, &live, id) => return false,
                 _ => {}
             }
         }
@@ -210,7 +218,10 @@ pub fn comparisons(s: &mut Ssa) {
     for a in 0..s.blocks.len() {
         // The lower halves' sides may be found the other way round.
         let sure = |f: &Found| mates(s, f.upper.0, f.lower.0) + mates(s, f.upper.1, f.lower.1);
-        let found = [false, true].into_iter().filter_map(|turn| comparison(s, a, turn)).rev().filter(|f| sure(f) > 0).max_by_key(sure);
+        // Asked whether they're the same, it can be the lower halves first.
+        let other = |f: Found| if f.op == IntOp::Equal { Found { upper: f.lower, lower: f.upper, ..f } } else { f };
+        let ways = [false, true].into_iter().filter_map(|turn| comparison(s, a, turn));
+        let found = ways.map(|f| if sure(&f) > 0 { f } else { other(f) }).rev().filter(|f| sure(f) > 0).max_by_key(sure);
         if let Some(f) = found {
             join(s, a, &f);
         }

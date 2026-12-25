@@ -1328,6 +1328,14 @@ impl<'a> Printer<'a> {
                 };
                 // As a number, being nothing is something these compilers work out with no jump
                 // only where it's asked this way.
+                if self.l.short
+                    && matches!(o, Bin::Eq | Bin::Ne)
+                    && matches!(**b, Expr::Num(0, _))
+                    && let Expr::Var(v) = &**a
+                    && self.var_type(*v).ends_with('*')
+                {
+                    return wrap(format!("{} {} 0", self.var(*v), o.text()), r);
+                }
                 if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
                 }
