@@ -2846,14 +2846,16 @@ fn address_of(table: &BTreeMap<u64, Named>, bare: &str) -> Option<u64> {
 /// (`~CString(); /* 0x4011c0 */`), by qualified name (`CString::~CString`), where the program has a
 /// function: a constructor or destructor can't carry its address in its name, and without this
 /// FDNY's models had no way to call one, so their C failed to link answer after answer. Overloads
-/// given different addresses keep them all.
-fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, BTreeSet<u64>> {
-    let mut found: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+/// given different addresses keep them all, each with how its parameters end a decorated name.
+fn member_addresses(header: &str, table: &BTreeMap<u64, Named>) -> BTreeMap<String, Vec<(u64, Option<String>)>> {
+    let mut found: BTreeMap<String, Vec<(u64, Option<String>)>> = BTreeMap::new();
     for i in items(header) {
         let Some(class) = ["class ", "struct ", "union "].iter().find_map(|k| i.key.strip_prefix(k)) else { continue };
         for m in member_functions(&header[i.start..i.end]) {
             if let Some(a) = m.address.filter(|a| table.contains_key(a)) {
-                found.entry(format!("{class}::{}", m.name)).or_default().insert(a);
+                // The call operator's own brackets aren't its parameters'.
+                let takes = parameter_types(&m.text.replacen("operator()", "operator", 1));
+                found.entry(format!("{class}::{}", m.name)).or_default().push((a, decorated_end(class, &takes)));
             }
         }
     }
@@ -2907,7 +2909,7 @@ fn member_functions(text: &str) -> Vec<Member> {
                 let own = member[own..].split_whitespace().collect::<Vec<_>>().join(" ");
                 let name =
                     own.split_once('(').and_then(|(head, _)| head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '~')).next());
-                if let Some(name) = name.filter(|n| !n.is_empty()).map(str::to_string) {
+                if let Some(name) = operator_in(&own).or_else(|| name.filter(|n| !n.is_empty()).map(str::to_string)) {
                     found.push(Member { name, address: address_after(&text[at + 1..]), text: own });
                 }
                 member.clear();
@@ -2918,6 +2920,99 @@ fn member_functions(text: &str) -> Vec<Member> {
         at += 1;
     }
     found
+}
+
+/// The operators a class has as functions, by their code in a Microsoft C++ name (`??6X@@…` is
+/// `X::operator<<`).
+const OPERATORS: &[(char, &str)] = &[
+    ('4', "="),
+    ('5', ">>"),
+    ('6', "<<"),
+    ('7', "!"),
+    ('8', "=="),
+    ('9', "!="),
+    ('A', "[]"),
+    ('C', "->"),
+    ('D', "*"),
+    ('E', "++"),
+    ('F', "--"),
+    ('G', "-"),
+    ('H', "+"),
+    ('I', "&"),
+    ('K', "/"),
+    ('L', "%"),
+    ('M', "<"),
+    ('N', "<="),
+    ('O', ">"),
+    ('P', ">="),
+    ('R', "()"),
+    ('X', "*="),
+    ('Y', "+="),
+    ('Z', "-="),
+];
+
+/// The operator a member's declaration declares (`operator<<`), if it is one of [`OPERATORS`].
+fn operator_in(declaration: &str) -> Option<String> {
+    let (_, after) = declaration.split_once("operator")?;
+    let after = after.trim_start();
+    let sign = if after.starts_with("()") { "()" } else { after.split_once('(')?.0.trim_end() };
+    OPERATORS.iter().any(|(_, o)| *o == sign).then(|| format!("operator{sign}"))
+}
+
+/// A decorated name's function with its class (`X::~X`, `X::operator<<`).
+fn member_name(decorated: &str) -> Option<String> {
+    if let Some(rest) = decorated.strip_prefix("??")
+        && let Some((_, sign)) = OPERATORS.iter().find(|(c, _)| rest.starts_with(*c))
+    {
+        let class = super::hybrid::msvc_qualified(&format!("?{}", &rest[1..]))?;
+        return Some(format!("{class}::operator{sign}"));
+    }
+    super::hybrid::msvc_qualified(decorated)
+}
+
+/// Where a decorated name has `U` for a struct and `V` for a class, which a parameter's text
+/// doesn't tell.
+const CLASS_OR_STRUCT: char = '\u{1}';
+
+/// How the decorated name of a function of `class` ends when it takes `types` ([`parameter_types`]),
+/// `constchar*,int` is `PBDH@Z`. None for a type it can't say.
+fn decorated_end(class: &str, types: &str) -> Option<String> {
+    fn one(class: &str, t: &str) -> Option<String> {
+        const PLAIN: &[(&str, &str)] = &[
+            ("bool", "_N"),
+            ("char", "D"),
+            ("signedchar", "C"),
+            ("unsignedchar", "E"),
+            ("short", "F"),
+            ("unsignedshort", "G"),
+            ("int", "H"),
+            ("unsignedint", "I"),
+            ("unsigned", "I"),
+            ("long", "J"),
+            ("unsignedlong", "K"),
+            ("float", "M"),
+            ("double", "N"),
+            ("void", "X"),
+        ];
+        for (sign, code) in [('*', 'P'), ('&', 'A')] {
+            if let Some(to) = t.strip_suffix(sign) {
+                let bare = to.strip_prefix("const").filter(|b| !b.ends_with(['*', '&']));
+                return Some(format!("{code}{}{}", if bare.is_some() { 'B' } else { 'A' }, one(class, bare.unwrap_or(to))?));
+            }
+        }
+        let t = ["const", "struct", "class"].iter().fold(t, |t, k| t.strip_prefix(k).unwrap_or(t));
+        if let Some((_, code)) = PLAIN.iter().find(|(p, _)| *p == t) {
+            return Some((*code).to_string());
+        }
+        // The class's own name is already in the decorated one, which then says only which it was.
+        let plain = !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        plain.then(|| if t == class { format!("{CLASS_OR_STRUCT}0@") } else { format!("{CLASS_OR_STRUCT}{t}@@") })
+    }
+    if types.is_empty() {
+        return Some("XZ".into());
+    }
+    let codes: Option<String> = types.split(',').map(|t| one(class, t)).collect();
+    codes.map(|c| c + "@Z")
 }
 
 /// A member function's parameters' types, as far as their text says them: names and defaults left
@@ -2961,9 +3056,22 @@ fn with_members_of(class: &str, old: &str, new: &str) -> String {
     text + &new[close..]
 }
 
-/// The addresses matched.h's classes give the member function `decorated` names, if any.
-fn member_address<'a>(members: &'a BTreeMap<String, BTreeSet<u64>>, decorated: &str) -> Option<&'a BTreeSet<u64>> {
-    members.get(&super::hybrid::msvc_qualified(decorated)?)
+/// The addresses matched.h's classes give the member function `decorated` names, if any: of
+/// overloads, the one that takes what `decorated` says, where that tells them apart (FDNY's
+/// ErrorReporter has two `operator<<` the program calls).
+fn member_address(members: &BTreeMap<String, Vec<(u64, Option<String>)>>, decorated: &str) -> Option<BTreeSet<u64>> {
+    let given = members.get(&member_name(decorated)?)?;
+    let all: BTreeSet<u64> = given.iter().map(|(a, _)| *a).collect();
+    if all.len() < 2 {
+        return Some(all);
+    }
+    let fits = |end: &str| {
+        let mut name = decorated.chars().rev();
+        end.chars().rev().all(|e| name.next().is_some_and(|d| d == e || (e == CLASS_OR_STRUCT && matches!(d, 'U' | 'V'))))
+    };
+    let longest = given.iter().filter_map(|(_, e)| e.as_deref().filter(|e| fits(e))).map(str::len).max();
+    let one: BTreeSet<u64> = given.iter().filter(|(_, e)| e.as_deref().is_some_and(|e| fits(e) && Some(e.len()) == longest)).map(|(a, _)| *a).collect();
+    Some(if one.len() == 1 { one } else { all })
 }
 
 /// Linking by the names the C really uses, done by small model mode: each name a failed link
@@ -3006,7 +3114,7 @@ pub fn unplaced(folder: &Path, undefined: &[String]) -> Vec<String> {
                 );
             }
             // A class's own function: names near it are no help, and how to say where it is.
-            if let Some((class, name)) = super::hybrid::msvc_qualified(u).as_deref().and_then(|q| q.rsplit_once("::")) {
+            if let Some((class, name)) = member_name(u).as_deref().and_then(|q| q.rsplit_once("::")) {
                 return if member_address(&members, u).is_some() {
                     format!("`{class}::{name}` has more than one address in its class, and overloads aren't told apart: give only the one this function calls.")
                 } else {
@@ -4077,12 +4185,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         three_function_split(d.path());
         std::fs::create_dir_all(d.path().join("include")).unwrap();
-        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n};\n";
+        let header = "class Text {\npublic:\n\tvoid *p; /* 0x43d300 */\n\tText(const char *s); /* 0x43d300 */\n\tvirtual ~Text(); // 0x43d400\n\tint Size() { return (1); } /* 0x43d300 */\n\tvirtual int At(int i); /* 0x0010 */\n\tvoid Set(int a); /* 0x43d300 */\n\tvoid Set(char a); /* 0x43d400 */\n\tText &operator<<(const char *s); /* 0x43d300 */\n\tvoid operator<<(Other o); /* 0x43d400 */\n\tvoid Pair(Text *a, Text *b); /* 0x43d300 */\n\tvoid Pair(Text &a, Text &b); /* 0x43d400 */\n};\n";
         std::fs::write(d.path().join(HEADER), header).unwrap();
-        let (ctor, dtor, at, set) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Set@Text@@QAEXH@Z");
-        let undefined: Vec<String> = [ctor, dtor, at, set].iter().map(|s| s.to_string()).collect();
+        let (ctor, dtor, at, pair) = ("??0Text@@QAE@PBD@Z", "??1Text@@UAE@XZ", "?At@Text@@UAEHH@Z", "?Pair@Text@@QAEXPAV1@0@Z");
+        // Overloads by what they take, where the name says it plainly: Pair's second repeats its first.
+        let (set, words, other) = ("?Set@Text@@QAEXD@Z", "??6Text@@QAEAAV0@PBD@Z", "??6Text@@QAEXUOther@@@Z");
+        let undefined: Vec<String> = [ctor, dtor, at, pair, set, words, other].iter().map(|s| s.to_string()).collect();
         let got = addresses_for(d.path(), 0x43d330, &undefined);
-        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 2), "{got:?}");
+        assert_eq!((got.get(ctor), got.get(dtor), got.len()), (Some(&0x43d300), Some(&0x43d400), 5), "{got:?}");
+        assert_eq!((got.get(set), got.get(words), got.get(other)), (Some(&0x43d400), Some(&0x43d300), Some(&0x43d400)), "{got:?}");
         let told = unplaced(d.path(), &undefined);
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[0].contains("`Text::At` has no address") && told[1].contains("more than one address"), "{told:?}");
