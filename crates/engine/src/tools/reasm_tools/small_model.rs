@@ -558,7 +558,7 @@ pub fn without_given(header: &str, code: &str) -> String {
 /// model called the permuter's `CopyOver` and was told it was undeclared.
 pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
     let pieces = |text: &str| -> Vec<(String, String)> {
-        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i), text[i.start..i.end].trim().to_string())).collect()
+        items(text).iter().filter(|i| i.kind != Kind::Directive).map(|i| (kept_as(i, text), text[i.start..i.end].trim().to_string())).collect()
     };
     let word = |key: &str| key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default().to_string();
     let (was, own) = (pieces(given), pieces(code));
@@ -582,13 +582,52 @@ pub fn with_shown(shown: &str, given: &str, code: &str) -> String {
 }
 
 /// A piece of matched.h's or an answer's declarations by the name it is kept under: a helper goes
-/// by its own, as its prototype would (`decl CopyVec`), so there is one of each.
-fn kept_as(i: &Item) -> String {
+/// by its own, as its prototype would (`decl CopyVec`), so there is one of each. `text` is what
+/// `i` is of. A class's functions of one name are told apart by the types they take: with one kept
+/// of the three constructors FDNY's sub_470150 wrote, the build had no `CRefStr(const char *)`.
+fn kept_as(i: &Item, text: &str) -> String {
     match i.kind {
-        Kind::Definition if i.key.contains("::") => format!("inline {}", i.key),
+        Kind::Definition if i.key.contains("::") => format!("inline {} {}", taken_types(&text[i.start..i.end]), i.key),
         Kind::Definition => format!("decl {}", i.key),
         _ => i.key.clone(),
     }
+}
+
+/// The types a definition's parameters have, without blanks or the parameters' names: `(constchar*,int)`.
+fn taken_types(definition: &str) -> String {
+    const TYPE_WORDS: &[&str] =
+        &["const", "volatile", "struct", "class", "union", "enum", "unsigned", "signed", "void", "bool", "char", "short", "int", "long", "float", "double"];
+    let text = strip_comments(definition);
+    let Some(open) = text.find('(') else { return "()".into() };
+    let mut depth = 0;
+    let mut params = vec![String::new()];
+    for c in text[open..].chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        if c == ',' && depth == 1 {
+            params.push(String::new());
+        } else if let Some(p) = params.last_mut()
+            && !(c == '(' && depth == 1)
+        {
+            p.push(c);
+        }
+    }
+    let types = params.iter().map(|p| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        // The last word is its name, unless it is the type itself.
+        let end = p.rfind(word).map_or(0, |e| e + 1);
+        let start = p[..end].rfind(|c| !word(c)).map_or(0, |s| s + 1);
+        let named = !TYPE_WORDS.contains(&&p[start..end]) && p[..start].contains(word);
+        let kept = if named { format!("{}{}", &p[..start], &p[end..]) } else { p.clone() };
+        kept.split_whitespace().collect::<String>()
+    });
+    format!("({})", types.collect::<Vec<_>>().join(","))
 }
 
 /// An answer taken apart: the function's definition and the declarations it brought.
@@ -1333,7 +1372,7 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
             if let Some((_, word)) = super::hybrid::assembly_in(text).into_iter().next() {
                 return Err(format!("Its helper {} has {word}: answer with C only.", i.key));
             }
-            declarations.push((kept_as(i), text.trim().to_string()));
+            declarations.push((kept_as(i, c), text.trim().to_string()));
             continue;
         }
         match i.kind {
@@ -1436,7 +1475,7 @@ pub fn merge_header(old: &str, new: &[(String, String)]) -> (String, Vec<String>
     let mut kept: Vec<(String, String)> = items(old)
         .into_iter()
         .filter(|i| !(i.kind == Kind::Directive && (i.key.contains(GUARD) || i.key == "#endif")))
-        .map(|i| (kept_as(&i), old[i.start..i.end].trim().to_string()))
+        .map(|i| (kept_as(&i, old), old[i.start..i.end].trim().to_string()))
         .collect();
     // C++ has one type of a name, whether it is written `class` or `struct`: kept as two, FDNY's
     // CDebugStream was redefined and nothing that included matched.h compiled.
@@ -2655,7 +2694,7 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
         (COPIED.contains(&kind) && its_own && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| name.to_string())
     };
     let header = std::fs::read_to_string(folder.join(HEADER)).unwrap_or_default();
-    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i))).collect();
+    let shared: BTreeSet<String> = items(&header).iter().filter_map(|i| named(&kept_as(i, &header))).collect();
     // The function itself has one name.
     let mut its = names_of(folder, next);
     its.push(answer.symbol.clone());
@@ -2665,7 +2704,7 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
     let mut own: BTreeSet<String> = changed.iter().filter_map(|k| named(k)).filter(|n| given.contains(n) && !its.contains(n)).collect();
     // What it uses and doesn't repeat: a class based on a changed one, or a function that takes
     // one, is no use to it unless it goes by the copy too.
-    let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i))?, text))).collect();
+    let unsaid: Vec<(String, &str)> = reached(&header, code).into_iter().filter_map(|(i, text)| Some((named(&kept_as(&i, &header))?, text))).collect();
     loop {
         let uses = |text: &str| identifiers(text).iter().any(|w| own.contains(*w));
         let more: Vec<String> = answer
@@ -3307,6 +3346,20 @@ mod tests {
                 (Kind::AsmStub, "asm/f.s".into(), false),
             ]
         );
+    }
+
+    /// A class's constructors written after it are each kept, and one written again, whatever its
+    /// parameter is called, takes the place of the one before.
+    #[test]
+    fn a_classes_functions_of_one_name_are_each_kept() {
+        let class = "class S { public: S(); S(const char *s); S(const S &s); char *p; };";
+        let rest = "inline S::S() { p = 0; }\ninline S::S(const S &s) { p = s.p; }";
+        let answer = |from: &str| format!("{class}\n{rest}\ninline S::S(const char *{from}) {{ p = (char *){from}; }}\nvoid sub_1000() {{ S s(\"a\"); }}\n");
+        let one = parse_answer(&answer("s"), &["sub_1000"]).unwrap();
+        let (h, _) = merge_header("", &one.declarations);
+        assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
+        let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
+        assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
     }
 
     /// An answer is its function's definition and the declarations it needs; another function
