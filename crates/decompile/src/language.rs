@@ -30,6 +30,10 @@ pub struct Language {
     pub rising: bool,
     /// A `return` under a condition goes out of the way ([`crate::plain::late`]).
     pub late: bool,
+    /// Turns loops round to count down to nothing ([`crate::plain::turned`]).
+    pub turns: bool,
+    /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
+    pub next: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub const VISUAL: Language = Language {
     flat: false,
     rising: true,
     late: false,
+    turns: false,
+    next: false,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -73,6 +79,8 @@ pub const PLAIN: Language = Language {
     flat: false,
     rising: true,
     late: false,
+    turns: false,
+    next: false,
 };
 
 impl Language {

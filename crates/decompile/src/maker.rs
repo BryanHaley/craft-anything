@@ -89,7 +89,7 @@ impl Maker {
         let since = |v: [u32; 2]| version[..] >= v[..];
         match self.family.as_str() {
             // Each was seen by compiling two variables that have their addresses taken.
-            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late: !matches!(level, "0" | "s") && since([8, 0]), ..l },
+            "gcc" | "egcs" | "mingw-gcc" => Language { flat: level == "0", rising: level != "0" && since([4, 6]), late: !matches!(level, "0" | "s") && since([8, 0]), turns: level != "0" && !since([4, 0]), next: !since([3, 0]), ..l },
             "clang" | "mingw-clang" => Language { flat: level == "0", rising: level != "0" && since([3, 4]), ..l },
             _ => l,
         }

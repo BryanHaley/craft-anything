@@ -294,6 +294,8 @@ pub enum Role {
     Local,
     /// So many bytes of memory on the stack.
     Object(u32),
+    /// Where the arguments without names start.
+    Rest,
 }
 
 #[derive(Debug, Clone, PartialEq)]

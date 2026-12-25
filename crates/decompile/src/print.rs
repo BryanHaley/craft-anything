@@ -446,7 +446,7 @@ impl<'a> Printer<'a> {
             && match slot.role {
                 Role::Param(k) => !(self.inside && k == 0),
                 Role::Local => true,
-                Role::Object(_) => false,
+                Role::Object(_) | Role::Rest => false,
             };
         self.points(&Expr::Var(v)).filter(|_| pointer && self.thing(v).is_none())
     }
@@ -709,7 +709,7 @@ impl<'a> Printer<'a> {
         let Some(s) = self.s.vars.get(v) else { return format!("v{v}") };
         match s.role {
             Role::Param(k) => format!("a{}", k + 1),
-            Role::Object(_) => format!("o{v}"),
+            Role::Object(_) | Role::Rest => format!("o{v}"),
             Role::Local => match s.ty {
                 Ty::Float(_) => format!("f{v}"),
                 Ty::Int(1, _) | Ty::Bool => format!("c{v}"),
@@ -772,7 +772,8 @@ impl<'a> Printer<'a> {
             self.handing_back(&params);
             return;
         }
-        let params = params.join(", ");
+        let rest = s.vars.iter().any(|v| v.role == Role::Rest);
+        let params = params.join(", ") + if rest { ", ..." } else { "" };
         if s.whole != Whole::Plain {
             let class = format!("C_{:08x}", s.entry);
             let base = s.base.as_ref().and_then(|c| Some((c, key(&c.who)?)));
@@ -905,6 +906,15 @@ impl<'a> Printer<'a> {
                 Role::Object(b) if b % 4 == 0 => writeln!(self.out, "    int {n}[{}];", b / 4),
                 Role::Object(b) => writeln!(self.out, "    char {n}[{b}];"),
                 Role::Local => writeln!(self.out, "    {} {n};", self.var_type(v)),
+                Role::Rest => writeln!(self.out, "    {} {n};", if self.l.next { "char *" } else { "__builtin_va_list" }),
+            };
+        }
+        for v in used.iter().filter(|v| s.vars.get(**v).is_some_and(|x| x.role == Role::Rest)) {
+            let (n, last) = (self.var(*v), s.params.len());
+            let _ = if self.l.next {
+                writeln!(self.out, "    {n} = (char *)__builtin_next_arg(a{last});")
+            } else {
+                writeln!(self.out, "    __builtin_va_start({n}, a{last});")
             };
         }
     }
@@ -1098,6 +1108,10 @@ impl<'a> Printer<'a> {
                 } else {
                     wrap(format!("p{v} + {k}"), 9)
                 }
+            }
+            Expr::Local(v, k) if self.s.vars.get(*v).is_some_and(|x| x.role == Role::Rest) => {
+                let n = format!("({word}){}", self.var(*v));
+                if *k == 0 { wrap(n, 11) } else { wrap(format!("{n} + {k}"), 9) }
             }
             Expr::Local(v, k) => {
                 let n = self.var(*v);

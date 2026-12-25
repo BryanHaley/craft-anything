@@ -1640,6 +1640,11 @@ impl<'a> Raise<'a> {
 
     fn arguments(&mut self, proto: &Proto) -> Vec<(Ty, Option<Var>)> {
         let mut out = Vec::new();
+        if let Some(k) = proto.rest
+            && let Some(o) = self.objects.iter().find(|o| o.0 == k)
+        {
+            self.vars[o.2].role = Role::Rest;
+        }
         for a in &proto.params {
             let object = self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2);
             if let Some(v) = object {

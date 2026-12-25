@@ -270,11 +270,14 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
     };
     let from = k - b[..k].iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
     let start = |j: usize| if let Stmt::Set(v, e) = &b[j] { Some((*v, e)) } else { None };
-    // The counter: from nothing, by one.
-    let (i, at) = (from..k).find_map(|j| {
+    // The counter: from a number, by one, up or down.
+    let (i, at, first, way) = (from..k).find_map(|j| {
         let (v, e) = start(j)?;
         let (at, by) = step(v)?;
-        (matches!(e, Expr::Num(0, _)) && by == 1 && uses(c, v)).then_some((v, at))
+        match e {
+            Expr::Num(n, _) if by.abs() == 1 && (*n == 0 || by == -1) && uses(c, v) => Some((v, at, *n, by)),
+            _ => None,
+        }
     })?;
     let mut changes = false;
     crate::tree::each_stmt(inner, &mut |s| changes |= matches!(s, Stmt::Store(..) | Stmt::CopyAll(..)));
@@ -300,8 +303,11 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         if looked || calls || moves || later || again || loads && changes {
             continue;
         }
-        let far = Expr::bin(Bin::Mul, Expr::Var(i), Expr::num(by));
-        return Some((j, v, if *e == Expr::num(0) { far } else { Expr::bin(Bin::Add, e.clone(), far) }));
+        // `e + (i - first) * by`, as far as `by` goes with the counter.
+        let by = by * way;
+        let far = if by == 1 { Expr::Var(i) } else { Expr::bin(Bin::Mul, Expr::Var(i), Expr::num(by)) };
+        let from = crate::raise::add(e.clone(), -first * by);
+        return Some((j, v, if from == Expr::num(0) { far } else { Expr::bin(Bin::Add, from, far) }));
     }
     None
 }
@@ -387,4 +393,48 @@ pub fn late(body: &mut Vec<Stmt>) {
             return;
         }
     }
+}
+
+/// A loop that counts down to nothing without the count mattering was written counting up: GCC
+/// before 4 turned such loops round.
+pub fn turned(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        for k in 1..b.len() {
+            let Some((v, n, step)) = counts_down(b, k) else { continue };
+            b[k - 1] = Stmt::Set(v, Expr::num(0));
+            let Stmt::Loop(kind, c, inner) = &mut b[k] else { continue };
+            inner.remove(step);
+            inner.push(Stmt::Set(v, Expr::bin(Bin::Add, Expr::Var(v), Expr::num(1))));
+            *c = Expr::bin(Bin::Lt, Expr::Var(v), Expr::num(n));
+            *kind = Loop::For(1);
+        }
+    });
+}
+
+/// The counter of such a loop, how many times it goes round, and where in it the step is.
+fn counts_down(b: &[Stmt], k: usize) -> Option<(Var, i64, usize)> {
+    let (Stmt::Set(v, Expr::Num(first, _)), Stmt::Loop(Loop::Do, c, inner)) = (&b[k - 1], &b[k]) else { return None };
+    let down = matches!(c, Expr::Bin(Bin::Ge, x, z) if **x == Expr::Var(*v) && matches!(**z, Expr::Num(0, _)));
+    if !down || *first < 1 || continues(inner) {
+        return None;
+    }
+    let step = inner.iter().position(|s| {
+        matches!(s, Stmt::Set(x, Expr::Bin(Bin::Sub, a, n)) if x == v && **a == Expr::Var(*v) && matches!(**n, Expr::Num(1, _)))
+    })?;
+    let mut others = 0;
+    crate::tree::each_stmt(inner, &mut |s| others += u32::from(matches!(s, Stmt::Set(x, _) if x == v)));
+    // Each time round has to do as well in any order: it only stores, each at its own place.
+    let (mut used, mut reads, mut stores) = (false, false, true);
+    for (j, s) in inner.iter().enumerate().filter(|(j, _)| *j != step) {
+        let _ = j;
+        stores &= matches!(s, Stmt::Store(_, a, _, _) if uses(a, *v));
+        for e in s.exprs() {
+            used |= uses(e, *v);
+            e.each(&mut |x| reads |= matches!(x, Expr::At(..) | Expr::Call(_)));
+        }
+        s.bodies().into_iter().for_each(|b| crate::tree::each_expr(b, &mut |x| used |= uses(x, *v)));
+    }
+    let mut later = false;
+    crate::tree::each_expr(&b[k + 1..], &mut |x| later |= uses(x, *v));
+    (others == 1 && !later && (!used || stores && !reads)).then_some((*v, first + 1, step))
 }

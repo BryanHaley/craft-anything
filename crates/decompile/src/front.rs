@@ -588,6 +588,27 @@ impl Front {
         (n > 0).then_some((n as u32, p.params.len() > n))
     }
 
+    /// Where the arguments a function has no names for start: only the address of the last is
+    /// looked at, as `va_start` does.
+    fn rest(&self, s: &Ssa, params: &[Param]) -> Option<i32> {
+        let last = params.last().filter(|a| params.len() > 1 && a.slot >= self.past() && a.slot < ARGUMENTS && self.abi.pushes == 4)?;
+        let live = s.live();
+        let mut only = false;
+        for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+            for (k, i) in n.ins.iter().enumerate() {
+                if let Kind::Stack(o) = s.node(*i).kind
+                    && o >= last.slot
+                {
+                    only = o == last.slot && !(k == 0 && matches!(n.kind, Kind::Load | Kind::Store));
+                    if !only {
+                        return None;
+                    }
+                }
+            }
+        }
+        (only && s.objects.iter().any(|o| o.0 == last.slot)).then_some(last.slot)
+    }
+
     /// What every function takes and gives, worked out from what each reads before it writes and
     /// what its callers use.
     pub fn protos(&self, p: &Program, known: &BTreeMap<u32, Proto>, lifter: &Lifter) -> BTreeMap<u32, Proto> {
@@ -614,7 +635,9 @@ impl Front {
                     }
                     continue;
                 };
-                let params = self.takes(&b.ssa);
+                let mut params = self.takes(&b.ssa);
+                let rest = self.rest(&b.ssa, &params);
+                params.retain(|a| rest.is_none_or(|k| a.slot != k));
                 for (t, g) in taken(&b.ssa) {
                     if let Some(pr) = out.get_mut(&t).filter(|p| p.name.is_none()) {
                         pr.gives = wider(pr.gives, g);
@@ -622,6 +645,9 @@ impl Front {
                 }
                 if let Some(pr) = out.get_mut(e) {
                     pr.params = params;
+                    pr.rest = rest;
+                    pr.varargs = rest.is_some();
+                    pr.open = rest.is_some();
                     pr.gives = wider(pr.gives, b.gives);
                 }
             }
@@ -1293,7 +1319,8 @@ impl Build<'_> {
         let mut proto = known.unwrap_or_else(|| Proto { returns: true, open: true, ..Proto::default() });
         if proto.open {
             let named = std::mem::replace(&mut proto.params, self.guess(addr, depth));
-            proto.params.extend(named.into_iter().skip(proto.params.len()));
+            let have = proto.params.len();
+            proto.params.extend(named.into_iter().skip(have));
             if let Some(r) = f.variadic.filter(|r| self.widths.contains_key(&whole(self.widths, *r).0)) {
                 let n = self.register(r.0, 4, addr);
                 proto.varargs |= self.weave.s.constant(n).is_some_and(|n| n <= 8);
