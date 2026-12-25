@@ -9,6 +9,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod short;
+
+use short::own_change;
+
 struct Printer<'a> {
     p: &'a Program,
     s: &'a Source,
@@ -38,6 +42,10 @@ struct Printer<'a> {
     outside: BTreeSet<u32>,
     /// Data declared as the number it is.
     scalars: BTreeMap<u32, Ty>,
+    /// Variables that point to numbers one after another, and what each is ([`Language::short`]).
+    elements: BTreeMap<Var, Ty>,
+    /// Places on the stack that are arrays, and of what (the same).
+    arrays: BTreeMap<Var, Ty>,
     used: RefCell<BTreeMap<String, String>>,
     /// Member functions declared, by class.
     members: BTreeMap<String, String>,
@@ -71,13 +79,19 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         several: BTreeSet::new(),
         outside: BTreeSet::new(),
         scalars: BTreeMap::new(),
+        elements: BTreeMap::new(),
+        arrays: BTreeMap::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
     }
-    if l.habits.places != Places::Unknown {
+    if l.short {
+        pr.elements = if l.far { BTreeMap::new() } else { short::elements(s, &pr.vars) };
+        pr.arrays = short::arrays(s);
+    }
+    if l.habits.places != Places::Unknown || l.short {
         pr.scalars = scalars(p, s);
     }
     pr.file();
@@ -160,7 +174,7 @@ impl<'a> Printer<'a> {
 
     fn arg_type(&self, e: &Expr) -> Ty {
         match self.ty(e) {
-            t @ (Ty::Float(_) | Ty::Int(8, _)) => t,
+            t @ (Ty::Float(_) | Ty::Int(8, _) | Ty::Far) => t,
             t @ Ty::Int(1 | 2, _) if !matches!(e, Expr::Num(..)) => t,
             _ => INT,
         }
@@ -215,8 +229,8 @@ impl<'a> Printer<'a> {
                     if let Stmt::CopyAll(n, ..) = s {
                         copies.insert(*n);
                     }
-                    if let Stmt::CopyBytes(n, ..) = s {
-                        loose.insert(*n);
+                    if let Stmt::CopySteps(k, n, ..) = s {
+                        loose.insert((*k, *n));
                     }
                 });
             }
@@ -285,15 +299,16 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "#pragma intrinsic({n})");
             }
         }
-        for n in &loose {
-            let _ = writeln!(o, "{}struct B{n} {{ char b[{n}]; }};", self.named_apart(&format!("B{n}")));
+        for (k, n) in &loose {
+            let (name, of) = if *k == 1 { (format!("B{n}"), "char") } else { (format!("D{n}"), self.l.long) };
+            let _ = writeln!(o, "{}struct {name} {{ {of} w[{}]; }};", self.named_apart(&name), n / k);
         }
         for n in &copies {
             let _ = writeln!(
                 o,
                 "{}struct S{n} {{ {} }};",
                 self.named_apart(&format!("S{n}")),
-                if n.is_multiple_of(4) { format!("int w[{}];", n / 4) } else { format!("char b[{n}];") }
+                if n.is_multiple_of(self.l.int()) { format!("int w[{}];", n / self.l.int()) } else { format!("char b[{n}];") }
             );
         }
         for g in &data {
@@ -339,7 +354,7 @@ impl<'a> Printer<'a> {
                 // One that never comes back has to say so where the compiler doesn't know it.
                 let never = decls.iter().any(|d| !d.1.returns && self.p.known.get(&d.0.0) == Some(k));
                 let (before, after) = if never { self.l.never } else { ("", "") };
-                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, !self.l.visual));
+                let _ = writeln!(o, "{before}{}{after};", k.declared(self.l.size, self.l.long, self.l.never.1.contains("__attribute__")));
             }
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
@@ -489,10 +504,13 @@ impl<'a> Printer<'a> {
 
     /// The type of a local object that's a structure.
     fn object(&self, v: Var) -> Option<String> {
+        if self.arrays.contains_key(&v) {
+            return None;
+        }
         let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
         let k = self.points(&Expr::Local(v, 0))?;
         let l = self.layout(k)?;
-        if self.making || b % 4 != 0 || l.plain.is_some() || self.thing(v).is_some() {
+        if self.making || b % self.l.int() != 0 || l.plain.is_some() || self.thing(v).is_some() {
             return None;
         }
         if l.size() == b as i32 {
@@ -507,15 +525,18 @@ impl<'a> Printer<'a> {
     /// The type of a place on the stack that's one plain variable.
     fn single(&self, v: Var) -> Option<Ty> {
         let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
-        if self.l.visual || self.thing(v).is_some() {
+        if self.l.visual || self.thing(v).is_some() || self.arrays.contains_key(&v) {
             return None;
         }
         let known = self.points(&Expr::Local(v, 0)).and_then(|k| self.layout(k)).and_then(|l| l.plain);
-        known.or_else(|| (b == 4 && self.object(v).is_none()).then_some(INT)).filter(|t| t.size() == b)
+        known.or_else(|| (b == self.l.int() && self.object(v).is_none()).then_some(INT)).filter(|t| t.bytes(self.l.short) == b)
     }
 
     /// The layout a variable is declared as a pointer to.
     fn declared(&self, v: Var) -> Option<usize> {
+        if self.l.far {
+            return None;
+        }
         let slot = self.s.vars.get(v)?;
         let pointer = slot.ty.size() == self.l.word().size()
             && !slot.ty.is_float()
@@ -528,6 +549,12 @@ impl<'a> Printer<'a> {
     }
 
     fn var_type(&self, v: Var) -> String {
+        if self.s.far.contains(&v) {
+            return "char far *".into();
+        }
+        if let Some(t) = self.elements.get(&v) {
+            return format!("{} *", self.l.name(*t));
+        }
         self.declared(v).map_or_else(|| self.l.name(self.s.vars.get(v).map_or(INT, |s| s.ty)).to_string(), |l| self.star(l))
     }
 
@@ -544,7 +571,7 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
             Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
-            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s),
+            Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s, self.l.returns),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
                 if let Some((s, _, Some(to))) = self.lvalue(a)
                     && to == l
@@ -569,6 +596,12 @@ impl<'a> Printer<'a> {
 
     /// Memory at an address as a field: how it's written, its type, and what it points to.
     fn lvalue(&self, a: &Expr) -> Option<(String, Ty, Option<usize>)> {
+        // A structure's name says nothing of the segment, and an array has no fields.
+        if self.l.short
+            && (self.ty(a).size() == 8 || self.l.far && !matches!(a, Expr::Global(_)) || matches!(base(a), Expr::Local(v, _) if self.arrays.contains_key(v)))
+        {
+            return None;
+        }
         if let Expr::Global(g) = a
             && let Some(t) = self.scalars.get(g)
         {
@@ -596,7 +629,7 @@ impl<'a> Printer<'a> {
                 return None;
             }
             let Role::Object(b) = self.s.vars.get(*v)?.role else { return None };
-            self.object(*v).filter(|_| k + f.ty.size() as i32 <= b as i32)?;
+            self.object(*v).filter(|_| k + f.ty.bytes(self.l.short) as i32 <= b as i32)?;
             return Some((format!("{}.field_{k:x}", self.var(*v)), f.ty, f.to));
         }
         self.full(l);
@@ -822,6 +855,13 @@ impl<'a> Printer<'a> {
                     format!("T{n} a{}", k + 1)
                 }
                 None => {
+                    let far = v.is_some_and(|v| s.far.contains(&v));
+                    if far {
+                        return format!("char far *a{}", k + 1);
+                    }
+                    if let Some(t) = v.and_then(|v| self.elements.get(&v)) {
+                        return format!("{} *a{}", self.l.name(*t), k + 1);
+                    }
                     format!("{} a{}", self.arg(s.entry, k + usize::from(s.member), *t).map_or_else(|| self.l.name(*t).to_string(), |l| self.star(l)), k + 1)
                 }
             })
@@ -992,6 +1032,9 @@ impl<'a> Printer<'a> {
             all.sort_by_key(|v| self.place(*v));
             return all.into_iter().map(Some).collect();
         }
+        if self.l.short {
+            return self.in_order_short(used);
+        }
         let slot = |v: &Var| self.s.vars.get(*v);
         let size = |v: &Var| match slot(v).map(|s| &s.role) {
             Some(Role::Object(b)) => b.next_multiple_of(4) as i32,
@@ -1036,9 +1079,10 @@ impl<'a> Printer<'a> {
             let n = self.var(v);
             let _ = match slot.role {
                 Role::Param(_) => continue,
+                Role::Object(b) if let Some(t) = self.arrays.get(&v) => writeln!(self.out, "    {} {n}[{}];", self.l.name(*t), b / t.bytes(true)),
                 Role::Object(_) if let Some(t) = self.object(v) => writeln!(self.out, "    {t} {n};"),
                 Role::Object(_) if let Some(t) = self.single(v) => writeln!(self.out, "    {} {n};", self.l.name(t)),
-                Role::Object(b) if b % 4 == 0 => writeln!(self.out, "    int {n}[{}];", b / 4),
+                Role::Object(b) if b % self.l.int() == 0 => writeln!(self.out, "    int {n}[{}];", b / self.l.int()),
                 Role::Object(b) => writeln!(self.out, "    char {n}[{b}];"),
                 Role::Local => writeln!(self.out, "    {} {n};", self.var_type(v)),
                 Role::Rest => writeln!(self.out, "    {} {n};", if self.l.habits.next { "char *" } else { "__builtin_va_list" }),
@@ -1074,6 +1118,13 @@ impl<'a> Printer<'a> {
                 let t = self.set(s).unwrap_or_default();
                 self.line(depth, &format!("{t};"));
             }
+            Stmt::Store(t, a, e, _)
+                if self.l.short
+                    && let Some((o, by)) = own_change(e, &|x| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)) =>
+            {
+                let t = self.changed(&self.at(*t, a), o, by);
+                self.line(depth, &format!("{t};"));
+            }
             Stmt::Store(t, a, e, _) => {
                 let same = |x: &Expr| {
                     matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)
@@ -1095,8 +1146,9 @@ impl<'a> Printer<'a> {
                 };
                 self.line(depth, &t);
             }
-            Stmt::CopyBytes(n, a, b) => {
-                let t = format!("*(B{n} *){} = *(B{n} *){};", self.tight(a), self.tight(b));
+            Stmt::CopySteps(k, n, a, b) => {
+                let c = if *k == 1 { 'B' } else { 'D' };
+                let t = format!("*({c}{n} *){} = *({c}{n} *){};", self.tight(a), self.tight(b));
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
@@ -1194,6 +1246,14 @@ impl<'a> Printer<'a> {
     fn set(&self, s: &Stmt) -> Option<String> {
         let Stmt::Set(v, e) = s else { return None };
         let t = self.s.vars.get(*v).map_or(INT, |s| s.ty);
+        if self.s.far.contains(v) {
+            return Some(self.set_far(*v, e));
+        }
+        if self.l.short
+            && let Some(s) = self.set_short(*v, e)
+        {
+            return Some(s);
+        }
         let value = self.declared(*v).map_or_else(|| self.as_type(e, t), |l| self.ptr(e, l, 0));
         Some(format!("{} = {value}", self.var(*v)))
     }
@@ -1207,6 +1267,7 @@ impl<'a> Printer<'a> {
             (Expr::At(Ty::Float(4), a), Ty::Int(4, _)) => self.at(INT, a),
             (Expr::Var(_), Ty::Int(4, _)) if self.ty(e) == Ty::Float(4) => format!("*(int *)&{}", self.e(e, 20)),
             (Expr::Var(_), Ty::Float(4)) if matches!(self.ty(e), Ty::Int(4, _)) => format!("*(float *)&{}", self.e(e, 20)),
+            (e, Ty::Int(8, _)) if self.ty(e) == Ty::Far => format!("(long){}", self.tight(e)),
             (e, Ty::Int(8, _)) if self.l.wide && self.ty(e).is_float() => format!("({}){}", self.l.long, self.tight(e)),
             (e, Ty::Int(..)) if self.ty(e).is_float() => format!("(int){}", self.tight(e)),
             (e, Ty::Float(4)) if self.ty(e) == Ty::Float(8) && !matches!(e, Expr::Real(..)) => format!("(float){}", self.tight(e)),
@@ -1239,6 +1300,7 @@ impl<'a> Printer<'a> {
         match self.lvalue(a) {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
+            None if self.l.short => self.at_short(t, a),
             None => format!("*({} *){}", self.l.name(t), self.tight(a)),
         }
     }
@@ -1249,7 +1311,7 @@ impl<'a> Printer<'a> {
         match e {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
-            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
+            Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s, self.l.returns)), 11),
             Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
             Expr::Func(a) => wrap(format!("({word}){}", self.name_of(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
@@ -1259,7 +1321,10 @@ impl<'a> Printer<'a> {
                 let word = if own == Ty::Int(own.size(), false) { self.l.name(own) } else { word };
                 wrap(format!("({word}){}", self.var(*v)), 11)
             }
+            Expr::Var(v) if self.s.far.contains(v) => wrap(format!("(long){}", self.var(*v)), 11),
+            Expr::Var(v) if self.elements.contains_key(v) => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
+            Expr::Stepped(v, by) => self.stepped(*v, *by, rank),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
             Expr::Outer => "me".to_string(),
@@ -1308,10 +1373,28 @@ impl<'a> Printer<'a> {
                         self.e(x, r)
                     }
                 };
+                // As a number, being nothing is something these compilers work out with no jump
+                // only where it's asked this way.
+                if self.l.short
+                    && matches!(o, Bin::Eq | Bin::Ne)
+                    && matches!(**b, Expr::Num(0, _))
+                    && let Expr::Var(v) = &**a
+                    && self.var_type(*v).ends_with('*')
+                {
+                    return wrap(format!("{} {} 0", self.var(*v), o.text()), r);
+                }
+                if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
+                    return wrap(format!("!{}", self.tight(a)), 11);
+                }
+                // Half a number of two words is sixteen bits, thirty-two here.
+                if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {
+                    return wrap(format!("{} {} 16", self.e(a, r), o.text()), r);
+                }
                 wrap(format!("{} {} {}", side(a, ta, tb, r), o.text(), side(b, tb, ta, r + 1)), r)
             }
             // An address is written as this number anyway.
             Expr::Cast(t, a) if self.l.wide && *t == self.l.word() && a.is_address() => self.e(a, rank),
+            Expr::Cast(Ty::Far, a) => wrap(self.made_far(a), 11),
             Expr::Cast(t, a) => wrap(format!("({}){}", self.l.name(*t), self.tight(a)), 11),
             Expr::At(t, a) => {
                 if t.size() == self.l.word().size()
@@ -1389,8 +1472,10 @@ impl<'a> Printer<'a> {
             if let Who::At { at, .. } = &c.who
                 && let Some(known) = self.p.known.get(at)
             {
+                // Where addresses are far, near data's become so by themselves.
+                let a = if let (Expr::Cast(Ty::Far, x), true) = (a, self.l.far) { &**x } else { a };
                 return match (known.pointer(k), a) {
-                    (Some(_), Expr::Text(s, _)) => quoted(s),
+                    (Some(_), Expr::Text(s, _)) => quoted(s, self.l.returns),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),
                     (None, a) => self.as_type(a, known.takes(self.l.word().size()).get(k).copied().unwrap_or_else(|| self.arg_type(a))),
                 };
@@ -1482,7 +1567,7 @@ fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
         }
         for e in s.exprs() {
             e.each(&mut |e| {
-                if let Expr::Var(v) | Expr::Local(v, _) = e {
+                if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
                     out.insert(*v);
                 }
             });
@@ -1514,12 +1599,12 @@ fn real(v: f64, size: u32) -> String {
     s
 }
 
-fn quoted(s: &[u8]) -> String {
+/// `returns`: see [`Language::returns`].
+fn quoted(s: &[u8], returns: bool) -> String {
     let mut o = String::from("\"");
     for c in s {
         match c {
-            b'\n' => o.push_str("\\n"),
-            b'\r' => o.push_str("\\r"),
+            b'\n' | b'\r' => o.push_str(if (*c == b'\n') == returns { "\\r" } else { "\\n" }),
             b'\t' => o.push_str("\\t"),
             b'"' => o.push_str("\\\""),
             b'\\' => o.push_str("\\\\"),

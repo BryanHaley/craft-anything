@@ -86,8 +86,10 @@ impl Visual {
         let shapes = Shapes::new(&program, &HashMap::new());
         let list = program.functions.keys().copied().collect();
         let studied = Studied { program, shapes, list };
+        // The search has its own way to where branches meet.
+        let habits = Habits { leaves: false, ..language.habits };
         let destructors = if plus { Destructors::of(&studied) } else { Destructors::default() };
-        Self { studied, destructors, habits: language.habits }
+        Self { studied, destructors, habits }
     }
 
     /// The functions of the program's own that `entry` calls and that take arguments in registers

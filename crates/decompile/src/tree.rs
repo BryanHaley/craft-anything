@@ -1,6 +1,6 @@
 //! The source tree: what's printed as C and C++, and what the search changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -10,6 +10,8 @@ pub enum Ty {
     Int(u32, bool),
     Bool,
     Float(u32),
+    /// An address of two words, a segment and a place in it ([`crate::short`]).
+    Far,
 }
 
 pub const INT: Ty = Ty::Int(4, true);
@@ -19,7 +21,17 @@ impl Ty {
         match self {
             Self::Void => 0,
             Self::Bool => 1,
+            Self::Far => 8,
             Self::Int(n, _) | Self::Float(n) => n,
+        }
+    }
+
+    /// The bytes it has in memory; `short` when a word has two there and four here
+    /// ([`crate::short`]).
+    pub fn bytes(self, short: bool) -> u32 {
+        match self {
+            Self::Int(n, _) if short && n > 1 => n / 2,
+            t => t.size(),
         }
     }
 
@@ -30,6 +42,7 @@ impl Ty {
     pub fn name(self) -> &'static str {
         match self {
             Self::Void => "void",
+            Self::Far => "char far *",
             Self::Bool => "bool",
             Self::Int(1, true) => "char",
             Self::Int(1, false) => "unsigned char",
@@ -206,6 +219,8 @@ pub enum Expr {
     Assign(Box<Expr>, Box<Expr>),
     /// `v++`, or `v--`: what the place held before.
     Step(Box<Expr>, bool),
+    /// A variable's value, and then so much is added to it: `v++`.
+    Stepped(Var, i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,8 +259,8 @@ pub enum Stmt {
     Store(Ty, Expr, Expr, u32),
     /// So many bytes copied whole, as a structure is.
     CopyAll(u32, Expr, Expr),
-    /// The same for one that can start at any address.
-    CopyBytes(u32, Expr, Expr),
+    /// The same for one of bytes, or of numbers of eight bytes: how many bytes it's in steps of.
+    CopySteps(u32, u32, Expr, Expr),
     Do(Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Loop(Loop, Expr, Vec<Stmt>),
@@ -319,6 +334,10 @@ pub struct Source {
     pub top: i32,
     /// How far below the stack pointer the function was entered with each object starts.
     pub places: BTreeMap<Var, i32>,
+    /// The register each variable is in, for those that are in one.
+    pub homes: BTreeMap<Var, u32>,
+    /// Variables that are addresses of two words ([`crate::short`]).
+    pub far: BTreeSet<Var>,
     pub gives: Option<Ty>,
     pub member: bool,
     pub fast: bool,
@@ -364,7 +383,7 @@ impl Expr {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
-            Self::Var(v) => vars.get(*v).map_or(INT, |s| s.ty),
+            Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
             Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,
@@ -478,7 +497,7 @@ impl Stmt {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopySteps(_, _, a, b) => vec![a, b],
             Self::Return(e) => e.iter().collect(),
             _ => Vec::new(),
         }
@@ -487,7 +506,7 @@ impl Stmt {
     pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Self::Set(_, e) | Self::Do(e) | Self::If(e, ..) | Self::Loop(_, e, _) | Self::Switch(e, _) => vec![e],
-            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopyBytes(_, a, b) => vec![a, b],
+            Self::Store(_, a, b, _) | Self::CopyAll(_, a, b) | Self::CopySteps(_, _, a, b) => vec![a, b],
             Self::Return(e) => e.iter_mut().collect(),
             _ => Vec::new(),
         }

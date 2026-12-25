@@ -4,7 +4,7 @@
 use craft_anything_decompile::any::{Any, lifter};
 use craft_anything_decompile::image::{Image, Section};
 use craft_anything_decompile::laid::{Laid, Named};
-use craft_anything_decompile::language::{Habits, Language, PLAIN, TO_SIX, VISUAL};
+use craft_anything_decompile::language::{Habits, Language, PLAIN, Places, TO_SIX, VISUAL};
 
 const AT: u32 = 0x0040_1000;
 
@@ -185,9 +185,14 @@ fn where_the_code_is_says_nothing() {
 }
 
 fn mips(words: &[u32]) -> String {
+    with(words, Habits::default())
+}
+
+fn with(words: &[u32], habits: Habits) -> String {
     let l = lifter("mips").expect("a processor");
+    let language = Language { habits, ..PLAIN };
     let code = words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-    let any = Any::new(laid("mips", true, &code), None, PLAIN, &l).expect("a convention");
+    let any = Any::new(laid("mips", true, &code), None, language, &l).expect("a convention");
     any.decompile(&l).remove(0).text.expect("a source")
 }
 
@@ -226,6 +231,33 @@ fn a_jump_that_does_its_targets_first_instruction_goes_there() {
     let s = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x5460_fffd, 0x8c83_0000, RETURN, 0]);
     let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
     assert_eq!(s, plain);
+}
+
+/// A loop that counts bytes up to so many times four is one that counts to so many.
+#[test]
+fn a_counter_the_compiler_scaled_counts_by_one() {
+    // blez a1, end; move v0, zero; sll v1, a1, 2; L: addu t6, a0, v0; addiu v0, v0, 4; slt at, v0, v1; bne at, zero, L; sw zero, 0(t6); end: jr ra; nop
+    let s = mips(&[0x18a0_0007, 0x0000_1021, 0x0005_1880, 0x0082_7021, 0x2442_0004, 0x0043_082a, 0x1420_fffc, 0xadc0_0000, RETURN, 0]);
+    assert!(s.contains("< a2") && !s.contains("a2 * 4"), "{s}");
+}
+
+/// A counter cut to a byte each time it's counted on is a byte in the source.
+#[test]
+fn a_counter_cut_to_a_byte_is_one() {
+    // move v0, zero; L: addu t6, a0, v0; addiu v0, v0, 1; andi v0, v0, 255; bne v0, a1, L; sb zero, 0(t6); jr ra; nop
+    let code = [0x0000_1021, 0x0082_7021, 0x2442_0001, 0x3042_00ff, 0x1445_fffc, 0xa1c0_0000, RETURN, 0];
+    let s = with(&code, Habits { places: Places::Up, ..Habits::default() });
+    assert!(s.contains("unsigned char c") && !s.contains("& 255"), "{s}");
+}
+
+/// Names of the functions a compiler calls for fractions end alike whether they compare or convert.
+#[test]
+fn a_conversion_is_no_comparison() {
+    use craft_anything_decompile::helpers::helper;
+    let does = |n: &str| helper(n).map(|d| (d.order, d.gives));
+    assert_eq!(does("__extendsfdf2"), Some((false, 8)));
+    assert_eq!(does("__truncdfsf2"), Some((false, 4)));
+    assert!(does("__ltdf2").is_some_and(|d| d.0));
 }
 
 /// A call's result that is only left in a register isn't given to the next call too.
@@ -288,6 +320,84 @@ fn a_plain_function_has_no_signs() {
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
 }
 
+/// 16-bit x86 code, in the language of its compilers.
+fn short(code: &[u8]) -> String {
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    any.decompile(&l).remove(0).text.expect("a source")
+}
+
+/// A word is an `int` and an address takes one: `int f(int *a, int n)`.
+#[test]
+fn a_word_of_two_bytes_is_an_int() {
+    // push bp; mov bp, sp; mov bx, [bp+4]; mov ax, [bx+2]; add ax, [bp+6]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x5e, 0x04, 0x8b, 0x47, 0x02, 0x03, 0x46, 0x06, 0x5d, 0xc3]);
+    assert!(s.contains("int sub_") && s.contains("a1") && s.contains("a2") && !s.contains("a3"), "{s}");
+    assert!(!s.contains("short") && !s.contains("long"), "{s}");
+}
+
+/// Both halves of a number are one `long`: added, compared and given back.
+#[test]
+fn two_words_are_a_long() {
+    // push bp; mov bp, sp; mov ax, [bp+4]; mov dx, [bp+6]; add ax, [bp+8]; adc dx, [bp+10]; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 0x04, 0x8b, 0x56, 0x06, 0x03, 0x46, 0x08, 0x13, 0x56, 0x0a, 0x5d, 0xc3]);
+    assert!(s.contains("long sub_") && s.contains("return a1 + a2;"), "{s}");
+    // push bp; mov bp, sp; mov ax, [bp+6]; mov dx, [bp+4]; cmp ax, [bp+10]; jg L; jl M; cmp dx, [bp+8]; jae L;
+    // M: mov ax, 1; jmp E; L: xor ax, ax; E: pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, 0x8b, 0x56, 0x04, 0x3b, 0x46, 0x0a, 0x7f, 0x0c, 0x7c, 0x05, 0x3b, 0x56, 0x08, 0x73, 0x05, 0xb8, 0x01, 0x00, 0xeb,
+        0x02, 0x33, 0xc0, 0x5d, 0xc3,
+    ]);
+    assert!(s.contains("a1 < a2") || s.contains("a1 >= a2") || s.contains("a2 > a1"), "{s}");
+}
+
+/// An address with a segment is a `far` one, and what's read there isn't in near data.
+#[test]
+fn a_segment_makes_an_address_far() {
+    // push bp; mov bp, sp; les bx, [bp+4]; mov al, es:[bx+2]; mov ah, 0; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xc4, 0x5e, 0x04, 0x26, 0x8a, 0x47, 0x02, 0xb4, 0x00, 0x5d, 0xc3]);
+    assert!(s.contains("char far *a1") && !s.contains("a2"), "{s}");
+}
+
+/// What's added to a pointer before its old value is used is added right after: `*p++`.
+#[test]
+fn a_pointer_is_stepped_where_its_used() {
+    // push bp; mov bp, sp; push si; push di; mov si, [bp+4]; mov di, [bp+6];
+    // L: mov bx, di; inc di; mov al, [bx]; mov bx, si; inc si; mov [bx], al; or al, al; jne L; pop di; pop si; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x76, 0x04, 0x8b, 0x7e, 0x06, 0x8b, 0xdf, 0x47, 0x8a, 0x07, 0x8b, 0xde, 0x46, 0x88, 0x07, 0x0a, 0xc0, 0x75, 0xf2,
+        0x5f, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert_eq!(s.matches("++").count(), 2, "{s}");
+    assert!(s.starts_with("void") || s.contains("\nvoid"), "{s}");
+}
+
+/// A body right before its loop's test is more than the step of a `for`.
+#[test]
+fn a_loops_body_stays_in_it() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; jmp T; B: mov word [si], 0; inc si; inc si; T: cmp si, [bp+6]; jb B;
+    // pop si; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0xeb, 0x06, 0xc7, 0x04, 0x00, 0x00, 0x46, 0x46, 0x3b, 0x76, 0x06, 0x72, 0xf5, 0x5e, 0x5d, 0xc3]);
+    assert_eq!(s.matches("= 0;").count(), 1, "{s}");
+}
+
+/// A word is widened to be read, and what that put above it is nowhere in memory.
+#[test]
+fn a_word_has_nothing_above_it() {
+    // push bp; mov bp, sp; mov dx, [bp+4]; mov ax, dx; mov cx, dx; mov al, ah; mov dx, ax; mov al, dl; mov ah, cl; pop bp; ret
+    let l = lifter("x86-16").expect("a processor");
+    let code = [0x55, 0x8b, 0xec, 0x8b, 0x56, 0x04, 0x8b, 0xc2, 0x8b, 0xca, 0x8a, 0xc4, 0x8b, 0xd0, 0x8a, 0xc2, 0x8a, 0xe1, 0x5d, 0xc3];
+    let mut laid = laid("x86-16", false, &code);
+    laid.image.short = true;
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, ..PLAIN };
+    let any = Any::new(laid, None, language, &l).expect("a convention");
+    let text = any.decompile(&l).remove(0).text.unwrap_or_default();
+    assert!(!text.contains("(int *)&a1)[1]"), "{text}");
+}
+
 /// ARM's instructions done under a condition and its opposite are the two sides of one `if`.
 #[test]
 fn one_comparison_is_one_if() {
@@ -333,4 +443,23 @@ fn a_number_among_the_code_is_a_number() {
 
 fn words(all: &[u32], big: bool) -> Vec<u8> {
     all.iter().flat_map(|w| if big { w.to_be_bytes() } else { w.to_le_bytes() }).collect()
+}
+
+/// A pointer stepped first in a loop is stepped after what's read behind it.
+#[test]
+fn a_step_moved_to_the_end_is_after_the_last_look() {
+    // push bp; mov bp, sp; push si; mov si, [bp+4]; mov dx, [bp+6]; xor cx, cx; jmp T; B: add si, 2; add cx, [si-2];
+    // T: mov ax, dx; dec dx; or ax, ax; jne B; mov ax, cx; pop si; pop bp; ret
+    let code = [
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0x04, 0x8b, 0x56, 0x06, 0x33, 0xc9, 0xeb, 0x06, 0x83, 0xc6, 0x02, 0x03, 0x4c, 0xfe, 0x8b, 0xc2, 0x4a, 0x0b, 0xc0,
+        0x75, 0xf3, 0x8b, 0xc1, 0x5e, 0x5d, 0xc3,
+    ];
+    let l = lifter("x86-16").expect("a processor");
+    let mut laid = laid("x86-16", false, &code);
+    laid.image.short = true;
+    let habits = Habits { alone: true, ..PLAIN.habits };
+    let language = Language { long: "long", unsigned_long: "unsigned long", suffix: "L", short: true, habits, ..PLAIN };
+    let s = Any::new(laid, None, language, &l).expect("a convention").decompile(&l).remove(0).text.expect("a source");
+    let (step, look) = (s.find("a1++"), s.find("*a1"));
+    assert!(s.contains("*a1++") || s.contains("[-1]") || look < step, "{s}");
 }

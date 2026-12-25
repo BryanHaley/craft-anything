@@ -54,8 +54,19 @@ pub struct Habits {
     /// Memory read twice with nothing written between is read once, so one value used twice was
     /// written as read twice.
     pub rereads: bool,
-    /// After a call, a value is only ever in the result's register to be given back.
+    /// A variable is only brought back from the stack to the result's register to be given back.
     pub spares: bool,
+    /// Registers for what isn't a variable are taken in turn: see [`crate::numbered`].
+    pub numbers: bool,
+    /// Of the stores at the end through one pointer, the last, which is the last to need it, is done
+    /// at this place among them, counted from one. Zero when they keep their order.
+    pub last_store: u8,
+    /// What's worked out for addresses is found to be the same wherever it's written: `a[i]` twice
+    /// has one `i * 4`. Of two such products added in an address, the last is worked out first.
+    pub scales: bool,
+    /// Each variable is put in its place on the stack whenever it's set, so what never is was
+    /// written out where it's used, each time.
+    pub spelled: bool,
     /// A `return` in the middle goes its own way out, and what comes after doesn't wait for it.
     pub leaves: bool,
     /// A sum of two variables and a number is kept in the order it's written, the number last in
@@ -85,6 +96,8 @@ pub struct Habits {
     /// Looks at a file's own functions before their callers: what goes before one of them that's
     /// put in front ([`crate::seen::in_front`]).
     pub front: Option<&'static str>,
+    /// Every `return` has a way out of its own: what several ways bring to one is one expression.
+    pub alone: bool,
     /// Has no `__builtin_va_start` yet, only `__builtin_next_arg`.
     pub next: bool,
     /// `()` says a function takes nothing, as C has it since 2023: one called several ways goes by a
@@ -104,6 +117,10 @@ impl Habits {
         leaves: false,
         last: false,
         echoes: false,
+        numbers: false,
+        last_store: 0,
+        scales: false,
+        spelled: false,
         plain: false,
         names: &[],
         takes: false,
@@ -114,6 +131,7 @@ impl Habits {
         strict: false,
         own: Own::Nothing,
         front: None,
+        alone: false,
         next: false,
         bare: None,
     };
@@ -142,6 +160,13 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// An `int` and an address have two bytes, a `long` four: [`crate::short`] says what they are
+    /// before they're written.
+    pub short: bool,
+    /// An address has two words unless it says otherwise, as the larger memory models of DOS have it.
+    pub far: bool,
+    /// `\n` is what others write as `\r`, and the other way round.
+    pub returns: bool,
     pub habits: Habits,
 }
 
@@ -174,6 +199,9 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    short: false,
+    far: false,
+    returns: false,
     habits: Habits { takes: true, apart: "__declspec(noinline) ", ..Habits::NONE },
 };
 
@@ -190,6 +218,9 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    short: false,
+    far: false,
+    returns: false,
     habits: Habits::NONE,
 };
 
@@ -233,7 +264,22 @@ impl Language {
         out.join(", ")
     }
 
+    /// Bytes of an `int`.
+    pub fn int(&self) -> u32 {
+        if self.short { 2 } else { 4 }
+    }
+
     pub fn number(&self, v: i64, t: Ty) -> String {
+        if self.short {
+            return match t {
+                // Each half is a word with its sign above it.
+                Ty::Int(8, _) => format!("{}L", ((v >> 32 << 16) | v & 0xffff) as i32),
+                _ if v as i16 == i16::MIN || matches!(t, Ty::Int(4, false)) && v as i16 > 255 || matches!(t, Ty::Int(4, false)) && (v as i16) < 0 => {
+                    format!("0x{:x}", v as u16)
+                }
+                _ => (v as i16).to_string(),
+            };
+        }
         if t.size() == 8 {
             // The lowest has no way to be written whole.
             return if v == i64::MIN && !self.visual { format!("(-{}{1} - 1{1})", i64::MAX, self.suffix) } else { format!("{v}{}", self.suffix) };

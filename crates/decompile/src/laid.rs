@@ -109,6 +109,9 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
     if crate::omf::is(bytes) {
         return crate::omf::read(bytes);
     }
+    if crate::xcoff::is(bytes) {
+        return crate::xcoff::read(bytes).map(|l| vec![l]);
+    }
     if bytes.starts_with(&XBOX360) || FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
         return one(bytes).map(|l| vec![l]);
     }

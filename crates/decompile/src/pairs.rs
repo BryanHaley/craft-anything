@@ -1,7 +1,7 @@
 //! Numbers of eight bytes kept in two registers of four: the two halves are brought together, so
 //! that they're one value with one variable.
 
-use crate::copies::apart;
+use crate::copies::{From, apart};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode};
 use crate::shape::{Gives, Param, Target};
 use crate::ssa::{End, Id, Kind, Loc, Node, Ssa};
@@ -18,13 +18,15 @@ struct Pairs<'a> {
     /// Which register each argument's register is followed by, for one of two words.
     next: &'a [(u32, u32, bool)],
     made: HashMap<Halves, Id>,
+    zero: Id,
 }
 
 /// Bring them together everywhere. `next` pairs up the registers of arguments, and says which are
 /// surely one; `upper_first` when a fraction's upper half comes first in them all the same.
 pub fn join(s: &mut Ssa, big: bool, upper_first: bool, next: &[(u32, u32, bool)]) {
     let live = s.live();
-    let mut p = Pairs { s, big, upper_first, next, made: HashMap::new() };
+    let zero = s.number(0, 4, 0);
+    let mut p = Pairs { s, big, upper_first, next, made: HashMap::new(), zero };
     for id in (0..live.len()).filter(|k| live[*k]).map(|k| k as Id) {
         let n = p.s.node(id).clone();
         if p.s.resolve(id) == id && n.kind == Kind::Op(OpCode::Piece) && n.size == 8 {
@@ -36,9 +38,29 @@ pub fn join(s: &mut Ssa, big: bool, upper_first: bool, next: &[(u32, u32, bool)]
         }
     }
     p.stores();
-    p.passed();
+    if p.s.step == 1 {
+        p.passed();
+    }
     p.ends();
+    if p.s.step > 1 {
+        // What's known of a place once shows it everywhere.
+        p.stores();
+    }
     p.s.settle();
+}
+
+/// Whether two words can be the halves of one number, the upper first.
+pub fn fit(s: &mut Ssa, hi: Id, lo: Id) -> bool {
+    let zero = s.number(0, 4, lo);
+    Pairs { s, big: false, upper_first: false, next: &[], made: HashMap::new(), zero }.can((hi, lo), &mut HashSet::new()).is_some()
+}
+
+/// The one value of eight bytes that two are the halves of, the upper first, where they can be.
+pub fn one(s: &mut Ssa, hi: Id, lo: Id) -> Option<Id> {
+    let zero = s.number(0, 4, lo);
+    let mut p = Pairs { s, big: false, upper_first: false, next: &[], made: HashMap::new(), zero };
+    p.can((hi, lo), &mut HashSet::new())?;
+    Some(p.whole((hi, lo), lo))
 }
 
 /// Whether a value is worked on, or was worked out, as a fraction.
@@ -72,6 +94,11 @@ pub fn is_fraction(s: &Ssa, id: Id) -> bool {
 }
 
 impl Pairs<'_> {
+    /// How far apart in memory two halves are: the stack has more room ([`Ssa::step`]).
+    fn gap(&self, from: From) -> i64 {
+        if self.s.step > 1 && from != From::Stack { 2 } else { 4 }
+    }
+
     fn op(&self, id: Id) -> Option<(OpCode, Vec<Id>)> {
         let n = self.s.node(id);
         if let Kind::Op(o) = n.kind { Some((o, n.ins.iter().map(|i| self.s.resolve(*i)).collect())) } else { None }
@@ -81,29 +108,52 @@ impl Pairs<'_> {
     /// carry from the lower one, and the halves that go into it.
     fn split(&self, (hi, lo): Halves) -> Option<(OpCode, Halves, Halves)> {
         let (h, l) = (self.op(hi)?, self.op(lo)?);
+        if let Some(x) = self.negated(&h, &l) {
+            return Some((OpCode::Int(IntOp::Negate), x, x));
+        }
         let int = |o: &OpCode| if let OpCode::Int(i) = o { Some(*i) } else { None };
         let (oh, ol) = (int(&h.0)?, int(&l.0)?);
+        // Bits set in one half alone.
+        if self.s.step > 1 {
+            let sets = |o: IntOp| matches!(o, IntOp::Bitwise(BoolOp::Or | BoolOp::Xor));
+            if sets(oh) && self.s.constant(h.1[1]).is_some() && !sets(ol) {
+                return Some((h.0, (h.1[0], lo), (h.1[1], self.zero)));
+            }
+            if sets(ol) && self.s.constant(l.1[1]).is_some() && !sets(oh) {
+                return Some((l.0, (hi, l.1[0]), (self.zero, l.1[1])));
+            }
+        }
         if let (IntOp::Bitwise(a), IntOp::Bitwise(b)) = (oh, ol) {
             return (a == b && a != BoolOp::Negate).then(|| (l.0, (h.1[0], l.1[0]), (h.1[1], l.1[1])));
         }
         if oh != ol || !matches!(ol, IntOp::Add | IntOp::Subtract) {
             return None;
         }
+        // A number in an instruction is there each time it's looked at.
+        let same = |a: &[Id], b: &[Id]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x == y || self.s.step > 1 && self.s.constant(*x).is_some() && self.s.constant(*x) == self.s.constant(*y))
+        };
         // The carry is a comparison of the lower halves, widened.
         let carry = |id: Id| -> bool {
             let less = match self.op(id) {
                 Some((OpCode::Int(IntOp::Extension(_)), i)) => i[0],
                 _ => id,
             };
+            if let (IntOp::Add, Some((OpCode::Int(IntOp::Carry(IntSign::Unsigned)), i))) = (ol, self.op(less)) {
+                return same(&i, &l.1);
+            }
             let Some((OpCode::Int(IntOp::LessThan(IntSign::Unsigned)), i)) = self.op(less) else { return false };
-            if ol == IntOp::Add { i[0] == lo && l.1.contains(&i[1]) } else { i == l.1 }
+            if ol == IntOp::Add { i[0] == lo && l.1.contains(&i[1]) } else { same(&i, &l.1) }
         };
         let within = |rest: Id| self.op(rest).filter(|r| r.0 == h.0).map(|r| r.1);
         let (x, y) = (h.1[0], h.1[1]);
+        // With nothing but the carry for the upper half, there's a zero.
+        let alone = |x: Id| (self.s.step > 1).then(|| vec![x, self.zero]);
         let upper = if carry(y) {
-            within(x)
+            within(x).or_else(|| alone(x))
         } else if ol == IntOp::Add && carry(x) {
-            within(y)
+            within(y).or_else(|| alone(y))
         } else if ol == IntOp::Add {
             // `a + (b + carry)`
             [(x, y), (y, x)].into_iter().find_map(|(a, r)| {
@@ -120,6 +170,20 @@ impl Pairs<'_> {
             None
         }?;
         Some((l.0, (upper[0], l.1[0]), (upper[1], l.1[1])))
+    }
+
+    /// The halves that `neg hi; neg lo; sbb hi, 0` makes one number of.
+    fn negated(&self, h: &(OpCode, Vec<Id>), l: &(OpCode, Vec<Id>)) -> Option<Halves> {
+        let of = |x: &(OpCode, Vec<Id>)| (x.0 == OpCode::Int(IntOp::Negate)).then(|| x.1[0]);
+        let low = of(l)?;
+        // Or `neg lo; adc hi, 0; neg hi`.
+        let (high, carry) = match of(h) {
+            Some(x) => self.op(x).filter(|x| x.0 == OpCode::Int(IntOp::Add)).map(|x| (x.1[0], x.1[1]))?,
+            None => (of(&self.op(h.1[0])?).filter(|_| h.0 == OpCode::Int(IntOp::Subtract))?, *h.1.get(1)?),
+        };
+        let less = self.op(carry).filter(|x| matches!(x.0, OpCode::Int(IntOp::Extension(_))))?.1[0];
+        let (o, i) = self.op(less)?;
+        (o == OpCode::Int(IntOp::NotEqual) && i[0] == low && self.s.constant(i[1]) == Some(0)).then_some((high, low))
     }
 
     /// Whether the upper half comes first, by where each is; `None` when they don't lie as one
@@ -154,8 +218,10 @@ impl Pairs<'_> {
         }
         let ((a, j), (b, k)) = (apart(self.s, h.ins[0]), apart(self.s, l.ins[0]));
         let (from, to) = (h.at.min(l.at), h.at.max(l.at));
-        let quiet = |e: &Id| matches!(self.s.node(*e).kind, Kind::Load) || !(from..=to).contains(&self.s.node(*e).at);
-        a == b && self.first(j, k, 4).is_some() && self.s.blocks[h.block as usize].effects.iter().all(quiet)
+        // The lower half may be put back before the upper is looked at.
+        let back = |e: &Id| self.s.step > 1 && self.s.node(*e).kind == Kind::Store && apart(self.s, self.s.node(*e).ins[0]) == (a, j.min(k));
+        let quiet = |e: &Id| matches!(self.s.node(*e).kind, Kind::Load) || !(from..=to).contains(&self.s.node(*e).at) || back(e);
+        a == b && self.first(j, k, self.gap(a)).is_some() && self.s.blocks[h.block as usize].effects.iter().all(quiet)
     }
 
     /// Whether two halves can be one value, and whether something shows that they are.
@@ -227,7 +293,9 @@ impl Pairs<'_> {
             return true;
         }
         match (self.op(whole), self.op(lo)) {
-            (Some((OpCode::Int(IntOp::Extension(_)), i)), _) => i[0] == lo,
+            (Some((OpCode::Int(IntOp::Extension(k)), i)), low) => {
+                i[0] == lo || matches!(low, Some((OpCode::Int(IntOp::Extension(j)), x)) if (j == k || j == IntSign::Unsigned) && x[0] == i[0])
+            }
             (Some((OpCode::Piece, i)), _) => i[1] == lo,
             (Some((OpCode::Int(a), i)), Some((OpCode::Int(b), j))) => {
                 let simple = matches!(a, IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_));
@@ -291,6 +359,12 @@ impl Pairs<'_> {
             _ if self.signs(hi, lo) => self.s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![lo], 8, hi),
             _ => {
                 let Some((op, x, y)) = self.split(pair) else { return like };
+                if op == OpCode::Int(IntOp::Negate) {
+                    let a = self.whole(x, like);
+                    let new = self.s.derived(op, vec![a], 8, if h.at > l.at { hi } else { lo });
+                    self.made.insert(pair, new);
+                    return new;
+                }
                 let (a, b) = (self.whole(x, like), self.whole(y, like));
                 self.s.derived(op, vec![a, b], 8, if h.at > l.at { hi } else { lo })
             }
@@ -306,28 +380,59 @@ impl Pairs<'_> {
 
     /// Two halves stored next to each other are one value stored.
     fn stores(&mut self) {
+        let mut known: HashSet<(From, i64)> = HashSet::new();
+        for n in self.s.nodes.iter().filter(|n| self.s.step > 1 && n.size == 8 && matches!(n.kind, Kind::Load | Kind::Store)) {
+            known.insert(apart(self.s, n.ins[0]));
+        }
         for b in 0..self.s.blocks.len() {
             let mut k = 0;
             while k + 1 < self.s.blocks[b].effects.len() {
-                let (x, y) = (self.s.blocks[b].effects[k], self.s.blocks[b].effects[k + 1]);
+                // What's loaded between them is the upper half's own.
+                let loads = |j: &usize| self.s.step > 1 && self.s.node(self.s.blocks[b].effects[*j]).kind == Kind::Load;
+                let next = (k + 1..self.s.blocks[b].effects.len()).find(|j| !loads(j)).unwrap_or(k + 1);
+                if next >= self.s.blocks[b].effects.len() {
+                    break;
+                }
+                let (x, y) = (self.s.blocks[b].effects[k], self.s.blocks[b].effects[next]);
                 k += 1;
                 let (m, n) = (self.s.node(x).clone(), self.s.node(y).clone());
                 if m.kind != Kind::Store || n.kind != Kind::Store || self.s.node(m.ins[1]).size != 4 || self.s.node(n.ins[1]).size != 4 {
                     continue;
                 }
                 let ((p, i), (q, j)) = (apart(self.s, m.ins[0]), apart(self.s, n.ins[0]));
-                if p != q || (i - j).abs() != 4 {
+                if p != q || (i - j).abs() != self.gap(p) {
                     continue;
                 }
                 let (first, second) = if i < j { (&m, &n) } else { (&n, &m) };
-                let Some(pair) = self.sure(first.ins[1], second.ins[1]) else { continue };
+                let pair = self.sure(first.ins[1], second.ins[1]).or_else(|| {
+                    let pair = (second.ins[1], first.ins[1]);
+                    let shown = self.s.step > 1 && (known.contains(&(p, i.min(j))) || self.at_once((x, y), pair, i > j));
+                    (shown && self.can(pair, &mut HashSet::new()).is_some()).then_some(pair)
+                });
+                let Some(pair) = pair else { continue };
                 let v = self.whole(pair, y);
                 let to = first.ins[0];
                 self.s.nodes[y as usize].ins = vec![to, v];
                 self.s.nodes[y as usize].size = 8;
-                self.s.blocks[b].effects.remove(k - 1);
+                // Loads made whole may have moved it.
+                self.s.blocks[b].effects.retain(|e| *e != x);
             }
         }
+    }
+
+    /// Whether two words stored one after the other were one number to 16-bit code: both loaded
+    /// first, or a number written upper half first.
+    fn at_once(&self, (x, y): (Id, Id), (hi, lo): Halves, down: bool) -> bool {
+        let (h, l) = (self.s.node(hi), self.s.node(lo));
+        let first = self.s.node(x).at;
+        self.s.step > 1
+            && match (&h.kind, &l.kind) {
+                (Kind::Load, Kind::Load) => h.at < first && l.at < first,
+                // Two variables beside each other are cleared the same way.
+                (Kind::Const(_), Kind::Const(_)) => down && self.s.node(y).at > first && apart(self.s, self.s.node(x).ins[0]).0 != From::Stack,
+                (Kind::Gave(_), Kind::Gave(_)) => true,
+                _ => false,
+            }
     }
 
     /// The halves of the one number that two values next to each other surely are.

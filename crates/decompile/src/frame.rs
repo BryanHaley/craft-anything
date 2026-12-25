@@ -183,15 +183,34 @@ pub fn one_compare(body: &mut Vec<Stmt>) {
             _ => None,
         }
     }
+    // How many bytes the words are may be in a variable.
+    let mut sets: Vec<(Var, Expr)> = Vec::new();
+    each_stmt(body, &mut |x| {
+        if let Stmt::Set(v, e) = x {
+            sets.push((*v, e.clone()));
+        }
+    });
+    let mut done: BTreeSet<Var> = BTreeSet::new();
     each_expr_mut(body, &mut |e| {
         let Expr::Bin(Bin::Both, words, bytes) = e else { return };
         let (Some(a), Some(b)) = (call(words), call(bytes)) else { return };
         let Expr::Bin(Bin::And, n, three) = &b.args[2] else { return };
         let mut on = false;
         b.args[0].each(&mut |x| on |= *x == a.args[2]);
-        if **three == Expr::num(3) && in_words(&a.args[2], n) && on {
+        let mut from = sets.iter().filter(|s| Expr::Var(s.0) == a.args[2]);
+        let whole = if let (Some(s), None) = (from.next(), from.next()) { s.1.clone() } else { a.args[2].clone() };
+        if **three == Expr::num(3) && in_words(&whole, n) && on {
+            if let Expr::Var(v) = a.args[2] {
+                done.insert(v);
+            }
             a.args[2] = (**n).clone();
             *e = std::mem::replace(&mut **words, Expr::num(0));
         }
     });
+    each_expr(body, &mut |e| {
+        if let Expr::Var(v) = e {
+            done.remove(v);
+        }
+    });
+    each_body_mut(body, &mut |b| b.retain(|x| !matches!(x, Stmt::Set(v, _) if done.contains(v))));
 }
