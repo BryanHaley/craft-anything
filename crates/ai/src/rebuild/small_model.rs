@@ -1519,6 +1519,12 @@ pub(super) fn build_answer(
     // Neither held up. With the others out of the way, what failed is the answer's own.
     match (built, last) {
         (Built::Failed(_), Some(Built::Failed(why))) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+        // It compiled so, and broke another function: that is what is wrong with it, and not the
+        // clash its copies settled, which FDNY's sub_406220 was told of.
+        (Built::Failed(_), Some(Built::Scored { matched, out_of, difference, broke })) => {
+            let broke = broke.iter().map(|b| sm::without_own_copies(b, next.entry)).collect();
+            (Built::Scored { matched, out_of, difference, broke }, None)
+        }
         (built, _) => (built, None),
     }
 }
@@ -3400,7 +3406,7 @@ mod tests {
         };
         let names = ["sub_30".to_string(), "sub_30".to_string(), "sub_30".to_string()];
         // The other function matches only while the shared Str is as it was written for it.
-        let go = |code: &str, own_builds: bool| {
+        let go = |code: &str, own_builds: bool, breaks: bool| {
             let builds = std::cell::Cell::new(0);
             let call = |_: &str, _: Value| -> Result<ToolOutput, ToolError> {
                 builds.set(builds.get() + 1);
@@ -3408,10 +3414,10 @@ mod tests {
                 if h.contains("Str_in_sub_30") && !own_builds {
                     return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(3) : error C2065: 'q' in 'Str_in_sub_30'"})));
                 }
-                if !h.contains("class Str { int n; };") && !own_builds {
+                if !h.contains("class Str { int n; };") && (!own_builds || breaks) {
                     return Ok(ToolOutput::Value(json!({"built": false, "summary": "a.cpp(9) : error C2039: 'n'"})));
                 }
-                let other = if h.contains("class Str { int n; };") { 4 } else { 1 };
+                let other = if h.contains("class Str { int n; };") && !breaks { 4 } else { 1 };
                 Ok(ToolOutput::Value(
                     json!({"built": true, "functions": [{"entry": "0x30", "matched": 5, "out_of": 9}, {"entry": "0x10", "matched": other, "out_of": 4}]}),
                 ))
@@ -3423,14 +3429,17 @@ mod tests {
             (out.0, out.1, now, builds.get())
         };
         let code = "class Str { char *p; };\nint sub_30(Str *s) { return s != 0; }\n";
-        let (built, own, now, builds) = go(code, true);
+        let (built, own, now, builds) = go(code, true, false);
         assert!(matches!(&built, Built::Scored { matched: 5, broke, .. } if broke.is_empty()), "{built:?}");
         assert!(own.is_some_and(|c| c.contains("int sub_30(Str_in_sub_30 *s)")) && builds == 2);
         assert!(now.contains("class Str { int n; };") && now.contains("class Str_in_sub_30 { char *p; };"), "{now}");
-        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true);
+        let (built, own, _, builds) = go("int sub_30(void) { return 1; }\n", true, false);
         assert!(matches!(built, Built::Scored { .. }) && own.is_none() && builds == 1);
-        let (built, own, _, _) = go(code, false);
+        let (built, own, _, _) = go(code, false, false);
         assert!(matches!(&built, Built::Failed(why) if why.contains("C2065") && why.contains("'Str'")) && own.is_none(), "{built:?}");
+        // As written it doesn't compile, and with its own copies it breaks another: it is told that.
+        let (built, own, _, _) = go(code, true, true);
+        assert!(matches!(&built, Built::Scored { broke, .. } if !broke.is_empty()) && own.is_none(), "{built:?}");
     }
 
     /// An answer given again, whatever its comments and layout, isn't built again or counted: the
