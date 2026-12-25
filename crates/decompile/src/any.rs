@@ -144,6 +144,16 @@ impl Any {
         tree::each_body_mut(&mut source.body, &mut one_condition);
         tree::each_body_mut(&mut source.body, &mut given_at_once);
         picked_at_once(&mut source.body);
+        tree::each_body_mut(&mut source.body, &mut |b| {
+            for s in b {
+                if let Stmt::If(c, yes, no) = s
+                    && yes.is_empty()
+                    && !no.is_empty()
+                {
+                    *s = Stmt::If(c.clone().opposite(), std::mem::take(no), Vec::new());
+                }
+            }
+        });
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
@@ -350,7 +360,7 @@ fn uses(r: &Raised, v: Var) -> (usize, usize) {
     r.edges.values().for_each(|b| look(b));
     for b in &r.blocks {
         look(&b.body);
-        if let Out::If(e, ..) | Out::Switch(e, _) | Out::Return(Some(e)) = &b.out {
+        if let Out::If(e, ..) | Out::Switch(e, _) | Out::Pick(e, ..) | Out::Return(Some(e)) = &b.out {
             look(&[Stmt::Do(e.clone())]);
         }
     }

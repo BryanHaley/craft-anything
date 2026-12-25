@@ -413,6 +413,23 @@ impl Front {
             let mine = |r: &Option<Reg>, v: &Varnode| r.is_some_and(|r| inside(&r, v.offset as u32));
             o.out.is_some_and(|v| v.space == Space::Register && [Some(self.result), self.upper, self.float].iter().any(|r| mine(r, &v)))
         };
+        // In code as it was written, every jump to the end is a `return`.
+        if self.plain {
+            for k in 1..code.blocks.len() {
+                let end = s.blocks[k].end.clone();
+                if !matches!(end, End::Return { .. }) || !s.blocks[k].effects.is_empty() || code.ops[code.blocks[k].0.clone()].iter().any(result) || !s.blocks[k].phis.is_empty() {
+                    continue;
+                }
+                let jumps = |p: &usize| code.blocks.get(*p).is_some_and(|b| code.ops[b.0.end - 1].code == OpCode::Branch);
+                for p in s.blocks[k].preds.clone() {
+                    if s.blocks[k].preds.len() > 1 && matches!(s.blocks[p].end, End::To(_)) && jumps(&p) {
+                        s.blocks[p].succs.clear();
+                        s.blocks[p].end = end.clone();
+                        s.blocks[k].preds.retain(|x| *x != p);
+                    }
+                }
+            }
+        }
         loop {
             let found = (1..code.blocks.len()).find(|k| {
                 let b = &s.blocks[*k];

@@ -34,6 +34,8 @@ struct Printer<'a> {
     named: RefCell<BTreeSet<String>>,
     /// Functions used by a name that isn't a class's.
     outside: BTreeSet<u32>,
+    /// Data declared as the number it is.
+    scalars: BTreeMap<u32, Ty>,
     used: RefCell<BTreeMap<String, String>>,
     /// Member functions declared, by class.
     members: BTreeMap<String, String>,
@@ -65,14 +67,49 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         vars: BTreeMap::new(),
         named: RefCell::default(),
         outside: BTreeSet::new(),
+        scalars: BTreeMap::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
     }
+    if l.habits.places != Places::Unknown {
+        pr.scalars = scalars(p, s);
+    }
     pr.file();
     pr.out
+}
+
+/// The program's data that this function only reads and writes whole, as numbers of one size.
+fn scalars(p: &Program, s: &Source) -> BTreeMap<u32, Ty> {
+    let mut seen: BTreeMap<u32, (usize, usize, Option<Ty>)> = BTreeMap::new();
+    let mut whole = |a: u32, t: Ty| {
+        let e = seen.entry(a).or_insert((0, 0, Some(t)));
+        e.1 += 1;
+        if e.2.is_some_and(|x| x.size() != t.size() || x.is_float() != t.is_float()) {
+            e.2 = None;
+        }
+    };
+    let mut every: Vec<u32> = Vec::new();
+    each_expr(&s.body, &mut |e| match e {
+        Expr::At(t, a) if let Expr::Global(a) = **a => whole(a, *t),
+        Expr::Global(a) => every.push(*a),
+        _ => {}
+    });
+    each_stmt(&s.body, &mut |x| {
+        if let Stmt::Store(t, Expr::Global(a), ..) = x {
+            whole(*a, *t);
+        }
+    });
+    for a in every {
+        if let Some(e) = seen.get_mut(&a) {
+            e.0 += 1;
+        }
+    }
+    // Where some data is known to be small, the rest is known not to be.
+    let fits = |a: &u32| p.small.is_empty() || p.small.contains(a);
+    seen.into_iter().filter(|(a, (all, own, _))| all == own && fits(a)).filter_map(|(a, (.., t))| Some((a, t?))).collect()
 }
 
 fn key(who: &Who) -> Option<u32> {
@@ -255,6 +292,10 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
+            if let Some(t) = self.scalars.get(g) {
+                let _ = writeln!(o, "extern {} DAT_{g:08x};", self.l.name(*t));
+                continue;
+            }
             // Eight is the most any compiler takes for small unless it's told otherwise.
             let size = if self.p.small.contains(g) { "8" } else { "" };
             let _ = writeln!(o, "extern char DAT_{g:08x}[{size}];");
@@ -476,6 +517,11 @@ impl<'a> Printer<'a> {
 
     /// Memory at an address as a field: how it's written, its type, and what it points to.
     fn lvalue(&self, a: &Expr) -> Option<(String, Ty, Option<usize>)> {
+        if let Expr::Global(g) = a
+            && let Some(t) = self.scalars.get(g)
+        {
+            return Some((format!("DAT_{g:08x}"), *t, None));
+        }
         let from = base(a);
         if let Expr::Local(v, 0) = a
             && self.is_param(*v)

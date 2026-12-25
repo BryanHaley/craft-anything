@@ -44,6 +44,8 @@ pub enum Out {
     To(usize),
     If(Expr, usize, usize),
     Switch(Expr, Vec<usize>),
+    /// Where each number goes, and any other: a `switch` done with comparisons.
+    Pick(Expr, Vec<(i64, usize)>, usize),
     Return(Option<Expr>),
     Stop,
 }
@@ -66,6 +68,12 @@ pub struct Raised {
     pub blocks: Vec<Piece>,
     /// What to do on the way from one block to another, when it can't be done in either.
     pub edges: HashMap<(usize, usize), Vec<Stmt>>,
+    /// What's done at the end of a block though only one of the blocks after it needs it: that block
+    /// and the variable.
+    pub early: HashMap<usize, Vec<(usize, Var)>>,
+    /// Whether tests one after another are to be taken for a `switch`. The search for 32-bit Visual
+    /// C++ has its own ways to them.
+    pub picks: bool,
 }
 
 struct Raise<'a> {
@@ -86,6 +94,7 @@ struct Raise<'a> {
     floats: HashSet<Id>,
     choices: Choices,
     member: bool,
+    early: HashMap<usize, Vec<(usize, Var)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,12 +131,14 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         floats: HashSet::new(),
         choices,
         member: proto.convention == Convention::This,
+        early: HashMap::new(),
     };
     r.find_users();
     r.find_floats();
     r.decide();
     r.name(&proto);
     let (blocks, edges) = r.statements(gives);
+    let early = std::mem::take(&mut r.early);
     let params = r.arguments(&proto);
     let things = r.things(guard);
     let source = Source {
@@ -150,7 +161,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         left: Vec::new(),
         notes: BTreeMap::new(),
     };
-    Raised { source, blocks, edges }
+    Raised { source, blocks, edges, early, picks: s.code.is_empty() }
 }
 
 /// Decide what the function gives back, and drop what it doesn't.
@@ -750,6 +761,16 @@ impl<'a> Raise<'a> {
         }
     }
 
+    /// When the first of what a value is worked out from was read.
+    fn begun(&self, x: Id, depth: u32) -> Option<u32> {
+        let n = &self.s.nodes[x as usize];
+        match n.kind {
+            Kind::Load => n.ins.iter().filter_map(|i| self.begun(*i, depth + 1)).chain([n.at]).min(),
+            Kind::Op(_) if depth < 12 => n.ins.iter().filter_map(|i| self.begun(*i, depth + 1)).min(),
+            _ => None,
+        }
+    }
+
     /// Whether a value is worked out from another.
     fn needs(&self, x: Id, from: Id, depth: u32) -> bool {
         x == from || depth < 12 && self.s.nodes[x as usize].kind != Kind::Phi && self.s.nodes[x as usize].ins.iter().any(|i| self.needs(*i, from, depth + 1))
@@ -1311,6 +1332,14 @@ impl<'a> Raise<'a> {
             let widened = |e: &Expr, k: usize| e.ty(&self.vars).size() < self.node(n.ins[k]).size;
             let (x, y) = (widened(&a, 0), widened(&b, 1));
             let (a, b) = (if x { a } else { self.signed(a) }, if y { b } else { self.signed(b) });
+            // In code as it was written, what's first in it is worked out first.
+            if self.choices.habits.plain
+                && matches!(o, Bin::Lt | Bin::Le)
+                && let (Some(i), Some(j)) = (self.begun(n.ins[0], 0), self.begun(n.ins[1], 0))
+                && j < i
+            {
+                return Expr::bin(if o == Bin::Lt { Bin::Gt } else { Bin::Ge }, b, a);
+            }
             return Expr::bin(o, a, b);
         }
         if s == IntSign::Unsigned { Expr::bin(o, self.unsigned(a), self.unsigned(b)) } else { Expr::bin(o, self.signed(a), self.signed(b)) }
@@ -1356,7 +1385,7 @@ impl<'a> Raise<'a> {
         if !self.choices.habits.turns || !matches!(o, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) || a.ty(&self.vars).is_float() || b.ty(&self.vars).is_float() {
             return Expr::bin(o, a, b);
         }
-        let leaf = |e: &Expr| matches!(e, Expr::Var(_));
+        let leaf = |e: &Expr| matches!(e, Expr::Var(_)) || matches!(e, Expr::At(_, p) if matches!(**p, Expr::Local(_, 0)));
         if leaf(&a) && !leaf(&b) && !matches!(b, Expr::Num(..)) {
             // First only when something is done to it.
             let t = a.ty(&self.vars);
@@ -1592,6 +1621,9 @@ impl<'a> Raise<'a> {
                 // Where neither way minds what the other one sets, all are set together.
                 let agrees = |v: &Var, e: &Expr| both.iter().all(|(w, x)| w != v || x == e);
                 if self.s.apart && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
+                    if block.succs.len() > 1 {
+                        self.early.entry(b).or_default().extend(sets.iter().map(|s| (*t, s.0)));
+                    }
                     let new: Vec<_> = sets.into_iter().filter(|s| !both.contains(s)).collect();
                     both.extend(new);
                     continue;

@@ -25,6 +25,7 @@ pub mod narrow;
 pub mod object;
 pub mod pairs;
 pub mod pcode;
+pub mod picks;
 pub mod print;
 pub mod program;
 pub mod raise;
