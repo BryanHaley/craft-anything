@@ -1463,6 +1463,14 @@ pub fn parse_answer(c: &str, wanted: &[&str]) -> Result<Answer, String> {
         {
             renames.insert(name.to_string(), (at, text.clone()));
         }
+        // A function said to be `static` with no body here can't be compiled: a brief says so of one
+        // given its arguments in registers, and FDNY's models declared it so (sub_437710, thrice).
+        let bodiless = i.key.starts_with("decl ") && text.contains('(') && !text.contains(['{', '=']);
+        let own = all.iter().any(|d| d.kind == Kind::Definition && helper(d) && format!("decl {}", d.key) == i.key);
+        let text = match text.strip_prefix("static ") {
+            Some(plain) if bodiless && !own => plain.trim_start().to_string(),
+            _ => text,
+        };
         declarations.push((i.key.clone(), text));
     }
     let mut addresses: BTreeMap<String, u64> = identifiers(c).into_iter().filter_map(|w| address_in_name(w).map(|a| (w.to_string(), a))).collect();
@@ -3648,6 +3656,16 @@ mod tests {
         assert_eq!(h.matches("inline S::S(").count(), 3, "{h}");
         let (again, _) = merge_header(&h, &parse_answer(&answer("text"), &["sub_1000"]).unwrap().declarations);
         assert!(again.matches("inline S::S(").count() == 3 && again.contains("(char *)text"), "{again}");
+    }
+
+    /// A function declared `static` without its body is declared plainly; one with a body in the
+    /// answer, and a variable, stay as they are.
+    #[test]
+    fn a_static_declaration_without_a_body_is_a_plain_one() {
+        let c = "static int sub_2000(int a, char *b);\nstatic int help(int a);\nstatic int count;\nstatic int help(int a) { return a; }\nint sub_1000(int a) { return sub_2000(help(a), 0) + count; }\n";
+        let a = parse_answer(c, &["sub_1000"]).unwrap();
+        let kept: Vec<&str> = a.declarations.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(kept[..3], ["int sub_2000(int a, char *b);", "static int help(int a);", "static int count;"], "{kept:?}");
     }
 
     /// The program's other functions written out beside the one asked for are left out, a plain one
