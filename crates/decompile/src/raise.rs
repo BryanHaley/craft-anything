@@ -684,7 +684,9 @@ impl<'a> Raise<'a> {
                 User::End(b) => out.push((b, LAST)),
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
-                    if self.stands(n) { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
+                    // What a call is given is looked at when it's called, wherever it's written.
+                    let called = self.s.code.is_empty() && matches!(node.kind, Kind::Call(_));
+                    if self.stands(n) || called { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
         }

@@ -251,6 +251,16 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "#pragma intrinsic({n})");
             }
         }
+        for list in lists(self.s) {
+            each_expr(list, &mut |e| {
+                if let Expr::Bin(Bin::Shr, d, k) = e
+                    && self.l.wide
+                    && let Some((_, _, n)) = self.between(d, k)
+                {
+                    copies.insert(n as u32);
+                }
+            });
+        }
         for n in &copies {
             let _ = writeln!(
                 o,
@@ -774,6 +784,13 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The two addresses whose distance is shifted down to a number of things of a size.
+    fn between<'e>(&self, d: &'e Expr, k: &Expr) -> Option<(&'e Expr, &'e Expr, i64)> {
+        let (Expr::Bin(Bin::Sub, a, b), Expr::Num(k @ 1..=12, _)) = (d, k) else { return None };
+        let whole = |e: &Expr| matches!(self.ty(e), Ty::Int(8, true));
+        (whole(a) && whole(b) && (self.pointed(a).is_some() || self.pointed(b).is_some())).then_some((a, b, 1 << k))
+    }
+
     /// What a value written as a pointer points to.
     fn pointed(&self, e: &Expr) -> Option<usize> {
         match e {
@@ -1176,6 +1193,10 @@ impl<'a> Printer<'a> {
                     Un::No => "!",
                 };
                 wrap(format!("{s}{}", self.tight(a)), 11)
+            }
+            // How many of something lie between two addresses.
+            Expr::Bin(Bin::Shr, d, k) if self.l.wide && let Some((a, b, size)) = self.between(d, k) => {
+                format!("((S{size} *){} - (S{size} *){})", self.bare(a), self.bare(b))
             }
             // Addresses are compared as what they are: a compiler takes two for seldom the same.
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b)

@@ -40,19 +40,23 @@ struct Piece {
     size: i64,
 }
 
-/// How many bytes in a row from the lowest, when they leave no gap.
-fn run(l: &[Piece]) -> Option<i64> {
-    let start = l.iter().map(|p| p.to.1).min()?;
-    let mut parts: Vec<(i64, i64)> = l.iter().map(|p| (p.to.1, p.size)).collect();
-    parts.sort_unstable();
-    let mut end = start;
-    for (a, n) in parts {
-        if a > end {
-            return None;
+/// The stretches without a gap in them, each with how many bytes it has.
+fn runs(mut l: Vec<Piece>) -> Vec<(Vec<Piece>, i64)> {
+    l.sort_by_key(|p| p.to.1);
+    let mut out: Vec<(Vec<Piece>, i64)> = Vec::new();
+    for p in l {
+        match out.last_mut().filter(|(r, n)| p.to.1 <= r[0].to.1 + n) {
+            Some((r, n)) => {
+                *n = (*n).max(p.to.1 + p.size - r[0].to.1);
+                r.push(p);
+            }
+            None => {
+                let n = p.size;
+                out.push((vec![p], n));
+            }
         }
-        end = end.max(a + n);
     }
-    Some(end - start)
+    out
 }
 
 /// Join them, where a register wider than any number the language has is used.
@@ -96,16 +100,10 @@ pub fn join(s: &mut Ssa) {
         }
         let mut gone = vec![false; effects.len()];
         let mut new: HashMap<usize, Id> = HashMap::new();
-        for mut l in groups {
+        for (l, bytes) in groups.into_iter().flat_map(runs) {
             if !l.iter().any(|p| p.size >= 16) {
                 continue;
             }
-            // Smaller ones at the ends may be the source's own.
-            while run(&l).is_none() {
-                let Some(k) = l.iter().rposition(|p| p.size < 16) else { break };
-                l.remove(k);
-            }
-            let Some(bytes) = run(&l) else { continue };
             let first = l.iter().map(|p| p.load.unwrap_or(p.store).min(p.store)).min().unwrap_or(0);
             let last = l.iter().map(|p| p.store).max().unwrap_or(0);
             let ours = |k: usize| l.iter().any(|p| p.store == k || p.load == Some(k));

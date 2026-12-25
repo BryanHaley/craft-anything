@@ -52,6 +52,17 @@ fn looks(s: &Source) -> BTreeMap<Var, Looks> {
 
 /// Give those that are one number or address that type, and write them by their names.
 pub fn scalars(s: &mut Source) {
+    // An address to write to is no number there.
+    crate::tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            if let Stmt::Store(_, a, ..) = x
+                && let Expr::Cast(_, y) = a
+                && let Expr::Local(v, k) = **y
+            {
+                *a = Expr::Local(v, k);
+            }
+        }
+    });
     let mut to: BTreeMap<Var, Ty> = BTreeMap::new();
     for (v, l) in looks(s) {
         let room = match s.vars[v].role {

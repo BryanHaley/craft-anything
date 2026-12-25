@@ -21,7 +21,7 @@ pub enum Go {
     Stop,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Code {
     pub ops: Vec<Op>,
     /// Each block's operations, and how it ends; the entry's is the first.
@@ -185,9 +185,12 @@ impl Code {
                     _ => Go::Stop,
                 },
                 OpCode::BranchIndirect => match tables.get(&(o.addr as u32)) {
+                    Some(t) if t.len() == 1 => Go::To(first.get(&t[0]).copied()?),
                     Some(t) => Go::Table(t.iter().map(|a| first.get(a).copied()).collect::<Option<Vec<_>>>()?),
                     None => Go::Out(None),
                 },
+                // One that goes back to a place it put there itself is a jump.
+                OpCode::Return if tables.contains_key(&(o.addr as u32)) => first.get(tables[&(o.addr as u32)].first()?).copied().map(Go::To)?,
                 OpCode::Return => Go::Return,
                 OpCode::Call if stops(o, never) => Go::Stop,
                 _ => match next(k) {

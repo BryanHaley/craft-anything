@@ -410,7 +410,7 @@ impl Types {
                     }
                 }
                 // What's compared is of one kind.
-                Expr::Bin(Bin::Eq | Bin::Ne, a, b) if p.wide && a.ty(&s.vars).size() == g.word && b.ty(&s.vars).size() == g.word => {
+                Expr::Bin(Bin::Eq | Bin::Ne | Bin::Sub, a, b) if p.wide && a.ty(&s.vars).size() == g.word && b.ty(&s.vars).size() == g.word => {
                     let (a, b) = (g.of(a, s, &own), g.of(b, s, &own));
                     same(&mut inside, a, b);
                 }
@@ -675,7 +675,7 @@ fn counts(g: &mut Graph, p: &Program, s: &Source, own: &BTreeSet<u32>, out: &mut
         Stmt::Set(v, Expr::Bin(Bin::Add | Bin::Sub, a, b)) if **a == Expr::Var(*v) && matches!(**b, Expr::Num(..)) => note(g, &Expr::Var(*v)),
         Stmt::Store(t, a, e, _) if t.size() == word && !t.is_float() => {
             let there = Expr::At(*t, Box::new(a.clone()));
-            let up = matches!(e, Expr::Bin(Bin::Add | Bin::Sub, x, y) if **x == there && (matches!(**y, Expr::Num(..)) || number(y)));
+            let up = matches!(e, Expr::Bin(Bin::Add | Bin::Sub, x, y) if **x == there && matches!(**y, Expr::Num(..)));
             if number(e) || up {
                 note(g, &there);
             }
