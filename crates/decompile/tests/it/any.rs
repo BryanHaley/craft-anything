@@ -84,3 +84,13 @@ fn where_the_code_is_says_nothing() {
     let s = source("x86", false, &[0xe8, 0, 0, 0, 0, 0x59, 0x8b, 0x44, 0x24, 0x04, 0xc3]);
     assert!(s.contains("return a1;") && !s.contains("sub_00401005"), "{s}");
 }
+
+/// A call's result that is only left in a register isn't given to the next call too.
+#[test]
+fn a_call_is_written_once() {
+    // push rbx; mov rbx, rdi; call +0x100; mov rdi, rbx; call +0x100; pop rbx; ret
+    let code = [0x53, 0x48, 0x89, 0xfb, 0xe8, 0, 1, 0, 0, 0x48, 0x89, 0xdf, 0xe8, 0, 1, 0, 0, 0x5b, 0xc3];
+    let s = source("x64", false, &code);
+    let body = s.split_once('{').map_or("", |b| b.1);
+    assert_eq!(body.matches("sub_").count(), 2, "{s}");
+}

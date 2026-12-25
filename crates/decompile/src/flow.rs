@@ -174,9 +174,12 @@ impl Code {
                     _ => Go::Stop,
                 },
                 OpCode::BranchIndirect => match tables.get(&(o.addr as u32)) {
+                    Some(t) if t.len() == 1 => Go::To(first.get(&t[0]).copied()?),
                     Some(t) => Go::Table(t.iter().map(|a| first.get(a).copied()).collect::<Option<Vec<_>>>()?),
                     None => Go::Out(None),
                 },
+                // One that goes back to a place it put there itself is a jump.
+                OpCode::Return if tables.contains_key(&(o.addr as u32)) => first.get(tables[&(o.addr as u32)].first()?).copied().map(Go::To)?,
                 OpCode::Return => Go::Return,
                 OpCode::Call if stops(o, never) => Go::Stop,
                 _ => match next(k) {
@@ -233,6 +236,7 @@ impl Code {
 
 /// The blocks as the later stages take them, with nothing in them yet.
 pub fn blocks(code: &Code) -> Vec<Block> {
+    let mut starts = HashSet::new();
     let mut out: Vec<Block> = code
         .blocks
         .iter()
@@ -243,7 +247,11 @@ pub fn blocks(code: &Code) -> Vec<Block> {
                 Go::Table(t) => t.clone(),
                 _ => Vec::new(),
             };
-            let start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            // A block there are several of has a name for each.
+            let mut start = code.ops.get(r.start).map_or(0, |o| o.addr as u32);
+            while !starts.insert(start) {
+                start = start.wrapping_add(0x1000_0000);
+            }
             Block { start, code: 0..0, preds: Vec::new(), succs, effects: Vec::new(), phis: Vec::new(), end: End::Stop }
         })
         .collect();

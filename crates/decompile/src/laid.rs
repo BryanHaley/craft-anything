@@ -17,6 +17,8 @@ const BASE: u32 = 0x0040_1000;
 pub struct Fix {
     pub at: u32,
     pub form: Form,
+    /// The format's own number for this kind of relocation.
+    pub kind: u32,
     /// What it is to: a symbol's name, or none for a place in the file that has no name of its own.
     pub name: Option<String>,
     /// The symbol's address here, and how far past it.
@@ -285,7 +287,7 @@ fn find_fixes(
                 }
             }
         }
-        l.fixes.insert(at, Fix { at, form, name, symbol, add, slot });
+        l.fixes.insert(at, Fix { at, form, kind, name, symbol, add, slot });
     }
     Ok(())
 }

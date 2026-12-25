@@ -157,6 +157,35 @@ impl Maker {
         out
     }
 
+    /// Link objects into a program, or a shared library: what the linker said, when it made none.
+    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], work: &Path) -> Result<Vec<u8>, String> {
+        let Some(line) = &self.link else { return Err("its description has no linker".into()) };
+        let dir = work.join(format!("k{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let names: Vec<String> = (0..objects.len()).map(|k| format!("u{k}.o")).collect();
+        for (n, o) in names.iter().zip(objects) {
+            std::fs::write(dir.join(n), o).map_err(|e| e.to_string())?;
+        }
+        let here = if self.is_linux() { Self::apart(&dir) } else { dir.display().to_string().replace('\\', "/") };
+        let mut args = Vec::new();
+        for a in line {
+            match a.as_str() {
+                "{objs}" => args.extend(names.clone()),
+                "{flags}" => args.extend(flags.iter().cloned()),
+                a => args.push(self.fill(a, &here).replace("{out}", "uout.o")),
+            }
+        }
+        if shared {
+            // The compiler's driver comes first; what follows is the linker's.
+            args.push(if self.id.starts_with("msvc") { "/LD".into() } else { "-shared".into() });
+        }
+        let commands = [vec![args]];
+        let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
+        let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
     fn here(&self, dir: &Path, commands: &[Vec<Vec<String>>]) -> Vec<String> {
         use rayon::prelude::*;
         let path = std::env::var("PATH").unwrap_or_default();
