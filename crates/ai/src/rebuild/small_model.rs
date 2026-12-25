@@ -583,7 +583,10 @@ pub(super) fn session(
             messages.push(Msg::user_text(format!("{}\n\nNow answer with the function's source.", look_up(&name))));
             continue;
         }
-        let code = code_block(&text);
+        // Source cut off at the limit is no source: half of FDNY's sub_465b90 was built, and its
+        // model told that it "holds no function definition".
+        let open = r.stop == crate::model::StopReason::MaxTokens && text.matches("```").count() % 2 == 1;
+        let code = code_block(&text).filter(|_| !open);
         if code.is_some() {
             lookups = 0;
         }
@@ -600,9 +603,12 @@ pub(super) fn session(
                 1 if !model.keeps_thinking_level() => crate::agent::less_thinking(Some(level.unwrap_or(effort))).or(Some(crate::model::Effort::None)),
                 _ => Some(crate::model::Effort::None),
             };
-            (wait.say)(format!("Small model mode: {}'s answer ran out of room before any source, so it was asked again, to answer straight away.", wait.name));
+            (wait.say)(format!(
+                "Small model mode: {}'s answer ran out of room before its source was whole, so it was asked again, to answer straight away.",
+                wait.name
+            ));
             messages.push(Msg::user_text(format!(
-                "That answer ran out of room before it had any source. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
+                "That answer ran out of room before its source was whole. Think less this time: answer straight away with the function's source in one ```{fence} block, the declarations it needs, then its definition."
             )));
             continue;
         }
@@ -697,7 +703,7 @@ pub(super) fn session(
                 // Told there was no block in it, FDNY's Qwen4 wasn't told why its lookup went unanswered.
                 format!("{}\n\nThat was the last lookup before your next answer.", look_up(&name))
             } else if cut_off {
-                "That answer ran out of room before it had any source again.".to_string()
+                "That answer ran out of room before its source was whole again.".to_string()
             } else {
                 format!("There's no ```{fence} block in that answer.")
             };
@@ -2759,8 +2765,9 @@ mod tests {
             self.efforts.lock().unwrap_or_else(PoisonError::into_inner).push(req.reasoning);
             assert!(req.tools.is_empty(), "a session offers no tools");
             let text = if self.answers.is_empty() { "nothing".to_string() } else { self.answers.remove(0) };
-            // An empty answer is one cut off at the token limit while still thinking.
-            let stop = if text.is_empty() { StopReason::MaxTokens } else { StopReason::EndTurn };
+            // An empty answer is one cut off at the token limit while still thinking, and one whose
+            // fence isn't closed is cut off in its source.
+            let stop = if text.is_empty() || text.matches("```").count() % 2 == 1 { StopReason::MaxTokens } else { StopReason::EndTurn };
             Ok(TurnResult {
                 message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text }] },
                 stop,
@@ -2944,12 +2951,13 @@ mod tests {
         assert!(told[1].contains("C2065") && told[2].contains("7 of 10") && told[2].contains("leave"), "{told:?}");
     }
 
-    /// An answer cut off at the token limit before any C is asked for again without using up one
-    /// of the session's answers, a couple of times.
+    /// An answer cut off at the token limit, before any C or partway through it, is asked for again
+    /// without using up one of the session's answers, a couple of times; half a C isn't built.
     #[test]
     fn an_answer_cut_off_before_its_c_doesnt_use_up_an_answer() {
         let mut build = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
-        let (ended, seen) = run(vec![String::new(), String::new(), c("int f(void) { return 1; }")], 1, &mut build);
+        let half = "```c\nint g(void);\nint f(void) { return".to_string();
+        let (ended, seen) = run(vec![String::new(), half, c("int f(void) { return 1; }")], 1, &mut build);
         assert!(ended.matched && ended.answers == 1, "{ended:?}");
         assert!(seen[1].last().unwrap().text().contains("ran out of room") && ended.ran_out);
         let mut never = |_: Which, _: &str| Built::Scored { matched: 10, out_of: 10, difference: None, broke: Vec::new() };
