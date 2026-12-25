@@ -143,6 +143,8 @@ pub struct Ssa {
     pub zeroed: BTreeSet<i32>,
     /// A comparison is an instruction of its own: a difference that's looked at was worked out.
     pub apart: bool,
+    /// The stack pointer's value at the entry.
+    pub top: i32,
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
     pub moved: Vec<Id>,
@@ -283,6 +285,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             guarded: false,
             zeroed: BTreeSet::new(),
             apart: false,
+            top: 0,
             kept: BTreeMap::new(),
             moved: Vec::new(),
         };
@@ -716,6 +719,9 @@ impl Ssa {
                     (BoolOp::Or, Some(c)) if c == full => return b.into(),
                     _ => {}
                 }
+                if o == BoolOp::And && cb == Some(1) && self.apart && let Some(x) = self.bit_of(a, 0, 0) {
+                    return Some(if size == 1 { x } else { self.derived(OpCode::Int(IntOp::Extension(Unsigned)), vec![x], size, id) });
+                }
                 if o == BoolOp::And
                     && let Some(c) = cb
                 {
@@ -794,6 +800,44 @@ impl Ssa {
                 Kind::Op(OpCode::Int(IntOp::Negate)) => sub(self, 0),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The condition that's kept in one bit of a value, among others: a processor with a register for
+    /// what comparisons of fractions gave does that.
+    fn bit_of(&self, x: Id, k: u64, depth: u32) -> Option<Id> {
+        let n = self.node(x);
+        let ins = |k: usize| n.ins.get(k).map(|i| self.resolve(*i));
+        let c = ins(1).and_then(|i| self.constant(i));
+        if k == 0 && self.is_bool(x) {
+            return Some(x);
+        }
+        if depth > 8 {
+            return None;
+        }
+        let Kind::Op(o) = &n.kind else { return None };
+        match (o, c) {
+            (OpCode::Subpiece, Some(c)) => self.bit_of(ins(0)?, k + 8 * c, depth + 1),
+            (OpCode::Int(IntOp::Extension(IntSign::Unsigned)), _) => self.bit_of(ins(0)?, k, depth + 1),
+            (OpCode::Int(IntOp::ShiftRight(IntSign::Unsigned)), Some(c)) => self.bit_of(ins(0)?, k + c, depth + 1),
+            (OpCode::Int(IntOp::ShiftLeft), Some(c)) => self.bit_of(ins(0)?, k.checked_sub(c)?, depth + 1),
+            (OpCode::Int(IntOp::Bitwise(BoolOp::And)), Some(c)) if c >> k & 1 == 1 => self.bit_of(ins(0)?, k, depth + 1),
+            (OpCode::Int(IntOp::Bitwise(BoolOp::Or)), _) => {
+                let clear = |x: Id| {
+                    let m = self.node(x);
+                    m.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) && self.constant(m.ins[1]).is_some_and(|c| c >> k & 1 == 0)
+                        || self.constant(x).is_some_and(|c| c >> k & 1 == 0)
+                };
+                let (a, b) = (ins(0)?, ins(1)?);
+                if clear(a) {
+                    self.bit_of(b, k, depth + 1)
+                } else if clear(b) {
+                    self.bit_of(a, k, depth + 1)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

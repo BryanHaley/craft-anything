@@ -241,6 +241,11 @@ impl Pairs<'_> {
             }
         };
         self.made.insert(pair, new);
+        // What an argument's halves are used for alone is a part of it.
+        if matches!(h.kind, Kind::Entry(_)) {
+            let (low, high) = (self.s.piece_of(new, 0, 4, new), self.s.piece_of(new, 4, 4, new));
+            (self.s.moved[lo as usize], self.s.moved[hi as usize]) = (low, high);
+        }
         new
     }
 

@@ -56,7 +56,7 @@ fn one(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: &
     };
     let ido = maker.family == "ido" || maker.id.starts_with("ido");
     let gcc = maker.id.contains("gcc") || maker.id.contains("egcs") || maker.id.starts_with("psyq") || maker.id.contains("clang");
-    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
+    let language = Language { habits: Habits { tails: gcc && !flags.iter().any(|f| f == "-O0"), turns: ido, counts: ido, places: ido, reverses: gcc && !maker.id.contains("clang") && !flags.iter().any(|f| f == "-O0" || f == "-O1") }, ..language };
     let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
@@ -130,6 +130,8 @@ fn link(maker: &Maker, original: &Laid, bytes: &Vec<u8>, flags: &[String], out: 
 }
 
 fn main() {
+    // One sample's work may start another's on the same stack.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [manifest, out, flags, samples @ ..] = &args[..] else {
         eprintln!("samples <manifest.json> <out folder> \"<flags>\" <sample>...");

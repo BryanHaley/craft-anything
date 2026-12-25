@@ -224,7 +224,13 @@ impl Front {
                 let known = protos.get(&f.entry).map_or(Gives::Nothing, |p| p.gives);
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
                 self.split_returns(&mut out.ssa, &code);
-                crate::copies::join(&mut out.ssa, self.abi, &self.through(&code));
+                crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
+                // A lone number that may start anywhere has no type in the language.
+                let live = out.ssa.live();
+                let left = out.ssa.nodes.iter().enumerate().find(|(k, n)| live[*k] && matches!(n.kind, Kind::Load | Kind::Store) && n.size >= 4 && code.loose.contains(&n.addr));
+                if let Some((_, n)) = left {
+                    out.odd.get_or_insert(format!("a number that isn't at a multiple of its size at {:x}", n.addr));
+                }
                 crate::narrow::narrow(&mut out.ssa);
                 crate::induction::index(&mut out.ssa, &code);
                 return Some(out);
@@ -283,6 +289,7 @@ impl Front {
                 guarded: false,
                 zeroed: BTreeSet::new(),
                 apart: self.abi.apart,
+                top: self.base(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
             };
@@ -431,19 +438,34 @@ impl Front {
     /// that nothing else uses, or that it put there from another only for this.
     fn gives_back(&self, b: &Built, protos: &BTreeMap<u32, Proto>) -> Gives {
         let s = &b.ssa;
-        let mut bare = s.clone();
-        let zero = bare.number(0, 4, 0);
         let (mut whole, mut real) = (Vec::new(), Vec::new());
-        for (k, x) in bare.blocks.iter_mut().enumerate() {
+        for (k, x) in s.blocks.iter().enumerate() {
             if let End::Return { eax, st0, .. } = x.end {
                 whole.push((eax, k));
                 real.push((st0, k));
-                x.end = End::Return { eax: zero, edx: zero, st0: zero };
             }
         }
-        let live = bare.live();
+        // What's needed when neither is given back, or, where the registers for fractions are apart
+        // from the others, when only the other one is.
+        let without = |both: bool, float: bool| {
+            let mut bare = s.clone();
+            let zero = bare.number(0, 4, 0);
+            for x in &mut bare.blocks {
+                if let End::Return { eax, edx, st0 } = x.end {
+                    x.end = match (both, float) {
+                        (true, _) => End::Return { eax: zero, edx: zero, st0: zero },
+                        (_, true) => End::Return { eax, edx, st0: zero },
+                        _ => End::Return { eax: zero, edx: zero, st0 },
+                    };
+                }
+            }
+            bare.live()
+        };
+        let apart = self.abi.apart && s.regs.st0 < NOWHERE;
+        let lives = [without(!apart, false), without(!apart, true)];
         let look = |mut todo: Vec<(Id, usize)>, float: bool| -> Option<u32> {
             let copied = |k: &usize| !float && b.copied.contains(k);
+            let live = &lives[usize::from(float)];
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
             while let Some((id, k)) = todo.pop() {
                 let id = s.resolve(id);
@@ -494,7 +516,8 @@ impl Front {
             }
             some.then_some(size)
         };
-        let whole = look(whole, false);
+        let worked = real.iter().any(|(v, _)| matches!(s.node(*v).kind, Kind::Op(OpCode::Float(_))));
+        let whole = if apart && worked { look(real.clone(), true).map_or_else(|| look(whole, false), |_| None) } else { look(whole, false) };
         // Both halves of one number.
         if whole.is_some() && self.upper.is_some() && self.abi.word == 4 && self.abi.apart && halves(s) {
             return Gives::Long;

@@ -135,6 +135,7 @@ impl Any {
         }
         tree::each_body_mut(&mut source.body, &mut one_condition);
         tree::each_body_mut(&mut source.body, &mut given_at_once);
+        picked_at_once(&mut source.body);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
@@ -329,7 +330,9 @@ fn part_tails(r: &mut Raised) {
 fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
     let b = &r.blocks[k];
     let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
-    if b.preds.len() < 2 || b.preds.contains(&k) {
+    // Two ways that only make a number to pass on may well be a variable with that number.
+    let least = if matches!(first, Stmt::Store(..)) { 2 } else { 3 };
+    if b.preds.len() < least || b.preds.contains(&k) {
         return None;
     }
     let mut read = BTreeSet::new();
@@ -487,6 +490,31 @@ fn has(e: &Expr, v: Var) -> bool {
     found
 }
 
+/// `v = e; switch (v) ...` where nothing else looks at `v`.
+fn picked_at_once(body: &mut Vec<Stmt>) {
+    let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
+    tree::each_expr(body, &mut |e| {
+        if let Expr::Var(v) | Expr::Local(v, _) = e {
+            *reads.entry(*v).or_default() += 1;
+        }
+    });
+    tree::each_body_mut(body, &mut |b| {
+        let mut k = 0;
+        while k + 1 < b.len() {
+            let (before, rest) = b.split_at_mut(k + 1);
+            if let (Some(Stmt::Set(v, e)), Some(Stmt::Switch(x, _))) = (before.last(), rest.first_mut())
+                && *x == Expr::Var(*v)
+                && reads.get(v) == Some(&1)
+            {
+                *x = e.clone();
+                b.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    });
+}
+
 /// `v = a && b; return v;`
 fn given_at_once(b: &mut Vec<Stmt>) {
     if let [.., Stmt::Set(v, e), Stmt::Return(Some(Expr::Var(w)))] = b.as_slice()
@@ -505,6 +533,22 @@ fn whole_loops(b: &mut Vec<Stmt>) {
     while k < b.len() {
         let (before, rest) = b.split_at_mut(k);
         k += 1;
+        // One that starts where its test holds has no need of a test in front.
+        if let Some(Stmt::Loop(kind @ Loop::Do, Expr::Bin(o, x, n), body)) = rest.first_mut()
+            && let (Expr::Var(v), Expr::Num(n, _)) = (&**x, &**n)
+            && matches!(body.last(), Some(Stmt::Set(w, _)) if w == v)
+            && let Some(first) = before.iter().rev().find_map(|s| if let Stmt::Set(w, Expr::Num(c, _)) = s { (w == v).then_some(*c) } else { None })
+            && match o {
+                Bin::Lt => first < *n,
+                Bin::Le => first <= *n,
+                Bin::Gt => first > *n,
+                Bin::Ge => first >= *n,
+                Bin::Ne => first != *n,
+                _ => false,
+            }
+        {
+            *kind = Loop::For;
+        }
         let Some(Stmt::If(c, yes, no)) = rest.first_mut() else { continue };
         // What sets the counter may be past the test that skips the loop.
         let (inner, mut set) = match yes.as_mut_slice() {

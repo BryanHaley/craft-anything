@@ -103,7 +103,7 @@ fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) 
 
 /// Join them, where a register wider than any number the language has is used, or where the order
 /// they're done in says so.
-pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>) {
+pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>, loose: &BTreeSet<u32>) {
     let mut users: HashMap<Id, u32> = HashMap::new();
     let live = s.live();
     for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
@@ -170,6 +170,9 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>) {
             let n = s.node(effects[last]).clone();
             let id = s.raw(Kind::Text(text), vec![to, mid, size], 0, n.addr, n.block);
             s.nodes[id as usize].at = n.at;
+            if l.iter().any(|p| loose.contains(&s.node(effects[p.store]).addr)) {
+                s.nodes[id as usize].size = 1;
+            }
             for p in &l {
                 gone[p.store] = true;
                 if let Some(k) = p.load {

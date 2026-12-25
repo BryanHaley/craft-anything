@@ -142,7 +142,7 @@ impl<'a> Printer<'a> {
         let mut calls: Vec<(Call, Vec<Ty>)> = Vec::new();
         let (mut data, mut code) = (BTreeSet::new(), BTreeSet::new());
         let mut named: BTreeSet<&'static str> = BTreeSet::new();
-        let mut copies = BTreeSet::new();
+        let (mut copies, mut loose) = (BTreeSet::new(), BTreeSet::new());
         let mut made = BTreeMap::new();
         let main = self.s;
         for source in self.sources() {
@@ -172,6 +172,9 @@ impl<'a> Printer<'a> {
                 each_stmt(list, &mut |s| {
                     if let Stmt::CopyAll(n, ..) = s {
                         copies.insert(*n);
+                    }
+                    if let Stmt::CopyBytes(n, ..) = s {
+                        loose.insert(*n);
                     }
                 });
             }
@@ -239,6 +242,9 @@ impl<'a> Printer<'a> {
             if self.l.visual && !matches!(*n, "ceil" | "floor") {
                 let _ = writeln!(o, "#pragma intrinsic({n})");
             }
+        }
+        for n in &loose {
+            let _ = writeln!(o, "{}struct B{n} {{ char b[{n}]; }};", self.named_apart(&format!("B{n}")));
         }
         for n in &copies {
             let _ = writeln!(
@@ -860,10 +866,43 @@ impl<'a> Printer<'a> {
         self.variables(&used);
     }
 
+    /// The variables in the order to declare them, with `None` for one that isn't known. Where each
+    /// has a place on the stack, first to last from the top, that puts the objects where they were.
+    fn in_order(&self, used: &BTreeSet<Var>) -> Vec<Option<Var>> {
+        let slot = |v: &Var| self.s.vars.get(*v);
+        let size = |v: &Var| match slot(v).map(|s| &s.role) {
+            Some(Role::Object(b)) => b.next_multiple_of(4) as i32,
+            _ => slot(v).map_or(4, |s| s.ty.size() as i32).max(4),
+        };
+        let mut objects: Vec<(i32, Var)> = used.iter().filter_map(|v| Some((*self.s.places.get(v)?, *v))).filter(|o| o.0 < 0).collect();
+        if !self.l.habits.places || objects.is_empty() {
+            return used.iter().map(|v| Some(*v)).collect();
+        }
+        objects.sort_unstable();
+        let mut rest = used.iter().copied().filter(|v| !objects.iter().any(|o| o.1 == *v)).peekable();
+        let (mut out, mut at) = (Vec::new(), objects.last().map_or(0, |_| self.s.top));
+        for (k, v) in objects.iter().copied().rev() {
+            while at - k > size(&v) && out.len() < 64 {
+                let next = rest.next_if(|r| at - size(r) - size(&v) >= k);
+                at -= next.map_or(4, |r| if matches!(slot(&r).map(|s| &s.role), Some(Role::Param(_))) { 0 } else { size(&r) });
+                out.push(next);
+            }
+            out.push(Some(v));
+            at = k;
+        }
+        out.extend(rest.map(Some));
+        out
+    }
+
     fn variables(&mut self, used: &BTreeSet<Var>) {
+        let mut pads = 0;
         let s = self.s;
-        for v in used {
-            let v = *v;
+        for v in self.in_order(used) {
+            let Some(v) = v else {
+                pads += 1;
+                let _ = writeln!(self.out, "    int pad{pads};");
+                continue;
+            };
             if matches!(self.thing(v), Some(k) if matches!(s.things[&k].at, Where::Local(_))) {
                 continue;
             }
@@ -910,6 +949,10 @@ impl<'a> Printer<'a> {
                     Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {};", self.ptr(e, to, 0)),
                     _ => format!("{} = {};", self.at(*t, a), self.as_type(e, *t)),
                 };
+                self.line(depth, &t);
+            }
+            Stmt::CopyBytes(n, a, b) => {
+                let t = format!("*(B{n} *){} = *(B{n} *){};", self.tight(a), self.tight(b));
                 self.line(depth, &t);
             }
             Stmt::CopyAll(n, a, b) => {
@@ -1134,6 +1177,8 @@ impl<'a> Printer<'a> {
         match (o, member(a), member(b)) {
             (Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, Some(false), Some(false)) => true,
             (Bin::Eq | Bin::Ne, Some(true), Some(true)) => true,
+            (Bin::Eq | Bin::Ne, Some(true), None) => b.is_address(),
+            (Bin::Eq | Bin::Ne, None, Some(true)) => a.is_address(),
             _ => false,
         }
     }

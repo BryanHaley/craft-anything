@@ -28,6 +28,8 @@ pub struct Code {
     pub blocks: Vec<(Range<usize>, Go)>,
     /// Each instruction's address and length.
     pub instructions: BTreeMap<u32, u32>,
+    /// Instructions that finish a load or store of a number that may start at any address.
+    pub loose: BTreeSet<u32>,
     /// Instructions that fill or copy memory in one go.
     pub strings: BTreeMap<u32, Strings>,
 }
@@ -90,6 +92,7 @@ impl Code {
         let mut todo = vec![f.entry];
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
+        let mut loose = BTreeSet::new();
         while let Some(mut at) = todo.pop() {
             while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
@@ -100,6 +103,18 @@ impl Code {
                 }
                 let n = n.max(1);
                 crate::jumps::straighten(image, lifter, at, &mut ops, n);
+                if lifter.processor.delay == Some(4) {
+                    // One done along with a jump is among the jump's own.
+                    for a in (at..at + n).step_by(4) {
+                        if let Some(whole) = crate::jumps::unaligned(image, lifter, a, (f.entry, f.end)) {
+                            loose.insert(at);
+                            crate::jumps::instead(image, lifter, a, at, &mut ops, &whole);
+                        }
+                        if let Some(o) = crate::jumps::greater(image, lifter, a) {
+                            crate::jumps::instead(image, lifter, a, at, &mut ops, &o);
+                        }
+                    }
+                }
                 // What comes after a condition inside the instruction may not be done.
                 let mut maybe = false;
                 let mut on = true;
@@ -126,6 +141,7 @@ impl Code {
         }
         let mut c = Self::cut(f, lifted, tables, never)?;
         c.strings = text;
+        c.loose = loose;
         Some(c)
     }
 

@@ -132,6 +132,8 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let things = r.things(guard);
     let source = Source {
         entry: s.entry,
+        top: s.top,
+        places: r.objects.iter().map(|(a, _, v)| (*v, *a)).collect(),
         vars: r.vars,
         gives,
         member: proto.convention == Convention::This,
@@ -730,6 +732,7 @@ impl<'a> Raise<'a> {
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
             // Each time an address is needed it's worked out in the load itself; a number that's
             // used twice was kept.
+            OpCode::Int(IntOp::Add) if plain(1) && self.s.apart && self.picks(id) => true,
             OpCode::Int(IntOp::Add) if plain(1) && self.s.apart => self.users[id as usize].iter().all(|u| match u {
                 User::Node(u) => {
                     let n = &self.s.nodes[*u as usize];
@@ -742,6 +745,12 @@ impl<'a> Raise<'a> {
             OpCode::Bool(BoolOp::Negate) => true,
             _ => self.s.is_bool(id) && self.users[id as usize].iter().all(|u| matches!(u, User::End(_))),
         }
+    }
+
+    /// Whether a value picks a `switch`'s case: what's taken off it first is the compiler's.
+    fn picks(&self, id: Id) -> bool {
+        let ends = |b: &u32| matches!(self.s.blocks[*b as usize].end, End::Switch { value, .. } if self.s.resolve(value) == id);
+        self.users[id as usize].iter().any(|u| matches!(u, User::End(b) if ends(b)))
     }
 
     /// Whether nothing changes what a load reads between it and a point after it, in its block or
@@ -1156,6 +1165,11 @@ impl<'a> Raise<'a> {
             OpCode::Subpiece => {
                 let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
                 let x = a();
+                // Half of a fraction is looked at where it is in memory.
+                if let (Expr::Var(v), true, true) = (&x, self.floats.contains(&n.ins[0]), n.size == 4) {
+                    let k = if self.p.image.big { 4 - k } else { k };
+                    return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
+                }
                 // Loaded whole: storing or passing it is what cuts it off.
                 if self.s.apart && k == 0 && matches!(x, Expr::At(Ty::Int(..), _)) {
                     return Expr::cast(int, x);
@@ -1502,6 +1516,7 @@ impl<'a> Raise<'a> {
                         list.push((
                             n.at,
                             match size {
+                                Expr::Num(c, _) if n.size == 1 => Stmt::CopyBytes(c as u32, to, from),
                                 Expr::Num(c, _) => Stmt::CopyAll(c as u32, to, from),
                                 _ => Stmt::Do(self.expr(*e)),
                             },

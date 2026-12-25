@@ -17,6 +17,8 @@ pub struct Habits {
     pub counts: bool,
     /// A loop whose counter nothing looks at counts down to nothing.
     pub reverses: bool,
+    /// Every variable has a place on the stack in the order they're declared, used or not.
+    pub places: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +53,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: false },
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -65,7 +67,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
-    habits: Habits { tails: false, turns: false, counts: false, reverses: false },
+    habits: Habits { tails: false, turns: false, counts: false, reverses: false, places: false },
 };
 
 impl Language {
