@@ -1500,17 +1500,25 @@ pub(super) fn build_answer(
         return (built, None);
     }
     let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-    let Some(own) = sm::parse_answer(code, &wanted).ok().and_then(|a| sm::own_copies(folder, &as_given, &a, &changed, code)) else { return (built, None) };
-    let mut again = as_given;
-    let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
-    if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
-        *next = again;
-        return (with_own, Some(own));
+    let Ok(answer) = sm::parse_answer(code, &wanted) else { return (built, None) };
+    let mut last = None;
+    // Its own copies of what it changed, then a name of its own too.
+    for itself in [false, true] {
+        let Some(own) = sm::own_copies(folder, &as_given, &answer, &changed, code, itself) else { continue };
+        let mut again = as_given.clone();
+        let (with_own, _) = build_as_written(call, folder, &mut again, source, &own, names);
+        if matches!(&with_own, Built::Scored { broke, .. } if broke.is_empty()) {
+            *next = again;
+            return (with_own, Some(own));
+        }
+        if before.put_back().is_err() {
+            return (built, None);
+        }
+        last = Some(with_own);
     }
-    let _ = before.put_back();
     // Neither held up. With the others out of the way, what failed is the answer's own.
-    match (built, with_own) {
-        (Built::Failed(_), Built::Failed(why)) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
+    match (built, last) {
+        (Built::Failed(_), Some(Built::Failed(why))) => (Built::Failed(sm::without_own_copies(&why, next.entry)), None),
         (built, _) => (built, None),
     }
 }

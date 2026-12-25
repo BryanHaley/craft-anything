@@ -2731,7 +2731,11 @@ fn own_copy(name: &str) -> bool {
 /// is the same function, and the others keep the declarations they were written with. For an answer
 /// that doesn't hold up beside them: the shared ones are earlier answers' guesses, and FDNY's
 /// functions each needed another CString. None when it changed nothing that can have a copy.
-pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String], code: &str) -> Option<String> {
+///
+/// `itself`: the function goes by a name of its own too, where what it takes or returns is what
+/// changed: FDNY's sub_450a70 calls sub_483f20 as an earlier answer guessed it, and every answer
+/// that said what sub_483f20 really takes was undone for breaking it.
+pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String], code: &str, itself: bool) -> Option<String> {
     const COPIED: &[&str] = &["class", "struct", "union", "enum", "typedef", "decl", "#define", "fwd"];
     let named = |key: &str| -> Option<String> {
         let (kind, _) = key.split_once(' ')?;
@@ -2767,6 +2771,15 @@ pub fn own_copies(folder: &Path, next: &Next, answer: &Answer, changed: &[String
             break;
         }
         own.extend(more);
+    }
+    let own_key = format!("decl {}", answer.symbol);
+    if itself {
+        // A class's function is called through its class, and one renamed already gains nothing.
+        let plain = !answer.definition.split('(').next().unwrap_or_default().contains("::");
+        if !plain || own_copy(&answer.symbol) || !changed.contains(&own_key) {
+            return None;
+        }
+        own.insert(answer.symbol.clone());
     }
     if own.is_empty() {
         return None;
@@ -3647,7 +3660,7 @@ mod tests {
         let code = "#include <Str.h>\nclass Str { char *p; ~Str(); /* 0x43d400 */ };\nvoid sub_43d300(Str *s);\nstruct Other { int o; };\nint sub_43d330(Str *s) { sub_43d300(s); return \"Str\"[0]; /* Str */ }\n";
         let n = next(d.path());
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
-        let own = own_copies(d.path(), &n, &a, &["class Str".into(), "decl sub_43d330".into()], code).unwrap();
+        let own = own_copies(d.path(), &n, &a, &["class Str".into(), "decl sub_43d330".into()], code, false).unwrap();
         assert!(own.contains("class Str_in_sub_43d330 {") && own.contains("~Str_in_sub_43d330();") && own.contains("#include <Str.h>"), "{own}");
         assert!(own.contains("void sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && own.contains("{ sub_43d300_in_sub_43d330(s);"), "{own}");
         assert!(own.contains("struct Other {") && own.contains("int sub_43d330(") && own.contains("\"Str\"[0]; /* Str */"), "{own}");
@@ -3660,16 +3673,29 @@ mod tests {
         assert_eq!(link.values().copied().collect::<Vec<_>>(), [0x43d400, 0x43d300]);
         scrape(d.path(), &n, &a).unwrap();
         assert!(name_table(d.path()).values().all(|n| !own_copy(&n.name)));
-        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code).is_none());
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, false).is_none());
         let code = "class Str { char *p; };\nvoid *operator new(unsigned int n);\nint sub_43d330(void) { return new Str != 0; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
         let changed: Vec<String> = a.declarations.iter().map(|(k, _)| k.clone()).collect();
-        let own = own_copies(d.path(), &n, &a, &changed, code).unwrap();
+        let own = own_copies(d.path(), &n, &a, &changed, code, false).unwrap();
         assert!(own.contains("operator new(") && own.contains("return new Str_in_sub_43d330"), "{own}");
         // One the harness declared for it has no copy: nothing in its C would declare that.
         let code = "int sub_43d330(void) { sub_43d300(0); return 1; }\n";
         let a = parse_answer(code, &["sub_43d330"]).unwrap();
-        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code).is_none());
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d300".into()], code, false).is_none());
+        // What the function itself takes is another's guess: it goes by its own name, and the guess
+        // stays for the one that calls it so.
+        std::fs::write(d.path().join(HEADER), "int sub_43d330(char *s);\n").unwrap();
+        let code = "int sub_43d330(int a, int b) { return a ? b : sub_43d330(b, a); }\n";
+        let a = parse_answer(code, &["sub_43d330"]).unwrap();
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, false).is_none());
+        let own = own_copies(d.path(), &n, &a, &["decl sub_43d330".into()], code, true).unwrap();
+        assert_eq!(own.matches("sub_43d330_in_sub_43d330(").count(), 2, "{own}");
+        let a = parse_answer(&own, &["sub_43d330"]).unwrap();
+        splice(d.path(), &n, &a).unwrap();
+        let header = std::fs::read_to_string(d.path().join(HEADER)).unwrap();
+        assert!(header.contains("int sub_43d330(char *s);") && header.contains("int sub_43d330_in_sub_43d330(int a, int b);"), "{header}");
+        assert!(own_copies(d.path(), &n, &a, &["decl sub_43d330_in_sub_43d330".into()], &own, true).is_none(), "once");
     }
 
     #[test]
@@ -3876,7 +3902,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("include")).unwrap();
         std::fs::write(d.path().join(HEADER), header).unwrap();
         let a = parse_answer(&changed, &["sub_43d330"]).unwrap();
-        let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed).unwrap();
+        let own = own_copies(d.path(), &next(d.path()), &a, &["class Base".into()], &changed, false).unwrap();
         assert!(own.contains("class Str_in_sub_43d330 : public Base_in_sub_43d330") && own.contains("    Str_in_sub_43d330 s;"), "{own}");
         assert!(own.contains("sub_43d300_in_sub_43d330(Str_in_sub_43d330 *s);") && !own.contains("Plain_in"), "{own}");
     }
