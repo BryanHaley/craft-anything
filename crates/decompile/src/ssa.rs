@@ -1057,7 +1057,6 @@ impl Ssa {
         (e.kind == Kind::Op(OpCode::Float(FloatOp::Equal)) && (self.resolve(e.ins[0]), self.resolve(e.ins[1])) == pair).then_some(pair)
     }
 
-
     fn equality(&mut self, equal: bool, a: Id, b: Id, cb: Option<u64>, id: Id) -> Option<Id> {
         let node = |s: &Self, x: Id| s.nodes[x as usize].clone();
         let (na, nb) = (node(self, a), node(self, b));

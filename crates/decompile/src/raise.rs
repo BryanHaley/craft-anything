@@ -1252,7 +1252,13 @@ impl<'a> Raise<'a> {
         }
         // What the linker fills in is an address, whatever it looks like.
         let filled = self.p.wide && self.p.image.relocs.contains(&a);
-        if let Some(s) = self.p.image.cstr(a).filter(|_| !filled).filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r'))) {
+        if let Some(s) = self
+            .p
+            .image
+            .cstr(a)
+            .filter(|_| !filled)
+            .filter(|s| s.len() >= 2 && s.bytes().all(|c| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\t' | b'\r')))
+        {
             return Expr::Text(s.into_bytes(), a);
         }
         Expr::Global(a)
@@ -1579,7 +1585,6 @@ impl<'a> Raise<'a> {
         }
         if s == IntSign::Unsigned { self.unsigned(e) } else { self.signed(e) }
     }
-
 
     fn sum(&self, n: &Node) -> Expr {
         if let Some(e) = self.linear(n) {

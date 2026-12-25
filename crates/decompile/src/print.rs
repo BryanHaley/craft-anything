@@ -590,7 +590,14 @@ impl<'a> Printer<'a> {
             Expr::Text(s, _) if self.l.wide => format!("({}){}", self.star(l), quoted(s)),
             Expr::Func(a) if self.l.wide => format!("({}){}", self.star(l), self.name_of(*a)),
             Expr::Bin(..) if let Some(f) = self.inside(e) => format!("({}){f}", self.star(l)),
-            Expr::Cast(t, x) if self.l.wide && t.size() == 8 && matches!(**x, Expr::Bin(..)) && let Some(f) = self.inside(x) => format!("({}){f}", self.star(l)),
+            Expr::Cast(t, x)
+                if self.l.wide
+                    && t.size() == 8
+                    && matches!(**x, Expr::Bin(..))
+                    && let Some(f) = self.inside(x) =>
+            {
+                format!("({}){f}", self.star(l))
+            }
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
@@ -1347,13 +1354,22 @@ impl<'a> Printer<'a> {
                 wrap(format!("{s}{}", self.tight(a)), 11)
             }
             // How many of something lie between two addresses.
-            Expr::Bin(Bin::Shr, d, k) if self.l.wide && let Some((a, b, size)) = self.between(d, k) => {
+            Expr::Bin(Bin::Shr, d, k)
+                if self.l.wide
+                    && let Some((a, b, size)) = self.between(d, k) =>
+            {
                 format!("((S{size} *){} - (S{size} *){})", self.bare(a), self.bare(b))
             }
-            Expr::Bin(Bin::Add, _, k) if matches!(**k, Expr::Num(..)) && let Some(f) = self.inside(e) => wrap(format!("({word}){f}"), 11),
+            Expr::Bin(Bin::Add, _, k)
+                if matches!(**k, Expr::Num(..))
+                    && let Some(f) = self.inside(e) =>
+            {
+                wrap(format!("({word}){f}"), 11)
+            }
             // Addresses are compared as what they are: a compiler takes two for seldom the same.
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b)
-                if self.l.wide && let Some(l) = self.pointed(a).or_else(|| self.pointed(b)) =>
+                if self.l.wide
+                    && let Some(l) = self.pointed(a).or_else(|| self.pointed(b)) =>
             {
                 let r = o.rank();
                 // GCC compares memory with a register, but for what's made another type first.
@@ -1397,7 +1413,9 @@ impl<'a> Printer<'a> {
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
             Expr::Call(c) => match &c.who {
-                Who::At { at, .. } if self.p.known.get(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => wrap(format!("({word}){}", self.call(c)), 11),
+                Who::At { at, .. } if self.p.known.get(at).is_some_and(|k| k.gives_pointer()) || self.gives(*at, c.gives).is_some() => {
+                    wrap(format!("({word}){}", self.call(c)), 11)
+                }
                 _ => self.call(c),
             },
         }

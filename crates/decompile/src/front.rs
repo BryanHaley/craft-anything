@@ -437,19 +437,6 @@ impl Front {
                     out.odd.get_or_insert(format!("a value of more than eight bytes at {a:x}"));
                 }
                 let missing = self.missing(&out.ssa);
-                // DEBUG
-                if missing.is_some() && std::env::var("X64_SEEN").is_ok_and(|v| v == format!("{:x}", f.entry)) {
-                    eprintln!("{:x} {missing:?}", f.entry);
-                    for (k, n) in out.ssa.nodes.iter().enumerate() {
-                        if let Kind::Call(c) = &n.kind {
-                            eprintln!("call {k} at {:x} {:?} {:?}", n.addr, c.target, c.proto);
-                            for i in &n.ins {
-                                eprintln!("   {:?}", out.ssa.node(*i));
-                            }
-                        }
-                    }
-                }
-                // DEBUG END
                 out.unset = out.odd.is_none() && missing.is_some();
                 out.odd = out.odd.or(missing);
                 return Some(out);
@@ -1343,7 +1330,11 @@ fn in_part(s: &Ssa, live: &[bool], id: Id) -> bool {
         if y.kind == Kind::Op(OpCode::Subpiece) && s.constant(y.ins[1]) == Some(0) {
             return part(s, whole, y.ins[0], depth);
         }
-        depth < 4 && x.kind == y.kind && matches!(x.kind, Kind::Op(_)) && x.ins.len() == y.ins.len() && x.ins.iter().zip(&y.ins).all(|(a, b)| part(s, *a, *b, depth + 1))
+        depth < 4
+            && x.kind == y.kind
+            && matches!(x.kind, Kind::Op(_))
+            && x.ins.len() == y.ins.len()
+            && x.ins.iter().zip(&y.ins).all(|(a, b)| part(s, *a, *b, depth + 1))
     }
     let n = s.node(id);
     matches!(n.kind, Kind::Op(_))
@@ -2311,7 +2302,8 @@ impl Build<'_> {
                 }
                 if let Seen::Used(n) = x {
                     // Nobody works out a place on the stack for later.
-                    let alone = !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v)) || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_));
+                    let alone = !used.contains(&v) && (!live[v as usize] || only_tested(&bare, &live, v))
+                        || !float && matches!(self.weave.s.node(v).kind, Kind::Stack(_));
                     x = if alone || plain && !float { Seen::Passed(n) } else { Seen::Used(n) };
                 }
                 let place = if float { &mut s.floats[k - ints] } else { &mut s.ints[k] };
@@ -2319,6 +2311,13 @@ impl Build<'_> {
             }
             if s.open {
                 let (mut a, mut b) = agreed(&[&*s], self.front.abi.shared, true);
+                // A number left where that is said, with nothing in the registers, says nothing.
+                if s.reals.is_some_and(|n| s.floats.iter().take(n).any(|x| !matches!(x, Seen::Passed(_) | Seen::Used(_)))) {
+                    s.reals = None;
+                    if let Kind::Call(c) = &mut self.weave.s.nodes[s.call as usize].kind {
+                        c.proto.varargs = false;
+                    }
+                }
                 if let Some(n) = s.reals {
                     b = (0..n).map(|k| Param { slot: k as i32, size: 8, float: true }).collect();
                 }

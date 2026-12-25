@@ -717,7 +717,9 @@ fn counts(g: &mut Graph, p: &Program, s: &Source, own: &BTreeSet<u32>, out: &mut
         Expr::Num(n, _) => *n != 0,
         Expr::Cast(t, x) => !t.is_float() && !x.is_address() && x.ty(&s.vars).size() < word,
         Expr::Un(..) => true,
-        Expr::Bin(o, a, b) => !matches!(o, Bin::Add | Bin::Sub) || matches!((&**a, &**b), (Expr::Cast(_, x), Expr::Cast(_, y)) if !x.is_address() && !y.is_address()),
+        Expr::Bin(o, a, b) => {
+            !matches!(o, Bin::Add | Bin::Sub) || matches!((&**a, &**b), (Expr::Cast(_, x), Expr::Cast(_, y)) if !x.is_address() && !y.is_address())
+        }
         Expr::Call(c) => library(c).is_some_and(|k| !k.gives_pointer()),
         _ => false,
     };

@@ -245,4 +245,3 @@ pub fn temporaries(s: &Source) -> Vec<bool> {
     });
     own
 }
-
