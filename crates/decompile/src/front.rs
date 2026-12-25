@@ -865,8 +865,10 @@ impl Front {
             .into_iter()
             .enumerate()
             .map(|(k, (read, wrote))| {
-                // What goes with a jump is done whichever way that goes.
-                (read || wrote && next[k].len() > 1 && with_jump(k) && next[k].iter().any(|t| needs[*t]), wrote)
+                // What goes with a jump is done whichever way that goes. Where code is read in other
+                // widths than it was written, what comes next may look at a part of it.
+                let goes_on = !self.abi.apart && !self.abi.flags || next[k].len() > 1 && with_jump(k);
+                (read || wrote && goes_on && next[k].iter().any(|t| needs[*t]), wrote)
             })
             .collect();
         let mut out: BTreeSet<usize> = (0..each.len()).filter(|k| each[*k].0).collect();
