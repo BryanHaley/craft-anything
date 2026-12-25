@@ -873,6 +873,12 @@ impl Build<'_> {
             }
             OpCode::CallIndirect => {
                 let to = self.input(&o.ins[0], addr);
+                // By way of the slot that an import's address is in, it's the import that is called.
+                let slot = Some(self.weave.s.node(to)).filter(|n| n.kind == Kind::Load).and_then(|n| self.weave.s.constant(n.ins[0])).map(|a| a as u32);
+                if let Some(a) = slot.filter(|a| self.protos.contains_key(a)) {
+                    self.call(Target::Direct(a), None, addr, false);
+                    return;
+                }
                 let target = self.weave.s.constant(to).map_or(Target::Pointer, |a| Target::Direct(a as u32 & !self.front.abi.odd));
                 self.call(target, Some(to), addr, false);
                 return;

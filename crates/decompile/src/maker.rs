@@ -158,7 +158,7 @@ impl Maker {
     }
 
     /// Link objects into a program, or a shared library: what the linker said, when it made none.
-    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], work: &Path) -> Result<Vec<u8>, String> {
+    pub fn link(&self, objects: &[Vec<u8>], shared: bool, flags: &[String], more: &[String], work: &Path) -> Result<Vec<u8>, String> {
         let Some(line) = &self.link else { return Err("its description has no linker".into()) };
         let dir = work.join(format!("k{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -177,8 +177,14 @@ impl Maker {
         }
         if shared {
             // The compiler's driver comes first; what follows is the linker's.
-            args.push(if self.id.starts_with("msvc") { "/LD".into() } else { "-shared".into() });
+            if self.id.starts_with("msvc") {
+                args.extend(["/DLL", "/NOENTRY", "/FORCE:UNRESOLVED"].map(String::from));
+            } else {
+                // What it needs of the system's is for whoever loads it to find.
+                args.extend(["-shared", "-nostdlib"].map(String::from));
+            }
         }
+        args.extend(more.iter().cloned());
         let commands = [vec![args]];
         let said = if self.is_linux() { self.in_linux(&dir, &commands) } else { self.here(&dir, &commands) };
         let out = std::fs::read(dir.join("uout.o")).map_err(|_| said.join("\n"));

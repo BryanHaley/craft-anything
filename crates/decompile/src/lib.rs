@@ -16,6 +16,7 @@ pub mod guard;
 pub mod image;
 pub mod laid;
 pub mod language;
+pub mod linked;
 pub mod maker;
 pub mod moves;
 pub mod narrow;
