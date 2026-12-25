@@ -100,3 +100,13 @@ fn a_jump_that_does_its_targets_first_instruction_goes_there() {
     let plain = mips(&[0x0000_1021, 0x8c83_0000, 0x2484_0004, 0x0043_1021, 0x1460_fffc, 0, RETURN, 0]);
     assert_eq!(s, plain);
 }
+
+/// A call's result that is only left in a register isn't given to the next call too.
+#[test]
+fn a_call_is_written_once() {
+    // push rbx; mov rbx, rdi; call +0x100; mov rdi, rbx; call +0x100; pop rbx; ret
+    let code = [0x53, 0x48, 0x89, 0xfb, 0xe8, 0, 1, 0, 0, 0x48, 0x89, 0xdf, 0xe8, 0, 1, 0, 0, 0x5b, 0xc3];
+    let s = source("x64", false, &code);
+    let body = s.split_once('{').map_or("", |b| b.1);
+    assert_eq!(body.matches("sub_").count(), 2, "{s}");
+}

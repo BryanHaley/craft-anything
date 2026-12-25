@@ -2,6 +2,7 @@
 //! variables, and which values share a variable.
 
 use crate::facts::Helper;
+use crate::copies::apart as place_of;
 use crate::language::Habits;
 use crate::guard::{Act, Guard, Place, part_of_this};
 use crate::pcode::{BoolOp, FloatOp, IntOp, IntSign, OpCode, signed};
@@ -702,10 +703,11 @@ impl<'a> Raise<'a> {
                     && points.len() > 1
                     && matches!(self.s.node(n.ins[0]).kind, Kind::Stack(_))
                     && !phi
-                    && points.iter().all(|p| self.reaches(id, n.at, n.block, &[*p])) =>
+                    && points.iter().all(|p| self.quiet(id, *p)) =>
             {
                 false
             }
+            Kind::Load if self.s.apart => phi || points.len() != 1 || !self.quiet(id, points[0]),
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -740,6 +742,38 @@ impl<'a> Raise<'a> {
             OpCode::Bool(BoolOp::Negate) => true,
             _ => self.s.is_bool(id) && self.users[id as usize].iter().all(|u| matches!(u, User::End(_))),
         }
+    }
+
+    /// Whether nothing changes what a load reads between it and a point after it, in its block or
+    /// one only reached from there.
+    fn quiet(&self, id: Id, (to, last): Point) -> bool {
+        let n = &self.s.nodes[id as usize];
+        let (from, low) = place_of(self.s, n.ins[0]);
+        let changes = |e: &Id| {
+            let x = &self.s.nodes[*e as usize];
+            match x.kind {
+                Kind::Load | Kind::State(_) | Kind::Mark(_, true) => false,
+                Kind::Store => {
+                    let (base, at) = place_of(self.s, x.ins[0]);
+                    base != from || at < low + i64::from(n.size) && low < at + i64::from(x.size)
+                }
+                _ => true,
+            }
+        };
+        let (mut b, mut before) = (to, last);
+        for _ in 0..8 {
+            let start = if b == n.block { n.at } else { 0 };
+            let within = |e: &&Id| (start + 1..before).contains(&self.s.nodes[**e as usize].at) || start == 0 && self.s.nodes[**e as usize].at == 0;
+            if self.s.blocks[b as usize].effects.iter().filter(within).any(changes) {
+                return false;
+            }
+            if b == n.block {
+                return true;
+            }
+            let [p] = self.s.blocks[b as usize].preds[..] else { return false };
+            (b, before) = (p as u32, LAST);
+        }
+        false
     }
 
     /// Whether a value read at one point can be written at its only use instead.
@@ -1122,6 +1156,10 @@ impl<'a> Raise<'a> {
             OpCode::Subpiece => {
                 let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
                 let x = a();
+                // Loaded whole: storing or passing it is what cuts it off.
+                if self.s.apart && k == 0 && matches!(x, Expr::At(Ty::Int(..), _)) {
+                    return Expr::cast(int, x);
+                }
                 if let Expr::At(Ty::Int(..) | Ty::Float(_), p) = x {
                     // Part of what's in memory is memory too.
                     let at = if k == 0 { *p } else { add(*p, k) };

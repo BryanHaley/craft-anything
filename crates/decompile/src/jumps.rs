@@ -57,18 +57,17 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
     }
     // Taken or not, the instruction with it is done; doing it once more changes nothing when it
     // reads nothing it writes. So a jump past its target's first may go to that.
+    let along = |a: u32| image.from(a).and_then(|b| b.get(..delay as usize));
+    // Whether what's in front of a target is the instruction that goes with this jump.
+    let moved = |to: u32| to != at + n && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay));
     if n == 2 * delay
-        && let Some(k) = ops.len().checked_sub(1)
-        && ops[k].code == OpCode::BranchConditional
-        && let Some(to) = target(&ops[k])
-        && to != at + n
-        && let along = |a: u32| image.from(a).and_then(|b| b.get(..delay as usize))
-        && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay))
+        && let Some(o) = ops.last_mut().filter(|o| o.code == OpCode::BranchConditional)
+        && let Some(to) = target(o).filter(|t| moved(*t))
         && let Ok((own, _)) = lifter.lift(image.from(at + delay).unwrap_or_default(), u64::from(at + delay))
         && !own.is_empty()
         && twice(&own)
     {
-        if let Some(v) = ops[k].ins.first_mut() {
+        if let Some(v) = o.ins.first_mut() {
             v.offset = u64::from(to - delay);
         }
         return;
@@ -84,10 +83,7 @@ pub fn straighten(image: &Image, lifter: &Lifter, at: u32, ops: &mut Vec<Op>, n:
         OpCode::Branch if test == last => (0, false),
         _ => return,
     };
-    // Nothing is done with the jump, or what's in front of its target.
-    let along = |a: u32| image.from(a).and_then(|b| b.get(..delay as usize));
-    let same = to != at + n && to.checked_sub(delay).is_some_and(|t| t != at + delay && along(t) == along(at + delay));
-    if same && from < last {
+    if moved(to) && from < last {
         ops.drain(from..last);
         if let Some(v) = ops.last_mut().and_then(|o| o.ins.first_mut()) {
             v.offset = u64::from(to - delay);

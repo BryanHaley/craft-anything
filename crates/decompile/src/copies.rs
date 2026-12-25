@@ -41,25 +41,29 @@ struct Piece {
     size: i64,
 }
 
-/// How many bytes in a row from the lowest, when they leave no gap.
-fn run(l: &[Piece]) -> Option<i64> {
-    let start = l.iter().map(|p| p.to.1).min()?;
-    let mut parts: Vec<(i64, i64)> = l.iter().map(|p| (p.to.1, p.size)).collect();
-    parts.sort_unstable();
-    let mut end = start;
-    for (a, n) in parts {
-        if a > end {
-            return None;
+/// The stretches without a gap in them, each with how many bytes it has.
+fn runs(mut l: Vec<Piece>) -> Vec<(Vec<Piece>, i64)> {
+    l.sort_by_key(|p| p.to.1);
+    let mut out: Vec<(Vec<Piece>, i64)> = Vec::new();
+    for p in l {
+        match out.last_mut().filter(|(r, n)| p.to.1 <= r[0].to.1 + n) {
+            Some((r, n)) => {
+                *n = (*n).max(p.to.1 + p.size - r[0].to.1);
+                r.push(p);
+            }
+            None => {
+                let n = p.size;
+                out.push((vec![p], n));
+            }
         }
-        end = end.max(a + n);
     }
-    Some(end - start)
+    out
 }
 
 /// The runs of words that were copied as one structure, going by the order it was done in: as many
 /// loaded as there are registers for it and then stored, over and over, or one after another with
 /// every other one `through` the assembler's own register.
-fn runs(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
+fn grouped(s: &Ssa, effects: &[Id], mut l: Vec<Piece>, through: &BTreeSet<u32>) -> Vec<Vec<Piece>> {
     const ROOM: usize = 4;
     l.sort_by_key(|p| p.store);
     let own = |p: &Piece| p.load.is_some_and(|k| through.contains(&s.node(effects[k]).addr));
@@ -141,18 +145,12 @@ pub fn join(s: &mut Ssa, abi: &Abi, through: &BTreeSet<u32>) {
         let mut new: HashMap<usize, Id> = HashMap::new();
         let words = abi.copies < 16;
         if words {
-            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| runs(s, &effects, l, through)).collect();
+            groups = groups.into_iter().filter(|l| l[0].load.is_some()).flat_map(|l| grouped(s, &effects, l, through)).collect();
         }
-        for mut l in groups {
+        for (l, bytes) in groups.into_iter().flat_map(runs) {
             if !words && !l.iter().any(|p| p.size >= 16) {
                 continue;
             }
-            // Smaller ones at the ends may be the source's own.
-            while !words && run(&l).is_none() {
-                let Some(k) = l.iter().rposition(|p| p.size < 16) else { break };
-                l.remove(k);
-            }
-            let Some(bytes) = run(&l) else { continue };
             let first = l.iter().map(|p| p.load.unwrap_or(p.store).min(p.store)).min().unwrap_or(0);
             let last = l.iter().map(|p| p.store).max().unwrap_or(0);
             let ours = |k: usize| l.iter().any(|p| p.store == k || p.load == Some(k));

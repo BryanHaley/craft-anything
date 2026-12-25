@@ -7,7 +7,7 @@ use object::read::archive::ArchiveFile;
 use object::{
     Architecture, BinaryFormat, FileFlags, FileKind, Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Where the first section goes.
 const BASE: u32 = 0x0040_1000;
@@ -17,6 +17,8 @@ const BASE: u32 = 0x0040_1000;
 pub struct Fix {
     pub at: u32,
     pub form: Form,
+    /// The format's own number for this kind of relocation.
+    pub kind: u32,
     /// What it is to: a symbol's name, or none for a place in the file that has no name of its own.
     pub name: Option<String>,
     /// The symbol's address here, and how far past it.
@@ -298,6 +300,8 @@ fn find_fixes(
     let Some(start) = l.image.section(base).map(|x| x.offset) else { return Ok(()) };
     // Upper halves whose lower one comes later: the place, the symbol, the number so far.
     let mut waiting: Vec<(u32, u32, i64)> = Vec::new();
+    // Whether the last half seen of each symbol was a lower one: what waited has it then.
+    let mut paired: BTreeSet<u32> = BTreeSet::new();
     for (offset, r) in s.relocations() {
         let offset = offset as u32;
         let (kind, form) = match r.flags() {
@@ -330,13 +334,19 @@ fn find_fixes(
             add = form.held(order, &l.image.data, (start + offset) as usize).ok_or("a relocation outside its section")?;
             if family == "mips" {
                 match form {
-                    Form::High { .. } => waiting.push((at, symbol, add)),
+                    Form::High { .. } => {
+                        if paired.remove(&symbol) {
+                            waiting.retain(|w| w.1 != symbol);
+                        }
+                        waiting.push((at, symbol, add));
+                    }
                     Form::Small(_) if slot && name.is_none() => {
                         add <<= 16;
                         waiting.push((at, symbol, add));
                     }
                     Form::Low(_) => {
-                        for (h, _, high) in waiting.iter().filter(|w| w.1 == symbol) {
+                        let first = paired.insert(symbol);
+                        for (h, _, high) in waiting.iter().filter(|w| w.1 == symbol && first) {
                             if let Some(x) = l.fixes.get_mut(h) {
                                 x.add = high.wrapping_add(add);
                             }
@@ -347,7 +357,7 @@ fn find_fixes(
                 }
             }
         }
-        l.fixes.insert(at, Fix { at, form, name, symbol, add, slot });
+        l.fixes.insert(at, Fix { at, form, kind, name, symbol, add, slot });
     }
     Ok(())
 }

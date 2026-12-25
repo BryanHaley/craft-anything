@@ -10,8 +10,10 @@ use crate::language::Language;
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
-use crate::shape::Shapes;
 use crate::raise::{Choices, Out, Raised};
+use crate::shape::{Gives, Shapes};
+use crate::signs::{self, Signs};
+use crate::ssa::{Kind, Node};
 use crate::tree::{Bin, Expr, Loop, Source, Stmt, Un, Var};
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
@@ -109,6 +111,12 @@ impl Any {
         if let Some(why) = built.odd {
             return Err(why);
         }
+        // C has no number so wide: what's worked out in one can't be written.
+        let live = built.ssa.live();
+        let wide = |n: &Node| n.size > 8 && matches!(n.kind, Kind::Op(OpCode::Int(_)));
+        if built.ssa.nodes.iter().enumerate().any(|(k, n)| live[k] && wide(n)) {
+            return Err("a number of sixteen bytes".into());
+        }
         let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { habits: self.language.habits, ..CHOICES }, None);
         if self.language.habits.tails {
             part_tails(&mut raised);
@@ -119,10 +127,18 @@ impl Any {
         tree::each_body_mut(&mut source.body, &mut own_value);
         tree::each_body_mut(&mut source.body, &mut whole_loops);
         tree::each_body_mut(&mut source.body, &mut one_condition);
-        given_at_once(&mut source.body);
+        tree::each_body_mut(&mut source.body, &mut given_at_once);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
+    }
+
+    /// Signs that no compiler made a function as it is.
+    pub fn signs(&self, entry: u32, lifter: &Lifter) -> Signs {
+        let Some(f) = self.program.functions.get(&entry) else { return Signs::default() };
+        let built = self.front.build(&self.program, f, &self.shapes.protos, lifter);
+        let Some(code) = Code::read(&self.program.image, f, &BTreeMap::new(), &self.program.never, lifter) else { return Signs::default() };
+        signs::of(&code, built.as_ref(), &self.program.image, self.laid.processor)
     }
 
     /// Every function's source.
@@ -199,6 +215,43 @@ impl Any {
         self.alike(made, x.to().wrapping_add(skip), to.wrapping_add(over)).then_some(to)
     }
 
+    /// Another object's sections as they'd be beside the original, so far after its own addresses:
+    /// what it shares with the original is the original's.
+    pub fn beside(&self, made: &Laid, after: u32) -> Option<Vec<(u32, Vec<u8>)>> {
+        let order = Order { big: made.image.big };
+        let mut data = made.image.data.clone();
+        for (a, x) in &made.fixes {
+            let s = made.image.section(*a)?;
+            let named = x.name.as_deref().and_then(address_in).map(|n| n.wrapping_add(x.add as u32));
+            let same = |b: &&String| x.name.as_ref().is_some_and(|n| b.trim_start_matches('_') == n.trim_start_matches('_'));
+            let outside = || self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
+            let to = named.or_else(outside).unwrap_or_else(|| x.to().wrapping_add(after));
+            if x.slot || made.missing.contains_key(&x.symbol) && to == x.to().wrapping_add(after) {
+                return None;
+            }
+            x.form.write(order, &mut data, (a - s.va + s.offset) as usize, a.wrapping_add(after), to, self.laid.gp)?;
+        }
+        let own = made.image.sections.iter().filter(|s| s.name != "outside" && s.name != "addresses");
+        Some(
+            own.map(|s| {
+                let mut b = data.get(s.offset as usize..(s.offset + s.raw) as usize).unwrap_or(&[]).to_vec();
+                b.resize(s.size as usize, 0);
+                (s.va.wrapping_add(after), b)
+            })
+            .collect(),
+        )
+    }
+
+    /// What a function gives back, as far as is known.
+    pub fn gives(&self, entry: u32) -> Gives {
+        self.shapes.protos.get(&entry).map_or(Gives::Nothing, |p| p.gives)
+    }
+
+    /// How many arguments it takes in order; none for one that isn't known.
+    pub fn takes(&self, entry: u32) -> usize {
+        self.shapes.protos.get(&entry).filter(|p| !p.open).map_or(0, |p| p.params.iter().filter(|a| !a.float).count())
+    }
+
     fn alike(&self, made: &Laid, a: u32, b: u32) -> bool {
         let (Some(x), Some(y)) = (made.image.from(a), self.laid.image.from(b)) else { return false };
         // Text is compared to its end, anything else for as long as a number of eight bytes is.
@@ -225,37 +278,73 @@ fn uses(r: &Raised, v: Var) -> (usize, usize) {
     (reads, sets)
 }
 
-/// A value each way sets, only to be stored where they meet, was stored by each of them.
+/// What each way to a place sets, only for the first thing done there, was done by each of them.
 fn part_tails(r: &mut Raised) {
-    for k in 0..r.blocks.len() {
-        let Some(Stmt::Store(t, to, e, at)) = r.blocks[k].body.first().cloned() else { continue };
-        let v = match &e {
-            Expr::Var(v) => *v,
-            Expr::Cast(_, x) if let Expr::Var(v) = &**x => *v,
-            _ => continue,
-        };
-        let preds = r.blocks[k].preds.clone();
-        let each: Vec<Option<Expr>> = preds
-            .iter()
-            .map(|p| match (&r.blocks[*p].out, r.blocks[*p].body.last()) {
-                (Out::To(x), Some(Stmt::Set(w, e))) if *x == k && *w == v => Some(e.clone()),
-                _ => None,
-            })
-            .collect();
-        if preds.len() < 2 || uses(r, v) != (1, preds.len()) || each.iter().any(Option::is_none) {
-            continue;
+    let mut tries = 0;
+    while let Some((k, vars)) = (0..r.blocks.len()).find_map(|k| Some((k, tail(r, k)?))) {
+        tries += 1;
+        if tries > 400 {
+            return;
         }
-        r.blocks[k].body.remove(0);
-        for (p, e) in preds.into_iter().zip(each.into_iter().flatten()) {
-            let e = match e {
-                Expr::Cast(c, x) if c == t => *x,
-                e => e,
-            };
-            if let Some(s) = r.blocks[p].body.last_mut() {
-                *s = Stmt::Store(t, to.clone(), e, at);
+        let first = r.blocks[k].body.remove(0);
+        for p in r.blocks[k].preds.clone() {
+            let body = &mut r.blocks[p].body;
+            let mut own = first.clone();
+            for s in body.split_off(body.len() - vars.len()) {
+                let Stmt::Set(v, e) = s else { continue };
+                for x in own.exprs_mut() {
+                    x.each_mut(&mut |y| {
+                        if *y == Expr::Var(v) {
+                            *y = e.clone();
+                        }
+                    });
+                }
             }
+            if let Stmt::Store(t, _, e, _) = &mut own
+                && let Expr::Cast(c, x) = e
+                && c == t
+            {
+                *e = (**x).clone();
+            }
+            body.push(own);
         }
     }
+}
+
+/// The variables that are only there for the first statement of a block, set last by each way to it.
+fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
+    let b = &r.blocks[k];
+    let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
+    if b.preds.len() < 2 || b.preds.contains(&k) {
+        return None;
+    }
+    let last = |p: &usize, n: usize| -> Option<BTreeSet<Var>> {
+        let p = &r.blocks[*p];
+        let from = p.body.len().checked_sub(n)?;
+        let sets = p.body[from..].iter().map(|s| if let Stmt::Set(v, _) = s { Some(*v) } else { None }).collect::<Option<BTreeSet<Var>>>()?;
+        (matches!(p.out, Out::To(x) if x == k) && sets.len() == n).then_some(sets)
+    };
+    let mut read = BTreeSet::new();
+    first.exprs().iter().for_each(|e| {
+        e.each(&mut |x| {
+            if let Expr::Var(v) = x {
+                read.insert(*v);
+            }
+        })
+    });
+    // As many as every way sets the same of.
+    let mut found = (1..=read.len()).rev().filter_map(|n| {
+        let sets = last(&b.preds[0], n)?;
+        let all = b.preds.iter().all(|p| last(p, n).as_ref() == Some(&sets));
+        (all && sets.is_subset(&read) && sets.iter().all(|v| uses(r, *v) == (1, b.preds.len()))).then_some(sets)
+    });
+    let sets = found.next()?;
+    // None of them is worked out from another.
+    let alone = |p: &usize| {
+        let body = &r.blocks[*p].body;
+        body[body.len() - sets.len()..].iter().all(|s| !matches!(s, Stmt::Set(_, e) if sets.iter().any(|v| has(e, *v))))
+    };
+    b.preds.iter().all(alone).then_some(sets)
 }
 
 /// Whether an expression is one or zero.
