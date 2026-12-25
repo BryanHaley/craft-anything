@@ -502,6 +502,9 @@ impl Front {
                 loosely: BTreeSet::new(),
                 loose: &code.loose,
                 handed: how.handed,
+                kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
+                pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
+                just_put: if self.abi.spares { crate::keeps::put_before_calls(code, &self.ints) } else { BTreeMap::new() },
                 looked_at: BTreeSet::new(),
                 stored: BTreeSet::new(),
                 saves: BTreeSet::new(),
@@ -539,6 +542,9 @@ impl Front {
                     _ => Some(Vec::new()),
                 };
                 continue;
+            }
+            if self.abi.processor.starts_with('x') {
+                crate::bytes::part(&mut b.weave.s);
             }
             b.weave.s.settle();
             let next = b.extents();
@@ -1451,6 +1457,12 @@ struct Build<'a> {
     loose: &'a BTreeSet<u32>,
     /// Registers of arguments that calls are given as they came.
     handed: &'a BTreeSet<u32>,
+    /// Calls, each with a register that's read after it: not one of its arguments.
+    kept_past: BTreeSet<(u32, u32)>,
+    /// Calls, each with a register something was put in since the last one, and how many bytes.
+    just_put: BTreeMap<(u32, u32), u32>,
+    /// What's put on the stack for a call, where that says which arguments it has.
+    pushes: Option<crate::keeps::Pushes>,
     looked_at: BTreeSet<i32>,
     stored: BTreeSet<i32>,
     /// Slots of arguments for calls.
@@ -1916,7 +1928,10 @@ impl Build<'_> {
             // An old value kept, the way back among them: nothing in the source says so.
             if let Kind::Entry(Loc::Reg(r)) = self.weave.s.node(v).kind
                 && self.front.control.is_none_or(|c| !inside(&c, r))
-                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r))
+                && (!self.front.lost(r)
+                    || self.front.link.is_some_and(|l| inside(&l, r))
+                    || self.front.abi.pushes > 0 && !self.front.takes_in(r)
+                    || self.pushes.as_ref().is_some_and(|p| p.saves.contains(&addr)))
             {
                 self.saves.insert(k);
                 self.weave.keep(Loc::Slot(k), v);
@@ -1936,7 +1951,9 @@ impl Build<'_> {
                 self.loosely.insert(k);
             }
             self.stored.insert(k);
-            self.fresh.insert(k, size);
+            if self.pushes.as_ref().is_none_or(|p| p.all.contains(&addr)) {
+                self.fresh.insert(k, size);
+            }
             let t = self.touched.entry(k).or_default();
             *t = (*t).max(size);
             if !self.weave.object_at(k) {
@@ -2118,6 +2135,14 @@ impl Build<'_> {
     fn guess(&mut self, to: Option<Id>, addr: u32, depth: i32) -> Vec<Param> {
         let f = self.front;
         let mut ints: Vec<Option<u32>> = f.ints.iter().map(|r| self.given(*r, addr)).collect();
+        if f.abi.spares {
+            // One after another, up to the first that isn't one.
+            let end = (1..ints.len()).find(|n| self.kept_past.contains(&(addr, f.ints[*n].0))).unwrap_or(ints.len());
+            let put = |r: &Reg| self.just_put.get(&(addr, r.0)).copied();
+            // One before the last that something was put in is handed on as it came.
+            let last = f.ints[..end].iter().rposition(|r| put(r).is_some()).map_or(0, |n| n + 1);
+            ints = f.ints[..last].iter().map(|r| put(r).or(Some(f.abi.word))).collect();
+        }
         let mut floats: Vec<Option<u32>> = f.floats.iter().map(|r| self.given(*r, addr)).collect();
         if f.abi.flags {
             self.only_given(&f.ints, &mut ints, to, addr);
@@ -2136,8 +2161,14 @@ impl Build<'_> {
                 None => out.push(a),
             }
         }
+        // Where the caller takes them off again, all of them are on the stack.
+        let cleaned = self.pushes.as_ref().and_then(|p| p.cleans.get(&addr)).copied();
+        if let Some(n) = cleaned {
+            let k = f.past();
+            return (0..n / f.abi.word).map(|n| Param { slot: k + (n * f.abi.word) as i32, size: f.abi.word, float: false }).collect();
+        }
         let first = out.len();
-        if out.len() >= f.ints.len() {
+        if out.len() >= f.ints.len() || f.abi.spares && out.is_empty() {
             // As the callee sees it, and as this function does.
             let mut k = f.past();
             while self.fresh.contains_key(&(k - f.base() + depth)) && !self.weave.object_at(k - f.base() + depth) && out.len() < 24 {
@@ -2325,6 +2356,7 @@ impl Build<'_> {
                 let n = self.register(r.0, 4, addr);
                 proto.varargs |= self.weave.s.constant(n).is_some_and(|n| n <= 8);
             }
+            proto.varargs |= self.pushes.as_ref().is_some_and(|p| p.cleans.contains_key(&addr));
         }
         if matches!(target, Target::Direct(t) if self.stops.contains(&t)) {
             proto.returns = false;
@@ -2349,14 +2381,16 @@ impl Build<'_> {
         while f.abi.flags && proto.params.pop_if(|_| ins.last().is_some_and(|v| self.nothing(*v, &mut BTreeSet::new()))).is_some() {
             ins.pop();
         }
+        let passed = proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count();
         let id = self.weave.effect(Kind::Call(Box::new(Callee { target, proto, slot: None, helper: None })), ins, word, addr);
         let r = self.weave.s.regs;
+        let spared = |a: u32| f.abi.spares && a != r.eax && f.argument(a).is_some_and(|(n, float)| !float && n >= passed);
         let changed = match target {
             Target::Direct(t) => self.changes.and_then(|c| c.get(&t)),
             _ => None,
         };
         let same = |a: u32, n: u32| changed.is_some_and(|c| c.range(a..a + n).next().is_none());
-        for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n)) {
+        for (a, n) in self.widths.iter().filter(|(a, n)| f.lost(**a) && !same(**a, **n) && !spared(**a)) {
             let gave = [r.eax, r.edx, r.st0].contains(a);
             let v = if gave { self.weave.put(Kind::Gave(Loc::Reg(*a)), vec![id], *n, addr) } else { self.weave.put(Kind::Undef, Vec::new(), *n, addr) };
             self.weave.keep(Loc::Reg(*a), v);

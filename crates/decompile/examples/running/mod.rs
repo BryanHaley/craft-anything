@@ -42,11 +42,15 @@ struct Machine {
     big: bool,
 }
 
-fn machine(l: &Laid, thumb: bool) -> Option<Machine> {
+fn machine(l: &Laid, thumb: bool, convention: &str) -> Option<Machine> {
     use RegisterX86 as X;
     let m = |arch, mode, pc, sp, link, arguments: Vec<i32>, result| Machine { arch, mode, pc, sp, link, arguments, result, small: None, word: 4, big: false };
     let run = |a: i32, n: i32| (a..a + n).collect::<Vec<_>>();
     Some(match l.processor {
+        "x86" if convention == "x86-watcom" => {
+            let given = [X::EAX, X::EDX, X::EBX, X::ECX].map(|r| r as i32);
+            m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, given.to_vec(), X::EAX as i32)
+        }
         "x86" => m(Arch::X86, Mode::MODE_32, X::EIP as i32, X::ESP as i32, None, Vec::new(), X::EAX as i32),
         "x64" => {
             let regs = if l.coff { vec![X::RCX, X::RDX, X::R8, X::R9] } else { vec![X::RDI, X::RSI, X::RDX, X::RCX, X::R8, X::R9] };
@@ -262,7 +266,7 @@ fn run(any: &Any, made: &[(u32, Vec<u8>)], start: u32, m: &Machine, thumb: bool,
 pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
     let Some(sections) = any.beside(made, BESIDE) else { return Verdict::Unknown };
     let (old, new) = (any.laid.is_thumb(entry), made.is_thumb(at));
-    let (Some(a), Some(b)) = (machine(&any.laid, old), machine(made, new)) else { return Verdict::Unknown };
+    let (Some(a), Some(b)) = (machine(&any.laid, old, any.convention()), machine(made, new, any.convention())) else { return Verdict::Unknown };
     let mask = match any.gives(entry) {
         Gives::Nothing | Gives::Float | Gives::Real(_) => 0,
         Gives::Int(1) => 0xff,

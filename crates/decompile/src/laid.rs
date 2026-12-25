@@ -11,7 +11,7 @@ use object::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Where the first section goes.
-const BASE: u32 = 0x0040_1000;
+pub(crate) const BASE: u32 = 0x0040_1000;
 
 /// A place a linker fills in.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +106,9 @@ fn family(processor: &str) -> &str {
 
 /// Read an object file, or each of a static library's.
 pub fn read(bytes: &[u8]) -> Result<Vec<Laid>, String> {
+    if crate::omf::is(bytes) {
+        return crate::omf::read(bytes);
+    }
     if bytes.starts_with(&XBOX360) || FileKind::parse(bytes).map_err(|e| e.to_string())? != FileKind::Archive {
         return one(bytes).map(|l| vec![l]);
     }
@@ -427,7 +430,7 @@ fn find_fixes(
 }
 
 /// Write every place, now that each half of an address knows the other; the slots go at `table`.
-fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
+pub(crate) fn fill(l: &mut Laid, order: Order, table: u32) -> Result<(), String> {
     let wide = matches!(l.processor, "x64" | "arm64" | "powerpc64");
     let mut slots: BTreeMap<u32, u32> = BTreeMap::new();
     for x in l.fixes.values() {

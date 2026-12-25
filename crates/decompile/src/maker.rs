@@ -315,7 +315,7 @@ impl Maker {
         if let Err(e) = std::fs::write(dir.join("run.sh"), script) {
             return vec![e.to_string(); commands.len()];
         }
-        let line = format!("cd {back} && nice sh run.sh");
+        let line = format!("cd {back} && {{ taskset -cp 0-2 $$ >/dev/null 2>&1; nice sh run.sh; }}");
         let ran = Process::new("wsl.exe").args(["-d", "Ubuntu-24.04", "--", "sh", "-c", &line]).cwd(dir).timeout(Duration::from_secs(600)).run();
         let trouble = ran.err().map(|e| e.message).unwrap_or_default();
         (0..commands.len())
