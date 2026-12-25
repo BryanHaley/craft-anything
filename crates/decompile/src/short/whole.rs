@@ -1,0 +1,333 @@
+//! Numbers and addresses of two words, put together from the halves 16-bit code works on.
+
+use crate::pcode::{BoolOp, IntOp, IntSign, OpCode, signed};
+use crate::ssa::{End, Id, Kind, Ssa, Text};
+use std::collections::BTreeSet;
+
+/// Put the halves of numbers of two words together, and those of far addresses.
+pub fn whole(s: &mut Ssa) {
+    comparisons(s);
+    crate::pairs::join(s, false, &[]);
+    // A variable of two words had a place for each before it was known.
+    let two: BTreeSet<i32> = s
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, Kind::Load | Kind::Store) && n.size == 8)
+        .filter_map(|n| if let Kind::Stack(k) = s.node(n.ins[0]).kind { Some(k) } else { None })
+        .collect();
+    for k in two {
+        let at = |s: &Ssa, k: i32| s.objects.iter().position(|o| o.0 == k && o.1 == k + 4);
+        if let (Some(a), Some(b)) = (at(s, k), at(s, k + 4)) {
+            s.objects[a].1 = k + 8;
+            s.objects.remove(b);
+        }
+    }
+    let live = s.live();
+    for id in (0..live.len()).filter(|k| live[*k]) {
+        let addresses = match s.nodes[id].kind {
+            Kind::Text(Text::Copy) => 2,
+            Kind::Load | Kind::Store | Kind::Text(_) => 1,
+            _ => continue,
+        };
+        for k in 0..addresses.min(s.nodes[id].ins.len()) {
+            let at = s.nodes[id].ins[k];
+            if let Some(new) = address(s, at) {
+                s.nodes[id].ins[k] = new;
+            }
+        }
+    }
+    s.settle();
+}
+
+/// A segment and a place in it as one address and how far past it.
+fn address(s: &mut Ssa, id: Id) -> Option<Id> {
+    let id = s.resolve(id);
+    let n = s.node(id).clone();
+    if n.kind != Kind::Op(OpCode::Piece) || n.size != 8 {
+        return None;
+    }
+    let (hi, mut lo) = (s.resolve(n.ins[0]), s.resolve(n.ins[1]));
+    if let Some(w) = crate::pairs::one(s, hi, lo) {
+        return Some(w);
+    }
+    // What's added to the lower half alone is added to the address.
+    let mut more = Vec::new();
+    for _ in 0..8 {
+        let x = s.node(lo).clone();
+        if x.kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+            return None;
+        }
+        let ways = [(x.ins[0], x.ins[1]), (x.ins[1], x.ins[0])];
+        if let Some((w, by)) = ways.into_iter().find_map(|(a, b)| Some((crate::pairs::one(s, hi, a)?, b))) {
+            more.push(by);
+            return Some(more.into_iter().rev().fold(w, |at, by| {
+                let by = match s.constant(by) {
+                    Some(c) => s.number(signed(c, 4) as u64, 8, id),
+                    None => s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![by], 8, id),
+                };
+                s.derived(OpCode::Int(IntOp::Add), vec![at, by], 8, id)
+            }));
+        }
+        more.push(s.resolve(x.ins[1]));
+        lo = s.resolve(x.ins[0]);
+    }
+    None
+}
+
+/// Whether every way back leaves something in the upper word's register that nothing else is for.
+pub fn gives_two(s: &Ssa) -> bool {
+    let mut bare = s.clone();
+    let zero = bare.number(0, 4, 0);
+    for b in &mut bare.blocks {
+        if let End::Return { eax, st0, .. } = b.end {
+            b.end = End::Return { eax, edx: zero, st0 };
+        }
+    }
+    let live = bare.live();
+    let from = |id: Id| {
+        let n = s.node(id);
+        (n.kind == Kind::Op(OpCode::Subpiece)).then(|| s.resolve(n.ins[0]))
+    };
+    // Multiplying two words and dividing by one leave something there whether it's wanted or not.
+    let left = |id: Id| {
+        let widened = |i: &Id| matches!(s.node(*i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))) | Kind::Const(_));
+        let one = |n: &crate::ssa::Node| match n.kind {
+            Kind::Op(OpCode::Int(IntOp::Multiply)) => n.ins.iter().all(widened),
+            Kind::Op(OpCode::Int(IntOp::Divide(_) | IntOp::Remainder(_))) => n.size == 4 || n.ins.get(1).is_some_and(widened),
+            _ => false,
+        };
+        one(s.node(id)) || from(id).is_some_and(|x| one(s.node(x)))
+    };
+    let mut any = false;
+    let all = s.blocks.iter().all(|b| {
+        let End::Return { eax, edx, .. } = b.end else { return true };
+        any = true;
+        if from(edx).is_some() && from(edx) == from(eax) && !left(s.resolve(edx)) {
+            return true;
+        }
+        // Whatever way it came.
+        let (mut todo, mut seen) = (vec![s.resolve(edx)], BTreeSet::new());
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let n = s.node(id);
+            match n.kind {
+                Kind::Phi => todo.extend(n.ins.iter().map(|i| s.resolve(*i))),
+                Kind::Undef | Kind::Entry(_) | Kind::Gave(_) => return false,
+                _ if live[id as usize] || left(id) => return false,
+                _ => {}
+            }
+        }
+        true
+    });
+    any && all
+}
+
+/// Which of two numbers is more, by both halves: less, the same or more, for each.
+const WAYS: [i8; 3] = [-1, 0, 1];
+
+/// A comparison of two numbers of one word: the two, whether it goes by the sign, and for which
+/// ways it holds.
+fn compared(s: &Ssa, id: Id) -> Option<((Id, Id), Option<IntSign>, [bool; 3])> {
+    let n = s.node(id);
+    let Kind::Op(o) = n.kind else { return None };
+    if o == OpCode::Bool(BoolOp::Negate) {
+        let (p, sign, holds) = compared(s, n.ins[0])?;
+        return Some((p, sign, holds.map(|h| !h)));
+    }
+    let (sign, holds) = match o {
+        OpCode::Int(IntOp::Equal) => (None, [false, true, false]),
+        OpCode::Int(IntOp::NotEqual) => (None, [true, false, true]),
+        OpCode::Int(IntOp::LessThan(g)) => (Some(g), [true, false, false]),
+        OpCode::Int(IntOp::LessThanOrEqual(g)) => (Some(g), [true, true, false]),
+        _ => return None,
+    };
+    (s.node(n.ins[0]).size == 4).then(|| ((s.resolve(n.ins[0]), s.resolve(n.ins[1])), sign, holds))
+}
+
+/// Two words are the same value.
+fn same(s: &Ssa, a: Id, b: Id) -> bool {
+    let (x, y) = (s.node(a), s.node(b));
+    a == b
+        || s.constant(a).is_some() && s.constant(a) == s.constant(b)
+        // Looked at again with nothing between but this.
+        || x.kind == Kind::Load && y.kind == Kind::Load && x.size == y.size && crate::copies::apart(s, x.ins[0]) == crate::copies::apart(s, y.ins[0])
+}
+
+/// Blocks that compare two numbers of two words, the upper halves first, are one comparison.
+pub fn comparisons(s: &mut Ssa) {
+    for a in 0..s.blocks.len() {
+        // The lower halves' sides may be found the other way round.
+        let sure = |f: &Found| mates(s, f.upper.0, f.lower.0) + mates(s, f.upper.1, f.lower.1);
+        let found = [false, true].into_iter().filter_map(|turn| comparison(s, a, turn)).rev().filter(|f| sure(f) > 0).max_by_key(sure);
+        if let Some(f) = found {
+            join(s, a, &f);
+        }
+    }
+}
+
+/// How sure it is that two words are the upper and the lower half of one number; less than nothing
+/// when they aren't.
+fn mates(s: &Ssa, hi: Id, lo: Id) -> i32 {
+    let (h, l) = (s.node(hi), s.node(lo));
+    let part = |n: &crate::ssa::Node| (n.kind == Kind::Op(OpCode::Subpiece)).then(|| (s.resolve(n.ins[0]), s.constant(n.ins[1])));
+    match (&h.kind, &l.kind) {
+        (Kind::Const(_), Kind::Const(_)) => 1,
+        (Kind::Const(_), _) | (_, Kind::Const(_)) => 0,
+        (Kind::Load, Kind::Load) => {
+            let ((a, j), (b, k)) = (crate::copies::apart(s, h.ins[0]), crate::copies::apart(s, l.ins[0]));
+            let gap = if a == crate::copies::From::Stack { 4 } else { 2 };
+            if a == b && j == k + gap { 3 } else { -3 }
+        }
+        (Kind::Load, _) | (_, Kind::Load) => -1,
+        _ => match (part(h), part(l)) {
+            (Some((x, Some(4))), Some((y, Some(0)))) if x == y => 3,
+            _ => 1,
+        },
+    }
+}
+
+/// One found: the blocks after the first, the halves (upper, then lower), the operator, whether the
+/// sides trade places, and where to go when it holds and when not.
+struct Found {
+    rest: Vec<usize>,
+    upper: (Id, Id),
+    lower: (Id, Id),
+    op: IntOp,
+    turned: bool,
+    to: (usize, usize),
+}
+
+fn comparison(s: &Ssa, a: usize, turn: bool) -> Option<Found> {
+    let ends = |b: usize| if let End::If { cond, yes, no } = s.blocks[b].end { Some((compared(s, cond)?, yes, no)) } else { None };
+    let (((x, y), _, _), ..) = ends(a)?;
+    // Looked at again, both have to be as they were.
+    let read = [x, y].iter().filter(|i| s.node(**i).kind == Kind::Load).map(|i| s.node(*i).at).min().unwrap_or(u32::MAX);
+    if s.blocks[a].effects.iter().any(|e| s.node(*e).kind != Kind::Load && s.node(*e).at > read) {
+        return None;
+    }
+    // Each block after it, only there for this.
+    let quiet = |b: usize, from: &[usize]| {
+        s.blocks[b].preds.len() == 1
+            && from.contains(&s.blocks[b].preds[0])
+            && s.blocks[b].phis.is_empty()
+            && s.blocks[b].effects.iter().all(|e| s.node(*e).kind == Kind::Load)
+    };
+    let mut chain = vec![a];
+    let (mut lower, mut upper_sign, mut lower_sign) = (None, None, None);
+    // Which way the sides go in each: the same as in the first, or turned round.
+    let mut ways: Vec<(usize, bool, bool)> = Vec::new();
+    let mut k = 0;
+    while k < chain.len() && chain.len() < 5 {
+        let b = chain[k];
+        let ((p, sign, _), yes, no) = ends(b)?;
+        let is = |q: (Id, Id)| if same(s, p.0, q.0) && same(s, p.1, q.1) { Some(false) } else { (same(s, p.0, q.1) && same(s, p.1, q.0)).then_some(true) };
+        if let Some(t) = is((x, y)) {
+            upper_sign = upper_sign.or(sign);
+            ways.push((b, true, t));
+        } else {
+            let q = *lower.get_or_insert(p);
+            ways.push((b, false, is(q)?));
+            lower_sign = lower_sign.or(sign);
+        }
+        for t in [yes, no] {
+            if !chain.contains(&t)
+                && quiet(t, &chain)
+                && ends(t).is_some_and(|((q, ..), ..)| {
+                    let one = |r: (Id, Id)| same(s, q.0, r.0) && same(s, q.1, r.1) || same(s, q.0, r.1) && same(s, q.1, r.0);
+                    one((x, y)) || lower.is_none_or(one)
+                })
+            {
+                chain.push(t);
+            }
+        }
+        k += 1;
+    }
+    let (lx, ly) = lower?;
+    if lower_sign == Some(IntSign::Signed) {
+        return None;
+    }
+    let go = |high: i8, low: i8| -> Option<usize> {
+        let mut b = a;
+        for _ in 0..6 {
+            let Some((_, upper, turned)) = ways.iter().find(|w| w.0 == b) else { return Some(b) };
+            let ((_, _, holds), yes, no) = ends(b)?;
+            let way = if *upper { high } else { low } * if *turned != (turn && !upper) { -1 } else { 1 };
+            b = if holds[(way + 1) as usize] { yes } else { no };
+        }
+        None
+    };
+    let [less, equal, more] = [go(0, -1)?, go(0, 0)?, go(0, 1)?];
+    if WAYS.iter().any(|l| go(-1, *l) != Some(less) || go(1, *l) != Some(more)) {
+        return None;
+    }
+    let sign = upper_sign.unwrap_or(IntSign::Signed);
+    let (mut op, mut turned, mut to) = match () {
+        () if less == more && less != equal => (IntOp::Equal, false, (equal, less)),
+        () if less == equal && more != equal => (IntOp::LessThanOrEqual(sign), false, (less, more)),
+        () if more == equal && less != equal => (IntOp::LessThan(sign), false, (less, more)),
+        () => return None,
+    };
+    // What comes right after isn't jumped to: it's asked for the way to the other.
+    if s.blocks[to.0].start < s.blocks[to.1].start {
+        (op, turned) = match op {
+            IntOp::Equal => (IntOp::NotEqual, false),
+            IntOp::LessThanOrEqual(g) => (IntOp::LessThan(g), true),
+            _ => (IntOp::LessThanOrEqual(sign), true),
+        };
+        to = (to.1, to.0);
+    }
+    Some(Found { rest: chain[1..].to_vec(), upper: (x, y), lower: if turn { (ly, lx) } else { (lx, ly) }, op, turned, to })
+}
+
+fn join(s: &mut Ssa, a: usize, f: &Found) {
+    // What each way brings along has to be the same from every block it's left by.
+    let from: Vec<usize> = std::iter::once(a).chain(f.rest.iter().copied()).collect();
+    for t in [f.to.0, f.to.1] {
+        let ways: Vec<usize> = s.blocks[t].preds.iter().enumerate().filter(|p| from.contains(p.1)).map(|p| p.0).collect();
+        for phi in &s.blocks[t].phis {
+            let n = s.node(*phi);
+            if n.ins.len() != s.blocks[t].preds.len() || ways.iter().any(|k| s.resolve(n.ins[*k]) != s.resolve(n.ins[ways[0]])) {
+                return;
+            }
+        }
+    }
+    let last = s.nodes.iter().filter(|n| n.block as usize == a).map(|n| n.at).max().unwrap_or(0);
+    let mut at = last;
+    let mut kept = Vec::new();
+    for b in &f.rest {
+        for e in std::mem::take(&mut s.blocks[*b].effects) {
+            at += 1;
+            kept.push(e);
+            s.blocks[a].effects.push(e);
+        }
+        for n in s.nodes.iter_mut().filter(|n| n.block as usize == *b) {
+            n.block = a as u32;
+            n.at = at;
+        }
+    }
+    let pairs = [(f.upper.0, f.lower.0), (f.upper.1, f.lower.1)];
+    let whole = pairs.map(|(hi, lo)| crate::pairs::one(s, hi, lo).unwrap_or_else(|| s.derived(OpCode::Piece, vec![hi, lo], 8, lo)));
+    let ins = if f.turned { vec![whole[1], whole[0]] } else { whole.to_vec() };
+    let cond = s.derived(OpCode::Int(f.op), ins, 1, f.upper.0);
+    s.nodes[cond as usize].at = at + 1;
+    let (yes, no) = f.to;
+    for b in &f.rest {
+        (s.blocks[*b].preds, s.blocks[*b].succs, s.blocks[*b].end) = (Vec::new(), Vec::new(), End::Stop);
+    }
+    for t in [yes, no] {
+        let ways: Vec<usize> = s.blocks[t].preds.iter().enumerate().filter(|p| from.contains(p.1)).map(|p| p.0).collect();
+        for k in ways.iter().skip(1).rev() {
+            s.blocks[t].preds.remove(*k);
+            for phi in s.blocks[t].phis.clone() {
+                s.nodes[phi as usize].ins.remove(*k);
+            }
+        }
+        if let Some(k) = ways.first() {
+            s.blocks[t].preds[*k] = a;
+        }
+    }
+    s.blocks[a].succs = vec![yes, no];
+    s.blocks[a].end = End::If { cond, yes, no };
+}

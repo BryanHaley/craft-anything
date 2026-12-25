@@ -211,6 +211,8 @@ pub enum Expr {
     /// after it: the call hands it back, or is its constructor.
     Made(usize, Box<Call>),
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// A variable's value, and then so much is added to it: `v++`.
+    Stepped(Var, i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,7 +375,7 @@ impl Expr {
             Self::Num(_, t) | Self::Cast(t, _) | Self::At(t, _) => *t,
             Self::Real(_, n) => Ty::Float(*n),
             Self::Text(..) | Self::Global(_) | Self::Func(_) | Self::This | Self::Outer | Self::Local(..) | Self::Made(..) => INT,
-            Self::Var(v) => vars.get(*v).map_or(INT, |s| s.ty),
+            Self::Var(v) | Self::Stepped(v, _) => vars.get(*v).map_or(INT, |s| s.ty),
             Self::Un(Un::No, _) => Ty::Bool,
             Self::Un(_, a) => promoted(a.ty(vars)),
             Self::Bin(o, ..) if o.compares() || matches!(o, Bin::Both | Bin::Either) => Ty::Bool,

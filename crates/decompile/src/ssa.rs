@@ -722,7 +722,8 @@ impl Ssa {
                 if cb == Some(0) {
                     return Some(a);
                 }
-                if a == b {
+                // A byte of a register is told by what it's a part of.
+                if a == b || self.step > 1 && size == 1 && self.alike(a, b, 0) {
                     return Some(self.number(0, size, id));
                 }
                 if consts[0] == Some(0) {

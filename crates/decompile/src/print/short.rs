@@ -53,12 +53,13 @@ pub(super) fn own_change<'e>(e: &'e Expr, own: &dyn Fn(&Expr) -> bool) -> Option
     }
 }
 
-/// The variables that things of one size are reached through by an index, and that size's type.
-pub(super) fn elements(s: &Source, known: &BTreeMap<u32, (BTreeMap<Var, usize>, Vec<Layout>)>) -> BTreeMap<Var, Ty> {
+/// The places on the stack that are arrays: numbers of one size at whatever place in them.
+pub(super) fn arrays(s: &Source) -> BTreeMap<Var, Ty> {
     let mut found: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
     let mut note = |t: Ty, a: &Expr| {
-        let Some(Parts { base: Some(Expr::Var(v)), index: Some((_, n)), .. }) = parts(a) else { return };
-        let one = (i64::from(t.bytes(true)) == n).then_some(t);
+        let Some(Parts { base: Some(Expr::Local(v, k)), index, more }) = parts(a) else { return };
+        let size = i64::from(t.bytes(true).max(1));
+        let one = (index.is_none_or(|i| i.1 == size) && (i64::from(*k) + more) % size == 0).then_some(t);
         found.entry(*v).and_modify(|x| *x = x.filter(|x| one.is_some_and(|o| o.size() == x.size()))).or_insert(one);
     };
     tree::each_expr(&s.body, &mut |e| {
@@ -71,8 +72,44 @@ pub(super) fn elements(s: &Source, known: &BTreeMap<u32, (BTreeMap<Var, usize>, 
             note(*t, a);
         }
     });
+    let many = |v: &Var, t: Ty| matches!(s.vars.get(*v).map(|x| &x.role), Some(Role::Object(b)) if *b > t.bytes(true) && b % t.bytes(true) == 0);
+    found.into_iter().filter_map(|(v, t)| Some((v, t?))).filter(|(v, t)| many(v, *t)).collect()
+}
+
+/// The variables that things of one size are reached through by an index, and that size's type.
+pub(super) fn elements(s: &Source, known: &BTreeMap<u32, (BTreeMap<Var, usize>, Vec<Layout>)>) -> BTreeMap<Var, Ty> {
+    let mut found: BTreeMap<Var, Option<Ty>> = BTreeMap::new();
+    let mut note = |t: Ty, a: &Expr| {
+        let Some(Parts { base: Some(Expr::Var(v)), index: Some((_, n)), .. }) = parts(a) else { return };
+        let one = (i64::from(t.bytes(true)) == n).then_some(t);
+        found.entry(*v).and_modify(|x| *x = x.filter(|x| one.is_some_and(|o| o.size() == x.size()))).or_insert(one);
+    };
+    // One that's stepped over what's there.
+    let past = |t: Ty, a: &Expr| if let Expr::Stepped(v, by) = a { Some((*v, (by.abs() == i64::from(t.bytes(true))).then_some(t))) } else { None };
+    let mut stepped = Vec::new();
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::At(t, a) = e {
+            note(*t, a);
+            stepped.extend(past(*t, a));
+        }
+    });
+    tree::each_stmt(&s.body, &mut |x| {
+        if let Stmt::Store(t, a, ..) = x {
+            note(*t, a);
+            stepped.extend(past(*t, a));
+        }
+    });
+    for (v, t) in stepped {
+        found.entry(v).and_modify(|x| *x = x.filter(|x| t.is_some_and(|o| o.size() == x.size()))).or_insert(t);
+    }
     let word = |v: &Var| s.vars.get(*v).is_some_and(|x| x.ty.size() == 4 && !x.ty.is_float() && matches!(x.role, Role::Local | Role::Param(_)));
-    let typed = |v: &Var| known.get(&s.entry).is_some_and(|k| k.0.contains_key(v));
+    let mut over = BTreeSet::new();
+    tree::each_expr(&s.body, &mut |e| {
+        if let Expr::Stepped(v, _) = e {
+            over.insert(*v);
+        }
+    });
+    let typed = |v: &Var| known.get(&s.entry).is_some_and(|k| k.0.contains_key(v)) && !over.contains(v);
     found.into_iter().filter(|(v, _)| word(v) && !typed(v)).filter_map(|(v, t)| Some((v, t?))).collect()
 }
 
@@ -90,7 +127,7 @@ impl Printer<'_> {
         if let Some(t) = self.element(v) {
             let size = i64::from(t.bytes(true).max(1));
             return Some(match (o, by) {
-                (Some(o @ (Bin::Add | Bin::Sub)), Some(Expr::Num(k, _))) if k % size == 0 => format!("{n} {}= {}", o.text(), k / size),
+                (Some(o @ (Bin::Add | Bin::Sub)), Some(Expr::Num(k, _))) if k % size == 0 => self.changed(&n, o, &Expr::num(k / size)),
                 _ if self.elements.contains_key(&v) => format!("{n} = ({} *){}", self.l.name(t), self.bare(e)),
                 _ => return None,
             });
@@ -100,8 +137,38 @@ impl Printer<'_> {
                 let l = self.star(self.declared(v)?);
                 Some(format!("{n} = ({l})((char *){n} {} {})", o.text(), self.e(by, 10)))
             }
-            (Some(o), Some(by)) if self.declared(v).is_none() => Some(format!("{n} {}= {}", o.text(), self.e(by, 0))),
+            (Some(o), Some(by)) if self.declared(v).is_none() => Some(self.changed(&n, o, by)),
             _ => None,
+        }
+    }
+
+    /// A variable's value before it's stepped.
+    pub(super) fn stepped(&self, v: Var, by: i64, rank: u8) -> String {
+        let n = self.var(v);
+        let size = if self.s.far.contains(&v) { 1 } else { self.element(v).map_or(1, |t| i64::from(t.bytes(true).max(1))) };
+        let cast = if self.s.far.contains(&v) {
+            "(long)"
+        } else if self.elements.contains_key(&v) || self.declared(v).is_some() {
+            "(int)"
+        } else {
+            ""
+        };
+        let s = match by {
+            b if b == size => format!("{cast}{n}++"),
+            b if b == -size => format!("{cast}{n}--"),
+            b if b % size == 0 => return format!("({n} += {}, {cast}({n} - {}))", b / size, b / size),
+            b => return format!("({n} = {n} + {b}, {cast}({n} - {b}))"),
+        };
+        if rank > 11 && !cast.is_empty() { format!("({s})") } else { s }
+    }
+
+    /// A place changed by one thing: up or down by one has a way of its own, which these compilers
+    /// do in the place itself for a byte too.
+    pub(super) fn changed(&self, place: &str, o: Bin, by: &Expr) -> String {
+        match (o, by) {
+            (Bin::Add, Expr::Num(1, _)) | (Bin::Sub, Expr::Num(-1, _)) => format!("{place}++"),
+            (Bin::Sub, Expr::Num(1, _)) | (Bin::Add, Expr::Num(-1, _)) => format!("{place}--"),
+            _ => format!("{place} {}= {}", o.text(), self.e(by, 0)),
         }
     }
 
@@ -109,6 +176,12 @@ impl Printer<'_> {
     fn bare(&self, e: &Expr) -> String {
         match e {
             Expr::Var(v) if self.s.far.contains(v) => return self.var(*v),
+            Expr::At(Ty::Int(8, _), a)
+                if let Expr::Global(g) = **a
+                    && self.scalars.contains_key(&g) =>
+            {
+                return format!("(*(char far **)&DAT_{g:08x})");
+            }
             Expr::At(Ty::Int(8, _), a) => return format!("(*(char far **){})", self.bare(a)),
             Expr::Bin(..) if self.ty(e).size() == 4 => return format!("((char *){})", self.tight(e)),
             _ => {}
@@ -148,13 +221,26 @@ impl Printer<'_> {
     /// What's in memory at an address, in the segment of near data or anywhere.
     pub(super) fn at_short(&self, t: Ty, a: &Expr) -> String {
         let name = self.l.name(t);
-        let far = if self.ty(a).size() == 8 { " far" } else { "" };
+        let far = match (self.ty(a).size(), self.l.far) {
+            (8, _) => " far",
+            (_, true) => " near",
+            _ => "",
+        };
         let size = i64::from(t.bytes(true).max(1));
         let whole = || format!("*({name}{far} *){}", self.tight(a));
-        let Some(Parts { base: Some(base), index, more }) = parts(a) else { return whole() };
+        let Some(Parts { base: Some(base), index, mut more }) = parts(a) else { return whole() };
+        let start;
+        let base = if let Expr::Local(v, k) = base {
+            more += i64::from(*k);
+            start = Expr::Local(*v, 0);
+            &start
+        } else {
+            base
+        };
         let from = self.bare(base);
         // Declared as what's there.
-        let own = matches!(base, Expr::Var(v) if self.element(*v).is_some_and(|x| x == t)) && far.is_empty();
+        let own = matches!(base, Expr::Var(v) | Expr::Stepped(v, _) if self.element(*v).is_some_and(|x| x == t)) && far != " far"
+            || matches!(base, Expr::Local(v, _) if self.arrays.get(v) == Some(&t));
         let cast = if own { from.clone() } else { format!("(({name}{far} *){from})") };
         match index {
             Some((i, n)) if n == size && more % size == 0 => {

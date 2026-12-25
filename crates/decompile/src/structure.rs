@@ -74,7 +74,7 @@ pub fn structure(p: &Program, r: &Raised) -> Vec<Stmt> {
         budget: 4000,
     };
     if r.picks {
-        crate::picks::find(&mut s.b, &mut s.edges, &r.early);
+        crate::picks::find(&mut s.b, &mut s.edges, &r.early, p.image.short);
     }
     s.join_conditions();
     s.dominators = dominators(&s.b);

@@ -95,6 +95,7 @@ impl Any {
         front.plain = language.habits.plain || front.abi.short;
         front.spares = language.habits.spares;
         front.echoes = language.habits.echoes;
+        front.alone = language.habits.alone;
         lifter.shares.set(!language.habits.turns);
         program.open = program.names.keys().copied().collect();
         program.never = program.names.iter().filter(|n| NEVER.contains(&n.1.trim_matches('_'))).map(|n| *n.0).collect();
@@ -174,6 +175,9 @@ impl Any {
         plain::empties(&mut source.body);
         if habits.late != Late::Never {
             plain::late(&mut source.body, habits.late == Late::Straight);
+        }
+        if self.language.short {
+            crate::short::tidy(&mut source);
         }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
@@ -296,6 +300,10 @@ impl Any {
         if let Some(n) = made.missing.get(&x.symbol) {
             let same = |b: &&String| b.trim_start_matches('_') == n.trim_start_matches('_');
             return self.laid.missing.iter().find(|m| same(&m.1)).map(|m| m.0.wrapping_add(x.add as u32));
+        }
+        // A segment is all there is to say.
+        if x.form == Form::Segment {
+            return self.laid.fixes.get(&here).filter(|f| f.form == x.form).map(Fix::to);
         }
         // One with no name is known by what's there.
         let to = match self.laid.fixes.get(&here) {
@@ -567,7 +575,7 @@ fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
 
 fn reads_memory(e: &Expr) -> bool {
     let mut found = false;
-    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_)));
+    e.each(&mut |x| found |= matches!(x, Expr::At(..) | Expr::Call(_) | Expr::Stepped(..)));
     found
 }
 

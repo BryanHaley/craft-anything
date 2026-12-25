@@ -63,6 +63,8 @@ pub struct Front {
     pub spares: bool,
     /// See [`crate::language::Habits::echoes`].
     pub echoes: bool,
+    /// See [`crate::language::Habits::alone`].
+    pub alone: bool,
 }
 
 /// How to follow a function's code.
@@ -139,6 +141,7 @@ impl Front {
             plain: false,
             spares: false,
             echoes: false,
+            alone: false,
         })
     }
 
@@ -328,7 +331,9 @@ impl Front {
                 if self.abi.short {
                     crate::short::whole(&mut out.ssa);
                 }
-                self.split_returns(&mut out.ssa, &code);
+                if !self.alone {
+                    self.split_returns(&mut out.ssa, &code);
+                }
                 crate::copies::join(&mut out.ssa, self.abi, &self.through(&code), &code.loose);
                 if self.stacks() && !self.abi.short {
                     crate::copies::halves(&mut out.ssa);
@@ -570,8 +575,10 @@ impl Front {
             let low = |s: &mut Ssa, v: Id, n: u32| if s.node(v).size > n { s.piece_of(v, 0, n, v) } else { v };
             let (eax, edx, st0) = match gives {
                 Gives::Nothing => (none, none, none),
+                // The unit's own number is wider than any the language has.
+                Gives::Real(n) if s.node(st0).size == 10 => (none, none, s.derived(OpCode::Float(FloatOp::FloatToFloat), vec![st0], n, st0)),
                 Gives::Real(n) => (none, none, low(s, st0, n)),
-                Gives::Int(n) => (low(s, eax, n.max(4)), none, none),
+                Gives::Int(n) => (low(s, eax, if self.abi.short { n } else { n.max(4) }), none, none),
                 Gives::Long if self.abi.word == 4 => {
                     let (high, low) = if self.big { (eax, edx) } else { (edx, eax) };
                     let like = s.resolve(low);
@@ -707,7 +714,22 @@ impl Front {
                     // A register that's as it was: nothing was given.
                     Kind::Undef => return None,
                     Kind::Entry(_) if !copied(&k) => return None,
+                    // Bytes above the one that was set, which nobody gave.
+                    // Or a wider number did.
+                    Kind::Op(OpCode::Piece)
+                        if self.abi.short
+                            && s.node(n.ins[1]).size == 1
+                            && (s.node(n.ins[0]).kind == Kind::Op(OpCode::Subpiece) || nobodys(s, n.ins[0], &mut BTreeSet::new())) =>
+                    {
+                        if !copied(&k) && live[s.resolve(n.ins[1]) as usize] {
+                            return None;
+                        }
+                        (some, size) = (true, size.max(1));
+                        continue;
+                    }
                     Kind::Phi => {
+                        // What was copied for this is given back, whatever way it came.
+                        some |= self.abi.short && copied(&k);
                         todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied()));
                         continue;
                     }
@@ -824,7 +846,9 @@ impl Front {
         let word = self.abi.word;
         let mut out = Vec::new();
         for t in types {
-            let size = if self.abi.short && t.is_float() { 2 * t.size() } else { t.size().max(4) };
+            let size = if t.is_float() { t.size() } else { t.size().max(4) };
+            // A fraction takes twice as much of the stack's words where those have two bytes.
+            let room = if self.abi.short && t.is_float() { 2 * size } else { size };
             let (n, list, float) = if t.is_float() && !self.floats.is_empty() { (&mut floats, &self.floats, true) } else { (&mut ints, &self.ints, false) };
             if t.is_float() && self.abi.shared || size > word && !self.ints.is_empty() && !float {
                 return None;
@@ -834,7 +858,7 @@ impl Front {
                 *n += 1;
             } else {
                 out.push(Param { slot: at, size, float: false });
-                at += size.max(word) as i32;
+                at += room.max(word) as i32;
             }
         }
         Some(out)
@@ -1010,6 +1034,20 @@ fn into_one_way(s: &mut Ssa, code: &Code) {
     }
 }
 
+/// Whether a value is only what a register held before anything was put there
+/// (its upper part, where only the lower one was).
+fn nobodys(s: &Ssa, id: Id, seen: &mut BTreeSet<Id>) -> bool {
+    let id = s.resolve(id);
+    let n = s.node(id);
+    !seen.insert(id)
+        || match n.kind {
+            Kind::Undef | Kind::Entry(_) => true,
+            Kind::Op(OpCode::Subpiece | OpCode::Piece) => nobodys(s, n.ins[0], seen),
+            Kind::Phi => n.ins.iter().all(|i| nobodys(s, *i, seen)),
+            _ => false,
+        }
+}
+
 /// Whether every way out leaves two halves of one number in the result's registers.
 fn halves(s: &Ssa) -> bool {
     let from = |v: Id| {
@@ -1096,6 +1134,9 @@ fn value_at(s: &Ssa, id: Id, index: Id, n: u64, image: &Image, depth: u32) -> Op
         Kind::Load => {
             let at = get(node.ins.first()?)? as u32;
             image.section(at).filter(|s| !s.writable)?;
+            if image.short && node.size == 4 {
+                return image.near.get(&at).map(|a| u64::from(*a)).or_else(|| crate::short::word(image, at));
+            }
             let b = image.read(at, node.size as usize)?;
             Order { big: image.big }.get(b, 0, node.size as u8)
         }
@@ -2099,6 +2140,18 @@ impl Build<'_> {
             }
         };
         let flat: BTreeMap<i32, u32> = self.touched.iter().filter(|(k, _)| self.front.plain && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
+        let mut flat = flat;
+        if self.front.abi.short {
+            // Past a place whose address is taken, what's only written is more of it.
+            let mut inside = false;
+            for k in self.touched.keys().copied().chain(list.iter().copied()).collect::<BTreeSet<_>>() {
+                if list.contains(&k) || k >= top || self.looked_at.contains(&k) || !flat.contains_key(&k) {
+                    inside = list.contains(&k);
+                } else if inside {
+                    flat.remove(&k);
+                }
+            }
+        }
         list.extend(flat.keys());
         let list: Vec<i32> = list.into_iter().collect();
         let above = top + self.front.abi.pushes;

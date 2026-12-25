@@ -227,3 +227,24 @@ fn two_words_are_a_long() {
     ]);
     assert!(s.contains("a1 < a2") || s.contains("a1 >= a2") || s.contains("a2 > a1"), "{s}");
 }
+
+/// An address with a segment is a `far` one, and what's read there isn't in near data.
+#[test]
+fn a_segment_makes_an_address_far() {
+    // push bp; mov bp, sp; les bx, [bp+4]; mov al, es:[bx+2]; mov ah, 0; pop bp; ret
+    let s = short(&[0x55, 0x8b, 0xec, 0xc4, 0x5e, 0x04, 0x26, 0x8a, 0x47, 0x02, 0xb4, 0x00, 0x5d, 0xc3]);
+    assert!(s.contains("char far *a1") && !s.contains("a2"), "{s}");
+}
+
+/// What's added to a pointer before its old value is used is added right after: `*p++`.
+#[test]
+fn a_pointer_is_stepped_where_its_used() {
+    // push bp; mov bp, sp; push si; push di; mov si, [bp+4]; mov di, [bp+6];
+    // L: mov bx, di; inc di; mov al, [bx]; mov bx, si; inc si; mov [bx], al; or al, al; jne L; pop di; pop si; pop bp; ret
+    let s = short(&[
+        0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x76, 0x04, 0x8b, 0x7e, 0x06, 0x8b, 0xdf, 0x47, 0x8a, 0x07, 0x8b, 0xde, 0x46, 0x88, 0x07, 0x0a, 0xc0, 0x75, 0xf2,
+        0x5f, 0x5e, 0x5d, 0xc3,
+    ]);
+    assert_eq!(s.matches("++").count(), 2, "{s}");
+    assert!(s.starts_with("void") || s.contains("\nvoid"), "{s}");
+}

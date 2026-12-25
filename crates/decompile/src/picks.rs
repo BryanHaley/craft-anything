@@ -70,13 +70,15 @@ fn numbers(e: &Expr, out: &mut BTreeSet<i64>) {
 }
 
 /// Turn each such run of tests into one choice.
-pub fn find(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>) {
+///
+/// `each` when its compiler asks for each number by itself, so that a range is no `switch`.
+pub fn find(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, each: bool) {
     for h in 0..b.len() {
-        one(b, edges, early, h);
+        one(b, edges, early, h, each);
     }
 }
 
-fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, h: usize) -> Option<()> {
+fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early: &HashMap<usize, Vec<(usize, Var)>>, h: usize, each: bool) -> Option<()> {
     let Out::If(c, ..) = &b[h].out else { return None };
     let x = subject(c).filter(|x| !matches!(x, Expr::Num(..))).cloned()?;
     let mut calls = false;
@@ -112,6 +114,7 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
     if ifs < 2 || tests.last().is_some_and(|l| l - h + 1 != tests.len()) {
         return None;
     }
+    let equal = tests.iter().filter(|k| matches!(&b[**k].out, Out::If(Expr::Bin(Bin::Eq | Bin::Ne, ..), ..))).count();
     let mut marks = BTreeSet::new();
     for k in &tests {
         if let Out::If(c, ..) = &b[*k].out {
@@ -178,6 +181,10 @@ fn one(b: &mut Vec<Piece>, edges: &mut HashMap<(usize, usize), Vec<Stmt>>, early
         if to != rest {
             cases.insert(*n, to);
         }
+    }
+    // Nor is a test whether to go round again.
+    if each && (equal < cases.len() || rest.0 <= h) {
+        return None;
     }
     let kinds: BTreeSet<usize> = cases.values().map(|c| c.0).collect();
     // One way for all of them is a condition with several parts, and so is a long run of numbers

@@ -343,9 +343,21 @@ impl Module {
                 at = at.next_multiple_of(0x1000);
             }
             at = at.next_multiple_of(s.align.max(16));
-            let data = &s.data[..s.given as usize];
+            let mut data = s.data[..s.given as usize].to_vec();
+            // Microsoft's says it's longer than what it gives.
+            if short && code(s) {
+                data.resize(s.size as usize, 0);
+            }
             let offset = l.image.data.len() as u32;
-            l.image.sections.push(Section { name: s.name.clone(), va: at, size: s.size, offset, raw: s.given, code: code(s), writable: rank(s) >= 2 });
+            l.image.sections.push(Section {
+                name: s.name.clone(),
+                va: at,
+                size: s.size,
+                offset,
+                raw: data.len() as u32,
+                code: code(s),
+                writable: rank(s) >= 2,
+            });
             l.image.data.extend(data);
             placed.insert(*k, at);
             at = at.checked_add(s.size).ok_or("too big")?;

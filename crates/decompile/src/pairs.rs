@@ -120,8 +120,12 @@ impl Pairs<'_> {
     fn negated(&self, h: &(OpCode, Vec<Id>), l: &(OpCode, Vec<Id>)) -> Option<Halves> {
         let of = |x: &(OpCode, Vec<Id>)| (x.0 == OpCode::Int(IntOp::Negate)).then(|| x.1[0]);
         let low = of(l)?;
-        let high = of(&self.op(h.1[0])?).filter(|_| h.0 == OpCode::Int(IntOp::Subtract))?;
-        let less = self.op(*h.1.get(1)?).filter(|x| matches!(x.0, OpCode::Int(IntOp::Extension(_))))?.1[0];
+        // Or `neg lo; adc hi, 0; neg hi`.
+        let (high, carry) = match of(h) {
+            Some(x) => self.op(x).filter(|x| x.0 == OpCode::Int(IntOp::Add)).map(|x| (x.1[0], x.1[1]))?,
+            None => (of(&self.op(h.1[0])?).filter(|_| h.0 == OpCode::Int(IntOp::Subtract))?, *h.1.get(1)?),
+        };
+        let less = self.op(carry).filter(|x| matches!(x.0, OpCode::Int(IntOp::Extension(_))))?.1[0];
         let (o, i) = self.op(less)?;
         (o == OpCode::Int(IntOp::NotEqual) && i[0] == low && self.s.constant(i[1]) == Some(0)).then_some((high, low))
     }

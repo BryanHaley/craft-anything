@@ -44,6 +44,8 @@ struct Printer<'a> {
     scalars: BTreeMap<u32, Ty>,
     /// Variables that point to numbers one after another, and what each is ([`Language::short`]).
     elements: BTreeMap<Var, Ty>,
+    /// Places on the stack that are arrays, and of what (the same).
+    arrays: BTreeMap<Var, Ty>,
     used: RefCell<BTreeMap<String, String>>,
     /// Member functions declared, by class.
     members: BTreeMap<String, String>,
@@ -78,6 +80,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         outside: BTreeSet::new(),
         scalars: BTreeMap::new(),
         elements: BTreeMap::new(),
+        arrays: BTreeMap::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
     };
@@ -85,7 +88,8 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         pr.vars.insert(s.entry, t.locals(s));
     }
     if l.short {
-        pr.elements = short::elements(s, &pr.vars);
+        pr.elements = if l.far { BTreeMap::new() } else { short::elements(s, &pr.vars) };
+        pr.arrays = short::arrays(s);
     }
     if l.habits.places != Places::Unknown || l.short {
         pr.scalars = scalars(p, s);
@@ -491,6 +495,9 @@ impl<'a> Printer<'a> {
 
     /// The type of a local object that's a structure.
     fn object(&self, v: Var) -> Option<String> {
+        if self.arrays.contains_key(&v) {
+            return None;
+        }
         let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
         let k = self.points(&Expr::Local(v, 0))?;
         let l = self.layout(k)?;
@@ -509,7 +516,7 @@ impl<'a> Printer<'a> {
     /// The type of a place on the stack that's one plain variable.
     fn single(&self, v: Var) -> Option<Ty> {
         let Role::Object(b) = self.s.vars.get(v)?.role else { return None };
-        if self.l.visual || self.thing(v).is_some() {
+        if self.l.visual || self.thing(v).is_some() || self.arrays.contains_key(&v) {
             return None;
         }
         let known = self.points(&Expr::Local(v, 0)).and_then(|k| self.layout(k)).and_then(|l| l.plain);
@@ -518,6 +525,9 @@ impl<'a> Printer<'a> {
 
     /// The layout a variable is declared as a pointer to.
     fn declared(&self, v: Var) -> Option<usize> {
+        if self.l.far {
+            return None;
+        }
         let slot = self.s.vars.get(v)?;
         let pointer = slot.ty.size() == self.l.word().size()
             && !slot.ty.is_float()
@@ -577,6 +587,12 @@ impl<'a> Printer<'a> {
 
     /// Memory at an address as a field: how it's written, its type, and what it points to.
     fn lvalue(&self, a: &Expr) -> Option<(String, Ty, Option<usize>)> {
+        // A structure's name says nothing of the segment, and an array has no fields.
+        if self.l.short
+            && (self.ty(a).size() == 8 || self.l.far && !matches!(a, Expr::Global(_)) || matches!(base(a), Expr::Local(v, _) if self.arrays.contains_key(v)))
+        {
+            return None;
+        }
         if let Expr::Global(g) = a
             && let Some(t) = self.scalars.get(g)
         {
@@ -1039,6 +1055,7 @@ impl<'a> Printer<'a> {
             let n = self.var(v);
             let _ = match slot.role {
                 Role::Param(_) => continue,
+                Role::Object(b) if let Some(t) = self.arrays.get(&v) => writeln!(self.out, "    {} {n}[{}];", self.l.name(*t), b / t.bytes(true)),
                 Role::Object(_) if let Some(t) = self.object(v) => writeln!(self.out, "    {t} {n};"),
                 Role::Object(_) if let Some(t) = self.single(v) => writeln!(self.out, "    {} {n};", self.l.name(t)),
                 Role::Object(b) if b % self.l.int() == 0 => writeln!(self.out, "    int {n}[{}];", b / self.l.int()),
@@ -1081,8 +1098,8 @@ impl<'a> Printer<'a> {
                 if self.l.short
                     && let Some((o, by)) = own_change(e, &|x| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a)) =>
             {
-                let t = format!("{} {}= {};", self.at(*t, a), o.text(), self.e(by, 0));
-                self.line(depth, &t);
+                let t = self.changed(&self.at(*t, a), o, by);
+                self.line(depth, &format!("{t};"));
             }
             Stmt::Store(t, a, e, _) => {
                 let t = match self.lvalue(a) {
@@ -1259,6 +1276,7 @@ impl<'a> Printer<'a> {
             Expr::Var(v) if self.s.far.contains(v) => wrap(format!("(long){}", self.var(*v)), 11),
             Expr::Var(v) if self.elements.contains_key(v) => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
+            Expr::Stepped(v, by) => self.stepped(*v, *by, rank),
             Expr::This => wrap(if self.inside { "(int)self" } else { "(int)this" }.to_string(), 11),
             Expr::Made(_, c) => format!("{}.at()", self.calling(c, true)),
             Expr::Outer => "me".to_string(),
@@ -1307,6 +1325,11 @@ impl<'a> Printer<'a> {
                         self.e(x, r)
                     }
                 };
+                // As a number, being nothing is something these compilers work out with no jump
+                // only where it's asked this way.
+                if self.l.short && *o == Bin::Eq && !ta.is_float() && matches!(**b, Expr::Num(0, _)) {
+                    return wrap(format!("!{}", self.tight(a)), 11);
+                }
                 // Half a number of two words is sixteen bits, thirty-two here.
                 if self.l.short && matches!(o, Bin::Shl | Bin::Shr) && ta.size() == 8 && **b == Expr::num(32) {
                     return wrap(format!("{} {} 16", self.e(a, r), o.text()), r);
@@ -1468,7 +1491,7 @@ fn outside(list: &[Stmt], out: &mut BTreeSet<Var>) {
         }
         for e in s.exprs() {
             e.each(&mut |e| {
-                if let Expr::Var(v) | Expr::Local(v, _) = e {
+                if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
                     out.insert(*v);
                 }
             });

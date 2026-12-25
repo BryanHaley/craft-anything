@@ -78,6 +78,9 @@ pub struct Raised {
     pub leaves: bool,
 }
 
+/// A use of a value, by the user's place and address, that has it change right after.
+type Uses = HashMap<(u32, u32, Id), i64>;
+
 struct Raise<'a> {
     s: &'a Ssa,
     p: &'a Program,
@@ -97,6 +100,9 @@ struct Raise<'a> {
     choices: Choices,
     member: bool,
     early: HashMap<usize, Vec<(usize, Var)>>,
+    /// Where a variable goes up or down right after it's looked at, and the values that makes.
+    steps: Uses,
+    stepped: HashSet<Id>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,11 +140,16 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         choices,
         member: proto.convention == Convention::This,
         early: HashMap::new(),
+        steps: HashMap::new(),
+        stepped: HashSet::new(),
     };
     r.find_users();
     r.find_floats();
     r.decide();
     r.name(&proto);
+    if s.step > 1 {
+        r.find_steps();
+    }
     let (blocks, edges) = r.statements(gives);
     let early = std::mem::take(&mut r.early);
     let params = r.arguments(&proto);
@@ -886,8 +897,16 @@ impl<'a> Raise<'a> {
 
     /// Whether a value read at one point can be written at its only use instead.
     fn reaches(&self, id: Id, at: u32, block: u32, points: &[Point]) -> bool {
+        // A call it's worked out for comes after it, wherever that is written.
+        let feeds = |c: u32| {
+            self.s.step > 1
+                && self.s.blocks[block as usize].effects.iter().any(|e| {
+                    let x = &self.s.nodes[*e as usize];
+                    x.at == c && matches!(x.kind, Kind::Call(_)) && self.needs(*e, id, 0)
+                })
+        };
         match points {
-            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart_from(id, *c, block)),
+            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart_from(id, *c, block) && !feeds(*c)),
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
@@ -1132,7 +1151,74 @@ impl<'a> Raise<'a> {
     }
 
     fn arg(&self, n: &Node, k: usize) -> Expr {
-        n.ins.get(k).map_or(Expr::num(0), |i| self.value(*i))
+        n.ins.get(k).map_or(Expr::num(0), |i| self.after(n, *i).unwrap_or_else(|| self.value(*i)))
+    }
+
+    /// A value one node uses, when it's a variable that changes right after that.
+    fn after(&self, n: &Node, i: Id) -> Option<Expr> {
+        let by = self.steps.get(&(n.at, n.addr, self.s.resolve(i)))?;
+        Some(Expr::Stepped(self.named[i as usize]?, *by))
+    }
+
+    /// Variables that go up or down where they're looked at, as `*p++` has it: what's added comes
+    /// before the old value's last use, in code that's done in the source's order.
+    fn find_steps(&mut self) {
+        for (b, block) in self.s.blocks.iter().enumerate() {
+            for t in &block.succs {
+                let next = &self.s.blocks[*t];
+                let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
+                for phi in &next.phis {
+                    let node = self.node(*phi);
+                    let extra = node.ins.len() - next.preds.len().min(node.ins.len());
+                    let (Some(new), Some(v)) = (node.ins.get(k + extra).map(|i| self.s.resolve(*i)), self.named[*phi as usize]) else { continue };
+                    let sum = self.node(new);
+                    let by = match sum.kind {
+                        Kind::Op(OpCode::Int(IntOp::Add)) => self.s.constant(sum.ins[1]).map(|c| signed(c, sum.size)),
+                        Kind::Op(OpCode::Int(IntOp::Subtract)) => self.s.constant(sum.ins[1]).map(|c| -signed(c, sum.size)),
+                        _ => None,
+                    };
+                    let Some(by) = by.filter(|_| sum.block as usize == b) else { continue };
+                    let old = self.s.resolve(sum.ins[0]);
+                    // It goes nowhere but in the variable, though that had the old value until then.
+                    let others = self
+                        .s
+                        .blocks
+                        .iter()
+                        .flat_map(|x| &x.phis)
+                        .filter(|p| self.live[**p as usize] && self.node(**p).ins.iter().any(|i| self.s.resolve(*i) == new));
+                    if self.named[old as usize] != Some(v)
+                        || self.users[new as usize].iter().any(|u| !matches!(u, User::Phi(x) if *x as usize == b))
+                        || others.into_iter().any(|p| self.named[*p as usize] != Some(v))
+                    {
+                        continue;
+                    }
+                    let mut uses: Vec<Id> = Vec::new();
+                    let mut fits = true;
+                    for u in &self.users[old as usize] {
+                        match u {
+                            User::Node(n) if *n == new => {}
+                            User::Node(n) if self.node(*n).block as usize == b => uses.push(*n),
+                            _ => fits = false,
+                        }
+                    }
+                    uses.sort_by_key(|u| self.node(*u).at);
+                    uses.dedup();
+                    let Some((last, before)) = uses.split_last() else { continue };
+                    let done = |u: Id| {
+                        self.points.get(&u).and_then(|p| p.iter().map(|p| if p.0 as usize == b { p.1 } else { u32::MAX }).max()).unwrap_or(self.node(u).at)
+                    };
+                    let once =
+                        self.points.get(last).is_none_or(|p| p.len() <= 1) && self.node(*last).ins.iter().filter(|i| self.s.resolve(**i) == old).count() == 1;
+                    fits &= self.node(*last).at > sum.at && before.iter().all(|u| self.node(*u).at < sum.at && done(*u) < done(*last)) && once;
+                    // One that's worth a statement by itself is left as one.
+                    if fits && !matches!(self.node(*last).kind, Kind::Phi | Kind::Call(_)) {
+                        let n = self.node(*last);
+                        self.steps.insert((n.at, n.addr, old), by);
+                        self.stepped.insert(new);
+                    }
+                }
+            }
+        }
     }
 
     fn constant(&self, c: u64, size: u32) -> Expr {
@@ -1244,7 +1330,7 @@ impl<'a> Raise<'a> {
         {
             return Expr::Real(v, size);
         }
-        Expr::At(ty, Box::new(self.spot(n.ins[0])))
+        Expr::At(ty, Box::new(self.after(n, n.ins[0]).unwrap_or_else(|| self.spot(n.ins[0]))))
     }
 
     fn real(&self, a: u32, size: u32) -> Option<f64> {
@@ -1356,6 +1442,17 @@ impl<'a> Raise<'a> {
                 IntOp::NotEqual => two(Bin::Ne),
                 IntOp::LessThan(s) => self.sided(n, Bin::Lt, s, a(), b()),
                 IntOp::LessThanOrEqual(s) => self.sided(n, Bin::Le, s, a(), b()),
+                // The upper byte of a word by itself is the word moved down.
+                IntOp::Extension(IntSign::Unsigned)
+                    if self.s.step > 1
+                        && let part = self.node(n.ins[0])
+                        && part.kind == Kind::Op(OpCode::Subpiece)
+                        && part.size == 1
+                        && self.s.constant(part.ins[1]) == Some(1)
+                        && self.node(part.ins[0]).size == 4 =>
+                {
+                    Expr::bin(Bin::Shr, self.unsigned(self.arg(part, 0)), Expr::num(8))
+                }
                 IntOp::Extension(s) => {
                     let x = a();
                     let t = x.ty(&self.vars);
@@ -1698,7 +1795,7 @@ impl<'a> Raise<'a> {
                             Expr::Num(v, Ty::Int(4, _)) if t == Ty::Float(4) => Expr::Real(f64::from(f32::from_bits(v as u32)), 4),
                             e => e,
                         };
-                        let mut to = self.value(n.ins[0]);
+                        let mut to = self.after(n, n.ins[0]).unwrap_or_else(|| self.value(n.ins[0]));
                         // Written as a plain number, which may be any other's place.
                         if self.choices.habits.strict && self.looked_again(block, n) {
                             to = Expr::Cast(Ty::Int(if self.p.wide { 8 } else { 4 }, true), Box::new(to));
@@ -1755,7 +1852,7 @@ impl<'a> Raise<'a> {
                 if n.block as usize != b || !self.live[id] || matches!(n.kind, Kind::Phi | Kind::Entry(_) | Kind::Gave(_) | Kind::Store | Kind::Call(_)) {
                     continue;
                 }
-                if let Some(v) = self.named[id] {
+                if let Some(v) = self.named[id].filter(|_| !self.stepped.contains(&(id as Id))) {
                     let e = self.expr(id as Id);
                     list.push((n.at, Stmt::Set(v, e)));
                 }
@@ -1778,7 +1875,7 @@ impl<'a> Raise<'a> {
                     let (Some(v), true) = (self.named[*phi as usize], self.live[*phi as usize]) else { continue };
                     let extra = node.ins.len() - next.preds.len().min(node.ins.len());
                     let Some(i) = node.ins.get(k + extra) else { continue };
-                    if matches!(self.s.nodes[*i as usize].kind, Kind::Undef) {
+                    if matches!(self.s.nodes[*i as usize].kind, Kind::Undef) || self.stepped.contains(&self.s.resolve(*i)) {
                         continue;
                     }
                     let e = self.value(*i);
@@ -1793,6 +1890,17 @@ impl<'a> Raise<'a> {
                 if sets.is_empty() {
                     continue;
                 }
+                // As the instructions had them, where the compiler keeps the source's order.
+                if self.s.step > 1 {
+                    let when = |v: &Var| {
+                        let phi = next.phis.iter().find(|p| self.named[**p as usize] == Some(*v));
+                        let extra = phi.map_or(0, |p| self.s.nodes[*p as usize].ins.len() - next.preds.len().min(self.s.nodes[*p as usize].ins.len()));
+                        phi.and_then(|p| self.s.nodes[*p as usize].ins.get(k + extra))
+                            .map(|i| self.s.node(*i))
+                            .map_or(0, |n| if n.block as usize == b { n.at } else { 0 })
+                    };
+                    sets.sort_by_key(|s| when(&s.0));
+                }
                 // Where neither way minds what the other one sets, all are set together.
                 let agrees = |v: &Var, e: &Expr| both.iter().all(|(w, x)| w != v || x == e);
                 if self.s.apart && !sets.iter().any(|(v, _)| block.succs.len() > 1 && self.needed(*v, b, *t)) && sets.iter().all(|(v, e)| agrees(v, e)) {
@@ -1805,6 +1913,21 @@ impl<'a> Raise<'a> {
                 }
                 let sets = one_at_a_time(sets);
                 ways.push((*t, sets));
+            }
+            // What every way sets to the same is set before they part.
+            if self.s.step > 1 && ways.len() > 1 && block.succs.iter().all(|t| ways.iter().any(|w| w.0 == *t)) {
+                let looked = |v: Var| {
+                    self.named
+                        .iter()
+                        .enumerate()
+                        .any(|(id, n)| *n == Some(v) && self.live[id] && self.points.get(&(id as Id)).is_some_and(|p| p.contains(&(b as u32, LAST))))
+                };
+                let same: Vec<(Var, Expr)> = ways[0].1.iter().filter(|s| !looked(s.0) && ways.iter().all(|w| w.1.contains(s))).cloned().collect();
+                let free = |s: &(Var, Expr)| ways.iter().all(|w| w.1.iter().all(|o| o == s || !reads(&[Stmt::Do(o.1.clone())], s.0)));
+                let same: Vec<(Var, Expr)> = same.into_iter().filter(free).collect();
+                ways.iter_mut().for_each(|w| w.1.retain(|s| !same.contains(s)));
+                ways.retain(|w| !w.1.is_empty());
+                both.extend(same);
             }
             for (k, (t, sets)) in ways.iter().enumerate() {
                 // One way's sets come before the others' too, if they're not on the way itself.

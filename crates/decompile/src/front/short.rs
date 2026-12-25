@@ -16,6 +16,8 @@ enum Takes {
     Count,
     /// A fraction on top of the unit's own stack.
     Fraction,
+    /// How many bytes of the stack to give the function, in AX.
+    Room,
 }
 
 /// What Borland's and Microsoft's libraries have for numbers of two words, by name: near or far,
@@ -41,6 +43,9 @@ fn known(name: &str) -> Option<(OpCode, Takes)> {
     if n == "ftol" {
         return Some((OpCode::Float(FloatOp::Truncate), Takes::Fraction));
     }
+    if matches!(n, "chkstk" | "aNchkstk" | "aFchkstk") {
+        return Some((OpCode::Copy, Takes::Room));
+    }
     Some(match n.strip_prefix("aN").or_else(|| n.strip_prefix("aF"))? {
         "lmul" | "ulmul" => (OpCode::Int(Multiply), Takes::Stack),
         "ldiv" => (OpCode::Int(Divide(Signed)), Takes::Stack),
@@ -62,6 +67,7 @@ pub(super) fn helper(name: &str) -> Option<Does> {
         Takes::Stack => &[8, 8],
         Takes::Count => &[8, 1],
         Takes::Fraction => &[10],
+        Takes::Room => &[],
     };
     Some(Does { op, takes, gives: 8, order: None })
 }
@@ -74,6 +80,13 @@ impl Build<'_> {
         let register = |b: &mut Self, k: u32| b.register(k * word, word, addr);
         let mut up = self.front.abi.pushes;
         let ins: Vec<Id> = match does.takes {
+            [] => {
+                let ax = register(self, 0);
+                let room = self.weave.s.constant(ax).unwrap_or(0) as i32;
+                let sp = self.weave.put(Kind::Stack(depth + up - self.weave.s.step * room), Vec::new(), word, addr);
+                self.weave.keep(Loc::Reg(self.front.sp.0), sp);
+                return;
+            }
             [4, ..] => {
                 let [ax, cx, dx, bx] = [0, 1, 2, 3].map(|k| register(self, k));
                 vec![self.joined(ax, dx, addr), self.joined(bx, cx, addr)]
