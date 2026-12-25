@@ -127,9 +127,13 @@ impl Any {
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
+        plain::repeats(&mut source.body);
         plain::empties(&mut source.body);
         plain::loops(&mut source.body);
         plain::arrays(&mut source.body);
+        if self.language.late {
+            plain::late(&mut source.body);
+        }
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)

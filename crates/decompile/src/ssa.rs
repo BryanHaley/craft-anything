@@ -144,6 +144,8 @@ pub struct Ssa {
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
     pub moved: Vec<Id>,
+    /// Without `code`: instructions that work out an address by themselves.
+    pub sums: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -282,6 +284,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             zeroed: BTreeSet::new(),
             kept: BTreeMap::new(),
             moved: Vec::new(),
+            sums: BTreeSet::new(),
         };
         let mut b = Build {
             p,
@@ -441,6 +444,9 @@ impl Ssa {
     /// a number.
     pub fn pointed(&self, id: Id) -> bool {
         let n = self.node(id);
+        if self.code.is_empty() {
+            return self.sums.contains(&n.addr) && n.kind == Kind::Op(OpCode::Int(IntOp::Add)) && n.ins.get(1).is_some_and(|c| self.constant(*c).is_some());
+        }
         let k = self.code.partition_point(|i| i.ip32() < n.addr);
         let Some(i) = self.code.get(k).filter(|i| i.ip32() == n.addr) else { return false };
         match i.mnemonic() {

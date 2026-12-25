@@ -28,6 +28,8 @@ pub struct Language {
     pub flat: bool,
     /// Of two variables on the stack as large, the first declared is the lower one.
     pub rising: bool,
+    /// A `return` under a condition goes out of the way ([`crate::plain::late`]).
+    pub late: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,7 @@ pub const VISUAL: Language = Language {
     own: Own::Nothing,
     flat: false,
     rising: true,
+    late: false,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -69,6 +72,7 @@ pub const PLAIN: Language = Language {
     own: Own::Nothing,
     flat: false,
     rising: true,
+    late: false,
 };
 
 impl Language {

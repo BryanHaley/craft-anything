@@ -3,7 +3,8 @@
 
 use crate::raise::{Out, Piece, Raised};
 use crate::tree::{Bin, Expr, INT, Loop, Stmt, Ty, Var, each_body_mut};
-use std::collections::BTreeSet;
+use crate::structure::ends;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every way to a block that only gives back what was put in a variable gives it back itself: a
 /// compiler sends each `return` to one place. `copied` are the blocks that take the value from
@@ -303,4 +304,87 @@ fn in_step(b: &[Stmt], k: usize) -> Option<(usize, Var, Expr)> {
         return Some((j, v, if *e == Expr::num(0) { far } else { Expr::bin(Bin::Add, e.clone(), far) }));
     }
     None
+}
+
+/// Values a variable already has aren't put there again: a compiler gives a constant's register
+/// its value once, before the ways part that need it.
+pub fn repeats(body: &mut Vec<Stmt>) {
+    fn walk(b: &mut Vec<Stmt>, known: &mut BTreeMap<Var, i64>) {
+        let mut k = 0;
+        while k < b.len() {
+            if let Stmt::Set(v, Expr::Num(n, _)) = &b[k] {
+                if known.insert(*v, *n) == Some(*n) {
+                    b.remove(k);
+                    continue;
+                }
+                k += 1;
+                continue;
+            }
+            // What's set anywhere inside, or looked at by its address, isn't known after.
+            let mut lost: BTreeSet<Var> = BTreeSet::new();
+            crate::tree::each_stmt(std::slice::from_ref(&b[k]), &mut |s| {
+                if let Stmt::Set(v, _) = s {
+                    lost.insert(*v);
+                }
+            });
+            match &mut b[k] {
+                Stmt::If(_, yes, no) => {
+                    for x in [yes, no] {
+                        walk(x, &mut known.clone());
+                    }
+                }
+                Stmt::Loop(_, _, inner) => walk(inner, &mut known.iter().filter(|(v, _)| !lost.contains(v)).map(|(v, n)| (*v, *n)).collect()),
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        walk(&mut c.body, &mut known.iter().filter(|(v, _)| !lost.contains(v)).map(|(v, n)| (*v, *n)).collect());
+                    }
+                }
+                Stmt::Label(_) => known.clear(),
+                _ => {}
+            }
+            known.retain(|v, _| !lost.contains(v));
+            k += 1;
+        }
+    }
+    walk(body, &mut BTreeMap::new());
+}
+
+/// A short `return` in one of the two places GCC tells apart: `if (c) return x;` puts it out of the
+/// way since version 8, and `if (!c) { ... } return x;` in it, so what's in the way was the second.
+pub fn late(body: &mut Vec<Stmt>) {
+    let short = |b: &[Stmt]| matches!(b, [Stmt::Return(Some(Expr::Num(..) | Expr::Var(_)))]);
+    let mut k = 0;
+    while k < body.len() {
+        let last = k + 2 == body.len();
+        let turn = match &body[k] {
+            Stmt::If(_, yes, no) if no.is_empty() => {
+                let rest = &body[k + 1..];
+                if short(yes) && rest.len() > 1 && ends(rest) {
+                    Some(false)
+                } else if last && short(rest) && yes.len() > 1 && ends(yes) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(out) = turn else {
+            k += 1;
+            continue;
+        };
+        let rest = body.split_off(k + 1);
+        let Some(Stmt::If(c, yes, _)) = body.pop() else { return };
+        body.push(Stmt::If(c.opposite(), rest, Vec::new()));
+        body.extend(yes);
+        // What came out of the branch goes on being looked at; what went into it too.
+        if out {
+            k += 1;
+        } else {
+            if let Some(Stmt::If(_, inner, _)) = body.get_mut(k) {
+                late(inner);
+            }
+            return;
+        }
+    }
 }

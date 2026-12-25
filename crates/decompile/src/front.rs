@@ -279,6 +279,7 @@ impl Front {
             status: NOWHERE + 8,
         };
         let (mut objects, mut wide): (Vec<(i32, i32)>, BTreeSet<i32>) = (Vec::new(), BTreeSet::new());
+        let sums = if self.abi.pushes == 4 { self.sums(code) } else { BTreeSet::new() };
         let mut moving = Some(BTreeSet::new());
         let (mut round, mut tries) = (0, 0);
         loop {
@@ -294,11 +295,13 @@ impl Front {
                 zeroed: BTreeSet::new(),
                 kept: BTreeMap::new(),
                 moved: Vec::new(),
+                sums: BTreeSet::new(),
             };
             let (w, word, sp) = (Rc::clone(&widths), self.abi.word, self.base());
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            weave.s.sums.clone_from(&sums);
             weave.moving.clone_from(&moving);
             let mut b = Build {
                 front: self,
@@ -357,6 +360,22 @@ impl Front {
             wide = more;
             round += 1;
         }
+    }
+
+    /// Instructions that only add a number to a register: an address the source had by itself.
+    fn sums(&self, code: &Code) -> BTreeSet<u32> {
+        let (mut out, mut no) = (BTreeSet::new(), BTreeSet::new());
+        for o in &code.ops {
+            let at = o.addr as u32;
+            match (o.code, o.out) {
+                (OpCode::Load | OpCode::Store, _) => _ = no.insert(at),
+                (OpCode::Int(IntOp::Add), Some(v)) if o.ins.iter().any(|i| i.space == Space::Const) && !inside(&self.sp, v.offset as u32) => _ = out.insert(at),
+                _ => {}
+            }
+            no.extend(o.ins.iter().chain(&o.out).any(|v| v.space == Space::Ram).then_some(at));
+        }
+        out.retain(|a| !no.contains(a));
+        out
     }
 
     /// What the source would have to say and can't: a value nobody gave, or a place on the stack
@@ -633,17 +652,17 @@ fn counted(s: &mut Ssa) {
             continue;
         }
         match n.kind {
-            Kind::Op(op @ OpCode::Int(IntOp::Equal | IntOp::NotEqual)) => found.push((k, sub, op)),
-            // Counted down past zero, which is found by the borrow.
+            Kind::Op(op @ OpCode::Int(IntOp::Equal | IntOp::NotEqual)) => found.push((k, sub, Some(op))),
+            // One was taken from nothing, which is found by the borrow.
             Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Unsigned))) if s.constant(n.ins[1]) == Some(1) => {
-                found.push((k, sub, OpCode::Int(IntOp::LessThan(IntSign::Signed))));
+                found.push((k, sub, None));
             }
             _ => {}
         }
     }
     for (k, sub, op) in found {
-        let zero = s.number(0, s.node(sub).size, k as Id);
-        s.nodes[k].kind = Kind::Op(op);
+        let zero = s.number(if op.is_some() { 0 } else { u64::MAX }, s.node(sub).size, k as Id);
+        s.nodes[k].kind = Kind::Op(op.unwrap_or(OpCode::Int(IntOp::Equal)));
         s.nodes[k].ins = vec![sub, zero];
     }
 }

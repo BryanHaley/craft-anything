@@ -904,6 +904,11 @@ impl<'a> Raise<'a> {
             return n.size;
         }
         match &n.kind {
+            Kind::Gave(_) if self.s.code.is_empty() => match &self.node(n.ins[0]).kind {
+                Kind::Call(c) if matches!(c.proto.gives, Gives::Real(4)) => 4,
+                _ => 8,
+            },
+            Kind::Op(OpCode::Float(FloatOp::IntToFloat)) if self.s.code.is_empty() => 8,
             Kind::Op(OpCode::Float(FloatOp::IntToFloat)) | Kind::Phi | Kind::Gave(_) => 4,
             Kind::Op(_) => n.ins.iter().map(|i| self.width(*i, depth + 1)).max().unwrap_or(4),
             _ => 4,
@@ -1167,11 +1172,11 @@ impl<'a> Raise<'a> {
                 IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
                 IntOp::Borrow => two(Bin::Lt),
                 // With `or` around it, it moves bits and isn't a multiplication.
-                IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => two(Bin::Shl),
-                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| two(Bin::Shl)),
+                IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => Expr::bin(Bin::Shl, a(), self.count(n)),
+                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| Expr::bin(Bin::Shl, a(), self.count(n))),
                 IntOp::ShiftRight(s) => {
                     let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
-                    Expr::bin(Bin::Shr, x, b())
+                    Expr::bin(Bin::Shr, x, self.count(n))
                 }
                 IntOp::Bitwise(o) => {
                     if o == BoolOp::Negate {
@@ -1226,6 +1231,18 @@ impl<'a> Raise<'a> {
                 }
             }
             _ => Expr::num(0),
+        }
+    }
+
+    /// How far a shift goes: a processor looks at a register's low byte, the source at the whole.
+    fn count(&self, n: &Node) -> Expr {
+        let c = self.node(n.ins[1]);
+        if !self.s.code.is_empty() || c.size != 1 {
+            return self.arg(n, 1);
+        }
+        match c.kind {
+            Kind::Op(OpCode::Subpiece) if self.s.constant(c.ins[1]) == Some(0) => self.arg(c, 0),
+            _ => self.unsigned(self.arg(n, 1)),
         }
     }
 
@@ -1300,43 +1317,51 @@ impl<'a> Raise<'a> {
 
     /// Shifts and additions of one value that are one multiplication of it.
     fn linear(&self, n: &Node) -> Option<Expr> {
-        let (x, k, steps) = self.times(n, 0)?;
+        let (x, k, steps, more) = self.times(n, 0)?;
         if steps == 0 || k == 0 {
             return None;
         }
-        let e = self.value(x);
+        let e = add(self.value(x), more);
         Some(if k == 1 { e } else { Expr::bin(Bin::Mul, e, Expr::num(k)) })
     }
 
-    fn times(&self, n: &Node, depth: u32) -> Option<(Id, i64, u32)> {
+    /// The value, what it's multiplied by, in how many steps, and what's added to it before.
+    fn times(&self, n: &Node, depth: u32) -> Option<(Id, i64, u32, i64)> {
         if depth > 8 || n.size != 4 {
             return None;
         }
-        let of = |i: Id| -> (Id, i64, u32) {
+        let of = |i: Id| -> (Id, i64, u32, i64) {
             let i = self.s.resolve(i);
             if self.named[i as usize].is_some() {
-                return (i, 1, 0);
+                return (i, 1, 0, 0);
             }
-            self.times(&self.s.nodes[i as usize], depth + 1).unwrap_or((i, 1, 0))
+            self.times(&self.s.nodes[i as usize], depth + 1).unwrap_or((i, 1, 0, 0))
         };
         match n.kind {
             Kind::Op(OpCode::Int(IntOp::Multiply)) => {
                 let c = signed(self.s.constant(n.ins[1])?, 4);
-                let (x, k, s) = of(n.ins[0]);
-                Some((x, i64::from((k * c) as i32), s + 1))
+                let (x, k, s, m) = of(n.ins[0]);
+                Some((x, i64::from((k * c) as i32), s + 1, m))
             }
             Kind::Op(OpCode::Int(IntOp::ShiftLeft)) => {
                 let c = self.s.constant(n.ins[1])?;
-                let (x, k, s) = of(n.ins[0]);
-                (c < 32).then(|| (x, i64::from((k << c) as i32), s + 1))
+                let (x, k, s, m) = of(n.ins[0]);
+                (c < 32).then(|| (x, i64::from((k << c) as i32), s + 1, m))
+            }
+            // `(3 * x - 3) * 4` is `(x - 1) * 12`.
+            Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract))) if self.s.code.is_empty() && depth > 0 && self.s.constant(n.ins[1]).is_some() => {
+                let c = signed(self.s.constant(n.ins[1])?, 4);
+                let (x, k, s, m) = of(n.ins[0]);
+                let c = if o == IntOp::Add { c } else { -c };
+                (s > 0 && k.abs() > 1 && c % k == 0).then(|| (x, k, s, m + c / k))
             }
             Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract))) => {
-                let ((x, j, s), (y, k, t)) = (of(n.ins[0]), of(n.ins[1]));
-                if x != y || matches!(self.s.nodes[x as usize].kind, Kind::Const(_)) {
+                let ((x, j, s, m), (y, k, t, more)) = (of(n.ins[0]), of(n.ins[1]));
+                if m != 0 || more != 0 || x != y || matches!(self.s.nodes[x as usize].kind, Kind::Const(_)) {
                     return None;
                 }
                 let k = if o == IntOp::Add { j + k } else { j - k };
-                Some((x, i64::from(k as i32), s + t + 1))
+                Some((x, i64::from(k as i32), s + t + 1, 0))
             }
             _ => None,
         }
