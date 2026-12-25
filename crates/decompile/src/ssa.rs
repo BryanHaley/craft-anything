@@ -357,6 +357,12 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             if p.kept {
                 s.part_returns();
             }
+            // A source has nothing for a register of more than one number.
+            let live = s.live();
+            let wide = |id: &Id| live[*id as usize] && s.nodes[*id as usize].size > 10;
+            if p.object && s.blocks.iter().flat_map(|b| &b.effects).any(|e| wide(e) || s.nodes[*e as usize].ins.iter().any(wide)) {
+                return None;
+            }
             return Some(s);
         }
         objects = next;
@@ -743,6 +749,14 @@ impl Ssa {
                 // The sign of a comparison's difference, kept as it is: `js` after `cmp`.
                 None
             }
+            // `not` after `neg`: one less.
+            OpCode::Int(IntOp::Bitwise(BoolOp::Negate)) if self.object => match akind {
+                Kind::Op(OpCode::Int(IntOp::Negate)) => {
+                    let less = self.number(u64::MAX, size, id);
+                    Some(self.derived(OpCode::Int(IntOp::Add), vec![sub(self, 0)?, less], size, id))
+                }
+                _ => None,
+            },
             OpCode::Int(IntOp::Add) => {
                 let b = b?;
                 if cb == Some(0) {
@@ -1500,6 +1514,10 @@ impl Build<'_> {
     }
 
     fn string(&mut self, i: &Instruction) -> bool {
+        // SSE2 has moves of the same names.
+        if self.p.object && !i.is_string_instruction() {
+            return false;
+        }
         let r = self.s.regs;
         let addr = i.ip32();
         let (edi, esi) = (Loc::Reg(0x1c), Loc::Reg(0x18));
@@ -1849,7 +1867,8 @@ impl Build<'_> {
             }
             let low = self.load_slot(k, addr);
             // The halves of one number are one argument.
-            if self.p.object && n + 1 < proto.stack && !self.object_at(k + 4) {
+            let outside = matches!(target, Target::Direct(t) if self.p.open.contains(&t));
+            if outside && n + 1 < proto.stack && !self.object_at(k + 4) {
                 let high = self.load_slot(k + 4, addr);
                 if let Some(whole) = self.joined(high, low, addr) {
                     ins.push(whole);

@@ -96,11 +96,6 @@ enum User {
     End(u32),
 }
 
-/// For measuring one rule at a time.
-fn off(c: char) -> bool {
-    std::env::var("VC_OFF").is_ok_and(|v| v.contains(c))
-}
-
 fn is_named(kind: &Kind) -> bool {
     matches!(kind, Kind::Phi)
 }
@@ -111,6 +106,10 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
     let mut gives = returned(&mut s, &proto, choices);
     if p.object && gives == Some(Ty::Float(4)) && !singles(&s) {
         gives = Some(Ty::Float(8));
+    }
+    // What's above a byte given back is nobody's.
+    if p.object && matches!(gives, Some(Ty::Int(1 | 2, _))) {
+        s.settle();
     }
     let live = s.live();
     let n = s.nodes.len();
@@ -266,6 +265,11 @@ fn leaves(s: &Ssa) -> Option<Ty> {
                 todo.extend(&n.ins);
             }
             Kind::Gave(_) => some |= copied_for_return(s, id),
+            // It's kept for what it does; what it gives is what counts here.
+            Kind::Text(_) if s.object => {
+                let used = bare.nodes.iter().enumerate().any(|(k, n)| live.get(k) == Some(&true) && n.ins.iter().any(|i| s.resolve(*i) == id));
+                some |= !used || copied_for_return(s, id);
+            }
             // Only its low byte was set.
             Kind::Op(OpCode::Piece) if s.node(n.ins[1]).size == 1 => {
                 some |= !live[s.resolve(n.ins[1]) as usize];
@@ -536,9 +540,12 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
             return false;
         }
         use iced_x86::Mnemonic;
+        let mut read = false;
         for i in s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev() {
+            let is = |r: Register| r.full_register32() == Register::EAX;
+            read |= is(i.memory_base()) || is(i.memory_index()) || (1..i.op_count()).any(|k| is(i.op_register(k)));
             if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
-                return i.mnemonic() == Mnemonic::Mov && (i.op1_kind() == OpKind::Register || s.object && i.op1_kind() == OpKind::Memory)
+                return i.mnemonic() == Mnemonic::Mov && (i.op1_kind() == OpKind::Register || s.object && !read && matches!(i.memory_base(), Register::EBP | Register::ESP))
                     || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
             }
         }
@@ -605,6 +612,13 @@ impl<'a> Raise<'a> {
                 if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
                     todo.push(n.ins[0]);
                 }
+                // SSE2 works on numbers where they are, without a register of a kind of its own.
+                if let Kind::Op(OpCode::Float(o)) = n.kind
+                    && self.p.object
+                    && o != FloatOp::IntToFloat
+                {
+                    todo.extend(n.ins.iter().filter(|i| matches!(self.s.nodes[**i as usize].size, 4 | 8)));
+                }
             }
         }
         while let Some(id) = todo.pop() {
@@ -645,7 +659,7 @@ impl<'a> Raise<'a> {
                 User::Node(n) => {
                     let node = &self.s.nodes[n as usize];
                     // What a call is given is worked out before it, wherever its result is written.
-                    let given = self.p.object && !off('d') && matches!(node.kind, Kind::Call(_));
+                    let given = self.p.object && matches!(node.kind, Kind::Call(_));
                     if self.stands(n) || given { out.push((node.block, node.at)) } else { out.extend(self.points(n)) }
                 }
             }
@@ -696,7 +710,7 @@ impl<'a> Raise<'a> {
         let points = self.points(id);
         let phi = self.users[id as usize].iter().any(|u| matches!(u, User::Phi(_)));
         let keep = match &n.kind {
-            Kind::Const(_) if self.p.object && !off('b') && phi => self.users[id as usize].iter().any(|u| matches!(u, User::Phi(b) if self.s.put_early(id, *b))),
+            Kind::Const(_) if self.p.object && phi => self.users[id as usize].iter().any(|u| matches!(u, User::Phi(b) if self.s.put_early(id, *b))),
             Kind::Const(_)
             | Kind::Stack(_)
             | Kind::Undef
@@ -714,9 +728,9 @@ impl<'a> Raise<'a> {
                 phi || !self.reaches(id, c.at, c.block, &points)
             }
             Kind::Op(_) if phi => true,
-            Kind::Op(_) if self.p.object && !off('c') && self.on_the_way(id) => true,
+            Kind::Op(_) if self.p.object && self.on_the_way(id) => true,
             // Loaded and widened by one instruction, and used after what may change the place.
-            Kind::Op(OpCode::Int(IntOp::Extension(_))) if self.p.object && !off('a') && self.loaded_wide(n) && !self.reaches(id, n.at, n.block, &points) => true,
+            Kind::Op(OpCode::Int(IntOp::Extension(_))) if self.p.object && self.loaded_wide(n) && !self.reaches(id, n.at, n.block, &points) => true,
             // Its halves are looked at where it's kept.
             Kind::Op(OpCode::Float(_)) if self.p.object && self.halved(id) => true,
             Kind::Op(_) if points.len() <= 1 => false,
@@ -753,7 +767,8 @@ impl<'a> Raise<'a> {
     /// How many bits something is moved by: the instruction looks only at a byte of the number.
     fn how_far(&self, n: &Node) -> Expr {
         let by = self.node(n.ins[1]);
-        if self.p.object && by.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(by.ins[1]) == Some(0) && self.node(by.ins[0]).size == 4 {
+        let whole = by.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(by.ins[1]) == Some(0) && self.node(by.ins[0]).size == 4;
+        if self.p.object && whole && (self.p.kept || self.node(by.ins[0]).kind == Kind::Load) {
             return self.bits(self.value(self.s.resolve(by.ins[0])));
         }
         self.bits(self.arg(n, 1))
@@ -840,7 +855,7 @@ impl<'a> Raise<'a> {
         let plain = |k: usize| n.ins.get(k).is_some_and(|i| matches!(self.s.nodes[*i as usize].kind, Kind::Const(_)));
         match op {
             // Loaded and widened by one instruction: the variable has the whole.
-            OpCode::Int(IntOp::Extension(_)) if self.p.object && !off('a') && self.loaded_wide(n) => false,
+            OpCode::Int(IntOp::Extension(_)) if self.p.object && self.loaded_wide(n) => false,
             OpCode::Int(IntOp::Extension(_)) | OpCode::Subpiece | OpCode::Copy | OpCode::Float(FloatOp::FloatToFloat) => true,
             OpCode::Int(IntOp::Add | IntOp::Subtract) if plain(1) && self.p.object && self.only_tested(id, 0) => true,
             OpCode::Int(IntOp::Add) if plain(1) => !self.choices.pointers || !self.s.pointed(id),
@@ -936,7 +951,7 @@ impl<'a> Raise<'a> {
             }
         }
         for i in &kept {
-            if !matches!(self.s.nodes[*i as usize].kind, Kind::Op(_)) || !self.p.object || off('c') || !self.on_the_way(*i) {
+            if !matches!(self.s.nodes[*i as usize].kind, Kind::Op(_)) || !self.p.object || !self.on_the_way(*i) {
                 continue;
             }
             let Some(from) = self.in_place(*i).filter(|f| lives.contains_key(f)) else { continue };
@@ -1267,7 +1282,7 @@ impl<'a> Raise<'a> {
                     return Expr::At(int, Box::new(at));
                 }
                 // Part of a number of the other kind is part of where it's kept.
-                if let (Expr::Var(v), true) = (&x, x.ty(&self.vars).is_float()) {
+                if let (Expr::Var(v), true) = (&x, self.p.object && x.ty(&self.vars).is_float()) {
                     return Expr::At(int, Box::new(Expr::Local(*v, k as i32)));
                 }
                 let x = if k == 0 { x } else { Expr::bin(Bin::Shr, x, Expr::num(8 * k)) };

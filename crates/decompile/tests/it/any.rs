@@ -109,3 +109,21 @@ fn a_call_is_written_once() {
     let body = s.split_once('{').map_or("", |b| b.1);
     assert_eq!(body.matches("sub_").count(), 2, "{s}");
 }
+
+/// A division done with a multiplication is a division again.
+#[test]
+fn a_multiplication_that_divides_is_a_division() {
+    // mov ecx, [esp+4]; mov eax, 0x66666667; imul ecx; sar edx, 2; mov eax, edx; shr eax, 31; add eax, edx; ret
+    let s = visual(&[
+        0x8b, 0x4c, 0x24, 0x04, 0xb8, 0x67, 0x66, 0x66, 0x66, 0xf7, 0xe9, 0xc1, 0xfa, 0x02, 0x8b, 0xc2, 0xc1, 0xe8, 0x1f, 0x03, 0xc2, 0xc3,
+    ]);
+    assert!(s.contains("return a1 / 10;"), "{s}");
+}
+
+/// The loop later versions write for `strlen` is the call.
+#[test]
+fn a_loop_to_the_zero_is_a_length() {
+    // mov eax, [esp+4]; lea edx, [eax+1]; 1: mov cl, [eax]; inc eax; test cl, cl; jne 1; sub eax, edx; ret
+    let s = visual(&[0x8b, 0x44, 0x24, 0x04, 0x8d, 0x50, 0x01, 0x8a, 0x08, 0x40, 0x84, 0xc9, 0x75, 0xf9, 0x2b, 0xc2, 0xc3]);
+    assert!(s.contains("return strlen(") && !s.contains("while"), "{s}");
+}

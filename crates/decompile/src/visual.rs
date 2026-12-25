@@ -18,43 +18,35 @@ pub struct Visual {
     destructors: Destructors,
 }
 
-/// Whether nothing was optimised: every function has a frame, none keeps anything in a register
-/// callers want back, and something just stored is loaded again.
+/// Whether nothing was optimised: functions have a frame, and what's just stored is loaded again.
 fn kept(p: &Program) -> bool {
-    let (mut again, mut others, mut all) = (false, 0, 0);
+    let (mut again, mut others, mut all) = (0, 0u32, 0u32);
     for f in p.functions.values() {
         let code = p.instructions(f);
         // A jump on to another function is all some have.
         if code.len() < 3 {
             continue;
         }
+        all += 1;
         let framed = code.iter().take(2).any(|i| i.mnemonic() == Mnemonic::Push && i.op0_register() == Register::EBP)
             && code.iter().take(4).any(|i| i.mnemonic() == Mnemonic::Mov && i.op0_register() == Register::EBP && i.op1_register() == Register::ESP);
-        let keeps = |i: &Instruction| {
-            matches!(i.op0_register().full_register32(), Register::EBX | Register::ESI | Register::EDI)
-                && !matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop | Mnemonic::Cmp | Mnemonic::Test)
-        };
-        let strings = code.iter().any(Instruction::is_string_instruction);
-        if !framed || !strings && code.iter().any(keeps) {
-            others += 1;
-        }
-        all += 1;
+        others += u32::from(!framed);
         let place = |i: &Instruction, k: u32| {
             (i.op_kind(k) == OpKind::Memory && i.memory_base() == Register::EBP && i.memory_index() == Register::None).then(|| i.memory_displacement32())
         };
-        again |= code.windows(2).any(|w| {
+        again += code.windows(2).filter(|w: &&[Instruction]| {
             let moves = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op1_kind() != OpKind::Immediate32;
             moves(&w[0]) && moves(&w[1]) && place(&w[0], 0).is_some_and(|a| place(&w[1], 1) == Some(a))
-        });
+        }).count();
     }
-    // Assembly, and structures copied, use more registers.
-    again && 8 * others <= all
+    // Some may be assembly.
+    again > 0 && 8 * others <= all
 }
 
-/// Functions outside that every call pushes something for that nobody takes off: what's after each
+/// Functions outside that calls push something for that nobody takes off: what's after each
 /// is only jumped to, and the compiler knew they don't come back.
 fn uncleaned(p: &Program) -> BTreeSet<u32> {
-    let mut comes: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut comes: BTreeMap<u32, (bool, bool)> = BTreeMap::new();
     for f in p.functions.values() {
         let code = p.instructions(f);
         let to: BTreeSet<u32> = code.iter().filter(|i| i.is_jcc_short_or_near() || i.is_jmp_short_or_near()).map(|i| i.near_branch32()).collect();
@@ -62,11 +54,12 @@ fn uncleaned(p: &Program) -> BTreeSet<u32> {
             let pushed = code[..k].iter().rev().take_while(|j| j.flow_control() == FlowControl::Next).take(8).any(|j| j.mnemonic() == Mnemonic::Push);
             let ends = |n: &Instruction| matches!(n.mnemonic(), Mnemonic::Add | Mnemonic::Pop | Mnemonic::Leave | Mnemonic::Ret) || n.op0_register() == Register::ESP;
             let after = code.get(k + 1).is_none_or(|n| to.contains(&n.ip32()) && !ends(n));
-            *comes.entry(i.near_branch32()).or_default() |= !(pushed && after);
+            let e = comes.entry(i.near_branch32()).or_default();
+            *e = (e.0 || !after, e.1 || pushed);
         }
     }
     // One whose name says how much it takes cleans up itself.
-    comes.into_iter().filter(|(t, comes)| !comes && p.names.get(t).is_some_and(|n| n.starts_with('_') && !n.contains('@'))).map(|c| c.0).collect()
+    comes.into_iter().filter(|(t, (comes, pushed))| !comes && *pushed && p.names.get(t).is_some_and(|n| n.starts_with('_') && !n.contains('@'))).map(|c| c.0).collect()
 }
 
 /// Whether an address is given to an instruction as a number, as a function's is.

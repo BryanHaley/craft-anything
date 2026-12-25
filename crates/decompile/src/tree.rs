@@ -204,6 +204,8 @@ pub enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `(v = x)`, where a value is wanted: the place, and what it's given.
     Assign(Box<Expr>, Box<Expr>),
+    /// `v++`, or `v--`: what the place held before.
+    Step(Box<Expr>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -363,7 +365,7 @@ impl Expr {
             Self::Bin(Bin::Shl | Bin::Shr, a, _) => promoted(a.ty(vars)),
             Self::Bin(_, a, b) | Self::Choose(_, a, b) => together(a.ty(vars), b.ty(vars)),
             Self::Call(c) => c.gives,
-            Self::Assign(v, _) => v.ty(vars),
+            Self::Assign(v, _) | Self::Step(v, _) => v.ty(vars),
         }
     }
 
@@ -395,7 +397,7 @@ impl Expr {
 
     pub fn parts(&self) -> Vec<&Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::Step(a, _) => vec![a],
             Self::Bin(_, a, b) | Self::Assign(a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &c.who {
@@ -408,7 +410,7 @@ impl Expr {
 
     pub fn parts_mut(&mut self) -> Vec<&mut Self> {
         match self {
-            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) => vec![a],
+            Self::Un(_, a) | Self::Cast(_, a) | Self::At(_, a) | Self::Step(a, _) => vec![a],
             Self::Bin(_, a, b) | Self::Assign(a, b) => vec![a, b],
             Self::Choose(a, b, c) => vec![a, b, c],
             Self::Call(c) | Self::Made(_, c) => match &mut c.who {

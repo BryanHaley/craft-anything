@@ -310,7 +310,7 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
             ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
-            return Verdict::Different(d.1);
+            return if any.chosen(entry) { Verdict::Unknown } else { Verdict::Different(d.1) };
         }
         verdict = Verdict::Same;
     }

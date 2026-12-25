@@ -288,18 +288,6 @@ impl Shapes {
         if p.object {
             s.find_writes(p, &code);
         }
-        if p.object {
-            // Nothing is kept on the floating-point stack across a call, so what's used after one is its result.
-            for c in code.values() {
-                for (k, i) in c.iter().enumerate().filter(|(_, i)| i.is_call_near()) {
-                    if float_taken(&c[k + 1..])
-                        && let Some(pr) = s.protos.get_mut(&i.near_branch32()).filter(|p| p.name.is_none())
-                    {
-                        pr.gives = Gives::Float;
-                    }
-                }
-            }
-        }
         // What a function returns or reads can hang on what it calls, a few levels down.
         for round in 0..4 {
             let shapes: BTreeMap<u32, Shape> = p.functions.values().map(|f| (f.entry, s.walk(p, f, &code[&f.entry]))).collect();
@@ -368,18 +356,23 @@ impl Shapes {
     /// Settle how much each function outside takes, going by all the calls of it; whether that
     /// changed anything.
     fn outside(&mut self) -> bool {
-        let mut seen: BTreeMap<u32, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
+        let mut seen: BTreeMap<u32, (BTreeSet<u32>, BTreeMap<u32, u32>)> = BTreeMap::new();
         for (to, n, sure) in self.shapes.values().flat_map(|s| s.open.values()) {
             let e = seen.entry(*to).or_default();
-            let list = if *sure { &mut e.0 } else { &mut e.1 };
-            list.insert(*n);
+            if *sure {
+                e.0.insert(*n);
+            } else {
+                *e.1.entry(*n).or_default() += 1;
+            }
         }
         for (to, (sure, others)) in &seen {
             let Some(pr) = self.protos.get_mut(to) else { continue };
             pr.open = false;
             // Calls that differ for certain are of one that takes any number.
             pr.varargs = sure.len() > 1;
-            pr.stack = if pr.varargs { 0 } else { sure.first().or(others.first()).copied().unwrap_or(0) };
+            // What isn't sure may have missed some, or counted another call's: what most say.
+            let most = others.iter().filter(|o| *o.0 > 0).max_by_key(|o| (*o.1, std::cmp::Reverse(*o.0))).map(|o| *o.0);
+            pr.stack = if pr.varargs { 0 } else { sure.first().copied().or(most).unwrap_or(0) };
         }
         !seen.is_empty()
     }
@@ -511,7 +504,7 @@ impl Shapes {
                         // Room for a floating-point argument is an argument.
                         let args = n <= 16
                             && code[k + 1..].iter().take(8).any(|j| {
-                                matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0
+                                (matches!(j.mnemonic(), Mnemonic::Fstp | Mnemonic::Fst) || p.object && matches!(j.mnemonic(), Mnemonic::Movsd | Mnemonic::Movss)) && j.memory_base() == Register::ESP && j.memory_displacement32() == 0
                             })
                             && k > 6;
                         for _ in 0..n / 4 {
@@ -686,7 +679,8 @@ impl Shapes {
         let parts: BTreeSet<u32> = code
             .iter()
             .flat_map(|(e, c)| c.iter().filter(jumps).map(Instruction::near_branch32).filter(move |t| t != e))
-            .filter(|t| code.contains_key(t) && !called.contains(t))
+            // An object file names its functions, so one that's only jumped to is one all the same.
+            .filter(|t| code.contains_key(t) && !called.contains(t) && !p.object)
             .chain(code.values().flatten().filter_map(|i| {
                 let k = (0..i.op_count()).find(|k| i.op_kind(*k) == OpKind::Immediate32)?;
                 Some(i.immediate(k) as u32).filter(|a| code.contains_key(a))
@@ -928,12 +922,17 @@ impl Shapes {
     fn results(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
         let mut factory = InstructionInfoFactory::new();
         let mut used: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+        let mut floats = BTreeSet::new();
         for c in code.values() {
             for (k, i) in c.iter().enumerate() {
                 if !matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
                     continue;
                 }
                 let (Target::Direct(t) | Target::Import(t)) = call_target(p, i) else { continue };
+                // Nothing is kept on the floating-point stack across a call: what's there after one is its result.
+                if p.object && float_taken(c.get(k + 1..).unwrap_or(&[])) {
+                    floats.insert(t);
+                }
                 let (mut width, mut high) = (0u32, false);
                 let (mut eax, mut edx) = (true, true);
                 for j in c.get(k + 1..).unwrap_or(&[]).iter().take(24) {
@@ -990,8 +989,19 @@ impl Shapes {
                 }
                 false
             });
-            if long && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float) {
+            // One that's called here, and whose callers never look at it, gives no such half.
+            let unwanted = p.object && used.get(e).is_some_and(|u| !u.1);
+            if long
+                && !unwanted
+                && let Some(pr) = self.protos.get_mut(e).filter(|p| p.name.is_none() && p.gives != Gives::Float) {
                 pr.gives = Gives::Long;
+            }
+        }
+        for t in floats {
+            if used.get(&t).is_none_or(|u| u.0 == 0)
+                && let Some(pr) = self.protos.get_mut(&t).filter(|p| p.name.is_none())
+            {
+                pr.gives = Gives::Float;
             }
         }
         for (e, (width, high)) in used {

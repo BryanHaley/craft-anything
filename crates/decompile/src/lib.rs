@@ -100,8 +100,8 @@ impl Destructors {
         let mut all = BTreeSet::new();
         // Those some function has without calling them were where it could see them.
         let mut inline = BTreeSet::new();
-        for e in s.list.iter().copied() {
-            let (Some(f), Some(shape)) = (s.program.functions.get(&e), s.shapes.shapes.get(&e)) else { continue };
+        for e in &s.list {
+            let (Some(f), Some(shape)) = (s.program.functions.get(e), s.shapes.shapes.get(e)) else { continue };
             let Some(g) = Guard::read(&s.program, f, shape) else { continue };
             let calls: BTreeSet<u32> =
                 s.program.instructions(f).iter().filter(|i| i.is_call_near() || i.is_jmp_near() || i.is_jmp_short()).map(|i| i.near_branch32()).collect();
@@ -175,6 +175,9 @@ fn written(s: &Studied, linked: &ssa::Ssa, choices: Choices, guard: Option<&Guar
     shape_up(&mut source, &linked.code);
     if s.program.kept {
         frame::settle(&mut source);
+    } else if s.program.object {
+        frame::own_rooms(&mut source);
+        frame::loops(&mut source.body);
     }
     source
 }

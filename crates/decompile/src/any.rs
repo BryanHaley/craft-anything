@@ -14,7 +14,7 @@ use crate::seen::with_callees;
 use crate::shape::{Gives, Proto, Shapes};
 use crate::signs::{self, Signs};
 use crate::ssa::{Kind, Node};
-use crate::tree::Source;
+use crate::tree::{Expr, INT, Source, Stmt, Ty, Who, Whole};
 use crate::types::Types;
 use crate::visual::Visual;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
@@ -142,6 +142,51 @@ impl Any {
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
         let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
         let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
+        let mut all = all;
+        if self.visual.is_some() {
+            // One whose result something works with gives one, whatever its own code says; where it's
+            // only given on, it may be what was left over.
+            let mut wanted = BTreeSet::new();
+            for s in &sources {
+                let mut given_on = Vec::new();
+                tree::each_stmt(&s.body, &mut |x| {
+                    if let Stmt::Return(Some(Expr::Call(c))) = x {
+                        given_on.push(c.addr);
+                    }
+                });
+                tree::each_expr(&s.body, &mut |e| {
+                    if let Expr::Call(c) = e
+                        && let Who::At { at, .. } = c.who
+                        && c.gives != Ty::Void
+                        && !given_on.contains(&c.addr)
+                    {
+                        wanted.insert(at);
+                    }
+                });
+            }
+            let nothing: BTreeSet<u32> = sources.iter().filter(|s| s.gives.is_none() && !wanted.contains(&s.entry)).map(|s| s.entry).collect();
+            for s in all.iter_mut().filter_map(|s| s.1.as_mut().ok()) {
+                if s.gives.is_none() && wanted.contains(&s.entry) && s.whole == Whole::Plain && !s.object {
+                    s.gives = Some(INT);
+                    if !structure::ends(&s.body) {
+                        s.body.push(Stmt::Return(Some(Expr::num(0))));
+                    }
+                }
+                tree::each_body_mut(&mut s.body, &mut |b| {
+                    let gives = |x: &Stmt| matches!(x, Stmt::Return(Some(Expr::Call(c))) if matches!(c.who, Who::At { at, .. } if nothing.contains(&at)));
+                    while let Some(k) = b.iter().position(gives) {
+                        if let Stmt::Return(e) = &mut b[k]
+                            && let Some(mut call) = e.replace(Expr::num(0))
+                        {
+                            if let Expr::Call(c) = &mut call {
+                                c.gives = Ty::Void;
+                            }
+                            b.insert(k, Stmt::Do(call));
+                        }
+                    }
+                });
+            }
+        }
         let program = self.visual.as_ref().map_or(&self.program, |v| &v.studied.program);
         let types = Types::of(program, &sources);
         let mut out: Vec<Written> =
@@ -286,7 +331,13 @@ impl Any {
     /// How many arguments it takes in order; none for one that isn't known.
     pub fn takes(&self, entry: u32) -> usize {
         let count = |p: &Proto| if self.visual.is_some() { p.stack as usize } else { p.params.iter().filter(|a| !a.float).count() };
-        self.proto(entry).filter(|p| !p.open && !p.varargs).map_or(0, count)
+        self.proto(entry).filter(|p| !p.open && !p.varargs && p.chosen == 0).map_or(0, count)
+    }
+
+    /// Whether its compiler chose the registers it takes arguments in: it may choose others for
+    /// what's made of it, so the two can't be started alike.
+    pub fn chosen(&self, entry: u32) -> bool {
+        self.proto(entry).is_some_and(|p| p.chosen != 0)
     }
 
     /// Bytes a function takes off the stack besides the way back.

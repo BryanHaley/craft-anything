@@ -1,7 +1,7 @@
 //! Functions nothing was optimised in: each place in the frame that's always looked at whole is a
 //! variable, and what's written is as many statements as the source had.
 
-use crate::tree::{Expr, Role, Source, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
+use crate::tree::{Expr, Loop, Role, Source, Stmt, Ty, Var, each_body_mut, each_expr, each_expr_mut, each_stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What's done with one place.
@@ -107,4 +107,59 @@ fn this(s: &mut Source) {
             *e = Expr::This;
         }
     });
+}
+
+/// An argument put in a register before anything has its place's address, and used after something
+/// had, isn't in that place any more: a variable of the function's own has been given the room.
+pub fn own_rooms(s: &mut Source) {
+    for k in 0..s.params.len() {
+        let Some(room) = s.params[k].1.filter(|v| s.places.is_empty() && matches!(s.vars[*v].role, Role::Param(_))) else { continue };
+        let of = |e: &Expr| matches!(e, Expr::Local(v, _) if *v == room);
+        let mentions = |x: &Stmt| {
+            let mut n = 0;
+            each_expr(std::slice::from_ref(x), &mut |e| n += u32::from(of(e)));
+            n
+        };
+        let Some(first) = s.body.iter().position(|x| mentions(x) > 0) else { continue };
+        let Stmt::Set(v, Expr::At(Ty::Int(4, _), a)) = &s.body[first] else { continue };
+        let (v, whole) = (*v, **a == Expr::Local(room, 0));
+        let Some(next) = s.body.iter().skip(first + 1).position(|x| mentions(x) > 0).map(|n| first + 1 + n) else { continue };
+        let mut sets = 0;
+        each_stmt(&s.body, &mut |x| sets += u32::from(matches!(x, Stmt::Set(w, _) if *w == v)));
+        let mut after = false;
+        each_expr(&s.body[next..], &mut |e| after |= *e == Expr::Var(v));
+        // Read again as it was, it's the argument after all.
+        let mut given = false;
+        each_expr(&s.body[next..=next], &mut |e| given |= of(e));
+        let mut read = false;
+        each_expr(&s.body[next..=next], &mut |e| read |= matches!(e, Expr::At(_, a) if of(a)));
+        if !whole || sets != 1 || !after || !given || read {
+            continue;
+        }
+        s.body.remove(first);
+        s.vars[v].role = Role::Param(k as u32);
+        s.vars[room].role = Role::Object(4);
+        s.params[k] = (s.vars[v].ty, Some(v));
+    }
+}
+
+/// `if (c) do { } while (c)` is how a loop tested first is compiled.
+pub fn loops(body: &mut Vec<Stmt>) {
+    each_body_mut(body, &mut |b| {
+        for x in b.iter_mut() {
+            if let Stmt::If(c, yes, no) = x
+                && no.is_empty()
+                && let [Stmt::Loop(Loop::Do, d, inner)] = &mut yes[..]
+                && *d == *c
+                && !goes_on(inner)
+            {
+                *x = Stmt::Loop(Loop::While, c.clone(), std::mem::take(inner));
+            }
+        }
+    });
+}
+
+/// Whether a loop's own `continue` is in it.
+fn goes_on(b: &[Stmt]) -> bool {
+    b.iter().any(|s| matches!(s, Stmt::Continue) || !matches!(s, Stmt::Loop(..)) && s.bodies().iter().any(|b| goes_on(b)))
 }

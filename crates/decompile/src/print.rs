@@ -1132,6 +1132,14 @@ impl<'a> Printer<'a> {
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
             Expr::Call(c) => self.call(c),
+            Expr::Step(v, up) => {
+                let place = match &**v {
+                    Expr::Var(n) => self.var(*n),
+                    Expr::At(t, a) => self.at(*t, a),
+                    v => self.tight(v),
+                };
+                wrap(format!("({place}){}", if *up { "++" } else { "--" }), 11)
+            }
             Expr::Assign(v, x) => match &**v {
                 Expr::Var(n) => match self.declared(*n) {
                     Some(l) => wrap(format!("({word})({} = {})", self.var(*n), self.ptr(x, l, 0)), 11),
