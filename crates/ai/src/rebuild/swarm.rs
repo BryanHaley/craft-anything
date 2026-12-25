@@ -462,7 +462,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 // The first session's brief shows the best so far, the decompiler's at first, with
                 // its declarations: told to give those "that aren't above", FDNY's model left out
                 // the types of the source it changed, and matched.h didn't compile.
-                let above = shown.borrow().clone().or_else(|| best.borrow().as_ref().map(|(_, c)| c.clone()));
+                let above = shown.borrow().clone().or_else(|| best.borrow().as_ref().map(|(_, c)| c.clone())).or_else(|| job.pseudo.clone());
                 let lent = above.map(|above| {
                     let _ = at_start.put_back();
                     sm::with_shown(&above, &header(), code)
