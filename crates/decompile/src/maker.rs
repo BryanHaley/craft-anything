@@ -39,6 +39,9 @@ pub struct Maker {
     pub common_flags: Vec<String>,
     /// Its calling convention's name, when not its processor's usual one.
     pub abi: Option<String>,
+    /// When the first compiler of its line came out (GCC 13.1 for a 13.4 that stands for them all):
+    /// nothing older can be from any of them. As [`crate::dated::Made::date`] is written.
+    pub since: Option<String>,
     /// Why it must not be started: it needs a licence there is none for.
     pub held: Option<String>,
     /// Spells a whole number of eight bytes `__int64`.

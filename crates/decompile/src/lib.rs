@@ -9,6 +9,7 @@ pub mod bits;
 pub mod bytes;
 pub mod compiler;
 pub mod copies;
+pub mod dated;
 pub mod divide;
 pub mod facts;
 pub mod field;

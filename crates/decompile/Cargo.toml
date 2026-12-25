@@ -16,6 +16,7 @@ log = { workspace = true }
 object = { workspace = true, features = ["archive", "coff", "elf", "pe", "write"] }
 rayon = { workspace = true }
 serde = { workspace = true }
+chrono = { workspace = true }
 serde_json = { workspace = true }
 # Ghidra's SLEIGH library (Apache-2.0), without its decompiler; the processor definitions are in sleigh/
 libsla = "1.2"
