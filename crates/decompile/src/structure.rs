@@ -350,9 +350,10 @@ impl Shaper<'_> {
                     out.push(Stmt::Return(e.clone()));
                     return None;
                 }
-                // The same ending again, which the compiler makes one of.
-                if self.shares
-                    && self.b[b].body.len() <= 3
+                // The same ending again, which the compiler makes one of; or nothing on the way there.
+                let same = if self.shares { 3 } else { 0 };
+                if self.together
+                    && self.b[b].body.len() <= same
                     && let Out::To(t) = self.b[b].out
                     && (around.stops.contains(&t) || around.leaves(t))
                     && !self.edges.contains_key(&(b, t))
@@ -436,8 +437,10 @@ impl Shaper<'_> {
         }
         // A `return` in the middle of what's only reached when it isn't taken was written there.
         let short = |j: usize| self.cheap(j) && self.b[j].preds.len() > 1;
-        let straight = matches!(self.b[no].out, Out::To(t) if t == yes) || matches!((&self.b[no].out, &self.b[yes].out), (Out::Return(x), Out::Return(y)) if x == y);
-        let more = |k: usize| !(matches!(self.b[k].out, Out::Return(_)) && self.b[k].body.is_empty()) && self.b[k].start > self.b[yes].start && self.dominates(no, k);
+        let straight =
+            matches!(self.b[no].out, Out::To(t) if t == yes) || matches!((&self.b[no].out, &self.b[yes].out), (Out::Return(x), Out::Return(y)) if x == y);
+        let more =
+            |k: usize| !(matches!(self.b[k].out, Out::Return(_)) && self.b[k].body.is_empty()) && self.b[k].start > self.b[yes].start && self.dominates(no, k);
         if self.together && short(yes) && !straight && !around.leaves(no) && !around.stops.contains(&no) && (yes + 1..self.b.len()).any(more) {
             second.extend(self.b[yes].body.iter().cloned());
             if let Out::Return(e) = &self.b[yes].out {
@@ -463,7 +466,8 @@ impl Shaper<'_> {
         let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
         // Where one way goes on with the other's code from inside too, the rest of it `return`s.
         let short = |j: &usize| self.cheap(*j) && self.b[*j].preds.len() > 1;
-        let shared = self.together && join.as_ref().is_some_and(short) && join != Some(yes) && self.b[yes].preds.iter().any(|p| *p != b && self.dominates(no, *p));
+        let shared =
+            self.together && join.as_ref().is_some_and(short) && join != Some(yes) && self.b[yes].preds.iter().any(|p| *p != b && self.dominates(no, *p));
         let mut inner = around.until(join.filter(|j| !shared && around.short != Some(*j)).into_iter().chain([yes]));
         if shared {
             inner.short = join;
@@ -614,12 +618,21 @@ impl Shaper<'_> {
             if default == Some(*c) && !cases.keys().any(|t| Some(t) != before && t != c && p.iter().any(|p| self.dominates(*t, *p))) {
                 return 0;
             }
-            cases.keys().chain(&default).filter(|t| *t != c && p.iter().any(|p| self.dominates(**t, *p))).count() + usize::from(p.contains(&b) || default == Some(*c))
+            cases.keys().chain(&default).filter(|t| *t != c && p.iter().any(|p| self.dominates(**t, *p))).count()
+                + usize::from(p.contains(&b) || default == Some(*c))
         };
         (b + 1..self.b.len())
-            .filter(|c| Some(*c) != join && !cases.contains_key(c) && self.dominates(b, *c) && !cases.keys().chain(&default).any(|t| t != c && self.dominates(*t, *c)) && !self.done.contains(c) && !self.loops.contains_key(c))
+            .filter(|c| {
+                Some(*c) != join
+                    && !cases.contains_key(c)
+                    && self.dominates(b, *c)
+                    && !cases.keys().chain(&default).any(|t| t != c && self.dominates(*t, *c))
+                    && !self.done.contains(c)
+                    && !self.loops.contains_key(c)
+            })
             .map(|c| (ways(&c), c))
-            .filter(|(n, _)| *n > 1)
+            // Where endings are shared, one only a few of them have was each one's own.
+            .filter(|(n, _)| *n > 1 && (!self.shares || 2 * n >= cases.len()))
             .max_by_key(|(n, c)| (*n, std::cmp::Reverse(*c)))
             .map(|(_, c)| c)
     }
