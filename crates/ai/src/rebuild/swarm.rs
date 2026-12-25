@@ -444,7 +444,12 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         let header = || std::fs::read_to_string(folder.join(sm::HEADER)).unwrap_or_default();
         // A session of the cycle: `which` names it in the log, `text` is its first message, and
         // one that starts over is told `brief` again, then `more`.
+        // The answers its second session had before a pause cut it short: it goes on from there.
+        let had = smm::second_answers(records, &split.module, next.entry).min(attempts);
         let sitting = |which: &str, model: &mut ModelSlot, level: Option<Effort>, text: &str, brief: &sm::Brief, more: &str| -> Result<smm::Ended, ToolError> {
+            let had = if which.is_empty() { 0 } else { had };
+            let all = attempts;
+            let attempts = attempts - had;
             // The decompiler's source is the first session's alone: it would come to the same again.
             let decompiled = job.decompiled.as_deref().filter(|_| which.is_empty());
             let effort = model.effort.unwrap_or_default();
@@ -456,7 +461,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
             let mut build = |of: smm::Which, code: &str| -> Built {
                 let which = match of {
                     smm::Which::Decompiled => "the decompiler's version".to_string(),
-                    smm::Which::Answer(n) => format!("{which}answer {n} of {attempts}"),
+                    smm::Which::Answer(n) => format!("{which}answer {} of {all}", n + had),
                     smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
                 // The first session's brief shows the best so far, the decompiler's at first, with
@@ -578,6 +583,9 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         // The permuter over the best C so far, once there is some and it doesn't match.
         let permute = |again: bool| -> Option<permuter::Run> {
             let (from, code) = best.borrow().clone().filter(|_| !exact(&best) && passes > 0)?;
+            if !again && smm::permuted_already(records, &split.module, next.entry, from, passes) {
+                return None;
+            }
             say(format!("Swarm mode: {}, {}: the permuter takes {passes} passes from {} of {}.", who(lane), label(&next), from.0, from.1));
             let mut rng = permuter::Rng::new(next.entry ^ u64::from(again));
             let names = names_in(&code, &job.names);
@@ -640,7 +648,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
         // A function done again has had its second session, unless a pause came before it.
         let due = failed.is_none() && impossible.is_none() && !exact(&best) && !job.again.as_ref().is_some_and(|a| a.cycle);
         let paused = due && quiet.load(Ordering::SeqCst);
-        if due && !paused {
+        if due && !paused && had < attempts {
             let now = best.borrow().clone();
             if let Some((_, code)) = &now {
                 // The best in place, so the brief reads it and its differences.
@@ -656,7 +664,7 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                 Ok(mut b) => {
                     b.first_difference = sm::every_difference(folder, next.entry);
                     b.next.score = now.as_ref().map(|(s, _)| *s);
-                    let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts);
+                    let t = smm::brief_text(&b, &split.module, &job.more(learned.as_deref()), attempts - had);
                     let more =
                         smm::second_pass_text(from_first.as_ref().map(|(s, _)| *s), job.first, permuted.as_ref(), &job.brief.declarations, &b.declarations);
                     let tried = smm::tried_text(records, &split.module, next.entry, b.current.as_deref());
@@ -1119,6 +1127,24 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a function had before a pause is counted from its records: its second session's
+    /// answers, not its first's, and the permuter's whole run at the score it has.
+    #[test]
+    fn a_paused_functions_turns_are_counted() {
+        let d = tempfile::tempdir().unwrap();
+        for step in ["first session", "second session", "second session"] {
+            smm::keep_built(d.path(), "a.exe", 0x1000, "answer", "int f;", &Built::Failed(String::new()), &json!({"step": step}));
+        }
+        assert_eq!((smm::second_answers(d.path(), "a.exe", 0x1000), smm::second_answers(d.path(), "a.exe", 0x2000)), (2, 0));
+        let dir = d.path().join("small-model").join("permuter");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, passes, to) in [("a.exe_1000.json", 1000, [5, 9]), ("a.exe_1000_2.json", 12, [6, 9])] {
+            std::fs::write(dir.join(name), json!({"run": {"passes": passes, "to": to}}).to_string()).unwrap();
+        }
+        let done = |score| smm::permuted_already(d.path(), "a.exe", 0x1000, score, 1000);
+        assert!(done((5, 9)) && !done((6, 9)) && !done((7, 9)), "one cut short is made again");
+    }
 
     /// A function written as its class's constructor still has rewrites to try.
     #[test]

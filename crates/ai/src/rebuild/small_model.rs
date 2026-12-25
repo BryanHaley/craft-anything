@@ -1833,6 +1833,25 @@ pub(super) fn keep_permuter(records: &Path, split: &Split, next: &sm::Next, run:
     }
 }
 
+/// How many answers the function's second sessions have had, by its replies: a pause cuts one short,
+/// and begun again from nothing at each, FDNY's sub_4647d0 had twenty for its eight.
+pub(super) fn second_answers(records: &Path, module: &str, entry: u64) -> u32 {
+    let path = records.join(SESSIONS_DIR).join(REPLIES_DIR).join(format!("{}_{entry:x}.jsonl", module.replace(['/', '\\', ' '], "_")));
+    let kept = std::fs::read_to_string(path).unwrap_or_default();
+    let had = kept.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["kind"] == "built" && v["step"] == "second session").count();
+    u32::try_from(had).unwrap_or(u32::MAX)
+}
+
+/// Whether the permuter has already made all `passes` of its rewrites of the source that scored
+/// `score`: after a pause it would make the same ones again.
+pub(super) fn permuted_already(records: &Path, module: &str, entry: u64, score: (u64, u64), passes: u32) -> bool {
+    let stem = format!("{}_{entry:x}", module.replace(['/', '\\', ' '], "_"));
+    let names = (1..).map(|n| if n == 1 { format!("{stem}.json") } else { format!("{stem}_{n}.json") });
+    let runs = names.map_while(|n| std::fs::read(records.join(SESSIONS_DIR).join("permuter").join(n)).ok());
+    runs.filter_map(|b| serde_json::from_slice::<Value>(&b).ok())
+        .any(|v| v["run"]["to"] == json!([score.0, score.1]) && v["run"]["passes"].as_u64().is_some_and(|p| p >= u64::from(passes)))
+}
+
 /// The most earlier answers a brief tells of, how much of each one's difference, and how many are kept.
 const TRIED_SHOWN: usize = 8;
 const TRIED_BYTES: usize = 900;
