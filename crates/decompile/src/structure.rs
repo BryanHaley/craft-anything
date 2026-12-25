@@ -452,7 +452,8 @@ impl Shaper<'_> {
         if let Out::Return(Some(e)) = &self.b[yes].out {
             e.each(&mut |e| calls |= matches!(e, Expr::Call(_)));
         }
-        !bare && own && !(self.short && (short || calls)) && self.returns(no)
+        let long = !self.b[no].body.is_empty() || !matches!(self.b[no].out, Out::Return(_));
+        !bare && own && !(self.short && (short && long || calls)) && self.returns(no)
     }
 
     /// Whether a block goes straight to a way out.
