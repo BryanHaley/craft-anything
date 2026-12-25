@@ -1937,6 +1937,11 @@ impl Build<'_> {
                 self.weave.keep(Loc::Slot(k), v);
                 return;
             }
+            if self.front.abi.flags && self.all_kept(v, 0) == Some(true) {
+                self.saves.insert(k);
+                self.weave.keep(Loc::Slot(k), v);
+                return;
+            }
             let from = self.weave.s.node(v);
             // An argument put where it would be had it come on the stack is there from the start.
             if self.front.plain
@@ -2009,6 +2014,18 @@ impl Build<'_> {
             Kind::Op(_) => n.size == 8,
             Kind::Gave(_) => matches!(&s.node(n.ins[0]).kind, Kind::Call(c) if c.proto.gives == Gives::Int(8) && !c.proto.open),
             _ => false,
+        }
+    }
+
+    /// Whether a value is made of what registers to be kept held at the entry, and of nothing else:
+    /// PowerPC code keeps the results of comparisons in one word.
+    fn all_kept(&self, v: Id, depth: u32) -> Option<bool> {
+        let n = self.weave.s.node(self.weave.s.resolve(v));
+        match n.kind {
+            Kind::Entry(Loc::Reg(r)) => (!self.front.lost(r) && !self.front.takes_in(r)).then_some(true),
+            Kind::Const(_) | Kind::Undef => Some(false),
+            Kind::Op(_) if depth < 24 => n.ins.iter().try_fold(false, |some, i| Some(some | self.all_kept(*i, depth + 1)?)),
+            _ => None,
         }
     }
 
@@ -2377,9 +2394,18 @@ impl Build<'_> {
         for a in proto.params.clone() {
             ins.push(self.passed(&a, depth, addr));
         }
-        // What nothing was put in isn't passed, whatever others pass or the function hands on.
-        while f.abi.flags && proto.params.pop_if(|_| ins.last().is_some_and(|v| self.nothing(*v, &mut BTreeSet::new()))).is_some() {
-            ins.pop();
+        // What nothing was put in isn't passed, nor what would come after it, whatever others pass
+        // or the function called hands on.
+        if f.abi.flags && proto.name.is_none() && target != Target::Direct(self.weave.s.entry) {
+            let mut ended = [false; 2];
+            let passed: Vec<(Param, Id)> = proto.params.iter().copied().zip(ins.split_off(1)).collect();
+            let mut stays = |(a, v): &(Param, Id)| {
+                ended[usize::from(a.float)] |= self.nothing(*v, &mut BTreeSet::new());
+                !ended[usize::from(a.float)]
+            };
+            let (params, values): (Vec<Param>, Vec<Id>) = passed.into_iter().filter(&mut stays).unzip();
+            proto.params = params;
+            ins.extend(values);
         }
         let passed = proto.params.iter().filter(|p| !p.float && p.slot >= ARGUMENTS).count();
         let id = self.weave.effect(Kind::Call(Box::new(Callee { target, proto, slot: None, helper: None })), ins, word, addr);
