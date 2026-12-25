@@ -5,7 +5,7 @@
 use crate::copies::apart;
 use crate::flow::Code;
 use crate::pcode::{OpCode, Space};
-use crate::ssa::{Id, Kind, Ssa};
+use crate::ssa::{End, Id, Kind, Ssa};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An instruction: its address, and the registers it reads and writes.
@@ -28,7 +28,11 @@ struct Need {
 pub fn order(s: &mut Ssa, code: &Code, ring: &[u32]) {
     for (b, (range, _)) in code.blocks.iter().enumerate() {
         let mut steps: Vec<Step> = Vec::new();
-        for o in &code.ops[range.clone()] {
+        // What went with the jump here is part of this.
+        let own = |a: u32| code.ops[range.clone()].iter().any(|o| o.addr as u32 == a);
+        let before: BTreeSet<u32> = s.nodes.iter().filter(|n| n.block as usize == b && matches!(n.kind, Kind::Op(_) | Kind::Load) && !own(n.addr)).map(|n| n.addr).collect();
+        let moved = code.ops.iter().filter(|o| before.contains(&(o.addr as u32)) && !matches!(o.code, OpCode::Branch | OpCode::BranchConditional));
+        for o in moved.chain(&code.ops[range.clone()]) {
             if steps.last().is_none_or(|l| l.addr != o.addr as u32) {
                 steps.push(Step { addr: o.addr as u32, ..Step::default() });
             }
@@ -114,6 +118,136 @@ fn sort(s: &mut Ssa, b: usize, run: &[(usize, Id)], need: &dyn Fn(u32) -> Option
     }
 }
 
+/// What was worked out in a register for what no variable is kept in, stored, and used again, was
+/// read again from where it was stored.
+pub fn again(s: &mut Ssa, code: &Code, ring: &[u32]) {
+    let live = s.live();
+    let taken: BTreeSet<u32> = written(code, ring);
+    for b in 0..s.blocks.len() {
+        for e in s.blocks[b].effects.clone() {
+            let n = s.node(e).clone();
+            if n.kind != Kind::Store {
+                continue;
+            }
+            let v = s.resolve(n.ins[1]);
+            let x = s.node(v).clone();
+            if !matches!(x.kind, Kind::Op(_)) || x.size != 4 || n.size != 4 || !taken.contains(&x.addr) || x.block as usize != b {
+                continue;
+            }
+            // Until something else may change what's there.
+            let end = s.blocks[b].effects.iter().map(|o| s.node(*o)).filter(|o| o.at > n.at && !matches!(o.kind, Kind::Load)).map(|o| o.at).min().unwrap_or(u32::MAX);
+            let users: Vec<usize> = (0..live.len()).filter(|k| live[*k] && *k as Id != e && s.nodes[*k].ins.iter().any(|i| s.resolve(*i) == v)).collect();
+            let near = |k: &usize| s.nodes[*k].block as usize == b && s.nodes[*k].at > n.at && s.nodes[*k].at <= end && matches!(s.nodes[*k].kind, Kind::Op(_) | Kind::Store);
+            if users.is_empty() || !users.iter().all(near) || ends_with(s, v) {
+                continue;
+            }
+            for u in users {
+                let load = s.raw(Kind::Load, vec![n.ins[0]], 4, s.nodes[u].addr, b as u32);
+                s.nodes[load as usize].at = n.at;
+                let place = s.blocks[b].effects.iter().position(|o| *o == e).map_or(0, |k| k + 1);
+                s.blocks[b].effects.insert(place, load);
+                for j in 0..s.nodes[u].ins.len() {
+                    if s.resolve(s.nodes[u].ins[j]) == v {
+                        s.nodes[u].ins[j] = load;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ends_with(s: &Ssa, v: Id) -> bool {
+    s.blocks.iter().any(|b| match &b.end {
+        End::If { cond, .. } => s.resolve(*cond) == v,
+        End::Switch { value, .. } => s.resolve(*value) == v,
+        End::Return { eax, edx, st0 } => [eax, edx, st0].iter().any(|x| s.resolve(**x) == v),
+        _ => false,
+    })
+}
+
+/// The addresses of instructions that write one of these registers.
+fn written(code: &Code, regs: &[u32]) -> BTreeSet<u32> {
+    let one = |v: &crate::pcode::Varnode| v.space == Space::Register && regs.contains(&(v.offset as u32));
+    code.ops.iter().filter(|o| o.out.as_ref().is_some_and(one)).map(|o| o.addr as u32).collect()
+}
+
+/// Values used once that are in a register variables are kept in: `regs`, those of them that are
+/// for nothing else when it isn't a call's argument.
+pub fn variables(s: &Ssa, code: &Code, regs: &[u32]) -> BTreeSet<Id> {
+    let live = s.live();
+    let theirs = written(code, regs);
+    let mut users: BTreeMap<Id, Vec<usize>> = BTreeMap::new();
+    for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        n.ins.iter().for_each(|i| users.entry(s.resolve(*i)).or_default().push(k));
+    }
+    let plain = |id: &Id| {
+        let n = s.node(*id);
+        let Some([u]) = users.get(id).map(Vec::as_slice) else { return false };
+        let own = matches!(n.kind, Kind::Load) || matches!(n.kind, Kind::Op(OpCode::Int(_)));
+        // What a value is worked out from on the way is in the register it ends in.
+        let regs: BTreeSet<u64> = code.ops.iter().filter(|o| o.addr as u32 == n.addr).filter_map(|o| o.out).filter(|v| v.space == Space::Register).map(|v| v.offset).collect();
+        let again = code.blocks.iter().filter(|b| code.ops[b.0.clone()].iter().any(|o| o.addr as u32 == n.addr)).any(|b| {
+            code.ops[b.0.clone()].iter().any(|o| o.addr as u32 > n.addr && o.out.is_some_and(|v| v.space == Space::Register && regs.contains(&v.offset)))
+        });
+        own && !again && theirs.contains(&n.addr) && s.nodes[*u].addr != n.addr && matches!(s.nodes[*u].kind, Kind::Op(_) | Kind::Load | Kind::Store)
+    };
+    (0..live.len() as Id).filter(|id| live[*id as usize] && s.resolve(*id) == *id).filter(plain).collect()
+}
+
+/// Put a store back where the value it stores was read or given by a call, when that's all the
+/// value is for: the compiler does what waits for nothing in between. Says whether it did.
+pub fn together(s: &mut Ssa) -> bool {
+    let live = s.live();
+    let mut users: BTreeMap<Id, usize> = BTreeMap::new();
+    for (_, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        n.ins.iter().for_each(|i| *users.entry(s.resolve(*i)).or_default() += 1);
+    }
+    let mut any = false;
+    for b in 0..s.blocks.len() {
+        for e in s.blocks[b].effects.clone() {
+            let n = s.node(e).clone();
+            if n.kind != Kind::Store || n.size != 4 {
+                continue;
+            }
+            let mut v = s.resolve(n.ins[1]);
+            while matches!(s.node(v).kind, Kind::Op(OpCode::Int(crate::pcode::IntOp::Extension(_)))) && users.get(&v) == Some(&1) {
+                v = s.resolve(s.node(v).ins[0]);
+            }
+            let x = s.node(v);
+            if !matches!(x.kind, Kind::Load | Kind::Gave(_)) || users.get(&v) != Some(&1) || x.block as usize != b || ends_with(s, v) {
+                continue;
+            }
+            let made = if let Kind::Gave(_) = x.kind { s.node(x.ins[0]).at } else { x.at };
+            let list = s.blocks[b].effects.clone();
+            let Some(own) = list.iter().position(|x| *x == e) else { continue };
+            let first = list[..own].iter().rposition(|x| s.node(*x).at <= made).map_or(0, |k| k + 1);
+            let between = &list[first..own];
+            let (base, low) = apart(s, n.ins[0]);
+            let clear = |x: &Id| {
+                let m = s.node(*x);
+                let (other, at) = apart(s, m.ins[0]);
+                let disjoint = other == base && (low + i64::from(n.size) <= at || at + i64::from(m.size) <= low);
+                matches!(m.kind, Kind::Store) && disjoint || m.kind == Kind::Load && (disjoint || other != base)
+            };
+            if !between.iter().any(|x| s.node(*x).kind == Kind::Store) || !between.iter().all(clear) {
+                continue;
+            }
+            // Each takes the time of the one it's put in front of.
+            let mut at: Vec<u32> = list[first..=own].iter().map(|x| s.node(*x).at).collect();
+            at.sort_unstable();
+            let list = &mut s.blocks[b].effects;
+            list.remove(own);
+            list.insert(first, e);
+            let moved: Vec<Id> = list[first..=own].to_vec();
+            for (x, a) in moved.into_iter().zip(at) {
+                s.nodes[x as usize].at = a;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
 /// Put back the last store through a pointer that's needed no more, which was done at `place` among
 /// those before it: the compiler does first what gives registers back.
 pub fn last_store(s: &mut Ssa, place: usize) {
@@ -149,8 +283,21 @@ pub fn last_store(s: &mut Ssa, place: usize) {
     }
 }
 
-/// Whether an instruction only brings a value back from the stack.
-pub fn reloads(code: &Code, addr: u32, sp: u32) -> bool {
-    let ops: Vec<_> = code.ops.iter().filter(|o| o.addr as u32 == addr).collect();
-    ops.iter().any(|o| o.code == OpCode::Load) && ops.iter().any(|o| o.ins.iter().any(|v| v.space == Space::Register && v.offset as u32 == sp))
+/// How far from the stack pointer the value is that an instruction only brings back.
+pub fn reloads(code: &Code, addr: u32, sp: u32) -> Option<u64> {
+    code.ops.iter().any(|o| o.addr as u32 == addr && o.code == OpCode::Load).then(|| place(code, addr, sp)).flatten()
+}
+
+/// The place on the stack an instruction reads or writes.
+fn place(code: &Code, addr: u32, sp: u32) -> Option<u64> {
+    let base = |v: &crate::pcode::Varnode| v.space == Space::Register && v.offset as u32 == sp;
+    let o = code.ops.iter().filter(|o| o.addr as u32 == addr).find(|o| o.ins.iter().any(base))?;
+    Some(o.ins.iter().find(|v| v.space == Space::Const).map_or(0, |v| v.offset))
+}
+
+/// The register something was put in that place from, the first time.
+pub fn saved(code: &Code, at: u64, sp: u32) -> Option<u32> {
+    let stores = code.ops.iter().filter(|o| o.code == OpCode::Store);
+    let there = stores.filter(|o| place(code, o.addr as u32, sp) == Some(at)).min_by_key(|o| o.addr)?;
+    there.ins.iter().rfind(|v| v.space == Space::Register && v.offset as u32 != sp).map(|v| v.offset as u32)
 }

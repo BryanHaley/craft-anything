@@ -40,6 +40,12 @@ pub struct Habits {
     pub last_store: u8,
     /// Each way back is put where it's written, so a value kept for one way out at the end shows.
     pub returns: bool,
+    /// What's worked out for addresses is found to be the same wherever it's written: `a[i]` twice
+    /// has one `i * 4`. Of two such products added in an address, the last is worked out first.
+    pub scales: bool,
+    /// Each variable is put in its place on the stack whenever it's set, so what never is was
+    /// written out where it's used, each time.
+    pub spelled: bool,
     /// Nothing was optimised: each variable stays in memory.
     pub plain: bool,
 }
@@ -87,6 +93,8 @@ pub const VISUAL: Language = Language {
         numbers: false,
         last_store: 0,
         returns: false,
+        scales: false,
+        spelled: false,
         plain: false,
     },
 };
@@ -113,6 +121,8 @@ pub const PLAIN: Language = Language {
         numbers: false,
         last_store: 0,
         returns: false,
+        scales: false,
+        spelled: false,
         plain: false,
     },
 };

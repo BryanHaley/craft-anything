@@ -148,6 +148,14 @@ pub struct Ssa {
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
     pub moved: Vec<Id>,
+    /// Sums of two numbers and something: which, the inner sum, and what was added to that.
+    pub folds: Vec<(Id, Id, u64)>,
+    /// They were looked at: from here on two sums stay two.
+    pub parted: bool,
+    /// Values that are known to have been variables in the source.
+    pub variables: BTreeSet<Id>,
+    /// Values kept in an argument's own place on the stack, by which: the source set the argument.
+    pub reset: Vec<(Id, i32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +296,10 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             top: 0,
             kept: BTreeMap::new(),
             moved: Vec::new(),
+            folds: Vec::new(),
+            parted: false,
+            variables: BTreeSet::new(),
+            reset: Vec::new(),
         };
         let mut b = Build {
             p,
@@ -389,6 +401,34 @@ fn blocks(p: &Program, f: &Function, code: &[Instruction]) -> Vec<Block> {
 }
 
 impl Ssa {
+    /// Read again from the address it was worked out from what the program did, where that address
+    /// is used for more than reading and storing.
+    pub fn unfold(&mut self) {
+        self.parted = true;
+        let live = self.live();
+        let mut kept = BTreeSet::new();
+        for (_, n) in self.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+            let memory = matches!(n.kind, Kind::Load | Kind::Store);
+            kept.extend(n.ins.iter().skip(usize::from(memory)).map(|i| self.resolve(*i)));
+        }
+        for (new, a, c) in std::mem::take(&mut self.folds) {
+            let (new, a) = (self.resolve(new), self.resolve(a));
+            let whole = live[new as usize] && live[a as usize] && kept.contains(&a) && !kept.contains(&new);
+            if whole && a != new && self.nodes[new as usize].kind == Kind::Op(OpCode::Int(IntOp::Add)) && self.nodes[a as usize].kind == Kind::Op(OpCode::Int(IntOp::Add)) {
+                let k = self.number(c, self.nodes[new as usize].size, new);
+                self.nodes[new as usize].ins = vec![a, k];
+            }
+        }
+    }
+
+    /// Whether an address on the stack is used that's in no object there.
+    pub fn astray(&self) -> bool {
+        let live = self.live();
+        let known = |k: i32| self.objects.iter().any(|(a, b)| (*a..=*b).contains(&k));
+        let out = |v: &Id| matches!(self.node(*v).kind, Kind::Stack(k) if !known(k));
+        self.nodes.iter().enumerate().any(|(k, n)| live[k] && !matches!(n.kind, Kind::Call(_)) && n.ins.iter().any(out))
+    }
+
     pub fn resolve(&self, mut id: Id) -> Id {
         while self.moved[id as usize] != id {
             id = self.moved[id as usize];
@@ -678,11 +718,16 @@ impl Ssa {
                     }
                 }
                 // One constant, not two.
-                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) = (&akind, cb, self.pointed(a))
+                if let (Kind::Op(OpCode::Int(IntOp::Add)), Some(c), false) = (&akind, cb, self.pointed(a) || self.parted)
                     && let (x, Some(d)) = (sub(self, 0)?, self.constant(*ains.get(1)?))
                 {
                     let sum = self.number(c.wrapping_add(d), size, id);
-                    return Some(self.derived(op, vec![x, sum], size, id));
+                    let new = self.derived(op, vec![x, sum], size, id);
+                    // An address worked out on its own is one the source may have used again.
+                    if self.apart && self.node(a).addr != self.node(id).addr && signed(d, size).abs() < 0x8000 {
+                        self.folds.push((new, a, c));
+                    }
+                    return Some(new);
                 }
                 None
             }

@@ -63,6 +63,8 @@ pub struct Proto {
     pub params: Vec<Param>,
     /// What it takes isn't known, only what each call seems to pass.
     pub open: bool,
+    /// The fewest arguments any call seems to pass one that isn't known.
+    pub fewest: Option<usize>,
     /// What it gives is what the code says, and there's nothing to guess.
     pub sure: bool,
     /// Set when it's known by name, not worked out from its code.
