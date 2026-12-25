@@ -1118,19 +1118,33 @@ impl Build<'_> {
     /// on the others too: a loop leaves the stack as it found it.
     fn level(&mut self, b: usize) {
         let preds: Vec<usize> = self.weave.s.blocks[b].preds.iter().copied().filter(|p| self.weave.filled[*p]).collect();
-        if self.weave.sealed[b] || preds.is_empty() {
+        // Where the only way here comes from is all there is to say.
+        let sealed = self.weave.sealed[b];
+        if preds.is_empty() || sealed && preds.len() < 2 {
             return;
         }
+        let f = self.front;
+        let own: BTreeSet<u32> = f.kept.iter().chain([&f.sp]).map(|r| whole(self.widths, *r).0).collect();
         for r in self.widths.keys().copied().filter(|r| !self.doubt.contains(r)).collect::<Vec<_>>() {
-            let place = |x: &Self, p: usize| {
-                let v = x.weave.s.at_end[p].get(&Loc::Reg(r))?;
-                if let Kind::Stack(k) = x.weave.s.node(*v).kind { Some(k) } else { None }
+            // Those that keep an address over calls may have it from further back.
+            let place = |x: &mut Self, p: usize| {
+                let v = match x.weave.s.at_end[p].get(&Loc::Reg(r)) {
+                    Some(v) => *v,
+                    None if own.contains(&r) => x.weave.read(p, Loc::Reg(r)),
+                    None => return None,
+                };
+                if let Kind::Stack(k) = x.weave.s.node(v).kind { Some(k) } else { None }
             };
-            let Some(k) = place(self, preds[0]).filter(|k| preds.iter().all(|p| place(self, *p) == Some(*k))) else { continue };
+            let Some(k) = place(self, preds[0]) else { continue };
+            if !preds.iter().all(|p| place(self, *p) == Some(k)) {
+                continue;
+            }
             let addr = self.weave.s.blocks[b].start;
             let v = self.weave.put(Kind::Stack(k), Vec::new(), self.weave.size_of(Loc::Reg(r)), addr);
             self.weave.keep(Loc::Reg(r), v);
-            self.taken.push((b, r, k));
+            if !sealed {
+                self.taken.push((b, r, k));
+            }
         }
     }
 
@@ -1844,15 +1858,12 @@ impl Build<'_> {
                 end = self.stored.range(k + 1..end.max(k + 1)).find(|k| self.looked_at.contains(k)).map_or(end, |own| *own);
                 // As far as the last thing wider than a number in it goes.
                 let wide = large.range(k + 1..=k + 16).next().copied().unwrap_or(k + 1);
-                // What's left below the top of the frame may only fill it up to a round number.
-                let inside = || self.touched.range(*k..end.max(k + 1));
-                let round = inside().map(|(_, n)| (*n).clamp(1, 8)).max().unwrap_or(1) as i32;
-                let last = inside().map(|(a, n)| a + *n as i32).max().map(|l| k + (l - k + round - 1) / round * round);
-                if *k < top
-                    && (end == top || self.saves.contains(&end))
-                    && let Some(last) = last.filter(|l| (8..16).contains(&(end - l)))
-                {
-                    end = last;
+                // A function that calls others keeps the stack even: with an even number of words
+                // above it, the frame's own top word only fills it up.
+                let first = self.saves.range(..top).next().copied().unwrap_or(top);
+                let odd = self.front.abi.word == 8 && !self.sites.is_empty() && (top + 8 - first) % 16 == 8;
+                if *k < end - 8 && (end == top || end == first) && odd {
+                    end -= 8;
                 }
                 (*k, end.max(wide))
             })

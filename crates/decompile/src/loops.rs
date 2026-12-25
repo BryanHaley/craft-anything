@@ -6,6 +6,9 @@ use crate::structure::ends;
 use crate::tree::{Bin, Call, Expr, Loop, Role, Slot, Source, Stmt, Ty, Un, Var, Who, each_expr, each_expr_mut, each_stmt};
 use std::collections::BTreeMap;
 
+/// The most times anything here is done over until nothing changes.
+const ROUNDS: usize = 32;
+
 /// What variables hold at some point, as far as what was just done says.
 type Values = BTreeMap<Var, Expr>;
 
@@ -15,6 +18,9 @@ pub fn rotate(s: &mut Source, rotates: bool) {
     let mut reads: BTreeMap<Var, usize> = BTreeMap::new();
     count(&body, &mut reads);
     let mut l = Loops { vars: std::mem::take(&mut s.vars), reads, rotates };
+    crate::tree::each_body_mut(&mut body, &mut |b| b.iter_mut().for_each(|s| l.stepped(s)));
+    l.reads.clear();
+    count(&body, &mut l.reads);
     l.list(&mut body);
     s.vars = l.vars;
     unread(&mut body, &s.vars);
@@ -23,7 +29,8 @@ pub fn rotate(s: &mut Source, rotates: bool) {
 
 /// Take out what's set for nobody: a counter's stand-ins, once it's back.
 fn unread(body: &mut Vec<Stmt>, vars: &[Slot]) {
-    loop {
+    // Each round takes out what the last one left nobody to look at.
+    for _ in 0..ROUNDS {
         let mut reads = BTreeMap::new();
         count(body, &mut reads);
         let idle = |s: &Stmt| {
@@ -212,6 +219,71 @@ impl Loops {
             self.length(b, k);
             k += 1;
         }
+    }
+
+    /// `do { n = p + 1; ..; p = n; } while (n != e)`: what's next has no name of its own.
+    fn stepped(&self, s: &mut Stmt) {
+        let Stmt::Loop(Loop::Do, c, body) = s else { return };
+        for _ in 0..ROUNDS {
+            let Some((last, first, m, n)) = self.next_name(body, c) else { return };
+            let Stmt::Set(_, step) = body.remove(first) else { return };
+            let last = last - 1;
+            body[last] = Stmt::Set(m, step.clone());
+            let mut rest = body.split_off(first);
+            let at = last - first;
+            for (k, x) in rest.iter_mut().enumerate().filter(|(k, _)| *k != at) {
+                // Past where it moves on, it's what it is by then.
+                let now = if k < at { step.clone() } else { Expr::Var(m) };
+                let mut one = vec![std::mem::replace(x, Stmt::Break)];
+                each_expr_mut(&mut one, &mut |e| {
+                    if *e == Expr::Var(n) {
+                        *e = now.clone();
+                    }
+                });
+                *x = one.pop().unwrap_or(Stmt::Break);
+            }
+            body.append(&mut rest);
+            c.each_mut(&mut |e| {
+                if *e == Expr::Var(n) {
+                    *e = Expr::Var(m);
+                }
+            });
+        }
+    }
+
+    /// The last thing done, `m = n`, and where `n` was worked out from `m`.
+    fn next_name(&self, body: &[Stmt], c: &Expr) -> Option<(usize, usize, Var, Var)> {
+        let tail = body.iter().rev().take_while(|s| matches!(s, Stmt::Set(..))).count();
+        (body.len() - tail..body.len()).find_map(|last| {
+            let Stmt::Set(m, Expr::Var(n)) = body[last] else { return None };
+            let first = body[..last].iter().position(|s| matches!(s, Stmt::Set(w, _) if *w == n))?;
+            let Stmt::Set(_, e) = &body[first] else { return None };
+            let (mut parts, mut past) = (Vec::new(), 0);
+            summed(e, 1, &self.vars, &mut parts, &mut past);
+            let own = parts == [(Expr::Var(m), 1)] && past != 0 && still(e);
+            // Neither is touched otherwise, and nothing outside or before looks at the new one.
+            let mut inner = BTreeMap::new();
+            count(body, &mut inner);
+            let mut early = BTreeMap::new();
+            count(&body[..first], &mut early);
+            let mut place = false;
+            each_expr(body, &mut |e| place |= matches!(e, Expr::Local(v, _) if *v == n || *v == m));
+            let jumps = {
+                let mut found = false;
+                each_stmt(body, &mut |s| found |= matches!(s, Stmt::Label(_) | Stmt::Goto(_)));
+                found
+            };
+            let once = sets(body, n) == 1 && sets(body, m) == 1;
+            (own && !place && !jumps && once && !early.contains_key(&n) && self.only_here(n, body, c)).then_some((last, first, m, n))
+        })
+    }
+
+    /// Whether a variable is of no use after a loop: what's read of it is in the loop and its test.
+    fn only_here(&self, v: Var, body: &[Stmt], c: &Expr) -> bool {
+        let mut inner = BTreeMap::new();
+        count(body, &mut inner);
+        count(&[Stmt::Do(c.clone())], &mut inner);
+        self.reads.get(&v) == inner.get(&v)
     }
 
     /// `n = -1; do { n++; } while (p[n]);` is a string's length.

@@ -532,20 +532,24 @@ impl<'a> Printer<'a> {
             // What it was given last is given on.
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
+            Expr::Var(v) if self.l.wide && !self.inside && self.declared(*v).is_some_and(|k| self.star(k) == self.star(l)) => return self.var(*v),
+            Expr::Cast(t, x) if self.l.wide && t.size() == 8 && x.is_address() => return self.ptr(x, l, rank),
             Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
             Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
-                if let Some((s, _, Some(to))) = self.lvalue(a)
-                    && to == l
-                {
-                    return s;
+                if let Some((s, _, Some(to))) = self.lvalue(a) {
+                    // Written once: what's in it may go on as deep again.
+                    let s = if to == l { return s } else { format!("({}){s}", self.star(l)) };
+                    return if rank > 11 { format!("({s})") } else { s };
                 }
             }
             _ => {}
         }
         let s = match e {
             e if self.ty(e).is_float() => format!("({})({})", self.star(l), self.as_type(e, INT)),
+            Expr::Text(s, _) if self.l.wide => format!("({}){}", self.star(l), quoted(s)),
+            Expr::Func(a) if self.l.wide => format!("({}){}", self.star(l), self.called(*a)),
             Expr::Bin(..) if let Some(f) = self.inside(e) => format!("({}){f}", self.star(l)),
             Expr::Cast(t, x) if self.l.wide && t.size() == 8 && matches!(**x, Expr::Bin(..)) && let Some(f) = self.inside(x) => format!("({}){f}", self.star(l)),
             Expr::Local(v, 0) if let Some(o) = self.object(*v) => {
@@ -1151,6 +1155,11 @@ impl<'a> Printer<'a> {
     }
 
     fn at(&self, t: Ty, a: &Expr) -> String {
+        self.at_known(t, a, self.lvalue(a))
+    }
+
+    /// The same where what's there is worked out already.
+    fn at_known(&self, t: Ty, a: &Expr, there: Option<(String, Ty, Option<usize>)>) -> String {
         if let Some(s) = self.one_of(t, a) {
             return s;
         }
@@ -1160,9 +1169,9 @@ impl<'a> Printer<'a> {
             && !self.making
             && self.thing(*v).is_none()
         {
-            return if self.declared(*v).is_some() { format!("*(int *)&{}", self.var(*v)) } else { self.var(*v) };
+            return if self.declared(*v).is_some() { format!("*({} *)&{}", self.l.name(t), self.var(*v)) } else { self.var(*v) };
         }
-        match self.lvalue(a) {
+        match there {
             Some((s, own, None)) if own == t => s,
             Some((s, ..)) => format!("*({} *)&{s}", self.l.name(t)),
             None => format!("*({} *){}", self.l.name(t), self.tight(a)),
@@ -1247,13 +1256,14 @@ impl<'a> Printer<'a> {
             Expr::Cast(t, a) if self.l.wide && *t == self.l.word() && a.is_address() => self.e(a, rank),
             Expr::Cast(t, a) => wrap(format!("({}){}", self.l.name(*t), self.tight(a)), 11),
             Expr::At(t, a) => {
+                let there = self.lvalue(a);
                 if t.size() == self.l.word().size()
                     && !t.is_float()
-                    && let Some((s, _, Some(_))) = self.lvalue(a)
+                    && let Some((s, _, Some(_))) = &there
                 {
                     return wrap(format!("({word}){s}"), 11);
                 }
-                let s = self.at(*t, a);
+                let s = self.at_known(*t, a, there);
                 let own = if s.starts_with('*') { 11 } else { 20 };
                 wrap(s, own)
             }

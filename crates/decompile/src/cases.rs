@@ -114,6 +114,10 @@ pub fn find(s: &mut Ssa, once: bool) {
                 }
             }
         }
+        // One that comes back to its own start goes round for ever.
+        if tests.values().any(|t| t.yes == b || t.no == b) {
+            continue;
+        }
         // Numbers next to those that are asked for go every way there is.
         let mut edges: BTreeSet<i64> = BTreeSet::from([i64::MIN >> (64 - 8 * size), i64::MAX >> (64 - 8 * size), 0, -1]);
         for t in tests.values() {
@@ -122,7 +126,8 @@ pub fn find(s: &mut Ssa, once: bool) {
         let (low, high) = (i64::MIN >> (64 - 8 * size), i64::MAX >> (64 - 8 * size));
         let leads = |v: i64| {
             let mut at = b;
-            while let Some(t) = tests.get(&at) {
+            for _ in 0..=tests.len() {
+                let Some(t) = tests.get(&at) else { break };
                 at = if t.takes(v, size) { t.yes } else { t.no };
             }
             at
@@ -151,7 +156,7 @@ pub fn find(s: &mut Ssa, once: bool) {
         let stretches = cases.keys().filter(|k| cases.get(&(**k - 1)) != cases.get(k)).count();
         let ordered = tests.values().any(|t| !matches!(t.op, IntOp::Equal | IntOp::NotEqual));
         let enough = if once { tests.len() > 1 && stretches > 1 } else { places.len() > 1 && (tests.len() > 2 && stretches > 2 || ordered && stretches > 1) };
-        if wide || !enough || rest == b || places.contains(&b) {
+        if wide || !enough || tests.contains_key(&rest) || places.iter().any(|p| tests.contains_key(p)) {
             continue;
         }
         let ends: BTreeSet<usize> = places.iter().copied().chain([rest]).collect();

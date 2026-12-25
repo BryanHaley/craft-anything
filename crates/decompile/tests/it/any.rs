@@ -132,3 +132,22 @@ fn a_plain_function_has_no_signs() {
     let s = signs(&[0x8b, 0x44, 0x24, 4, 0x6b, 0xc0, 7, 0x85, 0xc0, 0x75, 2, 0x48, 0x90, 0xc3]);
     assert!(s.shield.is_empty() && s.hand.is_empty() && s.watch.is_empty(), "{s:?}");
 }
+
+/// A block that tests a number and comes back to itself is a loop, not a `switch` to be followed
+/// round and round.
+#[test]
+fn a_test_that_goes_back_to_itself_ends() {
+    // sub edi, 1; cmp edi, 5; jne back; ret
+    let s = source("x64", false, &[0x83, 0xef, 0x01, 0x83, 0xff, 0x05, 0x75, 0xf8, 0xc3]);
+    assert!(s.contains("sub_00401000(") && !s.contains("switch"), "{s}");
+}
+
+/// Addresses read through one another many times over are each written once.
+#[test]
+fn a_long_way_through_addresses_is_written_once() {
+    // mov rdi, [rdi+8], over and over; mov rax, rdi; ret
+    let mut code = [0x48, 0x8b, 0x7f, 0x08].repeat(40);
+    code.extend([0x48, 0x89, 0xf8, 0xc3]);
+    let s = source("x64", false, &code);
+    assert_eq!(s.matches("return").count(), 1, "{s}");
+}

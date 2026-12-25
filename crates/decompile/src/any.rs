@@ -197,6 +197,12 @@ impl Any {
         signs::of(&code, built.as_ref(), &self.program.image, self.laid.processor)
     }
 
+    /// One function's source, by itself: what others know of it is left out.
+    pub fn alone(&self, entry: u32, lifter: &Lifter) -> Result<String, String> {
+        let (s, _) = self.source(entry, lifter)?;
+        Ok(crate::print::print_in(&self.program, &Types::of(&self.program, std::slice::from_ref(&s)), &s, &self.language))
+    }
+
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
         let all: Vec<(u32, Result<(Source, BTreeSet<u32>), String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
@@ -351,7 +357,8 @@ fn spoils(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
             calls.insert(*e, to);
         }
     }
-    loop {
+    // What one changes gets to all that call it, however many calls lie between.
+    for _ in 0..=p.functions.len() {
         let before: usize = out.values().map(BTreeSet::len).sum::<usize>() + out.len();
         let unseen: Vec<u32> = out.keys().filter(|e| calls[*e].iter().any(|t| !out.contains_key(t))).copied().collect();
         for e in unseen {
@@ -365,6 +372,8 @@ fn spoils(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
             return out;
         }
     }
+    // Not settled: nothing can be said of any.
+    BTreeMap::new()
 }
 
 /// How far the end of the instruction around an address is from it.
