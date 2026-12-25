@@ -113,6 +113,7 @@ impl Build<'_> {
                 vec![v]
             }
         };
+        self.weave.s.helped.insert(addr);
         let v = self.weave.put(Kind::Op(does.op), ins, does.gives, addr);
         for (a, n) in self.widths.iter().filter(|(a, _)| self.front.lost(**a) && **a < 0x10) {
             let none = self.weave.put(Kind::Undef, Vec::new(), *n, addr);

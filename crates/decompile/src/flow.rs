@@ -35,8 +35,9 @@ pub struct Code {
     /// Instructions that load or store a fraction (16-bit x86, where a word on the stack is
     /// smaller).
     pub fractions: BTreeSet<u32>,
-    /// Instructions that push or pop (the same).
+    /// Instructions that push or pop (the same), and those that say how a comparison came out.
     pub moves: BTreeSet<u32>,
+    pub states: BTreeSet<u32>,
 }
 
 /// `rep stos` and `rep movs`, and the bytes each step does.
@@ -98,7 +99,7 @@ impl Code {
         let (x86, long) = (lifter.processor.name.starts_with('x'), lifter.processor.word == 8);
         let mut text = BTreeMap::new();
         let mut loose = BTreeSet::new();
-        let (mut fractions, mut moves) = (BTreeSet::new(), BTreeSet::new());
+        let (mut fractions, mut moves, mut states) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         while let Some(mut at) = todo.pop() {
             while at >= f.entry && at < f.end && !lifted.contains_key(&at) {
                 let bytes = image.from(at)?;
@@ -116,6 +117,7 @@ impl Code {
                     crate::short::addresses(image, at, n, &mut ops)?;
                     fractions.extend(crate::short::fraction(&ops).then_some(at));
                     moves.extend(crate::short::pushes(&ops).then_some(at));
+                    states.extend(crate::short::state(bytes).then_some(at));
                 }
                 crate::jumps::straighten(image, lifter, at, &mut ops, n);
                 if lifter.processor.delay == Some(4) {
@@ -159,6 +161,7 @@ impl Code {
         c.loose = loose;
         c.fractions = fractions;
         c.moves = moves;
+        c.states = states;
         Some(c)
     }
 

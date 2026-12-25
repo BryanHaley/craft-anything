@@ -172,7 +172,7 @@ impl<'a> Printer<'a> {
 
     fn arg_type(&self, e: &Expr) -> Ty {
         match self.ty(e) {
-            t @ (Ty::Float(_) | Ty::Int(8, _)) => t,
+            t @ (Ty::Float(_) | Ty::Int(8, _) | Ty::Far) => t,
             t @ Ty::Int(1 | 2, _) if !matches!(e, Expr::Num(..)) => t,
             _ => INT,
         }
@@ -1225,6 +1225,7 @@ impl<'a> Printer<'a> {
             (Expr::At(Ty::Float(4), a), Ty::Int(4, _)) => self.at(INT, a),
             (Expr::Var(_), Ty::Int(4, _)) if self.ty(e) == Ty::Float(4) => format!("*(int *)&{}", self.e(e, 20)),
             (Expr::Var(_), Ty::Float(4)) if matches!(self.ty(e), Ty::Int(4, _)) => format!("*(float *)&{}", self.e(e, 20)),
+            (e, Ty::Int(8, _)) if self.ty(e) == Ty::Far => format!("(long){}", self.tight(e)),
             (e, Ty::Int(8, _)) if self.l.wide && self.ty(e).is_float() => format!("({}){}", self.l.long, self.tight(e)),
             (e, Ty::Int(..)) if self.ty(e).is_float() => format!("(int){}", self.tight(e)),
             (e, Ty::Float(4)) if self.ty(e) == Ty::Float(8) && !matches!(e, Expr::Real(..)) => format!("(float){}", self.tight(e)),
@@ -1327,7 +1328,7 @@ impl<'a> Printer<'a> {
                 };
                 // As a number, being nothing is something these compilers work out with no jump
                 // only where it's asked this way.
-                if self.l.short && *o == Bin::Eq && !ta.is_float() && matches!(**b, Expr::Num(0, _)) {
+                if self.l.short && *o == Bin::Eq && matches!(ta, Ty::Int(4, _)) && matches!(**b, Expr::Num(0, _)) {
                     return wrap(format!("!{}", self.tight(a)), 11);
                 }
                 // Half a number of two words is sixteen bits, thirty-two here.
@@ -1338,6 +1339,7 @@ impl<'a> Printer<'a> {
             }
             // An address is written as this number anyway.
             Expr::Cast(t, a) if self.l.wide && *t == self.l.word() && a.is_address() => self.e(a, rank),
+            Expr::Cast(Ty::Far, a) => wrap(self.made_far(a), 11),
             Expr::Cast(t, a) => wrap(format!("({}){}", self.l.name(*t), self.tight(a)), 11),
             Expr::At(t, a) => {
                 if t.size() == self.l.word().size()
@@ -1398,6 +1400,8 @@ impl<'a> Printer<'a> {
             if let Who::At { at, .. } = &c.who
                 && let Some(known) = self.p.known.get(at)
             {
+                // Where addresses are far, near data's become so by themselves.
+                let a = if let (Expr::Cast(Ty::Far, x), true) = (a, self.l.far) { &**x } else { a };
                 return match (known.pointer(k), a) {
                     (Some(_), Expr::Text(s, _)) => quoted(s),
                     (Some(p), a) => format!("({p}){}", self.tight(a)),

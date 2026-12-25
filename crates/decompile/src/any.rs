@@ -138,10 +138,15 @@ impl Any {
             return Err("a number of sixteen bytes".into());
         }
         let habits = self.language.habits;
+        // Those that only change what these compilers did themselves; others left loops as they were.
+        let arrays = !self.language.short || habits.alone;
         let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { habits, ..CHOICES }, None);
+        if self.language.short {
+            crate::short::thread(&mut raised);
+        }
         plain::cases(&mut raised);
         if habits.tails {
-            part_tails(&mut raised);
+            part_tails(&mut raised, self.language.short);
         }
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
@@ -162,8 +167,10 @@ impl Any {
         }
         tree::each_body_mut(&mut source.body, &mut tested_last);
         steps_last(&mut source.body);
-        plain::loops(&mut source.body);
-        plain::arrays(&mut source.body);
+        plain::loops(&mut source.body, !self.language.short || !habits.plain);
+        if arrays {
+            plain::arrays(&mut source.body);
+        }
         if habits.reverses {
             plain::turned(&mut source.body);
         }
@@ -500,9 +507,11 @@ fn uses(r: &Raised, v: Var) -> (usize, usize) {
 }
 
 /// What each way to a place sets, only for the first thing done there, was done by each of them.
-fn part_tails(r: &mut Raised) {
+///
+/// `two` when a `switch` with two such ways says so too.
+fn part_tails(r: &mut Raised, two: bool) {
     let mut tries = 0;
-    while let Some((k, vars)) = (0..r.blocks.len()).find_map(|k| Some((k, tail(r, k)?))) {
+    while let Some((k, vars)) = (0..r.blocks.len()).find_map(|k| Some((k, tail(r, k, two)?))) {
         tries += 1;
         if tries > 400 {
             return;
@@ -540,11 +549,12 @@ fn part_tails(r: &mut Raised) {
 
 /// The variables that are only there for the first statement of a block, set at the end of each way
 /// to it.
-fn tail(r: &Raised, k: usize) -> Option<BTreeSet<Var>> {
+fn tail(r: &Raised, k: usize, two: bool) -> Option<BTreeSet<Var>> {
     let b = &r.blocks[k];
     let first = b.body.first().filter(|s| matches!(s, Stmt::Store(..) | Stmt::Do(_) | Stmt::Set(..)))?;
     // Two ways that only make a number to pass on may well be a variable with that number.
     let halves = b.preds.len() == 2 && r.blocks[b.preds[0]].preds == r.blocks[b.preds[1]].preds;
+    let halves = halves && !(two && r.blocks[b.preds[0]].preds.iter().any(|p| matches!(r.blocks[*p].out, Out::Switch(..) | Out::Pick(..))));
     let least = if matches!(first, Stmt::Store(..)) || !halves { 2 } else { 3 };
     if b.preds.len() < least || b.preds.contains(&k) {
         return None;

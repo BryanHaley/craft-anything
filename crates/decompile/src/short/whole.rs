@@ -1,6 +1,6 @@
 //! Numbers and addresses of two words, put together from the halves 16-bit code works on.
 
-use crate::pcode::{BoolOp, IntOp, IntSign, OpCode, signed};
+use crate::pcode::{AnalysisOp, BoolOp, IntOp, IntSign, OpCode};
 use crate::ssa::{End, Id, Kind, Ssa, Text};
 use std::collections::BTreeSet;
 
@@ -22,6 +22,16 @@ pub fn whole(s: &mut Ssa) {
             s.objects.remove(b);
         }
     }
+    far_stores(s);
+    let live = s.live();
+    // The lower half alone goes up with an address, wherever that is.
+    let pairs: Vec<usize> =
+        (0..live.len()).filter(|k| live[*k] && s.resolve(*k as Id) == *k as Id && s.nodes[*k].size == 8 && s.nodes[*k].kind == Kind::Op(OpCode::Piece)).collect();
+    for id in pairs {
+        if let Some(new) = address(s, id as Id).filter(|n| *n != id as Id) {
+            s.moved[id] = new;
+        }
+    }
     let live = s.live();
     for id in (0..live.len()).filter(|k| live[*k]) {
         let addresses = match s.nodes[id].kind {
@@ -37,6 +47,33 @@ pub fn whole(s: &mut Ssa) {
         }
     }
     s.settle();
+}
+
+/// Two words stored next to each other that are a far address and something added to it.
+fn far_stores(s: &mut Ssa) {
+    for b in 0..s.blocks.len() {
+        let stores: Vec<Id> = s.blocks[b].effects.iter().copied().filter(|e| s.node(*e).kind == Kind::Store).collect();
+        for w in stores.windows(2) {
+            let (m, n) = (s.node(w[0]).clone(), s.node(w[1]).clone());
+            if m.size != 4 || n.size != 4 || s.node(m.ins[1]).size != 4 || s.node(n.ins[1]).size != 4 {
+                continue;
+            }
+            let ((p, i), (q, j)) = (crate::copies::apart(s, m.ins[0]), crate::copies::apart(s, n.ins[0]));
+            let gap = if p == crate::copies::From::Stack { 4 } else { 2 };
+            let (low, high) = if i < j { (&m, &n) } else { (&n, &m) };
+            // The upper half is only a segment that was loaded with the lower one.
+            if p != q || (i - j).abs() != gap || s.node(high.ins[1]).kind != Kind::Load || s.node(low.ins[1]).kind != Kind::Op(OpCode::Int(IntOp::Add)) {
+                continue;
+            }
+            let whole = s.raw(Kind::Op(OpCode::Piece), vec![high.ins[1], low.ins[1]], 8, n.addr, n.block);
+            s.nodes[whole as usize].at = n.at;
+            if let Some(new) = address(s, whole) {
+                let to = low.ins[0];
+                (s.nodes[w[1] as usize].ins, s.nodes[w[1] as usize].size) = (vec![to, new], 8);
+                s.blocks[b].effects.retain(|e| *e != w[0]);
+            }
+        }
+    }
 }
 
 /// A segment and a place in it as one address and how far past it.
@@ -60,13 +97,7 @@ fn address(s: &mut Ssa, id: Id) -> Option<Id> {
         let ways = [(x.ins[0], x.ins[1]), (x.ins[1], x.ins[0])];
         if let Some((w, by)) = ways.into_iter().find_map(|(a, b)| Some((crate::pairs::one(s, hi, a)?, b))) {
             more.push(by);
-            return Some(more.into_iter().rev().fold(w, |at, by| {
-                let by = match s.constant(by) {
-                    Some(c) => s.number(signed(c, 4) as u64, 8, id),
-                    None => s.derived(OpCode::Int(IntOp::Extension(IntSign::Signed)), vec![by], 8, id),
-                };
-                s.derived(OpCode::Int(IntOp::Add), vec![at, by], 8, id)
-            }));
+            return Some(more.into_iter().rev().fold(w, |at, by| s.derived(OpCode::Analysis(AnalysisOp::PointerAdd), vec![at, by], 8, id)));
         }
         more.push(s.resolve(x.ins[1]));
         lo = s.resolve(x.ins[0]);
@@ -92,6 +123,8 @@ pub fn gives_two(s: &Ssa) -> bool {
     let left = |id: Id| {
         let widened = |i: &Id| matches!(s.node(*i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))) | Kind::Const(_));
         let one = |n: &crate::ssa::Node| match n.kind {
+            // One that was called for it gives both.
+            _ if s.helped.contains(&n.addr) => false,
             Kind::Op(OpCode::Int(IntOp::Multiply)) => n.ins.iter().all(widened),
             Kind::Op(OpCode::Int(IntOp::Divide(_) | IntOp::Remainder(_))) => n.size == 4 || n.ins.get(1).is_some_and(widened),
             _ => false,
@@ -105,6 +138,23 @@ pub fn gives_two(s: &Ssa) -> bool {
         if from(edx).is_some() && from(edx) == from(eax) && !left(s.resolve(edx)) {
             return true;
         }
+        let number = |id: Id| matches!(s.node(id).kind, Kind::Const(_));
+        if !number(edx) && !number(eax) && !left(s.resolve(edx)) && crate::pairs::fit(&mut s.clone(), edx, eax) {
+            return true;
+        }
+        // Half of a number that's looked at whole was only loaded for that.
+        let part = |id: Id| {
+            let place = |i: Id| crate::copies::apart(s, s.node(i).ins[0]);
+            s.node(id).kind == Kind::Load && {
+                let (p, k) = place(id);
+                s.nodes.iter().enumerate().any(|(j, n)| {
+                    live[j] && n.kind == Kind::Load && n.size == 8 && {
+                        let (q, i) = place(j as Id);
+                        p == q && (0..=4).contains(&(k - i))
+                    }
+                })
+            }
+        };
         // Whatever way it came.
         let (mut todo, mut seen) = (vec![s.resolve(edx)], BTreeSet::new());
         while let Some(id) = todo.pop() {
@@ -115,7 +165,7 @@ pub fn gives_two(s: &Ssa) -> bool {
             match n.kind {
                 Kind::Phi => todo.extend(n.ins.iter().map(|i| s.resolve(*i))),
                 Kind::Undef | Kind::Entry(_) | Kind::Gave(_) => return false,
-                _ if live[id as usize] || left(id) => return false,
+                _ if live[id as usize] || left(id) || part(id) => return false,
                 _ => {}
             }
         }
@@ -188,14 +238,14 @@ fn mates(s: &Ssa, hi: Id, lo: Id) -> i32 {
     }
 }
 
-/// One found: the blocks after the first, the halves (upper, then lower), the operator, whether the
-/// sides trade places, and where to go when it holds and when not.
+/// One found: the blocks after the first, the halves (upper, then lower), the operator, whether it's
+/// asked for the opposite, and where to go when that holds and when not.
 struct Found {
     rest: Vec<usize>,
     upper: (Id, Id),
     lower: (Id, Id),
     op: IntOp,
-    turned: bool,
+    not: bool,
     to: (usize, usize),
 }
 
@@ -263,22 +313,18 @@ fn comparison(s: &Ssa, a: usize, turn: bool) -> Option<Found> {
         return None;
     }
     let sign = upper_sign.unwrap_or(IntSign::Signed);
-    let (mut op, mut turned, mut to) = match () {
-        () if less == more && less != equal => (IntOp::Equal, false, (equal, less)),
-        () if less == equal && more != equal => (IntOp::LessThanOrEqual(sign), false, (less, more)),
-        () if more == equal && less != equal => (IntOp::LessThan(sign), false, (less, more)),
+    let (op, mut to) = match () {
+        () if less == more && less != equal => (IntOp::Equal, (equal, less)),
+        () if less == equal && more != equal => (IntOp::LessThanOrEqual(sign), (less, more)),
+        () if more == equal && less != equal => (IntOp::LessThan(sign), (less, more)),
         () => return None,
     };
     // What comes right after isn't jumped to: it's asked for the way to the other.
-    if s.blocks[to.0].start < s.blocks[to.1].start {
-        (op, turned) = match op {
-            IntOp::Equal => (IntOp::NotEqual, false),
-            IntOp::LessThanOrEqual(g) => (IntOp::LessThan(g), true),
-            _ => (IntOp::LessThanOrEqual(sign), true),
-        };
+    let not = s.blocks[to.0].start < s.blocks[to.1].start;
+    if not {
         to = (to.1, to.0);
     }
-    Some(Found { rest: chain[1..].to_vec(), upper: (x, y), lower: if turn { (ly, lx) } else { (lx, ly) }, op, turned, to })
+    Some(Found { rest: chain[1..].to_vec(), upper: (x, y), lower: if turn { (ly, lx) } else { (lx, ly) }, op, not, to })
 }
 
 fn join(s: &mut Ssa, a: usize, f: &Found) {
@@ -309,8 +355,11 @@ fn join(s: &mut Ssa, a: usize, f: &Found) {
     }
     let pairs = [(f.upper.0, f.lower.0), (f.upper.1, f.lower.1)];
     let whole = pairs.map(|(hi, lo)| crate::pairs::one(s, hi, lo).unwrap_or_else(|| s.derived(OpCode::Piece, vec![hi, lo], 8, lo)));
-    let ins = if f.turned { vec![whole[1], whole[0]] } else { whole.to_vec() };
-    let cond = s.derived(OpCode::Int(f.op), ins, 1, f.upper.0);
+    let mut cond = s.derived(OpCode::Int(f.op), whole.to_vec(), 1, f.upper.0);
+    if f.not {
+        s.nodes[cond as usize].at = at + 1;
+        cond = s.derived(OpCode::Bool(BoolOp::Negate), vec![cond], 1, cond);
+    }
     s.nodes[cond as usize].at = at + 1;
     let (yes, no) = f.to;
     for b in &f.rest {

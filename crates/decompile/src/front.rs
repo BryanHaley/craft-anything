@@ -425,6 +425,8 @@ impl Front {
                 sums: BTreeSet::new(),
                 steps: Arc::clone(&steps),
                 step: if self.abi.short { 2 } else { 1 },
+                fractions: code.fractions.clone(),
+                helped: BTreeSet::new(),
             };
             let (w, word, sp) = (Rc::clone(&widths), self.abi.word, self.base());
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
@@ -447,6 +449,8 @@ impl Front {
                 fractions: &code.fractions,
                 moves: &code.moves,
                 placed: BTreeSet::new(),
+                states: BTreeSet::new(),
+                says: &code.states,
                 handed: how.handed,
                 kept_past: if self.abi.spares { crate::keeps::read_after_calls(code, &self.ints) } else { BTreeSet::new() },
                 pushes: self.abi.spares.then(|| crate::keeps::Pushes::of(code, self.sp.0, self.ints.get(1..).unwrap_or(&[]))),
@@ -755,7 +759,12 @@ impl Front {
                         continue;
                     }
                     Kind::Const(c) => {
-                        some |= !live[id as usize];
+                        // Put there for something else that's a number of two words now.
+                        let used = || {
+                            self.abi.short
+                                && s.nodes.iter().enumerate().any(|(j, m)| live.get(j) == Some(&true) && m.addr == n.addr && matches!(m.kind, Kind::Const(_)))
+                        };
+                        some |= !live[id as usize] && !used();
                         size = size.max(if n.size > 4 && *c >> 32 != 0 { 8 } else { 4 });
                     }
                     // Clearing the upper half comes with any change of the lower one.
@@ -1268,6 +1277,9 @@ struct Build<'a> {
     /// variables' where all of them are in memory.
     moves: &'a BTreeSet<u32>,
     placed: BTreeSet<i32>,
+    /// Words that only hold how a comparison of fractions came out, and what puts it there.
+    states: BTreeSet<i32>,
+    says: &'a BTreeSet<u32>,
     /// Registers of arguments that calls are given as they came.
     handed: &'a BTreeSet<u32>,
     /// Calls, each with a register that's read after it: not one of its arguments.
@@ -1404,11 +1416,16 @@ impl Build<'_> {
         }
     }
 
+    /// Whether a value is the segment near data is in.
+    fn is_near(&self, v: Id) -> bool {
+        matches!(self.weave.s.node(v).kind, Kind::Entry(Loc::Reg(r)) if crate::short::NEAR.iter().any(|s| s.0 == r))
+    }
+
     /// Where a string instruction writes: near data when that's the segment it's given.
     fn reached(&mut self, to: Id, addr: u32) -> Id {
         let (r, n) = crate::short::FAR;
         let seg = self.register(r, n, addr);
-        if matches!(self.weave.s.node(seg).kind, Kind::Entry(Loc::Reg(r)) if crate::short::NEAR.iter().any(|s| s.0 == r)) {
+        if self.is_near(seg) {
             return to;
         }
         self.weave.put(Kind::Op(OpCode::Piece), vec![seg, to], 2 * n, addr)
@@ -1644,10 +1661,16 @@ impl Build<'_> {
     fn touch(&mut self, k: i32, size: u32, addr: u32) {
         // A byte is half a word there, and a fraction has its real size.
         let size = if self.front.abi.short && (size < 4 || self.fractions.contains(&addr)) { 2 * size } else { size };
+        // A parameter's place is at least a word, whichever of its bytes is looked at.
+        let odd = if self.front.abi.short && k >= self.front.past() { k % 4 } else { 0 };
+        let (k, size) = (k - odd, size + odd as u32);
         let t = self.touched.entry(k).or_default();
         *t = (*t).max(size);
         if !self.moves.contains(&addr) {
             self.placed.insert(k);
+        }
+        if self.says.contains(&addr) {
+            self.states.insert(k);
         }
     }
 
@@ -1832,6 +1855,15 @@ impl Build<'_> {
         }
         // Room to keep the stack at a round address, made by pushing any register at all.
         let held = |b: &Self, a: &Param| b.weave.s.at_end[b.weave.here].get(&Loc::Slot(a.slot - f.base() + depth)).map(|v| b.weave.s.resolve(*v));
+        // Near data's segment above a place in it: one far address.
+        let mut k = first;
+        while f.abi.short && k + 1 < out.len() {
+            if held(self, &out[k + 1]).is_some_and(|v| self.is_near(v)) {
+                out[k].size = 8;
+                out.remove(k + 1);
+            }
+            k += 1;
+        }
         if f.abi.frame > 0 && (depth - f.base() - f.abi.pushes).rem_euclid(f.abi.frame) == 0 {
             if let [.., a, b] = out[first..]
                 && let (Some(x), Some(y)) = (held(self, &a), held(self, &b))
@@ -1871,6 +1903,15 @@ impl Build<'_> {
             return self.register(if f.big { r.0 + w - a.size } else { r.0 }, a.size, addr);
         }
         self.passed.insert(a.slot - f.base() + depth);
+        if f.abi.short && a.size == 8 {
+            let k = a.slot - f.base() + depth;
+            let seg = self.weave.now(Loc::Slot(k + 4));
+            if self.is_near(seg) {
+                self.passed.insert(k + 4);
+                let at = self.weave.now(Loc::Slot(k));
+                return self.weave.put(Kind::Op(OpCode::Analysis(crate::pcode::AnalysisOp::Cast)), vec![at], 8, addr);
+            }
+        }
         let at = self.weave.put(Kind::Stack(a.slot - f.base() + depth), Vec::new(), f.abi.word, addr);
         self.load(at, a.size, addr)
     }
@@ -2134,13 +2175,14 @@ impl Build<'_> {
         let top = self.front.base();
         let own = |k: &i32| {
             if *k < top {
-                !self.saves.contains(k) && !self.passed.contains(k) && (!self.front.abi.short || self.placed.contains(k))
+                let told = self.states.contains(&(k.div_euclid(4) * 4));
+                !self.saves.contains(k) && !self.passed.contains(k) && !told && (!self.front.abi.short || self.placed.contains(k))
             } else {
                 *k >= self.front.past()
             }
         };
-        let flat: BTreeMap<i32, u32> = self.touched.iter().filter(|(k, _)| self.front.plain && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
-        let mut flat = flat;
+        let mut flat: BTreeMap<i32, u32> =
+            self.touched.iter().filter(|(k, _)| self.front.plain && own(k) && !list.contains(k)).map(|(k, n)| (*k, *n)).collect();
         if self.front.abi.short {
             // Past a place whose address is taken, what's only written is more of it.
             let mut inside = false;

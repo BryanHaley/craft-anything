@@ -24,6 +24,7 @@ fn parts(a: &Expr) -> Option<Parts<'_>> {
             Expr::Num(n, _) => p.more += sign * n,
             // What's added to a far address has one word.
             Expr::Cast(Ty::Int(8, true), x) if e != a => todo.push((&**x, sign)),
+            Expr::Cast(Ty::Far, x) => todo.push((&**x, sign)),
             Expr::Bin(Bin::Mul, x, n) if p.index.is_none() && matches!(**n, Expr::Num(..)) => {
                 let Expr::Num(n, _) = **n else { return None };
                 p.index = Some((x, n));
@@ -165,6 +166,7 @@ impl Printer<'_> {
     /// A place changed by one thing: up or down by one has a way of its own, which these compilers
     /// do in the place itself for a byte too.
     pub(super) fn changed(&self, place: &str, o: Bin, by: &Expr) -> String {
+        let place = if place.starts_with(['*', '(']) { format!("({place})") } else { place.to_string() };
         match (o, by) {
             (Bin::Add, Expr::Num(1, _)) | (Bin::Sub, Expr::Num(-1, _)) => format!("{place}++"),
             (Bin::Sub, Expr::Num(1, _)) | (Bin::Add, Expr::Num(-1, _)) => format!("{place}--"),
@@ -193,6 +195,9 @@ impl Printer<'_> {
     /// A far address given to a variable that is one.
     pub(super) fn set_far(&self, v: Var, e: &Expr) -> String {
         let n = self.var(v);
+        if let Some((o, by)) = own_change(e, &|x| *x == Expr::Var(v) || matches!(x, Expr::Cast(Ty::Far, y) if **y == Expr::Var(v))) {
+            return self.changed(&n, o, by);
+        }
         let value = match parts(e) {
             Some(Parts { base: Some(b), index: None, more: 0 }) => self.far(b),
             Some(Parts { base: Some(b), index, more }) => {
@@ -208,6 +213,15 @@ impl Printer<'_> {
             _ => self.far(e),
         };
         format!("{n} = {value}")
+    }
+
+    /// An address made a far one, from near data's or from two words.
+    pub(super) fn made_far(&self, e: &Expr) -> String {
+        match e {
+            e if e.is_address() || matches!(e, Expr::Var(v) if self.s.far.contains(v)) => format!("(char far *){}", self.bare(e)),
+            e if self.ty(e).size() == 8 => format!("(char far *){}", self.tight(e)),
+            e => format!("(char far *)(char near *){}", self.tight(e)),
+        }
     }
 
     fn far(&self, e: &Expr) -> String {

@@ -6,9 +6,11 @@
 //! were; the stack alone has twice the room ([`crate::ssa::Ssa::step`]), so that no two words of it
 //! share a slot. A constant is widened with its sign, which keeps every comparison as it was.
 
+mod blocks;
 mod settle;
 mod whole;
 
+pub use blocks::thread;
 pub use settle::{settle, tidy};
 pub use whole::{gives_two, whole};
 
@@ -139,7 +141,9 @@ impl Widen {
         {
             self.is.insert((out.space, out.offset), Is::Fraction);
         }
-        let mut ins: Vec<Varnode> = o.ins.iter().map(|v| self.wide(v)).collect();
+        // Compilers keep string instructions going upwards.
+        let up = |v: &Varnode| v.space == Space::Register && v.offset == 0x20a;
+        let mut ins: Vec<Varnode> = o.ins.iter().map(|v| if up(v) { number(0, v.size) } else { self.wide(v) }).collect();
         let old = o.ins.first().map_or(0, |v| v.size);
         match o.code {
             // The upper word of two, and the two put together.
@@ -163,11 +167,16 @@ impl Widen {
         match o.out {
             Some(v) => {
                 let v = self.wide(&v);
+                let had = self.loaded.iter().find(|l| o.code == OpCode::Load && l.0 == ins[0] && l.1.size == v.size).map(|l| l.1);
+                // Often it's the same temporary again.
+                if had == Some(v) {
+                    return;
+                }
                 self.loaded.retain(|l| l.0 != v && l.1 != v);
+                if let Some(had) = had {
+                    return self.push(OpCode::Copy, Some(v), vec![had]);
+                }
                 if o.code == OpCode::Load {
-                    if let Some(had) = self.loaded.iter().find(|l| l.0 == ins[0] && l.1.size == v.size).map(|l| l.1) {
-                        return self.push(OpCode::Copy, Some(v), vec![had]);
-                    }
                     self.loaded.push((ins[0], v));
                 }
                 self.put(o.code, v, ins);
@@ -252,6 +261,13 @@ pub fn addresses(image: &Image, at: u32, n: u32, ops: &mut [Op]) -> Option<()> {
 /// Whether a name only tells the linker that an instruction is one for fractions.
 pub fn marks(name: &str) -> bool {
     matches!(name.as_bytes(), [b'F', b'I' | b'J', b'A' | b'C' | b'D' | b'E' | b'S' | b'W', b'R', b'Q', b'Q'])
+}
+
+/// Whether an instruction puts what the unit for fractions says of itself in memory, for the next
+/// to look at.
+pub fn state(code: &[u8]) -> bool {
+    let code = code.strip_prefix(&[0x9b]).unwrap_or(code);
+    matches!(code, [0xdd, m, ..] if m >> 3 & 7 == 7 && m >> 6 != 3)
 }
 
 /// Whether an instruction loads or stores a fraction.
@@ -399,6 +415,10 @@ pub fn searched(image: &Image, lifter: &Lifter, at: u32) -> Option<(Vec<Op>, u32
 /// hi, 1` or `sar hi, 1; rcr lo, 1`, all as the one shift it is; and its length.
 pub fn shifted(image: &Image, at: u32) -> Option<(Vec<Op>, u32)> {
     let b = image.from(at)?;
+    // With no optimisation each test goes round a jump: to the end, or up again.
+    if let [0x80, 0xf9, 0, 0x75, 3, 0xe9, _, _, 0xd1, x, 0xd1, y, 0xfe, 0xc9, 0x80, 0xf9, 0, 0x75, 3, 0xe9, _, _, 0xe9, ..] = b {
+        return shifts(at, *x, *y, true).map(|o| (o, 25));
+    }
     // Skipped when there's nothing to shift by.
     let guard = b.starts_with(&[0x0a, 0xc9, 0x74, 0x08]);
     // Or the test comes last, and is gone to first.
@@ -413,7 +433,21 @@ pub fn shifted(image: &Image, at: u32) -> Option<(Vec<Op>, u32)> {
     let [0xd1, x, 0xd1, y, rest @ ..] = b else { return None };
     let last = first && rest.starts_with(&[0xfe, 0xc9, 0x0a, 0xc9, 0x75, 0xf6]);
     let round = last || rest.starts_with(&[0xfe, 0xc9, 0x75, 0xf8]);
-    if (guard || first) && !round || first && !last || x >> 6 != 3 || y >> 6 != 3 {
+    if (guard || first) && !round || first && !last {
+        return None;
+    }
+    let long = match (guard, last, round) {
+        (true, ..) => 12,
+        (_, true, _) => 12,
+        (_, _, true) => 8,
+        _ => 4,
+    };
+    shifts(at, *x, *y, round).map(|o| (o, long))
+}
+
+/// The operations of such a shift, going by which registers its two instructions name.
+fn shifts(at: u32, x: u8, y: u8, round: bool) -> Option<Vec<Op>> {
+    if x >> 6 != 3 || y >> 6 != 3 {
         return None;
     }
     let (code, high, low) = match (x >> 3 & 7, y >> 3 & 7) {
@@ -436,10 +470,5 @@ pub fn shifted(image: &Image, at: u32) -> Option<(Vec<Op>, u32)> {
     if round {
         ops.push(op(OpCode::Copy, register(1, 1), vec![number(0, 1)]));
     }
-    let long = match (guard, last, round) {
-        (true, ..) | (_, false, true) => 8 + if guard { 4 } else { 0 },
-        (_, true, _) => 12,
-        _ => 4,
-    };
-    Some((ops, long))
+    Some(ops)
 }

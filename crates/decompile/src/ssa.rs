@@ -155,6 +155,9 @@ pub struct Ssa {
     /// How far apart two bytes of the stack are in its places here: two for 16-bit code
     /// ([`crate::short`]).
     pub step: i32,
+    /// For the same: instructions that load or store a fraction, and calls that did arithmetic.
+    pub fractions: BTreeSet<u32>,
+    pub helped: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +301,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             sums: BTreeSet::new(),
             steps: std::sync::Arc::default(),
             step: 1,
+            fractions: BTreeSet::new(),
+            helped: BTreeSet::new(),
         };
         let mut b = Build {
             p,
@@ -635,6 +640,8 @@ impl Ssa {
                         }
                         (sign == Unsigned && k >= xs).then(|| self.number(0, size, id))
                     }
+                    // What a call gave is the whole number.
+                    Kind::Op(_) if self.helped.contains(&self.nodes[a as usize].addr) && asize == 8 => None,
                     Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract | IntOp::Multiply | IntOp::Negate | IntOp::Bitwise(_))))
                         if k == 0 && (asize == 8 || matches!(o, IntOp::Bitwise(_))) =>
                     {

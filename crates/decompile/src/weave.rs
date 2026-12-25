@@ -259,9 +259,9 @@ impl Weave {
         }
         let w = k.div_euclid(4) * 4;
         if self.wide.contains(&(w - 4)) && !self.wide.contains(&w) {
-            return (Loc::Slot(w - 4), (k - w + 4) as u32);
+            return (Loc::Slot(w - 4), ((k - w) / self.s.step + 4) as u32);
         }
-        (Loc::Slot(w), (k - w) as u32)
+        (Loc::Slot(w), ((k - w) / self.s.step) as u32)
     }
 
     pub fn part(&mut self, v: Id, k: u32, size: u32, addr: u32) -> Id {

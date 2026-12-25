@@ -44,6 +44,12 @@ pub fn join(s: &mut Ssa, big: bool, next: &[(u32, u32, bool)]) {
     p.s.settle();
 }
 
+/// Whether two words can be the halves of one number, the upper first.
+pub fn fit(s: &mut Ssa, hi: Id, lo: Id) -> bool {
+    let zero = s.number(0, 4, lo);
+    Pairs { s, big: false, next: &[], made: HashMap::new(), zero }.can((hi, lo), &mut HashSet::new()).is_some()
+}
+
 /// The one value of eight bytes that two are the halves of, the upper first, where they can be.
 pub fn one(s: &mut Ssa, hi: Id, lo: Id) -> Option<Id> {
     let zero = s.number(0, 4, lo);
@@ -74,6 +80,16 @@ impl Pairs<'_> {
         let (oh, ol) = (int(&h.0)?, int(&l.0)?);
         if let (IntOp::Bitwise(a), IntOp::Bitwise(b)) = (oh, ol) {
             return (a == b && a != BoolOp::Negate).then(|| (l.0, (h.1[0], l.1[0]), (h.1[1], l.1[1])));
+        }
+        // Bits set in one half alone.
+        if self.s.step > 1 {
+            let sets = |o: IntOp| matches!(o, IntOp::Bitwise(BoolOp::Or | BoolOp::Xor));
+            if sets(oh) && self.s.constant(h.1[1]).is_some() && !sets(ol) {
+                return Some((h.0, (h.1[0], lo), (h.1[1], self.zero)));
+            }
+            if sets(ol) && self.s.constant(l.1[1]).is_some() && !sets(oh) {
+                return Some((l.0, (hi, l.1[0]), (self.zero, l.1[1])));
+            }
         }
         if oh != ol || !matches!(ol, IntOp::Add | IntOp::Subtract) {
             return None;
@@ -333,7 +349,8 @@ impl Pairs<'_> {
                 let to = first.ins[0];
                 self.s.nodes[y as usize].ins = vec![to, v];
                 self.s.nodes[y as usize].size = 8;
-                self.s.blocks[b].effects.remove(k - 1);
+                // Loads made whole may have moved it.
+                self.s.blocks[b].effects.retain(|e| *e != x);
             }
         }
     }
@@ -346,7 +363,8 @@ impl Pairs<'_> {
         self.s.step > 1
             && match (&h.kind, &l.kind) {
                 (Kind::Load, Kind::Load) => h.at < first && l.at < first,
-                (Kind::Const(_), Kind::Const(_)) => down && self.s.node(y).at > first,
+                // Two variables beside each other are cleared the same way.
+                (Kind::Const(_), Kind::Const(_)) => down && self.s.node(y).at > first && apart(self.s, self.s.node(x).ins[0]).0 != From::Stack,
                 (Kind::Gave(_), Kind::Gave(_)) => true,
                 _ => false,
             }

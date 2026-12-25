@@ -96,6 +96,9 @@ fn canon(e: &Expr) -> Expr {
             Expr::Num(v, Ty::Int(4, false)) => Expr::Num(v, INT),
             Expr::Bin(o @ (Bin::Gt | Bin::Ge), a, b) => Expr::Bin(o.swapped(), b, a),
             Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b) if matches!(*a, Expr::Num(..)) => Expr::Bin(o, b, a),
+            Expr::Bin(Bin::Add, a, b) if matches!(*b, Expr::Num(0, _)) => *a,
+            Expr::Bin(Bin::Add, a, b) if matches!(*a, Expr::Num(0, _)) => *b,
+            Expr::Bin(Bin::Mul, a, _) if matches!(*a, Expr::Num(0, _)) => *a,
             x => x,
         };
     });
@@ -158,8 +161,8 @@ fn continues(body: &[Stmt]) -> bool {
     })
 }
 
-/// Loops tested before each time round.
-pub fn loops(body: &mut Vec<Stmt>) {
+/// Loops tested before each time round; `steps` when it doesn't show which of them were a `for`.
+pub fn loops(body: &mut Vec<Stmt>, steps: bool) {
     each_body_mut(body, &mut |b| {
         let mut k = 0;
         while k < b.len() {
@@ -192,7 +195,7 @@ pub fn loops(body: &mut Vec<Stmt>) {
             }
             k += 1;
         }
-        for s in b.iter_mut() {
+        for s in b.iter_mut().filter(|_| steps) {
             let Stmt::Loop(kind @ Loop::While, c, inner) = s else { continue };
             // The step of what the test looks at, last or before others' steps.
             let step = |s: &Stmt| matches!(s, Stmt::Set(v, e) if uses(e, *v));

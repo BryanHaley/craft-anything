@@ -1,7 +1,7 @@
 //! The source tree of 16-bit code: places on the stack become variables, and what these compilers
 //! and their users have ways of their own for is written so.
 
-use crate::tree::{self, Bin, Expr, Role, Source, Stmt, Ty, Un, Var};
+use crate::tree::{self, Bin, Expr, Loop, Role, Source, Stmt, Ty, Un, Var};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How one place on the stack is used: how wide, how often with a sign and without one, and whether
@@ -25,6 +25,8 @@ pub fn settle(s: &mut Source, fac: Option<u32>) {
         given_back(s, at);
     }
     far(s);
+    shared(s);
+    bytes(s);
     let mut used: BTreeMap<Var, Used> = BTreeMap::new();
     tree::each_expr(&s.body, &mut |e| match e {
         Expr::At(t, a) if let Expr::Local(v, 0) = **a => {
@@ -110,10 +112,94 @@ pub fn settle(s: &mut Source, fac: Option<u32>) {
     });
 }
 
+/// What both sides of an `if` set first is set before it.
+fn shared(s: &mut Source) {
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        let mut k = 0;
+        while k < b.len() {
+            let mut out = Vec::new();
+            if let Stmt::If(c, yes, no) = &mut b[k] {
+                let sets = |l: &[Stmt]| l.iter().take_while(|x| matches!(x, Stmt::Set(..))).count();
+                let first: Vec<Stmt> = yes[..sets(yes)].to_vec();
+                for x in first {
+                    let Stmt::Set(v, e) = &x else { continue };
+                    let n = sets(no);
+                    let mut asked = false;
+                    c.each(&mut |y| asked |= matches!(y, Expr::Var(w) | Expr::Local(w, _) | Expr::Stepped(w, _) if w == v));
+                    // Nothing set before it on either side says what it is.
+                    let mut from = BTreeSet::new();
+                    e.each(&mut |y| {
+                        if let Expr::Var(w) = y {
+                            from.insert(*w);
+                        }
+                    });
+                    let clean = |l: &[Stmt]| l.iter().take_while(|y| **y != x).all(|y| !matches!(y, Stmt::Set(w, _) if from.contains(w) || w == v));
+                    let pure = matches!(e, Expr::Var(_) | Expr::Num(..) | Expr::Global(_) | Expr::Text(..));
+                    if pure && !asked && no[..n].contains(&x) && clean(yes) && clean(no) {
+                        yes.remove(yes.iter().position(|y| *y == x).unwrap_or(0));
+                        no.remove(no.iter().position(|y| *y == x).unwrap_or(0));
+                        out.push(x);
+                    }
+                }
+            }
+            let n = out.len();
+            b.splice(k..k, out);
+            k += n + 1;
+        }
+    });
+}
+
+/// One byte of a word that's only looked at there is part of what the word is.
+fn bytes(s: &mut Source) {
+    let mut seen: BTreeMap<Var, (bool, bool)> = BTreeMap::new();
+    let mut note = |v: Var, word: bool, fine: bool| {
+        let e = seen.entry(v).or_insert((false, true));
+        e.0 |= word;
+        e.1 &= fine;
+    };
+    let mut met: BTreeMap<Var, i32> = BTreeMap::new();
+    tree::each_expr(&s.body, &mut |e| match e {
+        Expr::At(t, a) if let Expr::Local(v, k) = **a => {
+            *met.entry(v).or_default() -= 1;
+            // The upper byte alone says there's a word.
+            note(v, t.size() == 4 || k == 1, matches!((t, k), (Ty::Int(4, _), 0) | (Ty::Int(1, _), 0 | 1)));
+        }
+        Expr::Local(v, _) => *met.entry(*v).or_default() += 1,
+        _ => {}
+    });
+    tree::each_stmt(&s.body, &mut |x| {
+        if let Stmt::Store(t, Expr::Local(v, k), ..) = x {
+            *met.entry(*v).or_default() -= 1;
+            note(*v, true, matches!((t, k), (Ty::Int(4, _), 0)));
+        }
+    });
+    let own: BTreeSet<Var> = seen.iter().filter(|(v, u)| u.0 && u.1 && met.get(v) == Some(&0)).map(|x| *x.0).collect();
+    tree::each_expr_mut(&mut s.body, &mut |e| {
+        if let Expr::At(Ty::Int(1, sign), a) = e
+            && let Expr::Local(v, k) = **a
+            && own.contains(&v)
+        {
+            let whole = |sign| Expr::At(Ty::Int(4, sign), Box::new(Expr::Local(v, 0)));
+            let part = if k == 0 { whole(true) } else { Expr::bin(Bin::Shr, whole(true), Expr::num(8)) };
+            *e = Expr::Cast(Ty::Int(1, *sign), Box::new(part));
+        }
+    });
+    // Bits of the lower byte are the word's.
+    tree::each_expr_mut(&mut s.body, &mut |e| {
+        if let Expr::Bin(Bin::And, x, n) = e
+            && matches!(**n, Expr::Num(0..=127, _))
+            && let Expr::Cast(Ty::Int(1, _), y) = &**x
+        {
+            **x = (**y).clone();
+        }
+    });
+}
+
 /// Where an address starts: what isn't added to it.
 fn start(a: &Expr) -> &Expr {
     match a {
-        Expr::Bin(Bin::Add | Bin::Sub, x, _) if !matches!(**x, Expr::Cast(..) | Expr::Num(..)) => start(x),
+        Expr::Bin(Bin::Add | Bin::Sub, x, _) if !matches!(**x, Expr::Cast(Ty::Int(..), _) | Expr::Num(..)) => start(x),
+        Expr::Cast(Ty::Far, x) => start(x),
         a => a,
     }
 }
@@ -162,7 +248,7 @@ fn far(s: &mut Source) {
         for x in b {
             if let Some((v, o, by)) = steps(x).filter(|p| known.contains(&p.0)) {
                 let whole = Expr::At(Ty::Int(8, true), Box::new(Expr::Local(v, 0)));
-                *x = Stmt::Store(Ty::Int(8, true), Expr::Local(v, 0), Expr::bin(o, whole, Expr::Cast(Ty::Int(8, true), Box::new(by))), 0);
+                *x = Stmt::Store(Ty::Int(8, true), Expr::Local(v, 0), Expr::bin(o, whole, by), 0);
             }
         }
     });
@@ -195,6 +281,8 @@ pub fn tidy(s: &mut Source) {
     stepped(s);
     order(s);
     borrowed(s);
+    homes(s);
+    loops(s);
     adopt(s);
     same_all_along(s);
     signs(s);
@@ -285,6 +373,50 @@ fn chosen(s: &mut Source) {
         };
         b.truncate(k);
         b.push(Stmt::Return(Some(e)));
+    });
+}
+
+/// `for (;;) { if (c) break; ... }` is a `while`, and a `switch` on what something is past a number
+/// is one on the thing.
+fn loops(s: &mut Source) {
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            if let Stmt::Loop(kind @ Loop::Forever, test, inner) = x
+                && let Some(Stmt::If(c, yes, no)) = inner.first()
+                && matches!(yes.as_slice(), [Stmt::Break])
+                && no.is_empty()
+            {
+                (*kind, *test) = (Loop::While, c.clone().opposite());
+                inner.remove(0);
+            }
+            if let Stmt::Switch(v, cases) = x
+                && let Expr::Bin(o @ (Bin::Add | Bin::Sub), y, by) = v
+                && let Expr::Num(n, _) = **by
+            {
+                let far = if *o == Bin::Add { -n } else { n };
+                cases.iter_mut().flat_map(|c| &mut c.values).for_each(|k| *k += far);
+                *v = (**y).clone();
+            }
+        }
+    });
+    // Beside a number of its own kind, a sum that ends with the variable changes it.
+    let vars = s.vars.clone();
+    tree::each_body_mut(&mut s.body, &mut |b| {
+        for x in b {
+            let own = match x {
+                Stmt::Set(v, _) => Expr::Var(*v),
+                Stmt::Store(t, a, ..) => Expr::At(*t, Box::new(a.clone())),
+                _ => continue,
+            };
+            if let Stmt::Set(_, e) | Stmt::Store(_, _, e, _) = x
+                && let Expr::Bin(Bin::Add | Bin::Mul, l, r) = e
+                && **r == own
+                && **l != own
+                && r.ty(&vars).is_float()
+            {
+                std::mem::swap(l, r);
+            }
+        }
     });
 }
 
@@ -463,6 +595,68 @@ fn borrowed(s: &mut Source) {
         let Some((v, p)) = found.filter(|(v, p)| alike(s, *v, *p)) else { return };
         rename(s, v, p);
     }
+}
+
+/// A variable's place on the stack and the register it's in are one variable: Microsoft's compilers
+/// put it back after a loop, whether anything looks at it there or not.
+fn homes(s: &mut Source) {
+    // Each round leaves one variable fewer, or nothing changes.
+    for _ in 0..=s.vars.len() {
+        let mut sets: BTreeMap<Var, Vec<Expr>> = BTreeMap::new();
+        // In the order they're written, each variable's first place.
+        let (mut first, mut other, mut n): (BTreeMap<Var, usize>, BTreeMap<Var, usize>, usize) = Default::default();
+        let mut opens: BTreeMap<Var, Var> = BTreeMap::new();
+        tree::each_stmt(&s.body, &mut |x| {
+            n += 1;
+            for e in x.exprs() {
+                e.each(&mut |e| {
+                    if let Expr::Var(v) | Expr::Local(v, _) | Expr::Stepped(v, _) = e {
+                        first.entry(*v).or_insert(n);
+                    }
+                });
+            }
+            if let Stmt::Set(v, e) = x {
+                sets.entry(*v).or_default().push(e.clone());
+                if let (false, Expr::Var(p)) = (first.contains_key(v), e) {
+                    opens.insert(*v, *p);
+                }
+                first.entry(*v).or_insert(n);
+                if !matches!(e, Expr::Var(_)) {
+                    other.insert(*v, n);
+                }
+            }
+        });
+        let reads = |p: Var| occurs(&s.body, p) - sets.get(&p).map_or(0, Vec::len);
+        let from = |p: Var, v: Var| sets.get(&p).map_or(0, |l| l.iter().filter(|e| **e == Expr::Var(v)).count());
+        let mut pair = None;
+        for (p, l) in sets.iter().filter(|x| s.places.contains_key(x.0)) {
+            if reads(*p) == 0 && l.iter().all(|e| matches!(e, Expr::Var(v) if s.homes.contains_key(v))) {
+                pair = Some((*p, None));
+            }
+            let vars: BTreeSet<Var> = l.iter().filter_map(|e| if let Expr::Var(v) = e { Some(*v) } else { None }).collect();
+            for v in vars.into_iter().filter(|v| alike(s, *v, *p)) {
+                // Everything put there comes from the register once it's been taken from there.
+                let back = opens.get(&v) == Some(p) && reads(*p) == from(v, *p) && l.iter().all(|e| *e == Expr::Var(v) || !matches!(e, Expr::Var(_)));
+                let early = other.get(p).is_none_or(|k| first.get(&v).is_some_and(|f| k < f));
+                // Or a value that went straight there.
+                let once = l.len() == 1 && sets.get(&v).is_some_and(|x| x.len() == 1 && !matches!(x[0], Expr::Var(_))) && adjacent(&s.body, v, *p);
+                if back && early || once {
+                    pair = Some((*p, Some(v)));
+                }
+            }
+        }
+        match pair {
+            Some((p, Some(v))) => rename(s, v, p),
+            Some((p, None)) => tree::each_body_mut(&mut s.body, &mut |b| b.retain(|x| !matches!(x, Stmt::Set(v, _) if *v == p))),
+            None => return,
+        }
+    }
+}
+
+/// Whether one variable is set, and then another at once to that.
+fn adjacent(b: &[Stmt], v: Var, p: Var) -> bool {
+    b.windows(2).any(|w| matches!(w, [Stmt::Set(x, _), Stmt::Set(y, Expr::Var(z))] if *x == v && *y == p && *z == v))
+        || b.iter().any(|x| x.bodies().iter().any(|b| adjacent(b, v, p)))
 }
 
 /// A copy of a variable that never changes, itself never changed, is that variable.

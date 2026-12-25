@@ -625,7 +625,7 @@ impl<'a> Raise<'a> {
         let mut todo: Vec<Id> = Vec::new();
         for (id, n) in self.s.nodes.iter().enumerate() {
             if self.live[id] {
-                if is_float(n, &self.s.regs) {
+                if is_float(n, &self.s.regs) || n.kind == Kind::Load && self.s.fractions.contains(&n.addr) {
                     self.floats.insert(id as Id);
                 }
                 if n.kind == Kind::Op(OpCode::Float(FloatOp::FloatToFloat)) {
@@ -770,6 +770,8 @@ impl<'a> Raise<'a> {
             }
             Kind::Load if self.s.apart => phi || points.len() != 1 || !self.quiet(id, points[0]),
             Kind::Load if self.choices.habits.rereads && !phi && self.unchanged(id, n, &points) => false,
+            // Put in a variable's register for what comes next, and nothing else.
+            Kind::Load if self.s.step > 1 && points.len() == 1 && points[0] == (n.block, COPIES) && self.quiet(id, points[0]) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -905,8 +907,21 @@ impl<'a> Raise<'a> {
                     x.at == c && matches!(x.kind, Kind::Call(_)) && self.needs(*e, id, 0)
                 })
         };
+        // Nor does one worked out for the same thing: `f(a) + f(b)`.
+        let beside = |c: u32| {
+            let users = &self.users[id as usize];
+            self.s.step > 1
+                && matches!(self.s.nodes[id as usize].kind, Kind::Gave(_))
+                && users.len() == 1
+                && matches!(users[0], User::Node(u) if self.s.nodes[u as usize].kind != Kind::Store && self.s.blocks[block as usize].effects.iter().any(|e| {
+                    let x = &self.s.nodes[*e as usize];
+                    x.at == c && matches!(x.kind, Kind::Call(_)) && self.needs(u, *e, 0)
+                }))
+        };
         match points {
-            [(b, to)] if *b == block => !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart_from(id, *c, block) && !feeds(*c)),
+            [(b, to)] if *b == block => {
+                !self.clobbers[*b as usize].iter().any(|c| *c > at && *c < *to && !self.apart_from(id, *c, block) && !feeds(*c) && !beside(*c))
+            }
             [(b, to)] => {
                 // The next block, when it's the only way on and nothing's done before the use.
                 let next = &self.s.blocks[*b as usize];
@@ -1013,7 +1028,12 @@ impl<'a> Raise<'a> {
                 let (ma, mb) = (members[&a].clone(), members[&b].clone());
                 let two_params = ma.iter().chain(&mb).filter(|m| self.is_param(**m)).count() > 1;
                 let cross = ma.iter().any(|x| mb.iter().any(|y| self.cross(&lives[x], &lives[y])));
-                if cross || two_params {
+                // Moved from one register to another, it was put in another variable.
+                let apart = self.s.step > 1 && {
+                    let (x, y) = (self.born(*phi), self.born(*i));
+                    !x.is_empty() && !y.is_empty() && !x.iter().any(|r| y.contains(r))
+                };
+                if cross || two_params || apart {
                     continue;
                 }
                 group[b as usize] = a;
@@ -1514,6 +1534,12 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
+                    FloatOp::IntToFloat
+                        if self.s.step > 1
+                            && let Expr::Num(v, _) = a() =>
+                    {
+                        Expr::Real(v as f64, 8)
+                    }
                     FloatOp::IntToFloat if self.s.code.is_empty() => Expr::cast(Ty::Float(if n.size == 4 { 4 } else { 8 }), a()),
                     FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
                     FloatOp::FloatToFloat => {
@@ -1530,8 +1556,19 @@ impl<'a> Raise<'a> {
                     FloatOp::Floor => call("floor"),
                 }
             }
+            OpCode::Analysis(crate::pcode::AnalysisOp::Cast) => Expr::Cast(Ty::Far, Box::new(a())),
+            OpCode::Analysis(crate::pcode::AnalysisOp::PointerAdd) => Expr::bin(Bin::Add, Expr::Cast(Ty::Far, Box::new(a())), b()),
             _ => Expr::num(0),
         }
+    }
+
+    /// The registers a value is in at the end of its own block.
+    fn born(&self, id: Id) -> Vec<u32> {
+        let id = self.s.resolve(id);
+        let Some(end) = self.s.at_end.get(self.s.nodes[id as usize].block as usize) else { return Vec::new() };
+        let mut out: Vec<u32> = end.iter().filter_map(|(l, v)| if let Loc::Reg(r) = l { (self.s.resolve(*v) == id).then_some(*r) } else { None }).collect();
+        out.sort_unstable();
+        out
     }
 
     /// How far a shift goes: a processor looks at a register's low byte, the source at the whole.

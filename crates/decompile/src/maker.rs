@@ -93,7 +93,8 @@ impl Maker {
                 |f: &String| if self.is_visual() { f.starts_with("/O") && !f.starts_with("/Od") } else { f.len() > 2 && f.starts_with("-O") && f != "-Od" };
             let alone = flags.iter().any(whole);
             let rereads = alone || flags.iter().any(|f| f == "-Z");
-            return Habits { leaves: true, last: true, alone, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
+            let tails = flags.iter().any(|f| optimises(f));
+            return Habits { leaves: true, last: true, alone, tails, rereads, plain: !flags.iter().any(|f| optimises(f)), ..Habits::NONE };
         }
         let is = |n: &str| self.id.contains(n);
         let ido = self.family == "ido" || self.id.starts_with("ido");

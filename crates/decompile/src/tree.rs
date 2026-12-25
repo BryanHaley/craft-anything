@@ -10,6 +10,8 @@ pub enum Ty {
     Int(u32, bool),
     Bool,
     Float(u32),
+    /// An address of two words, a segment and a place in it ([`crate::short`]).
+    Far,
 }
 
 pub const INT: Ty = Ty::Int(4, true);
@@ -19,6 +21,7 @@ impl Ty {
         match self {
             Self::Void => 0,
             Self::Bool => 1,
+            Self::Far => 8,
             Self::Int(n, _) | Self::Float(n) => n,
         }
     }
@@ -39,6 +42,7 @@ impl Ty {
     pub fn name(self) -> &'static str {
         match self {
             Self::Void => "void",
+            Self::Far => "char far *",
             Self::Bool => "bool",
             Self::Int(1, true) => "char",
             Self::Int(1, false) => "unsigned char",
