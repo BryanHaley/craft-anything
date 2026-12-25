@@ -189,7 +189,9 @@ impl Front {
             status: NOWHERE + 8,
         };
         let (mut objects, mut wide): (Vec<(i32, i32)>, BTreeSet<i32>) = (Vec::new(), BTreeSet::new());
-        for round in 0..4 {
+        let mut moving = Some(BTreeSet::new());
+        let (mut round, mut tries) = (0, 0);
+        loop {
             let s = Ssa {
                 entry: f.entry,
                 nodes: Vec::new(),
@@ -207,6 +209,7 @@ impl Front {
             let width = move |_: &Regs, r: u32| w.get(&r).copied().unwrap_or(word);
             let mut weave = Weave::new(s, wide.clone(), Box::new(width));
             weave.base = sp;
+            weave.moving.clone_from(&moving);
             let mut b = Build {
                 front: self,
                 protos,
@@ -230,6 +233,15 @@ impl Front {
                 b.weave.filled[k] = true;
             }
             b.weave.try_seal();
+            let moved = b.weave.moved();
+            if !moved.is_empty() {
+                tries += 1;
+                moving = moving.filter(|_| tries < 12).map(|mut m| {
+                    m.extend(moved);
+                    m
+                });
+                continue;
+            }
             b.weave.s.settle();
             let next = b.extents();
             let more: BTreeSet<i32> = b.touched.iter().filter(|(_, n)| **n == 8).map(|(k, _)| *k).collect();
@@ -238,8 +250,8 @@ impl Front {
             }
             objects = next;
             wide = more;
+            round += 1;
         }
-        None
     }
 
     /// Read every register argument as its slot.

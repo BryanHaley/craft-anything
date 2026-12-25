@@ -18,6 +18,11 @@ pub struct Weave {
     width: Width,
     /// The stack pointer's value at the entry.
     pub base: i32,
+    /// Take an address on the stack to be the same each time round a loop, but for these, which
+    /// were found not to be; `None` never takes it so.
+    pub moving: Option<BTreeSet<(usize, Loc)>>,
+    /// What was taken so, to be checked once the loop is read.
+    taken: Vec<(usize, Loc, i32)>,
 }
 
 type Width = Box<dyn Fn(&Regs, u32) -> u32>;
@@ -25,7 +30,7 @@ type Width = Box<dyn Fn(&Regs, u32) -> u32>;
 impl Weave {
     pub fn new(s: Ssa, wide: BTreeSet<i32>, width: Width) -> Self {
         let n = s.blocks.len();
-        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0 }
+        Self { s, here: 0, sealed: vec![false; n], filled: vec![false; n], waiting: vec![Vec::new(); n], wide, width, base: 0, moving: None, taken: Vec::new() }
     }
 
     /// The blocks in reverse postorder, so that most values are known before they're asked for.
@@ -88,7 +93,9 @@ impl Weave {
             return self.s.resolve(*v);
         }
         let (size, addr) = (self.size_of(l), self.s.blocks[b].start);
-        let v = if !self.sealed[b] {
+        let v = if let Some(v) = self.steady(b, l) {
+            v
+        } else if !self.sealed[b] {
             let phi = self.s.raw(Kind::Phi, Vec::new(), size, addr, b as u32);
             self.waiting[b].push((l, phi));
             self.s.blocks[b].phis.push(phi);
@@ -106,6 +113,37 @@ impl Weave {
         };
         self.write(b, l, v);
         v
+    }
+
+    /// A stack address at a loop's start, as the way in has it.
+    fn steady(&mut self, b: usize, l: Loc) -> Option<Id> {
+        if self.sealed[b] || self.moving.as_ref().is_none_or(|m| m.contains(&(b, l))) {
+            return None;
+        }
+        let v = if b == 0 {
+            let size = self.size_of(l);
+            self.entry_value(l, size)
+        } else {
+            let p = self.s.blocks[b].preds.iter().copied().find(|p| self.filled[*p])?;
+            self.read(p, l)
+        };
+        let Kind::Stack(k) = self.s.node(v).kind else { return None };
+        self.taken.push((b, l, k));
+        Some(v)
+    }
+
+    /// The places taken to stay the same that don't, once every block is read.
+    pub fn moved(&mut self) -> BTreeSet<(usize, Loc)> {
+        let mut out = BTreeSet::new();
+        for (b, l, k) in std::mem::take(&mut self.taken) {
+            for p in self.s.blocks[b].preds.clone() {
+                let v = self.read(p, l);
+                if self.s.node(v).kind != Kind::Stack(k) {
+                    out.insert((b, l));
+                }
+            }
+        }
+        out
     }
 
     pub fn entry_value(&mut self, l: Loc, size: u32) -> Id {
