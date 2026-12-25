@@ -459,9 +459,13 @@ fn run_lane(cx: Lane<'_>) -> LaneOut {
                     smm::Which::Answer(n) => format!("{which}answer {n} of {attempts}"),
                     smm::Which::Shuffled => "its best answer with its locals in another order".to_string(),
                 };
-                let lent = shown.borrow().as_ref().map(|shown| {
+                // The first session's brief shows the best so far, the decompiler's at first, with
+                // its declarations: told to give those "that aren't above", FDNY's model left out
+                // the types of the source it changed, and matched.h didn't compile.
+                let above = shown.borrow().clone().or_else(|| best.borrow().as_ref().map(|(_, c)| c.clone()));
+                let lent = above.map(|above| {
                     let _ = at_start.put_back();
-                    sm::with_shown(shown, &header(), code)
+                    sm::with_shown(&above, &header(), code)
                 });
                 let code = lent.as_deref().unwrap_or(code);
                 let built = attempt(code);
