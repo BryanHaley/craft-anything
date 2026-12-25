@@ -32,6 +32,8 @@ type Reg = (u32, u32);
 pub struct Front {
     pub abi: &'static Abi,
     ints: Vec<Reg>,
+    /// What a function no other file calls may take arguments in besides.
+    own: Vec<Reg>,
     floats: Vec<Reg>,
     kept: Vec<Reg>,
     small: Vec<Reg>,
@@ -72,6 +74,7 @@ impl Front {
         Some(Self {
             abi,
             ints: all(abi.ints),
+            own: all(abi.own),
             floats: all(abi.floats),
             kept: all(abi.kept),
             small: all(abi.small),
@@ -103,6 +106,11 @@ impl Front {
         }
     }
 
+    /// The slot of the n-th of the registers only the file's own functions take arguments in.
+    fn own_slot(&self, n: usize) -> i32 {
+        ARGUMENTS + 0x2000 + 8 * n as i32
+    }
+
     /// Which argument a register is.
     fn argument(&self, r: u32) -> Option<(usize, bool)> {
         let find = |l: &[Reg]| l.iter().position(|x| inside(x, r));
@@ -112,6 +120,11 @@ impl Front {
     /// The first argument on the stack that no register has.
     fn past(&self) -> i32 {
         self.base() + self.abi.first + if self.abi.homes { self.ints.len() as i32 * self.abi.word as i32 } else { 0 }
+    }
+
+    /// Whether an argument may come in a register.
+    fn takes_in(&self, r: u32) -> bool {
+        self.ints.iter().chain(&self.floats).chain(&self.own).any(|x| inside(x, r))
     }
 
     /// Whether a call may change a register.
@@ -258,9 +271,12 @@ impl Front {
     fn name_arguments(&self, s: &mut Ssa) {
         for n in &mut s.nodes {
             if let Kind::Entry(Loc::Reg(r)) = n.kind
-                && let Some((k, float)) = self.argument(r)
             {
-                n.kind = Kind::Entry(Loc::Slot(self.slot(k, float)));
+                if let Some((k, float)) = self.argument(r) {
+                    n.kind = Kind::Entry(Loc::Slot(self.slot(k, float)));
+                } else if let Some(k) = self.own.iter().position(|x| inside(x, r)) {
+                    n.kind = Kind::Entry(Loc::Slot(self.own_slot(k)));
+                }
             }
         }
     }
@@ -298,6 +314,7 @@ impl Front {
         let live = bare.live();
         let look = |mut todo: Vec<(Id, usize)>, float: bool| -> Option<u32> {
             let (mut some, mut size, mut seen) = (false, 0, BTreeSet::new());
+            let copied = |k: usize| !float && b.copied.contains(&k);
             while let Some((id, k)) = todo.pop() {
                 let id = s.resolve(id);
                 if !seen.insert(id) {
@@ -307,7 +324,7 @@ impl Front {
                 match &n.kind {
                     // A register that's as it was: nothing was given.
                     Kind::Undef => return None,
-                    Kind::Entry(_) if !b.copied.contains(&k) => return None,
+                    Kind::Entry(_) if !copied(k) => return None,
                     Kind::Phi => {
                         todo.extend(n.ins.iter().copied().zip(s.blocks[n.block as usize].preds.iter().copied()));
                         continue;
@@ -322,7 +339,7 @@ impl Front {
                             Some(Gives::Long) if !float => self.abi.word,
                             Some(_) => return None,
                         });
-                        some |= b.tails.contains(&k);
+                        some |= b.tails.contains(&k) || copied(k);
                         continue;
                     }
                     Kind::Const(c) => {
@@ -333,13 +350,13 @@ impl Front {
                     Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned))) => {
                         size = size.max(s.node(n.ins[0]).size.max(4));
                         let x = s.resolve(n.ins[0]);
-                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] || b.copied.contains(&k);
+                        some |= !matches!(s.node(x).kind, Kind::Entry(_)) && !live[x as usize] || copied(k);
                         continue;
                     }
                     Kind::Op(OpCode::Piece) if float => size = size.max(s.node(n.ins[1]).size),
                     _ => size = size.max(n.size),
                 }
-                some |= !live[id as usize] || b.copied.contains(&k);
+                some |= !live[id as usize] || copied(k);
             }
             some.then_some(size)
         };
@@ -372,6 +389,10 @@ impl Front {
         let ints: Vec<i32> = (0..self.ints.len()).map(|n| self.slot(n, false)).collect();
         let floats: Vec<i32> = (0..self.floats.len()).map(|n| self.slot(n, true)).collect();
         let last = |l: &[i32]| l.iter().rposition(|k| sizes.contains_key(k)).map_or(0, |n| n + 1);
+        let own: Vec<i32> = (0..self.own.len()).map(|n| self.own_slot(n)).collect();
+        for k in own.iter().take(last(&own)) {
+            out.push(Param { slot: *k, size: word, float: false });
+        }
         let mut n = 0;
         while n < last(&ints) {
             let size = sizes.get(&ints[n]).copied().unwrap_or(word);
@@ -736,6 +757,7 @@ impl Build<'_> {
         let Some(out) = o.out else { return };
         let v = match o.code {
             OpCode::Load => self.load(ins[0], out.size, addr),
+            OpCode::Int(IntOp::Bitwise(BoolOp::And)) if let Some(k) = self.aligned(&ins) => self.weave.put(Kind::Stack(k), Vec::new(), out.size, addr),
             code if known => self.weave.put(Kind::Op(code), ins, out.size, addr),
             _ => self.weave.put(Kind::Undef, Vec::new(), out.size, addr),
         };
@@ -756,6 +778,16 @@ impl Build<'_> {
             }
             Space::Const => {}
         }
+    }
+
+    /// The stack pointer brought down to a round address: its caller's was one before the call.
+    fn aligned(&self, ins: &[Id]) -> Option<i32> {
+        let (s, f) = (&self.weave.s, self.front);
+        let [a, b] = ins[..] else { return None };
+        let (Kind::Stack(k), Kind::Const(c)) = (&s.node(a).kind, &s.node(b).kind) else { return None };
+        let step = (*c as i32).checked_neg().filter(|n| (8..=128).contains(n) && n.count_ones() == 1)?;
+        let top = f.base() + f.abi.pushes;
+        (f.abi.pushes > 0).then(|| (k - top).div_euclid(step) * step + top)
     }
 
     /// Which register a piece belongs to, and how far above its lowest byte the piece is.
@@ -836,7 +868,7 @@ impl Build<'_> {
         if let Kind::Stack(k) = self.weave.s.node(at).kind {
             // An old value kept, the way back among them: nothing in the source says so.
             if let Kind::Entry(Loc::Reg(r)) = self.weave.s.node(v).kind
-                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)))
+                && (!self.front.lost(r) || self.front.link.is_some_and(|l| inside(&l, r)) || self.front.abi.pushes > 0 && !self.front.takes_in(r))
             {
                 self.saves.insert(k);
                 self.weave.keep(Loc::Slot(k), v);
@@ -929,6 +961,9 @@ impl Build<'_> {
     /// The value a call passes for one of its parameters.
     fn passed(&mut self, a: &Param, depth: i32, addr: u32) -> Id {
         let f = self.front;
+        if let Some(n) = (0..f.own.len()).find(|n| f.own_slot(*n) == a.slot) {
+            return self.register(f.own[n].0, f.own[n].1, addr);
+        }
         let list = if a.float { &f.floats } else { &f.ints };
         if let Some(n) = (0..list.len()).find(|n| f.slot(*n, a.float) == a.slot) {
             let (r, word) = (list[n], f.abi.word);
@@ -951,7 +986,14 @@ impl Build<'_> {
         let f = self.front;
         let sp = self.register(f.sp.0, f.sp.1, addr);
         // The stack as the callee finds it: the way back is on it, whoever put it there.
-        let depth = if let Kind::Stack(k) = self.weave.s.node(sp).kind { k } else { 0 };
+        let depth = if let Kind::Stack(k) = self.weave.s.node(sp).kind {
+            k
+        } else {
+            if f.abi.pushes > 0 {
+                self.odd = Some(format!("how deep the stack is at the call at {addr:x} isn't known"));
+            }
+            0
+        };
         let known = match target {
             Target::Direct(t) | Target::Import(t) => self.protos.get(&t).cloned(),
             Target::Pointer => None,

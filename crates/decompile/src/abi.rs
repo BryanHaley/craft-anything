@@ -9,6 +9,8 @@ pub struct Abi {
     /// Registers whole-number arguments go in, in order.
     pub ints: &'static [&'static str],
     pub floats: &'static [&'static str],
+    /// Registers a compiler puts arguments in for a function only the file itself calls, in order.
+    pub own: &'static [&'static str],
     /// The n-th argument has the n-th register of one kind or the other, not the next free one.
     pub shared: bool,
     /// Each register argument has a place of its own on the stack, before the others'.
@@ -42,6 +44,7 @@ const BASE: Abi = Abi {
     processor: "",
     ints: &[],
     floats: &[],
+    own: &[],
     shared: false,
     homes: false,
     first: 0,
@@ -134,6 +137,18 @@ const X64: Abi = Abi {
     ..BASE
 };
 
+const X86: Abi = Abi {
+    name: "x86-cdecl",
+    processor: "x86",
+    first: 4,
+    pushes: 4,
+    result: "EAX",
+    upper: Some("EDX"),
+    float: Some("ST0"),
+    kept: &["EBX", "ESI", "EDI", "EBP"],
+    ..BASE
+};
+
 /// Every convention known; the first of a processor is its usual one.
 pub const ABIS: &[Abi] = &[
     MIPS,
@@ -178,17 +193,11 @@ pub const ABIS: &[Abi] = &[
         kept: &["D2", "D3", "D4", "D5", "D6", "D7", "A2", "A3", "A4", "A5", "A6"],
         ..BASE
     },
-    Abi {
-        name: "x86-cdecl",
-        processor: "x86",
-        first: 4,
-        pushes: 4,
-        result: "EAX",
-        upper: Some("EDX"),
-        float: Some("ST0"),
-        kept: &["EBX", "ESI", "EDI", "EBP"],
-        ..BASE
-    },
+    X86,
+    // GCC since 3.4, as with `regparm(3)`.
+    Abi { name: "x86-gcc", own: &["EAX", "EDX", "ECX"], ..X86 },
+    // Clang, as with `fastcall` while everything fits.
+    Abi { name: "x86-clang", own: &["ECX", "EDX"], ..X86 },
     SH,
     Abi { name: "sh-little", processor: "shel", ..SH },
 ];
