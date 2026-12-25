@@ -56,6 +56,8 @@ pub struct Proto {
     /// Registers its compiler passes it arguments in by its own choice ([`CHOSEN`], and ecx and edx
     /// with one of those), as Visual C++ does for a `static` function.
     pub chosen: u32,
+    /// Those registers in the order of the parameters, where the calls tell it.
+    pub order: Vec<Register>,
     /// Numbers it takes off the floating-point stack.
     pub floats: u32,
     /// Its arguments in order, where a convention has registers for them; the fields above are of
@@ -96,6 +98,9 @@ pub struct Shape {
 pub struct Shapes {
     pub protos: BTreeMap<u32, Proto>,
     pub shapes: BTreeMap<u32, Shape>,
+    /// The registers a call of each of an object file's own functions changes, among eax, ecx and
+    /// edx: the compiler looks into what's in the same file, and keeps values in the others.
+    pub writes: BTreeMap<u32, u32>,
 }
 
 /// What a pushed word is for.
@@ -153,6 +158,15 @@ pub fn chosen_in(set: u32) -> impl Iterator<Item = Register> {
     [Register::EAX, Register::ECX, Register::EDX, Register::EBX, Register::ESI, Register::EDI].into_iter().filter(move |r| set & bit(*r) != 0)
 }
 
+impl Proto {
+    /// The registers of [`Proto::chosen`], in the order its parameters are written.
+    pub fn chosen_registers(&self) -> Vec<Register> {
+        let mut all: Vec<Register> = self.order.iter().copied().filter(|r| self.chosen & bit(*r) != 0).collect();
+        all.extend(chosen_in(self.chosen).filter(|r| !self.order.contains(r)));
+        all
+    }
+}
+
 /// `mov edi, edi` and `lea ebx, [ebx]`: they fill space.
 fn fills(i: &Instruction) -> bool {
     match i.mnemonic() {
@@ -201,6 +215,45 @@ pub enum Target {
 }
 
 impl Shapes {
+    /// Whether a call may change a register.
+    pub fn loses(&self, callee: Target, r: Register) -> bool {
+        if let Target::Direct(t) = callee { self.writes.get(&t).is_none_or(|w| w & bit(r) != 0) } else { true }
+    }
+
+    fn find_writes(&mut self, p: &Program, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let mut factory = InstructionInfoFactory::new();
+        let mut calls: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for (e, c) in code {
+            let (mut own, mut to) = (0, BTreeSet::new());
+            for i in c {
+                let leaves = i.flow_control() == FlowControl::UnconditionalBranch && !(p.functions[e].entry..p.functions[e].end).contains(&i.near_branch32());
+                if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) || leaves {
+                    match call_target(p, i) {
+                        Target::Direct(t) if code.contains_key(&t) => _ = to.insert(t),
+                        _ => own |= 1 | 2 | 4,
+                    }
+                }
+                for r in factory.info(i).used_registers() {
+                    if matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite) {
+                        own |= bit(r.register()) & (1 | 2 | 4);
+                    }
+                }
+            }
+            self.writes.insert(*e, own);
+            calls.insert(*e, to);
+        }
+        loop {
+            let mut changed = false;
+            for (e, to) in &calls {
+                let all = to.iter().fold(self.writes[e], |w, t| w | self.writes.get(t).copied().unwrap_or(7));
+                changed |= self.writes.insert(*e, all) != Some(all);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     pub fn new(p: &Program, imports: &HashMap<String, u32>) -> Self {
         let mut s = Self::default();
         for e in p.functions.keys() {
@@ -232,6 +285,21 @@ impl Shapes {
             }
         }
         s.pops(p, &code);
+        if p.object {
+            s.find_writes(p, &code);
+        }
+        if p.object {
+            // Nothing is kept on the floating-point stack across a call, so what's used after one is its result.
+            for c in code.values() {
+                for (k, i) in c.iter().enumerate().filter(|(_, i)| i.is_call_near()) {
+                    if float_taken(&c[k + 1..])
+                        && let Some(pr) = s.protos.get_mut(&i.near_branch32()).filter(|p| p.name.is_none())
+                    {
+                        pr.gives = Gives::Float;
+                    }
+                }
+            }
+        }
         // What a function returns or reads can hang on what it calls, a few levels down.
         for round in 0..4 {
             let shapes: BTreeMap<u32, Shape> = p.functions.values().map(|f| (f.entry, s.walk(p, f, &code[&f.entry]))).collect();
@@ -290,6 +358,9 @@ impl Shapes {
                 (false, false, 0) => Convention::Cdecl,
                 (false, false, _) => Convention::Stdcall,
             };
+        }
+        if p.object {
+            s.order(&code);
         }
         s
     }
@@ -720,7 +791,7 @@ impl Shapes {
                         _ => {}
                     }
                 }
-                if clears(i) || makes(i) || fills(i) || crate::asm::by_hand(i) {
+                if clears(i) || makes(i) || fills(i) || crate::asm::by_hand(i, p.object) {
                     reads = 0;
                 }
                 if fills(i) {
@@ -742,7 +813,7 @@ impl Shapes {
                     {
                         reads |= if c.ecx { 2 } else { 0 } | if c.edx { 4 } else { 0 } | c.chosen;
                     }
-                    writes |= 1 | 2 | 4;
+                    writes |= if let Target::Direct(t) = call_target(p, i) { self.writes.get(&t).copied().unwrap_or(7) } else { 7 };
                 }
                 live |= reads & !set;
                 set |= writes;
@@ -799,6 +870,37 @@ impl Shapes {
             }
         }
         false
+    }
+
+    /// Arguments are worked out from the last to the first: the order the calls fill the registers
+    /// in is the parameters', turned round.
+    fn order(&mut self, code: &BTreeMap<u32, Vec<Instruction>>) {
+        let mut votes: BTreeMap<u32, BTreeMap<Vec<u32>, u32>> = BTreeMap::new();
+        for c in code.values() {
+            for (k, i) in c.iter().enumerate().filter(|(_, i)| i.is_call_near()) {
+                let t = i.near_branch32();
+                let mut left = self.protos.get(&t).map_or(0, |p| p.chosen);
+                if left.count_ones() < 2 || !code.contains_key(&t) {
+                    continue;
+                }
+                let mut found = Vec::new();
+                for j in c[..k].iter().rev().take(16).take_while(|j| j.flow_control() == FlowControl::Next) {
+                    let b = if j.op_count() > 0 && j.op0_kind() == OpKind::Register && j.mnemonic() != Mnemonic::Push { bit(j.op0_register()) } else { 0 };
+                    if left & b != 0 {
+                        left &= !b;
+                        found.push(b);
+                    }
+                }
+                if left == 0 {
+                    *votes.entry(t).or_default().entry(found).or_default() += 1;
+                }
+            }
+        }
+        for (t, v) in votes {
+            if let (Some((best, _)), Some(pr)) = (v.into_iter().max_by_key(|v| v.1), self.protos.get_mut(&t)) {
+                pr.order = best.iter().filter_map(|b| chosen_in(*b).next()).collect();
+            }
+        }
     }
 
     /// From 6 on, `pop ecx` takes one word off the stack where nobody wants what the call gave:

@@ -125,7 +125,7 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         clobbers: vec![Vec::new(); s.blocks.len()],
         vars: Vec::new(),
         params: BTreeMap::new(),
-        chosen: s.regs.chosen(proto.chosen).collect(),
+        chosen: s.regs.chosen(&proto).collect(),
         objects: Vec::new(),
         floats: HashSet::new(),
         choices,
@@ -538,7 +538,7 @@ fn copied_for_return(s: &Ssa, id: Id) -> bool {
         use iced_x86::Mnemonic;
         for i in s.code.get(b.code.clone()).unwrap_or(&[]).iter().rev() {
             if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register().full_register32() == Register::EAX {
-                return i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register
+                return i.mnemonic() == Mnemonic::Mov && (i.op1_kind() == OpKind::Register || s.object && i.op1_kind() == OpKind::Memory)
                     || matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Lea) && i.next_ip32() > b.start;
             }
         }
@@ -725,6 +725,47 @@ impl<'a> Raise<'a> {
             Kind::Math(_) | Kind::Pick => phi || points.len() > 1,
         };
         self.keep[id as usize] = keep;
+    }
+
+    fn sign_above(&self, n: &Node) -> Option<Id> {
+        let w = self.node(n.ins[0]);
+        let widened = w.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))) && self.node(w.ins[0]).size == 4;
+        (widened && n.size == 4 && self.s.constant(n.ins[1]) == Some(4)).then(|| self.s.resolve(w.ins[0]))
+    }
+
+    /// `cdq; xor eax, edx; sub eax, edx`: the number without its sign.
+    fn without_sign(&self, n: &Node) -> Option<Id> {
+        let sign = self.s.resolve(n.ins[1]);
+        let x = crate::divide::sign_of(self.s, sign)?;
+        let flipped = self.node(n.ins[0]);
+        let is = flipped.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::Xor)));
+        (is && self.s.resolve(flipped.ins[0]) == x && self.s.resolve(flipped.ins[1]) == sign).then_some(x)
+    }
+
+    /// The byte or two an argument is, when what else is in its word is left over from before.
+    fn passed_small(&self, id: Id) -> Option<Id> {
+        let n = self.node(id);
+        let rest = n.ins.first().map(|i| self.node(*i))?;
+        let left = matches!(rest.kind, Kind::Op(OpCode::Subpiece) | Kind::Undef);
+        (self.p.object && n.kind == Kind::Op(OpCode::Piece) && n.size == 4 && left).then(|| self.s.resolve(n.ins[1]))
+    }
+
+    /// How many bits something is moved by: the instruction looks only at a byte of the number.
+    fn how_far(&self, n: &Node) -> Expr {
+        let by = self.node(n.ins[1]);
+        if self.p.object && by.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(by.ins[1]) == Some(0) && self.node(by.ins[0]).size == 4 {
+            return self.bits(self.value(self.s.resolve(by.ins[0])));
+        }
+        self.bits(self.arg(n, 1))
+    }
+
+    /// Whether a load of less than a whole register leaves zeros above it.
+    fn above_is_zero(&self, n: &Node) -> bool {
+        use iced_x86::Mnemonic;
+        let k = self.s.code.partition_point(|i| i.ip32() < n.addr);
+        let Some(i) = self.s.code.get(k).filter(|i| i.ip32() == n.addr && self.p.object && n.size < 4) else { return false };
+        let clears = |j: &Instruction| crate::shape::clears(j) && j.op0_register() == i.op0_register().full_register32();
+        i.mnemonic() == Mnemonic::Movzx || i.mnemonic() == Mnemonic::Mov && self.s.code[k.saturating_sub(3)..k].iter().any(clears)
     }
 
     /// `shl r, 1`: twice a number is `add r, r`.
@@ -1089,7 +1130,7 @@ impl<'a> Raise<'a> {
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
             Kind::Entry(_) => Expr::num(0),
             Kind::Stack(k) => self.wide(self.place(*k), n.size),
-            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, true) }),
+            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, !self.above_is_zero(n)) }),
             Kind::Gave(l) => {
                 let c = self.node(n.ins[0]);
                 let e = self.call(c);
@@ -1210,6 +1251,13 @@ impl<'a> Raise<'a> {
                 let hi = Expr::cast(Ty::Int(n.size, true), a());
                 Expr::bin(Bin::Or, Expr::bin(Bin::Shl, hi, Expr::num(i64::from(8 * low))), self.unsigned(b()))
             }
+            // All of a value's sign bits.
+            OpCode::Subpiece
+                if self.p.object
+                    && let Some(x) = self.sign_above(n) =>
+            {
+                Expr::bin(Bin::Shr, self.signed(self.value(x)), Expr::num(31))
+            }
             OpCode::Subpiece => {
                 let k = self.s.constant(n.ins[1]).unwrap_or(0) as i64;
                 let x = a();
@@ -1233,6 +1281,13 @@ impl<'a> Raise<'a> {
             },
             OpCode::Int(o) => match o {
                 IntOp::Add => self.sum(n),
+                IntOp::Subtract
+                    if self.p.object
+                        && let Some(x) = self.without_sign(n) =>
+                {
+                    let args = vec![self.value(x)];
+                    Expr::Call(Box::new(Call { who: Who::Named("abs"), args, gives: INT, varargs: false, returns: true, addr: n.addr }))
+                }
                 IntOp::Subtract => {
                     if let Expr::Num(c, _) = b() {
                         add(a(), -c)
@@ -1265,10 +1320,10 @@ impl<'a> Raise<'a> {
                 // With `or` around it, it moves bits and isn't a multiplication.
                 IntOp::ShiftLeft if self.p.object && self.doubled(n) => two(Bin::Shl),
                 IntOp::ShiftLeft if (self.s.code.is_empty() || self.p.object) && self.in_bits(n) => two(Bin::Shl),
-                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| two(Bin::Shl)),
+                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| Expr::bin(Bin::Shl, a(), self.how_far(n))),
                 IntOp::ShiftRight(s) => {
                     let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
-                    Expr::bin(Bin::Shr, x, b())
+                    Expr::bin(Bin::Shr, x, self.how_far(n))
                 }
                 IntOp::Bitwise(o) => {
                     if o == BoolOp::Negate {
@@ -1454,7 +1509,7 @@ impl<'a> Raise<'a> {
         let widened = |i: Id| self.p.object && self.node(i).size == 4 && matches!(self.node(i).kind, Kind::Op(OpCode::Int(IntOp::Extension(_))));
         let small = |e: &Expr| matches!(e.ty(&self.vars), Ty::Int(1 | 2, _));
         let mut args: Vec<Expr> = ins
-            .map(|i| match self.value(i) {
+            .map(|i| match self.value(self.passed_small(i).unwrap_or(i)) {
                 e if widened(i) && small(&e) => Expr::Cast(INT, Box::new(e)),
                 e => e,
             })

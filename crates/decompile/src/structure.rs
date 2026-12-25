@@ -217,10 +217,12 @@ impl Shaper<'_> {
         for a in 0..self.b.len() {
             let Out::If(ca, yes, no) = &self.b[a].out else { continue };
             for (next, other, falls) in [(*no, *yes, true), (*yes, *no, false)] {
-                if next == a || next == other || !self.b[next].body.is_empty() || self.b[next].preds != [a] || self.edges.contains_key(&(a, next)) {
+                let folded = if self.b[next].body.is_empty() { None } else { self.folded(next, other) };
+                if next == a || next == other || !self.b[next].body.is_empty() && folded.is_none() || self.b[next].preds != [a] || self.edges.contains_key(&(a, next)) {
                     continue;
                 }
                 let Out::If(cb, y2, n2) = &self.b[next].out else { continue };
+                let cb = folded.as_ref().unwrap_or(cb);
                 if y2 == n2 || self.returns_apart(a, next, other) || self.edges.get(&(a, other)) != self.edges.get(&(next, other)) {
                     continue;
                 }
@@ -235,6 +237,50 @@ impl Shaper<'_> {
             }
         }
         None
+    }
+
+    /// A block's test with what it sets first written inside it: `a || (x = f()) != 0`.
+    fn folded(&self, k: usize, other: usize) -> Option<Expr> {
+        let p = &self.b[k];
+        let Out::If(c, yes, _) = &p.out else { return None };
+        // With nothing but the way past it shared, it's an `if` inside another.
+        let either = *yes == other;
+        let apart = self.b[other].preds.iter().all(|q| *q == k || p.preds.contains(q));
+        if !self.p.object || p.body.len() > 2 || !(either || apart) {
+            return None;
+        }
+        let mut c = c.clone();
+        for s in p.body.iter().rev() {
+            let (to, e) = match s {
+                Stmt::Set(v, e) => (Expr::Var(*v), e),
+                Stmt::Store(t, a, e, _) => (Expr::At(*t, Box::new(a.clone())), e),
+                _ => return None,
+            };
+            let first = first_read(&mut c, &to)?;
+            *first = Expr::Assign(Box::new(to), Box::new(e.clone()));
+        }
+        Some(c)
+    }
+
+    /// Where the two ways of a branch come together, when some of the paths return before.
+    fn later_join(&self, b: usize, inside: Option<&Natural>) -> Option<usize> {
+        let Out::If(_, yes, no) = self.b[b].out else { return None };
+        if !self.p.object {
+            return None;
+        }
+        let stays = |t: usize| inside.is_none_or(|l| l.blocks.contains(&t) && !l.latches.is_empty()) && t > b;
+        let reach = |from: usize, but: usize| {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![from]);
+            while let Some(x) = todo.pop() {
+                if x != but && stays(x) && seen.insert(x) {
+                    todo.extend(succs(&self.b[x].out));
+                }
+            }
+            seen
+        };
+        let (one, two) = (reach(yes, usize::MAX), reach(no, usize::MAX));
+        let mut both = one.intersection(&two).copied().filter(|j| !matches!(self.b[*j].out, Out::Return(_))).take(40);
+        both.find(|j| reach(yes, *j).intersection(&reach(no, *j)).all(|x| matches!(self.b[*x].out, Out::Return(_))))
     }
 
     /// Whether two tests go to one return that stands right after one of them. The compiler puts
@@ -383,7 +429,7 @@ impl Shaper<'_> {
             return Some(yes);
         }
         let inside = around.header.and_then(|h| self.loops.get(&h)).cloned();
-        let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j)));
+        let join = self.joins[b].filter(|j| inside.as_ref().is_none_or(|l| l.blocks.contains(j))).or_else(|| self.later_join(b, inside.as_ref()));
         let end = self.walk(Some(no), &around.until(join.into_iter().chain([yes])), &mut first);
         if end.is_none() || end == Some(yes) {
             if first.is_empty() && second.is_empty() {
@@ -594,6 +640,18 @@ impl Shaper<'_> {
 /// Whether statements can stand between a `for`'s parentheses.
 fn plain(b: &[Stmt]) -> bool {
     b.iter().all(|s| matches!(s, Stmt::Set(..) | Stmt::Store(..) | Stmt::Do(_)))
+}
+
+/// Where an expression reads a place, if it's the first thing it does.
+fn first_read<'e>(e: &'e mut Expr, to: &Expr) -> Option<&'e mut Expr> {
+    if e == to {
+        return Some(e);
+    }
+    match e {
+        Expr::Bin(_, a, _) | Expr::Un(_, a) | Expr::Cast(_, a) | Expr::At(_, a) => first_read(a, to),
+        Expr::Assign(_, x) => first_read(x, to),
+        _ => None,
+    }
 }
 
 /// `x - base`, or a byte table's entry for it.

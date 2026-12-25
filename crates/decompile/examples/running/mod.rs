@@ -100,6 +100,20 @@ struct Outcome {
     memory: Vec<u8>,
 }
 
+/// What's at an address in a file's sections, up to a zero or eight bytes: the made file has texts
+/// and numbers of its own at other addresses.
+fn held(sections: &[(u32, Vec<u8>)], v: u64) -> Option<Vec<u8>> {
+    let v = u32::try_from(v).ok()?;
+    let (at, b) = sections.iter().find(|(at, b)| v >= *at && v - at < b.len() as u32)?;
+    let b = &b[(v - at) as usize..];
+    Some(b[..b.iter().position(|c| *c == 0).map_or(b.len(), |n| n + 1).min(8)].to_vec())
+}
+
+/// Whether two numbers are the same, or lead to the same in the original and in what was made.
+fn alike(old: &[(u32, Vec<u8>)], new: &[(u32, Vec<u8>)], a: u64, b: u64) -> bool {
+    a == b || held(new, b).is_some_and(|n| held(old, a) == Some(n))
+}
+
 /// Numbers that look random and are the same every time.
 fn next(x: &mut u64) -> u64 {
     *x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -273,6 +287,14 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         Gives::Int(8) => u64::MAX,
         _ => 0xffff_ffff,
     };
+    let image = &any.laid.image;
+    let old_sections: Vec<(u32, Vec<u8>)> = image
+        .sections
+        .iter()
+        .filter_map(|s| Some((s.va, image.data.get(s.offset as usize..(s.offset + s.raw) as usize)?.to_vec())))
+        .collect();
+    let like = |a: u64, b: u64| alike(&old_sections, &sections, a, b);
+    let word = |b: &[u8]| if image.big { b.iter().fold(0, |v, x| v << 8 | u64::from(*x)) } else { b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)) };
     let mut verdict = Verdict::Unknown;
     for t in 0..TRIALS {
         let (Some(x), Some(y)) = (run(any, &[], entry, &a, old, t), run(any, &sections, at + BESIDE, &b, new, t)) else { continue };
@@ -283,9 +305,9 @@ pub fn compare(any: &Any, entry: u32, made: &Laid, at: u32) -> Verdict {
         let differs = [
             (x.finished != y.finished, "only one gets to its end"),
             (calls(&x) != calls(&y), "calls"),
-            (x.calls != y.calls, "arguments"),
-            (x.memory != y.memory, "memory"),
-            ((x.result ^ y.result) & mask != 0, "result"),
+            (x.calls.iter().zip(&y.calls).any(|(p, q)| p.1.iter().zip(&q.1).any(|(a, b)| !like(*a, *b))), "arguments"),
+            (x.memory != y.memory && x.memory.chunks(4).zip(y.memory.chunks(4)).any(|(a, b)| a != b && !like(word(a), word(b))), "memory"),
+            ((x.result ^ y.result) & mask != 0 && !like(x.result, y.result), "result"),
         ];
         if let Some(d) = differs.iter().find(|d| d.0) {
             return Verdict::Different(d.1);

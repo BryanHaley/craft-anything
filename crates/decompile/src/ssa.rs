@@ -188,9 +188,9 @@ impl Regs {
     }
 
     /// The registers of a [`crate::shape::Proto::chosen`], in its parameters' order.
-    pub fn chosen(self, set: u32) -> impl Iterator<Item = u32> {
+    pub fn chosen(self, proto: &Proto) -> impl Iterator<Item = u32> {
         use iced_x86::Register;
-        crate::shape::chosen_in(set).map(move |r| match r {
+        proto.chosen_registers().into_iter().map(move |r| match r {
             Register::EAX => self.eax,
             Register::ECX => self.ecx,
             Register::EDX => self.edx,
@@ -296,7 +296,7 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
         lifted.push(lifter.lift(bytes, i.ip()).map(|l| l.0).unwrap_or_default());
     }
     let blocks = blocks(p, f, &code);
-    let sse = wide_registers(lifter, &lifted);
+    let sse = if p.object { wide_registers(lifter, &lifted) } else { Wide::default() };
     if blocks.is_empty() {
         return None;
     }
@@ -347,6 +347,9 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             let mut s = b.weave.s;
             if !sse.is_empty() {
                 crate::copies::join(&mut s);
+            }
+            if p.object {
+                crate::divide::find(&mut s);
             }
             if p.object && !p.kept {
                 crate::idioms::find(&mut s);
@@ -560,6 +563,12 @@ impl Ssa {
                     let ones = ((1u64 << (8 * n.size)) - 1) << (8 * at);
                     change = Some((o, if o == BoolOp::And { c << (8 * at) | !ones } else { c << (8 * at) }));
                     part(self, n.ins[0])?
+                }
+                // One byte cleared, or all of its bits set.
+                Kind::Const(c) if change.is_none() && (c == 0 || c == (1u64 << (8 * n.size)) - 1) => {
+                    let ones = ((1u64 << (8 * n.size)) - 1) << (8 * at);
+                    change = Some(if c == 0 { (BoolOp::And, !ones) } else { (BoolOp::Or, ones) });
+                    continue;
                 }
                 _ => part(self, x)?,
             };
@@ -1110,18 +1119,21 @@ impl Ssa {
             let preds = self.blocks[r].preds.clone();
             let own = |s: &Self, v: Id| s.node(v).kind == Kind::Phi && s.node(v).block as usize == r;
             let joined = [eax, edx, st0].iter().any(|v| own(self, *v));
-            if !joined || r == 0 || !self.blocks[r].effects.is_empty() || !preds.iter().all(|p| matches!(self.blocks[*p].end, End::To(_))) {
+            if !joined || r == 0 || !self.blocks[r].effects.is_empty() {
                 continue;
             }
-            for (k, p) in preds.iter().enumerate() {
+            // Where a test goes straight there, nothing was given.
+            for (k, p) in preds.iter().enumerate().filter(|p| matches!(self.blocks[*p.1].end, End::To(_))).collect::<Vec<_>>() {
                 let from = |v: Id| if own(self, v) { self.node(v).ins.get(k).map_or(v, |i| self.resolve(*i)) } else { v };
                 let (eax, edx, st0) = (from(eax), from(edx), from(st0));
                 self.blocks[*p].end = End::Return { eax, edx, st0 };
                 self.blocks[*p].succs.clear();
             }
-            self.blocks[r].preds.clear();
+            let left: Vec<usize> = preds.into_iter().filter(|p| !self.blocks[*p].succs.is_empty()).collect();
             self.blocks[r].phis.clear();
-            self.blocks[r].end = End::Stop;
+            let none = self.raw(Kind::Undef, Vec::new(), 4, self.blocks[r].start, r as u32);
+            self.blocks[r].end = if left.is_empty() { End::Stop } else { End::Return { eax: none, edx: none, st0: none } };
+            self.blocks[r].preds = left;
         }
     }
 
@@ -1430,7 +1442,7 @@ impl Build<'_> {
     fn block(&mut self, b: usize) {
         let range = self.s.blocks[b].code.clone();
         let regs = self.s.regs;
-        let hand = crate::asm::stretches(&self.s.code[range.clone()]);
+        let hand = crate::asm::stretches(&self.s.code[range.clone()], self.p.object);
         for k in range.clone() {
             let i = self.s.code[k];
             if let Some(h) = hand.iter().find(|h| h.contains(&(k - range.start))) {
@@ -1813,7 +1825,7 @@ impl Build<'_> {
         if proto.edx {
             ins.push(self.get(Loc::Reg(regs.edx), 0, 4, addr));
         }
-        for r in regs.chosen(proto.chosen) {
+        for r in regs.chosen(&proto) {
             ins.push(self.get(Loc::Reg(r), 0, 4, addr));
         }
         for n in 0..proto.floats {
@@ -1835,13 +1847,26 @@ impl Build<'_> {
                 }
                 continue;
             }
-            ins.push(self.load_slot(k, addr));
+            let low = self.load_slot(k, addr);
+            // The halves of one number are one argument.
+            if self.p.object && n + 1 < proto.stack && !self.object_at(k + 4) {
+                let high = self.load_slot(k + 4, addr);
+                if let Some(whole) = self.joined(high, low, addr) {
+                    ins.push(whole);
+                    n += 2;
+                    continue;
+                }
+            }
+            ins.push(low);
             n += 1;
         }
         let gives = proto.gives;
         let floats = proto.floats;
         let id = self.effect(Kind::Call(Box::new(Callee { target, proto, slot, helper })), ins, 4, addr);
-        for l in [regs.eax, regs.ecx, regs.edx] {
+        for (l, r) in [(regs.eax, Register::EAX), (regs.ecx, Register::ECX), (regs.edx, Register::EDX)] {
+            if !self.shapes.loses(target, r) {
+                continue;
+            }
             let v = if l == regs.ecx { self.put(Kind::Undef, Vec::new(), 4, addr) } else { self.put(Kind::Gave(Loc::Reg(l)), vec![id], 4, addr) };
             self.keep(Loc::Reg(l), v);
         }
@@ -1855,6 +1880,22 @@ impl Build<'_> {
             self.keep(regs.st(n as u32), v);
         }
         id
+    }
+
+    /// The number of eight bytes two words are the halves of, when they are.
+    fn joined(&mut self, high: Id, low: Id, addr: u32) -> Option<Id> {
+        if self.two_of_one(high, low) {
+            return Some(self.put(Kind::Op(OpCode::Piece), vec![high, low], 8, addr));
+        }
+        let low = self.s.resolve(low);
+        if crate::divide::sign_of(&self.s, high) == Some(low) {
+            return Some(self.put(Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Signed))), vec![low], 8, addr));
+        }
+        let n = self.s.node(high);
+        let whole = (n.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(n.ins[1]) == Some(4)).then(|| self.s.resolve(n.ins[0]))?;
+        let l = self.s.node(low);
+        let same = l.kind == Kind::Op(OpCode::Subpiece) && self.s.constant(l.ins[1]) == Some(0) && self.s.resolve(l.ins[0]) == whole;
+        (same && self.s.node(whole).size == 8).then_some(whole)
     }
 
     /// Whether two words are the halves of what one call gave.
@@ -1927,7 +1968,8 @@ impl Build<'_> {
                 continue;
             }
             // Written all in one go, more than any number has.
-            if n.kind == Kind::Store
+            if self.p.object
+                && n.kind == Kind::Store
                 && self.s.node(n.ins[1]).size > 10
                 && let Kind::Stack(o) = self.s.node(n.ins[0]).kind
             {
@@ -1968,7 +2010,11 @@ impl Build<'_> {
             }
             // What's both put there and read back right there is a variable of its own.
             if let Some(own) = self.stored.range(k + 1..end).find(|k| self.looked_at.contains(k)) {
-                end = *own;
+                // One that's only put there is for whoever has the address, so the object goes on.
+                let on = self.p.object && self.stored.range(own + 1..end).any(|k| !self.looked_at.contains(k));
+                if !on {
+                    end = *own;
+                }
             }
             out.push((*k, end.max(k + 1)));
         }

@@ -88,6 +88,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("memset", "void *memset(void *, int, unsigned int)"),
     ("memcpy", "void *memcpy(void *, const void *, unsigned int)"),
     ("memcmp", "int memcmp(const void *, const void *, unsigned int)"),
+    ("abs", "int abs(int)"),
     ("strlen", "unsigned int strlen(const char *)"),
     ("strcmp", "int strcmp(const char *, const char *)"),
 ];
@@ -818,8 +819,9 @@ impl<'a> Printer<'a> {
             self.members.entry(class.clone()).or_default().push_str(&member);
             writeln!(self.out, "\n{gives} {class}::{name}({params})\n{{")
         } else {
+            let never = if self.p.object && self.p.never.contains(&s.entry) { self.l.never.0 } else { "" };
             let (apart, own) = if s.chosen && self.l.visual { (self.l.apart, "static ") } else { ("", "") };
-            writeln!(self.out, "\n{apart}{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
+            writeln!(self.out, "\n{apart}{never}{own}{gives} {}{name}({params})\n{{", how(s.fast, s.stdcall))
         };
         self.locals();
         self.body(&s.body, 1);
@@ -912,6 +914,17 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Store(t, a, e, _) => {
+                let same = |x: &Expr| matches!(x, Expr::At(u, b) if u.size() == t.size() && **b == *a) || matches!(x, Expr::Cast(_, y) if matches!(&**y, Expr::At(u, b) if u.size() == t.size() && **b == *a));
+                // Less than a whole number is only changed as one by an assignment that says so.
+                if let Expr::Bin(o @ (Bin::Add | Bin::Sub | Bin::And | Bin::Or | Bin::Xor), x, y) = e
+                    && self.p.object
+                    && t.size() < 4
+                    && same(x)
+                {
+                    let t = format!("{} {}= {};", self.at(*t, a), o.text(), self.e(y, 0));
+                    self.line(depth, &t);
+                    return;
+                }
                 let t = match self.lvalue(a) {
                     Some((s, _, Some(to))) if t.size() == self.l.word().size() && !t.is_float() => format!("{s} = {};", self.ptr(e, to, 0)),
                     _ => format!("{} = {};", self.at(*t, a), self.as_type(e, *t)),
@@ -974,6 +987,8 @@ impl<'a> Printer<'a> {
                 }
                 self.line(depth, "}");
             }
+            // The compiler left what's in the register; a source has to give something.
+            Stmt::Return(None) if self.p.object && !self.inside && !self.ending && self.s.gives.is_some() => self.line(depth, "return 0;"),
             Stmt::Return(None) => self.line(depth, "return;"),
             Stmt::Return(Some(_)) if self.inside || self.ending => self.line(depth, "return;"),
             Stmt::Return(Some(Expr::Made(RETURNED, c))) => {
@@ -1117,6 +1132,14 @@ impl<'a> Printer<'a> {
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
             Expr::Call(c) => self.call(c),
+            Expr::Assign(v, x) => match &**v {
+                Expr::Var(n) => match self.declared(*n) {
+                    Some(l) => wrap(format!("({word})({} = {})", self.var(*n), self.ptr(x, l, 0)), 11),
+                    None => format!("({} = {})", self.var(*n), self.as_type(x, self.ty(v))),
+                },
+                Expr::At(t, a) => format!("({} = {})", self.at(*t, a), self.as_type(x, *t)),
+                _ => self.e(x, rank),
+            },
         }
     }
 
