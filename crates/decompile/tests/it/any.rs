@@ -59,3 +59,44 @@ fn a_wide_copy_is_one_assignment() {
     assert_eq!(s.matches(" = ").count(), 1, "{s}");
     assert!(s.contains("struct S16"), "{s}");
 }
+
+/// Fractions come and go in registers wider than they are.
+#[test]
+fn a_sum_of_fractions_is_one() {
+    // addsd xmm0, xmm1; ret
+    let s = source("x64", false, &[0xf2, 0x0f, 0x58, 0xc1, 0xc3]);
+    assert!(s.contains("double sub_00401000(double a1, double a2)") && s.contains("return a1 + a2;"), "{s}");
+}
+
+/// A multiplication and a shift that divide are a division, and what's left of one is that.
+#[test]
+fn divisions_by_a_constant_are_found() {
+    // mov eax, edi; mov edx, 0xcccccccd; imul rax, rdx; shr rax, 35; ret
+    let s = source("x64", false, &[0x89, 0xf8, 0xba, 0xcd, 0xcc, 0xcc, 0xcc, 0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xc1, 0xe8, 0x23, 0xc3]);
+    assert!(s.contains("/ 10") && s.contains("unsigned"), "{s}");
+    let seven: &[u8] = &[
+        0x48, 0x63, 0xc7, 0x89, 0xfa, 0x48, 0x69, 0xc0, 0x93, 0x24, 0x49, 0x92, 0xc1, 0xfa, 0x1f, 0x48, 0xc1, 0xe8, 0x20, 0x01, 0xf8, 0xc1, 0xf8, 0x02, 0x29,
+        0xd0, 0x8d, 0x14, 0xc5, 0, 0, 0, 0, 0x29, 0xc2, 0x89, 0xf8, 0x29, 0xd0, 0xc3,
+    ];
+    let s = source("x64", false, seven);
+    assert!(s.contains("a1 % 7"), "{s}");
+}
+
+/// An address that goes up to where the last one ends stands for a counter.
+#[test]
+fn a_loop_has_its_counter_back() {
+    let sum: &[u8] = &[
+        0x85, 0xf6, 0x7e, 0x1c, 0x48, 0x63, 0xf6, 0x31, 0xc0, 0x48, 0x8d, 0x0c, 0x37, 0x0f, 0x1f, 0x00, 0x0f, 0xbe, 0x17, 0x48, 0x83, 0xc7, 0x01, 0x01, 0xd0,
+        0x48, 0x39, 0xcf, 0x75, 0xf2, 0xc3, 0x90, 0x31, 0xc0, 0xc3,
+    ];
+    let s = source("x64", false, sum);
+    assert!(s.contains("< a2)") && !s.contains("do {") && !s.contains("if ("), "{s}");
+}
+
+/// A jump to another function under a condition is a call of it, not the end.
+#[test]
+fn a_jump_away_under_a_condition_is_a_call() {
+    // test edi, edi; je 0x402000; mov eax, 1; ret
+    let s = source("x64", false, &[0x85, 0xff, 0x0f, 0x84, 0xf8, 0x0f, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
+    assert!(s.contains("sub_00402000(") && s.contains("return 1;"), "{s}");
+}

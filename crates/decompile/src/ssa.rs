@@ -144,6 +144,10 @@ pub struct Ssa {
     /// What's been put in each slot of a function with an exception frame.
     pub kept: BTreeMap<i32, Vec<Id>>,
     pub moved: Vec<Id>,
+    /// Loads into a register for fractions, of one.
+    pub real: BTreeSet<Id>,
+    /// Instructions that keep the difference they work out.
+    pub differences: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -282,6 +286,8 @@ pub fn build(p: &Program, f: &Function, shapes: &Shapes, lifter: &Lifter, guard:
             zeroed: BTreeSet::new(),
             kept: BTreeMap::new(),
             moved: Vec::new(),
+            real: BTreeSet::new(),
+            differences: BTreeSet::new(),
         };
         let mut b = Build {
             p,
@@ -431,7 +437,7 @@ impl Ssa {
     fn compares(&self, addr: u32) -> bool {
         // Without the instructions, a difference that's only looked at is taken for one.
         if self.code.is_empty() {
-            return true;
+            return !self.differences.contains(&addr);
         }
         let k = self.code.partition_point(|i| i.ip32() < addr);
         self.code.get(k).is_some_and(|i| i.ip32() == addr && matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test))
@@ -667,6 +673,7 @@ impl Ssa {
                 }
                 None
             }
+            OpCode::Int(IntOp::Multiply) if cb == Some(1) && self.code.is_empty() => Some(a),
             OpCode::Int(IntOp::Borrow) if cb == Some(0) || Some(a) == b => Some(self.number(0, 1, id)),
             OpCode::Int(IntOp::LessThan(_)) if Some(a) == b => Some(self.number(0, 1, id)),
             OpCode::Int(IntOp::LessThan(Unsigned)) if cb == Some(0) => Some(self.number(0, 1, id)),
@@ -736,7 +743,8 @@ impl Ssa {
             OpCode::Int(IntOp::ShiftLeft | IntOp::ShiftRight(_)) => {
                 // The processor only looks at five bits of the count.
                 let n = self.nodes[b? as usize].clone();
-                if n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) && self.constant(n.ins[1]) == Some(0x1f) {
+                let all = |c: u64| c == 0x1f || size == 8 && c == 0x3f && self.code.is_empty();
+                if n.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And))) && self.constant(n.ins[1]).is_some_and(all) {
                     self.nodes[id as usize].ins[1] = n.ins[0];
                     return Some(id);
                 }
@@ -816,6 +824,11 @@ impl Ssa {
         if a == b {
             return Some(a);
         }
+        if self.code.is_empty()
+            && let Some(r) = self.ordered(o, a, b, id)
+        {
+            return Some(r);
+        }
         // Below or equal, and the opposites: with `and`, both sides turned round.
         let side = |s: &Self, x: Id| -> (Node, bool) {
             let (y, flipped) = s.peel(x);
@@ -846,6 +859,64 @@ impl Ssa {
         None
     }
 
+    /// The two numbers a condition says can't be put in order, as one of them isn't a number.
+    pub fn unordered(&self, x: Id) -> Option<(Id, Id)> {
+        let n = self.node(x);
+        let nan = |x: Id| (self.node(x).kind == Kind::Op(OpCode::Float(FloatOp::IsNaN))).then(|| self.resolve(self.node(x).ins[0]));
+        if let Some(p) = nan(x) {
+            return Some((p, p));
+        }
+        let or = matches!(n.kind, Kind::Op(OpCode::Bool(BoolOp::Or) | OpCode::Int(IntOp::Bitwise(BoolOp::Or))));
+        if or { Some((nan(n.ins[0])?, nan(n.ins[1])?)) } else { None }
+    }
+
+    /// The two numbers a condition says are the same, or can't be put in order.
+    pub fn maybe_equal(&self, x: Id) -> Option<(Id, Id)> {
+        let n = self.node(x);
+        if !matches!(n.kind, Kind::Op(OpCode::Bool(BoolOp::Or) | OpCode::Int(IntOp::Bitwise(BoolOp::Or)))) {
+            return None;
+        }
+        let pair = self.unordered(n.ins[0])?;
+        let e = self.node(n.ins[1]);
+        (e.kind == Kind::Op(OpCode::Float(FloatOp::Equal)) && (self.resolve(e.ins[0]), self.resolve(e.ins[1])) == pair).then_some(pair)
+    }
+
+    /// `ucomisd` and the like: what its flags together say of two numbers.
+    fn ordered(&mut self, o: BoolOp, a: Id, b: Id, id: Id) -> Option<Id> {
+        let not = |s: &mut Self, f: FloatOp, p: Id, q: Id| {
+            let r = s.derived(OpCode::Float(f), vec![p, q], 1, id);
+            Some(s.derived(OpCode::Bool(BoolOp::Negate), vec![r], 1, id))
+        };
+        for (x, y) in [(a, b), (b, a)] {
+            let ((u, no), (e, neither)) = (self.peel(x), self.peel(y));
+            if let Some((p, q)) = self.unordered(u) {
+                let n = self.node(e).clone();
+                let same = n.ins.len() == 2 && (self.resolve(n.ins[0]), self.resolve(n.ins[1])) == (p, q);
+                if o == BoolOp::Or && !no && !neither && same && n.kind == Kind::Op(OpCode::Float(FloatOp::LessThan)) {
+                    return not(self, FloatOp::LessThanOrEqual, q, p);
+                }
+                if self.maybe_equal(e) == Some((p, q)) {
+                    match (o, no, neither) {
+                        (BoolOp::And, true, false) => return Some(self.derived(OpCode::Float(FloatOp::Equal), vec![p, q], 1, id)),
+                        (BoolOp::Or, false, true) => return Some(self.derived(OpCode::Float(FloatOp::NotEqual), vec![p, q], 1, id)),
+                        _ => {}
+                    }
+                }
+            }
+            // Below or the same.
+            if o == BoolOp::Or
+                && let Some((p, q)) = self.maybe_equal(x)
+                && neither
+                && let n = self.node(e)
+                && n.kind == Kind::Op(OpCode::Float(FloatOp::LessThanOrEqual))
+                && (self.resolve(n.ins[0]), self.resolve(n.ins[1])) == (q, p)
+            {
+                return not(self, FloatOp::LessThan, q, p);
+            }
+        }
+        None
+    }
+
     fn equality(&mut self, equal: bool, a: Id, b: Id, cb: Option<u64>, id: Id) -> Option<Id> {
         let node = |s: &Self, x: Id| s.nodes[x as usize].clone();
         let (na, nb) = (node(self, a), node(self, b));
@@ -866,6 +937,23 @@ impl Ssa {
             if matches!(o.kind, Kind::Const(0)) && s.kind == Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Signed))) {
                 return Some(not(self, os));
             }
+        }
+        // A bit tested in one byte of a number is a bit of the number.
+        if cb == Some(0)
+            && self.code.is_empty()
+            && na.kind == Kind::Op(OpCode::Int(IntOp::Bitwise(BoolOp::And)))
+            && let Some(c) = self.constant(na.ins[1])
+            && let part = self.node(na.ins[0]).clone()
+            && part.kind == Kind::Op(OpCode::Subpiece)
+            && let Some(k) = self.constant(part.ins[1])
+            && let whole = self.resolve(part.ins[0])
+            && self.nodes[whole as usize].size <= 8
+        {
+            let n = self.nodes[whole as usize].size;
+            let c = self.number(c << (8 * k), n, id);
+            let bits = self.derived(OpCode::Int(IntOp::Bitwise(BoolOp::And)), vec![whole, c], n, id);
+            let zero = self.number(0, n, id);
+            return Some(self.derived(OpCode::Int(if equal { IntOp::Equal } else { IntOp::NotEqual }), vec![bits, zero], 1, id));
         }
         if cb == Some(0) {
             if let Some(r) = self.float_flags(equal, a, id) {

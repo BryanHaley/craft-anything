@@ -80,6 +80,10 @@ struct Raise<'a> {
     /// The registers its compiler chose to pass it arguments in.
     chosen: Vec<u32>,
     objects: Vec<(i32, i32, Var)>,
+    /// Loads of one or two bytes that are made wider without a sign.
+    unsigned: HashSet<Id>,
+    /// Parameters that have a place on the stack: the store that puts each there, its slot and the place.
+    homes: Vec<(Id, i32, Var)>,
     floats: HashSet<Id>,
     choices: Choices,
     member: bool,
@@ -116,14 +120,22 @@ pub fn raise(s: &Ssa, p: &Program, shapes: &Shapes, choices: Choices, guard: Opt
         params: BTreeMap::new(),
         chosen: s.regs.chosen(proto.chosen).collect(),
         objects: Vec::new(),
+        unsigned: HashSet::new(),
+        homes: Vec::new(),
         floats: HashSet::new(),
         choices,
         member: proto.convention == Convention::This,
     };
     r.find_users();
-    r.find_floats();
+    if s.code.is_empty() {
+        // Whether anything still looks at the wider number or not: that's how it was read.
+        let widened = |n: &&Node| n.kind == Kind::Op(OpCode::Int(IntOp::Extension(IntSign::Unsigned)));
+        r.unsigned = s.nodes.iter().filter(widened).map(|n| s.resolve(n.ins[0])).filter(|i| s.node(*i).kind == Kind::Load && s.node(*i).size < 4).collect();
+    }
+    r.find_floats(&proto, gives);
     r.decide();
     r.name(&proto);
+    r.find_homes(&proto);
     let (blocks, edges) = r.statements(gives);
     let params = r.arguments(&proto);
     let things = r.things(guard);
@@ -575,7 +587,10 @@ impl<'a> Raise<'a> {
     }
 
     /// Whether a value is a number of the floating-point kind, going by what's done with it.
-    fn find_floats(&mut self) {
+    fn find_floats(&mut self, proto: &Proto, gives: Option<Ty>) {
+        if self.s.code.is_empty() {
+            return self.follow_floats(proto, gives);
+        }
         let mut todo: Vec<Id> = Vec::new();
         for (id, n) in self.s.nodes.iter().enumerate() {
             if self.live[id] {
@@ -606,6 +621,51 @@ impl<'a> Raise<'a> {
                 {
                     self.floats.insert(id as Id);
                     self.floats.extend(n.ins.iter().copied());
+                }
+            }
+        }
+    }
+
+    /// The same where registers for fractions hold nothing else: from what makes them and what
+    /// takes them, both ways along what only hands them on.
+    fn follow_floats(&mut self, proto: &Proto, gives: Option<Ty>) {
+        let places: HashSet<i32> = proto.params.iter().filter(|p| p.float).map(|p| p.slot).collect();
+        let mut todo: Vec<Id> = Vec::new();
+        for (id, n) in self.s.nodes.iter().enumerate().filter(|(id, _)| self.live[*id]) {
+            let id = id as Id;
+            match &n.kind {
+                Kind::Entry(Loc::Slot(k)) if places.contains(k) => todo.push(id),
+                Kind::Load if self.s.real.contains(&id) => todo.push(id),
+                Kind::Call(c) => {
+                    let floats = c.proto.params.iter().zip(n.ins.iter().skip(1)).filter(|(p, _)| p.float);
+                    todo.extend(floats.map(|(_, i)| *i));
+                }
+                Kind::Op(OpCode::Float(o)) => {
+                    if is_float(n, &self.s.regs) {
+                        todo.push(id);
+                    }
+                    if *o != FloatOp::IntToFloat {
+                        todo.extend(&n.ins);
+                    }
+                }
+                _ if is_float(n, &self.s.regs) => todo.push(id),
+                _ => {}
+            }
+        }
+        if matches!(gives, Some(Ty::Float(_))) {
+            todo.extend(self.s.blocks.iter().filter_map(|b| if let End::Return { st0, .. } = b.end { Some(st0) } else { None }));
+        }
+        while let Some(id) = todo.pop() {
+            if !matches!(self.s.nodes[id as usize].size, 4 | 8 | 10) || !self.floats.insert(id) {
+                continue;
+            }
+            if self.s.nodes[id as usize].kind == Kind::Phi {
+                todo.extend(&self.s.nodes[id as usize].ins);
+            }
+            for u in &self.users[id as usize] {
+                if let User::Phi(b) = u {
+                    let phis = self.s.blocks[*b as usize].succs.iter().flat_map(|s| &self.s.blocks[*s].phis);
+                    todo.extend(phis.filter(|p| self.live[**p as usize] && self.s.nodes[**p as usize].ins.contains(&id)));
                 }
             }
         }
@@ -824,6 +884,34 @@ impl<'a> Raise<'a> {
         let _ = proto;
     }
 
+    /// Parameters put on the stack before anything else is done, as one is whose address is taken.
+    fn find_homes(&mut self, proto: &Proto) {
+        if !self.s.code.is_empty() {
+            return;
+        }
+        let s = self.s;
+        for e in &s.blocks[0].effects {
+            let n = s.node(*e);
+            if n.kind != Kind::Store {
+                break;
+            }
+            let Kind::Stack(k) = s.node(n.ins[0]).kind else { continue };
+            let mut from = s.resolve(n.ins[1]);
+            let size = s.node(from).size;
+            if s.node(from).kind == Kind::Op(OpCode::Subpiece) && s.constant(s.node(from).ins[1]) == Some(0) {
+                from = s.resolve(s.node(from).ins[0]);
+            }
+            let Kind::Entry(Loc::Slot(p)) = s.node(from).kind else { continue };
+            let Some(a) = proto.params.iter().find(|a| a.slot == p) else { continue };
+            let Some(v) = self.objects.iter().find(|o| o.0 == k).map(|o| o.2) else { continue };
+            if self.homes.iter().any(|h| h.1 == p || h.2 == v) || self.users[from as usize].len() != 1 {
+                continue;
+            }
+            self.vars[v].ty = if a.float { Ty::Float(size) } else { Ty::Int(size, true) };
+            self.homes.push((*e, p, v));
+        }
+    }
+
     fn is_param(&self, id: Id) -> bool {
         match self.s.nodes[id as usize].kind {
             Kind::Entry(Loc::Slot(k)) => k >= 4,
@@ -962,13 +1050,17 @@ impl<'a> Raise<'a> {
     fn expr(&self, id: Id) -> Expr {
         let n = self.node(id);
         match &n.kind {
+            Kind::Const(c) if self.s.code.is_empty() && self.floats.contains(&id) => {
+                let v = if n.size == 4 { f64::from(f32::from_bits(*c as u32)) } else { f64::from_bits(*c) };
+                Expr::Real(v, n.size)
+            }
             Kind::Const(c) => self.constant(*c, n.size),
             Kind::Undef => Expr::Num(0, Ty::Int(n.size.min(4), true)),
             Kind::Phi => Expr::num(0),
             Kind::Entry(Loc::Reg(r)) if *r == self.s.regs.ecx => Expr::This,
             Kind::Entry(_) => Expr::num(0),
             Kind::Stack(k) => self.wide(self.place(*k), n.size),
-            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, true) }),
+            Kind::Load => self.memory(n, if self.floats.contains(&id) { Ty::Float(n.size) } else { Ty::Int(n.size, !self.unsigned.contains(&id)) }),
             Kind::Gave(l) => {
                 let c = self.node(n.ins[0]);
                 let e = self.call(c);
@@ -988,6 +1080,10 @@ impl<'a> Raise<'a> {
             }
             Kind::Math(name) => {
                 let args: Vec<Expr> = (0..n.ins.len()).map(|k| self.arg(n, k)).collect();
+                if *name == crate::idioms::SWAP || crate::idioms::HIGH.contains(name) {
+                    let gives = Ty::Int(n.size, *name == crate::idioms::HIGH[0]);
+                    return Expr::Call(Box::new(Call { who: Who::Named(name), args, gives, varargs: false, returns: true, addr: n.addr }));
+                }
                 if *name == "atan2" && args.last() == Some(&Expr::Real(1.0, 10)) {
                     return Expr::Call(Box::new(Call {
                         who: Who::Named("atan"),
@@ -1116,12 +1212,12 @@ impl<'a> Raise<'a> {
                     Expr::Un(Un::Neg, Box::new(a()))
                 }
                 IntOp::Multiply => self.linear(n).unwrap_or_else(|| two(Bin::Mul)),
-                IntOp::Divide(s) => self.sided(Bin::Div, s, a(), b()),
-                IntOp::Remainder(s) => self.sided(Bin::Rem, s, a(), b()),
+                IntOp::Divide(s) => self.of_kind(Bin::Div, s, n),
+                IntOp::Remainder(s) => self.of_kind(Bin::Rem, s, n),
                 IntOp::Equal => two(Bin::Eq),
                 IntOp::NotEqual => two(Bin::Ne),
-                IntOp::LessThan(s) => self.sided(Bin::Lt, s, a(), b()),
-                IntOp::LessThanOrEqual(s) => self.sided(Bin::Le, s, a(), b()),
+                IntOp::LessThan(s) => self.of_kind(Bin::Lt, s, n),
+                IntOp::LessThanOrEqual(s) => self.of_kind(Bin::Le, s, n),
                 IntOp::Extension(s) => {
                     let x = a();
                     let t = x.ty(&self.vars);
@@ -1134,11 +1230,17 @@ impl<'a> Raise<'a> {
                 IntOp::Carry(_) => Expr::bin(Bin::Lt, self.unsigned(Expr::bin(Bin::Add, a(), b())), self.unsigned(a())),
                 IntOp::Borrow => two(Bin::Lt),
                 // With `or` around it, it moves bits and isn't a multiplication.
-                IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => two(Bin::Shl),
-                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| two(Bin::Shl)),
+                IntOp::ShiftLeft if self.s.code.is_empty() && self.in_bits(n) => Expr::bin(Bin::Shl, a(), self.places(b())),
+                IntOp::ShiftLeft => self.linear(n).unwrap_or_else(|| Expr::bin(Bin::Shl, a(), self.places(b()))),
                 IntOp::ShiftRight(s) => {
-                    let x = if s == IntSign::Unsigned { self.unsigned(a()) } else { self.signed(a()) };
-                    Expr::bin(Bin::Shr, x, b())
+                    let wide = self.s.code.is_empty() && a().ty(&self.vars).size() < self.node(n.ins[0]).size.min(4);
+                    let x = match s {
+                        _ if wide && s == IntSign::Signed => a(),
+                        IntSign::Unsigned if wide => Expr::Cast(Ty::Int(self.node(n.ins[0]).size, false), Box::new(a())),
+                        IntSign::Unsigned => self.unsigned(a()),
+                        IntSign::Signed => self.signed(a()),
+                    };
+                    Expr::bin(Bin::Shr, x, self.places(b()))
                 }
                 IntOp::Bitwise(o) => {
                     if o == BoolOp::Negate {
@@ -1153,6 +1255,15 @@ impl<'a> Raise<'a> {
                 }
             },
             OpCode::Float(o) => {
+                let wide = self.s.code.is_empty();
+                // Which way round a comparison of variables may be turned is for their type to say.
+                let one = |k: usize| match self.arg(n, k) {
+                    e @ Expr::Var(_) if wide => Expr::Cast(Ty::Float(self.node(n.ins[k]).size), Box::new(e)),
+                    e => e,
+                };
+                let a = || one(0);
+                let b = || one(1);
+                let two = |o: Bin| Expr::bin(o, a(), b());
                 let call = |name: &'static str| {
                     Expr::Call(Box::new(Call { who: Who::Named(name), args: vec![a()], gives: Ty::Float(8), varargs: false, returns: true, addr: n.addr }))
                 };
@@ -1168,6 +1279,7 @@ impl<'a> Raise<'a> {
                             Expr::bin(if less { Bin::Lt } else { Bin::Le }, a(), b())
                         }
                     }
+                    FloatOp::IsNaN if wide => Expr::bin(Bin::Ne, a(), a()),
                     FloatOp::IsNaN => two(Bin::Ne),
                     FloatOp::Add => two(Bin::Add),
                     FloatOp::Subtract => two(Bin::Sub),
@@ -1176,6 +1288,7 @@ impl<'a> Raise<'a> {
                     FloatOp::Negate => Expr::Un(Un::Neg, Box::new(a())),
                     FloatOp::AbsoluteValue => call("fabs"),
                     FloatOp::SquareRoot => call("sqrt"),
+                    FloatOp::IntToFloat if wide => Expr::cast(Ty::Float(n.size), self.signed(self.arg(n, 0))),
                     FloatOp::IntToFloat => Expr::cast(Ty::Float(4), a()),
                     FloatOp::FloatToFloat => {
                         let x = a();
@@ -1184,12 +1297,21 @@ impl<'a> Raise<'a> {
                         }
                         if x.ty(&self.vars) == Ty::Float(n.size) { x } else { Expr::cast(Ty::Float(n.size), x) }
                     }
+                    FloatOp::Truncate if wide => Expr::cast(Ty::Int(n.size, true), a()),
                     FloatOp::Truncate | FloatOp::Round => Expr::cast(INT, a()),
                     FloatOp::Ceiling => call("ceil"),
                     FloatOp::Floor => call("floor"),
                 }
             }
             _ => Expr::num(0),
+        }
+    }
+
+    /// How far to shift: the processor looks at one byte of a number that was wider.
+    fn places(&self, e: Expr) -> Expr {
+        match e {
+            Expr::Cast(Ty::Int(1, _), x) if self.s.code.is_empty() && matches!(x.ty(&self.vars), Ty::Int(4 | 8, _)) => *x,
+            e => e,
         }
     }
 
@@ -1204,6 +1326,23 @@ impl<'a> Raise<'a> {
 
     fn sided(&self, o: Bin, s: IntSign, a: Expr, b: Expr) -> Expr {
         if s == IntSign::Unsigned { Expr::bin(o, self.unsigned(a), self.unsigned(b)) } else { Expr::bin(o, self.signed(a), self.signed(b)) }
+    }
+
+    /// The same of an operation's two values. One or two bytes that were made wider first are four by
+    /// themselves in the source, and it's those that have a sign or not.
+    fn of_kind(&self, o: Bin, s: IntSign, n: &Node) -> Expr {
+        let (a, b) = (self.bits(self.arg(n, 0)), self.bits(self.arg(n, 1)));
+        if !self.s.code.is_empty() {
+            return self.sided(o, s, a, b);
+        }
+        let one = |e: Expr, k: usize| {
+            let size = self.node(n.ins[k]).size;
+            if matches!(e, Expr::Num(..)) || e.ty(&self.vars).size() >= size.min(4) {
+                return if s == IntSign::Unsigned { self.unsigned(e) } else { self.signed(e) };
+            }
+            if s == IntSign::Unsigned { Expr::Cast(Ty::Int(size, false), Box::new(e)) } else { e }
+        };
+        Expr::bin(o, one(a, 0), one(b, 1))
     }
 
     fn sum(&self, n: &Node) -> Expr {
@@ -1269,13 +1408,14 @@ impl<'a> Raise<'a> {
             return None;
         }
         let e = self.value(x);
-        Some(if k == 1 { e } else { Expr::bin(Bin::Mul, e, Expr::num(k)) })
+        Some(if k == 1 { e } else { Expr::bin(Bin::Mul, e, if n.size == 8 { Expr::Num(k, Ty::Int(8, true)) } else { Expr::num(k) }) })
     }
 
     fn times(&self, n: &Node, depth: u32) -> Option<(Id, i64, u32)> {
-        if depth > 8 || n.size != 4 {
+        if depth > 8 || n.size != 4 && !(n.size == 8 && self.s.code.is_empty()) {
             return None;
         }
+        let fit = |k: i64| signed(k as u64, n.size);
         let of = |i: Id| -> (Id, i64, u32) {
             let i = self.s.resolve(i);
             if self.named[i as usize].is_some() {
@@ -1285,22 +1425,22 @@ impl<'a> Raise<'a> {
         };
         match n.kind {
             Kind::Op(OpCode::Int(IntOp::Multiply)) => {
-                let c = signed(self.s.constant(n.ins[1])?, 4);
+                let c = signed(self.s.constant(n.ins[1])?, n.size);
                 let (x, k, s) = of(n.ins[0]);
-                Some((x, i64::from((k * c) as i32), s + 1))
+                Some((x, fit(k.wrapping_mul(c)), s + 1))
             }
             Kind::Op(OpCode::Int(IntOp::ShiftLeft)) => {
                 let c = self.s.constant(n.ins[1])?;
                 let (x, k, s) = of(n.ins[0]);
-                (c < 32).then(|| (x, i64::from((k << c) as i32), s + 1))
+                (c < u64::from(8 * n.size)).then(|| (x, fit(k << c), s + 1))
             }
             Kind::Op(OpCode::Int(o @ (IntOp::Add | IntOp::Subtract))) => {
                 let ((x, j, s), (y, k, t)) = (of(n.ins[0]), of(n.ins[1]));
                 if x != y || matches!(self.s.nodes[x as usize].kind, Kind::Const(_)) {
                     return None;
                 }
-                let k = if o == IntOp::Add { j + k } else { j - k };
-                Some((x, i64::from(k as i32), s + t + 1))
+                let k = if o == IntOp::Add { j.wrapping_add(k) } else { j.wrapping_sub(k) };
+                Some((x, fit(k), s + t + 1))
             }
             _ => None,
         }
@@ -1364,6 +1504,9 @@ impl<'a> Raise<'a> {
             let mut list: Vec<(u32, Stmt)> = Vec::new();
             for e in &block.effects {
                 let n = &self.s.nodes[*e as usize];
+                if self.homes.iter().any(|h| h.0 == *e) {
+                    continue;
+                }
                 match &n.kind {
                     Kind::Store => {
                         let v = n.ins[1];
@@ -1538,12 +1681,17 @@ impl<'a> Raise<'a> {
     fn arguments(&mut self, proto: &Proto) -> Vec<(Ty, Option<Var>)> {
         let mut out = Vec::new();
         for a in &proto.params {
-            let object = self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2);
+            let home = self.homes.iter().find(|h| h.1 == a.slot).map(|h| h.2);
+            let object = home.or_else(|| self.objects.iter().find(|o| o.0 == a.slot).map(|o| o.2));
             if let Some(v) = object {
                 self.vars[v].role = Role::Param(out.len() as u32);
             }
             let v = object.or_else(|| self.params.get(&a.slot).copied());
-            let ty = if a.float { Ty::Float(a.size) } else { Ty::Int(a.size, true) };
+            let ty = match home {
+                Some(v) => self.vars[v].ty,
+                None if a.float => Ty::Float(a.size),
+                None => Ty::Int(a.size, true),
+            };
             let n = out.len();
             out.push(match self.argument(v, n) {
                 (_, None) => (ty, None),

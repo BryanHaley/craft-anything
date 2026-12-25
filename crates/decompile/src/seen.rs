@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const OF: &str = "of_";
 
 /// Words of C: names, and everything between them.
-fn words(t: &str) -> impl Iterator<Item = (bool, &str)> {
+pub(crate) fn words(t: &str) -> impl Iterator<Item = (bool, &str)> {
     let mut rest = t;
     std::iter::from_fn(move || {
         let first = rest.chars().next()?;

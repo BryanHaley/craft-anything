@@ -22,6 +22,8 @@ pub struct Language {
     pub size: &'static str,
     /// Addresses have eight bytes.
     pub wide: bool,
+    /// Takes GCC's `__attribute__`.
+    pub attributes: bool,
 }
 
 /// What Visual C++ takes as C++.
@@ -35,6 +37,7 @@ pub const VISUAL: Language = Language {
     byte: "char",
     size: "unsigned int",
     wide: false,
+    attributes: false,
 };
 
 /// C as nearly every compiler takes it. Whether plain `char` has a sign is up to the processor.
@@ -48,6 +51,7 @@ pub const PLAIN: Language = Language {
     byte: "signed char",
     size: "unsigned int",
     wide: false,
+    attributes: false,
 };
 
 impl Language {

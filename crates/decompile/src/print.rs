@@ -1,5 +1,6 @@
 //! The source tree as C++ text, each function a file of its own with what it uses declared.
 
+use crate::known::{self, Known, What};
 use crate::language::{Language, VISUAL};
 use crate::program::Program;
 use crate::scope::{NEW, assigned};
@@ -37,6 +38,8 @@ struct Printer<'a> {
     used: RefCell<BTreeMap<String, String>>,
     /// Member functions declared, by class.
     members: BTreeMap<String, String>,
+    /// The program's data that's a number, or a row of them: its type, and whether it's only one.
+    numbers: BTreeMap<u32, (Ty, bool)>,
 }
 
 pub fn function_name(a: u32) -> String {
@@ -67,6 +70,7 @@ pub fn print_in(p: &Program, t: &Types, s: &Source, l: &Language) -> String {
         outside: BTreeSet::new(),
         used: RefCell::default(),
         members: BTreeMap::new(),
+        numbers: if l.visual { BTreeMap::new() } else { numbers(s) },
     };
     for s in pr.sources() {
         pr.vars.insert(s.entry, t.locals(s));
@@ -233,6 +237,13 @@ impl<'a> Printer<'a> {
                 let _ = writeln!(o, "{}{d};{}", self.l.linkage(), if self.l.visual { format!("\n#pragma intrinsic({n})") } else { String::new() });
             }
         }
+        if named.remove(crate::idioms::SWAP) && !self.l.attributes {
+            let _ = writeln!(o, "unsigned long _byteswap_ulong(unsigned long);\nunsigned {0} _byteswap_uint64(unsigned {0});", self.l.long);
+        }
+        let [high, whole] = crate::idioms::HIGH;
+        if (named.remove(high) | named.remove(whole)) && !self.l.attributes {
+            let _ = writeln!(o, "{0} __mulh({0}, {0});\nunsigned {0} __umulh(unsigned {0}, unsigned {0});", self.l.long);
+        }
         for n in named.iter().filter(|n| !KNOWN.iter().any(|k| k.0 == **n)) {
             let two = matches!(*n, "pow" | "atan2" | "fmod");
             let _ = writeln!(o, "{}double {n}(double{});", self.l.linkage(), if two { ", double" } else { "" });
@@ -249,7 +260,10 @@ impl<'a> Printer<'a> {
             );
         }
         for g in &data {
-            let _ = writeln!(o, "extern char DAT_{g:08x}[];");
+            let _ = match self.numbers.get(g) {
+                Some((t, one)) => writeln!(o, "extern {} DAT_{g:08x}{};", self.l.name(*t), if *one { "" } else { "[]" }),
+                None => writeln!(o, "extern char DAT_{g:08x}[];"),
+            };
         }
         self.named.borrow_mut().extend(self.made.values().map(|m| m.2.clone()));
         // What an object's class has besides its size and its end.
@@ -278,20 +292,31 @@ impl<'a> Printer<'a> {
             let _ = writeln!(o, "{a}");
         }
         let several = |k: u32| decls.keys().filter(|d| d.0 == k).count() > 1;
+        let mut said: BTreeSet<u32> = BTreeSet::new();
         for (key, c) in decls.iter().filter(|d| d.0.0 != self.s.entry) {
             let k = &key.0;
+            if let Some(f) = self.library(*k) {
+                if said.insert(*k) && !named.contains(f.name) {
+                    let (never, mut after) = if c.returns { ("", "") } else { self.l.never };
+                    if f.always && self.l.attributes {
+                        after = " __attribute__((const))";
+                    }
+                    let _ = writeln!(o, "{}{never}{}{after};", self.l.linkage(), self.spelled(f.text));
+                }
+                continue;
+            }
             // Without C++'s overloading, one that's called several ways says nothing of what it takes.
             if !self.l.plus && several(*k) {
                 if decls.keys().find(|d| d.0 == *k) == Some(key) {
                     // One that takes any number of arguments says so at every call.
                     let any = decls.iter().filter(|d| d.0.0 == *k).all(|d| d.1.varargs);
                     let first = self.args.get(key).and_then(|a| a.first()).map_or(String::new(), |t| format!("{}, ...", self.l.name(*t)));
-                    let _ = writeln!(o, "{} {}({});", self.l.name(c.gives), function_name(*k), if any { &first } else { "" });
+                    let _ = writeln!(o, "{} {}({});", self.given(*k, c.gives), self.called(*k), if any { &first } else { "" });
                 }
                 continue;
             }
             let types = self.args.get(key).cloned().unwrap_or_default();
-            let (gives, name) = (self.l.name(c.gives), function_name(*k));
+            let (gives, name) = (self.given(*k, c.gives), self.called(*k));
             match &c.who {
                 Who::At { member: true, .. } => {
                     let class = self.class(*k);
@@ -331,7 +356,10 @@ impl<'a> Printer<'a> {
         }
         let plain = |f: u32| decls.iter().any(|d| d.0.0 == f && matches!(d.1, Call { who: Who::At { member: false, .. } | Who::Import { .. }, .. }));
         for f in code.iter().filter(|f| !plain(**f) && **f != self.s.entry) {
-            let _ = writeln!(o, "{}void {}({});", self.linkage(*f), function_name(*f), if self.l.plus { "..." } else { "" });
+            let _ = match self.library(*f) {
+                Some(k) => writeln!(o, "{}{};", self.l.linkage(), self.spelled(k.text)),
+                None => writeln!(o, "{}void {}({});", self.linkage(*f), self.called(*f), if self.l.plus { "..." } else { "" }),
+            };
         }
         for (n, (k, types, gives)) in self.tables.iter().enumerate() {
             let _ = write!(o, "struct V{n} {{ ");
@@ -361,6 +389,58 @@ impl<'a> Printer<'a> {
             );
         }
         self.out = top + &o + &self.out;
+    }
+
+    /// What a library's function is, where the language is plain C and its own name can be used.
+    fn library(&self, at: u32) -> Option<Known> {
+        let n = self.p.names.get(&at).filter(|_| !self.l.visual)?;
+        let word = if self.l.wide { 8 } else { 4 };
+        known::known(n, word, word)
+    }
+
+    /// A function's own name when the program knows it, or one made from its address.
+    fn called(&self, at: u32) -> String {
+        let named = self.p.names.get(&at).filter(|_| !self.l.visual).map(|n| self.library(at).map_or(n.as_str(), |k| k.name));
+        let plain = |n: &&str| !n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        named.filter(plain).map_or_else(|| function_name(at), str::to_string)
+    }
+
+    /// A declaration with this compiler's names for what differs between them.
+    fn spelled(&self, text: &str) -> String {
+        text.replace("size_t", self.l.size).replace("time_t", if self.l.wide { self.l.long } else { "long" })
+    }
+
+    /// The address of the program's data.
+    fn data(&self, a: u32) -> String {
+        format!("{}DAT_{a:08x}", if self.numbers.get(&a).is_some_and(|n| n.1) { "&" } else { "" })
+    }
+
+    /// Data that's a number or one of a row, by its name.
+    fn one_of(&self, t: Ty, a: &Expr) -> Option<String> {
+        let (g, index, k) = in_data(a, t.size())?;
+        let (own, one) = *self.numbers.get(&g)?;
+        if own != t && !(own.size() == t.size() && !t.is_float()) {
+            return None;
+        }
+        let name = if own == t { format!("DAT_{g:08x}") } else { format!("(({} *){})", self.l.name(t), self.data(g)) };
+        Some(match index {
+            None if one && k == 0 && own == t => name,
+            None => format!("{name}[{k}]"),
+            Some(i) if k == 0 => format!("{name}[{}]", self.e(&i, 0)),
+            Some(i) => format!("{name}[{} {} {}]", self.e(&i, 9), if k < 0 { "-" } else { "+" }, k.abs()),
+        })
+    }
+
+    /// A pointer without what makes it a number.
+    fn bare(&self, e: &Expr) -> String {
+        match e {
+            Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && (x.is_address() || self.points(x).is_some()) => self.bare(x),
+            Expr::Var(v) => self.var(*v),
+            Expr::Text(s, _) => quoted(s),
+            Expr::Global(a) => self.data(*a),
+            Expr::Func(a) => self.called(*a),
+            e => self.tight(e),
+        }
     }
 
     fn layout(&self, l: usize) -> Option<&Layout> {
@@ -442,6 +522,7 @@ impl<'a> Printer<'a> {
             // What it was given last is given on.
             Expr::Cast(t, x) if t.size() == self.l.word().size() && !t.is_float() && self.points(x) == Some(l) => return self.ptr(x, l, rank),
             Expr::Var(v) if self.declared(*v) == Some(l) => return self.var(*v),
+            Expr::Call(c) if matches!(c.who, Who::At { at, .. } if self.gives(at, c.gives) == Some(l)) => return self.call(c),
             Expr::This if self.plain() && self.t.class(self.s.entry) == Some(l) => return "this".to_string(),
             Expr::Text(s, _) if self.star(l) == "char*" => return quoted(s),
             Expr::At(t, a) if t.size() == self.l.word().size() && !t.is_float() => {
@@ -459,7 +540,7 @@ impl<'a> Printer<'a> {
                 let own = format!("&{}", self.var(*v));
                 if self.layout(l).is_some_and(|l| l.name == o) { own } else { format!("({}){own}", self.star(l)) }
             }
-            Expr::Global(a) => format!("({})DAT_{a:08x}", self.star(l)),
+            Expr::Global(a) => format!("({}){}", self.star(l), self.data(*a)),
             Expr::Var(v) if !self.inside => format!("({}){}", self.star(l), self.var(*v)),
             _ => format!("({}){}", self.star(l), self.tight(e)),
         };
@@ -693,9 +774,27 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// What a value written as a pointer points to.
+    fn pointed(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Var(v) => self.declared(*v),
+            e if e.is_address() || self.ty(e).size() == self.l.word().size() && !self.ty(e).is_float() => self.points(e),
+            _ => None,
+        }
+    }
+
+    /// What a function gives a pointer to, where that's written.
+    fn gives(&self, at: u32, t: Ty) -> Option<usize> {
+        self.t.given(at).filter(|_| self.l.wide && t.size() == self.l.word().size() && !t.is_float())
+    }
+
+    fn given(&self, at: u32, t: Ty) -> String {
+        self.gives(at, t).map_or_else(|| self.l.name(t).to_string(), |l| self.star(l))
+    }
+
     fn function(&mut self) {
         let s = self.s;
-        let gives = self.l.name(s.gives.unwrap_or(Ty::Void));
+        let gives = self.given(s.entry, s.gives.unwrap_or(Ty::Void));
         let name = function_name(s.entry);
         let params: Vec<String> = s
             .params
@@ -911,7 +1010,7 @@ impl<'a> Printer<'a> {
                 self.line(depth, &t);
             }
             Stmt::Do(e) => {
-                let t = format!("{};", self.e(e, 0));
+                let t = if let Expr::Call(c) = e { self.call(c) + ";" } else { format!("{};", self.e(e, 0)) };
                 self.line(depth, &t);
             }
             Stmt::If(c, yes, no) => {
@@ -960,7 +1059,9 @@ impl<'a> Printer<'a> {
                 self.line(depth, &format!("return {c};"));
             }
             Stmt::Return(Some(e)) => {
-                let t = format!("return {};", self.as_type(e, self.s.gives.unwrap_or(INT)));
+                let gives = self.s.gives.unwrap_or(INT);
+                let value = self.gives(self.s.entry, gives).map_or_else(|| self.as_type(e, gives), |l| self.ptr(e, l, 0));
+                let t = format!("return {value};");
                 self.line(depth, &t);
             }
             Stmt::Goto(l) => self.line(depth, &format!("goto L{l:x};")),
@@ -989,6 +1090,12 @@ impl<'a> Printer<'a> {
     /// An expression where a type is wanted: bits that are a number of the other kind are read so.
     fn as_type(&self, e: &Expr, t: Ty) -> String {
         match (e, t) {
+            (Expr::Num(v, _), Ty::Float(8)) if !self.l.visual => real(f64::from_bits(*v as u64), 8),
+            (Expr::At(Ty::Int(8, _), a), Ty::Float(8)) => self.at(Ty::Float(8), a),
+            (Expr::Real(v, 8), Ty::Int(8, _)) if !self.l.visual => self.l.number(v.to_bits() as i64, t),
+            (Expr::At(Ty::Float(8), a), Ty::Int(8, _)) if !self.l.visual => self.at(t, a),
+            (Expr::Var(_), Ty::Int(8, _)) if !self.l.visual && self.ty(e) == Ty::Float(8) => format!("*({} *)&{}", self.l.long, self.e(e, 20)),
+            (Expr::Var(_), Ty::Float(8)) if matches!(self.ty(e), Ty::Int(8, _)) => format!("*(double *)&{}", self.e(e, 20)),
             (Expr::Num(v, _), Ty::Float(4)) => real(f64::from(f32::from_bits(*v as u32)), 4),
             (Expr::At(Ty::Int(4, _), a), Ty::Float(4)) => self.at(Ty::Float(4), a),
             (Expr::Real(v, 4), Ty::Int(..)) => format!("0x{:x}", (*v as f32).to_bits()),
@@ -1011,6 +1118,9 @@ impl<'a> Printer<'a> {
     }
 
     fn at(&self, t: Ty, a: &Expr) -> String {
+        if let Some(s) = self.one_of(t, a) {
+            return s;
+        }
         if let Expr::Local(v, 0) = a
             && self.is_param(*v)
             && t == if self.l.visual { INT } else { self.s.vars.get(*v).map_or(INT, |s| s.ty) }
@@ -1033,8 +1143,8 @@ impl<'a> Printer<'a> {
             Expr::Num(v, t) => wrap(self.l.number(*v, *t), if *v < 0 { 11 } else { 20 }),
             Expr::Real(v, n) => wrap(real(*v, *n), if *v < 0.0 { 11 } else { 20 }),
             Expr::Text(s, _) => wrap(format!("({word}){}", quoted(s)), 11),
-            Expr::Global(a) => wrap(format!("({word})DAT_{a:08x}"), 11),
-            Expr::Func(a) => wrap(format!("({word}){}", function_name(*a)), 11),
+            Expr::Global(a) => wrap(format!("({word}){}", self.data(*a)), 11),
+            Expr::Func(a) => wrap(format!("({word}){}", self.called(*a)), 11),
             Expr::Var(v) if self.inside && self.s.vars.get(*v).is_some_and(|s| s.role == Role::Param(0)) => wrap("(int)this".to_string(), 11),
             Expr::Var(v) if self.declared(*v).is_some() => wrap(format!("({word}){}", self.var(*v)), 11),
             Expr::Var(v) => self.var(*v),
@@ -1067,19 +1177,34 @@ impl<'a> Printer<'a> {
                 };
                 wrap(format!("{s}{}", self.tight(a)), 11)
             }
+            // Addresses are compared as what they are: a compiler takes two for seldom the same.
+            Expr::Bin(o @ (Bin::Eq | Bin::Ne), a, b)
+                if self.l.wide && let Some(l) = self.pointed(a).or_else(|| self.pointed(b)) =>
+            {
+                let r = o.rank();
+                // GCC compares memory with a register, but for what's made another type first.
+                let one = |e: &Expr, first: bool, r: u8| match e {
+                    Expr::At(_, a) if first && self.points(e) != Some(l) => format!("*({}*)({word} *){}", self.star(l), self.tight(a)),
+                    Expr::At(_, a) if !first => format!("({})*({word} *){}", self.star(l), self.tight(a)),
+                    e => self.ptr(e, l, r),
+                };
+                wrap(format!("{} {} {}", one(a, true, r), o.text(), one(b, false, r + 1)), r)
+            }
             Expr::Bin(o, a, b) => {
                 let r = o.rank();
                 // A floating-point side makes the other one that too.
                 let (ta, tb) = (self.ty(a), self.ty(b));
                 let side = |x: &Expr, own: Ty, other: Ty, r: u8| {
                     if other.is_float() && !own.is_float() && matches!(x, Expr::Num(..) | Expr::At(..) | Expr::Var(_)) {
-                        self.as_type(x, Ty::Float(4))
+                        self.as_type(x, if self.l.visual { Ty::Float(4) } else { Ty::Float(own.size().max(4)) })
                     } else {
                         self.e(x, r)
                     }
                 };
                 wrap(format!("{} {} {}", side(a, ta, tb, r), o.text(), side(b, tb, ta, r + 1)), r)
             }
+            // It only says what the type is.
+            Expr::Cast(t, a) if !self.l.visual && t.is_float() && self.ty(a) == *t => self.e(a, rank),
             // An address is written as this number anyway.
             Expr::Cast(t, a) if self.l.wide && *t == self.l.word() && a.is_address() => self.e(a, rank),
             Expr::Cast(t, a) => wrap(format!("({}){}", self.l.name(*t), self.tight(a)), 11),
@@ -1095,7 +1220,12 @@ impl<'a> Printer<'a> {
                 wrap(s, own)
             }
             Expr::Choose(c, a, b) => wrap(format!("{} ? {} : {}", self.e(c, 1), self.e(a, 1), self.e(b, 0)), 0),
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => match &c.who {
+                Who::At { at, .. } if self.library(*at).is_some_and(|k| matches!(k.gives, What::Pointer(_))) || self.gives(*at, c.gives).is_some() => {
+                    wrap(format!("({word}){}", self.call(c)), 11)
+                }
+                _ => self.call(c),
+            },
         }
     }
 
@@ -1106,7 +1236,14 @@ impl<'a> Printer<'a> {
     /// What a call passes, from one argument on.
     fn passed(&self, c: &Call, made: bool, from: usize) -> String {
         let types = key(&c.who).and_then(|k| if made { self.made.get(&k).map(|m| &m.1) } else { self.args.get(&(k, c.args.len())) });
+        let library = if let Who::At { at, .. } = &c.who { self.library(*at) } else { None };
         let one = |k: usize, a: &Expr| {
+            match library.as_ref().and_then(|l| l.params.get(k)) {
+                Some(What::Pointer(t)) => return format!("({t}){}", if self.ty(a).is_float() { self.as_type(a, self.l.word()) } else { self.bare(a) }),
+                Some(What::Int(n)) => return self.as_type(a, Ty::Int(*n, true)),
+                Some(What::Real(n)) => return self.as_type(a, Ty::Float(*n)),
+                _ => {}
+            }
             if let (Who::At { at, .. }, false, false) = (&c.who, made, c.varargs)
                 && let Some(l) = self.arg(*at, k, types.and_then(|t| t.get(k)).copied().unwrap_or(INT))
             {
@@ -1146,7 +1283,7 @@ impl<'a> Printer<'a> {
                 };
                 format!("{}{}({})", if object == "this" { String::new() } else { format!("{object}->") }, function_name(*at), args(1))
             }
-            Who::At { at, .. } => format!("{}({})", function_name(*at), args(0)),
+            Who::At { at, .. } => format!("{}({})", self.called(*at), args(0)),
             Who::Import { at, .. } => format!("{}({})", self.import(*at), args(0)),
             Who::Virtual(k) => {
                 let types: Vec<Ty> = c.args.iter().skip(1).map(|a| self.arg_type(a)).collect();
@@ -1156,6 +1293,25 @@ impl<'a> Printer<'a> {
             Who::Pointer { at, stdcall } => {
                 let types: Vec<&str> = c.args.iter().map(|a| self.l.name(self.arg_type(a))).collect();
                 format!("(({} ({}*)({})){})({})", self.l.name(c.gives), how(false, *stdcall), types.join(", "), self.tight(at), args(0))
+            }
+            Who::Named(n) if crate::idioms::HIGH.contains(n) => {
+                let sign = if *n == crate::idioms::HIGH[0] { "" } else { "unsigned " };
+                match &c.args[..] {
+                    [a, b] if self.l.attributes => {
+                        let one = |x: &Expr| format!("({sign}__int128)({sign}{}){}", self.l.long, self.tight(x));
+                        format!("({sign}{})({} * {} >> 64)", self.l.long, one(a), one(b))
+                    }
+                    _ => format!("__{n}({})", args(0)),
+                }
+            }
+            Who::Named(crate::idioms::SWAP) => {
+                let name = match (self.l.attributes, c.gives.size()) {
+                    (true, 8) => "__builtin_bswap64",
+                    (true, _) => "__builtin_bswap32",
+                    (false, 8) => "_byteswap_uint64",
+                    (false, _) => "_byteswap_ulong",
+                };
+                format!("{name}({})", args(0))
             }
             Who::Named(n) => format!("{n}({})", args(0)),
             Who::New { at, .. } => {
@@ -1174,6 +1330,76 @@ impl<'a> Printer<'a> {
             }
         }
     }
+}
+
+/// An address in the program's data: whose, how many numbers of `size` bytes on as something says,
+/// and how many more.
+fn in_data(a: &Expr, size: u32) -> Option<(u32, Option<Expr>, i64)> {
+    let mut parts = Vec::new();
+    let mut todo = vec![(a, false)];
+    while let Some((e, minus)) = todo.pop() {
+        match e {
+            Expr::Bin(Bin::Add, x, y) => todo.extend([(&**x, minus), (&**y, minus)]),
+            Expr::Bin(Bin::Sub, x, y) if matches!(**y, Expr::Num(..)) => todo.extend([(&**x, minus), (&**y, !minus)]),
+            Expr::Cast(Ty::Int(4 | 8, _), x) if x.is_address() => todo.push((x, minus)),
+            e => parts.push((e, minus)),
+        }
+    }
+    let (mut whose, mut index, mut past) = (None, None, 0i64);
+    for (e, minus) in parts {
+        match e {
+            Expr::Global(g) if whose.is_none() => whose = Some(*g),
+            Expr::Num(n, _) => past += if minus { -n } else { *n },
+            Expr::Bin(Bin::Mul, x, n) if index.is_none() && !minus && matches!(**n, Expr::Num(n, _) if n == i64::from(size)) => {
+                // An index is as wide as it was before it was put in an address.
+                index = Some(match &**x {
+                    Expr::Cast(Ty::Int(8, true), y) if !matches!(**y, Expr::Num(..)) => (**y).clone(),
+                    x => x.clone(),
+                });
+            }
+            Expr::Cast(Ty::Int(8, true), x) if size == 1 && index.is_none() && !minus => index = Some((**x).clone()),
+            _ => return None,
+        }
+    }
+    (past % i64::from(size.max(1)) == 0).then_some(())?;
+    Some((whose?, index, past / i64::from(size.max(1))))
+}
+
+/// The data an address is in, whatever is added to where it starts.
+fn within(a: &Expr) -> Option<u32> {
+    match a {
+        Expr::Global(g) => Some(*g),
+        Expr::At(..) | Expr::Call(_) => None,
+        a => a.parts().into_iter().find_map(within),
+    }
+}
+
+/// The data a function looks at only as numbers of one kind.
+fn numbers(s: &Source) -> BTreeMap<u32, (Ty, bool)> {
+    let mut out: BTreeMap<u32, Option<(Ty, bool)>> = BTreeMap::new();
+    let mut note = |t: Ty, a: &Expr| {
+        let Some(g) = within(a) else { return };
+        let one = in_data(a, t.size()).map(|(_, i, k)| (t, i.is_none() && k == 0));
+        out.entry(g)
+            .and_modify(|have| {
+                *have = match (*have, one) {
+                    (Some((x, p)), Some((y, q))) if x.size() == y.size() && x.is_float() == y.is_float() => Some((x, p && q)),
+                    _ => None,
+                }
+            })
+            .or_insert(one);
+    };
+    each_expr(&s.body, &mut |e| {
+        if let Expr::At(t, a) = e {
+            note(*t, a);
+        }
+    });
+    each_stmt(&s.body, &mut |x| match x {
+        Stmt::Store(t, a, ..) => note(*t, a),
+        Stmt::CopyAll(_, a, b) => [a, b].into_iter().for_each(|x| note(Ty::Void, x)),
+        _ => {}
+    });
+    out.into_iter().filter_map(|(g, x)| Some((g, x.filter(|x| x.0.size() > 0)?))).collect()
 }
 
 /// The variables a list needs declared: those a constructor in it has for itself aren't.

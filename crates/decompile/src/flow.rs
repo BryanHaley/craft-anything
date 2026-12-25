@@ -145,6 +145,17 @@ impl Code {
                 c.ops.push(Op { addr: u64::from(at), code: OpCode::Copy, out: None, ins: vec![nothing] });
             }
         }
+        // A jump out of the function under a condition is one to a place that only goes on there.
+        let mut away: BTreeMap<u32, usize> = BTreeMap::new();
+        for k in 0..c.ops.len() {
+            let Some(v) = c.ops[k].ins.first().copied().filter(|v| v.space != Space::Const && c.ops[k].code == OpCode::BranchConditional) else { continue };
+            let to = v.offset as u32;
+            if (to < f.entry || to >= f.end) && !first.contains_key(&to) && !away.contains_key(&to) {
+                away.insert(to, c.ops.len());
+                each.push((c.ops.len(), 0));
+                c.ops.push(Op { addr: c.ops[k].addr + 1, code: OpCode::Branch, out: None, ins: vec![v] });
+            }
+        }
         // The end of the instruction an operation is in, as a place in the list and an address.
         let ends = |k: usize| -> (usize, u32) {
             let i = each.partition_point(|a| a.0 <= k) - 1;
@@ -169,7 +180,7 @@ impl Code {
         for (k, o) in c.ops.iter().enumerate() {
             let go = match o.code {
                 OpCode::Branch => to(k).map_or_else(|a| Go::Out(Some(a)), Go::To),
-                OpCode::BranchConditional => match (to(k), next(k)) {
+                OpCode::BranchConditional => match (to(k).or_else(|a| away.get(&a).copied().ok_or(a)), next(k)) {
                     (Ok(a), Some(b)) => Go::If(a, b),
                     _ => Go::Stop,
                 },

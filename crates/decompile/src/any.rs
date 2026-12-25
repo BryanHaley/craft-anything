@@ -5,19 +5,54 @@ use crate::abi::abi;
 use crate::field::{Form, Order};
 use crate::flow::Code;
 use crate::front::Front;
+use crate::known::known;
 use crate::laid::{Fix, Laid};
 use crate::language::Language;
 use crate::pcode::{Lifter, OpCode, processor};
 use crate::program::{Function, Program};
 use crate::score::address_in;
-use crate::shape::Shapes;
+use crate::shape::{Proto, Shapes};
 use crate::tree::Source;
 use crate::types::Types;
 use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a compiler does with the flags it's given, where that decides what its code came from.
+#[derive(Debug, Clone, Copy)]
+pub struct Habits {
+    /// Puts a loop's test at its end, and leaves out the first one where that's sure to hold.
+    pub rotates: bool,
+    /// Keeps every variable on the stack, where each statement reads it again.
+    pub memory: bool,
+    /// The first variable a function declares gets the highest place there.
+    pub downwards: bool,
+    /// Looks at a function of the same file before it writes a call of it.
+    pub looks: bool,
+}
+
+impl Default for Habits {
+    fn default() -> Self {
+        Self { rotates: true, memory: false, downwards: true, looks: false }
+    }
+}
+
+impl Habits {
+    /// By the flags of a compiler of some family. The last level is the one that counts.
+    pub fn of(family: &str, flags: &[String]) -> Self {
+        let level = |f: &String| f.strip_prefix(['-', '/'])?.strip_prefix('O').filter(|l| !l.starts_with(['y', 'i', 'b', 'p'])).map(str::to_string);
+        let last = flags.iter().filter_map(level).next_back().unwrap_or_default();
+        let last = last.as_str();
+        let none = match family {
+            "msvc" => matches!(last, "" | "d"),
+            _ => matches!(last, "" | "0") && !flags.iter().any(|f| f == "-O"),
+        };
+        Self { rotates: !none, memory: none, looks: !none && family.contains("gcc"), ..Self::default() }
+    }
+}
+
 #[derive(Debug)]
 pub struct Any {
+    pub habits: Habits,
     pub laid: Laid,
     pub program: Program,
     pub language: Language,
@@ -58,8 +93,15 @@ pub fn lifter(name: &str) -> Option<Lifter> {
 
 impl Any {
     pub fn new(laid: Laid, convention: Option<&str>, language: Language, lifter: &Lifter) -> Option<Self> {
+        Self::made_by(laid, convention, language, Habits::default(), lifter)
+    }
+
+    /// The same, where it's known what its compiler does with the flags it was given.
+    pub fn made_by(laid: Laid, convention: Option<&str>, language: Language, habits: Habits, lifter: &Lifter) -> Option<Self> {
         let usual = if laid.coff && laid.processor == "x64" { "x64-windows" } else { mode(&laid) };
-        let front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        let mut front = Front::new(abi(convention.unwrap_or(usual))?, lifter, laid.gp)?;
+        front.memory = habits.memory;
+        front.downwards = habits.downwards;
         let functions: BTreeMap<u32, Function> = laid
             .functions
             .iter()
@@ -95,12 +137,16 @@ impl Any {
             }
             program.never.extend(more);
         }
-        let protos = front.protos(&program, &BTreeMap::new(), lifter);
+        program.spoils = spoils(&program, lifter);
+        let library = |(a, n): (&u32, &String)| Some((*a, front.proto(&known(n, front.long(), front.abi.word)?, !program.never.contains(a))));
+        let library: BTreeMap<u32, Proto> = program.names.iter().filter_map(library).collect();
+        let protos = front.protos(&program, &library, lifter);
         let shapes = Shapes { protos, ..Shapes::default() };
-        Some(Self { laid, program, language: Language { wide, ..language }, front, shapes })
+        Some(Self { habits, laid, program, language: Language { wide, ..language }, front, shapes })
     }
 
-    fn source(&self, entry: u32, lifter: &Lifter) -> Result<Source, String> {
+    /// A function's source, and the functions its compiler looked at for it.
+    fn source(&self, entry: u32, lifter: &Lifter) -> Result<(Source, BTreeSet<u32>), String> {
         let f = self.program.functions.get(&entry).ok_or("not a function")?;
         let built = self.front.build(&self.program, f, &self.shapes.protos, lifter).ok_or("its code can't be followed")?;
         if let Some(why) = built.odd {
@@ -109,18 +155,37 @@ impl Any {
         let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
+        crate::frames::scalars(&mut source);
+        if self.habits.memory {
+            let own = crate::frames::temporaries(&source);
+            crate::frames::joined(&mut source, &|v| own[v]);
+        }
+        crate::loops::rotate(&mut source, self.habits.rotates);
         shape_up(&mut source, &[]);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
-        Ok(source)
+        Ok((source, built.known))
     }
 
     /// Every function's source.
     pub fn decompile(&self, lifter: &Lifter) -> Vec<Written> {
-        let all: Vec<(u32, Result<Source, String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
-        let sources: Vec<Source> = all.iter().filter_map(|s| s.1.as_ref().ok().cloned()).collect();
+        let all: Vec<(u32, Result<(Source, BTreeSet<u32>), String>)> = self.program.functions.keys().map(|e| (*e, self.source(*e, lifter))).collect();
+        let sources: Vec<Source> = all.iter().filter_map(|s| Some(s.1.as_ref().ok()?.0.clone())).collect();
         let types = Types::of(&self.program, &sources);
-        all.into_iter().map(|(entry, s)| Written { entry, text: s.map(|s| crate::print::print_in(&self.program, &types, &s, &self.language)) }).collect()
+        let print = |s: &Source| crate::print::print_in(&self.program, &types, s, &self.language);
+        let texts: BTreeMap<u32, String> = sources.iter().map(|s| (s.entry, print(s))).collect();
+        let whole = |entry: u32, known: &BTreeSet<u32>| {
+            let text = texts.get(&entry).cloned().unwrap_or_default();
+            let with: Vec<(u32, &str)> = known.iter().filter(|e| **e != entry).filter_map(|e| Some((*e, texts.get(e)?.as_str()))).collect();
+            if self.habits.looks && !with.is_empty() { crate::beside::with(&text, &with) } else { text }
+        };
+        all.into_iter().map(|(entry, s)| Written { entry, text: s.map(|(_, known)| whole(entry, &known)) }).collect()
+    }
+
+    /// The function a call in what was made goes to, as the original has it, where the linker has
+    /// nothing to do with it.
+    fn called(made: &Laid, to: u32) -> Option<u32> {
+        made.functions.iter().filter(|f| f.at == to).find_map(|f| address_in(&f.name))
     }
 
     /// Each instruction's address and length.
@@ -148,10 +213,20 @@ impl Any {
                 x.form.write(order, &mut code, k as usize, entry + k, to, self.laid.gp);
             }
         }
+        // Calls within a file are already filled in.
+        for (a, len, to) in away(&ours, made, at) {
+            if made.processor.starts_with('x') && len >= 5 && !made.fixes.contains_key(&(a + len - 4)) {
+                let there = Self::called(made, to);
+                known &= there.is_some();
+                if let (Some(t), Some(b)) = (there, code.get_mut((a - at + len - 4) as usize..(a - at + len) as usize)) {
+                    b.copy_from_slice(&t.wrapping_sub(entry + a - at + len).to_le_bytes());
+                }
+            }
+        }
         let long = code.len().min(original.len());
         let exact = known && code[..long] == original[..long] && padding(&code[long..]) && padding(&original[long..]);
-        let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)));
-        let b = tokens(&self.laid, entry, &theirs, &|k| self.laid.fixes.get(&(entry + k)).map(|x| u64::from(x.to())));
+        let a = tokens(made, at, &ours, &|k| goes.get(&k).copied().flatten().map(u64::from).or(Some(u64::MAX)), &|t| Self::called(made, t));
+        let b = tokens(&self.laid, entry, &theirs, &|k| self.laid.fixes.get(&(entry + k)).map(|x| u64::from(x.to())), &Some);
         let share = if a.is_empty() && b.is_empty() { 0.0 } else { 2.0 * common(&a, &b) as f64 / (a.len() + b.len()) as f64 };
         Some(Near { exact, instructions: b.len(), share })
     }
@@ -186,6 +261,45 @@ impl Any {
     }
 }
 
+/// Which registers each function changes, itself or by what it calls, where all of that can be seen.
+fn spoils(p: &Program, lifter: &Lifter) -> BTreeMap<u32, BTreeSet<u32>> {
+    let (mut out, mut calls) = (BTreeMap::new(), BTreeMap::new());
+    for (e, f) in &p.functions {
+        let Some(c) = Code::read(&p.image, f, &BTreeMap::new(), &p.never, lifter) else { continue };
+        let (mut set, mut to, mut seen) = (BTreeSet::new(), BTreeSet::new(), c.strings.is_empty());
+        for o in &c.ops {
+            if let Some(v) = o.out.filter(|v| v.space == crate::pcode::Space::Register) {
+                set.extend((v.offset as u32..v.offset as u32 + v.size).step_by(4));
+            }
+            let there = o.ins.first().map(|v| v.offset as u32);
+            match o.code {
+                OpCode::Call => to.extend(there),
+                OpCode::Branch if !o.ins[0].is_constant() && there.is_some_and(|a| a < f.entry || a >= f.end) => to.extend(there),
+                OpCode::CallIndirect | OpCode::BranchIndirect | OpCode::Pseudo(_) => seen = false,
+                _ => {}
+            }
+        }
+        if seen {
+            out.insert(*e, set);
+            calls.insert(*e, to);
+        }
+    }
+    loop {
+        let before: usize = out.values().map(BTreeSet::len).sum::<usize>() + out.len();
+        let unseen: Vec<u32> = out.keys().filter(|e| calls[*e].iter().any(|t| !out.contains_key(t))).copied().collect();
+        for e in unseen {
+            out.remove(&e);
+        }
+        for e in out.keys().copied().collect::<Vec<_>>() {
+            let more: Vec<u32> = calls[&e].iter().filter_map(|t| out.get(t)).flatten().copied().collect();
+            out.entry(e).or_default().extend(more);
+        }
+        if before == out.values().map(BTreeSet::len).sum::<usize>() + out.len() {
+            return out;
+        }
+    }
+}
+
 /// How far the end of the instruction around an address is from it.
 fn past(c: &Code, a: u32) -> u32 {
     c.instructions.range(..=a).next_back().map_or(0, |(i, n)| (i + n).saturating_sub(a))
@@ -196,10 +310,23 @@ fn padding(b: &[u8]) -> bool {
     b.iter().all(|x| matches!(x, 0 | 0x90 | 0xcc)) || b.starts_with(&[0x66]) || b.starts_with(&[0x0f, 0x1f]) || b.starts_with(&[0x2e]) || b.starts_with(&[0x8d])
 }
 
+/// The calls and jumps out of a function to another by its address: where each is, how long it is
+/// and where it goes.
+fn away(c: &Code, l: &Laid, at: u32) -> Vec<(u32, u32, u32)> {
+    let end = at + l.extent(at);
+    let far = |o: &&crate::pcode::Op| {
+        matches!(o.code, OpCode::Call | OpCode::Branch | OpCode::BranchConditional)
+            && o.ins.first().is_some_and(|v| !v.is_constant() && !(at..end).contains(&(v.offset as u32)))
+    };
+    let one = |o: &crate::pcode::Op| Some((o.addr as u32, *c.instructions.get(&(o.addr as u32))?, o.ins[0].offset as u32));
+    c.ops.iter().filter(far).filter_map(one).collect()
+}
+
 /// Each instruction in a form two functions' can be compared in: a jump inside the function says
 /// only what kind it is.
-fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>) -> Vec<Vec<u8>> {
+fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>, own: &dyn Fn(u32) -> Option<u32>) -> Vec<Vec<u8>> {
     let order = Order { big: l.image.big };
+    let calls: BTreeMap<u32, u32> = if l.processor.starts_with('x') { away(c, l, at).into_iter().map(|(a, _, t)| (a, t)).collect() } else { BTreeMap::new() };
     let mut kinds: BTreeMap<u32, String> = BTreeMap::new();
     let end = at + l.extent(at);
     for o in &c.ops {
@@ -219,6 +346,14 @@ fn tokens(l: &Laid, at: u32, c: &Code, to: &dyn Fn(u32) -> Option<u64>) -> Vec<V
                 return Some(k.into_bytes());
             }
             let mut b = l.image.from(*a)?.get(..*n as usize)?.to_vec();
+            if l.fixes.range(*a..a + n).next().is_none()
+                && *n >= 5
+                && let Some(t) = calls.get(a)
+            {
+                b.truncate(*n as usize - 4);
+                b.extend([0; 4]);
+                b.extend(own(*t).map_or(u64::MAX, u64::from).to_le_bytes());
+            }
             for (p, x) in l.fixes.range(*a..a + n) {
                 let (k, w) = ((p - a) as usize, x.form.bytes());
                 if let Some(v) = order.get(&b, k, w) {

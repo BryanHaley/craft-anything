@@ -2,7 +2,7 @@
 //! and flags, and compare: `samples <manifest.json> <out folder> "<flags>" <sample>...`.
 //! `-I` for the samples' own headers may be among the flags; the result is compiled without it.
 
-use craft_anything_decompile::any::{Any, Near, lifter, mode};
+use craft_anything_decompile::any::{Any, Habits, Near, lifter, mode};
 use craft_anything_decompile::laid::{self, Laid};
 use craft_anything_decompile::language::{Language, PLAIN};
 use craft_anything_decompile::maker::{Maker, Unit};
@@ -40,12 +40,14 @@ fn one(maker: &Maker, original: &Laid, flags: &[String], out: &Path) -> Vec<Done
     } else {
         ("", "")
     };
+    let attributes = never.1.contains("attribute");
     let language = if maker.int64 {
-        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, ..PLAIN }
+        Language { long: "__int64", unsigned_long: "unsigned __int64", suffix: "i64", size, never, attributes, ..PLAIN }
     } else {
-        Language { size, never, ..PLAIN }
+        Language { size, never, attributes, ..PLAIN }
     };
-    let Some(any) = Any::new(original.clone().stripped(), maker.abi.as_deref(), language, &l) else { return failed("no calling convention") };
+    let habits = Habits::of(&maker.family, flags);
+    let Some(any) = Any::made_by(original.clone().stripped(), maker.abi.as_deref(), language, habits, &l) else { return failed("no calling convention") };
     let written = any.decompile(&l);
     let units: Vec<Unit> = written.iter().filter_map(|w| Some(Unit { text: w.text.clone().ok()?, cpp: false })).collect();
     let mut made = maker.compile(&units, flags, &out.join("work")).into_iter();

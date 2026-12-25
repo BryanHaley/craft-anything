@@ -33,6 +33,9 @@ pub struct Program {
     pub names: BTreeMap<u32, String>,
     /// Exception tables, by the address of the handler that names them.
     pub exceptions: BTreeMap<u32, ExceptionTable>,
+    /// Every register a function and all it calls change, by its bytes, for those where that's
+    /// known: a compiler that sees it keeps values in the others over a call.
+    pub spoils: BTreeMap<u32, BTreeSet<u32>>,
 }
 
 /// Visual C++'s table of what to destroy, and what to catch, in one function.

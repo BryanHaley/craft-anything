@@ -196,6 +196,12 @@ fn mask(size: u32) -> u64 {
     if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 }
 }
 
+impl Varnode {
+    pub fn is_constant(&self) -> bool {
+        self.space == Space::Const
+    }
+}
+
 /// `v`'s low `size` bytes as a signed number.
 pub fn signed(v: u64, size: u32) -> i64 {
     if size == 0 || size >= 8 {
