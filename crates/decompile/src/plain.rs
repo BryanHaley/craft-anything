@@ -42,6 +42,25 @@ pub fn returns(r: &mut Raised, copied: &BTreeSet<usize>) {
     }
 }
 
+/// What's to be done on the way to a `switch`'s case gets a block of its own there.
+pub fn cases(r: &mut Raised) {
+    let mut ways: Vec<(usize, usize)> = r.edges.keys().copied().filter(|(a, _)| matches!(r.blocks[*a].out, Out::Switch(..))).collect();
+    ways.sort_unstable();
+    for (a, t) in ways {
+        let Some(body) = r.edges.remove(&(a, t)) else { continue };
+        let new = r.blocks.len();
+        r.blocks.push(Piece { start: r.blocks[t].start, body, out: Out::To(t), preds: vec![a] });
+        if let Out::Switch(_, to) = &mut r.blocks[a].out {
+            to.iter_mut().filter(|x| **x == t).for_each(|x| *x = new);
+        }
+        for p in &mut r.blocks[t].preds {
+            if *p == a {
+                *p = new;
+            }
+        }
+    }
+}
+
 /// Take out branches with nothing in them.
 pub fn empties(body: &mut Vec<Stmt>) {
     each_body_mut(body, &mut |b| {

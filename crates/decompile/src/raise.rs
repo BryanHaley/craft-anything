@@ -1463,6 +1463,9 @@ impl<'a> Raise<'a> {
             // What the blocks after this one expect in their variables.
             let mut ways: Vec<(usize, Vec<(Var, Expr)>)> = Vec::new();
             for t in &block.succs {
+                if self.s.code.is_empty() && ways.iter().any(|w| w.0 == *t) {
+                    continue;
+                }
                 let next = &self.s.blocks[*t];
                 let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
                 let mut sets = Vec::new();

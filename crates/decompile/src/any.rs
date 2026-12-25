@@ -110,6 +110,7 @@ impl Any {
             return Err(why);
         }
         let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { again: true, ..CHOICES }, None);
+        plain::cases(&mut raised);
         plain::returns(&mut raised, &built.copied);
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
