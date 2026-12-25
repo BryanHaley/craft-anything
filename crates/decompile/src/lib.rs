@@ -21,6 +21,7 @@ pub mod moves;
 pub mod narrow;
 pub mod object;
 pub mod pcode;
+pub mod plain;
 pub mod print;
 pub mod program;
 pub mod raise;
@@ -125,7 +126,7 @@ impl Destructors {
 
 use raise::Choices;
 
-const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true };
+const CHOICES: Choices = Choices { gives: None, repeat: false, pointers: true, structures: true, object: true, table: true, again: false };
 
 const LEAKS: &str = "memory given back when a constructor fails";
 

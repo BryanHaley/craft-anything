@@ -61,7 +61,7 @@ pub struct Built {
     /// Blocks that end by going on in another function.
     tails: BTreeSet<usize>,
     /// Blocks whose last change of the result's register only put another's value there.
-    copied: BTreeSet<usize>,
+    pub copied: BTreeSet<usize>,
 }
 
 fn inside(x: &Reg, r: u32) -> bool {
@@ -181,6 +181,7 @@ impl Front {
                 self.keep_result(&mut out.ssa, wider(out.gives, known));
                 crate::copies::join(&mut out.ssa);
                 crate::narrow::narrow(&mut out.ssa);
+                counted(&mut out.ssa);
                 return Some(out);
             }
         }
@@ -494,6 +495,46 @@ impl Front {
             }
         }
         out
+    }
+}
+
+/// Flags a subtraction leaves besides its result compare the result: `if (--n == 0)`.
+fn counted(s: &mut Ssa) {
+    let live = s.live();
+    let mut subs: HashMap<u32, Id> = HashMap::new();
+    for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        if n.kind == Kind::Op(OpCode::Int(IntOp::Subtract)) && s.resolve(k as Id) == k as Id {
+            subs.insert(n.addr, k as Id);
+        }
+    }
+    let same = |a: Id, b: Id| s.resolve(a) == s.resolve(b) || s.constant(a).is_some() && s.constant(a) == s.constant(b);
+    let mut found = Vec::new();
+    for (k, n) in s.nodes.iter().enumerate().filter(|(k, _)| live[*k]) {
+        let Some(sub) = subs.get(&n.addr).copied().filter(|x| *x != k as Id) else { continue };
+        let of = &s.nodes[sub as usize];
+        if n.ins.len() != 2 || !(0..2).all(|j| same(n.ins[j], of.ins[j])) {
+            continue;
+        }
+        // Something other than this instruction's own flags needs the difference.
+        let wanted = |u: &crate::ssa::Node| u.addr != of.addr && u.ins.iter().any(|i| s.resolve(*i) == sub);
+        let kept = s.nodes.iter().enumerate().any(|(j, u)| live[j] && wanted(u));
+        let given = s.blocks.iter().any(|b| matches!(b.end, End::Return { eax, edx, .. } if s.resolve(eax) == sub || s.resolve(edx) == sub));
+        if !kept && !given {
+            continue;
+        }
+        match n.kind {
+            Kind::Op(op @ OpCode::Int(IntOp::Equal | IntOp::NotEqual)) => found.push((k, sub, op)),
+            // Counted down past zero, which is found by the borrow.
+            Kind::Op(OpCode::Int(IntOp::LessThan(IntSign::Unsigned))) if s.constant(n.ins[1]) == Some(1) => {
+                found.push((k, sub, OpCode::Int(IntOp::LessThan(IntSign::Signed))));
+            }
+            _ => {}
+        }
+    }
+    for (k, sub, op) in found {
+        let zero = s.number(0, s.node(sub).size, k as Id);
+        s.nodes[k].kind = Kind::Op(op);
+        s.nodes[k].ins = vec![sub, zero];
     }
 }
 

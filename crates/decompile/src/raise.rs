@@ -34,6 +34,8 @@ pub struct Choices {
     pub object: bool,
     /// Its class has virtual functions, when it looks like a constructor or destructor of one.
     pub table: bool,
+    /// Look at memory again where nothing could have changed it, instead of keeping what it held.
+    pub again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -685,6 +687,7 @@ impl<'a> Raise<'a> {
             | Kind::Assembly(..) => false,
             Kind::Phi => true,
             Kind::Load if self.s.constant(n.ins[0]).is_some_and(|a| self.floats.contains(&id) && self.real(a as u32, n.size).is_some()) => false,
+            Kind::Load if self.choices.again && !phi && self.unchanged(n, &points) => false,
             Kind::Load | Kind::Text(Text::Length | Text::Compare) => phi || !self.reaches(id, n.at, n.block, &points),
             Kind::Gave(_) => {
                 let c = &self.s.nodes[n.ins[0] as usize];
@@ -728,6 +731,30 @@ impl<'a> Raise<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether memory read here still holds the same at each of a few uses, the first of them near.
+    fn unchanged(&self, n: &Node, points: &[Point]) -> bool {
+        let quiet = |b: u32, from: u32, to: u32| !self.clobbers[b as usize].iter().any(|c| *c > from && *c < to);
+        let clear = |(b, to): &Point| {
+            if *b == n.block {
+                return quiet(*b, n.at, *to);
+            }
+            // Straight back to where it was read.
+            let (mut at, mut end) = (*b, *to);
+            for _ in 0..8 {
+                if !quiet(at, 0, end) {
+                    return false;
+                }
+                let [p] = self.s.blocks[at as usize].preds[..] else { return false };
+                (at, end) = (p as u32, LAST);
+                if at == n.block {
+                    return quiet(at, n.at, LAST);
+                }
+            }
+            false
+        };
+        (2..=4).contains(&points.len()) && points.iter().any(|p| p.0 == n.block) && points.iter().all(clear)
     }
 
     fn decide(&mut self) {
@@ -1434,6 +1461,7 @@ impl<'a> Raise<'a> {
             let mut body: Vec<Stmt> = list.into_iter().map(|l| l.1).collect();
             join_texts(&mut body);
             // What the blocks after this one expect in their variables.
+            let mut ways: Vec<(usize, Vec<(Var, Expr)>)> = Vec::new();
             for t in &block.succs {
                 let next = &self.s.blocks[*t];
                 let Some(k) = next.preds.iter().position(|p| *p == b) else { continue };
@@ -1459,7 +1487,22 @@ impl<'a> Raise<'a> {
                     continue;
                 }
                 let sets = one_at_a_time(sets);
-                let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t));
+                ways.push((*t, sets));
+            }
+            for (k, (t, sets)) in ways.iter().enumerate() {
+                // One way's sets come before the others' too, if they're not on the way itself.
+                let spoils = |v: Var| {
+                    self.s.code.is_empty()
+                        && ways.iter().enumerate().any(|(j, w)| {
+                            j != k && w.1.iter().any(|(x, e)| {
+                                let mut found = *x == v;
+                                e.each(&mut |y| found |= *y == Expr::Var(v));
+                                found
+                            })
+                        })
+                };
+                let busy = block.succs.len() > 1 && sets.iter().any(|(v, _)| self.needed(*v, b, *t) || spoils(*v));
+                let sets = sets.clone();
                 let stmts: Vec<Stmt> = sets.into_iter().map(|(v, e)| Stmt::Set(v, e)).collect();
                 if busy { edges.entry((b, *t)).or_default().extend(stmts) } else { body.extend(stmts) }
             }

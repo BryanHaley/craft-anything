@@ -13,7 +13,8 @@ use crate::score::address_in;
 use crate::shape::Shapes;
 use crate::tree::Source;
 use crate::types::Types;
-use crate::{CHOICES, as_whole, raise, shape_up, structure, tree};
+use crate::raise::Choices;
+use crate::{CHOICES, as_whole, plain, raise, shape_up, structure, tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -108,10 +109,12 @@ impl Any {
         if let Some(why) = built.odd {
             return Err(why);
         }
-        let raised = raise::raise(&built.ssa, &self.program, &self.shapes, CHOICES, None);
+        let mut raised = raise::raise(&built.ssa, &self.program, &self.shapes, Choices { again: true, ..CHOICES }, None);
+        plain::returns(&mut raised, &built.copied);
         let mut source = raised.source.clone();
         source.body = structure::structure(&self.program, &raised);
         shape_up(&mut source, &[]);
+        plain::empties(&mut source.body);
         let vars = source.vars.clone();
         tree::each_expr_mut(&mut source.body, &mut |e| as_whole(e, &vars));
         Ok(source)
